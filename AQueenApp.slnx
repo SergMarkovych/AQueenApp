@@ -1,0 +1,8 @@
+<Solution>
+  <Project Path="AQueenApp/AQueenApp.csproj" />
+  <Project Path="AQueenAppTest/AQueenAppTest.csproj" />
+  <Project Path="AQueenHelper/AQueenHelper.csproj" />
+  <Project Path="AQueenNuGet/AQueenNuGet.csproj" />
+  <Project Path="AQueenTester/AQueenTester.csproj" />
+  <Project Path="AQueenTypes/AQueenTypes.csproj" />
+</Solution>

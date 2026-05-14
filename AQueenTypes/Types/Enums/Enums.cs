@@ -1,0 +1,111 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace AQueen.Types.Enums;
+
+// Two converter shims so each enum picks its own JSON naming policy via attribute.
+public sealed class SnakeCaseLowerEnumConverter<TEnum> : JsonStringEnumConverter<TEnum>
+    where TEnum : struct, Enum
+{
+    public SnakeCaseLowerEnumConverter() : base(JsonNamingPolicy.SnakeCaseLower) { }
+}
+
+public sealed class CamelCaseEnumConverter<TEnum> : JsonStringEnumConverter<TEnum>
+    where TEnum : struct, Enum
+{
+    public CamelCaseEnumConverter() : base(JsonNamingPolicy.CamelCase) { }
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<ActionKind>))]
+public enum ActionKind
+{
+    ReadFile,
+    EditFile,
+    RunTests,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<AutonomyLevel>))]
+public enum AutonomyLevel
+{
+    Bounded,
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<EnvironmentKind>))]
+public enum EnvironmentKind
+{
+    Ide,
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<ActionResultStatus>))]
+public enum ActionResultStatus
+{
+    Ok,
+    Error,
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<VerificationStatus>))]
+public enum VerificationStatus
+{
+    Pass,
+    Fail,
+    Partial,
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<CriterionStatus>))]
+public enum CriterionStatus
+{
+    Pass,
+    Fail,
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<OutcomeResult>))]
+public enum OutcomeResult
+{
+    Success,
+    Failure,
+    Stopped,
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<CriticVerdict>))]
+public enum CriticVerdict
+{
+    Pass,
+    Concerns,
+    Fail,
+}
+
+[JsonConverter(typeof(CamelCaseEnumConverter<StopCondition>))]
+public enum StopCondition
+{
+    VerificationFailed,
+    ContractViolated,
+    MaxStepsExceeded,
+    TimeoutExceeded,
+    TokenBudgetExceeded,
+    CostBudgetExceeded,
+    ModelError,
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<MessageRole>))]
+public enum MessageRole
+{
+    User,
+    Assistant,
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<StopReason>))]
+public enum StopReason
+{
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    StopSequence,
+    ModelError,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<CacheStrategy>))]
+public enum CacheStrategy
+{
+    None,
+    CacheSystemAndTools,
+}

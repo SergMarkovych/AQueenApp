@@ -1,0 +1,29 @@
+using AQueen.Types.Ids;
+
+namespace AQueen.Types.Gateway;
+
+// One row per Gateway call attempt. Stores hashes, not bodies. Bodies behind
+// AQUEEN_GATEWAY_FULL_AUDIT=1 land in runs/<runId>/artifacts/model-calls/.
+// See docs/03-runtime-security.md §8.
+public sealed record ModelCallAuditRow(
+    Ulid CallId,
+    Ulid RunId,
+    Ulid ContractId,
+    Ulid TaskId,
+    int StepNumber,
+    string CallerActorId,
+    string ModelId,
+    int Attempt,
+    DateTimeOffset StartedAt,
+    DateTimeOffset FinishedAt,
+    int DurationMs,
+    int InputTokens,
+    int OutputTokens,
+    int CacheReadTokens,
+    int CacheCreationTokens,
+    Money Cost,
+    string StopReason,
+    string Outcome,
+    string? ErrorClass,
+    string RequestHash,
+    string? ResponseHash);

@@ -1,0 +1,33 @@
+using System.Text.Json;
+using AQueen.Types.Enums;
+using AQueen.Types.Ids;
+using AQueen.Types.Time;
+
+namespace AQueen.Types.Contracts;
+
+// Sealed once createdAt; never mutated. A replan produces a new contract with ParentContractId set.
+// See docs/03-execution-truth.md §3 and §3.9 (invariants).
+public sealed record ExecutionContract(
+    Ulid ContractId,
+    Ulid RunId,
+    Ulid TaskId,
+    Ulid? ParentContractId,
+    string Goal,
+    EnvironmentSpec Environment,
+    IReadOnlyList<SuccessCriterion> SuccessCriteria,
+    IReadOnlyList<FailureCondition> FailureConditions,
+    IReadOnlyList<VerificationRule> VerificationRules,
+    IReadOnlyList<ActionDescriptor> AllowedActions,
+    IReadOnlyList<ForbiddenAction> ForbiddenActions,
+    JsonElement ObservationSchema,
+    int MaxSteps,
+    Duration Timeout,
+    int TokenBudget,
+    Money CostBudget,
+    AutonomyLevel AutonomyLevel,
+    string RuntimePolicyRef,
+    string TracePolicyRef,
+    string ModelProfileRef,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset SealedAt,
+    DateTimeOffset ExpiresAt);

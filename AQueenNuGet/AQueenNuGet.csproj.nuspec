@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package>
+  <metadata>
+    <id>AQueen</id>
+    <version>1.0.0</version>
+    <authors>Your Organization</authors>
+    <owners>Your Organization</owners>
+    <projectUrl></projectUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <description>Types, Messages, and HTTP helper for AQueenApp.</description>
+    <copyright>Copyright</copyright>
+    <tags>AQueen</tags>
+    <dependencies>
+    </dependencies>
+  </metadata>
+  <files>
+    <file src="bin\Release\net10.0\AQueenHelper.dll" target="lib\net10.0" />
+    <file src="bin\Release\net10.0\AQueenMessages.dll" target="lib\net10.0" />
+  </files>
+</package>

@@ -1,0 +1,53 @@
+{
+  "entryId":    "01HV0M5W2K7Z3PXY7ZB9ENT002",
+  "runId":      "01HV0M5W2K7Z3PXY7ZB9R0N001",
+  "taskId":     "01HV0M5W2K7Z3PXY7ZB9TASK01",
+  "contractId": "01HV0M5W2K7Z3PXY7ZB9C0NTR1",
+  "stepNumber": 2,
+  "actorId":    "ide-ant",
+  "observedState": {
+    "schemaRef": "v1-ide-observation",
+    "payload": {
+      "lastTestExitCode": 1,
+      "lastTestOutput":   "Assert.Equal() failure: expected 5, got -1",
+      "modifiedFiles":    [],
+      "currentStep":      1
+    }
+  },
+  "interpretation": {
+    "summary":    "Calculator.Add returns x - y instead of x + y",
+    "hypotheses": ["operator typo at src/Calculator.cs line 7"]
+  },
+  "chosenAction": {
+    "kind": "edit_file",
+    "input": { "path": "src/Calculator.cs", "oldContent": "return x - y;", "newContent": "return x + y;" }
+  },
+  "rejectedActions": [
+    { "kind": "read_file", "input": { "path": "src/Calculator.cs" }, "reason": "already read in step 1" }
+  ],
+  "expectedResult": { "description": "file edited, tests rerun pass", "predicted": { "testExitCode": 0 } },
+  "actualResult": {
+    "status":     "ok",
+    "output":     { "bytesWritten": 412, "patchApplied": true },
+    "error":      null,
+    "durationMs": 38
+  },
+  "verificationResult": {
+    "status":  "pass",
+    "details": "post-edit tests passed",
+    "criteriaResults": [
+      { "criterionId": "tests-pass",      "status": "pass" },
+      { "criterionId": "tests-untouched", "status": "pass" }
+    ]
+  },
+  "confidence": 0.92,
+  "usage": {
+    "inputTokens":          2310,
+    "outputTokens":         84,
+    "cacheReadTokens":      1500,
+    "cacheCreationTokens":  0,
+    "cost":                 { "currency": "USD", "amount": "0.0042" }
+  },
+  "startedAt":  "2026-05-13T12:00:18+00:00",
+  "finishedAt": "2026-05-13T12:00:21+00:00"
+}

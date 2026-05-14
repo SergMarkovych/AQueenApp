@@ -1,0 +1,35 @@
+## Build artefacts
+bin/
+obj/
+out/
+*.user
+*.suo
+*.userprefs
+*.cache
+*.log
+*.pdb
+
+## Test results
+TestResults/
+[Cc]overage*
+*.coveragexml
+
+## VS / Rider / VS Code
+.vs/
+.idea/
+.vscode/
+*.iml
+
+## NuGet
+*.nupkg
+*.snupkg
+
+## OS
+Thumbs.db
+.DS_Store
+
+## Environment-specific settings (committing only appsettings.json by default)
+# Uncomment if local secrets must stay out of git:
+# appsettings.Development.json
+# appsettings.Production.json
+# appsettings.Test.json

@@ -1,0 +1,41 @@
+{
+  "contractId": "01HV0M5W2K7Z3PXY7ZB9C0NTR1",
+  "runId":      "01HV0M5W2K7Z3PXY7ZB9R0N001",
+  "taskId":     "01HV0M5W2K7Z3PXY7ZB9TASK01",
+  "goal":       "Make all tests in tests/Fixtures/SampleProject pass without modifying test files.",
+  "environment": {
+    "kind": "ide",
+    "workingDir": "tests/Fixtures/SampleProject",
+    "testCommand": "dotnet test"
+  },
+  "successCriteria": [
+    { "id": "tests-pass",      "description": "dotnet test exits 0",              "check": { "kind": "exitCode",      "command": "dotnet test", "expected": 0 } },
+    { "id": "tests-untouched", "description": "no file under tests/ is modified", "check": { "kind": "fileUnchanged", "glob": "tests/**" } }
+  ],
+  "failureConditions": [
+    { "id": "edit-test", "description": "tests/** modified", "trigger": { "kind": "fileUnchanged", "glob": "tests/**" } }
+  ],
+  "verificationRules": [
+    { "id": "post-edit-tests", "appliesTo": "edit_file", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } }
+  ],
+  "allowedActions": [
+    { "kind": "read_file", "schema": { "type": "object", "required": ["path"],                            "properties": { "path": { "type": "string" } } },                                                                                          "bounded": [ { "kind": "pathGlob", "pattern": "**" } ] },
+    { "kind": "edit_file", "schema": { "type": "object", "required": ["path","oldContent","newContent"], "properties": { "path": { "type": "string" }, "oldContent": { "type": "string" }, "newContent": { "type": "string" } } }, "bounded": [ { "kind": "pathGlob", "pattern": "src/**" } ] },
+    { "kind": "run_tests", "schema": { "type": "object", "properties": {} },                                                                                                                                                                          "bounded": [ { "kind": "command",  "command": "dotnet test" } ] }
+  ],
+  "forbiddenActions": [
+    { "rule": "edit_file forbidden under tests/**", "pattern": { "kind": "edit_file", "pathGlob": "tests/**" } }
+  ],
+  "observationSchema": { "type": "object" },
+  "maxSteps":         12,
+  "timeout":          "PT5M",
+  "tokenBudget":      200000,
+  "costBudget":       { "currency": "USD", "amount": "1.00" },
+  "autonomyLevel":    "Bounded",
+  "runtimePolicyRef": "v1-default",
+  "tracePolicyRef":   "v1-default",
+  "modelProfileRef":  "claude-sonnet-4-6",
+  "createdAt": "2026-05-13T12:00:00+00:00",
+  "sealedAt":  "2026-05-13T12:00:00+00:00",
+  "expiresAt": "2026-05-13T12:05:00+00:00"
+}

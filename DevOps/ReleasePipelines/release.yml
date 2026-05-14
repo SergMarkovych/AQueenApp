@@ -1,0 +1,44 @@
+# Azure Pipelines release for AQueenApp.
+# Fill in service connection name, subscription id, resource group, and App Service name.
+
+parameters:
+  - name: environment
+    type: string
+    default: 'dev'
+
+stages:
+  - stage: Deploy_${{ parameters.environment }}
+    displayName: 'Deploy to ${{ parameters.environment }}'
+    jobs:
+      - deployment: DeployAQueenApp
+        environment: 'aqueen-${{ parameters.environment }}'
+        pool:
+          vmImage: 'windows-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: drop
+
+                - task: AzureResourceManagerTemplateDeployment@3
+                  displayName: 'Deploy Bicep'
+                  inputs:
+                    deploymentScope: 'Resource Group'
+                    azureResourceManagerConnection: '<azure-service-connection>'
+                    subscriptionId: '<subscription-id>'
+                    action: 'Create Or Update Resource Group'
+                    resourceGroupName: 'aqueen-${{ parameters.environment }}-rg'
+                    location: 'East US'
+                    templateLocation: 'Linked artifact'
+                    csmFile: '$(Pipeline.Workspace)/drop/DevOps/Bicep/main.bicep'
+                    csmParametersFile: '$(Pipeline.Workspace)/drop/DevOps/Bicep/parameters.${{ parameters.environment }}.json'
+                    deploymentMode: 'Incremental'
+
+                - task: AzureWebApp@1
+                  displayName: 'Deploy AQueenApp'
+                  inputs:
+                    azureSubscription: '<azure-service-connection>'
+                    appType: 'webApp'
+                    appName: 'aqueen-${{ parameters.environment }}-app'
+                    package: '$(Pipeline.Workspace)/drop/AQueenApp.zip'
