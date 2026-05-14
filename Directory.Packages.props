@@ -34,4 +34,10 @@
     <PackageVersion Include="MSTest.TestAdapter" Version="4.1.0" />
     <PackageVersion Include="MSTest.TestFramework" Version="4.1.0" />
   </ItemGroup>
+
+  <ItemGroup Label="Agent engine">
+    <!-- Anthropic Claude SDK. Per the isolation discipline, SDK types are only
+         referenced from the AQueen.App.Engine.ModelGateway namespace. -->
+    <PackageVersion Include="Anthropic.SDK" Version="5.10.0" />
+  </ItemGroup>
 </Project>

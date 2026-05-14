@@ -54,6 +54,8 @@ namespace AQueenApp
 
             services.AddFacades();
 
+            services.AddAgentEngine();
+
             services.AddHealthChecks();
         }
 

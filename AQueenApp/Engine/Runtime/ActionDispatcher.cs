@@ -1,0 +1,181 @@
+using System.Diagnostics;
+using System.Text.Json;
+using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Ledger;
+using AQueen.App.Engine.Exceptions;
+
+namespace AQueen.App.Engine.Runtime;
+
+// Action Sandbox boundary. The four ordered checks in docs/03-runtime-security.md
+// §10.1 run before any handler is invoked. Failure of any check throws
+// ContractViolationException with a Rule tag the runtime loop logs into the
+// failure ledger entry.
+public sealed class ActionDispatcher : IActionDispatcher
+{
+    private readonly Dictionary<ActionKind, IActionHandler> _handlers;
+
+    public ActionDispatcher(IEnumerable<IActionHandler> handlers)
+    {
+        ArgumentNullException.ThrowIfNull(handlers);
+        var byKind = new Dictionary<ActionKind, IActionHandler>();
+        foreach (var h in handlers)
+        {
+            if (!byKind.TryAdd(h.Kind, h))
+            {
+                throw new ArgumentException($"Duplicate handler for ActionKind {h.Kind}.", nameof(handlers));
+            }
+        }
+        _handlers = byKind;
+    }
+
+    public async Task<ActionResult> DispatchAsync(
+        AgentAction action,
+        ExecutionContract contract,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        ArgumentNullException.ThrowIfNull(contract);
+        ct.ThrowIfCancellationRequested();
+
+        // 1. Allowed-action gate.
+        var descriptor = contract.AllowedActions.FirstOrDefault(a => a.Kind == action.Kind)
+            ?? throw new ContractViolationException(
+                "allowed-action",
+                $"action.kind '{action.Kind}' is not in contract.allowedActions.");
+
+        // 2. Input schema validation.
+        if (!SchemaValidator.TryValidate(action.Input, descriptor.Schema, out var schemaError))
+        {
+            throw new ContractViolationException(
+                "input-schema",
+                $"action.kind '{action.Kind}' input does not match schema: {schemaError}");
+        }
+
+        // 3. Bound enforcement (path globs and command allowlists).
+        foreach (var bound in descriptor.Bounded)
+        {
+            EnforceBound(action, bound, contract);
+        }
+
+        // 4. Forbidden-action gate.
+        foreach (var forbidden in contract.ForbiddenActions)
+        {
+            if (MatchesForbidden(action, forbidden))
+            {
+                throw new ContractViolationException(
+                    "forbidden-action",
+                    $"action matches forbidden pattern: {forbidden.Rule}.");
+            }
+        }
+
+        if (!_handlers.TryGetValue(action.Kind, out var handler))
+        {
+            throw new InvalidOperationException(
+                $"No handler registered for ActionKind {action.Kind} (contract allowed it but Host has no handler).");
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        var result = await handler.ExecuteAsync(action.Input, contract, ct).ConfigureAwait(false);
+        stopwatch.Stop();
+
+        return new ActionResult(
+            Status:     result.Ok ? ActionResultStatus.Ok : ActionResultStatus.Error,
+            Output:     result.Output,
+            Error:      result.Error,
+            DurationMs: (int)stopwatch.ElapsedMilliseconds);
+    }
+
+    private static void EnforceBound(AgentAction action, BoundSpec bound, ExecutionContract contract)
+    {
+        switch (bound)
+        {
+            case PathGlobBound glob:
+                {
+                    // Path bound only applies to actions that carry a "path" input field.
+                    if (!action.Input.TryGetProperty("path", out var pathEl) || pathEl.ValueKind != JsonValueKind.String)
+                    {
+                        return;
+                    }
+                    var path = pathEl.GetString();
+                    if (string.IsNullOrEmpty(path))
+                    {
+                        throw new ContractViolationException("bound-path", "action input 'path' is empty.");
+                    }
+                    if (path.Contains("..", StringComparison.Ordinal))
+                    {
+                        throw new ContractViolationException(
+                            "bound-path-traversal",
+                            $"action input 'path' contains '..' traversal: '{path}'.");
+                    }
+                    if (Path.IsPathRooted(path))
+                    {
+                        throw new ContractViolationException(
+                            "bound-path-rooted",
+                            $"action input 'path' must be relative to workingDir: '{path}'.");
+                    }
+                    if (!GlobMatcher.Matches(path, glob.Pattern))
+                    {
+                        throw new ContractViolationException(
+                            "bound-path-glob",
+                            $"action input 'path' '{path}' does not match glob '{glob.Pattern}'.");
+                    }
+                    break;
+                }
+            case CommandBound cmd:
+                {
+                    // Command bound: input may carry an explicit "command", or the bound itself
+                    // IS the command (e.g. run_tests at v1). When input doesn't carry one,
+                    // the bound is informational — the handler is responsible for using exactly
+                    // bound.Command and not concatenating extra arguments.
+                    if (action.Input.TryGetProperty("command", out var cmdEl)
+                        && cmdEl.ValueKind == JsonValueKind.String
+                        && !string.Equals(cmdEl.GetString(), cmd.Command, StringComparison.Ordinal))
+                    {
+                        throw new ContractViolationException(
+                            "bound-command",
+                            $"action input 'command' must equal '{cmd.Command}'; got '{cmdEl.GetString()}'.");
+                    }
+                    break;
+                }
+            default:
+                throw new InvalidOperationException($"Unknown BoundSpec: {bound.GetType().Name}.");
+        }
+    }
+
+    private static bool MatchesForbidden(AgentAction action, ForbiddenAction forbidden)
+    {
+        // ForbiddenAction.pattern is a JsonElement matcher. v1 only encodes
+        // { "kind": "<action-kind>", "pathGlob": "<glob>" } shape.
+        if (forbidden.Pattern.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        if (forbidden.Pattern.TryGetProperty("kind", out var kindEl)
+            && kindEl.ValueKind == JsonValueKind.String
+            && !string.Equals(kindEl.GetString(), ActionKindWireName(action.Kind), StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (forbidden.Pattern.TryGetProperty("pathGlob", out var globEl)
+            && globEl.ValueKind == JsonValueKind.String
+            && action.Input.TryGetProperty("path", out var pathEl)
+            && pathEl.ValueKind == JsonValueKind.String)
+        {
+            return GlobMatcher.Matches(pathEl.GetString()!, globEl.GetString()!);
+        }
+
+        // No discriminator we know — be conservative and don't claim a match.
+        return false;
+    }
+
+    private static string ActionKindWireName(ActionKind kind) => kind switch
+    {
+        ActionKind.ReadFile  => "read_file",
+        ActionKind.EditFile  => "edit_file",
+        ActionKind.RunTests  => "run_tests",
+        _                    => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+    };
+}
