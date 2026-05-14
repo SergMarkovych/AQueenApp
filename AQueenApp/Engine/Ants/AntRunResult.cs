@@ -1,0 +1,17 @@
+using AQueen.Types.Enums;
+using AQueen.Types.Ledger;
+
+namespace AQueen.App.Engine.Ants;
+
+// What an Execution Ant produces: the run-level result, stats, and the
+// in-memory ledger. The Queen adds the Critic verdict on top to assemble
+// the final Outcome — the Ant cannot fill critic fields because the Critic
+// runs after the Ant finishes.
+public sealed record AntRunResult(
+    OutcomeResult Result,
+    int TotalSteps,
+    int TotalDurationMs,
+    ModelUsage TotalUsage,
+    IReadOnlyList<CriterionResult> SuccessCriteria,
+    IReadOnlyList<ExecutionLedgerEntry> Ledger,
+    FailureHandling? FailureHandling);

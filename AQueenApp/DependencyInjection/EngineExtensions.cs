@@ -2,6 +2,7 @@ using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.ModelGateway;
+using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
 
@@ -10,16 +11,17 @@ namespace AQueen.App.DependencyInjection;
 public static partial class ServicesExtensions
 {
     // Registers the agent engine: Model Gateway, Action Sandbox, Execution Ants,
-    // and the Deliberation / Repair roles. The runtime loop is consumed by the
-    // RunFacade (HTTP layer) — see Phase D.
+    // the Deliberation / Repair roles, and the run-tree persistence store.
+    // Consumed by the RunFacade (HTTP layer) — see Phase D.
     public static void AddAgentEngine(this IServiceCollection services)
     {
         // Infrastructure — stateless, singletons.
         services.AddSingleton<ISecretProvider, EnvVarSecretProvider>();
         services.AddSingleton<ModelPricingTable>();
 
-        // Audit sink. The runs root is a fixed relative folder at v1; Phase E
-        // makes it configurable alongside the EF run index.
+        // On-disk run tree + model-call audit. The runs root is a fixed relative
+        // folder at v1; Phase E makes it configurable alongside the EF run index.
+        services.AddSingleton(_ => new RunStore("runs"));
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
 
         services.AddSingleton<IModelGateway, AnthropicModelGateway>();

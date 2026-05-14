@@ -1,28 +1,475 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AQueen.App.Engine.Exceptions;
+using AQueen.App.Engine.ModelGateway;
+using AQueen.App.Engine.Persistence;
+using AQueen.App.Engine.Runtime;
 using AQueen.Types;
 using AQueen.Types.Contracts;
-using AQueen.App.Engine.ModelGateway;
-using AQueen.App.Engine.Runtime;
+using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
 
 namespace AQueen.App.Engine.Ants.Ide;
 
-// The v1 Execution Ant. Implements the runtime loop in docs/03-runtime-adaptive-execution.md §11
-// against the IDE allowed-action surface (read_file / edit_file / run_tests).
-// Real implementation lands in Phase 3.
+// The v1 Execution Ant. Runs the observe-decide-act-verify loop from
+// docs/03-runtime-adaptive-execution.md §11 against the IDE allowed-action
+// surface (read_file / edit_file / run_tests). Writes one ledger entry per
+// action step; honors maxSteps / timeout / token+cost budgets.
 public sealed class IdeAnt : IExecutionAnt
 {
+    private const string ActorId = "ide-ant";
+    private const int MaxOutputTokens = 4096;
+
+    // The model is not asked for a structured confidence at v1; the Ant records
+    // a flat value meaning "took a contract-valid action". Structured confidence
+    // extraction is a later refinement.
+    private const decimal StepConfidence = 1.0m;
+
+    private const string SystemRole =
+        "You are the IDE Execution Ant for AQueen. You operate inside an ExecutionContract "
+        + "with a bounded set of tools. Your goal: make the project's failing tests pass by "
+        + "editing source files.\n"
+        + "Rules:\n"
+        + "- Use read_file to inspect a source file before editing it.\n"
+        + "- Use edit_file to fix bugs. You MUST pass the exact current whole-file content as "
+        + "oldContent (the edit is a whole-file compare-and-swap).\n"
+        + "- Use run_tests to check progress.\n"
+        + "- You may NOT modify any file under tests/.\n"
+        + "- When the tests pass, reply with a short confirmation and NO tool call.";
+
     private readonly IModelGateway _gateway;
     private readonly IActionDispatcher _dispatcher;
+    private readonly RunStore _runStore;
+    private readonly TimeProvider _clock;
 
-    public IdeAnt(IModelGateway gateway, IActionDispatcher dispatcher)
+    public IdeAnt(IModelGateway gateway, IActionDispatcher dispatcher, RunStore runStore)
+        : this(gateway, dispatcher, runStore, TimeProvider.System)
+    {
+    }
+
+    public IdeAnt(IModelGateway gateway, IActionDispatcher dispatcher, RunStore runStore, TimeProvider clock)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(runStore);
+        ArgumentNullException.ThrowIfNull(clock);
         _gateway = gateway;
         _dispatcher = dispatcher;
+        _runStore = runStore;
+        _clock = clock;
     }
 
-    public Task<Outcome> RunAsync(ExecutionContract contract, CancellationToken ct)
-        => throw new NotImplementedException(
-            "IdeAnt.RunAsync lands in Phase 3. Runs the observe-decide-act-verify "
-            + "loop against the IDE allowed-action surface; writes ledger.jsonl.");
+    public async Task<AntRunResult> RunAsync(ExecutionContract contract, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+
+        var workingDir = contract.Environment.WorkingDir;
+        var runStart = _clock.GetUtcNow();
+        var ledger = new List<ExecutionLedgerEntry>();
+        var messages = new List<Message>();
+        var tools = ToToolDefinitions(contract);
+
+        // Baseline for FileUnchangedCheck success criteria (e.g. tests/** untouched).
+        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
+        var testBaseline = FileBaseline.Capture(workingDir, fileUnchangedGlob);
+
+        var usage = new UsageAccumulator();
+
+        // Initial observe: run the test command once so the model sees the failing state.
+        var initialTest = await ProcessRunner
+            .RunAsync(contract.Environment.TestCommand, workingDir, ct)
+            .ConfigureAwait(false);
+        int? lastTestExitCode = initialTest.ExitCode;
+
+        var observation = BuildObservation(lastTestExitCode, TrimOutput(initialTest), currentStep: 0);
+        messages.Add(new Message(MessageRole.User,
+        [
+            new TextBlock(
+                "Observation:\n" + observation.RawText + "\nDecide the next action to make the tests pass."),
+        ]));
+
+        for (var step = 1; step <= contract.MaxSteps; step++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var stepStart = _clock.GetUtcNow();
+
+            if (stepStart >= contract.ExpiresAt)
+            {
+                return Stop(StopCondition.TimeoutExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1);
+            }
+
+            var request = new ModelRequest(
+                RunId: contract.RunId,
+                ContractId: contract.ContractId,
+                TaskId: contract.TaskId,
+                StepNumber: step,
+                CallerActorId: ActorId,
+                ModelProfileRef: contract.ModelProfileRef,
+                SystemPrompt:
+                [
+                    new SystemPromptPart(SystemRole, new CacheControl("ephemeral")),
+                    new SystemPromptPart("Contract goal: " + contract.Goal, new CacheControl("ephemeral")),
+                ],
+                Messages: messages,
+                Tools: tools,
+                MaxOutputTokens: MaxOutputTokens,
+                Temperature: 0.2m,
+                StopSequences: [],
+                CacheStrategy: CacheStrategy.CacheSystemAndTools);
+
+            var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
+            usage.Add(response.Usage);
+
+            if (usage.TotalTokens > contract.TokenBudget)
+            {
+                return Stop(StopCondition.TokenBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1);
+            }
+
+            if (usage.TotalCostUsd > decimal.Parse(contract.CostBudget.Amount, CultureInfo.InvariantCulture))
+            {
+                return Stop(StopCondition.CostBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1);
+            }
+
+            var interpretationText = string.Join("\n",
+                response.Content.OfType<TextBlock>().Select(t => t.Text));
+            var toolUse = response.Content.OfType<ToolUseBlock>().FirstOrDefault();
+
+            // Record the assistant turn in the conversation.
+            messages.Add(new Message(MessageRole.Assistant, response.Content));
+
+            if (toolUse is null)
+            {
+                // The model declined to act — it believes it is done. Verify.
+                var criteria = EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir);
+                if (AllPass(criteria))
+                {
+                    return Success(ledger, criteria, usage, runStart, step - 1);
+                }
+
+                return Stop(StopCondition.VerificationFailed, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step - 1);
+            }
+
+            var action = new AgentAction(FromWireName(toolUse.Name), toolUse.Input);
+
+            ActionResult actionResult;
+            try
+            {
+                actionResult = await _dispatcher.DispatchAsync(action, contract, ct).ConfigureAwait(false);
+            }
+            catch (ContractViolationException cve)
+            {
+                var violationEntry = BuildLedgerEntry(
+                    contract, step, observation, interpretationText, action,
+                    new ActionResult(ActionResultStatus.Error, EmptyJson(), cve.Message, 0),
+                    new Verification(VerificationStatus.Fail, "contract violation: " + cve.Rule, []),
+                    response.Usage, stepStart);
+                ledger.Add(violationEntry);
+                await _runStore.AppendLedgerEntryAsync(violationEntry, ct).ConfigureAwait(false);
+
+                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step);
+            }
+
+            // Verify: VerificationRules that apply to this action kind.
+            Verification verification;
+            var verificationRule = contract.VerificationRules.FirstOrDefault(r => r.AppliesTo == action.Kind);
+            if (verificationRule is not null && actionResult.Status == ActionResultStatus.Ok)
+            {
+                // v1: the only verification rule re-runs the test command.
+                var verifyTest = await ProcessRunner
+                    .RunAsync(contract.Environment.TestCommand, workingDir, ct)
+                    .ConfigureAwait(false);
+                lastTestExitCode = verifyTest.ExitCode;
+                var rulePass = CriteriaEvaluator.Passes(verificationRule.Check, lastTestExitCode, testBaseline, workingDir);
+                verification = new Verification(
+                    rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
+                    $"verification rule '{verificationRule.Id}': test command exit {lastTestExitCode}",
+                    EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir));
+            }
+            else
+            {
+                verification = new Verification(
+                    VerificationStatus.Partial,
+                    "no verification rule applies to this action kind",
+                    []);
+            }
+
+            var entry = BuildLedgerEntry(
+                contract, step, observation, interpretationText, action,
+                actionResult, verification, response.Usage, stepStart);
+            ledger.Add(entry);
+            await _runStore.AppendLedgerEntryAsync(entry, ct).ConfigureAwait(false);
+
+            // Feed the action result back into the conversation.
+            messages.Add(new Message(MessageRole.User,
+            [
+                new ToolResultBlock(toolUse.ToolCallId, actionResult.Output, actionResult.Status == ActionResultStatus.Error),
+                new TextBlock($"Verification: test command exit code is {FormatExitCode(lastTestExitCode)}. Continue or, if tests pass, stop."),
+            ]));
+
+            // Failure conditions (e.g. tests/** modified). The forbidden-action gate
+            // already blocks this, but the contract still declares it — check anyway.
+            if (FailureConditionTriggered(contract, testBaseline, workingDir))
+            {
+                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step);
+            }
+
+            // Overall success check.
+            var allCriteria = EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir);
+            if (AllPass(allCriteria))
+            {
+                return Success(ledger, allCriteria, usage, runStart, step);
+            }
+
+            // Next observation for the following step.
+            observation = BuildObservation(
+                lastTestExitCode,
+                $"action '{action.Kind}' completed; status {actionResult.Status}",
+                currentStep: step);
+        }
+
+        return Stop(StopCondition.MaxStepsExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, contract.MaxSteps);
+    }
+
+    private static IReadOnlyList<ToolDefinition> ToToolDefinitions(ExecutionContract contract)
+    {
+        var cache = new CacheControl("ephemeral");
+        var list = new List<ToolDefinition>(contract.AllowedActions.Count);
+        foreach (var descriptor in contract.AllowedActions)
+        {
+            list.Add(new ToolDefinition(
+                Name: WireName(descriptor.Kind),
+                Description: ToolDescription(descriptor.Kind),
+                InputSchema: descriptor.Schema,
+                CacheControl: cache));
+        }
+        return list;
+    }
+
+    private static string ToolDescription(ActionKind kind) => kind switch
+    {
+        ActionKind.ReadFile => "Read a source file's full contents. Input: { path }.",
+        ActionKind.EditFile => "Replace a source file's whole content. Input: { path, oldContent, newContent }. "
+            + "oldContent must equal the file's exact current content.",
+        ActionKind.RunTests => "Run the project's test command. Input: {}.",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+    };
+
+    private static string WireName(ActionKind kind) => kind switch
+    {
+        ActionKind.ReadFile => "read_file",
+        ActionKind.EditFile => "edit_file",
+        ActionKind.RunTests => "run_tests",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+    };
+
+    private static ActionKind FromWireName(string name) => name switch
+    {
+        "read_file" => ActionKind.ReadFile,
+        "edit_file" => ActionKind.EditFile,
+        "run_tests" => ActionKind.RunTests,
+        _ => throw new ContractViolationException("unknown-tool", $"model requested unknown tool '{name}'."),
+    };
+
+    private static string FindFileUnchangedGlob(ExecutionContract contract)
+    {
+        foreach (var criterion in contract.SuccessCriteria)
+        {
+            if (criterion.Check is FileUnchangedCheck fileUnchanged)
+            {
+                return fileUnchanged.Glob;
+            }
+        }
+        return "tests/**";
+    }
+
+    private static List<CriterionResult> EvaluateCriteria(
+        ExecutionContract contract,
+        int? lastTestExitCode,
+        FileBaseline testBaseline,
+        string workingDir)
+    {
+        var results = new List<CriterionResult>(contract.SuccessCriteria.Count);
+        foreach (var criterion in contract.SuccessCriteria)
+        {
+            var pass = CriteriaEvaluator.Passes(criterion.Check, lastTestExitCode, testBaseline, workingDir);
+            results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail));
+        }
+        return results;
+    }
+
+    private static bool AllPass(IReadOnlyList<CriterionResult> criteria)
+        => criteria.Count > 0 && criteria.All(c => c.Status == CriterionStatus.Pass);
+
+    private static bool FailureConditionTriggered(ExecutionContract contract, FileBaseline testBaseline, string workingDir)
+    {
+        foreach (var condition in contract.FailureConditions)
+        {
+            // A FileUnchangedCheck used as a failure trigger fires when the files HAVE changed.
+            if (condition.Trigger is FileUnchangedCheck fileUnchanged
+                && testBaseline.HasChanged(workingDir, fileUnchanged.Glob))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private AntRunResult Success(
+        List<ExecutionLedgerEntry> ledger,
+        IReadOnlyList<CriterionResult> criteria,
+        UsageAccumulator usage,
+        DateTimeOffset runStart,
+        int steps)
+    {
+        return new AntRunResult(
+            Result: OutcomeResult.Success,
+            TotalSteps: steps,
+            TotalDurationMs: (int)(_clock.GetUtcNow() - runStart).TotalMilliseconds,
+            TotalUsage: usage.ToModelUsage(),
+            SuccessCriteria: criteria,
+            Ledger: ledger,
+            FailureHandling: null);
+    }
+
+    private AntRunResult Stop(
+        StopCondition stopCondition,
+        OutcomeResult result,
+        ExecutionContract contract,
+        List<ExecutionLedgerEntry> ledger,
+        ObservationView lastObservation,
+        UsageAccumulator usage,
+        DateTimeOffset runStart,
+        int steps)
+    {
+        var lastActions = ledger
+            .TakeLast(5)
+            .Select(e => e.ChosenAction)
+            .ToList();
+
+        var failure = new FailureHandling(
+            StopCondition: stopCondition,
+            CapturedObservedState: lastObservation.ToObservation(),
+            LastActions: lastActions,
+            VerificationFailure: ledger.Count > 0 ? ledger[^1].VerificationResult : null,
+            EnvironmentSnapshotRef: string.Empty,
+            LedgerRefs: ledger.Select(e => e.EntryId).ToList(),
+            EscalationTarget: "queen",
+            HealerCandidate: true);
+
+        var glob = FindFileUnchangedGlob(contract);
+        var criteria = EvaluateCriteria(
+            contract,
+            lastTestExitCode: null,
+            FileBaseline.Capture(contract.Environment.WorkingDir, glob),
+            contract.Environment.WorkingDir);
+
+        return new AntRunResult(
+            Result: result,
+            TotalSteps: steps,
+            TotalDurationMs: (int)(_clock.GetUtcNow() - runStart).TotalMilliseconds,
+            TotalUsage: usage.ToModelUsage(),
+            SuccessCriteria: criteria,
+            Ledger: ledger,
+            FailureHandling: failure);
+    }
+
+    private ExecutionLedgerEntry BuildLedgerEntry(
+        ExecutionContract contract,
+        int step,
+        ObservationView observation,
+        string interpretationText,
+        AgentAction action,
+        ActionResult actionResult,
+        Verification verification,
+        ModelUsage stepUsage,
+        DateTimeOffset stepStart)
+    {
+        return new ExecutionLedgerEntry(
+            EntryId: Ulid.New(),
+            RunId: contract.RunId,
+            TaskId: contract.TaskId,
+            ContractId: contract.ContractId,
+            StepNumber: step,
+            ActorId: ActorId,
+            ObservedState: observation.ToObservation(),
+            Interpretation: new Interpretation(
+                Summary: string.IsNullOrWhiteSpace(interpretationText) ? "(no interpretation text)" : interpretationText,
+                Hypotheses: []),
+            ChosenAction: action,
+            RejectedActions: [],
+            ExpectedResult: new Expectation("action dispatched through the sandbox", EmptyJson()),
+            ActualResult: actionResult,
+            VerificationResult: verification,
+            Confidence: StepConfidence,
+            Usage: stepUsage,
+            StartedAt: stepStart,
+            FinishedAt: _clock.GetUtcNow());
+    }
+
+    private static ObservationView BuildObservation(int? lastTestExitCode, string lastTestOutput, int currentStep)
+    {
+        var payload = new JsonObject
+        {
+            ["lastTestExitCode"] = lastTestExitCode,
+            ["lastTestOutput"] = lastTestOutput,
+            ["modifiedFiles"] = new JsonArray(),
+            ["currentStep"] = currentStep,
+        };
+        var rawText =
+            $"lastTestExitCode: {FormatExitCode(lastTestExitCode)}\n"
+            + $"lastTestOutput: {lastTestOutput}\n"
+            + $"currentStep: {currentStep}";
+        return new ObservationView(JsonSerializer.SerializeToElement(payload), rawText);
+    }
+
+    private static string FormatExitCode(int? exitCode)
+        => exitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
+
+    private static string TrimOutput(ProcessRunner.ProcessOutcome outcome)
+    {
+        var combined = outcome.Stdout + outcome.Stderr;
+        const int max = 4000;
+        return combined.Length <= max ? combined : combined[..max] + "\n...(truncated)";
+    }
+
+    private static JsonElement EmptyJson() => JsonDocument.Parse("{}").RootElement;
+
+    // A built observation plus its human-readable text form (for the model prompt).
+    private sealed record ObservationView(JsonElement Payload, string RawText)
+    {
+        public Observation ToObservation() => new("v1-ide-observation", Payload);
+    }
+
+    // Accumulates per-call usage into run totals.
+    private sealed class UsageAccumulator
+    {
+        private int _input;
+        private int _output;
+        private int _cacheRead;
+        private int _cacheCreation;
+        private decimal _costUsd;
+
+        public int TotalTokens => _input + _output;
+
+        public decimal TotalCostUsd => _costUsd;
+
+        public void Add(ModelUsage usage)
+        {
+            _input += usage.InputTokens;
+            _output += usage.OutputTokens;
+            _cacheRead += usage.CacheReadTokens;
+            _cacheCreation += usage.CacheCreationTokens;
+            _costUsd += decimal.Parse(usage.Cost.Amount, CultureInfo.InvariantCulture);
+        }
+
+        public ModelUsage ToModelUsage() => new(
+            InputTokens: _input,
+            OutputTokens: _output,
+            CacheReadTokens: _cacheRead,
+            CacheCreationTokens: _cacheCreation,
+            Cost: new Money("USD", _costUsd.ToString("0.000000", CultureInfo.InvariantCulture)));
+    }
 }

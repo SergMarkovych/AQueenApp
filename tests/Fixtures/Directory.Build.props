@@ -1,0 +1,8 @@
+<Project>
+
+  <!-- Fixtures are isolated standalone projects, NOT part of the AQueenApp build.
+       This file's presence stops MSBuild from walking up to the repo-root
+       Directory.Build.props (strict analyzers, warnings-as-errors), which a
+       fixture with a deliberate bug must not inherit. -->
+
+</Project>

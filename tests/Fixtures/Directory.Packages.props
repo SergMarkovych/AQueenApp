@@ -1,0 +1,9 @@
+<Project>
+
+  <!-- Fixtures pin their own package versions; they do not participate in the
+       repo-root central package management. -->
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+</Project>

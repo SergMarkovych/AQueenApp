@@ -1,0 +1,81 @@
+using System.Security.Cryptography;
+using AQueen.Types.Contracts;
+
+namespace AQueen.App.Engine.Runtime;
+
+// Snapshot of file content hashes under a working directory for a given glob.
+// Used to evaluate FileUnchangedCheck: capture at run start, compare later.
+internal sealed class FileBaseline
+{
+    private readonly Dictionary<string, string> _hashes;
+
+    private FileBaseline(Dictionary<string, string> hashes) => _hashes = hashes;
+
+    public static FileBaseline Capture(string root, string glob)
+    {
+        var fullRoot = Path.GetFullPath(root);
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        if (Directory.Exists(fullRoot))
+        {
+            foreach (var file in Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories))
+            {
+                var rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
+                if (GlobMatcher.Matches(rel, glob))
+                {
+                    hashes[rel] = HashFile(file);
+                }
+            }
+        }
+
+        return new FileBaseline(hashes);
+    }
+
+    public bool HasChanged(string root, string glob)
+    {
+        var current = Capture(root, glob);
+        if (current._hashes.Count != _hashes.Count)
+        {
+            return true;
+        }
+
+        foreach (var (path, hash) in _hashes)
+        {
+            if (!current._hashes.TryGetValue(path, out var now) || !string.Equals(now, hash, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string HashFile(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        return Convert.ToHexString(SHA256.HashData(bytes));
+    }
+}
+
+// Evaluates a CheckSpec against state the runtime loop has already gathered:
+// the last test exit code (cached after each test run) and a file baseline.
+// Pure — does not spawn processes itself; the loop runs `dotnet test` once
+// and feeds the result here.
+internal static class CriteriaEvaluator
+{
+    public static bool Passes(
+        CheckSpec check,
+        int? lastTestExitCode,
+        FileBaseline testBaseline,
+        string workingDir)
+    {
+        return check switch
+        {
+            ExitCodeCheck exitCode =>
+                lastTestExitCode.HasValue && lastTestExitCode.Value == exitCode.Expected,
+            FileUnchangedCheck fileUnchanged =>
+                !testBaseline.HasChanged(workingDir, fileUnchanged.Glob),
+            _ => false,
+        };
+    }
+}

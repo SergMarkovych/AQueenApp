@@ -1,4 +1,3 @@
-using AQueen.Types;
 using AQueen.Types.Contracts;
 
 namespace AQueen.App.Engine.Ants.Browser;
@@ -11,7 +10,7 @@ namespace AQueen.App.Engine.Ants.Browser;
 // loop end-to-end and the contract / ledger / sandbox surfaces are stable.
 public sealed class BrowserAnt : IExecutionAnt
 {
-    public Task<Outcome> RunAsync(ExecutionContract contract, CancellationToken ct)
+    public Task<AntRunResult> RunAsync(ExecutionContract contract, CancellationToken ct)
         => throw new NotImplementedException(
             "Browser Ant is deliberately unimplemented at v1. "
             + "See docs/04-v0-plan.md §4 and §7, ADR-0001.");
