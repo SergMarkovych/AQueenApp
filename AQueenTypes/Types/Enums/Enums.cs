@@ -109,3 +109,16 @@ public enum CacheStrategy
     None,
     CacheSystemAndTools,
 }
+
+// How the model is instructed to use the advertised tools.
+[JsonConverter(typeof(JsonStringEnumConverter<ToolChoice>))]
+public enum ToolChoice
+{
+    // Model decides whether to call a tool. Default.
+    Auto,
+
+    // Model MUST call one of the advertised tools. Forces structured output
+    // for "answer-shaped" tools (e.g. submit_verdict) — thinking models
+    // otherwise tend to reason past the answer without committing.
+    Required,
+}

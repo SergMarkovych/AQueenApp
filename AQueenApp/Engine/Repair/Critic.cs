@@ -76,10 +76,15 @@ public sealed class Critic
             SystemPrompt: [new SystemPromptPart(SystemRole, null)],
             Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger))])],
             Tools: tools,
-            MaxOutputTokens: 1024,
+            // 4096 (not 1024) — reasoning models need room to think AND commit
+            // to the tool call; live runs hit MaxTokens with the smaller budget.
+            MaxOutputTokens: 4096,
             Temperature: 0m,
             StopSequences: [],
-            CacheStrategy: CacheStrategy.None);
+            CacheStrategy: CacheStrategy.None,
+            // Force a tool call. Without this, thinking models reason past the
+            // answer and never emit submit_verdict.
+            ToolChoice: ToolChoice.Required);
 
         var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
 

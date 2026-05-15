@@ -198,6 +198,9 @@ public sealed class OllamaModelGateway : IModelGateway
             Messages = messages,
             Tools = tools,
             Stream = false,
+            // Ollama's chat API accepts "auto" | "required" | "none" or a
+            // {type:"function", function:{name}} object. v1 only needs Required.
+            ToolChoice = request.ToolChoice == ToolChoice.Required && tools is { Count: > 0 } ? "required" : null,
             Options = new OllamaOptions
             {
                 Temperature = request.Temperature.HasValue ? (double)request.Temperature.Value : null,
@@ -363,6 +366,7 @@ public sealed class OllamaModelGateway : IModelGateway
         [JsonPropertyName("model")] public string Model { get; set; }
         [JsonPropertyName("messages")] public List<OllamaMessage> Messages { get; set; }
         [JsonPropertyName("tools")] public List<OllamaTool> Tools { get; set; }
+        [JsonPropertyName("tool_choice")] public string ToolChoice { get; set; }
         [JsonPropertyName("stream")] public bool Stream { get; set; }
         [JsonPropertyName("options")] public OllamaOptions Options { get; set; }
     }

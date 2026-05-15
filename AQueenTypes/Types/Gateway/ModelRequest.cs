@@ -16,4 +16,5 @@ public sealed record ModelRequest(
     int MaxOutputTokens,
     decimal? Temperature,
     IReadOnlyList<string> StopSequences,
-    CacheStrategy CacheStrategy);
+    CacheStrategy CacheStrategy,
+    ToolChoice ToolChoice = ToolChoice.Auto);

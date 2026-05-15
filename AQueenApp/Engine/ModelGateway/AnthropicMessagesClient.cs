@@ -15,6 +15,8 @@ using SdkRoleType = Anthropic.SDK.Messaging.RoleType;
 using SdkSystemMessage = Anthropic.SDK.Messaging.SystemMessage;
 using SdkTextContent = Anthropic.SDK.Messaging.TextContent;
 using SdkTool = Anthropic.SDK.Common.Tool;
+using SdkToolChoice = Anthropic.SDK.Messaging.ToolChoice;
+using SdkToolChoiceType = Anthropic.SDK.Messaging.ToolChoiceType;
 using SdkToolResultContent = Anthropic.SDK.Messaging.ToolResultContent;
 using SdkToolUseContent = Anthropic.SDK.Messaging.ToolUseContent;
 
@@ -54,6 +56,10 @@ internal sealed class AnthropicMessagesClient : IAnthropicMessagesClient
         if (request.Tools.Count > 0)
         {
             parameters.Tools = MapTools(request.Tools);
+            if (request.ToolChoice == ToolChoice.Required)
+            {
+                parameters.ToolChoice = new SdkToolChoice { Type = SdkToolChoiceType.Any };
+            }
         }
 
         var response = await client.Messages.GetClaudeMessageAsync(parameters, ct).ConfigureAwait(false);
