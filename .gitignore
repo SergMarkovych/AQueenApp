@@ -52,3 +52,5 @@ __pycache__/
 .venv/
 build/
 dist/
+# Ad-hoc CLI report output — `aqueen-eval summary ... -o last-report.md`
+aqueen-eval/last-report.md
