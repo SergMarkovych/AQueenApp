@@ -30,6 +30,7 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(text, contract.Goal);
 
             // Every allowed action shows up by wire name.
+            StringAssert.Contains(text, "list_files");
             StringAssert.Contains(text, "read_file");
             StringAssert.Contains(text, "edit_file");
             StringAssert.Contains(text, "run_tests");
@@ -75,6 +76,7 @@ namespace AQueen.Tests.Engine
             var runStore = new RunStore(runsRoot);
             var dispatcher = new ActionDispatcher(
             [
+                new ListFilesHandler(),
                 new ReadFileHandler(),
                 new EditFileHandler(),
                 new RunTestsHandler(),

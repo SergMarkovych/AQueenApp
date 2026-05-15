@@ -43,6 +43,7 @@ public static partial class ServicesExtensions
         }
 
         // Action Sandbox.
+        services.AddScoped<IActionHandler, ListFilesHandler>();
         services.AddScoped<IActionHandler, ReadFileHandler>();
         services.AddScoped<IActionHandler, EditFileHandler>();
         services.AddScoped<IActionHandler, RunTestsHandler>();

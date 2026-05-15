@@ -39,6 +39,9 @@ public sealed class IdeAnt : IExecutionAnt
         + "with a bounded set of tools. Your goal: make the project's failing tests pass by "
         + "editing source files.\n"
         + "General rules:\n"
+        + "- Start with list_files to discover the actual file structure of the working directory. "
+        + "Do NOT guess paths from typical project conventions — the real layout often differs. "
+        + "Drill into subdirectories with list_files before reading or editing files.\n"
         + "- All file paths in tool inputs MUST be RELATIVE to the working directory. "
         + "Use 'src/Foo.cs', NOT an absolute path like 'D:/...' or '/home/...'. "
         + "Absolute or rooted paths are rejected by the sandbox.\n"
@@ -310,6 +313,11 @@ public sealed class IdeAnt : IExecutionAnt
 
     private static string ToolDescription(ActionKind kind) => kind switch
     {
+        ActionKind.ListFiles => "List the entries (files + subdirectories) of a directory inside the working dir. "
+            + "Use this FIRST to discover the actual file layout — do NOT guess paths from a typical project template. "
+            + "Input: { path } (optional; omit or pass \".\" for the working dir root). "
+            + "Output: { path, entries: [{name, kind: \"file\"|\"dir\"}], truncated }. "
+            + "Standard build/cache directories (bin, obj, .git, etc.) are filtered out.",
         ActionKind.ReadFile => "Read a source file's full contents. Input: { path }.",
         ActionKind.EditFile => "Replace a source file's whole content. Input: { path, oldContent, newContent }. "
             + "oldContent must equal the file's exact current content.",
@@ -319,6 +327,7 @@ public sealed class IdeAnt : IExecutionAnt
 
     private static string WireName(ActionKind kind) => kind switch
     {
+        ActionKind.ListFiles => "list_files",
         ActionKind.ReadFile => "read_file",
         ActionKind.EditFile => "edit_file",
         ActionKind.RunTests => "run_tests",
@@ -327,6 +336,7 @@ public sealed class IdeAnt : IExecutionAnt
 
     private static ActionKind FromWireName(string name) => name switch
     {
+        "list_files" => ActionKind.ListFiles,
         "read_file" => ActionKind.ReadFile,
         "edit_file" => ActionKind.EditFile,
         "run_tests" => ActionKind.RunTests,

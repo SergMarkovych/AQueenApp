@@ -173,6 +173,7 @@ public sealed class ActionDispatcher : IActionDispatcher
 
     private static string ActionKindWireName(ActionKind kind) => kind switch
     {
+        ActionKind.ListFiles => "list_files",
         ActionKind.ReadFile  => "read_file",
         ActionKind.EditFile  => "edit_file",
         ActionKind.RunTests  => "run_tests",

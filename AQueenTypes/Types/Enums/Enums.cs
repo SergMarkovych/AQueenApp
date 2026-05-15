@@ -22,6 +22,7 @@ public enum ActionKind
     ReadFile,
     EditFile,
     RunTests,
+    ListFiles,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<AutonomyLevel>))]

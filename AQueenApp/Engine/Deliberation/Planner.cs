@@ -79,6 +79,7 @@ public sealed class Planner
             ],
             AllowedActions:
             [
+                new ActionDescriptor(ActionKind.ListFiles, ListFilesSchema(), [new PathGlobBound("**")]),
                 new ActionDescriptor(ActionKind.ReadFile, ReadFileSchema(), [new PathGlobBound("**")]),
                 new ActionDescriptor(ActionKind.EditFile, EditFileSchema(), [new PathGlobBound("src/**")]),
                 new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")]),
@@ -102,6 +103,9 @@ public sealed class Planner
     }
 
     private static JsonElement Parse(string json) => JsonDocument.Parse(json).RootElement;
+
+    private static JsonElement ListFilesSchema() => Parse(
+        """{"type":"object","properties":{"path":{"type":"string"}}}""");
 
     private static JsonElement ReadFileSchema() => Parse(
         """{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}""");

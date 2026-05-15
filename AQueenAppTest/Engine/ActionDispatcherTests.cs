@@ -27,10 +27,44 @@ namespace AQueen.Tests.Engine
 
             _sut = new ActionDispatcher(
             [
+                new ListFilesHandler(),
                 new ReadFileHandler(),
                 new EditFileHandler(),
                 new RunTestsHandler(),
             ]);
+        }
+
+        // Regression guard: every ActionKind must have a wire-name mapping in
+        // ActionDispatcher.MatchesForbidden. The forbidden-action check runs on
+        // every action, so a missing entry surfaces as an
+        // ArgumentOutOfRangeException at dispatch time, not at startup. The
+        // live run on 2026-05-15 hit exactly this when ListFiles was added but
+        // the switch wasn't updated.
+        [TestMethod]
+        public async Task EveryActionKind_DispatchesWithoutWireNameLookupCrash()
+        {
+            var contract = ContractFactory.IdeContract(_workingDir);
+            foreach (var kind in Enum.GetValues<ActionKind>())
+            {
+                if (!contract.AllowedActions.Any(a => a.Kind == kind))
+                {
+                    continue;
+                }
+
+                // Build minimal valid input per kind so the schema check passes.
+                var input = kind switch
+                {
+                    ActionKind.ListFiles => Json("""{"path":"."}"""),
+                    ActionKind.ReadFile  => Json("""{"path":"src/x.txt"}"""),
+                    ActionKind.EditFile  => Json("""{"path":"src/x.txt","oldContent":"original","newContent":"original"}"""),
+                    ActionKind.RunTests  => Json("""{}"""),
+                    _ => throw new InvalidOperationException($"test needs an input shape for {kind}."),
+                };
+
+                var action = new AgentAction(kind, input);
+                // Must not throw ArgumentOutOfRangeException during forbidden-action match.
+                _ = await _sut.DispatchAsync(action, contract, CancellationToken.None).ConfigureAwait(false);
+            }
         }
 
         [TestCleanup]

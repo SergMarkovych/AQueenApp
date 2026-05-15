@@ -61,6 +61,7 @@ namespace AQueen.Tests.Engine
             var planner = new Planner();
             var dispatcher = new ActionDispatcher(
             [
+                new ListFilesHandler(),
                 new ReadFileHandler(),
                 new EditFileHandler(),
                 new RunTestsHandler(),

@@ -13,6 +13,7 @@ namespace AQueen.Tests.Types
         private static string Json<T>(T value) => JsonSerializer.Serialize(value, AQueenJson.Options);
 
         [TestMethod]
+        [DataRow(ActionKind.ListFiles, "\"list_files\"")]
         [DataRow(ActionKind.ReadFile, "\"read_file\"")]
         [DataRow(ActionKind.EditFile, "\"edit_file\"")]
         [DataRow(ActionKind.RunTests, "\"run_tests\"")]
