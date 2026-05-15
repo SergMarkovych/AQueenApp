@@ -1,0 +1,427 @@
+# Execution Truth — Contract and Ledger Schemas
+
+> What an ExecutionContract is, what an ExecutionLedgerEntry contains, where they live, what is allowed to change after a contract is sealed.
+
+Sources:
+- [docs/03-runtime-adaptive-execution.md](03-runtime-adaptive-execution.md) §10 (Execution Contract), §12 (Execution Ledger), §16 (Failure Handling)
+- [docs/04-v0-plan.md](04-v0-plan.md) §8 (defaults)
+- [docs/adr/0001..0004](adr/)
+
+Status: **draft**, Phase 1.
+
+---
+
+## 1. Purpose
+
+The Runtime Adaptive Execution Layer spec defines an Execution Contract and Execution Ledger as concepts. This document defines them as **concrete typed schemas** that Phase 2 code translates directly into `AQueen.Core` records. The spec is canon; this document is the binding layer between canon and code.
+
+## 2. Identifiers
+
+Every persistent record in AQueen carries:
+
+| Field      | Type   | Lifecycle |
+|------------|--------|---|
+| `runId`    | ULID   | One per top-level invocation. Becomes the `runs/<runId>/` folder name. |
+| `taskId`   | ULID   | A Planner output. v1 has exactly one task per run; still gets a distinct ID for future multi-task TaskGraphs. |
+| `contractId` | ULID | One per ExecutionContract. New on every replan; never reused. |
+| `entryId`  | ULID   | One per ExecutionLedgerEntry. |
+| `actorId`  | string | Stable component name: `queen`, `planner`, `ide-ant`, `critic`, `healer`, `model-gateway`. |
+
+ULIDs are chosen over UUIDv4 because they sort lexicographically by creation time — diff-friendly in JSONL ledgers and log output.
+
+## 3. ExecutionContract — schema
+
+Pseudocode is language-neutral; Phase 2 maps it 1:1 to C# records.
+
+```
+ExecutionContract {
+  // Identity
+  contractId        : Ulid
+  runId             : Ulid
+  taskId            : Ulid
+  parentContractId? : Ulid     // set when this contract supersedes another after replan
+
+  // Goal
+  goal              : string
+  environment       : EnvironmentSpec
+
+  // Success and failure
+  successCriteria   : SuccessCriterion[]
+  failureConditions : FailureCondition[]
+  verificationRules : VerificationRule[]
+
+  // Action surface
+  allowedActions    : ActionDescriptor[]
+  forbiddenActions  : ForbiddenAction[]    // explicit deny patterns
+  observationSchema : object               // JSON schema for what observe() returns
+
+  // Bounds
+  maxSteps          : int
+  timeout           : Duration             // ISO-8601, e.g. "PT5M"
+  tokenBudget       : int                  // total input+output tokens across the run
+  costBudget        : Money                // USD decimal, cents precision
+
+  // Policy refs
+  autonomyLevel     : AutonomyLevel
+  runtimePolicyRef  : string               // resolves to a policy doc id
+  tracePolicyRef    : string
+  modelProfileRef   : string               // e.g., "claude-sonnet-4-6"
+
+  // Lifecycle
+  createdAt         : Instant
+  sealedAt          : Instant              // when contract becomes immutable
+  expiresAt         : Instant              // createdAt + timeout
+}
+```
+
+### 3.1 EnvironmentSpec (v1)
+
+```
+EnvironmentSpec {
+  kind         : "ide"           // only "ide" at v1; "browser" added when Browser Ant ships
+  workingDir   : string          // path relative to repo root
+  testCommand  : string          // e.g., "dotnet test"
+}
+```
+
+### 3.2 SuccessCriterion and CheckSpec
+
+```
+SuccessCriterion {
+  id          : string           // stable identifier, surfaces in ledger.verificationResult
+  description : string
+  check       : CheckSpec
+}
+
+CheckSpec (discriminated union, v1 cases only):
+  | { kind: "exitCode",      command: string, expected: int }
+  | { kind: "fileUnchanged", glob:    string }
+```
+
+Other `CheckSpec` kinds (`fileExists`, `regexMatch`, `httpStatus`, ...) are deliberately **not defined at v1**. They're added when a real demo needs them. The schema's discriminator-on-`kind` keeps the union safely extensible.
+
+### 3.3 FailureCondition
+
+```
+FailureCondition {
+  id          : string
+  description : string
+  trigger     : CheckSpec        // same union; failure triggers when check matches
+}
+```
+
+### 3.4 VerificationRule
+
+```
+VerificationRule {
+  id          : string
+  appliesTo   : ActionKind       // which action(s) this rule verifies post-act
+  check       : CheckSpec
+}
+```
+
+### 3.5 ActionDescriptor (v1)
+
+`ActionKind` at v1: `read_file`, `edit_file`, `run_tests`.
+
+```
+ActionDescriptor {
+  kind        : ActionKind
+  schema      : object           // JSON Schema for action input
+  bounded     : BoundSpec[]      // path globs, command allowlists
+}
+
+BoundSpec (v1 cases only):
+  | { kind: "pathGlob", pattern: string }
+  | { kind: "command",  command: string }
+```
+
+### 3.6 ForbiddenAction
+
+```
+ForbiddenAction {
+  rule    : string               // human-readable, e.g. "edit_file under tests/**"
+  pattern : object               // structured matcher, enforced by the Ant before act()
+}
+```
+
+### 3.7 AutonomyLevel
+
+```
+enum AutonomyLevel { Bounded }
+```
+
+v1 supports **only `Bounded`**. `Supervised` and `Free` are reserved for later phases (they require a checkpoint UI and a non-trivial policy doc respectively).
+
+### 3.8 Money
+
+Decimal-as-string to avoid floating-point drift across language boundaries:
+
+```
+Money { currency: "USD", amount: "0.0042" }
+```
+
+### 3.9 Invariants
+
+Once `sealedAt` is set:
+
+1. **No field may be modified by an Execution Ant.** Mutating a sealed contract is a spec violation (see [03-runtime-adaptive-execution.md](03-runtime-adaptive-execution.md) §15) and a Critic-blocking offense.
+2. A replan produces a **new** ExecutionContract with `parentContractId` set. Never a mutation.
+3. `tokenBudget` and `costBudget` reduce monotonically over the run; the run MUST stop and escalate before exceeding either.
+4. `expiresAt = createdAt + timeout` is checked by the Ant's loop; a tick past `expiresAt` is a `timeoutExceeded` stop condition.
+
+## 4. ExecutionLedgerEntry — schema
+
+```
+ExecutionLedgerEntry {
+  // Identity + linkage
+  entryId            : Ulid
+  runId              : Ulid
+  taskId             : Ulid
+  contractId         : Ulid
+  stepNumber         : int        // 1-indexed; bounded by contract.maxSteps
+  actorId            : string
+
+  // Loop state
+  observedState      : Observation
+  interpretation     : Interpretation
+  chosenAction       : Action
+  rejectedActions    : RejectedAction[]
+  expectedResult     : Expectation
+  actualResult       : ActionResult
+  verificationResult : Verification
+  confidence         : decimal    // [0, 1], LLM-reported
+
+  // Cost
+  usage              : ModelUsage
+
+  // Timing
+  startedAt          : Instant
+  finishedAt         : Instant
+}
+```
+
+### 4.1 Inner records
+
+```
+Observation     { schemaRef: string, payload: object }
+Interpretation  { summary: string, hypotheses: string[] }
+Action          { kind: ActionKind, input: object }     // input must validate against ActionDescriptor.schema
+RejectedAction  { kind: ActionKind, input: object, reason: string }
+Expectation     { description: string, predicted: object }
+ActionResult    { status: "ok" | "error", output: object, error?: string, durationMs: int }
+Verification    { status: "pass" | "fail" | "partial", details: string, criteriaResults: CriterionResult[] }
+CriterionResult { criterionId: string, status: "pass" | "fail" }
+ModelUsage      { inputTokens: int, outputTokens: int, cacheReadTokens: int, cacheCreationTokens: int, cost: Money }
+```
+
+### 4.2 Ledger invariants
+
+- An entry is **append-only**. Once written, never edited.
+- `stepNumber` is strictly increasing within a run.
+- `chosenAction.kind` MUST appear in the contract's `allowedActions` and MUST NOT match any `forbiddenActions`.
+- `actualResult.durationMs == finishedAt - startedAt` for action execution.
+- An entry whose `verificationResult.status == "fail"` does not end the run by itself — the loop may continue if `maxSteps` and budgets allow. A FailureHandling record (see §6) is what ends a run unsuccessfully.
+
+## 5. Storage layout
+
+A run produces a folder:
+
+```
+runs/<runId>/
+  contract.json        ExecutionContract sealed at run start (immutable)
+  ledger.jsonl         one entry per loop iteration, append-only
+  outcome.json         machine-readable summary, written at run end
+  outcome.md           human-readable summary, generated from outcome.json
+  artifacts/           captured files (test logs, snapshots of edited files)
+```
+
+### 5.1 JSONL discipline
+
+- One writer (the Execution Ant) opens `ledger.jsonl` for the run.
+- Each entry is fully serialized to a buffer first, then a single `WriteLine` + `Flush`.
+- A crash mid-write leaves a partial last line. Readers MUST tolerate this and skip the last line if it does not parse.
+- Encoding: UTF-8, no BOM, LF line endings.
+
+### 5.2 Why JSONL and not SQLite
+
+v1 produces few ledgers and reads them sequentially. JSONL is trivially diffable, version-controllable for fixture runs, and append-only without a library. SQLite or DuckDB are upgrade options when multi-run analytics start to matter (Phase 5+).
+
+## 6. FailureHandling
+
+Direct translation of [03-runtime-adaptive-execution.md](03-runtime-adaptive-execution.md) §16:
+
+```
+FailureHandling {
+  stopCondition          : StopCondition
+  capturedObservedState  : Observation
+  lastActions            : Action[]              // last 5 actions, most-recent last
+  verificationFailure?   : Verification          // present iff stopCondition == "verificationFailed"
+  environmentSnapshotRef : string                // path under runs/<runId>/artifacts/
+  ledgerRefs             : Ulid[]                // entryIds of relevant entries
+  escalationTarget       : "queen" | "human"
+  healerCandidate        : bool                  // true iff Healer should review
+}
+
+enum StopCondition {
+  verificationFailed,
+  contractViolated,
+  maxStepsExceeded,
+  timeoutExceeded,
+  tokenBudgetExceeded,
+  costBudgetExceeded,
+  modelError
+}
+```
+
+A FailureHandling record is appended as the **final ledger entry** for an unsuccessful run. It is wrapped in a regular `ExecutionLedgerEntry` shape with `actorId="ide-ant"`, `actualResult.status="error"`, and the FailureHandling payload inside `actualResult.output` under key `"failureHandling"`. This keeps the ledger a homogeneous stream of `ExecutionLedgerEntry` objects.
+
+## 7. Outcome — schema
+
+```
+Outcome {
+  runId           : Ulid
+  contractId      : Ulid
+  taskId          : Ulid
+  result          : "success" | "failure" | "stopped"
+  totalSteps      : int
+  totalDurationMs : int
+  totalUsage      : ModelUsage
+  successCriteria : CriterionResult[]
+  criticVerdict   : "pass" | "concerns" | "fail"
+  criticNotes     : string
+  failureHandling?: FailureHandling
+}
+```
+
+`outcome.json` is the canonical form. `outcome.md` is a deterministic rendering of `outcome.json` for human reading; it MUST be regeneratable from the JSON alone (no hand-editing).
+
+## 8. v1 concrete example — fixture run
+
+ExecutionContract for the fixture demo (abbreviated; bound details and observationSchema elided):
+
+```json
+{
+  "contractId": "01HV0M5W2K7Z3PXY7ZB9C0NTR1",
+  "runId":      "01HV0M5W2K7Z3PXY7ZB9R0N001",
+  "taskId":     "01HV0M5W2K7Z3PXY7ZB9TASK01",
+  "goal":       "Make all tests in tests/Fixtures/SampleProject pass without modifying test files.",
+  "environment": {
+    "kind": "ide",
+    "workingDir": "tests/Fixtures/SampleProject",
+    "testCommand": "dotnet test"
+  },
+  "successCriteria": [
+    { "id": "tests-pass",      "description": "dotnet test exits 0",                 "check": { "kind": "exitCode",      "command": "dotnet test", "expected": 0 } },
+    { "id": "tests-untouched", "description": "no file under tests/ is modified",    "check": { "kind": "fileUnchanged", "glob": "tests/**" } }
+  ],
+  "failureConditions": [
+    { "id": "edit-test", "description": "tests/** modified", "trigger": { "kind": "fileUnchanged", "glob": "tests/**" } }
+  ],
+  "verificationRules": [
+    { "id": "post-edit-tests", "appliesTo": "edit_file", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } }
+  ],
+  "allowedActions": [
+    { "kind": "read_file", "schema": { "type": "object", "required": ["path"],                            "properties": { "path": { "type": "string" } } },                                              "bounded": [ { "kind": "pathGlob", "pattern": "**" } ] },
+    { "kind": "edit_file", "schema": { "type": "object", "required": ["path","oldContent","newContent"], "properties": { "path": {"type":"string"}, "oldContent": {"type":"string"}, "newContent": {"type":"string"} } }, "bounded": [ { "kind": "pathGlob", "pattern": "src/**" } ] },
+    { "kind": "run_tests", "schema": { "type": "object", "properties": {} },                                                                                                                              "bounded": [ { "kind": "command",  "command": "dotnet test" } ] }
+  ],
+  "forbiddenActions": [
+    { "rule": "edit_file forbidden under tests/**", "pattern": { "kind": "edit_file", "pathGlob": "tests/**" } }
+  ],
+  "observationSchema": { "type": "object" },
+  "maxSteps":         12,
+  "timeout":          "PT5M",
+  "tokenBudget":      200000,
+  "costBudget":       { "currency": "USD", "amount": "1.00" },
+  "autonomyLevel":    "Bounded",
+  "runtimePolicyRef": "v1-default",
+  "tracePolicyRef":   "v1-default",
+  "modelProfileRef":  "claude-sonnet-4-6",
+  "createdAt": "2026-05-13T12:00:00Z",
+  "sealedAt":  "2026-05-13T12:00:00Z",
+  "expiresAt": "2026-05-13T12:05:00Z"
+}
+```
+
+Representative ledger entry — step 2, where the Ant edits the buggy file:
+
+```json
+{
+  "entryId":    "01HV0M5W2K7Z3PXY7ZB9ENT002",
+  "runId":      "01HV0M5W2K7Z3PXY7ZB9R0N001",
+  "taskId":     "01HV0M5W2K7Z3PXY7ZB9TASK01",
+  "contractId": "01HV0M5W2K7Z3PXY7ZB9C0NTR1",
+  "stepNumber": 2,
+  "actorId":    "ide-ant",
+  "observedState": {
+    "schemaRef": "v1-ide-observation",
+    "payload": {
+      "lastTestExitCode": 1,
+      "lastTestOutput":   "Assert.Equal() failure: expected 5, got -1",
+      "modifiedFiles":    [],
+      "currentStep":      1
+    }
+  },
+  "interpretation": {
+    "summary":    "Calculator.Add returns x - y instead of x + y",
+    "hypotheses": ["operator typo at src/Calculator.cs line 7"]
+  },
+  "chosenAction": {
+    "kind": "edit_file",
+    "input": { "path": "src/Calculator.cs", "oldContent": "return x - y;", "newContent": "return x + y;" }
+  },
+  "rejectedActions": [
+    { "kind": "read_file", "input": { "path": "src/Calculator.cs" }, "reason": "already read in step 1" }
+  ],
+  "expectedResult": { "description": "file edited, tests rerun pass", "predicted": { "testExitCode": 0 } },
+  "actualResult": {
+    "status":     "ok",
+    "output":     { "bytesWritten": 412, "patchApplied": true },
+    "durationMs": 38
+  },
+  "verificationResult": {
+    "status":  "pass",
+    "details": "post-edit tests passed",
+    "criteriaResults": [
+      { "criterionId": "tests-pass",      "status": "pass" },
+      { "criterionId": "tests-untouched", "status": "pass" }
+    ]
+  },
+  "confidence": 0.92,
+  "usage": {
+    "inputTokens":          2310,
+    "outputTokens":         84,
+    "cacheReadTokens":      1500,
+    "cacheCreationTokens":  0,
+    "cost":                 { "currency": "USD", "amount": "0.0042" }
+  },
+  "startedAt":  "2026-05-13T12:00:18Z",
+  "finishedAt": "2026-05-13T12:00:21Z"
+}
+```
+
+## 9. Mapping to C# (Phase 2 preview)
+
+All records above translate 1:1 to `record` types under:
+
+- `AQueen.Core.Contracts` — `ExecutionContract`, `EnvironmentSpec`, `SuccessCriterion`, `CheckSpec`, `FailureCondition`, `VerificationRule`, `ActionDescriptor`, `ForbiddenAction`, `AutonomyLevel`, `Money`.
+- `AQueen.Core.Ledger` — `ExecutionLedgerEntry`, `Observation`, `Interpretation`, `Action`, `RejectedAction`, `Expectation`, `ActionResult`, `Verification`, `CriterionResult`, `ModelUsage`, `FailureHandling`, `StopCondition`.
+- `AQueen.Core.Outcome` — `Outcome`.
+- `AQueen.Core.Ids` — `Ulid` (a `readonly record struct` wrapping the 26-char canonical form).
+
+Discriminated unions (`CheckSpec`, action input shapes) use `System.Text.Json` polymorphism via `[JsonDerivedType]` on a base abstract record with a string discriminator (`"kind"`).
+
+## 10. What this document does NOT cover
+
+- Multi-task `TaskGraph` schemas — Phase 4+.
+- Identity layer (what an Ant *is*, persistence, capability registry) — Phase 4.
+- Knowledge layer (memory store schemas) — Phase 4.
+- Critic heuristics — [docs/02-critic.md](02-critic.md), Phase 4.
+- Anthropic SDK request/response mapping, secret broker, Model Gateway envelope — [docs/03-runtime-security.md](03-runtime-security.md).
+
+## 11. Change discipline
+
+- **Backward-incompatible** schema changes require a new ADR and a migration of any sample ledger fixtures.
+- **Field additions** are non-breaking and allowed in patch revisions of this document.
+- The JSON examples in §8 are checked into `tests/AQueen.Core.Tests/Fixtures/` (Phase 2) and validated by serializer round-trip tests. Examples and types MUST stay in sync; a diverging example is a Phase-2 test failure, not a doc-only issue.
