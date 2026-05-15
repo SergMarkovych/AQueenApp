@@ -12,12 +12,11 @@ namespace AQueenApp
 
             using (var scope = host.Services.CreateScope())
             {
-                var services = scope.ServiceProvider;
-                var context = services.GetService<AQueenContext>();
-
-                // Uncomment once ConnectionStrings:Default is set and the first migration exists.
-                // Left commented so the freshly scaffolded app boots without a real SQL connection.
-                // context.Database.Migrate();
+                // Apply the run-index migration on startup. SQLite + a real
+                // migration means this also creates the database file on first run.
+                var factory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<AQueenContext>>();
+                using var context = factory.CreateDbContext();
+                context.Database.Migrate();
             }
 
             host.Run();

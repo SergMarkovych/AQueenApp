@@ -9,8 +9,10 @@ public static partial class ServicesExtensions
     // background execution queue, and the hosted service that drains it.
     public static void AddRunInfrastructure(this IServiceCollection services)
     {
-        // In-memory at v1 — Phase E swaps in an EF-backed IRunIndex.
-        services.AddSingleton<IRunIndex, InMemoryRunIndex>();
+        // EF-backed run index. Singleton — EfRunIndex resolves short-lived
+        // contexts per operation via IDbContextFactory, so there is no captive
+        // scoped dependency. InMemoryRunIndex remains for tests.
+        services.AddSingleton<IRunIndex, EfRunIndex>();
         services.AddSingleton<RunQueue>();
         services.AddHostedService<RunExecutionService>();
     }

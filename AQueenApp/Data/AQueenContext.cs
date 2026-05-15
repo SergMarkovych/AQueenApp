@@ -1,19 +1,33 @@
+using AQueen.App.Data.Runs;
 using Microsoft.EntityFrameworkCore;
 
 namespace AQueen.App.Data
 {
-    // EF Core context for the AQueen run index. Empty at Phase D — the HTTP
-    // surface uses an in-memory IRunIndex. Phase E adds the Run entity + DbSet
-    // and swaps the in-memory index for an EF-backed one.
+    // EF Core context for the AQueen run index. Holds the queryable Run table;
+    // the ExecutionLedger and model-call audit stay on disk as JSONL (the
+    // hybrid-persistence decision — EF for the index, JSONL for the trail).
     public class AQueenContext : DbContext
     {
         public AQueenContext(DbContextOptions<AQueenContext> options) : base(options)
         {
         }
 
+        public DbSet<RunEntity> Runs { get; set; }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            modelBuilder.HasDefaultSchema("aqueen");
+            // No HasDefaultSchema — the SQLite provider does not support schemas.
+            modelBuilder.Entity<RunEntity>(entity =>
+            {
+                entity.ToTable("Run");
+                entity.HasKey(x => x.RunId);
+                entity.Property(x => x.RunId).HasMaxLength(26);
+                entity.Property(x => x.Goal).HasMaxLength(2000);
+                entity.Property(x => x.WorkingDir).HasMaxLength(1000);
+                entity.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
+                entity.HasIndex(x => x.Status);
+                entity.HasIndex(x => x.CreatedAt);
+            });
         }
     }
 }
