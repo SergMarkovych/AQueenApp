@@ -1,0 +1,42 @@
+using AQueen.Messages;
+using AQueen.Types;
+
+namespace AQueen.App.Data.Runs
+{
+    // Mutable in-flight state of a single run. Outcome / Error are populated
+    // when the run reaches a terminal state.
+    public sealed class RunRecord
+    {
+        public required string RunId { get; init; }
+
+        public required string Goal { get; init; }
+
+        public required string WorkingDir { get; init; }
+
+        public required DateTimeOffset CreatedAt { get; init; }
+
+        public RunStatus Status { get; set; }
+
+        public Outcome Outcome { get; set; }
+
+        public string Error { get; set; }
+    }
+
+    // The run index: a queryable record of every run and its status. Phase D
+    // ships an in-memory implementation; Phase E swaps it for an EF-backed one
+    // (the hybrid-persistence decision — EF for the index, JSONL for ledgers).
+    public interface IRunIndex
+    {
+        // Creates a new run record (status Pending) with a freshly generated id.
+        RunRecord Register(string goal, string workingDir);
+
+        // Returns the record, or null if no run has that id.
+        RunRecord Get(string runId);
+
+        void MarkRunning(string runId);
+
+        void Complete(string runId, Outcome outcome);
+
+        void Fail(string runId, string error);
+    }
+}

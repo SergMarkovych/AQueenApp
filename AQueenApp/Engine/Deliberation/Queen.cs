@@ -33,12 +33,12 @@ public sealed class Queen
         _runStore = runStore;
     }
 
-    public async Task<Outcome> RunAsync(string goal, string workingDir, CancellationToken ct)
+    // The runId is supplied by the caller (the HTTP layer registers a run and
+    // returns its id before execution begins, so 202 responses carry the id).
+    public async Task<Outcome> RunAsync(Ulid runId, string goal, string workingDir, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
-
-        var runId = Ulid.New();
 
         // Deliberation: produce and seal the contract.
         var contract = _planner.Plan(goal, workingDir, runId);

@@ -71,7 +71,8 @@ namespace AQueen.Tests.Engine
             var queen = new Queen(planner, critic, healer, ant, runStore);
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
-            var outcome = await queen.RunAsync(goal, _fixtureDir, CancellationToken.None).ConfigureAwait(false);
+            var runId = Ulid.New();
+            var outcome = await queen.RunAsync(runId, goal, _fixtureDir, CancellationToken.None).ConfigureAwait(false);
 
             // The loop drove the fix.
             Assert.AreEqual(OutcomeResult.Success, outcome.Result,

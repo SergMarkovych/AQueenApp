@@ -1,22 +1,19 @@
-using AQueen.App.Types;
 using Microsoft.EntityFrameworkCore;
 
 namespace AQueen.App.Data
 {
+    // EF Core context for the AQueen run index. Empty at Phase D — the HTTP
+    // surface uses an in-memory IRunIndex. Phase E adds the Run entity + DbSet
+    // and swaps the in-memory index for an EF-backed one.
     public class AQueenContext : DbContext
     {
         public AQueenContext(DbContextOptions<AQueenContext> options) : base(options)
         {
         }
 
-        public DbSet<Sample> Sample { get; set; }
-
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             modelBuilder.HasDefaultSchema("aqueen");
-
-            modelBuilder.Entity<Sample>().ToTable("Sample").HasKey(x => x.Id);
-            modelBuilder.Entity<Sample>().HasIndex(x => x.Code).IsUnique();
         }
     }
 }

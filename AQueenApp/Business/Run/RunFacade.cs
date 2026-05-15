@@ -1,0 +1,109 @@
+using System.Text.Json;
+using AQueen.App.BackgroundTasks;
+using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Persistence;
+using AQueen.Dto;
+using AQueen.Messages;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
+using Microsoft.Extensions.Logging;
+
+namespace AQueen.App.Business.Run
+{
+    public class RunFacade(
+        IRunIndex runIndex,
+        RunQueue runQueue,
+        RunStore runStore,
+        ILogger<RunFacade> logger) : IRunFacade
+    {
+        public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request)
+        {
+            if (request is null
+                || string.IsNullOrWhiteSpace(request.Goal)
+                || string.IsNullOrWhiteSpace(request.WorkingDir))
+            {
+                return Result<RunAcceptedMessage>.Fail("ERRRUN001", "goal and workingDir are required.");
+            }
+
+            if (!Directory.Exists(request.WorkingDir))
+            {
+                return Result<RunAcceptedMessage>.Fail(
+                    "ERRRUN002", $"workingDir does not exist: {request.WorkingDir}");
+            }
+
+            var record = runIndex.Register(request.Goal, request.WorkingDir);
+            await runQueue.EnqueueAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
+            logger.LogInformation("Run {RunId} registered and enqueued.", record.RunId);
+
+            return Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
+            {
+                RunId = record.RunId,
+                Status = record.Status,
+            });
+        }
+
+        public Task<Result<RunMessage>> GetRunAsync(string runId)
+        {
+            var record = runIndex.Get(runId);
+            if (record is null)
+            {
+                return Task.FromResult(Result<RunMessage>.Fail("ERRRUN404", $"run not found: {runId}"));
+            }
+
+            return Task.FromResult(Result<RunMessage>.Ok(new RunMessage
+            {
+                RunId = record.RunId,
+                Status = record.Status,
+                Goal = record.Goal,
+                WorkingDir = record.WorkingDir,
+                CreatedAt = record.CreatedAt,
+                Outcome = record.Outcome,
+                Error = record.Error,
+            }));
+        }
+
+        public async Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
+        {
+            var record = runIndex.Get(runId);
+            if (record is null)
+            {
+                return Result<IReadOnlyList<ExecutionLedgerEntry>>.Fail(
+                    "ERRRUN404", $"run not found: {runId}");
+            }
+
+            var ledgerPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "ledger.jsonl");
+            if (!File.Exists(ledgerPath))
+            {
+                // No ledger yet (run still Pending, or it stopped before any step).
+                return Result<IReadOnlyList<ExecutionLedgerEntry>>.Ok([]);
+            }
+
+            var entries = new List<ExecutionLedgerEntry>();
+            var lines = await File.ReadAllLinesAsync(ledgerPath).ConfigureAwait(false);
+            foreach (var line in lines)
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var entry = JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueenJson.Options);
+                    if (entry is not null)
+                    {
+                        entries.Add(entry);
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Partial-line tolerance per docs/03-execution-truth.md §5.1:
+                    // a crash mid-write leaves a partial last line — skip it.
+                }
+            }
+
+            return Result<IReadOnlyList<ExecutionLedgerEntry>>.Ok(entries);
+        }
+    }
+}

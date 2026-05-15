@@ -1,0 +1,73 @@
+using System.Collections.Concurrent;
+using AQueen.Messages;
+using AQueen.Types;
+using AQueen.Types.Enums;
+using AQueen.Types.Ids;
+
+namespace AQueen.App.Data.Runs
+{
+    // In-memory run index. Thread-safe (the background runner and HTTP requests
+    // touch it concurrently). Run records do not survive a process restart at
+    // v1 — Phase E's EF-backed index makes them durable.
+    public sealed class InMemoryRunIndex : IRunIndex
+    {
+        private readonly ConcurrentDictionary<string, RunRecord> _runs = new(StringComparer.Ordinal);
+        private readonly TimeProvider _clock;
+
+        public InMemoryRunIndex(TimeProvider clock)
+        {
+            ArgumentNullException.ThrowIfNull(clock);
+            _clock = clock;
+        }
+
+        public RunRecord Register(string goal, string workingDir)
+        {
+            var record = new RunRecord
+            {
+                RunId = Ulid.New().Value,
+                Goal = goal,
+                WorkingDir = workingDir,
+                CreatedAt = _clock.GetUtcNow(),
+                Status = RunStatus.Pending,
+            };
+            _runs[record.RunId] = record;
+            return record;
+        }
+
+        public RunRecord Get(string runId)
+            => _runs.TryGetValue(runId, out var record) ? record : null;
+
+        public void MarkRunning(string runId)
+        {
+            if (_runs.TryGetValue(runId, out var record))
+            {
+                record.Status = RunStatus.Running;
+            }
+        }
+
+        public void Complete(string runId, Outcome outcome)
+        {
+            ArgumentNullException.ThrowIfNull(outcome);
+            if (_runs.TryGetValue(runId, out var record))
+            {
+                record.Outcome = outcome;
+                record.Status = outcome.Result switch
+                {
+                    OutcomeResult.Success => RunStatus.Succeeded,
+                    OutcomeResult.Failure => RunStatus.Failed,
+                    OutcomeResult.Stopped => RunStatus.Stopped,
+                    _ => RunStatus.Failed,
+                };
+            }
+        }
+
+        public void Fail(string runId, string error)
+        {
+            if (_runs.TryGetValue(runId, out var record))
+            {
+                record.Error = error;
+                record.Status = RunStatus.Failed;
+            }
+        }
+    }
+}
