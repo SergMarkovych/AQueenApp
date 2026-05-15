@@ -19,6 +19,12 @@ namespace AQueen.App.Engine.Persistence;
 // model-calls.jsonl is written separately by JsonlAuditor.
 public sealed class RunStore
 {
+    // Encoding.UTF8 emits a BOM (EF BB BF) on the first write to a new file —
+    // System.Text.Json tolerates it on read but third-party JSONL tooling
+    // (python -m json.tool, jq -c on first line, etc.) chokes. Use a
+    // BOM-suppressing UTF-8 encoding for every write.
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private readonly string _runsRoot;
 
     public RunStore(string runsRoot)
@@ -35,7 +41,7 @@ public sealed class RunStore
         var dir = RunDirectory(contract.RunId);
         Directory.CreateDirectory(dir);
         var json = JsonSerializer.Serialize(contract, AQueenJson.Indented);
-        await File.WriteAllTextAsync(Path.Combine(dir, "contract.json"), json, Encoding.UTF8, ct)
+        await File.WriteAllTextAsync(Path.Combine(dir, "contract.json"), json, Utf8NoBom, ct)
             .ConfigureAwait(false);
     }
 
@@ -45,7 +51,7 @@ public sealed class RunStore
         var dir = RunDirectory(entry.RunId);
         Directory.CreateDirectory(dir);
         var line = JsonSerializer.Serialize(entry, AQueenJson.Options) + "\n";
-        await File.AppendAllTextAsync(Path.Combine(dir, "ledger.jsonl"), line, Encoding.UTF8, ct)
+        await File.AppendAllTextAsync(Path.Combine(dir, "ledger.jsonl"), line, Utf8NoBom, ct)
             .ConfigureAwait(false);
     }
 
@@ -56,11 +62,11 @@ public sealed class RunStore
         Directory.CreateDirectory(dir);
 
         var json = JsonSerializer.Serialize(outcome, AQueenJson.Indented);
-        await File.WriteAllTextAsync(Path.Combine(dir, "outcome.json"), json, Encoding.UTF8, ct)
+        await File.WriteAllTextAsync(Path.Combine(dir, "outcome.json"), json, Utf8NoBom, ct)
             .ConfigureAwait(false);
 
         var markdown = RenderMarkdown(outcome);
-        await File.WriteAllTextAsync(Path.Combine(dir, "outcome.md"), markdown, Encoding.UTF8, ct)
+        await File.WriteAllTextAsync(Path.Combine(dir, "outcome.md"), markdown, Utf8NoBom, ct)
             .ConfigureAwait(false);
     }
 
@@ -70,7 +76,7 @@ public sealed class RunStore
         var artifactsDir = Path.Combine(RunDirectory(runId), "artifacts");
         Directory.CreateDirectory(artifactsDir);
         var json = JsonSerializer.Serialize(failure, AQueenJson.Indented);
-        await File.WriteAllTextAsync(Path.Combine(artifactsDir, "failure.json"), json, Encoding.UTF8, ct)
+        await File.WriteAllTextAsync(Path.Combine(artifactsDir, "failure.json"), json, Utf8NoBom, ct)
             .ConfigureAwait(false);
     }
 
