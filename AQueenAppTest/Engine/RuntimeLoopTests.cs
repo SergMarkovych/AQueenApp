@@ -104,12 +104,19 @@ namespace AQueen.Tests.Engine
         }
 
         // Scripted model behavior: read Calculator.cs, then edit it with the
-        // operator fix, then stop. The critic request returns a pass verdict.
+        // operator fix, then stop. The critic request answers via the
+        // submit_verdict tool — matches the Critic's tool-call protocol.
         private static ModelResponse Respond(ModelRequest request)
         {
             if (string.Equals(request.CallerActorId, "critic", StringComparison.Ordinal))
             {
-                return TextResponse("""{"verdict":"pass","notes":"Operator typo fixed; tests green."}""");
+                var verdictInput = new JsonObject
+                {
+                    ["verdict"] = "pass",
+                    ["notes"] = "Operator typo fixed; tests green.",
+                };
+                return ToolUseResponse("call-verdict", "submit_verdict", verdictInput,
+                    "Goal met; tests pass; tests/ untouched.");
             }
 
             var priorToolCalls = request.Messages
