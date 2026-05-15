@@ -1,8 +1,13 @@
 # ADR 0001 — .NET 10 only at v1 (defer Python and React)
 
-- Status: **Accepted**
+- Status: **Accepted — superseded in part by [ADR-0005](0005-re-architect-as-web-service.md)**
 - Date: 2026-05-13
 - Deciders: Serg
+
+> **Superseded in part (2026-05-15):** the "local learning vehicle" framing in
+> this ADR no longer holds — AQueen was re-architected into a deployable web
+> service (ADR-0005). The .NET 10 target and the "Python and React deferred"
+> decision still stand; only the project-character framing changed.
 
 ## Context
 

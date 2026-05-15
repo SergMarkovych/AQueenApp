@@ -1,30 +1,78 @@
-# AQueenApp
+# AQueen
 
-ASP.NET Core (net10.0) Web API scaffolded from `.claude/templates/dotnet-backend-app/`.
+An autonomous agent runtime — an implementation of the **Ant Queen** architecture,
+exposed as an ASP.NET Core (net10.0) web service.
+
+AQueen runs a bounded **observe → decide → act → verify** loop: given a goal and
+a working directory, an Execution Ant inspects the environment, decides the next
+action under an explicit **ExecutionContract**, acts through a sandboxed tool
+surface, verifies the result, and records every step in an append-only
+**ExecutionLedger**. The v1 demo: point it at a project with a failing test, and
+it fixes the test.
+
+> The thesis being validated: *autonomy is bounded local decisions during
+> execution under a contract — not retry-on-failure orchestration.* See
+> [docs/00-MASTER.md](docs/00-MASTER.md).
+
+## The run API
+
+The run API is asynchronous — agent runs take minutes (LLM calls + `dotnet test`
+subprocesses), so `POST` returns immediately and you poll for the outcome.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/runs` | Submit `{ goal, workingDir }` → `202 Accepted` + `{ runId, status }`. |
+| `GET /api/runs/{runId}` | Run status; the full `Outcome` once terminal. |
+| `GET /api/runs/{runId}/ledger` | The run's ExecutionLedger entries. |
+| `GET /health` | Liveness. |
+
+Each run writes a tree to `runs/<runId>/`: `contract.json`, append-only
+`ledger.jsonl`, `outcome.json` + `outcome.md`, `model-calls.jsonl`, `artifacts/`.
 
 ## Projects
 
-- **AQueenApp** — Web API (controllers, facades, repositories, DbContext)
-- **AQueenAppTest** — MSTest tests (no mocking; real DI)
-- **AQueenTypes** (assembly `AQueenMessages`) — shared DTOs / Messages / Enums / Configurations
-- **AQueenHelper** — typed HTTP client consumed by other apps
-- **AQueenNuGet** — packages Helper + Types as a NuGet (`AQueen`)
-- **AQueenTester** — console app for manual smoke tests of the Helper
+- **AQueenApp** — the Web API. `Controllers/` + `Business/` (the `RunFacade`),
+  `Data/` (the EF run index), `BackgroundTasks/` (the run executor), and
+  `Engine/` — the agent engine: Model Gateway, Action Sandbox, Execution Ants,
+  and the Deliberation / Repair roles.
+- **AQueenTypes** (assembly `AQueenMessages`) — the typed records: contracts,
+  ledger, gateway DTOs (`AQueen.Types.*`), and the run API messages.
+- **AQueenAppTest** — MSTest; real DI, real subprocesses, the LLM faked.
+- **AQueenHelper** — a typed `RunHelper` HTTP client for the run API.
+- **AQueenNuGet** / **AQueenTester** — packaging and a manual smoke harness.
+- **DevOps/** — Bicep + Azure-DevOps pipeline placeholders.
 
 ## Getting started
 
-1. Fill in `AQueenApp/appsettings.Development.json` (connection strings, secrets).
-2. Add your first migration: `dotnet ef migrations add Initial --project AQueenApp`.
-3. Uncomment the `context.Database.Migrate();` block in `AQueenApp/Program.cs` so the app auto-migrates on startup. (It ships commented out so the freshly scaffolded app boots without a real connection string.)
-4. Apply: `dotnet ef database update --project AQueenApp` (or just run the app once the migrate block is uncommented).
-5. Run: `dotnet run --project AQueenApp`.
+1. Set `ANTHROPIC_API_KEY` in the environment — the Model Gateway loads it on
+   first use; nothing else can read it.
+2. `dotnet run --project AQueenApp` — the startup migration creates the SQLite
+   run index (`aqueen.db`) on first boot.
+3. `POST /api/runs` with a goal and the absolute path to a target project; poll
+   `GET /api/runs/{runId}`.
 
-The seeded **Sample** entity + facade + repository + controller exists as a working example. Rename or delete once you add your real entities.
+The repo ships `tests/Fixtures/SampleProject` — a standalone project with one
+deliberately buggy method — as the v1 demo target.
 
-## Auth
+## Persistence
 
-The scaffold ships with `[Authorize]` on controllers and a placeholder `AddAuthentication` block in `ServiceExtensions`. Wire your real provider (Entra ID, OIDC, JWT, etc.) there.
+Hybrid, by design (see [ADR-0006](docs/adr/0006-hybrid-persistence.md)): EF Core
+over SQLite for the queryable **run index**; JSONL on disk for the **ledgers and
+model-call audit**. SQLite rather than the house SQL Server default — AQueen runs
+locally and must boot without a database-server install.
 
 ## Tests
 
-`AQueenAppTest` boots a real `WebApplicationFactory<Program>` with the InMemory EF provider. Inherit from `TestServiceBase` for service-only tests, or `TestAuthenticationBase` for tests that need an authenticated principal. No mocks.
+`dotnet test` — 100 tests. The headline is `RuntimeLoopTests`: it drives a full
+run against the real fixture with only the LLM faked (real Action Sandbox, real
+file handlers, real `dotnet test` subprocesses) and asserts the failing test
+ends green. `AnthropicIsolationTests` enforces that Anthropic SDK types never
+leak outside `AQueen.App.Engine.ModelGateway`.
+
+## History
+
+AQueen was first built as a local CLI agent runtime, then re-architected into
+this web-service shape following the house architecture — see
+[ADR-0005](docs/adr/0005-re-architect-as-web-service.md). The pre-re-architecture
+history is archived in the original `D:\Git\AQueen` repository and is not carried
+here.
