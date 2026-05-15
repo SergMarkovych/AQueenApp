@@ -81,6 +81,7 @@ canon, not in code.
 | [03-execution-truth.md](03-execution-truth.md) | **canon** | Typed schemas: `ExecutionContract`, `ExecutionLedgerEntry`, `FailureHandling`, `Outcome`. JSONL storage at `runs/<runId>/`. |
 | [03-runtime-security.md](03-runtime-security.md) | **canon** | Model Gateway surface, Anthropic SDK translation, prompt caching, secret broker, audit log, retry policy, Action Sandbox enforcement. |
 | [04-v0-plan.md](04-v0-plan.md) | **delivered** | What v1 ships, in HTTP-API framing. |
+| [05-progress.md](05-progress.md) | **rolling** | Append-only journal of post-v1 work + live-run findings + ranked next steps. |
 | [01-identity-layer.md](01-identity-layer.md) | **deferred** | What an Ant *is* — persistence, capabilities, lineage. |
 | [01-process-layer.md](01-process-layer.md) | **deferred** | Full workflow lifecycle, stage transitions, claim/outcome events. |
 | [01-knowledge-layer.md](01-knowledge-layer.md) | **deferred** | Memory store, retrieval, learning persistence. |
