@@ -41,3 +41,14 @@ aqueen.db-shm
 aqueen.db-wal
 # Run trees: contract.json, ledger.jsonl, outcome.*, model-calls.jsonl, artifacts/
 runs/
+# ...except eval-pipeline test fixtures (synthetic, tiny, checked in).
+!aqueen-eval/tests/fixtures/runs/
+
+## Python (aqueen-eval/)
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+build/
+dist/

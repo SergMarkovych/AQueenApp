@@ -1,0 +1,242 @@
+"""Parse a `runs/<runId>/` tree off disk into typed dataclasses.
+
+The on-disk JSON shapes were emitted by the C# Web API in `AQueenApp` — see
+`AQueenApp/Engine/Persistence/RunStore.cs`. Encodings can be either plain
+UTF-8 or UTF-8 with BOM (`encoding='utf-8-sig'` strips the BOM transparently).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+
+
+@dataclass(frozen=True, slots=True)
+class Money:
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class Usage:
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_creation_tokens: int
+    cost: Money
+
+
+@dataclass(frozen=True, slots=True)
+class CriterionResult:
+    criterion_id: str
+    status: str  # pass | fail | partial
+
+
+@dataclass(frozen=True, slots=True)
+class RunOutcome:
+    run_id: str
+    contract_id: str
+    task_id: str
+    result: str  # success | failure | stopped | ...
+    total_steps: int
+    total_duration_ms: int
+    total_usage: Usage
+    success_criteria: list[CriterionResult]
+    critic_verdict: str | None
+    critic_notes: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Contract:
+    contract_id: str
+    run_id: str
+    task_id: str
+    goal: str
+    model_profile_ref: str
+    max_steps: int
+    timeout: str  # ISO 8601 duration, e.g. "PT5M" — kept as string for v1.
+    token_budget: int
+    cost_budget: Money
+    autonomy_level: str
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerEntry:
+    entry_id: str
+    run_id: str
+    step_number: int
+    actor_id: str
+    chosen_action_kind: str
+    action_status: str       # actualResult.status
+    verification_status: str # verificationResult.status
+    verification_details: str
+    usage: Usage
+    duration_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCall:
+    call_id: str
+    run_id: str
+    step_number: int
+    caller_actor_id: str
+    model_id: str
+    attempt: int
+    duration_ms: int
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_creation_tokens: int
+    cost: Money
+    stop_reason: str
+    outcome: str
+
+
+@dataclass(frozen=True, slots=True)
+class Run:
+    run_id: str
+    path: Path
+    contract: Contract
+    outcome: RunOutcome
+    ledger: list[LedgerEntry]
+    model_calls: list[ModelCall]
+
+
+# ---- Parsing primitives ------------------------------------------------------
+
+def _read_json(path: Path) -> dict:
+    with path.open("r", encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    rows: list[dict] = []
+    with path.open("r", encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rows.append(json.loads(line))
+    return rows
+
+
+def _money(d: dict) -> Money:
+    return Money(currency=d["currency"], amount=Decimal(d["amount"]))
+
+
+def _usage(d: dict) -> Usage:
+    return Usage(
+        input_tokens=int(d["inputTokens"]),
+        output_tokens=int(d["outputTokens"]),
+        cache_read_tokens=int(d.get("cacheReadTokens", 0)),
+        cache_creation_tokens=int(d.get("cacheCreationTokens", 0)),
+        cost=_money(d["cost"]),
+    )
+
+
+def _criterion(d: dict) -> CriterionResult:
+    return CriterionResult(criterion_id=d["criterionId"], status=d["status"])
+
+
+# ---- Top-level parsers -------------------------------------------------------
+
+def _parse_outcome(d: dict) -> RunOutcome:
+    return RunOutcome(
+        run_id=d["runId"],
+        contract_id=d["contractId"],
+        task_id=d["taskId"],
+        result=d["result"],
+        total_steps=int(d["totalSteps"]),
+        total_duration_ms=int(d["totalDurationMs"]),
+        total_usage=_usage(d["totalUsage"]),
+        success_criteria=[_criterion(c) for c in d.get("successCriteria", [])],
+        critic_verdict=d.get("criticVerdict"),
+        critic_notes=d.get("criticNotes"),
+    )
+
+
+def _parse_contract(d: dict) -> Contract:
+    return Contract(
+        contract_id=d["contractId"],
+        run_id=d["runId"],
+        task_id=d["taskId"],
+        goal=d["goal"],
+        model_profile_ref=d["modelProfileRef"],
+        max_steps=int(d["maxSteps"]),
+        timeout=d["timeout"],
+        token_budget=int(d["tokenBudget"]),
+        cost_budget=_money(d["costBudget"]),
+        autonomy_level=d["autonomyLevel"],
+    )
+
+
+def _parse_ledger_entry(d: dict) -> LedgerEntry:
+    return LedgerEntry(
+        entry_id=d["entryId"],
+        run_id=d["runId"],
+        step_number=int(d["stepNumber"]),
+        actor_id=d["actorId"],
+        chosen_action_kind=str(d["chosenAction"]["kind"]),
+        action_status=str(d["actualResult"]["status"]),
+        verification_status=str(d["verificationResult"]["status"]),
+        verification_details=str(d["verificationResult"].get("details", "")),
+        usage=_usage(d["usage"]),
+        duration_ms=int(d["actualResult"].get("durationMs", 0)),
+    )
+
+
+def _parse_model_call(d: dict) -> ModelCall:
+    return ModelCall(
+        call_id=d["callId"],
+        run_id=d["runId"],
+        step_number=int(d["stepNumber"]),
+        caller_actor_id=d["callerActorId"],
+        model_id=d["modelId"],
+        attempt=int(d["attempt"]),
+        duration_ms=int(d["durationMs"]),
+        input_tokens=int(d["inputTokens"]),
+        output_tokens=int(d["outputTokens"]),
+        cache_read_tokens=int(d.get("cacheReadTokens", 0)),
+        cache_creation_tokens=int(d.get("cacheCreationTokens", 0)),
+        cost=_money(d["cost"]),
+        stop_reason=str(d["stopReason"]),
+        outcome=str(d["outcome"]),
+    )
+
+
+def load_run(run_dir: Path) -> Run:
+    """Parse one `runs/<runId>/` directory. Raises if required files are missing."""
+    run_dir = Path(run_dir)
+    contract = _parse_contract(_read_json(run_dir / "contract.json"))
+    outcome = _parse_outcome(_read_json(run_dir / "outcome.json"))
+    ledger = [_parse_ledger_entry(d) for d in _read_jsonl(run_dir / "ledger.jsonl")]
+    model_calls = [_parse_model_call(d) for d in _read_jsonl(run_dir / "model-calls.jsonl")]
+    return Run(
+        run_id=outcome.run_id,
+        path=run_dir,
+        contract=contract,
+        outcome=outcome,
+        ledger=ledger,
+        model_calls=model_calls,
+    )
+
+
+def load_runs(runs_root: Path) -> list[Run]:
+    """Parse every `<runId>/` subdirectory under `runs_root` that has the
+    full four-file set. Subdirectories missing any of the four are skipped
+    silently — a run can be on disk mid-write."""
+    runs_root = Path(runs_root)
+    out: list[Run] = []
+    if not runs_root.is_dir():
+        return out
+    required = {"contract.json", "outcome.json", "ledger.jsonl", "model-calls.jsonl"}
+    for child in sorted(runs_root.iterdir()):
+        if not child.is_dir():
+            continue
+        present = {p.name for p in child.iterdir() if p.is_file()}
+        if not required.issubset(present):
+            continue
+        out.append(load_run(child))
+    return out

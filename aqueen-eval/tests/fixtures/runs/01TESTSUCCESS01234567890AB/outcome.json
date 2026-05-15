@@ -1,0 +1,20 @@
+{
+  "runId": "01TESTSUCCESS01234567890AB",
+  "contractId": "01TESTSUCCESSCNTRCT00000AB",
+  "taskId": "01TESTSUCCESSTASK0000000AB",
+  "result": "success",
+  "totalSteps": 2,
+  "totalDurationMs": 7200,
+  "totalUsage": {
+    "inputTokens": 2000,
+    "outputTokens": 200,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "cost": { "currency": "USD", "amount": "0.000000" }
+  },
+  "successCriteria": [
+    { "criterionId": "tests-pass", "status": "pass" }
+  ],
+  "criticVerdict": "pass",
+  "criticNotes": "All tests passed."
+}

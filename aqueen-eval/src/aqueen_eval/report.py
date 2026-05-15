@@ -1,0 +1,85 @@
+"""Render a `Summary` as a markdown report."""
+
+from __future__ import annotations
+
+from io import StringIO
+
+from aqueen_eval.analyzer import Summary
+
+
+def _fmt_ms(ms: float) -> str:
+    if ms >= 1000:
+        return f"{ms / 1000:.2f} s"
+    return f"{ms:.0f} ms"
+
+
+def _pct(n: int, total: int) -> str:
+    return f"{(100 * n / total):.1f}%" if total else "n/a"
+
+
+def render_markdown(s: Summary, *, runs_dir: str = "runs/") -> str:
+    out = StringIO()
+    w = out.write
+
+    w(f"# AQueen run eval — `{runs_dir}`\n\n")
+    w(f"Total runs: **{s.total_runs}**\n\n")
+
+    if s.total_runs == 0:
+        w("_No runs found._\n")
+        return out.getvalue()
+
+    w("## Outcome\n\n")
+    for result, count in s.by_result.most_common():
+        w(f"- `{result}`: {count} ({_pct(count, s.total_runs)})\n")
+    w("\n")
+
+    w("## Critic verdict\n\n")
+    for verdict, count in s.by_critic_verdict.most_common():
+        w(f"- `{verdict}`: {count} ({_pct(count, s.total_runs)})\n")
+    w("\n")
+
+    w("## Run averages\n\n")
+    w(f"- steps (mean): **{s.avg_steps:.2f}**\n")
+    w(f"- duration (mean): **{_fmt_ms(s.avg_duration_ms)}**\n")
+    w(f"- duration (p50): **{_fmt_ms(s.p50_duration_ms)}**\n")
+    w(f"- input tokens (sum): **{s.total_input_tokens:,}**\n")
+    w(f"- output tokens (sum): **{s.total_output_tokens:,}**\n")
+    w(f"- cost (sum): **{s.total_cost} {s.cost_currency}**\n\n")
+
+    w("## Action kinds (ledger)\n\n")
+    if s.action_kinds:
+        for kind, count in s.action_kinds.most_common():
+            err = s.action_errors.get(kind, 0)
+            err_note = f" — {err} error(s)" if err else ""
+            w(f"- `{kind}`: {count}{err_note}\n")
+    else:
+        w("_No ledger entries._\n")
+    w("\n")
+
+    w("## Verification statuses\n\n")
+    if s.verification_statuses:
+        for status, count in s.verification_statuses.most_common():
+            w(f"- `{status}`: {count}\n")
+    else:
+        w("_No verifications._\n")
+    w("\n")
+
+    w("## Per-model statistics\n\n")
+    if s.per_model:
+        w("| model | calls | input | output | cost | avg duration | p50 duration |\n")
+        w("|---|---:|---:|---:|---:|---:|---:|\n")
+        for m in s.per_model:
+            w(
+                f"| `{m.model_id}` "
+                f"| {m.call_count} "
+                f"| {m.total_input_tokens:,} "
+                f"| {m.total_output_tokens:,} "
+                f"| {m.total_cost} "
+                f"| {_fmt_ms(m.avg_duration_ms)} "
+                f"| {_fmt_ms(m.p50_duration_ms)} |\n"
+            )
+    else:
+        w("_No model calls recorded._\n")
+    w("\n")
+
+    return out.getvalue()
