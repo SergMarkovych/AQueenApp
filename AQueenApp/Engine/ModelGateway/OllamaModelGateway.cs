@@ -273,6 +273,12 @@ public sealed class OllamaModelGateway : IModelGateway
         {
             content.Add(new TextBlock(message.Content));
         }
+        else if (!string.IsNullOrEmpty(message.Thinking))
+        {
+            // Thinking models leave content empty and put reasoning in `thinking`.
+            // Surface it so the ledger isn't mysteriously silent.
+            content.Add(new TextBlock("[reasoning] " + message.Thinking));
+        }
 
         if (message.ToolCalls is not null)
         {
@@ -365,6 +371,11 @@ public sealed class OllamaModelGateway : IModelGateway
     {
         [JsonPropertyName("role")] public string Role { get; set; }
         [JsonPropertyName("content")] public string Content { get; set; }
+        // Thinking/reasoning models (qwen3-*, deepseek-r1, etc.) put chain-of-
+        // thought here. Not echoed back in the conversation, but captured so a
+        // model that says nothing visible while still producing tool_calls
+        // doesn't look mysteriously silent in the ledger.
+        [JsonPropertyName("thinking")] public string Thinking { get; set; }
         [JsonPropertyName("tool_calls")] public List<OllamaToolCall> ToolCalls { get; set; }
     }
 
