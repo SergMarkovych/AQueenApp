@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AQueen.App.Engine.Exceptions;
@@ -28,21 +29,27 @@ public sealed class IdeAnt : IExecutionAnt
     // extraction is a later refinement.
     private const decimal StepConfidence = 1.0m;
 
-    private const string SystemRole =
+    // Generic rules that apply regardless of contract — independent of which
+    // bounds the contract carries. Cached as a static system part so the
+    // model gateway can re-use it across every step of every run. Per-contract
+    // constraints (allowed-action bounds, forbidden actions) are rendered
+    // dynamically by BuildContractContext below.
+    private const string GeneralRules =
         "You are the IDE Execution Ant for AQueen. You operate inside an ExecutionContract "
         + "with a bounded set of tools. Your goal: make the project's failing tests pass by "
         + "editing source files.\n"
-        + "Rules:\n"
+        + "General rules:\n"
         + "- All file paths in tool inputs MUST be RELATIVE to the working directory. "
-        + "Use 'src/Calculator.cs', NOT an absolute path like 'D:/...' or '/home/...'. "
+        + "Use 'src/Foo.cs', NOT an absolute path like 'D:/...' or '/home/...'. "
         + "Absolute or rooted paths are rejected by the sandbox.\n"
         + "- Use read_file to inspect a source file before editing it.\n"
         + "- Use edit_file to fix bugs. You MUST pass the exact current whole-file content as "
         + "oldContent (the edit is a whole-file compare-and-swap). Copy oldContent verbatim "
         + "from what read_file returned — do not reformat, trim, or 'clean up' whitespace.\n"
         + "- Use run_tests to check progress.\n"
-        + "- You may NOT modify any file under tests/.\n"
-        + "- When the tests pass, reply with a short confirmation and NO tool call.";
+        + "- When the tests pass, reply with a short confirmation and NO tool call.\n"
+        + "The next message lists the EXACT bounds for THIS contract. Any out-of-bounds "
+        + "action is rejected by the sandbox, so stay inside them.";
 
     private readonly IModelGateway _gateway;
     private readonly IActionDispatcher _dispatcher;
@@ -114,8 +121,8 @@ public sealed class IdeAnt : IExecutionAnt
                 ModelProfileRef: contract.ModelProfileRef,
                 SystemPrompt:
                 [
-                    new SystemPromptPart(SystemRole, new CacheControl("ephemeral")),
-                    new SystemPromptPart("Contract goal: " + contract.Goal, new CacheControl("ephemeral")),
+                    new SystemPromptPart(GeneralRules, new CacheControl("ephemeral")),
+                    new SystemPromptPart(BuildContractContext(contract), new CacheControl("ephemeral")),
                 ],
                 Messages: messages,
                 Tools: tools,
@@ -235,6 +242,55 @@ public sealed class IdeAnt : IExecutionAnt
         }
 
         return Stop(StopCondition.MaxStepsExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, contract.MaxSteps);
+    }
+
+    // Renders the per-contract constraint surface so the model sees exactly
+    // the bounds the sandbox will enforce. Lives in the system prompt so it
+    // applies to every turn, not just one observation. The first live run
+    // showed qwen2.5:7b dropping the `src/` prefix once before retrying;
+    // surfacing the path glob here prevents that retry on every future run.
+    internal static string BuildContractContext(ExecutionContract contract)
+    {
+        var sb = new StringBuilder();
+        sb.Append("Contract goal: ").Append(contract.Goal).Append("\n\n");
+
+        sb.Append("Allowed tools and their bounds:\n");
+        foreach (var action in contract.AllowedActions)
+        {
+            sb.Append("- ").Append(WireName(action.Kind));
+            if (action.Bounded.Count == 0)
+            {
+                sb.Append(" (no bounds)\n");
+                continue;
+            }
+            sb.Append(":\n");
+            foreach (var bound in action.Bounded)
+            {
+                switch (bound)
+                {
+                    case PathGlobBound p:
+                        sb.Append("  - path must match glob: ").Append(p.Pattern).Append('\n');
+                        break;
+                    case CommandBound c:
+                        sb.Append("  - command must equal: ").Append(c.Command).Append('\n');
+                        break;
+                    default:
+                        sb.Append("  - (unknown bound kind)\n");
+                        break;
+                }
+            }
+        }
+
+        if (contract.ForbiddenActions.Count > 0)
+        {
+            sb.Append("\nForbidden:\n");
+            foreach (var fa in contract.ForbiddenActions)
+            {
+                sb.Append("- ").Append(fa.Rule).Append('\n');
+            }
+        }
+
+        return sb.ToString().TrimEnd();
     }
 
     private static IReadOnlyList<ToolDefinition> ToToolDefinitions(ExecutionContract contract)
