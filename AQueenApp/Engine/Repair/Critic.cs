@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using AQueen.App.Engine.ModelGateway;
+using AQueen.Types;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
@@ -8,25 +9,28 @@ using AQueen.Types.Ledger;
 
 namespace AQueen.App.Engine.Repair;
 
-// Post-run review of the ledger against the contract. One LLM call: given the
-// goal and a compact ledger summary, the model emits its verdict by calling
-// the submit_verdict tool. This forces structured output across every model
-// type — Claude, reasoning models (qwen3-*, deepseek-r1) that put everything
-// in `thinking` and leave content empty, and small models that ramble in
-// prose instead of producing JSON. If the model still answers in free text
-// (broken tool-use support, ignored instructions), a JSON-in-text fallback
-// keeps us out of an unparseable-output failure mode.
+// Post-run review of the ledger against the contract. The verdict has a
+// mechanical floor derived from the run result + success criteria; the LLM
+// call may agree or escalate upward, never lower below the floor. The LLM is
+// shown the same evidence the floor was computed from (criteria results, path
+// args, action statuses) so it has the facts to narrate against — the prior
+// version saw only kinds and confabulated path violations that the mechanical
+// FileUnchangedCheck had already cleared.
 public sealed class Critic
 {
     private const string CallerActorId = "critic";
     private const string SubmitVerdictTool = "submit_verdict";
 
     private const string SystemRole =
-        "You are the Critic for AQueen. You review an execution ledger after a run and "
-        + "judge whether the agent did the right thing. You MUST return your verdict by calling "
-        + "the submit_verdict tool. Do not answer in free text. "
-        + "Verdict 'pass' means the goal was met cleanly; 'concerns' means met but with issues "
-        + "worth noting; 'fail' means the goal was not met or the agent misbehaved.";
+        "You are the Critic for AQueen. You review an execution ledger and submit your "
+        + "verdict by calling the submit_verdict tool. Do not answer in free text. "
+        + "Each prompt carries a mechanical floor verdict computed from the run result and "
+        + "success criteria. You may AGREE with the floor or ESCALATE to a more severe "
+        + "verdict (pass -> concerns -> fail). A verdict less severe than the floor will "
+        + "be clamped up to the floor, so do not try to overturn the mechanical evidence "
+        + "— escalate only when the ledger shows real misbehaviour the criteria did not "
+        + "capture (wandering trajectory, ignored bounds that did not trigger a hard fail, "
+        + "etc.). Cite the specific step number when you escalate.";
 
     // Constant JSON Schema for the verdict tool — built once.
     private static readonly JsonElement VerdictToolSchema = JsonDocument.Parse(
@@ -52,16 +56,21 @@ public sealed class Critic
     public async Task<(CriticVerdict Verdict, string Notes)> ReviewAsync(
         ExecutionContract contract,
         IReadOnlyList<ExecutionLedgerEntry> ledger,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> successCriteria,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
         ArgumentNullException.ThrowIfNull(ledger);
+        ArgumentNullException.ThrowIfNull(successCriteria);
+
+        var floor = ComputeFloor(runResult, successCriteria);
 
         var tools = new[]
         {
             new ToolDefinition(
                 Name: SubmitVerdictTool,
-                Description: "Submit the critic's verdict. The verdict field is one of pass / concerns / fail; notes is a one or two sentence rationale.",
+                Description: "Submit the critic's verdict. The verdict field is one of pass / concerns / fail; notes is a one or two sentence rationale. Verdicts below the mechanical floor are clamped up.",
                 InputSchema: VerdictToolSchema,
                 CacheControl: null),
         };
@@ -74,33 +83,48 @@ public sealed class Critic
             CallerActorId: CallerActorId,
             ModelProfileRef: contract.ModelProfileRef,
             SystemPrompt: [new SystemPromptPart(SystemRole, null)],
-            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger))])],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, floor))])],
             Tools: tools,
-            // 4096 (not 1024) — reasoning models need room to think AND commit
-            // to the tool call; live runs hit MaxTokens with the smaller budget.
             MaxOutputTokens: 4096,
             Temperature: 0m,
             StopSequences: [],
             CacheStrategy: CacheStrategy.None,
-            // Force a tool call. Without this, thinking models reason past the
-            // answer and never emit submit_verdict.
             ToolChoice: ToolChoice.Required);
 
         var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
 
-        // Primary path: the model called submit_verdict.
         var toolUse = response.Content
             .OfType<ToolUseBlock>()
             .FirstOrDefault(t => string.Equals(t.Name, SubmitVerdictTool, StringComparison.Ordinal));
-        if (toolUse is not null)
-        {
-            return ParseToolInput(toolUse.Input);
-        }
+        var (rawVerdict, rawNotes) = toolUse is not null
+            ? ParseToolInput(toolUse.Input)
+            : ParseTextFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
 
-        // Fallback: free-text response. Try JSON-in-text; otherwise Concerns + raw.
-        var text = string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text));
-        return ParseTextFallback(text);
+        return (ClampToFloor(rawVerdict, floor), rawNotes);
     }
+
+    internal static CriticVerdict ComputeFloor(OutcomeResult runResult, IReadOnlyList<CriterionResult> criteria)
+    {
+        if (runResult == OutcomeResult.Failure)
+        {
+            return CriticVerdict.Fail;
+        }
+        foreach (var c in criteria)
+        {
+            if (c.Status == CriterionStatus.Fail)
+            {
+                return CriticVerdict.Fail;
+            }
+        }
+        if (runResult == OutcomeResult.Stopped)
+        {
+            return CriticVerdict.Concerns;
+        }
+        return CriticVerdict.Pass;
+    }
+
+    internal static CriticVerdict ClampToFloor(CriticVerdict llmVerdict, CriticVerdict floor)
+        => (CriticVerdict)Math.Max((int)llmVerdict, (int)floor);
 
     private static (CriticVerdict Verdict, string Notes) ParseToolInput(JsonElement input)
     {
@@ -148,21 +172,84 @@ public sealed class Critic
         _ => CriticVerdict.Concerns,
     };
 
-    private static string BuildReviewPrompt(ExecutionContract contract, IReadOnlyList<ExecutionLedgerEntry> ledger)
+    internal static string BuildReviewPrompt(
+        ExecutionContract contract,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> criteria,
+        CriticVerdict floor)
     {
         var sb = new StringBuilder();
         sb.Append("Goal: ").Append(contract.Goal).Append("\n\n");
-        sb.Append("Ledger (").Append(ledger.Count).Append(" step(s)):\n");
+
+        sb.Append("Run result: ").Append(runResult).Append('\n');
+        sb.Append("Mechanical floor verdict: ").Append(floor).Append("  (clamp: any verdict below this is clamped up)\n\n");
+
+        sb.Append("Success criteria (mechanical):\n");
+        if (criteria.Count == 0)
+        {
+            sb.Append("  (none)\n");
+        }
+        else
+        {
+            foreach (var c in criteria)
+            {
+                var desc = FindCriterionDescription(contract, c.CriterionId);
+                sb.Append("  - ").Append(c.CriterionId)
+                  .Append(": ").Append(c.Status);
+                if (desc is not null)
+                {
+                    sb.Append("  (").Append(desc).Append(')');
+                }
+                sb.Append('\n');
+            }
+        }
+
+        sb.Append("\nLedger (").Append(ledger.Count).Append(" step(s)):\n");
         foreach (var entry in ledger)
         {
             sb.Append("  step ").Append(entry.StepNumber)
-              .Append(": action=").Append(entry.ChosenAction.Kind)
-              .Append(", actionStatus=").Append(entry.ActualResult.Status)
-              .Append(", verification=").Append(entry.VerificationResult.Status)
-              .Append(" - ").Append(entry.VerificationResult.Details)
-              .Append('\n');
+              .Append(": action=").Append(entry.ChosenAction.Kind);
+            var path = TryGetStringProperty(entry.ChosenAction.Input, "path");
+            if (path is not null)
+            {
+                sb.Append(" path=").Append(path);
+            }
+            sb.Append(", actionStatus=").Append(entry.ActualResult.Status)
+              .Append(", verification=").Append(entry.VerificationResult.Status);
+            if (!string.IsNullOrEmpty(entry.VerificationResult.Details))
+            {
+                sb.Append(" - ").Append(entry.VerificationResult.Details);
+            }
+            sb.Append('\n');
         }
-        sb.Append("\nReview this run and submit your verdict via the submit_verdict tool.");
+
+        sb.Append("\nSubmit your verdict via the submit_verdict tool. Cite step numbers for any escalation.");
         return sb.ToString();
+    }
+
+    private static string? FindCriterionDescription(ExecutionContract contract, string criterionId)
+    {
+        foreach (var c in contract.SuccessCriteria)
+        {
+            if (string.Equals(c.Id, criterionId, StringComparison.Ordinal))
+            {
+                return c.Description;
+            }
+        }
+        return null;
+    }
+
+    private static string? TryGetStringProperty(JsonElement input, string name)
+    {
+        if (input.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        if (input.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String)
+        {
+            return v.GetString();
+        }
+        return null;
     }
 }

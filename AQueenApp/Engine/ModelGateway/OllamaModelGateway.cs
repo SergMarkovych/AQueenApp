@@ -264,7 +264,7 @@ public sealed class OllamaModelGateway : IModelGateway
         };
     }
 
-    private static List<ContentBlock> MapResponseContent(OllamaMessage message)
+    internal static List<ContentBlock> MapResponseContent(OllamaMessage message)
     {
         var content = new List<ContentBlock>();
         if (message is null)
@@ -299,7 +299,85 @@ public sealed class OllamaModelGateway : IModelGateway
             }
         }
 
+        // Modelfile-quirk fallback: some Ollama models (notably qwen2.5-coder)
+        // emit the function call as a JSON object inside `content` instead of
+        // populating `tool_calls[]`. If we got a content text but no structured
+        // tool call, look for {"name":..., "arguments":{...}} and synthesize one.
+        if (!content.OfType<ToolUseBlock>().Any() && !string.IsNullOrEmpty(message.Content))
+        {
+            var synthesized = TryParseInlineToolCall(message.Content);
+            if (synthesized is not null)
+            {
+                content.Add(synthesized);
+            }
+        }
+
         return content;
+    }
+
+    internal static ToolUseBlock TryParseInlineToolCall(string text)
+    {
+        var candidate = StripCodeFence(text.Trim());
+        var open = candidate.IndexOf('{');
+        var close = candidate.LastIndexOf('}');
+        if (open < 0 || close <= open)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(candidate[open..(close + 1)]);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+            if (!root.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
+            {
+                return null;
+            }
+            var fnName = name.GetString();
+            if (string.IsNullOrEmpty(fnName))
+            {
+                return null;
+            }
+
+            JsonElement args;
+            if (root.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object)
+            {
+                args = a.Clone();
+            }
+            else if (root.TryGetProperty("parameters", out var p) && p.ValueKind == JsonValueKind.Object)
+            {
+                args = p.Clone();
+            }
+            else
+            {
+                args = JsonDocument.Parse("{}").RootElement.Clone();
+            }
+
+            return new ToolUseBlock(ToolCallId: Ulid.New().Value, Name: fnName, Input: args);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string StripCodeFence(string text)
+    {
+        if (!text.StartsWith("```", StringComparison.Ordinal))
+        {
+            return text;
+        }
+        var firstNewline = text.IndexOf('\n');
+        var closeFence = text.LastIndexOf("```", StringComparison.Ordinal);
+        if (firstNewline <= 0 || closeFence <= firstNewline)
+        {
+            return text;
+        }
+        return text[(firstNewline + 1)..closeFence].Trim();
     }
 
     private static StopReason MapStopReason(string doneReason, IReadOnlyList<ContentBlock> content)

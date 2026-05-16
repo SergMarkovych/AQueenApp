@@ -47,9 +47,11 @@ public sealed class Queen
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.
         var antResult = await _ant.RunAsync(contract, ct).ConfigureAwait(false);
 
-        // Repair & learning: the Critic reviews the ledger.
+        // Repair & learning: the Critic reviews the ledger. Verdict has a
+        // mechanical floor derived from the Ant's result + success criteria;
+        // the Critic LLM may escalate but cannot lower it.
         var (verdict, notes) = await _critic
-            .ReviewAsync(contract, antResult.Ledger, ct)
+            .ReviewAsync(contract, antResult.Ledger, antResult.Result, antResult.SuccessCriteria, ct)
             .ConfigureAwait(false);
 
         var outcome = new Outcome(

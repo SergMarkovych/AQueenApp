@@ -54,3 +54,7 @@ build/
 dist/
 # Ad-hoc CLI report output — `aqueen-eval summary ... -o last-report.md`
 aqueen-eval/last-report.md
+
+## Local bake-off staging — per-model fixture copies created by hand for
+## live runs; not part of the canonical fixture set.
+tests/Fixtures/.aqueen-runs/
