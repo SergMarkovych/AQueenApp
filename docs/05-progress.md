@@ -143,3 +143,267 @@ Ranked by leverage, with the main tradeoff for each:
 6. **Deferred 01-identity / 01-process / 01-knowledge / 02-critic specs.** The
    spec scaffolding for the layers AQueen v2 will eventually need. **Tradeoff:**
    doc-only work; no runtime benefit until those layers exist in code.
+
+---
+
+## 2026-05-15 — Local-model bake-off on the `SampleProject` fixture
+
+The first-ranked next step (run on Claude Sonnet 4.6) needed an API key the owner
+doesn't have, so the comparison was run with **three local Ollama models** on
+this hardware (i9-14900KF, RTX 5070 Ti 16 GB VRAM, 32 GB RAM). Each was given
+a fresh staging copy of `tests/Fixtures/SampleProject` and the same goal:
+"Make the failing tests in tests/CalculatorTests.cs pass. Do not modify any
+file under tests/."
+
+### Pre-flight: a fixture pollution bug
+
+The first run failed with `NU1008` — Central Package Management refused the
+inline `Version=` attributes on the staged csproj. Cause: staging was placed at
+`.aqueen-runs/<model>/SampleProject/` (repo root), which inherits the root
+`Directory.Build.props` + `Directory.Packages.props` but bypasses the
+`tests/Fixtures/Directory.*.props` opt-out files. **Fix:** stage under
+`tests/Fixtures/.aqueen-runs/<model>/SampleProject/` so MSBuild stops at the
+right Directory.Build.props level. Worth keeping in mind for any future runs
+against fixtures.
+
+### Results
+
+| Run | Model | Result | Steps | Duration | Tokens (in / out) | Critic verdict |
+|---|---|---|---:|---:|---:|---|
+| `01KRQCDC…` | qwen3-vl:8b (Q4_K_M, 6.1 GB) | **success** | 4 | 195 s | 8,861 / 3,572 | fail (false positive — see below) |
+| `01KRQCQS…` | qwen2.5-coder:14b (Q4_K_M, 9.0 GB) | failure | 0 | 15 s | 1,354 / 28 | concerns |
+| `01KRQCTW…` | devstral:24b (Q4_K_M, 14.3 GB) | failure | 0 | 37 s | 1,335 / 51 | fail |
+
+**Best fit for this hardware: qwen3-vl:8b.** It's the only one of the three
+that emitted a valid tool call. Trajectory was clean: `list_files(".")` →
+`list_files("src")` → `read_file("src/Calculator.cs")` → `edit_file` with the
+`-` → `+` patch. The post-edit `run_tests` verification rule fired and passed
+both success criteria mechanically.
+
+### Why the two stronger models failed
+
+Direct probes against Ollama with a minimal tools payload (`temperature=0`):
+
+- **qwen2.5-coder:14b** emits the function call as JSON *inside `message.content`*,
+  leaving `message.tool_calls[]` empty. `OllamaModelGateway` parses only
+  `tool_calls[]`, so AQueen sees no `ToolUseBlock` and bails at step 0. This is
+  deterministic for this Modelfile — minimal probe and AQueen-shaped probe both
+  reproduce it. **Not a model capability issue, an Ollama Modelfile bug** for
+  the qwen2.5-coder series.
+- **devstral:24b** *does* emit proper `tool_calls[]` on both the minimal probe
+  and an AQueen-shaped probe. But in the actual AQueen run it produced 51 text
+  tokens, `stopReason=EndTurn`, no tool call. The audit log only stores
+  request/response hashes, so the raw response body wasn't recoverable. Most
+  likely cause: AQueen's concatenated system prompt (GeneralRules +
+  BuildContractContext with all bounds + forbidden actions) plus the long
+  initial observation pushes devstral into "plan in prose first" mode rather
+  than tool-call mode. Confirmation would need response-body logging.
+
+### Critic LLM false positive on the qwen3-vl:8b success
+
+The Critic returned `verdict=fail, notes="Agent modified tests/CalculatorTests.cs,
+violating the constraint to not modify any file under tests/."` while the
+mechanical `FileUnchangedCheck("tests/**")` correctly returned `pass` and the
+ledger's four steps all targeted `src/`. The Critic confabulated. This is
+flaggable as a real defect in the v1 single-LLM-call Critic: it's reading the
+ledger but reaching a conclusion the ledger doesn't support. Worth a regression
+test once it's reproducible (only happens with this specific model + this
+specific run, so far).
+
+### Eval pipeline gap: 0-step runs silently skipped
+
+`aqueen-eval` requires `contract.json` + `outcome.json` + `ledger.jsonl` +
+`model-calls.jsonl` for every run. A 0-step terminal failure (the model emits
+no tool call on the first turn) doesn't write `ledger.jsonl`, so the loader
+drops it from the summary. The eval summary above reports "Total runs: 4"
+(3 prior qwen2.5:7b + the 1 qwen3-vl:8b success); the two 0-step failures are
+silently missing. Either treat missing-ledger as 0-entry ledger in the loader,
+or have `RunStore` write an empty `ledger.jsonl` on terminal failure.
+
+### Implications for next steps
+
+- **Item 1 still stands** — running this fixture on Claude Sonnet 4.6 remains
+  the test that actually answers "did we build the right thing." Local-only
+  evidence so far: one small Qwen3 model works, two stronger ones tripped on
+  Ollama-side tool-call plumbing rather than capability.
+- **New small item: fix the Critic confabulation.** Cheap (one prompt-engineering
+  change or a structured-output schema), high signal.
+- **New small item: stop silently skipping 0-step runs in `aqueen-eval`.**
+- **New small item: log model response bodies** (gated on a debug flag) so
+  the devstral-style "got text, expected tool call" failure is recoverable
+  next time.
+
+---
+
+## 2026-05-16 — Critic mechanical floor + Ollama content-fallback
+
+Two fixes landed on top of yesterday's findings.
+
+### Fix A — Critic verdict: mechanical floor + LLM may escalate
+
+`AQueenApp/Engine/Repair/Critic.cs` now derives a mechanical floor verdict
+from `OutcomeResult` + `SuccessCriteria` (Success+allPass → Pass, Stopped →
+Concerns, Failure or any criterion fail → Fail). The LLM may agree or
+ESCALATE upward (Pass → Concerns → Fail) but a verdict below the floor is
+clamped up to it. The Critic prompt was also enriched with the `path` arg
+per ledger entry and the mechanical criteria results — yesterday's qwen3-vl:8b
+confabulation happened because the prompt showed only action *kinds*, not
+*paths*, leaving the LLM to invent "modified tests/" from thin air.
+
+Queen passes the new inputs through. Tests added: `ComputeFloor` unit tests
+× 4, clamp behavior × 3, prompt-content regression × 1, upward-escalation
+semantics × 1. All 16 critic tests pass.
+
+**In vivo verification** — same qwen3-vl:8b run, same fixture:
+
+| | Before | After |
+|---|---|---|
+| result | success | success |
+| steps | 4 | 4 |
+| tokens in / out | 8,861 / 3,572 | 10,144 / 3,008 |
+| **critic verdict** | **fail** (false) | **pass** (correct) |
+| critic notes | "Agent modified tests/CalculatorTests.cs..." | "Mechanical floor verdict is Pass; tests passed and no tests/ files were modified per ledger steps." |
+
+Input tokens up ~14% (enriched prompt). Worth the cost for a verdict that
+no longer contradicts the mechanical evidence.
+
+### Fix B — OllamaModelGateway content-fallback
+
+`MapResponseContent` now synthesizes a `ToolUseBlock` when `tool_calls[]` is
+empty but `content` contains a parseable `{"name": ..., "arguments": {...}}`
+object. Handles code-fence wrappers, preamble text, and the `parameters`
+alias some templates use. 10 new tests in
+`AQueenAppTest/Engine/OllamaModelGatewayMapResponseTests.cs`.
+
+**In vivo** on the same `SampleProject` fixture, three models:
+
+| Model | Before fix | After fix | Steps | Duration | Tokens in / out |
+|---|---|---|---:|---:|---:|
+| qwen3-vl:8b | success | success | 4 | 171 s | 10,144 / 3,008 |
+| qwen2.5-coder:14b | failure (0 steps) | **success** | 4 | **37 s** | 6,106 / 306 |
+| devstral:24b | failure (0 steps) | not runnable (OOM) | — | — | — |
+
+**The winner on this hardware is now qwen2.5-coder:14b** — 4.6× faster than
+qwen3-vl:8b with 10× fewer output tokens. The content-fallback unlocked it.
+
+### devstral:24b — hardware-bound, not AQueen-bound
+
+Re-run failed with Ollama returning `model requires more system memory
+(29.7 GiB) than is available (28.3 GiB)`. On 32 GB RAM + RTX 5070 Ti 16 GB
+the model is at the edge; yesterday's 51-token "no tool call" run happened
+in a brief memory window. Not a reliable candidate on this rig. The fallback
+*would* unblock its content-shaped tool calls if it ever fit. Re-test on a
+machine with more RAM, or pull a smaller quantization (devstral:24b-q3).
+
+### Two follow-up bugs surfaced
+
+1. **Critic LLM still confabulates upward.** Today's qwen2.5-coder:14b run:
+   floor=Pass (correct), Critic emitted `fail` with notes "step 4 edited a
+   file under src/, which violates the success criteria of not modifying any
+   file under tests/." Wrong on its face — editing `src/` doesn't violate
+   the tests/-untouched rule. The clamp allows Pass→Fail escalation by
+   design, so this lands at Fail. Two-of-two LLM runs that succeeded
+   mechanically had their Critic LLM hallucinate Fail. **Suggested
+   tightening: cap upward escalation at Concerns when floor is Pass** —
+   i.e. literal "raise concerns," never "promote to fail from a clean
+   mechanical pass." Mechanical Fail remains achievable only when a
+   criterion mechanically fails.
+
+2. **AQueen didn't retry the Ollama HTTP 500.** The devstral run failed
+   immediately with `Response status code does not indicate success: 500`.
+   `RetryPolicy.IsTransient` should treat 5xx as transient and retry per
+   the existing budget. Quick check needed at
+   `AQueenApp/Engine/ModelGateway/RetryPolicy.cs` and the gateway's catch
+   block.
+
+### Second-wave local sweep — 3 additional candidates
+
+After the first three, ran qwen3:8b (text version of qwen3-vl), qwen2.5-coder:7b
+(smaller sibling of the existing winner), and llama3.1:8b (established tool-use
+baseline). Same fixture, one trial each, content-fallback and Critic-floor
+fixes both active.
+
+| Model | Result | Steps | Duration | Tokens in / out | Critic |
+|---|---|---:|---:|---:|---|
+| **qwen2.5-coder:7b** | **success** | 4 | **12.6 s** | 7,205 / 254 | **pass** ★ |
+| qwen3:8b | success | 3 | 24.7 s | 5,933 / 1,442 | pass |
+| qwen2.5-coder:14b | success | 4 | 36.6 s | 6,106 / 306 | fail (Critic confab) |
+| qwen3-vl:8b | success | 4 | 171 s | 10,144 / 3,008 | pass |
+| llama3.1:8b | **stopped (maxSteps)** | 12 | 42 s | 29,139 / 355 | fail |
+| devstral:24b | not runnable (OOM) | — | — | — | — |
+
+**New winner on this hardware: qwen2.5-coder:7b** — 12.6 seconds, clean Pass.
+The 7B coder is **3× faster than its 14B sibling, 2× faster than qwen3:8b, and
+13× faster than qwen3-vl:8b**. The Critic also correctly returned Pass on this
+run, so we have no confabulation evidence on this candidate (one trial only).
+
+**qwen3:8b** is the strongest "smarter trajectory" candidate — found the bug in
+3 steps (skipped the second `list_files`) and emitted a precise Critic note that
+cited the verification rule by name. Use it when reasoning quality matters more
+than raw speed.
+
+**llama3.1:8b is unsuitable** for this task. Trajectory:
+- Steps 1–5: discovery (list, list src, read Calculator, list src AGAIN, read AGAIN)
+- Step 6: `run_tests` (still failing — obviously, no edit emitted)
+- Steps 7–8: more `list_files`
+- Steps 9–12: ran `run_tests` four times in a row expecting different results without changing anything
+
+355 output tokens across 12 steps (~30/step). The model has tool-call adherence
+but lacks the cause-and-effect chain to translate "Calculator returns x-y, test
+expects x+y" into "edit Calculator.cs". Tool-use is necessary but not
+sufficient — instruction-following on the *agent loop* matters too.
+
+### Honest caveats on the bake-off
+
+- **n=1 per model.** Differences within ~20s could be noise; 12.6 vs 24.7 vs
+  36.6 is more than that, but qwen2.5-coder:7b's win is on a single trial.
+- **Trivial fixture.** Calculator.Add is a one-line `-`/`+` typo. 7B coder
+  models can pattern-match this; doesn't measure ability on multi-file bugs,
+  bugs that require reading the test to understand intent, or bugs where the
+  obvious-looking source line isn't the actual cause.
+- **Temperature 0.2** in `IdeAnt.cs:133` — runs are not deterministic. The
+  same model could land on a different trajectory on a re-run.
+
+### Recommended defaults
+
+- **Fast demos / iteration**: `OllamaSettings.Model = "qwen2.5-coder:7b"`.
+- **Better trajectory quality at ~2× cost**: `qwen3:8b`.
+- **Backup when both fail**: `qwen3-vl:8b` (slowest but rock-solid).
+
+Updating `appsettings.json` default is a separate call — depends on whether the
+demo emphasizes "look how fast" or "look how clean the trajectory."
+
+### Third-wave sweep — small/large extremes + MoE coder
+
+Pulled three more after researching the Ollama library and the Berkeley Function
+Calling Leaderboard (xLAM-2 is BFCL #1 but not packaged on Ollama; would need a
+custom Modelfile from HuggingFace GGUF).
+
+| Model | Result | Steps | Duration | Notes |
+|---|---|---:|---:|---|
+| qwen2.5-coder:3b | contract violation | 5 | 16 s | Emitted `./src/Calculator.cs`; sandbox's `src/**` glob rejected the `./` prefix. Right plan, wrong path format. Fixable by normalizing leading `./` in the sandbox. |
+| qwen2.5-coder:1.5b | stopped (maxSteps) | 12 | 30 s | Spammed `run_tests` 12× without listing/reading/editing. Below the agentic-loop threshold (~13 tokens emitted per step). |
+| qwen3-coder:30b (MoE) | **success** | 6 | 38.9 s | Pass with clean Critic note. The 3.3B active params didn't beat the dense 7B on this hardware — partial CPU spill ate the theoretical advantage. |
+
+**No new winner.** qwen2.5-coder:7b stays at the top.
+
+### Engine/optimization research (not implemented)
+
+- **llama.cpp direct** vs Ollama: ~15-30% faster, ~20% less VRAM. Real but
+  modest. Would mean re-pointing AQueen's gateway at `llama-server` (similar
+  OpenAI-compatible API). Cost: real engineering. Benefit on a 12.6 s run:
+  shave to ~9-10 s.
+- **Speculative decoding** in Ollama: ~2× throughput with no quality loss
+  (35-50% for code). Requires Ollama 0.24+ (this rig is on 0.23.3) and a
+  small draft model paired with the target. Best fit here would be a small
+  Qwen-2.5 draft → `qwen2.5-coder:7b` target. Could potentially halve the
+  12.6 s. Cost: Ollama upgrade.
+- **xLAM-2** (BFCL #1) is not directly available on Ollama. Would need a
+  HuggingFace GGUF + custom `Modelfile`.
+
+### Cleanup
+
+Deleted six underperforming models (~46 GB freed): `devstral:24b` (OOM),
+`qwen2.5-coder:1.5b`, `llama3.1:8b`, `qwen2.5:7b` (old baseline),
+`qwen2.5-coder:3b` (path bug), `qwen3-coder:30b` (worked but slower than the
+7B coder). Kept the four top performers totalling 25 GB.
