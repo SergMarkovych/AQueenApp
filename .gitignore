@@ -40,7 +40,9 @@ aqueen.db
 aqueen.db-shm
 aqueen.db-wal
 # Run trees: contract.json, ledger.jsonl, outcome.*, model-calls.jsonl, artifacts/
-runs/
+# Explicit paths — anchored so AQueenApp/Data/Runs/ source files stay tracked (AB#13).
+/runs/
+/AQueenApp/runs/
 # ...except eval-pipeline test fixtures (synthetic, tiny, checked in).
 !aqueen-eval/tests/fixtures/runs/
 
