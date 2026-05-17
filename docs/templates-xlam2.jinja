@@ -1,0 +1,50 @@
+{#- xLAM-2 custom chat template
+    Replaces the GGUF-embedded template (which uses `dict(items() | rejectattr(...))`,
+    unsupported by llama.cpp's MiniJa parser → selectattr error).
+    Wraps messages in Llama-3 header format and injects tools as plain JSON
+    in the system prompt, per the format documented at
+    https://huggingface.co/Salesforce/Llama-xLAM-2-8b-fc-r-gguf
+    The model is trained to emit tool calls as a single JSON array
+    [{"name": ..., "arguments": {...}}, ...] inside the assistant message.
+    LlamaCppModelGateway.MapResponseContent strips the array shape and
+    synthesizes a ToolUseBlock.
+-#}
+{%- set has_tools = tools is defined and tools is not none and tools | length > 0 -%}
+{%- for message in messages -%}
+  {%- if message.role == "system" -%}
+<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+
+{{ message.content }}
+{%- if has_tools %}
+
+You have access to the following tools. When you need to call one, respond ONLY with a single JSON array of tool calls (no prose, no markdown):
+[{"name": "tool_name", "arguments": {"key": "value"}}]
+Multiple parallel calls go in the same array. If no tool is suitable, reply in plain text.
+
+Available tools:
+{%- for tool in tools %}
+{{ tool.function | tojson }}
+{%- endfor %}
+{%- endif %}<|eot_id|>
+  {%- elif message.role == "user" -%}
+<|start_header_id|>user<|end_header_id|>
+
+{{ message.content }}<|eot_id|>
+  {%- elif message.role == "assistant" -%}
+<|start_header_id|>assistant<|end_header_id|>
+
+{%- if message.tool_calls %}
+[{% for tc in message.tool_calls %}{"name": "{{ tc.function.name }}", "arguments": {{ tc.function.arguments | default('{}', true) }}}{% if not loop.last %}, {% endif %}{% endfor %}]
+{%- else %}
+{{ message.content }}
+{%- endif %}<|eot_id|>
+  {%- elif message.role == "tool" -%}
+<|start_header_id|>tool<|end_header_id|>
+
+{{ message.content }}<|eot_id|>
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+<|start_header_id|>assistant<|end_header_id|>
+
+{%- endif -%}

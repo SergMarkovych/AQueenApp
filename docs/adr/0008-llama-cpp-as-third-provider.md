@@ -188,16 +188,41 @@ not the bottleneck.
 demos. Keep `Provider=ollama` + `qwen2.5-coder:7b` for the fast path; switch
 to `Provider=llamacpp` when reasoning quality matters more than wall time.
 
-### xLAM-2 still blocked
+### xLAM-2 — fixed with a custom Jinja override
 
-xLAM-2's GGUF chat template hits a Jinja bug under llama-server: at line 74
-the template does `dict(message.items() | rejectattr('0', 'equalto', 'role'))`
-which llama.cpp's MiniJa parser rejects with `selectattr: item is not an
-object`. Workaround would be `--chat-template <built-in name>` overriding the
-GGUF-embedded template, but xLAM-2 was trained on a specific tool-call format
-and a wrong template would degrade quality. Deferred until either (a) llama.cpp
-upstream fixes the MiniJa filter, (b) a community-fixed xLAM-2 GGUF appears,
-or (c) we write a custom template override.
+The GGUF-embedded chat template uses `dict(message.items() | rejectattr(...))`
+which llama.cpp's MiniJa parser rejects (`selectattr: item is not an object`).
+Custom Jinja written from xLAM-2's documented Llama-3-format prompt
+(`docs/templates-xlam2.jinja`) sidesteps the unsupported filter entirely.
+
+Caveats discovered while writing it:
+- llama-server runs `common_chat_verify_template` at startup with a sample
+  tool-call message; missing `arguments` in the rendered output fails JSON
+  validation. Fixed by `arguments | default('{}', true)` in the assistant
+  branch.
+- The template emits tool calls as a literal JSON array
+  `[{"name":..., "arguments":{...}}]` in plain `content` (the format xLAM-2
+  was trained on). llama-server's auto-parser doesn't recognise it, so
+  `message.tool_calls[]` stays empty — but `LlamaCppModelGateway`'s
+  array-shape content fallback (already in place from Phase B) catches it.
+
+Run `01KRT2A0QVJH364P2ZGJAEAX76` (xLAM-2 + custom Jinja, no spec decoding):
+- **succeeded in 3 steps, 9.27 s, 4,283 in / 240 out tokens**
+- Critic verdict: pass
+- **Fastest end-to-end of all configurations tested.** Beats bartowski
+  qwen2.5-coder-7b at 9.6 s, beats Ollama qwen2.5-coder:7b at 12.6 s
+  (26% faster), beats yesterday's qwen3-vl:8b baseline by 18.4×.
+
+Launch command:
+```
+llama-server.exe ^
+  -m  D:\tools\llama.cpp\models\Llama-xLAM-2-8B-fc-r-Q4_K_M.gguf ^
+  -ngl 999 --jinja --chat-template-file D:\tools\llama.cpp\templates\xlam2.jinja ^
+  -fa on --port 8080 -c 8192
+```
+
+The repository carries a copy at `docs/templates-xlam2.jinja` for future
+reference.
 
 ## Operational notes for a future Phase B
 

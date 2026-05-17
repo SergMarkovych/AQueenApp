@@ -176,19 +176,37 @@ Critic verdict pass with note citing the verification rule. Slower than
 Ollama qwen2.5-coder:7b (12.6 s) because Qwen3-8B's thinking-mode tokens
 dominate; not the real apples-to-apples engine win yet.
 
-### 7. xLAM-2 hit a separate Jinja runtime bug
+### 7. xLAM-2 chat-template fix — custom Jinja override
 
-**What happened.** Running `Llama-xLAM-2-8B-fc-r-Q4_K_M.gguf` via llama-server
-produced HTTP 500s on every chat-completion: `selectattr: item is not an
-object` at line 74 of the GGUF-embedded chat template. The xLAM-2 template
-uses `dict(message.items() | rejectattr('0', 'equalto', 'role'))` which
-llama.cpp's MiniJa parser doesn't support.
+**What happened first.** Running `Llama-xLAM-2-8B-fc-r-Q4_K_M.gguf` via
+llama-server produced HTTP 500s on every chat-completion: `selectattr: item
+is not an object` at line 74 of the GGUF-embedded chat template. The xLAM-2
+template uses `dict(message.items() | rejectattr('0', 'equalto', 'role'))`
+which llama.cpp's MiniJa parser doesn't support.
 
-**Why deferred.** Three options to fix: wait for upstream MiniJa filter
-support, find a community re-quant with a fixed template, or write a custom
-`--chat-template-file path.jinja` override. xLAM-2 was trained on a specific
-tool-call format and a wrong override would degrade output quality. Not
-worth chasing tonight when other candidates already worked.
+**The fix.** Wrote a custom Jinja from xLAM-2's documented Llama-3-format
+prompt (`D:\tools\llama.cpp\templates\xlam2.jinja`, copy in repo at
+`docs/templates-xlam2.jinja`). Passed via
+`--chat-template-file path.jinja --jinja`. Sidesteps the unsupported filter
+entirely. The template emits tool calls as a literal JSON array
+`[{"name":..., "arguments":{...}}]` in `content` — which our existing
+array-shape content fallback in `LlamaCppModelGateway` already handles.
+
+**One gotcha.** llama-server runs `common_chat_verify_template` at startup
+with a sample tool-call message; if `arguments` renders empty, the JSON
+fails to validate and the server refuses to start. Fixed with
+`arguments | default('{}', true)` in the assistant branch.
+
+**Result.** Run `01KRT2A0QVJH364P2ZGJAEAX76`:
+- **3 steps, 9.27 s, 4,283 in / 240 out tokens, Critic verdict pass**
+- Now the **fastest end-to-end configuration tested** — beats bartowski
+  qwen2.5-coder-7b by 3%, beats Ollama qwen2.5-coder:7b by 26%, beats the
+  session baseline by 18.4×.
+
+**Why this matters beyond the speed.** xLAM-2 is currently #1 on the Berkeley
+Function Calling Leaderboard. On harder fixtures where tool-use quality
+matters (multi-file bugs, ambiguous goals, complex parameter shapes) the
+gap over the qwen-coder family is likely to widen.
 
 ### 8. The real apples-to-apples engine win — bartowski qwen2.5-coder-7b (commit `ed188be`)
 
@@ -229,7 +247,8 @@ with the right GGUF source.
 
 | Engine | Model | End-to-end | Speedup vs start |
 |---|---|---:|---:|
-| **llamacpp** | **bartowski qwen2.5-coder-7b + spec** | **9.6 s** | **17.8×** ★ |
+| **llamacpp** | **xLAM-2 8B (custom Jinja)** | **9.27 s** | **18.4×** ★ |
+| llamacpp | bartowski qwen2.5-coder-7b + spec | 9.6 s | 17.8× |
 | Ollama | qwen2.5-coder:7b | 12.6 s | 13.6× |
 | llamacpp | Devstral 24B | ~11-12 s (n=1) | ~14-15× |
 | llamacpp | Qwen3-8B + spec | 26.3 s | 6.5× |
