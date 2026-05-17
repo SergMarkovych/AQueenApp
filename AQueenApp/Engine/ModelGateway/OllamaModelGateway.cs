@@ -113,7 +113,7 @@ public sealed class OllamaModelGateway : IModelGateway
                 await _auditor.WriteAsync(BuildAuditRow(
                     request, callId, response.ModelId, attempt, attemptStart, attemptEnd,
                     usage, stopReason.ToString(),
-                    outcome: attempt == 1 ? "success" : "retried",
+                    outcome: "success",
                     errorClass: null,
                     requestHash: requestHash,
                     responseHash: HashJson(response)), ct).ConfigureAwait(false);

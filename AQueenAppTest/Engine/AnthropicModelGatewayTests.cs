@@ -66,7 +66,7 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(2, auditor.Rows.Count);
             Assert.AreEqual("retried", auditor.Rows[0].Outcome);
             Assert.AreEqual("HttpRequestException", auditor.Rows[0].ErrorClass);
-            Assert.AreEqual("retried", auditor.Rows[1].Outcome);
+            Assert.AreEqual("success", auditor.Rows[1].Outcome);
             Assert.IsNull(auditor.Rows[1].ErrorClass);
         }
 

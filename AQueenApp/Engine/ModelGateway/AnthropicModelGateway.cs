@@ -112,7 +112,7 @@ public sealed class AnthropicModelGateway : IModelGateway
                     sdkResult.CacheReadTokens, sdkResult.CacheCreationTokens,
                     cost,
                     stopReason:   sdkResult.StopReason.ToString(),
-                    outcome:      attempt == 1 ? "success" : "retried",
+                    outcome:      "success",
                     errorClass:   null,
                     requestHash:  requestHash,
                     responseHash: responseHash),
