@@ -213,7 +213,7 @@ Run `01KRT2A0QVJH364P2ZGJAEAX76` (xLAM-2 + custom Jinja, no spec decoding):
   qwen2.5-coder-7b at 9.6 s, beats Ollama qwen2.5-coder:7b at 12.6 s
   (26% faster), beats yesterday's qwen3-vl:8b baseline by 18.4×.
 
-Launch command:
+Launch command (no spec decoding):
 ```
 llama-server.exe ^
   -m  D:\tools\llama.cpp\models\Llama-xLAM-2-8B-fc-r-Q4_K_M.gguf ^
@@ -223,6 +223,35 @@ llama-server.exe ^
 
 The repository carries a copy at `docs/templates-xlam2.jinja` for future
 reference.
+
+### xLAM-2 + Llama-3.2-1B draft for spec decoding
+
+Same family (Llama-3.x) so tokenizers match and the draft model can sit in
+front of xLAM-2's verification pipeline. Pulled
+`bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0` (1.23 GB) and ran with
+`--spec-draft-model`. Run `01KRT40CS6BWF7VQHFVWPXXKAT`:
+
+| | Wall | Steps | Tokens in / out |
+|---|---:|---:|---|
+| xLAM-2 + spec | 8.84 s | 3 | 4,283 / 253 |
+| xLAM-2 (no spec) | 9.27 s | 3 | 4,283 / 240 |
+
+**~5% gain.** Modest because xLAM-2's tool-call outputs are decisive (~20-25
+tokens per step) — spec decoding's per-step overhead eats most of the
+savings on short generations. Draft acceptance on a direct probe: 79.2%
+(19 of 24 tokens accepted). The gain would compound on longer-output
+workloads (Critic narration, multi-paragraph reasoning, code-gen). Worth
+keeping pairing config since the 1B draft is only 1.23 GB and never hurts.
+
+Launch command with spec:
+```
+llama-server.exe ^
+  -m  D:\tools\llama.cpp\models\Llama-xLAM-2-8B-fc-r-Q4_K_M.gguf ^
+  --spec-draft-model D:\tools\llama.cpp\models\Llama-3.2-1B-Instruct-Q8_0.gguf ^
+  -ngl 999 -ngld 999 --spec-draft-n-max 16 ^
+  --jinja --chat-template-file D:\tools\llama.cpp\templates\xlam2.jinja ^
+  -fa on --port 8080 -c 8192
+```
 
 ## Operational notes for a future Phase B
 
