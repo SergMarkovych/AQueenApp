@@ -16,21 +16,24 @@ public sealed class Queen
     private readonly Healer _healer;
     private readonly IExecutionAnt _ant;
     private readonly RunStore _runStore;
+    private readonly IDiffSnapshotter _diffSnapshotter;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
         ArgumentNullException.ThrowIfNull(healer);
         ArgumentNullException.ThrowIfNull(ant);
         ArgumentNullException.ThrowIfNull(runStore);
+        ArgumentNullException.ThrowIfNull(diffSnapshotter);
         _planner = planner;
         _critic = critic;
         _healer = healer;
         _ant = ant;
         _runStore = runStore;
+        _diffSnapshotter = diffSnapshotter;
     }
 
     // The runId is supplied by the caller (the HTTP layer registers a run and
@@ -68,6 +71,12 @@ public sealed class Queen
             FailureHandling: antResult.FailureHandling);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
+
+        // Phase 1 of ADR-0009: snapshot the working-dir diff for the future
+        // SemanticGrader. Computed from the ledger's edit_file actions;
+        // last-write-wins per path. Written even when the run failed.
+        var diffSnapshot = _diffSnapshotter.Compute(runId, antResult.Ledger);
+        await _runStore.WriteDiffSnapshotAsync(diffSnapshot, ct).ConfigureAwait(false);
 
         if (antResult.FailureHandling is { } failure)
         {

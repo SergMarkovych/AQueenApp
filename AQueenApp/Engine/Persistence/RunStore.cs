@@ -70,6 +70,16 @@ public sealed class RunStore
             .ConfigureAwait(false);
     }
 
+    public async Task WriteDiffSnapshotAsync(DiffSnapshot snapshot, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var dir = RunDirectory(snapshot.RunId);
+        Directory.CreateDirectory(dir);
+        var json = JsonSerializer.Serialize(snapshot, AQueenJson.Indented);
+        await File.WriteAllTextAsync(Path.Combine(dir, "diff.json"), json, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
     public async Task WriteFailureArtifactAsync(Ulid runId, FailureHandling failure, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(failure);
