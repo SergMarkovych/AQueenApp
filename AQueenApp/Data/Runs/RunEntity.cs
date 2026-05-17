@@ -1,0 +1,29 @@
+using AQueen.Messages;
+
+namespace AQueen.App.Data.Runs
+{
+    // EF entity for the run index — the queryable record of every run. The
+    // full Outcome is stored as a JSON column (OutcomeJson); the ExecutionLedger
+    // itself stays on disk as JSONL (the hybrid-persistence decision).
+    public class RunEntity
+    {
+        // ULID canonical form, 26 chars. Primary key.
+        public string RunId { get; set; }
+
+        public string Goal { get; set; }
+
+        public string WorkingDir { get; set; }
+
+        public RunStatus Status { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+
+        public DateTimeOffset? CompletedAt { get; set; }
+
+        // Serialized AQueen.Types.Outcome, populated when the run finishes.
+        public string OutcomeJson { get; set; }
+
+        // Set when background execution threw before producing an Outcome.
+        public string Error { get; set; }
+    }
+}
