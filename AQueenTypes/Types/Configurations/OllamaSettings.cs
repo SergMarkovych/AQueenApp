@@ -26,5 +26,13 @@ namespace AQueen.Types.Configurations
     {
         // "anthropic" | "ollama" | "llamacpp". See ADR-0007 and ADR-0008.
         public string Provider { get; set; } = "anthropic";
+
+        // When true, each successful model call writes its raw request and
+        // response JSON to runs/<runId>/model-bodies.jsonl alongside the
+        // hash-only audit row. Off by default; meant for diagnosing
+        // wire-format quirks (e.g. xLAM-2 array-shape tool calls, Qwen GGUF
+        // double-brace artifacts). Currently captures Ollama + llama.cpp
+        // paths; Anthropic SDK path is no-op pending SDK hook design.
+        public bool CaptureBodies { get; set; }
     }
 }

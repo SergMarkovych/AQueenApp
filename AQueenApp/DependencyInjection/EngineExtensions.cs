@@ -23,6 +23,21 @@ public static partial class ServicesExtensions
         services.AddSingleton(_ => new RunStore("runs"));
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
 
+        // Body capture (debug-only). NullModelBodyCapturer is a no-op;
+        // JsonlModelBodyCapturer writes raw bodies to model-bodies.jsonl.
+        // Selected via ModelGateway:CaptureBodies.
+        var captureBodies = string.Equals(
+            configuration["ModelGateway:CaptureBodies"], "true",
+            StringComparison.OrdinalIgnoreCase);
+        if (captureBodies)
+        {
+            services.AddSingleton<IModelBodyCapturer>(_ => new JsonlModelBodyCapturer("runs"));
+        }
+        else
+        {
+            services.AddSingleton<IModelBodyCapturer, NullModelBodyCapturer>();
+        }
+
         // Model gateway selection.
         var provider = configuration["ModelGateway:Provider"] ?? "anthropic";
         if (string.Equals(provider, "ollama", StringComparison.OrdinalIgnoreCase))

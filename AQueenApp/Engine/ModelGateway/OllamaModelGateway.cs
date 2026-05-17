@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AQueen.Types;
@@ -32,6 +33,7 @@ public sealed class OllamaModelGateway : IModelGateway
 
     private readonly IHttpClientFactory _httpFactory;
     private readonly IModelCallAuditor _auditor;
+    private readonly IModelBodyCapturer _bodyCapturer;
     private readonly OllamaSettings _settings;
     private readonly TimeProvider _clock;
     private readonly Random _jitter;
@@ -39,8 +41,9 @@ public sealed class OllamaModelGateway : IModelGateway
     public OllamaModelGateway(
         IHttpClientFactory httpFactory,
         IOptions<OllamaSettings> settings,
-        IModelCallAuditor auditor)
-        : this(httpFactory, settings.Value, auditor, TimeProvider.System, Random.Shared)
+        IModelCallAuditor auditor,
+        IModelBodyCapturer bodyCapturer)
+        : this(httpFactory, settings.Value, auditor, bodyCapturer, TimeProvider.System, Random.Shared)
     {
     }
 
@@ -48,17 +51,20 @@ public sealed class OllamaModelGateway : IModelGateway
         IHttpClientFactory httpFactory,
         OllamaSettings settings,
         IModelCallAuditor auditor,
+        IModelBodyCapturer bodyCapturer,
         TimeProvider clock,
         Random jitter)
     {
         ArgumentNullException.ThrowIfNull(httpFactory);
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(auditor);
+        ArgumentNullException.ThrowIfNull(bodyCapturer);
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(jitter);
         _httpFactory = httpFactory;
         _settings = settings;
         _auditor = auditor;
+        _bodyCapturer = bodyCapturer;
         _clock = clock;
         _jitter = jitter;
     }
@@ -79,15 +85,22 @@ public sealed class OllamaModelGateway : IModelGateway
             try
             {
                 var ollamaRequest = BuildOllamaRequest(request);
+                var requestJson = JsonSerializer.Serialize(ollamaRequest, OllamaJson);
                 using var client = _httpFactory.CreateClient(HttpClientName);
+                using var requestContent = new StringContent(requestJson, Encoding.UTF8, "application/json");
                 using var httpResponse = await client
-                    .PostAsJsonAsync("api/chat", ollamaRequest, OllamaJson, ct)
+                    .PostAsync(new Uri("api/chat", UriKind.Relative), requestContent, ct)
                     .ConfigureAwait(false);
                 httpResponse.EnsureSuccessStatusCode();
-                var ollamaResponse = await httpResponse.Content
-                    .ReadFromJsonAsync<OllamaChatResponse>(OllamaJson, ct)
-                    .ConfigureAwait(false)
+                var responseJson = await httpResponse.Content
+                    .ReadAsStringAsync(ct)
+                    .ConfigureAwait(false);
+                var ollamaResponse = JsonSerializer.Deserialize<OllamaChatResponse>(responseJson, OllamaJson)
                     ?? throw new InvalidOperationException("Ollama returned an empty response body.");
+
+                await _bodyCapturer.WriteAsync(
+                    request.RunId, callId, attempt, requestJson, responseJson, ct)
+                    .ConfigureAwait(false);
 
                 var attemptEnd = _clock.GetUtcNow();
                 var content = MapResponseContent(ollamaResponse.Message);

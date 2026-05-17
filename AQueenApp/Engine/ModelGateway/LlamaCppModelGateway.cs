@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AQueen.Types;
@@ -35,6 +36,7 @@ public sealed class LlamaCppModelGateway : IModelGateway
 
     private readonly IHttpClientFactory _httpFactory;
     private readonly IModelCallAuditor _auditor;
+    private readonly IModelBodyCapturer _bodyCapturer;
     private readonly LlamaCppSettings _settings;
     private readonly TimeProvider _clock;
     private readonly Random _jitter;
@@ -42,8 +44,9 @@ public sealed class LlamaCppModelGateway : IModelGateway
     public LlamaCppModelGateway(
         IHttpClientFactory httpFactory,
         IOptions<LlamaCppSettings> settings,
-        IModelCallAuditor auditor)
-        : this(httpFactory, settings.Value, auditor, TimeProvider.System, Random.Shared)
+        IModelCallAuditor auditor,
+        IModelBodyCapturer bodyCapturer)
+        : this(httpFactory, settings.Value, auditor, bodyCapturer, TimeProvider.System, Random.Shared)
     {
     }
 
@@ -51,17 +54,20 @@ public sealed class LlamaCppModelGateway : IModelGateway
         IHttpClientFactory httpFactory,
         LlamaCppSettings settings,
         IModelCallAuditor auditor,
+        IModelBodyCapturer bodyCapturer,
         TimeProvider clock,
         Random jitter)
     {
         ArgumentNullException.ThrowIfNull(httpFactory);
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(auditor);
+        ArgumentNullException.ThrowIfNull(bodyCapturer);
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(jitter);
         _httpFactory = httpFactory;
         _settings = settings;
         _auditor = auditor;
+        _bodyCapturer = bodyCapturer;
         _clock = clock;
         _jitter = jitter;
     }
@@ -82,15 +88,22 @@ public sealed class LlamaCppModelGateway : IModelGateway
             try
             {
                 var openAiRequest = BuildOpenAiRequest(request);
+                var requestJson = JsonSerializer.Serialize(openAiRequest, Json);
                 using var client = _httpFactory.CreateClient(HttpClientName);
+                using var requestContent = new StringContent(requestJson, Encoding.UTF8, "application/json");
                 using var httpResponse = await client
-                    .PostAsJsonAsync("v1/chat/completions", openAiRequest, Json, ct)
+                    .PostAsync(new Uri("v1/chat/completions", UriKind.Relative), requestContent, ct)
                     .ConfigureAwait(false);
                 httpResponse.EnsureSuccessStatusCode();
-                var openAiResponse = await httpResponse.Content
-                    .ReadFromJsonAsync<OpenAiChatResponse>(Json, ct)
-                    .ConfigureAwait(false)
+                var responseJson = await httpResponse.Content
+                    .ReadAsStringAsync(ct)
+                    .ConfigureAwait(false);
+                var openAiResponse = JsonSerializer.Deserialize<OpenAiChatResponse>(responseJson, Json)
                     ?? throw new InvalidOperationException("llama-server returned an empty response body.");
+
+                await _bodyCapturer.WriteAsync(
+                    request.RunId, callId, attempt, requestJson, responseJson, ct)
+                    .ConfigureAwait(false);
 
                 var attemptEnd = _clock.GetUtcNow();
                 var content = MapResponseContent(openAiResponse);
