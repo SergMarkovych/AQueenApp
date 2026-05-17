@@ -22,6 +22,7 @@ public static partial class ServicesExtensions
 
         services.AddSingleton(_ => new RunStore("runs"));
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
+        services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();
 
         // Body capture (debug-only). NullModelBodyCapturer is a no-op;
         // JsonlModelBodyCapturer writes raw bodies to model-bodies.jsonl.
