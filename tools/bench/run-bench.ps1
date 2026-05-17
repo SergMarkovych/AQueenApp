@@ -1,0 +1,234 @@
+#requires -Version 7.0
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
+    [string] $Config,
+
+    [int] $Trials = 5,
+
+    [string[]] $Fixtures = @(
+        'SampleProject',
+        'MultiFileBug',
+        'MisleadingSymptom',
+        'RefactorRename'
+    ),
+
+    [string] $ApiBase = 'http://localhost:5000',
+
+    [string] $FixturesRoot = 'D:\git\AQueenApp\tests\Fixtures',
+
+    [string] $SandboxRoot = 'D:\git\AQueenApp\tests\Fixtures\.aqueen-runs\bench',
+
+    [string] $ResultsRoot = 'D:\git\AQueenApp\tools\bench\results',
+
+    [int] $PerRunTimeoutSec = 360,
+
+    [int] $PollIntervalSec = 2,
+
+    [string] $Goal = 'Make the failing tests pass. Do not modify any file under tests/.'
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function Copy-FixtureTree {
+    param(
+        [Parameter(Mandatory)][string] $Src,
+        [Parameter(Mandatory)][string] $Dst
+    )
+    if (Test-Path -LiteralPath $Dst) {
+        Remove-Item -LiteralPath $Dst -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $Dst | Out-Null
+    $robo = robocopy $Src $Dst /E /NFL /NDL /NJH /NJS /NP /XD bin obj /XF *.user *.sln.iml
+    if ($LASTEXITCODE -ge 8) {
+        throw "robocopy failed (exit=$LASTEXITCODE) for $Src -> $Dst :: $($robo -join '; ')"
+    }
+    $global:LASTEXITCODE = 0
+}
+
+function Start-AqueenRun {
+    param(
+        [Parameter(Mandatory)][string] $ApiBase,
+        [Parameter(Mandatory)][string] $Goal,
+        [Parameter(Mandatory)][string] $WorkingDir
+    )
+    $body = @{ goal = $Goal; workingDir = $WorkingDir } | ConvertTo-Json -Compress
+    $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/runs" -ContentType 'application/json' -Body $body
+    return $resp.runId
+}
+
+function Wait-AqueenRun {
+    param(
+        [Parameter(Mandatory)][string] $ApiBase,
+        [Parameter(Mandatory)][string] $RunId,
+        [Parameter(Mandatory)][int]    $TimeoutSec,
+        [Parameter(Mandatory)][int]    $PollSec
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds $PollSec
+        try {
+            $r = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId"
+        } catch {
+            Write-Host "    [poll error: $($_.Exception.Message)]" -ForegroundColor DarkYellow
+            continue
+        }
+        if ($r.status -in @('succeeded','failed','stopped')) { return $r }
+        if ($r.PSObject.Properties['error'] -and $r.error) { return $r }
+    }
+    throw "Run $RunId did not reach terminal state in $TimeoutSec s"
+}
+
+function ConvertTo-PosixPath {
+    param([Parameter(Mandatory)][string] $Path)
+    return ($Path -replace '\\','/')
+}
+
+$batchStamp  = (Get-Date).ToString('yyyyMMdd-HHmmss')
+$batchId     = "$Config-$batchStamp"
+$batchOutDir = Join-Path $ResultsRoot $batchId
+New-Item -ItemType Directory -Force -Path $batchOutDir | Out-Null
+$resultsFile = Join-Path $batchOutDir 'results.jsonl'
+$summaryFile = Join-Path $batchOutDir 'summary.md'
+
+$batchMeta = [ordered]@{
+    batchId          = $batchId
+    config           = $Config
+    trials           = $Trials
+    fixtures         = $Fixtures
+    apiBase          = $ApiBase
+    goal             = $Goal
+    perRunTimeoutSec = $PerRunTimeoutSec
+    pollIntervalSec  = $PollIntervalSec
+    startedAt        = (Get-Date).ToString('o')
+    host             = $env:COMPUTERNAME
+}
+$batchMeta | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $batchOutDir 'batch.json') -Encoding utf8
+
+Write-Host ("Batch:    {0}" -f $batchId) -ForegroundColor Cyan
+Write-Host ("Config:   {0}" -f $Config)
+Write-Host ("Fixtures: {0}" -f ($Fixtures -join ', '))
+Write-Host ("Trials:   {0}" -f $Trials)
+Write-Host ("API:      {0}" -f $ApiBase)
+Write-Host ("Out:      {0}" -f $resultsFile)
+Write-Host ''
+
+# Sanity-check the API is reachable BEFORE we copy fixtures.
+try {
+    $null = Invoke-RestMethod -Method GET -Uri "$ApiBase/health" -TimeoutSec 5
+} catch {
+    throw "AQueen API not reachable at $ApiBase (tried GET /health): $($_.Exception.Message)"
+}
+
+$cellIndex  = 0
+$totalCells = $Fixtures.Count * $Trials
+foreach ($fx in $Fixtures) {
+    $src = Join-Path $FixturesRoot $fx
+    if (-not (Test-Path -LiteralPath $src)) { throw "Fixture not found: $src" }
+
+    for ($t = 1; $t -le $Trials; $t++) {
+        $cellIndex++
+        $sandboxLocal = Join-Path (Join-Path $SandboxRoot $batchId) ("{0}-t{1}" -f $fx, $t)
+        $sandboxApi   = ConvertTo-PosixPath -Path $sandboxLocal
+        $tag = "[{0:D2}/{1:D2}] {2,-18} trial {3}" -f $cellIndex, $totalCells, $fx, $t
+        Write-Host $tag -NoNewline
+        $cellStart = Get-Date
+        $row = [ordered]@{}
+        try {
+            Copy-FixtureTree -Src $src -Dst $sandboxLocal
+            $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $Goal -WorkingDir $sandboxApi
+            Write-Host ("  runId={0}" -f $runId) -ForegroundColor DarkGray
+            $resp = Wait-AqueenRun -ApiBase $ApiBase -RunId $runId -TimeoutSec $PerRunTimeoutSec -PollSec $PollIntervalSec
+            $cellEnd = Get-Date
+            $outcome = $null
+            if ($resp.PSObject.Properties['outcome']) { $outcome = $resp.outcome }
+            $row = [ordered]@{
+                batchId         = $batchId
+                config          = $Config
+                fixture         = $fx
+                trial           = $t
+                runId           = $runId
+                workingDir      = $sandboxApi
+                status          = $resp.status
+                result          = if ($outcome) { $outcome.result } else { $null }
+                totalSteps      = if ($outcome) { $outcome.totalSteps } else { $null }
+                totalDurationMs = if ($outcome) { $outcome.totalDurationMs } else { $null }
+                criticVerdict   = if ($outcome) { $outcome.criticVerdict } else { $null }
+                criticNotes     = if ($outcome) { $outcome.criticNotes } else { $null }
+                error           = if ($resp.PSObject.Properties['error']) { $resp.error } else { $null }
+                startedAt       = $cellStart.ToString('o')
+                endedAt         = $cellEnd.ToString('o')
+                wallSeconds     = [math]::Round(($cellEnd - $cellStart).TotalSeconds, 2)
+            }
+            $verdict = if ($row.result -eq 'success') { 'PASS' } else { 'FAIL' }
+            $color   = if ($verdict -eq 'PASS') { 'Green' } else { 'Red' }
+            Write-Host ("    -> {0} steps={1} dur={2}ms wall={3}s critic={4}" -f $verdict, $row.totalSteps, $row.totalDurationMs, $row.wallSeconds, $row.criticVerdict) -ForegroundColor $color
+        } catch {
+            $cellEnd = Get-Date
+            $row = [ordered]@{
+                batchId         = $batchId
+                config          = $Config
+                fixture         = $fx
+                trial           = $t
+                runId           = $null
+                workingDir      = $sandboxApi
+                status          = 'driver_error'
+                result          = $null
+                totalSteps      = $null
+                totalDurationMs = $null
+                criticVerdict   = $null
+                criticNotes     = $null
+                error           = $_.Exception.Message
+                startedAt       = $cellStart.ToString('o')
+                endedAt         = $cellEnd.ToString('o')
+                wallSeconds     = [math]::Round(($cellEnd - $cellStart).TotalSeconds, 2)
+            }
+            Write-Host ("    -> DRIVER_ERROR {0}" -f $_.Exception.Message) -ForegroundColor Red
+        }
+        $row | ConvertTo-Json -Compress | Add-Content -LiteralPath $resultsFile -Encoding utf8
+    }
+}
+
+# Per-fixture summary.
+Write-Host ''
+$rows = @(Get-Content -LiteralPath $resultsFile | ForEach-Object { if ($_ -and $_.Trim()) { $_ | ConvertFrom-Json } })
+$summaryRows = $rows | Group-Object fixture | ForEach-Object {
+    $g       = @($_.Group)
+    $passes  = @($g | Where-Object { $_.result -eq 'success' }).Count
+    $valid   = @($g | Where-Object { $null -ne $_.totalDurationMs })
+    $medianMs = 0
+    $meanMs   = 0
+    if ($valid.Count -gt 0) {
+        $sorted = @($valid | Sort-Object totalDurationMs)
+        $medianMs = [int]$sorted[[math]::Floor($sorted.Count / 2)].totalDurationMs
+        $meanMs   = [int](($valid | Measure-Object -Property totalDurationMs -Average).Average)
+    }
+    [pscustomobject]@{
+        Fixture  = $_.Name
+        Pass     = "$passes/$Trials"
+        MedianMs = $medianMs
+        MeanMs   = $meanMs
+    }
+}
+
+$md = @()
+$md += "# Batch $batchId"
+$md += ''
+$md += "- Config: ``$Config``"
+$md += "- Trials per fixture: $Trials"
+$md += "- Fixtures: $($Fixtures -join ', ')"
+$md += "- API: $ApiBase"
+$md += "- Started: $($batchMeta.startedAt)"
+$md += ''
+$md += '| Fixture | Pass | Median ms | Mean ms |'
+$md += '|---|---|---:|---:|'
+foreach ($r in $summaryRows) {
+    $md += ("| {0} | {1} | {2} | {3} |" -f $r.Fixture, $r.Pass, $r.MedianMs, $r.MeanMs)
+}
+$md -join "`n" | Set-Content -LiteralPath $summaryFile -Encoding utf8
+
+$summaryRows | Format-Table | Out-String | Write-Host
+Write-Host ("Wrote {0}" -f $resultsFile) -ForegroundColor Cyan
+Write-Host ("Wrote {0}" -f $summaryFile) -ForegroundColor Cyan
