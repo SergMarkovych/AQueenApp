@@ -114,18 +114,68 @@ Configuration:
 - Fixture: clean `SampleProject` staged at
   `tests/Fixtures/.aqueen-runs/qwen3-llamacpp/SampleProject`.
 
-Run `01KRSZSA4RDB0WTVV1JK7X5XFF`:
+Run `01KRSZSA4RDB0WTVV1JK7X5XFF` (Qwen3-8B + spec):
 - **succeeded** in 4 steps, 26.3 s wall, 6,206 in / 1,633 out tokens
 - Critic verdict: **pass** (cited the post-edit-tests verification rule)
 - Mechanical criteria both pass
 
+### The real apples-to-apples win — bartowski qwen2.5-coder-7b
+
+The Qwen3-8B run above is not a fair engine A/B vs Ollama's qwen2.5-coder:7b
+default (different model, different generation rate). The fair comparison
+needs the **same model** on both engines. That's `qwen2.5-coder:7b`.
+
+Official `Qwen/Qwen2.5-Coder-7B-Instruct-GGUF` ships a broken Jinja chat
+template under llama-server (emits literal `{{name:..., arguments:...}}`).
+**`bartowski/Qwen2.5-Coder-7B-Instruct-GGUF`** is the community re-quant with
+a patched template — and with the proper flags (`--jinja -fa` per the
+official llama.cpp docs) it works correctly.
+
+Run `01KRT17M9VZRAGVBCN8VMCRNVG` (bartowski qwen2.5-coder + 0.5B draft + spec):
+- **succeeded** in 3 steps, 9.6 s wall, 4,783 in / 402 out tokens
+- Critic verdict: **pass** with clean note
+- The new content fallback caught the code-fenced JSON object emitted by
+  the model (`{"name":..., "arguments":...}` inside ` ```json ` ... ` ``` `).
+
+This is the **engine swap actually winning end-to-end on the same model
+family**. Compared to Ollama qwen2.5-coder:7b (12.6 s): **24% faster wall
+time, one fewer step.**
+
 ### What this does and does not buy
 
-| Engine | Model | Fixture wall | Notes |
-|---|---|---:|---|
-| llamacpp (new) | Qwen3-8B + spec | 26.3 s | Strong reasoning, clean Critic narration |
-| Ollama (current default) | qwen2.5-coder:7b | 12.6 s | Faster on trivial fixtures |
-| Ollama | qwen3:8b | 30-50 s | Same model, no spec, no engine gain |
+| Engine | Model | Fixture wall | Steps | Notes |
+|---|---|---:|---:|---|
+| **llamacpp** | **bartowski qwen2.5-coder-7b + spec** | **9.6 s** | 3 | new fastest path |
+| Ollama | qwen2.5-coder:7b | 12.6 s | 4 | previous fastest |
+| llamacpp | Qwen3-8B + spec | 26.3 s | 4 | thinking-mode tokens |
+| Ollama | qwen3:8b | 30-50 s | 4 | same model, no spec, no engine gain |
+
+The 5× token-throughput gain from Phase A still doesn't translate to 5×
+wall time on this trivial fixture (4 steps generate so few tokens each that
+tool-dispatch + verification overhead dominate). But the **24% end-to-end
+win is real and reproducible** with the right GGUF source.
+
+### Operational notes for using bartowski qwen2.5-coder
+
+```
+llama-server.exe ^
+  -m  D:\tools\llama.cpp\models\qwen2.5-coder-7b-bartowski-q4km.gguf ^
+  --spec-draft-model D:\tools\llama.cpp\models\qwen2.5-coder-0.5b-instruct-q8_0.gguf ^
+  -ngl 999 -ngld 999 ^
+  --spec-draft-n-max 16 ^
+  --jinja -fa on ^
+  --port 8080 ^
+  -c 8192
+```
+
+The `--jinja` flag is **required** for tool-call template rendering. The
+`-fa on` flag enables flash attention. With these flags the GGUF-embedded
+template produces code-fenced JSON in `content`; the LlamaCppModelGateway's
+`TryParseInlineToolCall` strips the fence and synthesizes a `ToolUseBlock`.
+
+The official `Qwen/Qwen2.5-Coder-7B-Instruct-GGUF` does NOT work with these
+flags — it emits literal `{{...}}` braces from its broken Jinja template.
+Always pull `bartowski/` for community-patched Qwen2.5-Coder templates.
 
 The new gateway **does not** win on the Calculator.Add fixture. It's about 2×
 slower than the current Ollama default. The 5× token-throughput gain measured
