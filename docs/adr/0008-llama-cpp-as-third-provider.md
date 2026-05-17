@@ -1,7 +1,7 @@
-# ADR 0008 — llama.cpp + speculative decoding (evaluated, deferred)
+# ADR 0008 — llama.cpp + speculative decoding (integrated)
 
-- Status: **Deferred** (measurement done; integration not done)
-- Date: 2026-05-16
+- Status: **Accepted** (gateway built; in-vivo verified with Qwen3-8B)
+- Date: 2026-05-16 / Phase B: 2026-05-17
 - Deciders: Serg
 - Relates to: [ADR-0007](0007-ollama-as-optional-provider.md)
 
@@ -72,26 +72,82 @@ not Qwen2.5-Coder.** Qwen2.5-Coder remains the fastest option on Ollama.
 
 ## Decision
 
-**Defer the integration.** The speed gain (~5× on agent prompts) is real
-and motivated, but Phase B requires:
+**Integrate as a third `ModelGateway:Provider` (`llamacpp`).** llama-server's
+configuration — model selection, speculative decoding, GPU layer counts —
+stays at the server's startup flags; the gateway just needs to know where it
+listens.
 
-1. `LlamaCppModelGateway` — talks to `/v1/chat/completions`; maps the OpenAI
-   response shape (`choices[].message`, `usage.prompt_tokens/completion_tokens`)
-   onto AQueen's `ModelResponse`.
-2. A third `ModelGateway:Provider` value (`llamacpp`) and corresponding DI
-   wiring in `EngineExtensions.cs:27-43`.
-3. `LlamaCppSettings` (base URL, target model path or HF reference, draft
-   model path, spec-decode flags, GPU layer counts). Most of these belong to
-   `llama-server`'s startup flags, not the gateway, but the gateway must know
-   where llama-server is listening.
-4. A health check for llama-server's `/health` endpoint at startup, parallel
-   to what ADR-0007 says about the Ollama health probe.
-5. Tests for the new gateway (mirror the OllamaModelGatewayMapResponseTests
-   shape).
+### What landed in Phase B
 
-Realistic effort: 3-5 hours focused engineering. The owner chose to capture
-the measurement findings now and decide on the implementation in a separate
-session.
+1. **`LlamaCppModelGateway`** (`AQueenApp/Engine/ModelGateway/`) — talks to
+   `/v1/chat/completions`; maps the OpenAI response shape (`choices[].message`,
+   `usage.prompt_tokens / completion_tokens`) onto AQueen's `ModelResponse`.
+   Handles the spec quirk that `tool_calls[].function.arguments` is a
+   JSON-encoded STRING (must be parsed back to `JsonElement`).
+2. **`LlamaCppSettings`** (`AQueenTypes/Types/Configurations/OllamaSettings.cs`,
+   alongside the others) — `BaseUrl` (default `http://localhost:8080`) and
+   `ModelLabel` (informational, written into `ModelCallAuditRow.ModelId`).
+3. **DI wiring** — `EngineExtensions.cs` gets a third branch when
+   `ModelGateway:Provider = "llamacpp"`. Configuration binding added in
+   `ConfigurationExtensions.cs`. Default `appsettings.json` carries an
+   inert `LlamaCppSettings` section so the binding is always present.
+4. **Three-shape content fallback** in `MapResponseContent` — covers the
+   formats observed in Phase A:
+   - `[{"name":..., "arguments":{...}}]` — JSON array (xLAM-2)
+   - `{"name":..., "arguments":{...}}` — bare object (qwen-coder Ollama-shape)
+   - `{{"name":..., "arguments":{...}}}` — double-braced (qwen-coder llama.cpp
+     Jinja artefact)
+5. **11 unit tests** in `LlamaCppModelGatewayMapResponseTests`. Cover the
+   structured tool-call path with JSON-string arguments, all three content
+   shapes, code-fence wrappers, preamble-then-payload, parameters-vs-arguments
+   alias, no-duplication when tool_calls[] already present, empty choices.
+
+Full test suite: **150/150 pass.**
+
+### In-vivo verification (2026-05-17)
+
+Configuration:
+- `llama-server` with `Qwen3-8B-Q4_K_M.gguf` + `Qwen3-0.6B-Q8_0.gguf` as draft,
+  `--spec-draft-n-max 16`, full GPU offload, port 8080.
+- `AQueenApp` with env `ModelGateway__Provider=llamacpp`,
+  `LlamaCppSettings__BaseUrl=http://localhost:8080`.
+- Fixture: clean `SampleProject` staged at
+  `tests/Fixtures/.aqueen-runs/qwen3-llamacpp/SampleProject`.
+
+Run `01KRSZSA4RDB0WTVV1JK7X5XFF`:
+- **succeeded** in 4 steps, 26.3 s wall, 6,206 in / 1,633 out tokens
+- Critic verdict: **pass** (cited the post-edit-tests verification rule)
+- Mechanical criteria both pass
+
+### What this does and does not buy
+
+| Engine | Model | Fixture wall | Notes |
+|---|---|---:|---|
+| llamacpp (new) | Qwen3-8B + spec | 26.3 s | Strong reasoning, clean Critic narration |
+| Ollama (current default) | qwen2.5-coder:7b | 12.6 s | Faster on trivial fixtures |
+| Ollama | qwen3:8b | 30-50 s | Same model, no spec, no engine gain |
+
+The new gateway **does not** win on the Calculator.Add fixture. It's about 2×
+slower than the current Ollama default. The 5× token-throughput gain measured
+in Phase A only pays off when output tokens dominate — long reasoning chains,
+code generation, multi-file edits. For decisive 4-step tool-call trajectories
+on a trivial bug, prompt eval + tool dispatch dominate; per-token speed is
+not the bottleneck.
+
+**Position the new provider for harder fixtures**, not as the default for
+demos. Keep `Provider=ollama` + `qwen2.5-coder:7b` for the fast path; switch
+to `Provider=llamacpp` when reasoning quality matters more than wall time.
+
+### xLAM-2 still blocked
+
+xLAM-2's GGUF chat template hits a Jinja bug under llama-server: at line 74
+the template does `dict(message.items() | rejectattr('0', 'equalto', 'role'))`
+which llama.cpp's MiniJa parser rejects with `selectattr: item is not an
+object`. Workaround would be `--chat-template <built-in name>` overriding the
+GGUF-embedded template, but xLAM-2 was trained on a specific tool-call format
+and a wrong template would degrade quality. Deferred until either (a) llama.cpp
+upstream fixes the MiniJa filter, (b) a community-fixed xLAM-2 GGUF appears,
+or (c) we write a custom template override.
 
 ## Operational notes for a future Phase B
 

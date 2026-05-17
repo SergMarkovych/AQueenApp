@@ -103,6 +103,8 @@ canon, not in code.
 | [0004](adr/0004-king-folded-into-planner-at-v1.md) | Accepted | King folded into Planner; extraction triggers documented. |
 | [0005](adr/0005-re-architect-as-web-service.md) | Accepted | Re-architect as a web service in the house architecture; async run API (202 + poll). |
 | [0006](adr/0006-hybrid-persistence.md) | Accepted | Hybrid persistence: EF run index over SQLite, JSONL ledgers on disk. |
+| [0007](adr/0007-ollama-as-optional-provider.md) | Accepted — supersedes 0002 in part | Ollama as a second `IModelGateway` provider for local-model runs. |
+| [0008](adr/0008-llama-cpp-as-third-provider.md) | Accepted | llama.cpp + speculative decoding as a third provider for token-heavy workloads. |
 
 ## 6. Build phases
 

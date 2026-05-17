@@ -13,7 +13,7 @@ public static partial class ServicesExtensions
     // Registers the agent engine: Model Gateway, Action Sandbox, Execution Ants,
     // the Deliberation / Repair roles, and the run-tree persistence store.
     // The model gateway is selected by ModelGateway:Provider configuration
-    // ("anthropic" | "ollama") — see docs/adr/0007-ollama-as-optional-provider.md.
+    // ("anthropic" | "ollama" | "llamacpp") — see ADR-0007 and ADR-0008.
     public static void AddAgentEngine(this IServiceCollection services, IConfiguration configuration)
     {
         // Infrastructure shared by every provider.
@@ -36,6 +36,16 @@ public static partial class ServicesExtensions
                 client.Timeout = TimeSpan.FromMinutes(5);
             });
             services.AddSingleton<IModelGateway, OllamaModelGateway>();
+        }
+        else if (string.Equals(provider, "llamacpp", StringComparison.OrdinalIgnoreCase))
+        {
+            var baseUrl = configuration["LlamaCppSettings:BaseUrl"] ?? "http://localhost:8080";
+            services.AddHttpClient(LlamaCppModelGateway.HttpClientName, client =>
+            {
+                client.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
+                client.Timeout = TimeSpan.FromMinutes(5);
+            });
+            services.AddSingleton<IModelGateway, LlamaCppModelGateway>();
         }
         else
         {

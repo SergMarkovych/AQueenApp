@@ -8,6 +8,7 @@ public static partial class ServicesExtensions
     {
         services.Configure<AQueenSettings>(configuration.GetSection("AQueenSettings"));
         services.Configure<OllamaSettings>(configuration.GetSection("OllamaSettings"));
+        services.Configure<LlamaCppSettings>(configuration.GetSection("LlamaCppSettings"));
         services.Configure<ModelGatewayOptions>(configuration.GetSection("ModelGateway"));
     }
 }
