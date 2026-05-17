@@ -468,3 +468,74 @@ the run loads with empty ledger/model-calls. Analyzer tests bumped from
 
 Together these reduce the remaining "what's still open" list from five
 items to three (audit body capture, retry-policy 5xx, xLAM-2 deferred).
+
+---
+
+## 2026-05-17 — Multi-fixture bake-off: "best for coding" answered
+
+The Calculator.Add fixture is a one-line typo — too trivial to discriminate
+between models. Authored three harder fixtures + kept Sample as the
+control, then ran each across four model configurations.
+
+### Fixtures
+
+| Name | Files | Bug | What it tests |
+|---|---|---|---|
+| `SampleProject` | 1 src + 1 test | `Add` returns `x - y` | trivial pattern-match (baseline) |
+| `MultiFileBug` | 3 src + 1 test | `PercentDiscount.Apply` returns the discount amount, not the final price | trace through interface → impl → consumer |
+| `MisleadingSymptom` | 2 src + 1 test | Error msg names `Order.TotalWithTax`, but `TaxCalculator.Compute` is the actual culprit (missed `/ 10000` for basis-point conversion) | does the model trust the symptom or trace the call chain? |
+| `RefactorRename` | 1 src + 1 test | Tests call `Total` / `TotalWithTax`, source has `ComputeTotal` / `ComputeTotalWithTax` (plus internal `Receipt` call site) | systematic rename, multiple call sites |
+
+### Results — 16 runs (4 models × 4 fixtures)
+
+| Fixture | xLAM-2 + spec | bartowski coder-7b + spec | qwen2.5-coder:7b (Ollama) | Qwen3-8B + spec |
+|---|---|---|---|---|
+| SampleProject | ✅ 8.6 s / 3 steps | ❌ 11.4 s | ❌ 14.8 s | ✅ 32.8 s / 3 steps |
+| MultiFileBug | ✅ 6.3 s / 5 steps | ✅ 10.4 s / 5 steps | ❌ 7.8 s | ✅ 72.7 s / 5 steps |
+| MisleadingSymptom | ❌ 23.8 s (12 steps, maxed) | ✅ 14.2 s / 7 steps | ❌ 9.2 s (12 steps, maxed) | ✅ 100.9 s / 5 steps |
+| RefactorRename | ❌ 5.8 s | ❌ 8.9 s | ✅ 7.6 s / 4 steps | ✅ 41.9 s / 4 steps |
+| **Pass count** | **2/4** | **2/4** | **1/4** | **4/4** ★ |
+
+### Calling the question
+
+**"Is xLAM-2 the best model for coding?"** — **No.** xLAM-2 is fastest at
+tool-call mechanics (BFCL #1 is exactly that metric) but it tied with
+bartowski coder at 2/4 and lost MisleadingSymptom badly (thrashed for 12
+steps).
+
+**Qwen3-8B with thinking-mode wins overall.** 4-of-4 pass — the only model
+that didn't fail any fixture. It's 4-10× slower per run because the
+thinking-mode chain-of-thought tokens dominate wall time, but it's
+**2× more reliable**.
+
+The fast-coder family (qwen2.5-coder and xLAM-2) are **mechanically
+correct on simple bugs** but lack the reasoning chain to handle:
+- Misleading symptoms (xLAM-2 stuck looking at Order, never traced to TaxCalculator)
+- Systematic refactors (both coder variants emitted partial fixes that
+  broke internal call sites)
+
+### Honest caveats
+
+- **n=1 per (model, fixture).** Temperature 0.2 means non-determinism;
+  same model on Ollama vs llama.cpp got different outcomes on SampleProject
+  (one failed, one passed historically). Some "failures" in this matrix
+  might pass on a re-run. Multi-trial would tighten the conclusion.
+- **No quality grading beyond "tests pass."** A model that adds `Total`
+  as an alias to `ComputeTotal` (without fixing the internal `Receipt`
+  call) might pass tests in some scenarios but leave a broken refactor.
+  The mechanical `dotnet test exit 0` check doesn't catch that.
+- **Token cost ignored.** Qwen3-8B spent ~10× more output tokens than
+  xLAM-2 to get its 4/4 pass rate. On hosted models with metered tokens,
+  the trade-off would shift.
+
+### Recommended defaults, by workload
+
+| Workload | Recommended model | Why |
+|---|---|---|
+| Trivial typo / one-line fix demo | xLAM-2 + Llama-3.2-1B-spec | Fastest, 8.8 s end-to-end on the fixture |
+| Multi-file bug, real reasoning needed | **Qwen3-8B + Qwen3-0.6B-spec** | Only model that solved Misleading + Refactor reliably |
+| Production fallback if you want a single config | Qwen3-8B + spec | Higher pass rate beats higher speed for real bugs |
+
+The fast path stays useful for demos; **harder workloads should run on
+Qwen3-8B.** This inverts what the Calculator.Add-only bake-off suggested
+yesterday.
