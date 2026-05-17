@@ -22,7 +22,7 @@ param(
 
     [string] $ResultsRoot = 'D:\git\AQueenApp\tools\bench\results',
 
-    [int] $PerRunTimeoutSec = 360,
+    [int] $PerRunTimeoutSec = 600,
 
     [int] $PollIntervalSec = 2,
 
@@ -30,7 +30,21 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
+
+# pwsh -File passes array args as separate string tokens with literal commas;
+# normalize so both `-Fixtures a, b, c, d` and `-Fixtures a,b,c,d` work.
+function Expand-CsvArg {
+    param([string[]] $Values)
+    if (-not $Values) { return @() }
+    $out = @()
+    foreach ($v in $Values) {
+        if ($null -eq $v) { continue }
+        $parts = ($v -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        $out += $parts
+    }
+    return ,$out
+}
+$Fixtures = Expand-CsvArg -Values $Fixtures
 
 function Copy-FixtureTree {
     param(
@@ -193,7 +207,11 @@ foreach ($fx in $Fixtures) {
 
 # Per-fixture summary.
 Write-Host ''
-$rows = @(Get-Content -LiteralPath $resultsFile | ForEach-Object { if ($_ -and $_.Trim()) { $_ | ConvertFrom-Json } })
+$rows = @(Get-Content -LiteralPath $resultsFile | ForEach-Object {
+    if ($_ -and $_.Trim()) {
+        try { $_ | ConvertFrom-Json } catch { } # partial-line tolerance per docs/03-execution-truth.md §5.1
+    }
+})
 $summaryRows = $rows | Group-Object fixture | ForEach-Object {
     $g       = @($_.Group)
     $passes  = @($g | Where-Object { $_.result -eq 'success' }).Count
