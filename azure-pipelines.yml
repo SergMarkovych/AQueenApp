@@ -1,0 +1,89 @@
+# AQueenApp CI/CD — feeds devops-bootstrap design D3
+# AB#10: CI baseline (Build + Test + Publish artifact). Deploy stage stubbed; activates post-AB#2 PAYG.
+
+trigger:
+  branches:
+    include: [main]
+  tags:
+    include: ['v*', 'auto/v*']
+
+pr:
+  branches:
+    include: [main]
+
+variables:
+  buildConfiguration: 'Release'
+  solution: '$(Build.SourcesDirectory)/AQueenApp.slnx'
+
+stages:
+  - stage: Build
+    displayName: 'Build + Test + Publish artifact'
+    jobs:
+      - job: build_test_publish
+        pool:
+          vmImage: 'windows-latest'
+        steps:
+          - task: UseDotNet@2
+            displayName: 'Use .NET 10 SDK'
+            inputs:
+              packageType: 'sdk'
+              version: '10.x'
+
+          - task: DotNetCoreCLI@2
+            displayName: 'Restore'
+            inputs:
+              command: 'restore'
+              projects: '$(solution)'
+
+          - task: DotNetCoreCLI@2
+            displayName: 'Build'
+            inputs:
+              command: 'build'
+              projects: '$(solution)'
+              arguments: '--configuration $(buildConfiguration) --no-restore'
+
+          - task: DotNetCoreCLI@2
+            displayName: 'Test'
+            inputs:
+              command: 'test'
+              projects: '**/*AppTest.csproj'
+              arguments: '--configuration $(buildConfiguration) --no-build --collect:"XPlat Code Coverage"'
+
+          - task: DotNetCoreCLI@2
+            displayName: 'Publish AQueenApp'
+            inputs:
+              command: 'publish'
+              publishWebProjects: false
+              projects: 'AQueenApp/AQueenApp.csproj'
+              arguments: '--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory) --no-build'
+              zipAfterPublish: true
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish artifact: drop'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+              ArtifactName: 'drop'
+
+  - stage: Deploy
+    displayName: 'Deploy to Azure App Service (Phase 3 — pending PAYG)'
+    # Run only on tag triggers (v* or auto/v*); skip on branch/PR builds.
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/'))
+    dependsOn: Build
+    jobs:
+      - deployment: deploy_placeholder
+        displayName: 'Deploy stage (currently no-op)'
+        # Environment binding deferred until AB#2 (PAYG) + Azure resources exist.
+        # Per D2: tag prefix selects Environment.
+        # environment: ${{ contains(variables['Build.SourceBranch'], 'refs/tags/auto/') && 'prod-canadacentral-aqueenapp-auto' || 'prod-canadacentral-aqueenapp' }}
+        environment: 'placeholder'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    echo "Deploy stage placeholder. Real deploy activates post-AB#2 (PAYG upgrade)."
+                    echo "Source ref: $(Build.SourceBranch)"
+                    echo "When activated, AzureWebApp@1 task will deploy artifact: drop"
+                  displayName: 'Placeholder deploy step (no-op)'
