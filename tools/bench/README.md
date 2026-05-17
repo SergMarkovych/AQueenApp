@@ -1,0 +1,83 @@
+# tools/bench
+
+Multi-trial bake-off harness for the AQueen run pipeline. Built for AB#6.
+
+The driver script POSTs runs against a live AQueen Web API, copies fixtures
+into per-trial sandbox directories, polls for terminal state, and writes one
+JSON Lines row per run. The aggregator then collapses several batches into a
+single comparison table.
+
+## Usage
+
+### 1. Start AQueen with the model config you want to measure
+
+```powershell
+$env:ModelGateway__Provider = 'llamacpp'
+$env:LlamaCppSettings__BaseUrl = 'http://localhost:8080'
+$env:LlamaCppSettings__ModelLabel = 'qwen3-8b-spec'
+dotnet run --project D:\git\AQueenApp\AQueenApp\AQueenApp.csproj --no-launch-profile
+```
+
+(or Ollama: `$env:ModelGateway__Provider='ollama'; $env:OllamaSettings__Model='qwen2.5-coder:7b'`)
+
+### 2. Run the bench for that config
+
+```powershell
+pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 `
+    -Config qwen3-8b-spec `
+    -Trials 5 `
+    -ApiBase http://localhost:5000
+```
+
+Output lands in `tools\bench\results\<Config>-<timestamp>\`:
+
+- `batch.json` — what was configured
+- `results.jsonl` — one row per run (appended live, so progress survives Ctrl-C)
+- `summary.md` — per-fixture pass / median wall time for this batch
+
+### 3. Swap the model and run again
+
+Stop AQueen. Stop llama-server. Relaunch llama-server with the next config's
+flags (see `docs/session-2026-05-16-llamacpp-integration.md` for the canonical
+launch commands). Re-export env vars. Restart AQueen. Re-run step 2 with the
+new `-Config` label.
+
+### 4. Aggregate across batches
+
+Once all configs have run:
+
+```powershell
+pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\aggregate.ps1
+```
+
+Writes `tools\bench\results\aggregate.md` with:
+- Pass-rate matrix (fixtures × configs)
+- Per-config totals
+- Median wall time + stddev per cell
+
+### Selecting / ordering batches
+
+```powershell
+# Only use specific batches (no-space comma form when invoked via `pwsh -File`):
+.\aggregate.ps1 -Batches qwen3-8b-spec-20260517-053500,xlam2-spec-20260517-061200
+
+# Force column order in the markdown:
+.\aggregate.ps1 -ConfigOrder xlam2-spec,qwen25coder-bart-spec,qwen25coder-ollama,qwen3-8b-spec
+```
+
+Both `-Batches` and `-ConfigOrder` accept comma-separated values; the
+script splits internally. Use `a,b,c` not `a, b, c` when launching via
+`pwsh -NoProfile -File ...` — `-File` mode doesn't parse array args
+across spaces and tokens leak into other positional parameters.
+
+## Conventions
+
+- `-Config` is a *label*, not a switch. The driver does not change AQueen's
+  model — that's controlled by env vars / appsettings on the AQueen process.
+  The label just tags rows and names the output directory.
+- Sandbox dirs live under `tests\Fixtures\.aqueen-runs\bench\<batchId>\` and
+  are deleted + re-copied each trial, so trials don't see each other's edits.
+- `dotnet test exit 0` defines pass. The Critic verdict is captured too but
+  has no veto in the mechanical pass/fail count.
+- The driver fails loudly if AQueen is not reachable on `/health`. Start the
+  app before invoking the script.

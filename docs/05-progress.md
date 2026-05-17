@@ -539,3 +539,129 @@ correct on simple bugs** but lack the reasoning chain to handle:
 The fast path stays useful for demos; **harder workloads should run on
 Qwen3-8B.** This inverts what the Calculator.Add-only bake-off suggested
 yesterday.
+
+---
+
+## 2026-05-17 — Multi-trial bake-off: n=5 confirms Qwen3-8B (AB#6)
+
+The previous section recommended switching the production default to
+Qwen3-8B based on a 4/4 pass rate, but the data was n=1 per cell at
+Temperature 0.2. That's a single sample from a non-deterministic process —
+not enough to act on. Built a reusable bench harness (`tools/bench/`) and
+re-ran the matrix at n=5 against the same 4 fixtures and 4 model configs.
+
+### Setup
+
+- Harness in `tools/bench/`:
+  - `run-bench.ps1` — POSTs runs to AQueen, copies each fixture into a
+    per-trial sandbox under `tests/Fixtures/.aqueen-runs/bench/<batchId>/`,
+    polls until terminal, writes one JSON Lines row per run.
+  - `aggregate.ps1` — collapses N batch directories into a 4×4 markdown
+    table with pass-rates, median wall-time, and stddev.
+  - `OPERATOR-PLAYBOOK.md` — copy-paste recipe per config (llama-server
+    flags + AQueen env vars).
+- 4 batches × 4 fixtures × 5 trials = **80 runs**, each (model, fixture)
+  cell gets n=5 instead of n=1.
+- Same fixtures as yesterday: SampleProject, MultiFileBug, MisleadingSymptom,
+  RefactorRename.
+- Same prompt, same Critic/floor logic, same `IdeAnt` system prompt.
+
+### Pass rates (n=5 per cell)
+
+| Fixture | xlam2-spec | qwen25coder-bart-spec | qwen25coder-ollama | qwen3-8b-spec |
+|---|---|---|---|---|
+| SampleProject | 5/5 | 1/5 | 0/5 | 5/5 |
+| MultiFileBug | 2/5 | 1/5 | 2/5 | 5/5 |
+| MisleadingSymptom | 0/5 | 1/5 | 0/5 | 5/5 |
+| RefactorRename | 0/5 | 1/5 | 1/5 | 4/5 |
+| **Total** | **7/20 (35%)** | **4/20 (20%)** | **3/20 (15%)** | **19/20 (95%)** |
+
+Full aggregate (incl. wall-time variance) in `tools/bench/results/aggregate.md`.
+
+### What n=5 changed vs the n=1 picture
+
+- **Qwen3-8B + spec: 4/4 → 19/20 (95%).** Headline holds. The single fail
+  was RefactorRename trial 1 (5 steps, 82.5 s, agent emitted an incomplete
+  rename and `dotnet test` rejected). Trials 2-5 of the same cell all
+  passed in 36-78 s.
+- **xLAM-2 + spec: 2/4 → 7/20 (35%).** Story matches but tightened. The
+  n=1 MultiFileBug pass was the lucky one of 5; SampleProject is genuinely
+  5/5; Misleading and Refactor are genuinely 0/5. Tool-call mechanics
+  are excellent, coding reasoning is absent.
+- **bartowski qwen2.5-coder-7b + spec: 2/4 → 4/20 (20%).** *This is the
+  surprise.* The n=1 said 2/4 pass; n=5 shows exactly 1/5 per fixture
+  across the board. The original 2/4 was closer to the noise floor than
+  the data suggested — bartowski isn't reliably better than vanilla
+  Ollama coder.
+- **qwen2.5-coder:7b Ollama: 1/4 → 3/20 (15%).** RefactorRename's n=1
+  pass was the lucky 1/5. MultiFileBug went from n=1 fail to n=5 2/5 —
+  occasional luck the other way. Net: noise floor for the qwen-coder
+  family on real bugs.
+
+### Wall-time variance (median ms per cell)
+
+| Fixture | xlam2 | bart-coder | ollama-coder | qwen3-8b |
+|---|---:|---:|---:|---:|
+| SampleProject | 8,021 ±2,347 | 10,163 ±1,734 | 9,683 ±6,668 | 27,828 ±7,007 |
+| MultiFileBug | 10,011 ±2,425 | 10,513 ±1,421 | 8,313 ±3,787 | 46,702 ±4,408 |
+| MisleadingSymptom | 14,913 ±3,638 | 10,516 ±1,484 | 10,357 ±1,364 | 65,642 ±27,269 |
+| RefactorRename | 8,312 ±1,377 | 6,544 ±1,339 | 11,220 ±3,485 | 48,900 ±23,005 |
+
+Qwen3-8B is **3-7× slower per cell** than the fast-coder family, and its
+thinking-mode introduces high stddev (up to ±27 s on Misleading) because
+the chain-of-thought length is input-dependent. The qwen-coder family's
+fast-and-noisy floor is 7-15 s per cell regardless of fixture; they're
+fast because they're brief, not because they're efficient.
+
+### Honest caveats
+
+- **n=5 still isn't large.** A 1/5 cell could swing to 0/5 or 2/5 on
+  re-run; a 4/5 cell could swing to 3/5 or 5/5. The Qwen3-8B 19/20
+  result is robust enough to act on (binomial 95% CI roughly [75%, 99%]);
+  cells in the middle (2/5, 1/5) are statistically indistinguishable
+  from each other.
+- **Calculator-fixture warmth.** B1 (Ollama) ran on a cold session
+  start; B2-B4 ran with the inference servers already warmed. First
+  trials in B1 are 2-3× slower than subsequent ones, which depresses
+  the median for that batch. Wall-time numbers between B1 and B2-B4
+  aren't strictly apples-to-apples.
+- **Mechanical pass ≠ correct refactor.** The single Qwen3-8B fail and
+  the bartowski 1/5 passes were graded only on `dotnet test exit 0`.
+  Half-done refactors that happen to satisfy the test set still grade
+  as pass. Semantic grading remains open follow-up #5.
+
+### Recommendation: switch the production default
+
+`appsettings.json` currently has:
+```json
+"ModelGateway": { "Provider": "anthropic" },
+"OllamaSettings": { "Model": "qwen3-vl:8b" }
+```
+
+With Anthropic still blocked (no API key on rig) and `qwen3-vl:8b` at the
+171 s baseline that started this whole exercise, neither is the right
+default. **Recommended new default:**
+
+```json
+"ModelGateway": { "Provider": "llamacpp" },
+"LlamaCppSettings": {
+  "BaseUrl": "http://localhost:8080",
+  "ModelLabel": "qwen3-8b-spec"
+}
+```
+
+The operator still launches `llama-server` with the Qwen3-8B + 0.6B-spec
+flags (see `tools/bench/OPERATOR-PLAYBOOK.md` B4). For fast demos,
+override with `$env:LlamaCppSettings__ModelLabel='xlam2-spec'` and
+relaunch llama-server with the xLAM-2 GGUF — the appsettings change is
+config, not code, so the override path is one env var.
+
+### Status of the 5 open follow-ups from the prior session log
+
+1. **Audit body capture** — still open.
+2. **RetryPolicy 5xx investigation** — still open.
+3. **Ambiguous-goal fixture** — still open (needs design discussion).
+4. **Multi-trial bake-off** — **closed by this section.** Harness lives
+   in `tools/bench/` for future re-runs.
+5. **Semantic quality grading** — still open; partially motivated by the
+   1/5 bartowski passes whose "correctness" isn't really validated.

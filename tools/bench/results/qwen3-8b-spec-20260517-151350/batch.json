@@ -1,0 +1,17 @@
+{
+  "batchId": "qwen3-8b-spec-20260517-151350",
+  "config": "qwen3-8b-spec",
+  "trials": 5,
+  "fixtures": [
+    "SampleProject",
+    "MultiFileBug",
+    "MisleadingSymptom",
+    "RefactorRename"
+  ],
+  "apiBase": "http://localhost:5000",
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "perRunTimeoutSec": 600,
+  "pollIntervalSec": 2,
+  "startedAt": "2026-05-17T15:13:50.0446058-04:00",
+  "host": "MYSERVER"
+}

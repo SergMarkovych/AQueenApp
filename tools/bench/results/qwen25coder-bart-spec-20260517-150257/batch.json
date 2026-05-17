@@ -1,0 +1,17 @@
+{
+  "batchId": "qwen25coder-bart-spec-20260517-150257",
+  "config": "qwen25coder-bart-spec",
+  "trials": 5,
+  "fixtures": [
+    "SampleProject",
+    "MultiFileBug",
+    "MisleadingSymptom",
+    "RefactorRename"
+  ],
+  "apiBase": "http://localhost:5000",
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "perRunTimeoutSec": 360,
+  "pollIntervalSec": 2,
+  "startedAt": "2026-05-17T15:02:57.7212828-04:00",
+  "host": "MYSERVER"
+}

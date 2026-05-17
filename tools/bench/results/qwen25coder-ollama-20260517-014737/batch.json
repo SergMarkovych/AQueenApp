@@ -1,0 +1,17 @@
+{
+  "batchId": "qwen25coder-ollama-20260517-014737",
+  "config": "qwen25coder-ollama",
+  "trials": 5,
+  "fixtures": [
+    "SampleProject",
+    "MultiFileBug",
+    "MisleadingSymptom",
+    "RefactorRename"
+  ],
+  "apiBase": "http://localhost:5000",
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "perRunTimeoutSec": 360,
+  "pollIntervalSec": 2,
+  "startedAt": "2026-05-17T01:47:37.0196454-04:00",
+  "host": "MYSERVER"
+}

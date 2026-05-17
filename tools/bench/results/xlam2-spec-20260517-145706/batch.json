@@ -1,0 +1,17 @@
+{
+  "batchId": "xlam2-spec-20260517-145706",
+  "config": "xlam2-spec",
+  "trials": 5,
+  "fixtures": [
+    "SampleProject",
+    "MultiFileBug",
+    "MisleadingSymptom",
+    "RefactorRename"
+  ],
+  "apiBase": "http://localhost:5000",
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "perRunTimeoutSec": 360,
+  "pollIntervalSec": 2,
+  "startedAt": "2026-05-17T14:57:06.4613759-04:00",
+  "host": "MYSERVER"
+}
