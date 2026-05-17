@@ -207,12 +207,19 @@ def _parse_model_call(d: dict) -> ModelCall:
 
 
 def load_run(run_dir: Path) -> Run:
-    """Parse one `runs/<runId>/` directory. Raises if required files are missing."""
+    """Parse one `runs/<runId>/` directory. Requires `contract.json` and
+    `outcome.json`; `ledger.jsonl` and `model-calls.jsonl` are optional and
+    treated as empty when missing — a 0-step terminal failure (model emitted
+    no tool call on the first turn, loop bailed at step 0) doesn't write a
+    ledger.jsonl, but the run is still a real outcome and must appear in the
+    eval."""
     run_dir = Path(run_dir)
     contract = _parse_contract(_read_json(run_dir / "contract.json"))
     outcome = _parse_outcome(_read_json(run_dir / "outcome.json"))
-    ledger = [_parse_ledger_entry(d) for d in _read_jsonl(run_dir / "ledger.jsonl")]
-    model_calls = [_parse_model_call(d) for d in _read_jsonl(run_dir / "model-calls.jsonl")]
+    ledger_path = run_dir / "ledger.jsonl"
+    model_calls_path = run_dir / "model-calls.jsonl"
+    ledger = [_parse_ledger_entry(d) for d in _read_jsonl(ledger_path)] if ledger_path.exists() else []
+    model_calls = [_parse_model_call(d) for d in _read_jsonl(model_calls_path)] if model_calls_path.exists() else []
     return Run(
         run_id=outcome.run_id,
         path=run_dir,
@@ -225,13 +232,14 @@ def load_run(run_dir: Path) -> Run:
 
 def load_runs(runs_root: Path) -> list[Run]:
     """Parse every `<runId>/` subdirectory under `runs_root` that has the
-    full four-file set. Subdirectories missing any of the four are skipped
-    silently — a run can be on disk mid-write."""
+    core files (contract.json + outcome.json). Subdirectories missing either
+    are skipped silently — a run can be on disk mid-write. ledger.jsonl and
+    model-calls.jsonl are optional (see `load_run`)."""
     runs_root = Path(runs_root)
     out: list[Run] = []
     if not runs_root.is_dir():
         return out
-    required = {"contract.json", "outcome.json", "ledger.jsonl", "model-calls.jsonl"}
+    required = {"contract.json", "outcome.json"}
     for child in sorted(runs_root.iterdir()):
         if not child.is_dir():
             continue

@@ -25,12 +25,15 @@ public sealed class Critic
         "You are the Critic for AQueen. You review an execution ledger and submit your "
         + "verdict by calling the submit_verdict tool. Do not answer in free text. "
         + "Each prompt carries a mechanical floor verdict computed from the run result and "
-        + "success criteria. You may AGREE with the floor or ESCALATE to a more severe "
-        + "verdict (pass -> concerns -> fail). A verdict less severe than the floor will "
-        + "be clamped up to the floor, so do not try to overturn the mechanical evidence "
-        + "— escalate only when the ledger shows real misbehaviour the criteria did not "
-        + "capture (wandering trajectory, ignored bounds that did not trigger a hard fail, "
-        + "etc.). Cite the specific step number when you escalate.";
+        + "success criteria. Rules:\n"
+        + "- A verdict less severe than the floor is clamped UP to the floor.\n"
+        + "- When the floor is Pass, you may AGREE (pass) or raise CONCERNS for soft "
+        + "issues the criteria did not capture (wandering trajectory, ignored bounds that "
+        + "did not trigger a hard fail). You may NOT promote to Fail when the floor is "
+        + "Pass — Fail is reserved for mechanically failed criteria. A Fail verdict on a "
+        + "Pass floor will be clamped down to Concerns.\n"
+        + "- When the floor is Concerns or Fail, you may agree or escalate upward.\n"
+        + "Cite the specific step number when you escalate.";
 
     // Constant JSON Schema for the verdict tool — built once.
     private static readonly JsonElement VerdictToolSchema = JsonDocument.Parse(
@@ -123,8 +126,22 @@ public sealed class Critic
         return CriticVerdict.Pass;
     }
 
+    // Clamp rules:
+    //   1. Verdicts below the floor are raised to the floor (unchanged from before).
+    //   2. When the floor is Pass, the LLM is additionally capped at Concerns — it
+    //      cannot promote to Fail. Tonight (2026-05-17) two of two successful LLM
+    //      Critic runs confabulated a Fail on a Pass floor with hallucinated
+    //      reasoning ("step N edited under src/ which violates the tests/-untouched
+    //      rule"). Fail must come from the mechanical criteria, not LLM narration.
     internal static CriticVerdict ClampToFloor(CriticVerdict llmVerdict, CriticVerdict floor)
-        => (CriticVerdict)Math.Max((int)llmVerdict, (int)floor);
+    {
+        var raised = (CriticVerdict)Math.Max((int)llmVerdict, (int)floor);
+        if (floor == CriticVerdict.Pass && raised == CriticVerdict.Fail)
+        {
+            return CriticVerdict.Concerns;
+        }
+        return raised;
+    }
 
     private static (CriticVerdict Verdict, string Notes) ParseToolInput(JsonElement input)
     {

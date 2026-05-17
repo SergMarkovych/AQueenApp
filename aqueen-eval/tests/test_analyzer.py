@@ -16,18 +16,21 @@ def test_summarize_counts_outcomes_and_critic_verdicts():
     runs = load_runs(FIXTURES)
     s = summarize(runs)
 
-    assert s.total_runs == 2
+    # 01TESTSUCCESS (success/pass) + 01TESTFAILURE (failure/concerns) +
+    # 01ZEROSTEP (failure/fail, 0-step, no ledger/model-calls).
+    assert s.total_runs == 3
     assert s.by_result["success"] == 1
-    assert s.by_result["failure"] == 1
+    assert s.by_result["failure"] == 2
     assert s.by_critic_verdict["pass"] == 1
     assert s.by_critic_verdict["concerns"] == 1
+    assert s.by_critic_verdict["fail"] == 1
 
 
 def test_summarize_aggregates_tokens_and_cost():
     s = summarize(load_runs(FIXTURES))
-    # success: 2000 in / 200 out; failure: 1500 in / 600 out.
-    assert s.total_input_tokens == 3500
-    assert s.total_output_tokens == 800
+    # success: 2000 in / 200 out; failure: 1500 in / 600 out; 0-step: 1300 in / 30 out.
+    assert s.total_input_tokens == 2000 + 1500 + 1300
+    assert s.total_output_tokens == 200 + 600 + 30
     assert s.total_cost == Decimal("0.000000")
 
 
@@ -55,7 +58,7 @@ def test_summarize_per_model_stats_split_by_model_id():
 def test_render_markdown_contains_key_sections():
     md = render_markdown(summarize(load_runs(FIXTURES)))
     for section in (
-        "Total runs: **2**",
+        "Total runs: **3**",
         "## Outcome",
         "## Critic verdict",
         "## Run averages",

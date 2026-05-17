@@ -35,10 +35,12 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         [DataRow("pass", CriticVerdict.Pass)]
         [DataRow("concerns", CriticVerdict.Concerns)]
-        [DataRow("fail", CriticVerdict.Fail)]
-        public async Task ReviewAsync_ToolCall_AllVerdictValuesMapWhenFloorIsPass(string wireValue, CriticVerdict expected)
+        [DataRow("fail", CriticVerdict.Concerns)]
+        public async Task ReviewAsync_ToolCall_FloorPass_FailIsCappedToConcerns(string wireValue, CriticVerdict expected)
         {
-            // Floor = Pass (Success + all criteria pass) so every wire verdict survives unchanged.
+            // Floor = Pass (Success + all criteria pass). Pass and Concerns pass
+            // through; the LLM saying Fail is capped down to Concerns by the
+            // tightened clamp — Fail on a Pass floor is presumed confabulation.
             var gateway = new FakeModelGateway(_ => BuildToolUseResponse(verdict: wireValue, notes: "n"));
             var critic = new Critic(gateway);
 
@@ -199,16 +201,15 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public async Task ReviewAsync_FloorPass_LLMEscalatesToFail_PassedThrough()
+        public async Task ReviewAsync_FloorPass_LLMSaysFail_CappedToConcerns()
         {
-            // The clamp is upward-only: floor=Pass + LLM=Fail is allowed.
-            // The enriched prompt (proved in BuildReviewPrompt_IncludesPathArgsAndCriteriaResults_AndFloor)
-            // is the real defense against today's confabulation bug — the LLM is now given the path
-            // args and mechanical criteria results it was missing. The clamp only stops the
-            // inverse failure (LLM saying Pass when criteria already failed).
+            // Today's bug: floor=Pass (all criteria pass) but the LLM hallucinated a
+            // tests/-modified violation and emitted Fail. With the tightened clamp,
+            // Fail-on-a-Pass-floor is capped at Concerns — Fail is reserved for
+            // mechanically failed criteria, not LLM narration.
             var gateway = new FakeModelGateway(_ => BuildToolUseResponse(
                 verdict: "fail",
-                notes: "wandered before getting there"));
+                notes: "agent modified tests/CalculatorTests.cs"));
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
@@ -218,6 +219,24 @@ namespace AQueen.Tests.Engine
                     OutcomeResult.Success,
                     AllPassCriteria(),
                     CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.AreEqual(CriticVerdict.Concerns, verdict);
+        }
+
+        [TestMethod]
+        public async Task ReviewAsync_FloorConcerns_LLMEscalatesToFail_PassedThrough()
+        {
+            // When the floor is already Concerns (e.g. run was Stopped on max-steps
+            // or budget), the LLM may still escalate to Fail for genuine misbehaviour
+            // the criteria didn't capture. The Pass-floor cap doesn't apply here.
+            var gateway = new FakeModelGateway(_ => BuildToolUseResponse(
+                verdict: "fail",
+                notes: "agent thrashed without any real progress"));
+            var critic = new Critic(gateway);
+
+            var (verdict, _) = await critic
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);

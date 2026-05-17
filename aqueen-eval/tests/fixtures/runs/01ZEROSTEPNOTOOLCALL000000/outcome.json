@@ -1,0 +1,30 @@
+{
+  "runId": "01ZEROSTEPNOTOOLCALL000000",
+  "contractId": "01ZEROSTEPCNTRCT0000000000",
+  "taskId": "01ZEROSTEPTASK000000000000",
+  "result": "failure",
+  "totalSteps": 0,
+  "totalDurationMs": 15000,
+  "totalUsage": {
+    "inputTokens": 1300,
+    "outputTokens": 30,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "cost": {
+      "currency": "USD",
+      "amount": "0.000000"
+    }
+  },
+  "successCriteria": [
+    {
+      "criterionId": "tests-pass",
+      "status": "fail"
+    },
+    {
+      "criterionId": "tests-untouched",
+      "status": "pass"
+    }
+  ],
+  "criticVerdict": "fail",
+  "criticNotes": "Model emitted no tool call on turn 1; loop bailed at step 0."
+}

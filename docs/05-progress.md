@@ -407,3 +407,64 @@ Deleted six underperforming models (~46 GB freed): `devstral:24b` (OOM),
 `qwen2.5-coder:1.5b`, `llama3.1:8b`, `qwen2.5:7b` (old baseline),
 `qwen2.5-coder:3b` (path bug), `qwen3-coder:30b` (worked but slower than the
 7B coder). Kept the four top performers totalling 25 GB.
+
+---
+
+## 2026-05-17 — Two follow-up fixes from the original "still open" list
+
+### Fix A — Tighten the Critic clamp: cap Pass→Fail escalation at Concerns
+
+**What.** `Critic.ClampToFloor` previously allowed unrestricted upward
+escalation, so `floor=Pass + LLM=Fail` resolved to Fail. Tightened: when the
+floor is Pass, an LLM Fail is capped down to Concerns. Floor=Concerns and
+floor=Fail still allow upward escalation freely. Updated the system-prompt
+rules accordingly so the LLM is told the new contract up front.
+
+**Why.** Tonight's bake-off produced two-of-two LLM Critic runs that
+confabulated a Fail on a mechanically Pass floor:
+
+- qwen3-vl:8b run (pre-fix): `"Agent modified tests/CalculatorTests.cs..."`
+  — false; all four ledger steps targeted `src/`. (This was the original
+  fix's reason; the *enriched prompt* defended against it.)
+- qwen2.5-coder:14b run (post-enriched-prompt): `"step 4 edited a file
+  under src/, which violates the success criteria of not modifying any
+  file under tests/"` — wrong on its face; editing `src/` is exactly what
+  the contract allows.
+
+Two strong data points showing the LLM cannot be trusted to *invent* a
+Fail verdict from prose reasoning when the criteria mechanically pass.
+Fail must come from a mechanically failed criterion, not LLM narration.
+The narration is still useful — kept as Concerns when the LLM raises one,
+which preserves the "soft issue" signal without flipping a clean run.
+
+**Tests updated.** `ReviewAsync_FloorPass_LLMEscalatesToFail_PassedThrough`
+renamed and inverted to `..._FailIsCappedToConcerns`. The DataRow
+parameterized test `..._AllVerdictValuesMapWhenFloorIsPass` updated so
+`"fail" → Concerns` instead of Fail. Added a positive test for the
+unchanged-behaviour path: `floor=Concerns + LLM=Fail → Fail`. 17/17 critic
+tests pass.
+
+### Fix B — `aqueen-eval` loader: 0-step runs no longer dropped
+
+**What.** `load_runs` previously required all four files
+(`contract.json` + `outcome.json` + `ledger.jsonl` + `model-calls.jsonl`)
+to consider a directory a run. Now the core pair (`contract.json` +
+`outcome.json`) is enough; missing `ledger.jsonl` / `model-calls.jsonl`
+are treated as empty lists in `load_run`.
+
+**Why.** A 0-step terminal failure (model emits no tool call on the first
+turn, loop bails at step 0) does not write `ledger.jsonl`. Tonight's first
+qwen2.5-coder:14b and devstral:24b runs both hit exactly this shape — and
+the prior loader silently dropped them, hiding 40% of the bake-off
+results. The eval summary reported "Total runs: 4" when 6 had actually
+been written.
+
+**Tests updated.** New fixture
+`aqueen-eval/tests/fixtures/runs/01ZEROSTEPNOTOOLCALL000000/` carries
+only `contract.json` + `outcome.json` (no ledger / model-calls).
+`test_load_run_zero_step_failure_treats_missing_ledger_as_empty` asserts
+the run loads with empty ledger/model-calls. Analyzer tests bumped from
+2-run baseline to 3-run baseline. 12/12 aqueen-eval tests pass.
+
+Together these reduce the remaining "what's still open" list from five
+items to three (audit body capture, retry-policy 5xx, xLAM-2 deferred).

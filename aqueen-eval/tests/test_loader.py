@@ -51,12 +51,29 @@ def test_load_run_failure_fixture_captures_error_status():
 
 def test_load_runs_skips_partial_run_directory():
     runs = load_runs(FIXTURES)
-    # `01PARTIAL...` has only outcome.json — must be skipped.
+    # `01PARTIAL...` has only outcome.json (no contract.json) — must be skipped.
+    # `01ZEROSTEP...` has contract + outcome but no ledger/model-calls — must be INCLUDED.
     run_ids = {r.run_id for r in runs}
     assert run_ids == {
         "01TESTSUCCESS01234567890AB",
         "01TESTFAILURE01234567890CD",
+        "01ZEROSTEPNOTOOLCALL000000",
     }
+
+
+def test_load_run_zero_step_failure_treats_missing_ledger_as_empty():
+    """0-step terminal failures (model emits no tool call on first turn) don't
+    write ledger.jsonl or model-calls.jsonl. The loader must still surface the
+    run so failure modes are visible in the eval summary. Tonight's
+    qwen2.5-coder:14b and devstral:24b runs hit exactly this shape; the prior
+    loader silently dropped them, hiding 40% of the bake-off results."""
+    run = load_run(FIXTURES / "01ZEROSTEPNOTOOLCALL000000")
+
+    assert run.run_id == "01ZEROSTEPNOTOOLCALL000000"
+    assert run.outcome.result == "failure"
+    assert run.outcome.total_steps == 0
+    assert run.ledger == []
+    assert run.model_calls == []
 
 
 def test_load_runs_on_nonexistent_directory_returns_empty(tmp_path):
