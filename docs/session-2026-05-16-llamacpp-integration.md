@@ -245,42 +245,118 @@ with the right GGUF source.
 
 ## Final state, ranked
 
+### Single-fixture speed (Calculator.Add only)
+
 | Engine | Model | End-to-end | Speedup vs start |
 |---|---|---:|---:|
-| **llamacpp** | **xLAM-2 8B (custom Jinja)** | **9.27 s** | **18.4×** ★ |
+| **llamacpp** | xLAM-2 8B + Llama-3.2-1B-spec | **8.84 s** | **19.3×** |
+| llamacpp | xLAM-2 8B (no spec) | 9.27 s | 18.4× |
 | llamacpp | bartowski qwen2.5-coder-7b + spec | 9.6 s | 17.8× |
 | Ollama | qwen2.5-coder:7b | 12.6 s | 13.6× |
 | llamacpp | Devstral 24B | ~11-12 s (n=1) | ~14-15× |
 | llamacpp | Qwen3-8B + spec | 26.3 s | 6.5× |
-| Ollama | qwen3:8b | ~26 s/call | ~1.7× |
 | Ollama | qwen3-vl:8b | 171 s | 1.0× (starting point) |
 
+### Multi-fixture reliability (4 fixtures, see step 9)
+
+| Model | Pass rate |
+|---|---|
+| **Qwen3-8B + spec** | **4/4** ★ |
+| xLAM-2 + spec | 2/4 |
+| bartowski qwen2.5-coder-7b + spec | 2/4 |
+| qwen2.5-coder:7b (Ollama) | 1/4 |
+
+**Headline reversal:** the single-fixture speed leader (xLAM-2) is NOT the
+best-for-coding model. **Qwen3-8B's thinking-mode is the only model that
+solved every fixture in the bench.** It's 4-10× slower per run but 2×
+more reliable. xLAM-2 wins on demos; Qwen3-8B wins on real work.
+
 `Provider=ollama` + `qwen2.5-coder:7b` remains the default in
-`appsettings.json` for now. Switching the default to llamacpp + bartowski
-is one config edit but requires `llama-server` running. Decision deferred
-until the integration sees a second-fixture or harder-bug test.
+`appsettings.json` for now. The multi-fixture evidence suggests
+**switching the default to llamacpp + Qwen3-8B + spec** for production
+use, with xLAM-2 reserved for fast demos. Config change is one env var.
+
+### 8. Two follow-up fixes (commit `d4f53a4`)
+
+**A. Critic upward-clamp.** Tightened `Critic.ClampToFloor` so that
+`floor=Pass + LLM=Fail` is capped at Concerns. Two-of-two successful
+LLM Critic runs tonight confabulated a Fail on a Pass floor with
+hallucinated reasoning. Fail is now reserved for mechanically failed
+criteria. Floors of Concerns and Fail still allow upward escalation.
+
+**B. `aqueen-eval` 0-step runs.** Loader now requires only the core
+pair (contract.json + outcome.json); ledger.jsonl / model-calls.jsonl
+are optional and treated as empty when missing. Tonight's eval reported
+"Total runs: 4" when 6 had been written — 40% missing. New fixture
+`01ZEROSTEPNOTOOLCALL000000` covers the case; analyzer tests bumped.
+12/12 aqueen-eval tests pass; 151/151 C# tests pass.
+
+### 9. Multi-fixture bake-off — Qwen3-8B wins on coding reasoning (commit `bd21a22`)
+
+**What.** Authored three harder fixtures + ran them plus the Calculator
+control across four model configurations. 16 runs total. Detailed
+results in `docs/05-progress.md` under the 2026-05-17 section.
+
+| Fixture | What it tests |
+|---|---|
+| MultiFileBug | Trace through interface → impl → consumer (3 src files) |
+| MisleadingSymptom | Trust symptom or trace call chain? Error names the wrong file |
+| RefactorRename | Systematic rename across multiple call sites |
+
+| Model | Pass rate | What it's good for |
+|---|---:|---|
+| **Qwen3-8B + spec** | **4/4** ★ | Real coding reasoning. 4-10× slower per run but only one that solves everything. |
+| xLAM-2 + spec | 2/4 | Fast demos. Excellent tool-call mechanics; lacks reasoning chain. |
+| bartowski qwen2.5-coder-7b + spec | 2/4 | Similar to xLAM-2; passed Misleading but failed Sample (variance). |
+| qwen2.5-coder:7b (Ollama) | 1/4 | Same model as bartowski; engine variance + sampling noise. |
+
+**Why this matters.** Yesterday's "fastest local model" answer
+(xLAM-2 at 8.84 s) was right for the question asked, but **the question
+was wrong** — Calculator.Add is too trivial to discriminate between
+models. xLAM-2's BFCL-#1 status is for *tool-use mechanics*, not
+*coding reasoning*. On real bugs (misleading symptoms, multi-file
+refactors), Qwen3-8B's thinking-mode wins.
+
+### 10. xLAM-2 + Llama-3.2-1B-spec pairing (commit `553aeea`)
+
+**What.** Paired xLAM-2 8B target with `Llama-3.2-1B-Instruct-Q8_0`
+draft (same Llama-3 family, shared tokenizer) for speculative decoding.
+Llama-server flag: `--spec-draft-model`. No code changes; configuration
+only.
+
+**Result.** ~5% wall-time gain on the Calculator fixture (9.27 → 8.84 s).
+Modest because xLAM-2 emits short decisive tool calls (~25 tokens); spec
+decoding's per-step overhead eats most of the savings on short outputs.
+Draft acceptance 79.2% on a direct probe — useful but not the 95-99%
+seen on qwen2.5-coder pairs. Worth keeping (1.23 GB draft, never hurts).
 
 ## What's still open
 
-1. **Critic LLM still confabulates upward** (`05-progress.md` → follow-up
-   #1). The clamp protects only against downward verdicts; Pass→Fail
-   escalation is allowed by design. Two-of-two successful LLM Critic runs
-   confabulated a Fail. Suggested tightening: cap upward escalation at
-   Concerns when floor is Pass — i.e. literal "raise concerns," never
-   "promote to fail from a clean mechanical pass."
-2. **`aqueen-eval` silently drops 0-step runs.** The loader requires all
-   four files; 0-step terminal failures don't write `ledger.jsonl`. Either
-   `RunStore` writes an empty ledger on terminal failure, or the loader
-   treats missing-ledger as empty.
-3. **Audit log keeps only hashes, not bodies.** When a model emits
+1. **Audit log keeps only hashes, not bodies.** When a model emits
    unexpected output (xLAM-2's array format, the `{{...}}` artefact), the
    raw text is unrecoverable from the audit row. A debug-flagged
    `runs/<runId>/model-bodies.jsonl` would close the gap.
-4. **AQueen didn't retry the Ollama HTTP 500 on devstral OOM.** Possibly
+2. **AQueen didn't retry the Ollama HTTP 500 on devstral OOM.** Possibly
    a bug in `RetryPolicy.IsTransient`; possibly the 3 attempts all hit 500.
    Worth a focused look.
-5. **xLAM-2 chat-template Jinja bug.** Stuck behind upstream MiniJa
-   support or a custom template override. Defer.
+3. **Ambiguous-goal fixture skipped.** AQueen's mechanical success
+   criteria need a failing test to score against. An ambiguous-goal
+   fixture (e.g. "make calculator handle negatives correctly" with no
+   failing test) doesn't fit the contract model. Would need a relaxed
+   `tests/**` rule OR pre-authored hidden tests.
+4. **Multi-trial bake-off.** Tonight's results are n=1 per (model,
+   fixture). Temperature 0.2 means same model can pass or fail the same
+   fixture on different runs. Running each combination 3-5 times would
+   distinguish real capability from sampling noise.
+5. **Quality grading beyond mechanical pass.** "Tests pass" doesn't catch
+   half-done refactors (alias methods left behind, internal call sites
+   broken, etc.). A semantic check (LLM judge or static analysis on the
+   diff) would tighten the conclusion.
+
+Closed since the session log was first written:
+- ~~Critic LLM still confabulates upward~~ — fixed in commit `d4f53a4`.
+- ~~`aqueen-eval` silently drops 0-step runs~~ — fixed in commit `d4f53a4`.
+- ~~xLAM-2 chat-template Jinja bug~~ — fixed with custom Jinja in commit `2a4f8d8`.
 
 ## Operational notes
 
@@ -342,7 +418,46 @@ ea9a45d docs(progress): local-model bake-off; Critic & content-fallback verifica
 6efc0c5 docs(adr): ADR-0008 — llama.cpp + speculative decoding evaluated, deferred
 b007873 feat(gateway): LlamaCppModelGateway — third provider via llama-server
 ed188be docs(adr-0008): bartowski qwen2.5-coder-7b is the apples-to-apples engine win
+06cd1a2 docs: session log — local-model bake-off + llama.cpp integration
+2a4f8d8 feat(llamacpp): unblock xLAM-2 with custom Jinja chat template
+d4f53a4 fix(critic+eval): cap Pass→Fail confab; surface 0-step runs in eval
+553aeea docs(adr-0008): xLAM-2 + Llama-3.2-1B draft spec decoding measurement
+bd21a22 feat(fixtures): multi-fixture bake-off — Qwen3-8B wins on coding reasoning
 ```
 
-All four pre-`ed188be` commits pushed to `origin/main`. `ed188be` (this
-doc's predecessor) and the addition of this session log are local.
+All ten commits pushed to `origin/main`.
+
+## How to pick this up next session
+
+To resume, open Claude Code in `D:\Git\AQueenApp` and send one of:
+
+**Shortest:**
+> proceed from docs/session-2026-05-16-llamacpp-integration.md
+
+That single line is enough — the session log lists what's open, the
+current recommended config, and the operational commands to launch
+either engine. Claude reads the log, sees the five open follow-ups, and
+proposes which to tackle first.
+
+**More specific (if you already know which item):**
+> from docs/session-2026-05-16-llamacpp-integration.md, work on item N
+
+where N is one of:
+1. audit body capture (debug-flagged `model-bodies.jsonl`)
+2. retry-policy 5xx investigation
+3. ambiguous-goal fixture (needs design discussion first)
+4. multi-trial bake-off (3-5 runs per cell to control for variance)
+5. semantic quality grading (LLM judge or static-analysis on the diff)
+
+**If you want to change the appsettings default:**
+> switch appsettings.json default to llamacpp + Qwen3-8B + spec
+> per the multi-fixture bench in docs/05-progress.md
+
+Claude will edit `appsettings.json` and add the `llama-server` launch
+command to the project's startup docs.
+
+**To verify nothing has rotted since this session:**
+> read docs/session-2026-05-16-llamacpp-integration.md, then run the
+> 4-fixture bench against xLAM-2 to confirm 8.84 s still holds
+
+Re-runs the bake-off as a regression check.
