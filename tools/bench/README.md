@@ -35,6 +35,19 @@ Output lands in `tools\bench\results\<Config>-<timestamp>\`:
 - `results.jsonl` — one row per run (appended live, so progress survives Ctrl-C)
 - `summary.md` — per-fixture pass / median wall time for this batch
 
+Sandbox dirs under `tests\Fixtures\.aqueen-runs\bench\<batchId>\` accumulate
+across runs (they're gitignored but eat disk). Add `-PruneOldBatches` to
+delete all sibling batch sandboxes at the start of a new run:
+
+```powershell
+pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 `
+    -Config qwen3-8b-spec -Trials 5 -PruneOldBatches
+```
+
+If `/health` probe fails the driver now classifies the common errors
+(DNS, connection refused, TLS, timeout, 404) and surfaces a one-line hint
+alongside the raw exception message.
+
 ### 3. Swap the model and run again
 
 Stop AQueen. Stop llama-server. Relaunch llama-server with the next config's
