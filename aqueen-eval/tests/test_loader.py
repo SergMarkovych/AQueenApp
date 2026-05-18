@@ -49,6 +49,14 @@ def test_load_run_failure_fixture_captures_error_status():
     assert entry.verification_status == "fail"
 
 
+def test_load_run_semantic_grade_optional_omitted_in_pre_ab22_fixtures():
+    # The fixture predates AB#22; outcome.json has no semanticGrade field.
+    # Loader must default to None rather than crash.
+    run = load_run(SUCCESS_RUN)
+    assert run.outcome.semantic_grade is None
+    assert run.outcome.semantic_grade_notes is None
+
+
 def test_load_runs_skips_partial_run_directory():
     runs = load_runs(FIXTURES)
     # `01PARTIAL...` has only outcome.json (no contract.json) — must be skipped.

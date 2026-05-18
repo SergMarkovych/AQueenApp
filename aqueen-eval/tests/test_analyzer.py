@@ -75,3 +75,70 @@ def test_render_markdown_empty_runs_shows_no_data_message():
     md = render_markdown(s)
     assert "Total runs: **0**" in md
     assert "_No runs found._" in md
+
+
+def test_summarize_semantic_grade_buckets_runs():
+    # All fixtures predate AB#22, so semantic_grade is None and lands in "(none)".
+    s = summarize(load_runs(FIXTURES))
+    assert s.by_semantic_grade["(none)"] == s.total_runs
+    assert s.suspect_pass_count == 0
+
+
+def test_summarize_suspect_pass_counts_success_with_concerns():
+    # Synthetic run: mechanical Success but SemanticGrader raised Concerns —
+    # the ADR-0009 target bucket.
+    from aqueen_eval.loader import Money, Run, RunOutcome, Usage
+    from pathlib import Path as P
+    from aqueen_eval.loader import Contract as Ct
+
+    def _run(grade: str | None, result: str) -> Run:
+        outcome = RunOutcome(
+            run_id="r1", contract_id="c1", task_id="t1",
+            result=result, total_steps=1, total_duration_ms=1,
+            total_usage=Usage(0, 0, 0, 0, Money("USD", Decimal("0"))),
+            success_criteria=[], critic_verdict="pass", critic_notes="",
+            semantic_grade=grade, semantic_grade_notes=None,
+        )
+        contract = Ct(contract_id="c1", run_id="r1", task_id="t1", goal="g",
+                     model_profile_ref="m", max_steps=1, timeout="PT5M",
+                     token_budget=0, cost_budget=Money("USD", Decimal("0")),
+                     autonomy_level="bounded")
+        return Run(run_id="r1", path=P("."), contract=contract, outcome=outcome,
+                   ledger=[], model_calls=[])
+
+    s = summarize([
+        _run("pass", "success"),
+        _run("concerns", "success"),  # suspect — exactly the bucket
+        _run("concerns", "failure"),  # not suspect — failure is already flagged
+        _run(None, "success"),        # no grade — not suspect
+    ])
+    assert s.suspect_pass_count == 1
+    assert s.by_semantic_grade["pass"] == 1
+    assert s.by_semantic_grade["concerns"] == 2
+    assert s.by_semantic_grade["(none)"] == 1
+
+
+def test_render_markdown_semantic_grade_section_when_data_exists():
+    # Reuse the same synthetic generator.
+    from aqueen_eval.loader import Money, Run, RunOutcome, Usage, Contract as Ct
+    from pathlib import Path as P
+
+    outcome = RunOutcome(
+        run_id="r1", contract_id="c1", task_id="t1",
+        result="success", total_steps=1, total_duration_ms=1,
+        total_usage=Usage(0, 0, 0, 0, Money("USD", Decimal("0"))),
+        success_criteria=[], critic_verdict="pass", critic_notes="",
+        semantic_grade="concerns",
+        semantic_grade_notes="src/Order.cs: alias method left behind",
+    )
+    contract = Ct(contract_id="c1", run_id="r1", task_id="t1", goal="g",
+                  model_profile_ref="m", max_steps=1, timeout="PT5M",
+                  token_budget=0, cost_budget=Money("USD", Decimal("0")),
+                  autonomy_level="bounded")
+    run = Run(run_id="r1", path=P("."), contract=contract, outcome=outcome,
+              ledger=[], model_calls=[])
+
+    md = render_markdown(summarize([run]))
+    assert "## Semantic grade" in md
+    assert "`concerns`" in md
+    assert "Suspect passes" in md
