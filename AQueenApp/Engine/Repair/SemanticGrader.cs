@@ -120,9 +120,38 @@ public sealed class SemanticGrader
         var toolUse = response.Content
             .OfType<ToolUseBlock>()
             .FirstOrDefault(t => string.Equals(t.Name, SubmitGradeTool, StringComparison.Ordinal));
-        return toolUse is not null
+        var parsed = toolUse is not null
             ? ParseToolInput(toolUse.Input)
             : ParseTextFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
+        return EnforcePathCitation(parsed, diff);
+    }
+
+    // ADR-0009 anti-confabulation guard: when the model EXPLICITLY returned
+    // grade=concerns, the notes MUST cite at least one path from the diff.
+    // If not, demote to Pass with an explanatory note. Defensive against the
+    // same failure mode that bit the Critic (Critic.cs:131-135) — soft-prompt
+    // rule honored by the parser, not just stated in the system prompt.
+    //
+    // Fallback Concerns (parse error, unknown grade string) are NOT subject
+    // to this rule — they're "system can't tell" signals, not deliberate
+    // model judgments, and demoting them would suppress diagnostic info.
+    internal static (SemanticGrade Grade, string Notes) EnforcePathCitation(
+        (SemanticGrade Grade, string Notes, bool GradeWasExplicit) parsed,
+        DiffSnapshot diff)
+    {
+        if (parsed.Grade != SemanticGrade.Concerns || !parsed.GradeWasExplicit)
+        {
+            return (parsed.Grade, parsed.Notes);
+        }
+        var citedAny = diff.Entries.Any(e =>
+            !string.IsNullOrEmpty(e.Path)
+            && parsed.Notes.Contains(e.Path, StringComparison.Ordinal));
+        if (citedAny)
+        {
+            return (parsed.Grade, parsed.Notes);
+        }
+        return (SemanticGrade.Pass,
+            $"Concerns demoted to Pass (grader returned concerns without citing any path from the diff). Original notes: {parsed.Notes}");
     }
 
     internal static string BuildGradePrompt(ExecutionContract contract, DiffSnapshot diff)
@@ -148,18 +177,23 @@ public sealed class SemanticGrader
         return sb.ToString();
     }
 
-    private static (SemanticGrade Grade, string Notes) ParseToolInput(JsonElement input)
+    // Returns (grade, notes, gradeWasExplicit). gradeWasExplicit=true means
+    // the model literally returned grade="concerns" (vs falling back to
+    // Concerns because of an unknown grade string or missing field) —
+    // EnforcePathCitation uses this to decide whether to apply the citation
+    // rule. Fallback Concerns are kept as "system can't tell" signals.
+    private static (SemanticGrade Grade, string Notes, bool GradeWasExplicit) ParseToolInput(JsonElement input)
     {
-        var grade = input.TryGetProperty("grade", out var g)
-            ? MapGrade(g.GetString())
-            : SemanticGrade.Concerns;
+        var gradeStr = input.TryGetProperty("grade", out var g) ? g.GetString() : null;
+        var grade = MapGrade(gradeStr);
+        var explicitConcerns = string.Equals(gradeStr, "concerns", StringComparison.Ordinal);
         var notes = input.TryGetProperty("notes", out var n)
             ? n.GetString() ?? string.Empty
             : string.Empty;
-        return (grade, notes);
+        return (grade, notes, explicitConcerns);
     }
 
-    private static (SemanticGrade Grade, string Notes) ParseTextFallback(string responseText)
+    private static (SemanticGrade Grade, string Notes, bool GradeWasExplicit) ParseTextFallback(string responseText)
     {
         var open = responseText.IndexOf('{', StringComparison.Ordinal);
         var close = responseText.LastIndexOf('}');
@@ -168,13 +202,13 @@ public sealed class SemanticGrader
             try
             {
                 using var doc = JsonDocument.Parse(responseText[open..(close + 1)]);
-                var grade = doc.RootElement.TryGetProperty("grade", out var g)
-                    ? MapGrade(g.GetString())
-                    : SemanticGrade.Concerns;
+                var gradeStr = doc.RootElement.TryGetProperty("grade", out var g) ? g.GetString() : null;
+                var grade = MapGrade(gradeStr);
+                var explicitConcerns = string.Equals(gradeStr, "concerns", StringComparison.Ordinal);
                 var notes = doc.RootElement.TryGetProperty("notes", out var n)
                     ? n.GetString() ?? string.Empty
                     : string.Empty;
-                return (grade, notes);
+                return (grade, notes, explicitConcerns);
             }
             catch (JsonException)
             {
@@ -182,8 +216,11 @@ public sealed class SemanticGrader
             }
         }
 
+        // Unparseable response — preserve Concerns as a diagnostic signal;
+        // path-citation rule does NOT apply (gradeWasExplicit=false).
         return (SemanticGrade.Concerns,
-            "SemanticGrader returned no submit_grade tool call and the response was not parseable JSON: " + responseText);
+            "SemanticGrader returned no submit_grade tool call and the response was not parseable JSON: " + responseText,
+            false);
     }
 
     private static SemanticGrade MapGrade(string? gradeText) => gradeText switch

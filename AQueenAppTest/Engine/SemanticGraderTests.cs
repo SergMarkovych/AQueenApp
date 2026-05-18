@@ -114,6 +114,49 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task GradeAsync_ExplicitConcernsWithoutCitedPath_DemotedToPass()
+        {
+            // Anti-confabulation guard (AB#34): model returns explicit
+            // grade=concerns but notes don't cite any path from the diff.
+            // The parser demotes to Pass with explanatory note — Concerns
+            // must be evidenced by a path citation, not just asserted.
+            var gateway = new FakeModelGateway(_ => BuildToolUseResponse(
+                grade: "concerns",
+                notes: "something seems off but I can't put my finger on it"));
+            var grader = new SemanticGrader(gateway);
+
+            var result = await grader
+                .GradeAsync(MinimalContract(), OneFileDiff("src/Calculator.cs", "x-y", "x+y"), CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsNotNull(result);
+            Assert.AreEqual(SemanticGrade.Pass, result.Value.Grade,
+                "Explicit concerns without a path citation must be demoted to Pass");
+            StringAssert.Contains(result.Value.Notes, "demoted");
+            StringAssert.Contains(result.Value.Notes, "something seems off",
+                "Original grader notes must be preserved in the demotion message for audit");
+        }
+
+        [TestMethod]
+        public async Task GradeAsync_ExplicitConcernsWithCitedPath_PreservesConcerns()
+        {
+            // Inverse of the demotion test: when notes DO cite a path from
+            // the diff, Concerns is preserved as the grader returned it.
+            var gateway = new FakeModelGateway(_ => BuildToolUseResponse(
+                grade: "concerns",
+                notes: "src/Order.cs: new Total() method aliases ComputeTotal but the Receipt call site is unchanged"));
+            var grader = new SemanticGrader(gateway);
+
+            var result = await grader
+                .GradeAsync(MinimalContract(), OneFileDiff("src/Order.cs", "old", "new"), CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsNotNull(result);
+            Assert.AreEqual(SemanticGrade.Concerns, result.Value.Grade);
+            StringAssert.Contains(result.Value.Notes, "src/Order.cs");
+        }
+
+        [TestMethod]
         public void BuildGradePrompt_ContainsGoalAndBothBeforeAfterContent()
         {
             var contract = MinimalContractWithGoal("Rename ComputeTotal to Total");
