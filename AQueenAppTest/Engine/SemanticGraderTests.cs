@@ -157,6 +157,39 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task GradeAsync_FallbackTextWithEmbeddedConcernsJsonButNoCitedPath_PreservesAsSignal()
+        {
+            // AB#37: locks in the AB#36 design choice — text-fallback path
+            // with embedded JSON grade=concerns is NOT subject to the
+            // path-citation demotion rule, EVEN WHEN notes contain no path
+            // from the diff. Rationale: the canonical path for an explicit
+            // grade is the submit_grade tool call; if the model declined to
+            // use it, the embedded JSON is treated as a "system can't tell"
+            // signal, same as an unparseable response. Demoting would
+            // suppress legitimate diagnostic signal.
+            //
+            // If the design intent changes (Option A in AB#36 — treat
+            // text-fallback JSON as deliberate), flip the assertion to
+            // SemanticGrade.Pass and verify the demotion note.
+            var gateway = new FakeModelGateway(_ => BuildTextResponse(
+                "I have some concerns: {\"grade\":\"concerns\",\"notes\":\"vague feelings, can't pinpoint\"}"));
+            var grader = new SemanticGrader(gateway);
+
+            var result = await grader
+                .GradeAsync(MinimalContract(),
+                            OneFileDiff("src/Calculator.cs", "x-y", "x+y"),
+                            CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsNotNull(result);
+            Assert.AreEqual(SemanticGrade.Concerns, result.Value.Grade,
+                "Text-fallback Concerns without path citation must be preserved as a diagnostic signal " +
+                "(model declined the canonical tool call → treat as 'system can't tell').");
+            StringAssert.Contains(result.Value.Notes, "vague feelings",
+                "Original notes preserved (not demoted, no rewrite).");
+        }
+
+        [TestMethod]
         public void BuildGradePrompt_ContainsGoalAndBothBeforeAfterContent()
         {
             var contract = MinimalContractWithGoal("Rename ComputeTotal to Total");
