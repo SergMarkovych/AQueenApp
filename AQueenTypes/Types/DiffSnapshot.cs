@@ -18,7 +18,8 @@ public sealed record DiffEntry(
     DiffStatus Status,
     string BeforeHash,
     string AfterHash,
-    string Diff);
+    string BeforeContent,
+    string AfterContent);
 
 public enum DiffStatus
 {
