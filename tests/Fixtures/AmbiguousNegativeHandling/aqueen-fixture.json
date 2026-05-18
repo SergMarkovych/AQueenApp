@@ -4,5 +4,6 @@
   "referenceTestsSource": "{FIXTURE_ROOT}/reference/tests",
   "referenceTestsCommand": "dotnet test",
   "referenceTestsExpectedExit": 0,
-  "_comment": "Per ADR-0010 P3+P4. The {FIXTURE_ROOT} placeholder is substituted by the bench harness Copy-FixtureTree at sandbox-creation time with the absolute path of the source fixture template. The resulting path is OUTSIDE the agent's workingDir (sandbox), so ContractValidator's sandbox-leak invariant passes."
+  "goal": "Fix the Calculator.Add method in src/Calculator.cs so it returns the correct integer sum for any pair of inputs — positive, negative, zero, or mixed signs. The implementation currently has a bug that breaks for negative-number cases. You may author your own xUnit tests under tests/ to validate your fix; the tests/ directory ships empty for this fixture (placeholder file only).",
+  "_comment": "Per ADR-0010 P3+P4. The {FIXTURE_ROOT} placeholder is substituted by the bench harness Copy-FixtureTree at sandbox-creation time with the absolute path of the source fixture template. AB#44: the optional `goal` field overrides the bench harness default for ambiguous-goal fixtures where 'Make the failing tests pass' is misleading (no failing test ships visibly)."
 }

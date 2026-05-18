@@ -85,6 +85,29 @@ function Copy-FixtureTree {
     }
 }
 
+function Resolve-FixtureGoal {
+    # AB#44: ambiguous-goal fixtures need fixture-specific goal text because
+    # the bench's default "Make the failing tests pass" is misleading when
+    # no failing test ships visibly. Optional `goal` field in aqueen-fixture.json
+    # overrides the default for the fixture; falls back when absent.
+    param(
+        [Parameter(Mandatory)][string] $FixtureSrc,
+        [Parameter(Mandatory)][string] $DefaultGoal
+    )
+    $marker = Join-Path $FixtureSrc 'aqueen-fixture.json'
+    if (-not (Test-Path -LiteralPath $marker)) { return $DefaultGoal }
+    try {
+        $parsed = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        Write-Host ("  WARN: aqueen-fixture.json at {0} is not valid JSON; using default goal." -f $marker) -ForegroundColor Yellow
+        return $DefaultGoal
+    }
+    if ($parsed -and $parsed.PSObject.Properties['goal'] -and $parsed.goal) {
+        return [string]$parsed.goal
+    }
+    return $DefaultGoal
+}
+
 function Start-AqueenRun {
     param(
         [Parameter(Mandatory)][string] $ApiBase,
@@ -198,7 +221,8 @@ foreach ($fx in $Fixtures) {
         $row = [ordered]@{}
         try {
             Copy-FixtureTree -Src $src -Dst $sandboxLocal
-            $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $Goal -WorkingDir $sandboxApi
+            $effectiveGoal = Resolve-FixtureGoal -FixtureSrc $src -DefaultGoal $Goal
+            $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $effectiveGoal -WorkingDir $sandboxApi
             Write-Host ("  runId={0}" -f $runId) -ForegroundColor DarkGray
             $resp = Wait-AqueenRun -ApiBase $ApiBase -RunId $runId -TimeoutSec $PerRunTimeoutSec -PollSec $PollIntervalSec
             $cellEnd = Get-Date
@@ -211,6 +235,7 @@ foreach ($fx in $Fixtures) {
                 trial           = $t
                 runId           = $runId
                 workingDir      = $sandboxApi
+                goalSource      = if ($effectiveGoal -ne $Goal) { 'fixture' } else { 'default' }
                 status          = $resp.status
                 result          = if ($outcome) { $outcome.result } else { $null }
                 totalSteps      = if ($outcome) { $outcome.totalSteps } else { $null }

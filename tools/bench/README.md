@@ -103,3 +103,11 @@ across spaces and tokens leak into other positional parameters.
   tests via `list_files`) and template-substitutes `{FIXTURE_ROOT}` in
   `aqueen-fixture.json` with the absolute source-fixture path so the
   Planner resolves a path that sits outside the sandbox.
+- **Per-fixture goal override (AB#44).** `aqueen-fixture.json` may
+  carry an optional `goal` field. When present, the bench POSTs that
+  goal instead of the `-Goal` parameter default. Required for
+  ambiguous-goal fixtures where the default "Make the failing tests
+  pass" is misleading (no failing test ships visibly — the agent
+  needs a goal that describes the bug shape without revealing the
+  hidden reference-test inputs). Each row in `results.jsonl` carries
+  `goalSource: 'fixture' | 'default'` to make the dispatch auditable.
