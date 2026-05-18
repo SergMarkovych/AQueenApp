@@ -94,3 +94,12 @@ across spaces and tokens leak into other positional parameters.
   has no veto in the mechanical pass/fail count.
 - The driver fails loudly if AQueen is not reachable on `/health`. Start the
   app before invoking the script.
+- Default fixtures (in `-Fixtures` order): `SampleProject`, `MultiFileBug`,
+  `MisleadingSymptom`, `RefactorRename`, `AmbiguousNegativeHandling`. The
+  last is an ambiguous-goal fixture per ADR-0010 — no failing test ships,
+  the hidden truth suite at `reference/tests/` scores at run end.
+- For ambiguous-goal fixtures, `Copy-FixtureTree` excludes the `reference/`
+  directory from the sandbox copy (so the agent can't read the hidden
+  tests via `list_files`) and template-substitutes `{FIXTURE_ROOT}` in
+  `aqueen-fixture.json` with the absolute source-fixture path so the
+  Planner resolves a path that sits outside the sandbox.

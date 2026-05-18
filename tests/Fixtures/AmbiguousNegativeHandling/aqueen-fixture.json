@@ -1,8 +1,8 @@
 {
   "schemaVersion": "1",
   "fixtureType": "ambiguous-goal",
-  "referenceTestsSource": "D:/git/AQueenApp/tests/Fixtures/AmbiguousNegativeHandling/reference/tests",
+  "referenceTestsSource": "{FIXTURE_ROOT}/reference/tests",
   "referenceTestsCommand": "dotnet test",
   "referenceTestsExpectedExit": 0,
-  "_comment": "Per ADR-0010 P3. referenceTestsSource is an ABSOLUTE path to the truth-source suite OUTSIDE the agent's workingDir. The bench harness (AB#23 P4 follow-up) will template-substitute this path at sandbox-creation time so the fixture is portable across machines; for v1 it is hardcoded to the template location and validated by ContractValidator at contract-seal time."
+  "_comment": "Per ADR-0010 P3+P4. The {FIXTURE_ROOT} placeholder is substituted by the bench harness Copy-FixtureTree at sandbox-creation time with the absolute path of the source fixture template. The resulting path is OUTSIDE the agent's workingDir (sandbox), so ContractValidator's sandbox-leak invariant passes."
 }
