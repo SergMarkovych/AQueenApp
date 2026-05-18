@@ -44,15 +44,28 @@ public sealed class Planner
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
 
         var createdAt = _clock.GetUtcNow();
+        var fixtureMarker = TryReadFixtureMarker(workingDir);
+        var isAmbiguousGoal = fixtureMarker?.IsAmbiguousGoal ?? false;
 
-        return new ExecutionContract(
-            ContractId: Ulid.New(),
-            RunId: runId,
-            TaskId: Ulid.New(),
-            ParentContractId: null,
-            Goal: goal,
-            Environment: new EnvironmentSpec(EnvironmentKind.Ide, workingDir, "dotnet test"),
-            SuccessCriteria:
+        // ADR-0010 phase 3: ambiguous-goal fixtures (those carrying an
+        // aqueen-fixture.json marker with fixtureType=ambiguous-goal) ship
+        // no failing test in tests/. The agent may author tests there as
+        // it works. The hidden reference suite at fixtureMarker.Source is
+        // copied into tests/ at run end by ReferenceTestsRunner and scored
+        // via `dotnet test` exit code. tests-untouched is dropped because
+        // authoring tests is the expected workflow for these fixtures.
+        SuccessCriterion[] successCriteria = isAmbiguousGoal && fixtureMarker is not null
+            ?
+            [
+                new SuccessCriterion(
+                    "ref-tests-pass",
+                    "hidden reference test suite passes (ADR-0010 truth source)",
+                    new ReferenceTestsCheck(
+                        Source: fixtureMarker.ReferenceTestsSource,
+                        Command: fixtureMarker.ReferenceTestsCommand,
+                        Expected: fixtureMarker.ReferenceTestsExpectedExit)),
+            ]
+            :
             [
                 new SuccessCriterion(
                     "tests-pass",
@@ -62,14 +75,47 @@ public sealed class Planner
                     "tests-untouched",
                     "no file under tests/ is modified",
                     new FileUnchangedCheck("tests/**")),
-            ],
-            FailureConditions:
+            ];
+
+        FailureCondition[] failureConditions = isAmbiguousGoal
+            ? []
+            :
             [
                 new FailureCondition(
                     "edit-test",
                     "tests/** modified",
                     new FileUnchangedCheck("tests/**")),
-            ],
+            ];
+
+        ForbiddenAction[] forbiddenActions = isAmbiguousGoal
+            ? []
+            :
+            [
+                new ForbiddenAction("edit_file forbidden under tests/**", ForbiddenEditTestsPattern()),
+            ];
+
+        // For ambiguous-goal contracts, the agent may edit tests/ in
+        // addition to src/, so the edit_file bound widens to **/*.
+        ActionDescriptor[] allowedActions =
+        [
+            new ActionDescriptor(ActionKind.ListFiles, ListFilesSchema(), [new PathGlobBound("**")]),
+            new ActionDescriptor(ActionKind.ReadFile, ReadFileSchema(), [new PathGlobBound("**")]),
+            new ActionDescriptor(
+                ActionKind.EditFile,
+                EditFileSchema(),
+                [new PathGlobBound(isAmbiguousGoal ? "**" : "src/**")]),
+            new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")]),
+        ];
+
+        return new ExecutionContract(
+            ContractId: Ulid.New(),
+            RunId: runId,
+            TaskId: Ulid.New(),
+            ParentContractId: null,
+            Goal: goal,
+            Environment: new EnvironmentSpec(EnvironmentKind.Ide, workingDir, "dotnet test"),
+            SuccessCriteria: successCriteria,
+            FailureConditions: failureConditions,
             VerificationRules:
             [
                 new VerificationRule(
@@ -77,17 +123,8 @@ public sealed class Planner
                     ActionKind.EditFile,
                     new ExitCodeCheck("dotnet test", 0)),
             ],
-            AllowedActions:
-            [
-                new ActionDescriptor(ActionKind.ListFiles, ListFilesSchema(), [new PathGlobBound("**")]),
-                new ActionDescriptor(ActionKind.ReadFile, ReadFileSchema(), [new PathGlobBound("**")]),
-                new ActionDescriptor(ActionKind.EditFile, EditFileSchema(), [new PathGlobBound("src/**")]),
-                new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")]),
-            ],
-            ForbiddenActions:
-            [
-                new ForbiddenAction("edit_file forbidden under tests/**", ForbiddenEditTestsPattern()),
-            ],
+            AllowedActions: allowedActions,
+            ForbiddenActions: forbiddenActions,
             ObservationSchema: ObservationSchema(),
             MaxSteps: DefaultMaxSteps,
             Timeout: DefaultTimeout,
@@ -101,6 +138,51 @@ public sealed class Planner
             SealedAt: createdAt,
             ExpiresAt: createdAt + DefaultTimeout.Value);
     }
+
+    // ADR-0010 phase 3: fixtures opt into the ambiguous-goal contract shape
+    // by dropping an aqueen-fixture.json marker into the fixture root.
+    // Returns null when absent OR malformed — the Planner falls back to
+    // the standard 2-criterion contract.
+    internal static FixtureMarker? TryReadFixtureMarker(string workingDir)
+    {
+        var path = Path.Combine(workingDir, "aqueen-fixture.json");
+        if (!File.Exists(path)) { return null; }
+        try
+        {
+            using var stream = File.OpenRead(path);
+            using var doc = JsonDocument.Parse(stream);
+            var root = doc.RootElement;
+            var fixtureType = root.TryGetProperty("fixtureType", out var ft) ? ft.GetString() : null;
+            var src = root.TryGetProperty("referenceTestsSource", out var s) ? s.GetString() : null;
+            var cmd = root.TryGetProperty("referenceTestsCommand", out var c) ? c.GetString() : null;
+            var expected = root.TryGetProperty("referenceTestsExpectedExit", out var e)
+                ? e.GetInt32()
+                : 0;
+            if (string.IsNullOrWhiteSpace(src) || string.IsNullOrWhiteSpace(cmd))
+            {
+                return null;
+            }
+            return new FixtureMarker(
+                IsAmbiguousGoal: string.Equals(fixtureType, "ambiguous-goal", StringComparison.Ordinal),
+                ReferenceTestsSource: src,
+                ReferenceTestsCommand: cmd,
+                ReferenceTestsExpectedExit: expected);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    internal sealed record FixtureMarker(
+        bool IsAmbiguousGoal,
+        string ReferenceTestsSource,
+        string ReferenceTestsCommand,
+        int ReferenceTestsExpectedExit);
 
     private static JsonElement Parse(string json) => JsonDocument.Parse(json).RootElement;
 

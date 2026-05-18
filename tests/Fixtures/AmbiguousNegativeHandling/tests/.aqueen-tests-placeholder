@@ -1,0 +1,5 @@
+// Empty by design — ambiguous-goal fixtures ship no failing test.
+// The agent may author its own tests here as it works. At run end,
+// the ReferenceTestsRunner copies tests from reference/tests/ into
+// this directory and runs `dotnet test` as the truth source per
+// ADR-0010 phase 2.
