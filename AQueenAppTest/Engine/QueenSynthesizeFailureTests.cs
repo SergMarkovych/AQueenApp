@@ -98,6 +98,61 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(json, "ref-tests");
         }
 
+        // AB#45: Queen promotes Failure→Success when the Ant's failure was
+        // a criteria-evaluation artifact (CriteriaEvaluator.cs returns false
+        // for any non-ExitCode / non-FileUnchanged check kind, so a
+        // ReferenceTestsCheck in success criteria always causes AllPass to
+        // return false even when the agent's edit was correct). Only the
+        // VerificationFailed StopCondition is eligible for promotion;
+        // genuine failures stand.
+        [TestMethod]
+        public void IsCriteriaDrivenFailure_VerificationFailedStopCondition_ReturnsTrue()
+        {
+            var fh = BuildFailureHandling(StopCondition.VerificationFailed);
+            Assert.IsTrue(Queen.IsCriteriaDrivenFailure(fh));
+        }
+
+        [TestMethod]
+        [DataRow(StopCondition.ContractViolated)]
+        [DataRow(StopCondition.MaxStepsExceeded)]
+        [DataRow(StopCondition.TimeoutExceeded)]
+        [DataRow(StopCondition.TokenBudgetExceeded)]
+        [DataRow(StopCondition.CostBudgetExceeded)]
+        [DataRow(StopCondition.ModelError)]
+        public void IsCriteriaDrivenFailure_OtherStopConditions_ReturnFalse(StopCondition cond)
+        {
+            // Genuine failure modes: the agent violated the contract, ran
+            // out of budget, hit max steps, timed out, or the model
+            // errored. Even if ref-tests subsequently pass against whatever
+            // state the agent reached, these failures stand — they tell us
+            // something the truth-source-passed signal does not erase.
+            var fh = BuildFailureHandling(cond);
+            Assert.IsFalse(Queen.IsCriteriaDrivenFailure(fh),
+                $"StopCondition.{cond} must not be promotable to Success — genuine failure.");
+        }
+
+        [TestMethod]
+        public void IsCriteriaDrivenFailure_NullFailureHandling_ReturnsFalse()
+        {
+            // Defensive: if Ant returned Failure without FailureHandling we
+            // can't attribute the cause — conservatively do not promote.
+            Assert.IsFalse(Queen.IsCriteriaDrivenFailure(null));
+        }
+
+        private static FailureHandling BuildFailureHandling(StopCondition cond)
+        {
+            var empty = JsonDocument.Parse("{}").RootElement;
+            return new FailureHandling(
+                StopCondition: cond,
+                CapturedObservedState: new Observation("v1-ide-observation", empty),
+                LastActions: [],
+                VerificationFailure: null,
+                EnvironmentSnapshotRef: string.Empty,
+                LedgerRefs: [],
+                EscalationTarget: "queen",
+                HealerCandidate: true);
+        }
+
         private static ExecutionLedgerEntry BuildLedgerEntry()
         {
             var empty = JsonDocument.Parse("{}").RootElement;
