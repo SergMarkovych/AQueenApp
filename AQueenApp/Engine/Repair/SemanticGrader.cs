@@ -204,7 +204,13 @@ public sealed class SemanticGrader
                 using var doc = JsonDocument.Parse(responseText[open..(close + 1)]);
                 var gradeStr = doc.RootElement.TryGetProperty("grade", out var g) ? g.GetString() : null;
                 var grade = MapGrade(gradeStr);
-                var explicitConcerns = string.Equals(gradeStr, "concerns", StringComparison.Ordinal);
+                // AB#36: text-fallback path with embedded JSON is NOT explicit.
+                // The canonical path for an explicit grade is the submit_grade
+                // tool call; if the model declined to use it, treat its
+                // embedded JSON as a "system can't tell" signal — same as
+                // the unparseable case. Prevents path-citation rule from
+                // demoting Concerns that arrived via the non-canonical path.
+                var explicitConcerns = false;
                 var notes = doc.RootElement.TryGetProperty("notes", out var n)
                     ? n.GetString() ?? string.Empty
                     : string.Empty;
