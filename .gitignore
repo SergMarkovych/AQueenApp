@@ -60,3 +60,7 @@ aqueen-eval/last-report.md
 ## Local bake-off staging — per-model fixture copies created by hand for
 ## live runs; not part of the canonical fixture set.
 tests/Fixtures/.aqueen-runs/
+## Bench-harness output (per-batch JSONL + summary.md + batch.json).
+## Aggregator output (aggregate.md) when generated. These are operator
+## artifacts, never part of the source tree.
+tools/bench/results/
