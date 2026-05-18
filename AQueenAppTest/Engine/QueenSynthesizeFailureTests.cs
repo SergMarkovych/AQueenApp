@@ -106,10 +106,10 @@ namespace AQueen.Tests.Engine
         // VerificationFailed StopCondition is eligible for promotion;
         // genuine failures stand.
         [TestMethod]
-        public void IsCriteriaDrivenFailure_VerificationFailedStopCondition_ReturnsTrue()
+        public void IsPromotableStopCondition_VerificationFailedStopCondition_ReturnsTrue()
         {
             var fh = BuildFailureHandling(StopCondition.VerificationFailed);
-            Assert.IsTrue(Queen.IsCriteriaDrivenFailure(fh));
+            Assert.IsTrue(Queen.IsPromotableStopCondition(fh));
         }
 
         [TestMethod]
@@ -119,7 +119,7 @@ namespace AQueen.Tests.Engine
         [DataRow(StopCondition.TokenBudgetExceeded)]
         [DataRow(StopCondition.CostBudgetExceeded)]
         [DataRow(StopCondition.ModelError)]
-        public void IsCriteriaDrivenFailure_OtherStopConditions_ReturnFalse(StopCondition cond)
+        public void IsPromotableStopCondition_OtherStopConditions_ReturnFalse(StopCondition cond)
         {
             // Genuine failure modes: the agent violated the contract, ran
             // out of budget, hit max steps, timed out, or the model
@@ -127,16 +127,148 @@ namespace AQueen.Tests.Engine
             // state the agent reached, these failures stand — they tell us
             // something the truth-source-passed signal does not erase.
             var fh = BuildFailureHandling(cond);
-            Assert.IsFalse(Queen.IsCriteriaDrivenFailure(fh),
+            Assert.IsFalse(Queen.IsPromotableStopCondition(fh),
                 $"StopCondition.{cond} must not be promotable to Success — genuine failure.");
         }
 
         [TestMethod]
-        public void IsCriteriaDrivenFailure_NullFailureHandling_ReturnsFalse()
+        public void IsPromotableStopCondition_NullFailureHandling_ReturnsFalse()
         {
             // Defensive: if Ant returned Failure without FailureHandling we
             // can't attribute the cause — conservatively do not promote.
-            Assert.IsFalse(Queen.IsCriteriaDrivenFailure(null));
+            Assert.IsFalse(Queen.IsPromotableStopCondition(null));
+        }
+
+        // AB#46 integration-shape test for the actual ApplyReferenceTestPatching
+        // function — covers both directions of the result-reconciliation logic
+        // that the original AB#45 PR added but didn't have a load-bearing
+        // test for. Direction 1 (Success→Failure) was already covered by
+        // ReferenceTestFailurePipelineTests for the synthesizer path; here we
+        // pin the function's behavior at the call-site boundary.
+
+        [TestMethod]
+        public void ApplyReferenceTestPatching_AntFailure_AllRefTestsPass_PromotesToSuccess()
+        {
+            // The smoke-bench-uncovered bug AB#45 fixed: agent corrects
+            // src/Calculator.cs, Ant text-stops, in-loop AllPass=false
+            // (ReferenceTestsCheck always evaluates false in-loop), Ant
+            // returns Failure+VerificationFailed. ReferenceTestsRunner
+            // confirms ref-tests pass. Queen must promote to Success.
+            var fh = BuildFailureHandling(StopCondition.VerificationFailed);
+            var augmented = new List<CriterionResult>
+            {
+                new CriterionResult("ref-tests-pass", CriterionStatus.Pass),
+            };
+
+            var (result, handling) = Queen.ApplyReferenceTestPatching(
+                OutcomeResult.Failure, fh, augmented, []);
+
+            Assert.AreEqual(OutcomeResult.Success, result,
+                "Ant=Failure + VerificationFailed + all ref-tests Pass must promote to Success");
+            Assert.IsNull(handling,
+                "Promotion must clear the spurious FailureHandling so Healer doesn't fire on a success");
+        }
+
+        [TestMethod]
+        public void ApplyReferenceTestPatching_AntSuccess_RefTestFail_DemotesToFailureAndSynthesizes()
+        {
+            // The AB#35 path: Ant's own loop was happy, but the post-Ant
+            // ref-test run finds a Fail. Must demote and synthesize a
+            // FailureHandling so the Healer dispatch fires.
+            var augmented = new List<CriterionResult>
+            {
+                new CriterionResult("ref-tests-pass", CriterionStatus.Fail),
+            };
+
+            var (result, handling) = Queen.ApplyReferenceTestPatching(
+                OutcomeResult.Success, antFailureHandling: null, augmented, []);
+
+            Assert.AreEqual(OutcomeResult.Failure, result);
+            Assert.IsNotNull(handling,
+                "Synthesizer must produce a FailureHandling when none was supplied");
+            Assert.AreEqual(StopCondition.VerificationFailed, handling!.StopCondition);
+        }
+
+        [TestMethod]
+        [DataRow(StopCondition.ContractViolated)]
+        [DataRow(StopCondition.MaxStepsExceeded)]
+        [DataRow(StopCondition.TimeoutExceeded)]
+        [DataRow(StopCondition.TokenBudgetExceeded)]
+        [DataRow(StopCondition.CostBudgetExceeded)]
+        [DataRow(StopCondition.ModelError)]
+        public void ApplyReferenceTestPatching_GenuineFailure_NotPromoted(StopCondition cond)
+        {
+            // Genuine failure modes never reach the in-loop criteria gate
+            // anyway, but the StopCondition narrowing makes the intent
+            // unambiguous: ref-tests passing after a contract violation /
+            // timeout / budget exhaustion does NOT erase the structural
+            // failure.
+            var fh = BuildFailureHandling(cond);
+            var augmented = new List<CriterionResult>
+            {
+                new CriterionResult("ref-tests-pass", CriterionStatus.Pass),
+            };
+
+            var (result, handling) = Queen.ApplyReferenceTestPatching(
+                OutcomeResult.Failure, fh, augmented, []);
+
+            Assert.AreEqual(OutcomeResult.Failure, result,
+                $"StopCondition.{cond} must not be promoted by passing ref-tests");
+            Assert.IsNotNull(handling, "Original FailureHandling must be preserved");
+            Assert.AreEqual(cond, handling!.StopCondition);
+        }
+
+        [TestMethod]
+        public void ApplyReferenceTestPatching_EmptyCriteria_NoPromotion()
+        {
+            // Empty-criteria guard: All(Pass) over an empty list is
+            // vacuously true. The Count > 0 guard at the call site
+            // prevents this from silently promoting every Failure.
+            var fh = BuildFailureHandling(StopCondition.VerificationFailed);
+            var augmented = new List<CriterionResult>();
+
+            var (result, handling) = Queen.ApplyReferenceTestPatching(
+                OutcomeResult.Failure, fh, augmented, []);
+
+            Assert.AreEqual(OutcomeResult.Failure, result,
+                "Empty criteria must not promote — vacuous truth would erase real failures");
+            Assert.IsNotNull(handling);
+        }
+
+        [TestMethod]
+        public void ApplyReferenceTestPatching_MixedCriteria_DoesNotPromote()
+        {
+            // Even with VerificationFailed StopCondition, if any
+            // augmented criterion is still Fail (e.g. ref-tests pass
+            // but ExitCodeCheck still fail), no promotion.
+            var fh = BuildFailureHandling(StopCondition.VerificationFailed);
+            var augmented = new List<CriterionResult>
+            {
+                new CriterionResult("ref-tests-pass", CriterionStatus.Pass),
+                new CriterionResult("tests-pass",     CriterionStatus.Fail),
+            };
+
+            var (result, handling) = Queen.ApplyReferenceTestPatching(
+                OutcomeResult.Failure, fh, augmented, []);
+
+            Assert.AreEqual(OutcomeResult.Failure, result);
+            Assert.IsNotNull(handling);
+        }
+
+        [TestMethod]
+        public void ApplyReferenceTestPatching_NoChange_PassesThrough()
+        {
+            // Ant=Success with all criteria Pass: nothing to patch.
+            var augmented = new List<CriterionResult>
+            {
+                new CriterionResult("tests-pass", CriterionStatus.Pass),
+            };
+
+            var (result, handling) = Queen.ApplyReferenceTestPatching(
+                OutcomeResult.Success, antFailureHandling: null, augmented, []);
+
+            Assert.AreEqual(OutcomeResult.Success, result);
+            Assert.IsNull(handling);
         }
 
         private static FailureHandling BuildFailureHandling(StopCondition cond)
