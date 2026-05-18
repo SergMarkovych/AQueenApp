@@ -187,6 +187,15 @@ public sealed class IdeAnt : IExecutionAnt
             }
 
             // Verify: VerificationRules that apply to this action kind.
+            // AB#43: distinguish read-only actions from mutating ones.
+            // Read-only actions (read_file, list_files, run_tests) cannot violate
+            // post-state invariants — they don't mutate the working dir. Absence
+            // of a verification rule for them is by design, not a contract gap;
+            // treat as Pass. Only edit_file without a matching rule represents a
+            // real gap and stays Partial. Without this distinction the smoke run
+            // on 2026-05-18 terminated at step 1 because the agent's opening
+            // list_files (encouraged by the system prompt) got VerificationStatus.Partial,
+            // which Healer then treated as terminal.
             Verification verification;
             var verificationRule = contract.VerificationRules.FirstOrDefault(r => r.AppliesTo == action.Kind);
             if (verificationRule is not null && actionResult.Status == ActionResultStatus.Ok)
@@ -201,6 +210,13 @@ public sealed class IdeAnt : IExecutionAnt
                     rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
                     $"verification rule '{verificationRule.Id}': test command exit {lastTestExitCode}",
                     EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir));
+            }
+            else if (actionResult.Status == ActionResultStatus.Ok && IsReadOnlyAction(action.Kind))
+            {
+                verification = new Verification(
+                    VerificationStatus.Pass,
+                    "read-only action; no post-state to verify",
+                    []);
             }
             else
             {
@@ -354,6 +370,11 @@ public sealed class IdeAnt : IExecutionAnt
         }
         return "tests/**";
     }
+
+    // AB#43: read-only actions cannot mutate state, so absence of a
+    // verification rule for them is by design — not a contract gap.
+    private static bool IsReadOnlyAction(ActionKind kind)
+        => kind is ActionKind.ReadFile or ActionKind.ListFiles or ActionKind.RunTests;
 
     private static List<CriterionResult> EvaluateCriteria(
         ExecutionContract contract,
