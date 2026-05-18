@@ -2,6 +2,7 @@ using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Types;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 
 namespace AQueen.App.Engine.Deliberation;
@@ -17,10 +18,11 @@ public sealed class Queen
     private readonly IExecutionAnt _ant;
     private readonly RunStore _runStore;
     private readonly IDiffSnapshotter _diffSnapshotter;
+    private readonly SemanticGrader _semanticGrader;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -28,12 +30,14 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(ant);
         ArgumentNullException.ThrowIfNull(runStore);
         ArgumentNullException.ThrowIfNull(diffSnapshotter);
+        ArgumentNullException.ThrowIfNull(semanticGrader);
         _planner = planner;
         _critic = critic;
         _healer = healer;
         _ant = ant;
         _runStore = runStore;
         _diffSnapshotter = diffSnapshotter;
+        _semanticGrader = semanticGrader;
     }
 
     // The runId is supplied by the caller (the HTTP layer registers a run and
@@ -57,6 +61,28 @@ public sealed class Queen
             .ReviewAsync(contract, antResult.Ledger, antResult.Result, antResult.SuccessCriteria, ct)
             .ConfigureAwait(false);
 
+        // Phase 1 of ADR-0009: snapshot the working-dir diff. Computed from
+        // the ledger's edit_file actions; last-write-wins per path. Written
+        // even when the run failed.
+        var diffSnapshot = _diffSnapshotter.Compute(runId, antResult.Ledger);
+        await _runStore.WriteDiffSnapshotAsync(diffSnapshot, ct).ConfigureAwait(false);
+
+        // Phase 2 of ADR-0009: observational semantic grade. Runs only when
+        // there's a diff to grade and the mechanical floor is Success — we
+        // don't burn an LLM call grading a no-op or a confirmed-failed run.
+        // Returns null when skipped; Outcome.SemanticGrade stays null in JSON.
+        SemanticGrade? semanticGrade = null;
+        string? semanticGradeNotes = null;
+        if (diffSnapshot.Entries.Count > 0 && antResult.Result == OutcomeResult.Success)
+        {
+            var graded = await _semanticGrader.GradeAsync(contract, diffSnapshot, ct).ConfigureAwait(false);
+            if (graded is { } g)
+            {
+                semanticGrade = g.Grade;
+                semanticGradeNotes = g.Notes;
+            }
+        }
+
         var outcome = new Outcome(
             RunId: runId,
             ContractId: contract.ContractId,
@@ -68,15 +94,11 @@ public sealed class Queen
             SuccessCriteria: antResult.SuccessCriteria,
             CriticVerdict: verdict,
             CriticNotes: notes,
-            FailureHandling: antResult.FailureHandling);
+            FailureHandling: antResult.FailureHandling,
+            SemanticGrade: semanticGrade,
+            SemanticGradeNotes: semanticGradeNotes);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
-
-        // Phase 1 of ADR-0009: snapshot the working-dir diff for the future
-        // SemanticGrader. Computed from the ledger's edit_file actions;
-        // last-write-wins per path. Written even when the run failed.
-        var diffSnapshot = _diffSnapshotter.Compute(runId, antResult.Ledger);
-        await _runStore.WriteDiffSnapshotAsync(diffSnapshot, ct).ConfigureAwait(false);
 
         if (antResult.FailureHandling is { } failure)
         {

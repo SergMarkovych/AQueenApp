@@ -75,6 +75,18 @@ public enum CriticVerdict
     Fail,
 }
 
+// ADR-0009 SemanticGrader verdict — observational only; cannot promote a
+// mechanical Pass to Fail. The grader is shown the working-dir diff and
+// the goal; it either confirms the diff plausibly implements the goal
+// (Pass) or raises soft concerns about completeness/correctness that
+// the mechanical `dotnet test exit 0` did not catch (Concerns).
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<SemanticGrade>))]
+public enum SemanticGrade
+{
+    Pass,
+    Concerns,
+}
+
 [JsonConverter(typeof(CamelCaseEnumConverter<StopCondition>))]
 public enum StopCondition
 {

@@ -17,4 +17,6 @@ public sealed record Outcome(
     IReadOnlyList<CriterionResult> SuccessCriteria,
     CriticVerdict CriticVerdict,
     string CriticNotes,
-    FailureHandling? FailureHandling);
+    FailureHandling? FailureHandling,
+    SemanticGrade? SemanticGrade = null,
+    string? SemanticGradeNotes = null);

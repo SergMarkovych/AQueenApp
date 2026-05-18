@@ -82,6 +82,7 @@ public static partial class ServicesExtensions
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
         services.AddScoped<Critic>();
+        services.AddScoped<SemanticGrader>();
         services.AddScoped<Healer>();
         services.AddScoped<Queen>();
     }

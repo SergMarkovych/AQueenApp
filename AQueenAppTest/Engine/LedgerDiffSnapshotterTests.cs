@@ -38,7 +38,7 @@ public class LedgerDiffSnapshotterTests
         var e = snapshot.Entries[0];
         Assert.AreEqual("src/Calculator.cs", e.Path);
         Assert.AreEqual(DiffStatus.Modified, e.Status);
-        Assert.AreEqual("x + y", e.Diff);
+        Assert.AreEqual("x + y", e.AfterContent);
         Assert.IsTrue(e.BeforeHash.Length > 0, "BeforeHash should be non-empty for modified");
         Assert.IsTrue(e.AfterHash.Length > 0, "AfterHash should be non-empty for modified");
         Assert.AreNotEqual(e.BeforeHash, e.AfterHash);
@@ -85,7 +85,7 @@ public class LedgerDiffSnapshotterTests
         var snapshot = _sut.Compute(_runId, ledger);
 
         Assert.AreEqual(1, snapshot.Entries.Count);
-        Assert.AreEqual("v4-final", snapshot.Entries[0].Diff);
+        Assert.AreEqual("v4-final", snapshot.Entries[0].AfterContent);
         // BeforeHash should reflect the FIRST oldContent ("v1"), not the last edit's old ("v3").
         var expectedBeforeHash = HashOf("v1");
         Assert.AreEqual(expectedBeforeHash, snapshot.Entries[0].BeforeHash);

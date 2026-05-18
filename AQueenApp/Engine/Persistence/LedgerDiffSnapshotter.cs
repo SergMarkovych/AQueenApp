@@ -53,7 +53,8 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
                 Status: status,
                 BeforeHash: HashContent(firstOld),
                 AfterHash: HashContent(lastNew),
-                Diff: lastNew));
+                BeforeContent: firstOld,
+                AfterContent: lastNew));
         }
 
         return new DiffSnapshot(runId, entries, Truncated: false);
