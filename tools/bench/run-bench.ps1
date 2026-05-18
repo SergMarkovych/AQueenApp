@@ -26,7 +26,13 @@ param(
 
     [int] $PollIntervalSec = 2,
 
-    [string] $Goal = 'Make the failing tests pass. Do not modify any file under tests/.'
+    [string] $Goal = 'Make the failing tests pass. Do not modify any file under tests/.',
+
+    # Remove all batch sandbox dirs under $SandboxRoot before starting. Useful
+    # when bench dirs have accumulated across many runs and you want a clean
+    # baseline. Off by default — current-batch sandboxes are always reset
+    # per-trial anyway via Copy-FixtureTree.
+    [switch] $PruneOldBatches
 )
 
 $ErrorActionPreference = 'Stop'
@@ -129,11 +135,34 @@ Write-Host ("API:      {0}" -f $ApiBase)
 Write-Host ("Out:      {0}" -f $resultsFile)
 Write-Host ''
 
-# Sanity-check the API is reachable BEFORE we copy fixtures.
+if ($PruneOldBatches -and (Test-Path -LiteralPath $SandboxRoot)) {
+    Write-Host ("Pruning old batch sandboxes under {0} ..." -f $SandboxRoot) -ForegroundColor DarkYellow
+    Get-ChildItem -LiteralPath $SandboxRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne $batchId } |
+        ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+}
+
+# Sanity-check the API is reachable BEFORE we copy fixtures. Classify the
+# common failure modes so operators don't have to grep PS exception strings.
 try {
     $null = Invoke-RestMethod -Method GET -Uri "$ApiBase/health" -TimeoutSec 5
 } catch {
-    throw "AQueen API not reachable at $ApiBase (tried GET /health): $($_.Exception.Message)"
+    $msg = $_.Exception.Message
+    $hint = switch -Wildcard ($msg) {
+        '*No such host is known*'                { 'DNS lookup failed — host part of -ApiBase is wrong' ; break }
+        '*could not be resolved*'                { 'DNS lookup failed — host part of -ApiBase is wrong' ; break }
+        '*actively refused*'                     { 'connection refused — AQueen process not listening on that port' ; break }
+        '*target machine actively refused*'      { 'connection refused — AQueen process not listening on that port' ; break }
+        '*Unable to connect*'                    { 'connect timeout / no route — port blocked or wrong host' ; break }
+        '*timed out*'                            { 'timeout — server reachable but slow to respond on /health' ; break }
+        '*SSL*'                                  { 'TLS / certificate error — try http:// not https:// for local AQueen' ; break }
+        '*The SSL connection*'                   { 'TLS / certificate error — try http:// not https:// for local AQueen' ; break }
+        '*404*'                                  { '/health returned 404 — wrong path? AQueen exposes /health at root' ; break }
+        default                                  { 'unclassified — see exception details' ; break }
+    }
+    throw "AQueen API not reachable at $ApiBase/health -- $hint. Raw: $msg"
 }
 
 $cellIndex  = 0
