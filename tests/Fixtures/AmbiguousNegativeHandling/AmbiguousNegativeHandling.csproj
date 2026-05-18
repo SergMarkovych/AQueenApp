@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <!-- Standalone ambiguous-goal fixture per ADR-0010. No failing test
+         ships in tests/; the agent receives only the goal text and may
+         author its own tests as it works. The reference test suite at
+         reference/tests/ is the truth source, materialized at run end
+         by the ReferenceTestsRunner (AB#23 phase 2). -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- reference/ holds the hidden truth-source test suite. Excluded from
+         compilation so the agent's mid-run `dotnet test` against tests/
+         doesn't see it. The ReferenceTestsRunner copies these files into
+         tests/ at run end and runs `dotnet test` separately. -->
+    <Compile Remove="reference\**" />
+    <None Remove="reference\**" />
+  </ItemGroup>
+
+</Project>
