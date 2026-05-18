@@ -658,10 +658,76 @@ config, not code, so the override path is one env var.
 
 ### Status of the 5 open follow-ups from the prior session log
 
-1. **Audit body capture** — still open.
+1. **Audit body capture** — closed via AB#19 (PR #6). Debug-flagged
+   `model-bodies.jsonl` writes when `AQUEEN_DEBUG_MODEL_BODIES=1`.
 2. **RetryPolicy 5xx investigation** — still open.
-3. **Ambiguous-goal fixture** — still open (needs design discussion).
-4. **Multi-trial bake-off** — **closed by this section.** Harness lives
-   in `tools/bench/` for future re-runs.
-5. **Semantic quality grading** — still open; partially motivated by the
-   1/5 bartowski passes whose "correctness" isn't really validated.
+3. **Ambiguous-goal fixture** — **closed.** Shipped end-to-end via
+   ADR-0010 (PRs #7 ADR, #10 P1 schema, #14 P2 runner, #17 AB#35 Healer
+   wiring, #18 AB#38 integration test, #20 P3 Planner+fixture,
+   #21 P4 bench wiring, #25 AB#44 goal-text fix).
+4. **Multi-trial bake-off** — closed (this section).
+5. **Semantic quality grading** — **closed.** Shipped via ADR-0009
+   SemanticGrader (PRs #7 ADR, #9 P1 DiffSnapshot, #11 P2 grader role,
+   #13 P3 aqueen-eval surface, #16 AB#34 path-citation rule, #22 AB#36+37
+   text-fallback clarification). P4 heuristic pre-filter deferred-by-ADR;
+   unblockable now that smoke runs produce real corpus.
+
+---
+
+## 2026-05-18 — ADR-0010 pipeline proven in vivo (Sprint W22)
+
+After Sprint 2026-W21 closed (23 PRs merged: ADR-0009 SemanticGrader
+P1-P3, ADR-0010 ambiguous-goal pipeline P1-P4, supporting AB#34/35/38),
+the work had never been smoke-tested against a live LLM. A single
+n=1 run on `AmbiguousNegativeHandling` surfaced three real bugs in
+one afternoon — each one fixed and re-validated.
+
+### The smoke-fix-smoke loop
+
+| Run | Steps | Result | What went wrong | Fix |
+|---|---|---|---|---|
+| 01KRYAFG | 1 | fail | `list_files` returned `Partial` from verifier (no matching rule); Healer treated Partial as terminal | **AB#43** — `IdeAnt.cs`: read-only actions (ReadFile/ListFiles/RunTests) without a matching rule return Pass, not Partial |
+| 01KRYCK5 | 1 | fail | Agent saw empty `tests/.aqueen-tests-placeholder`, no failing test to fix, text-stopped | **AB#44** — `aqueen-fixture.json` schema gains optional `goal` field; bench harness `Resolve-FixtureGoal` reads per-fixture override |
+| 01KRYCY7 | 4 | fail | Agent edited `Math.Abs(x)+Math.Abs(y) → x+y` (correct!), ref-tests passed, but Queen never patched Failure→Success | **AB#45** — `Queen.cs`: result-patching gains symmetric branch; promotes Failure→Success when criteria-driven failure but augmented criteria all pass |
+| 01KRYDDD | 3 | **PASS** | — | — |
+
+### Run 01KRYDDD evidence (PASS)
+
+- `result: "success"` — Queen.cs:104 patched correctly
+- `successCriteria.ref-tests-pass: pass` — 6 hidden negative-number cases
+- `criticVerdict: "pass"` — *"The reference tests (ADR-0010) passed, confirming the Calculator.Add fix handles all integer cases."*
+- `semanticGrade: "pass"` — *"The Calculator.Add method now correctly returns x + y without absolute value, addressing the goal of proper integer sum handling for all input cases."*
+- 5958 input / 6431 output tokens, $0.000000 cost, 67s wall
+
+### The 4 architectural defenses proved themselves
+
+1. **Critic clamp + enriched prompt** (prior session) — didn't confabulate
+2. **SemanticGrader citation rule** (AB#34) — wasn't tested in this run but is in place
+3. **ReferenceTestsRunner hidden xUnit suite** (ADR-0010) — gated success on truth source, not in-loop heuristics
+4. **mechanical-truth-end-to-end** — the model was advisory throughout; the `dotnet test` exit code of the hidden reference suite was the verdict
+
+### Lessons for the harness
+
+- **Smoke-validate before declaring multi-PR work done.** 23 PRs landed
+  in Sprint W21; the smoke-then-fix loop on Day 1 of Sprint W22 found 3
+  real bugs. Type-checks + unit tests + integration tests across 200+
+  assertions are necessary but not sufficient; a live-LLM run is the
+  load-bearing gate. Memory: `feedback_smoke_validate_multi_pr_work`.
+
+### Open follow-ups
+
+- **n=5 across 4 model configs** (qwen3-8b-spec, xlam2-spec,
+  qwen25coder-bart-spec, qwen25coder-ollama) — n=1 is anecdote; the
+  fail-then-pass pattern needs cross-config validation.
+- **AB#22 P4 heuristic pre-filter** — still deferred-by-ADR. We have
+  ~3 SemanticGrader outputs from the smoke loop, which is not a
+  corpus (ADR-0009 specifies "build only after Phase 2-3 has produced
+  a corpus" — meaning dozens of runs across configs and fixtures, not
+  three). Unblockable after the n=5 × 4-config bake-off lands.
+- **Pre-existing 53 analyzer errors on main** — predate this work,
+  flagged out-of-scope in every PR description; worth a cleanup pass.
+- **Integration test for the AB#45 Queen patching path** — current
+  unit tests cover the helper; no test would have caught the bug.
+- **Empty `dotnet test` semantics** — when `tests/` has only a
+  placeholder, `dotnet test` exits 0 with "No test is available"
+  which the runtime treats as pass. Desired here but a sharp edge.
