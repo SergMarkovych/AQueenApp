@@ -26,6 +26,11 @@ class Summary:
     total_runs: int
     by_result: Counter           # result string -> count
     by_critic_verdict: Counter   # verdict string -> count (None bucketed as "(none)")
+    by_semantic_grade: Counter   # grade string -> count (None bucketed as "(none)") — ADR-0009 phase 3
+    # Suspect-pass bucket: mechanical Success but SemanticGrader raised Concerns.
+    # The whole point of ADR-0009 — flags passes that satisfy the test floor
+    # but leave half-done refactors, alias methods, etc.
+    suspect_pass_count: int
     avg_steps: float
     avg_duration_ms: float
     p50_duration_ms: float
@@ -50,6 +55,8 @@ def _safe_median(xs: list[float]) -> float:
 def summarize(runs: list[Run]) -> Summary:
     by_result: Counter = Counter()
     by_critic: Counter = Counter()
+    by_semantic: Counter = Counter()
+    suspect_pass_count = 0
     steps: list[int] = []
     durations: list[int] = []
     total_in = 0
@@ -65,6 +72,9 @@ def summarize(runs: list[Run]) -> Summary:
     for r in runs:
         by_result[r.outcome.result] += 1
         by_critic[r.outcome.critic_verdict or "(none)"] += 1
+        by_semantic[r.outcome.semantic_grade or "(none)"] += 1
+        if r.outcome.result == "success" and r.outcome.semantic_grade == "concerns":
+            suspect_pass_count += 1
         steps.append(r.outcome.total_steps)
         durations.append(r.outcome.total_duration_ms)
         total_in += r.outcome.total_usage.input_tokens
@@ -98,6 +108,8 @@ def summarize(runs: list[Run]) -> Summary:
         total_runs=len(runs),
         by_result=by_result,
         by_critic_verdict=by_critic,
+        by_semantic_grade=by_semantic,
+        suspect_pass_count=suspect_pass_count,
         avg_steps=_safe_mean(steps),
         avg_duration_ms=_safe_mean(durations),
         p50_duration_ms=_safe_median(durations),

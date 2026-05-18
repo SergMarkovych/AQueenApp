@@ -38,6 +38,16 @@ def render_markdown(s: Summary, *, runs_dir: str = "runs/") -> str:
         w(f"- `{verdict}`: {count} ({_pct(count, s.total_runs)})\n")
     w("\n")
 
+    w("## Semantic grade\n\n")
+    if not s.by_semantic_grade or all(k == "(none)" for k in s.by_semantic_grade):
+        w("_No SemanticGrade data — runs predate AB#22 or grader was skipped (empty diff / non-success)._\n\n")
+    else:
+        for grade, count in s.by_semantic_grade.most_common():
+            w(f"- `{grade}`: {count} ({_pct(count, s.total_runs)})\n")
+        if s.suspect_pass_count > 0:
+            w(f"\n**Suspect passes:** {s.suspect_pass_count} run(s) had mechanical Success but SemanticGrade Concerns — the bucket ADR-0009 was built to surface.\n")
+        w("\n")
+
     w("## Run averages\n\n")
     w(f"- steps (mean): **{s.avg_steps:.2f}**\n")
     w(f"- duration (mean): **{_fmt_ms(s.avg_duration_ms)}**\n")

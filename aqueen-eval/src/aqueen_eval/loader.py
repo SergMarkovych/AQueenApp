@@ -46,6 +46,11 @@ class RunOutcome:
     success_criteria: list[CriterionResult]
     critic_verdict: str | None
     critic_notes: str | None
+    # ADR-0009 phase 2: observational semantic grade. Optional because old
+    # run-trees (pre-AB#22) don't carry it; the grader also skips for empty
+    # diffs or non-Success runs.
+    semantic_grade: str | None = None  # pass | concerns | None
+    semantic_grade_notes: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +159,8 @@ def _parse_outcome(d: dict) -> RunOutcome:
         success_criteria=[_criterion(c) for c in d.get("successCriteria", [])],
         critic_verdict=d.get("criticVerdict"),
         critic_notes=d.get("criticNotes"),
+        semantic_grade=d.get("semanticGrade"),
+        semantic_grade_notes=d.get("semanticGradeNotes"),
     )
 
 
