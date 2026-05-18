@@ -67,23 +67,40 @@ public sealed class Queen
             .RunAsync(contract, antResult.SuccessCriteria, ct)
             .ConfigureAwait(false);
 
-        // The reference-tests outcome can flip mechanical Success to Failure
-        // (the agent's tests passed but the hidden reference set failed).
-        // We don't have a clean upstream signal for this so we patch the
-        // mechanical result here based on the augmented criteria.
+        // The reference-tests outcome flips the mechanical result in both
+        // directions. Two cases below.
         var finalResult = antResult.Result;
         var finalFailureHandling = antResult.FailureHandling;
         if (finalResult == OutcomeResult.Success
             && augmentedCriteria.Any(c => c.Status == CriterionStatus.Fail))
         {
-            finalResult = OutcomeResult.Failure;
-
+            // Direction 1: Ant said Success but ref-tests failed. Demote.
             // ADR-0010 mechanical-truth-end-to-end: the Healer must respond
             // to reference-test failures the same way it responds to
             // Ant-detected failures. The Ant returned no FailureHandling
             // because its own loop succeeded — synthesize one here so the
             // bottom-of-function Healer dispatch fires.
+            finalResult = OutcomeResult.Failure;
             finalFailureHandling ??= SynthesizeReferenceTestFailure(antResult.Ledger, augmentedCriteria);
+        }
+        else if (finalResult == OutcomeResult.Failure
+            && augmentedCriteria.Count > 0
+            && augmentedCriteria.All(c => c.Status == CriterionStatus.Pass)
+            && IsCriteriaDrivenFailure(finalFailureHandling))
+        {
+            // Direction 2 (AB#45): Ant returned Failure because its in-loop
+            // CriteriaEvaluator can't evaluate ReferenceTestsCheck —
+            // CriteriaEvaluator.Passes returns false for non-ExitCode /
+            // non-FileUnchanged check kinds, so AllPass(criteria) is always
+            // false when a ReferenceTestsCheck is in the success set. The
+            // agent text-stops → Stop(VerificationFailed) → result=Failure.
+            // ReferenceTestsRunner subsequently materializes the hidden suite
+            // and confirms every criterion passes. The truth source has
+            // spoken; promote to Success and drop the spurious FailureHandling.
+            // Gated to VerificationFailed: genuine failures (contract
+            // violation, timeout, budget exhaustion) still stand.
+            finalResult = OutcomeResult.Success;
+            finalFailureHandling = null;
         }
 
         // Repair & learning: the Critic reviews the ledger. Verdict has a
@@ -139,6 +156,17 @@ public sealed class Queen
 
         return outcome;
     }
+
+    // AB#45: only promote Failure→Success when the failure was driven by
+    // in-loop criteria evaluation (the ReferenceTestsCheck-always-false
+    // bug at CriteriaEvaluator.cs:78). Genuine failures — contract
+    // violations, exhausted budgets, max-steps, timeouts, model errors —
+    // are not eligible for promotion no matter what ref-tests subsequently
+    // report. Treat absent FailureHandling as "Ant returned Failure with
+    // no diagnostic context" → conservatively NOT promotable; we only
+    // promote when we can attribute the failure to the known-cause path.
+    internal static bool IsCriteriaDrivenFailure(FailureHandling? failureHandling)
+        => failureHandling is { StopCondition: StopCondition.VerificationFailed };
 
     // Synthesize a FailureHandling for the reference-test failure path.
     // Extracted as a static helper so AB#35's behavior can be unit-tested
