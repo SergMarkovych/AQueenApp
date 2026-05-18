@@ -1,9 +1,11 @@
+using System.Text.Json;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Types;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
 
 namespace AQueen.App.Engine.Deliberation;
 
@@ -70,10 +72,18 @@ public sealed class Queen
         // We don't have a clean upstream signal for this so we patch the
         // mechanical result here based on the augmented criteria.
         var finalResult = antResult.Result;
+        var finalFailureHandling = antResult.FailureHandling;
         if (finalResult == OutcomeResult.Success
             && augmentedCriteria.Any(c => c.Status == CriterionStatus.Fail))
         {
             finalResult = OutcomeResult.Failure;
+
+            // ADR-0010 mechanical-truth-end-to-end: the Healer must respond
+            // to reference-test failures the same way it responds to
+            // Ant-detected failures. The Ant returned no FailureHandling
+            // because its own loop succeeded — synthesize one here so the
+            // bottom-of-function Healer dispatch fires.
+            finalFailureHandling ??= SynthesizeReferenceTestFailure(antResult.Ledger, augmentedCriteria);
         }
 
         // Repair & learning: the Critic reviews the ledger. Verdict has a
@@ -116,17 +126,44 @@ public sealed class Queen
             SuccessCriteria: augmentedCriteria,
             CriticVerdict: verdict,
             CriticNotes: notes,
-            FailureHandling: antResult.FailureHandling,
+            FailureHandling: finalFailureHandling,
             SemanticGrade: semanticGrade,
             SemanticGradeNotes: semanticGradeNotes);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 
-        if (antResult.FailureHandling is { } failure)
+        if (finalFailureHandling is { } failure)
         {
             await _healer.HandleAsync(failure, contract, ct).ConfigureAwait(false);
         }
 
         return outcome;
+    }
+
+    // Synthesize a FailureHandling for the reference-test failure path.
+    // Extracted as a static helper so AB#35's behavior can be unit-tested
+    // without spinning up the full Queen + dependency graph. Per ADR-0010,
+    // reference-test failures are mechanically-truthful failures and the
+    // Healer must see them — the Ant won't emit FailureHandling because
+    // its own in-loop verification passed.
+    internal static FailureHandling SynthesizeReferenceTestFailure(
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        IReadOnlyList<CriterionResult> augmentedCriteria)
+    {
+        var failedIds = augmentedCriteria
+            .Where(c => c.Status == CriterionStatus.Fail)
+            .Select(c => c.CriterionId)
+            .ToList();
+        var observationPayload = JsonDocument.Parse(
+            JsonSerializer.Serialize(new { failedCriteria = failedIds })).RootElement;
+        return new FailureHandling(
+            StopCondition: StopCondition.VerificationFailed,
+            CapturedObservedState: new Observation("v1-reference-tests-failure", observationPayload),
+            LastActions: [],
+            VerificationFailure: null,
+            EnvironmentSnapshotRef: string.Empty,
+            LedgerRefs: ledger.Select(e => e.EntryId).ToList(),
+            EscalationTarget: "queen",
+            HealerCandidate: true);
     }
 }
