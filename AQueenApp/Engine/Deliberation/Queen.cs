@@ -19,10 +19,11 @@ public sealed class Queen
     private readonly RunStore _runStore;
     private readonly IDiffSnapshotter _diffSnapshotter;
     private readonly SemanticGrader _semanticGrader;
+    private readonly IReferenceTestsRunner _referenceTestsRunner;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -31,6 +32,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(runStore);
         ArgumentNullException.ThrowIfNull(diffSnapshotter);
         ArgumentNullException.ThrowIfNull(semanticGrader);
+        ArgumentNullException.ThrowIfNull(referenceTestsRunner);
         _planner = planner;
         _critic = critic;
         _healer = healer;
@@ -38,6 +40,7 @@ public sealed class Queen
         _runStore = runStore;
         _diffSnapshotter = diffSnapshotter;
         _semanticGrader = semanticGrader;
+        _referenceTestsRunner = referenceTestsRunner;
     }
 
     // The runId is supplied by the caller (the HTTP layer registers a run and
@@ -54,11 +57,30 @@ public sealed class Queen
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.
         var antResult = await _ant.RunAsync(contract, ct).ConfigureAwait(false);
 
+        // Phase 2 of ADR-0010: for contracts with ReferenceTestsCheck
+        // criteria, materialize the hidden test set into workingDir/tests/
+        // and run them. No-op for contracts without reference tests.
+        // Runs BEFORE the Critic so the Critic sees the truth-grade results.
+        var augmentedCriteria = await _referenceTestsRunner
+            .RunAsync(contract, antResult.SuccessCriteria, ct)
+            .ConfigureAwait(false);
+
+        // The reference-tests outcome can flip mechanical Success to Failure
+        // (the agent's tests passed but the hidden reference set failed).
+        // We don't have a clean upstream signal for this so we patch the
+        // mechanical result here based on the augmented criteria.
+        var finalResult = antResult.Result;
+        if (finalResult == OutcomeResult.Success
+            && augmentedCriteria.Any(c => c.Status == CriterionStatus.Fail))
+        {
+            finalResult = OutcomeResult.Failure;
+        }
+
         // Repair & learning: the Critic reviews the ledger. Verdict has a
-        // mechanical floor derived from the Ant's result + success criteria;
-        // the Critic LLM may escalate but cannot lower it.
+        // mechanical floor derived from the (augmented) result + success
+        // criteria; the Critic LLM may escalate but cannot lower it.
         var (verdict, notes) = await _critic
-            .ReviewAsync(contract, antResult.Ledger, antResult.Result, antResult.SuccessCriteria, ct)
+            .ReviewAsync(contract, antResult.Ledger, finalResult, augmentedCriteria, ct)
             .ConfigureAwait(false);
 
         // Phase 1 of ADR-0009: snapshot the working-dir diff. Computed from
@@ -73,7 +95,7 @@ public sealed class Queen
         // Returns null when skipped; Outcome.SemanticGrade stays null in JSON.
         SemanticGrade? semanticGrade = null;
         string? semanticGradeNotes = null;
-        if (diffSnapshot.Entries.Count > 0 && antResult.Result == OutcomeResult.Success)
+        if (diffSnapshot.Entries.Count > 0 && finalResult == OutcomeResult.Success)
         {
             var graded = await _semanticGrader.GradeAsync(contract, diffSnapshot, ct).ConfigureAwait(false);
             if (graded is { } g)
@@ -87,11 +109,11 @@ public sealed class Queen
             RunId: runId,
             ContractId: contract.ContractId,
             TaskId: contract.TaskId,
-            Result: antResult.Result,
+            Result: finalResult,
             TotalSteps: antResult.TotalSteps,
             TotalDurationMs: antResult.TotalDurationMs,
             TotalUsage: antResult.TotalUsage,
-            SuccessCriteria: antResult.SuccessCriteria,
+            SuccessCriteria: augmentedCriteria,
             CriticVerdict: verdict,
             CriticNotes: notes,
             FailureHandling: antResult.FailureHandling,

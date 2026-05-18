@@ -83,6 +83,7 @@ public static partial class ServicesExtensions
         services.AddScoped<Planner>();
         services.AddScoped<Critic>();
         services.AddScoped<SemanticGrader>();
+        services.AddScoped<IReferenceTestsRunner, ReferenceTestsRunner>();
         services.AddScoped<Healer>();
         services.AddScoped<Queen>();
     }
