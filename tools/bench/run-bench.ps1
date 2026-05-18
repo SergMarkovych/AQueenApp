@@ -11,7 +11,8 @@ param(
         'SampleProject',
         'MultiFileBug',
         'MisleadingSymptom',
-        'RefactorRename'
+        'RefactorRename',
+        'AmbiguousNegativeHandling'
     ),
 
     [string] $ApiBase = 'http://localhost:5000',
@@ -61,11 +62,27 @@ function Copy-FixtureTree {
         Remove-Item -LiteralPath $Dst -Recurse -Force
     }
     New-Item -ItemType Directory -Force -Path $Dst | Out-Null
-    $robo = robocopy $Src $Dst /E /NFL /NDL /NJH /NJS /NP /XD bin obj /XF *.user *.sln.iml
+
+    # /XD excludes directories. `reference` is the hidden test-source tree
+    # for ambiguous-goal fixtures (ADR-0010 P3) — MUST NOT land in the
+    # agent's sandbox or list_files would leak the truth set.
+    $robo = robocopy $Src $Dst /E /NFL /NDL /NJH /NJS /NP /XD bin obj reference /XF *.user *.sln.iml
     if ($LASTEXITCODE -ge 8) {
         throw "robocopy failed (exit=$LASTEXITCODE) for $Src -> $Dst :: $($robo -join '; ')"
     }
     $global:LASTEXITCODE = 0
+
+    # ADR-0010 P4: template-substitute {FIXTURE_ROOT} in aqueen-fixture.json
+    # with the absolute path of the source fixture template. The Planner
+    # then reads the resolved path (which sits outside the sandbox, so
+    # the sandbox-leak invariant from P1 is preserved).
+    $markerInSandbox = Join-Path $Dst 'aqueen-fixture.json'
+    if (Test-Path -LiteralPath $markerInSandbox) {
+        $absSrc = (Resolve-Path -LiteralPath $Src).Path -replace '\\','/'
+        $marker = Get-Content -LiteralPath $markerInSandbox -Raw
+        $marker = $marker.Replace('{FIXTURE_ROOT}', $absSrc)
+        Set-Content -LiteralPath $markerInSandbox -Value $marker -Encoding utf8
+    }
 }
 
 function Start-AqueenRun {
