@@ -133,9 +133,19 @@ public sealed class ReferenceTestsRunner : IReferenceTestsRunner
 
         using var proc = Process.Start(psi);
         if (proc is null) { return false; }
+
+        // Drain stdout/stderr IN PARALLEL with the wait. RedirectStandardOutput
+        // (set above) fills the OS pipe buffer (~4 KB on Windows) and deadlocks
+        // WaitForExit if the parent never reads. `dotnet test` output routinely
+        // exceeds 4 KB. See:
+        // https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.process.standardoutput#remarks
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
         try
         {
             await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            await stdoutTask.ConfigureAwait(false);
+            await stderrTask.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

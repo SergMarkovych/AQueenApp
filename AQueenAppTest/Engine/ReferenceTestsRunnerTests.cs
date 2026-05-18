@@ -153,6 +153,45 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        [Timeout(15000)]
+        public async Task RunAsync_SubprocessFloodsStdout_DoesNotDeadlock()
+        {
+            // Regression for the WaitForExit-without-draining deadlock:
+            // RedirectStandardOutput=true + pipe-buffer-full (~4 KB on Windows) +
+            // WaitForExit with no drain = hang. The runner must drain stdout +
+            // stderr in parallel with the wait.
+            //
+            // We pick a Command that emits substantially more than 4 KB of stdout
+            // (`cmd /c for /L %i in (1,1,1000) do @echo line %i ...`) and then
+            // exits 0. Without the drain, this test would hit the [Timeout]
+            // deadline. With the drain, it completes in well under a second.
+            var workingDir = Path.Combine(_tempRoot, "working");
+            Directory.CreateDirectory(workingDir);
+            var refSource = Path.Combine(_tempRoot, "reference", "tests");
+            Directory.CreateDirectory(refSource);
+            await File.WriteAllTextAsync(Path.Combine(refSource, "marker.txt"), "x");
+
+            // Emit ~80 KB of stdout (1000 lines × ~80 chars each). Well past the
+            // ~4 KB pipe buffer threshold that triggers the deadlock without the fix.
+            var floodCommand = "cmd /c for /L %i in (1,1,1000) do @echo line %i AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+            var contract = MinimalContract(workingDir, successCriteria:
+            [
+                new SuccessCriterion("ref-tests", "flood stdout, exit 0",
+                    new ReferenceTestsCheck(refSource, floodCommand, 0)),
+            ]);
+            IReadOnlyList<CriterionResult> antResults =
+            [
+                new CriterionResult("ref-tests", CriterionStatus.Fail),
+            ];
+
+            var result = await _sut.RunAsync(contract, antResults, CancellationToken.None);
+
+            Assert.AreEqual(CriterionStatus.Pass, result[0].Status,
+                "Subprocess flooding stdout must not deadlock the wait; exit 0 should still register as Pass");
+        }
+
+        [TestMethod]
         public async Task RunAsync_MixedCriteria_PreservesNonReferenceResults()
         {
             var workingDir = Path.Combine(_tempRoot, "working");
