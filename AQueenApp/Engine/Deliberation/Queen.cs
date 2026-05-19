@@ -149,6 +149,16 @@ public sealed class Queen
             return (OutcomeResult.Failure,
                 antFailureHandling ?? SynthesizeReferenceTestFailure(ledger, augmentedCriteria));
         }
+        // Gate ordering matters: the All(Pass) conjunction is the
+        // load-bearing safety here; IsPromotableStopCondition is a
+        // secondary narrowing. A reviewer who wonders whether the
+        // StopCondition gate is too narrow (e.g. excluding a future
+        // promotable case) should reason about All(Pass) — if every
+        // augmented criterion passed against the real working state,
+        // the run succeeded by definition, regardless of how the
+        // in-loop Ant terminated. The StopCondition narrowing exists
+        // only to exclude failure modes that terminated WITHOUT ever
+        // reaching the criteria-evaluation gate.
         if (antResult == OutcomeResult.Failure
             && augmentedCriteria.Count > 0
             && augmentedCriteria.All(c => c.Status == CriterionStatus.Pass)

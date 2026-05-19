@@ -64,3 +64,9 @@ tests/Fixtures/.aqueen-runs/
 ## Aggregator output (aggregate.md) when generated. These are operator
 ## artifacts, never part of the source tree.
 tools/bench/results/
+
+## Scratch JSON used to pass HEREDOC-style payloads to `gh pr create` /
+## `gh api repos/.../merges`. Agents create these ad-hoc, then delete
+## them; ignoring guards against `git add .` capturing one mid-flight.
+.pr-body.json
+.merge*.json
