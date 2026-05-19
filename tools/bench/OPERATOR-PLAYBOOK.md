@@ -3,6 +3,21 @@
 The bench needs the engine + model swapped between each of the 4 batches.
 This page is the copy-paste recipe per config.
 
+## Per-fixture goal override (AB#44)
+
+`run-bench.ps1` accepts a `-Goal` parameter; the default is `"Make the failing
+tests pass. Do not modify any file under tests/."`. That default is wrong for
+ambiguous-goal fixtures (ADR-0010 P3) where no failing test ships visibly.
+
+For those fixtures, the goal lives in `tests/Fixtures/<Fixture>/aqueen-fixture.json`
+under the optional `goal` field. The bench POSTs the fixture's `goal` instead
+of `-Goal` for that trial; `-Goal` still applies to fixtures without an
+override. Each batch JSON records `goalSource: 'fixture' | 'default'` per
+trial so the dispatch is auditable.
+
+Affected fixtures today: `AmbiguousNegativeHandling`. Do NOT pass a custom
+`-Goal` and assume it reaches that fixture — it won't.
+
 ## Common steps between batches
 
 1. **Stop the running AQueen process** (Ctrl-C in its terminal, or kill the `dotnet` PID).
