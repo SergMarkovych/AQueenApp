@@ -33,6 +33,16 @@ public sealed class Critic
         + "Pass — Fail is reserved for mechanically failed criteria. A Fail verdict on a "
         + "Pass floor will be clamped down to Concerns.\n"
         + "- When the floor is Concerns or Fail, you may agree or escalate upward.\n"
+        + "- Notes MUST be consistent with the verdict you submit and with the success-"
+        + "criteria results shown in the prompt. Specifically:\n"
+        + "  * If any criterion is Fail (or the floor is Fail), do NOT write \"tests "
+        + "passed\" or any equivalent claim. Name the failed criterion id and, when "
+        + "relevant, the step number where the agent stopped making progress.\n"
+        + "  * If the floor is Pass, do NOT claim \"tests failed\" or equivalent — Pass "
+        + "means every shown criterion is Pass.\n"
+        + "  * Notes must reference evidence visible in this prompt (criterion ids, step "
+        + "numbers, action paths). Do not invent edits, test runs, or files that are "
+        + "not present in the ledger.\n"
         + "Cite the specific step number when you escalate.";
 
     // Constant JSON Schema for the verdict tool — built once.
@@ -241,7 +251,10 @@ public sealed class Critic
             sb.Append('\n');
         }
 
-        sb.Append("\nSubmit your verdict via the submit_verdict tool. Cite step numbers for any escalation.");
+        sb.Append("\nSubmit your verdict via the submit_verdict tool. Cite step numbers for any escalation.\n");
+        sb.Append("Notes-rule: your notes MUST cite the verdict's evidence (failed criterion id for Fail, ");
+        sb.Append("step number for any escalation). Do NOT make claims about test outcomes that contradict ");
+        sb.Append("the criteria results above (e.g., never write \"tests passed\" when a criterion is Fail).");
         return sb.ToString();
     }
 

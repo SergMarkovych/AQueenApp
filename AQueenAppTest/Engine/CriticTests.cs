@@ -242,6 +242,45 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriticVerdict.Fail, verdict);
         }
 
+        [TestMethod]
+        public async Task SystemRole_CarriesNotesConsistencyRule()
+        {
+            // Regression for AB#53: run 01KRZ26DRH2P671E5ZQYJHN88F observed verdict=fail
+            // with notes "the run result indicates that the tests passed" — narration
+            // directly contradicted both the verdict and the ref-tests-pass=Fail criterion.
+            // The fix is a prompt-engineering anti-confabulation rule. Pin its presence.
+            ModelRequest seen = null;
+            var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("pass", "ok"); });
+            await new Critic(gateway)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsNotNull(seen);
+            Assert.AreEqual(1, seen.SystemPrompt.Count);
+            var systemText = seen.SystemPrompt[0].Text;
+            StringAssert.Contains(systemText, "Notes MUST be consistent");
+            StringAssert.Contains(systemText, "Name the failed criterion id");
+            StringAssert.Contains(systemText, "Do not invent edits");
+        }
+
+        [TestMethod]
+        public async Task BuildReviewPrompt_CarriesNotesRuleAndAntiContradictionExample()
+        {
+            // Same AB#53 regression at the user-prompt layer: the inline reminder
+            // names the specific failure mode ("tests passed" claim while a criterion
+            // is Fail) so models that ignore the system role still see the rule.
+            ModelRequest seen = null;
+            var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("fail", "x"); });
+            await new Critic(gateway)
+                .ReviewAsync(ContractWithCriteria(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsNotNull(seen);
+            var userText = ((TextBlock)seen.Messages[0].Content[0]).Text;
+            StringAssert.Contains(userText, "Notes-rule:");
+            StringAssert.Contains(userText, "never write \"tests passed\"");
+        }
+
         private static ModelResponse BuildToolUseResponse(string verdict, string notes)
         {
             var input = new JsonObject { ["verdict"] = verdict, ["notes"] = notes };
