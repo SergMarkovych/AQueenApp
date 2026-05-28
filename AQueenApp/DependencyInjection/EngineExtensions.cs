@@ -5,6 +5,8 @@ using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
+using AQueen.Types.Configurations;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.DependencyInjection;
 
@@ -81,8 +83,15 @@ public static partial class ServicesExtensions
         services.AddScoped<IApprovalGate, CommsApprovalGate>();
 
         // Execution Ant. v1 has one type; routing is hardcoded (the King role,
-        // folded into Planner per ADR-0004).
-        services.AddScoped<IExecutionAnt, IdeAnt>();
+        // folded into Planner per ADR-0004). Constructed via an explicit factory:
+        // IdeAnt exposes several public constructors (production + test seams), which
+        // the container cannot disambiguate on its own, so name the deps here.
+        services.AddScoped<IExecutionAnt>(sp => new IdeAnt(
+            sp.GetRequiredService<IModelGateway>(),
+            sp.GetRequiredService<IActionDispatcher>(),
+            sp.GetRequiredService<RunStore>(),
+            sp.GetRequiredService<IApprovalGate>(),
+            sp.GetRequiredService<IOptions<ApprovalOptions>>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
