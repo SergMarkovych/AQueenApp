@@ -1,0 +1,88 @@
+using System.Collections.Generic;
+using AQueen.App.DependencyInjection;
+using AQueen.App.Engine.Ants;
+using AQueen.App.Engine.Ants.Ide;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    // Regression guard (AB#226 fallout): IExecutionAnt must resolve through the
+    // real DI container under ValidateOnBuild. IdeAnt exposes several public
+    // constructors (production + test seams); registering it by type
+    // (AddScoped<IExecutionAnt, IdeAnt>()) made the container's constructor
+    // selection ambiguous and threw "Unable to activate type 'IdeAnt'. The
+    // following constructors are ambiguous" — but ONLY at app startup, because
+    // Program.cs builds the provider with ValidateOnBuild = true. The 238
+    // existing tests all construct IdeAnt via `new IdeAnt(...)` directly, so
+    // none of them walked the container and none caught it. The fix is the
+    // explicit factory registration in EngineExtensions.AddAgentEngine. This
+    // test reproduces the startup path: it composes the engine subgraph with
+    // the SAME extension methods Startup uses and builds the provider with the
+    // SAME ServiceProviderOptions Program.cs uses, so a revert to the
+    // by-type registration fails here instead of only at deploy time.
+    [TestClass]
+    public class IExecutionAntRegistrationTests
+    {
+        [TestMethod]
+        public void ExecutionAnt_ResolvesAsIdeAnt_ThroughContainerWithValidateOnBuild()
+        {
+            var configuration = BuildEngineConfiguration();
+
+            var services = new ServiceCollection();
+            services.AddSingleton(configuration);
+            services.AddLogging();
+
+            // The exact engine-subgraph composition Startup performs (Startup.cs).
+            // AddConfigurations binds IOptions<ApprovalOptions>; AddApplicationServices
+            // registers the singleton TimeProvider — load-bearing here: with
+            // TimeProvider resolvable, the by-type registration cannot choose
+            // between IdeAnt's 4-arg (.., TimeProvider) and 5-arg (production)
+            // constructors and throws the ambiguity error. AddExternalHelpers
+            // registers ICommsClient (consumed by CommsApprovalGate);
+            // AddAgentEngine registers IExecutionAnt + IModelGateway +
+            // IActionDispatcher + RunStore + IApprovalGate.
+            services.AddConfigurations(configuration);
+            services.AddApplicationServices();
+            services.AddExternalHelpers(configuration);
+            services.AddAgentEngine(configuration);
+
+            // ValidateOnBuild walks every registration — this is the exact point
+            // the ambiguous-constructor error throws if IExecutionAnt is reverted
+            // to AddScoped<IExecutionAnt, IdeAnt>(). ValidateScopes mirrors the
+            // dev-time setting in Program.cs.
+            using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+            {
+                ValidateOnBuild = true,
+                ValidateScopes = true,
+            });
+
+            using var scope = provider.CreateScope();
+            var ant = scope.ServiceProvider.GetRequiredService<IExecutionAnt>();
+
+            Assert.IsInstanceOfType<IdeAnt>(ant);
+        }
+
+        // Minimum config the engine subgraph needs to resolve IExecutionAnt:
+        //  - ModelGateway:Provider "anthropic" selects AnthropicModelGateway,
+        //    which builds no HttpClient at registration and makes no network call.
+        //  - CommsClient:BaseAddress must be a valid absolute URI: AddCommsClient
+        //    sets HttpClient.BaseAddress = new Uri(BaseAddress) when ICommsClient
+        //    is constructed (an empty value would throw UriFormatException). No
+        //    live endpoint is contacted at registration/resolution time.
+        //  - Approval section is bound to ApprovalOptions; left default-OFF.
+        private static IConfiguration BuildEngineConfiguration()
+        {
+            return new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["ModelGateway:Provider"] = "anthropic",
+                    ["CommsClient:BaseAddress"] = "http://localhost:9/",
+                    ["Approval:ChannelId"] = "test-channel",
+                    ["Approval:PolicyName"] = "test-policy",
+                })
+                .Build();
+        }
+    }
+}
