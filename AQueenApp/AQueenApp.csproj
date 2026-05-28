@@ -41,6 +41,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AQueenTypes\AQueenTypes.csproj" />
+    <ProjectReference Include="..\..\Comms\CommsHelper\CommsHelper.csproj" />
   </ItemGroup>
 
   <ItemGroup>

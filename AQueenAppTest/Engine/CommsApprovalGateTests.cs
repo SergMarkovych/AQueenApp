@@ -1,0 +1,119 @@
+using AQueen.App.Engine.Runtime;
+using AQueen.Types.Configurations;
+using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Ledger;
+using Comms.Helper;
+using Comms.Models;
+using Microsoft.Extensions.Options;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using System.Text.Json;
+
+namespace AQueen.Tests.Engine
+{
+    // T7 / AB#226: CommsApprovalGate maps the Comms Answer to approved/denied and
+    // fails closed on every non-confirmation path. Fakes ICommsClient at the
+    // HTTP boundary — no network, no Comms service.
+    [TestClass]
+    public class CommsApprovalGateTests
+    {
+        [TestMethod]
+        public async Task Confirm_MapsToApproved()
+        {
+            var gate = Gate(new FakeCommsClient(AnswerWith(YesNo.Confirm, AnswerOutcome.Answered)));
+
+            var decision = await gate.RequestAsync(Action(), Contract(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(decision.Approved);
+            StringAssert.Contains(decision.Reason, "approved");
+        }
+
+        [TestMethod]
+        public async Task Deny_MapsToDenied()
+        {
+            var gate = Gate(new FakeCommsClient(AnswerWith(YesNo.Deny, AnswerOutcome.Answered)));
+
+            var decision = await gate.RequestAsync(Action(), Contract(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(decision.Approved);
+            StringAssert.Contains(decision.Reason, "approval_denied");
+        }
+
+        [TestMethod]
+        public async Task ServerTimeoutOutcome_FailsClosed()
+        {
+            // Comms server-side sweeper resolved the request as TimedOut.
+            var gate = Gate(new FakeCommsClient(AnswerWith(null, AnswerOutcome.TimedOut)));
+
+            var decision = await gate.RequestAsync(Action(), Contract(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(decision.Approved);
+            StringAssert.Contains(decision.Reason, "approval_timeout");
+        }
+
+        [TestMethod]
+        public async Task ClientTimeoutException_FailsClosed()
+        {
+            // Comms client gave up at its MaxTotalWait deadline.
+            var gate = Gate(new FakeCommsClient(new TimeoutException("no answer in time")));
+
+            var decision = await gate.RequestAsync(Action(), Contract(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(decision.Approved);
+            StringAssert.Contains(decision.Reason, "approval_timeout");
+        }
+
+        [TestMethod]
+        public async Task TransportException_FailsClosed()
+        {
+            var gate = Gate(new FakeCommsClient(new HttpRequestException("comms unreachable")));
+
+            var decision = await gate.RequestAsync(Action(), Contract(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(decision.Approved);
+            StringAssert.Contains(decision.Reason, "approval_error");
+        }
+
+        private static CommsApprovalGate Gate(ICommsClient client)
+            => new(client, Options.Create(new ApprovalOptions { ChannelId = "ops", PolicyName = "default" }));
+
+        private static AgentAction Action()
+            => new(ActionKind.EditFile, JsonDocument.Parse("""{"path":"src/x.cs"}""").RootElement);
+
+        // The gate only reads contract.ContractId; the real Planner-built
+        // contract keeps these tests honest about the production shape.
+        private static ExecutionContract Contract()
+            => ContractFactory.IdeContract(Path.GetTempPath());
+
+        private static Answer AnswerWith(ApprovalOption selected, AnswerOutcome outcome)
+            => new()
+            {
+                RequestId = Guid.NewGuid(),
+                SelectedOption = selected,
+                AnsweredAtUtc = DateTimeOffset.UtcNow,
+                Outcome = outcome,
+            };
+
+        // Returns a scripted Answer, or throws a scripted exception, on AskAsync.
+        private sealed class FakeCommsClient : ICommsClient
+        {
+            private readonly Answer _answer;
+            private readonly Exception _throw;
+
+            public FakeCommsClient(Answer answer) => _answer = answer;
+
+            public FakeCommsClient(Exception toThrow) => _throw = toThrow;
+
+            public Task NotifyAsync(NotifyMessage msg, CancellationToken ct) => Task.CompletedTask;
+
+            public Task<Answer> AskAsync(ApprovalRequest request, CancellationToken ct)
+            {
+                if (_throw is not null)
+                {
+                    throw _throw;
+                }
+                return Task.FromResult(_answer);
+            }
+        }
+    }
+}

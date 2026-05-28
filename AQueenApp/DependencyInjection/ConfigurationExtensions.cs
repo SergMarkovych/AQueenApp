@@ -10,5 +10,6 @@ public static partial class ServicesExtensions
         services.Configure<OllamaSettings>(configuration.GetSection("OllamaSettings"));
         services.Configure<LlamaCppSettings>(configuration.GetSection("LlamaCppSettings"));
         services.Configure<ModelGatewayOptions>(configuration.GetSection("ModelGateway"));
+        services.Configure<ApprovalOptions>(configuration.GetSection(ApprovalOptions.SectionName));
     }
 }

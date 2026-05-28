@@ -7,11 +7,13 @@ using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Ants.Ide;
 
@@ -58,22 +60,54 @@ public sealed class IdeAnt : IExecutionAnt
     private readonly IActionDispatcher _dispatcher;
     private readonly RunStore _runStore;
     private readonly TimeProvider _clock;
+    private readonly IApprovalGate _approvalGate;
+    private readonly ApprovalOptions _approvalOptions;
 
+    // Production DI ctor: the approval gate + options come from the container.
+    // ApprovalOptions.RequireApprovalForActionKinds is empty by default, so the
+    // gate is never consulted unless configured on (zero behavior change).
+    public IdeAnt(
+        IModelGateway gateway,
+        IActionDispatcher dispatcher,
+        RunStore runStore,
+        IApprovalGate approvalGate,
+        IOptions<ApprovalOptions> approvalOptions)
+        : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value)
+    {
+    }
+
+    // Test/contract ctors: default to a pass-through gate and no gated kinds so
+    // existing constructions (new IdeAnt(gateway, dispatcher, runStore[, clock]))
+    // keep the original ungated behavior.
     public IdeAnt(IModelGateway gateway, IActionDispatcher dispatcher, RunStore runStore)
-        : this(gateway, dispatcher, runStore, TimeProvider.System)
+        : this(gateway, dispatcher, runStore, TimeProvider.System, new AllowAllApprovalGate(), new ApprovalOptions())
     {
     }
 
     public IdeAnt(IModelGateway gateway, IActionDispatcher dispatcher, RunStore runStore, TimeProvider clock)
+        : this(gateway, dispatcher, runStore, clock, new AllowAllApprovalGate(), new ApprovalOptions())
+    {
+    }
+
+    public IdeAnt(
+        IModelGateway gateway,
+        IActionDispatcher dispatcher,
+        RunStore runStore,
+        TimeProvider clock,
+        IApprovalGate approvalGate,
+        ApprovalOptions approvalOptions)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
         ArgumentNullException.ThrowIfNull(runStore);
         ArgumentNullException.ThrowIfNull(clock);
+        ArgumentNullException.ThrowIfNull(approvalGate);
         _gateway = gateway;
         _dispatcher = dispatcher;
         _runStore = runStore;
         _clock = clock;
+        _approvalGate = approvalGate;
+        _approvalOptions = approvalOptions ?? new ApprovalOptions();
     }
 
     public async Task<AntRunResult> RunAsync(ExecutionContract contract, CancellationToken ct)
@@ -167,6 +201,27 @@ public sealed class IdeAnt : IExecutionAnt
             }
 
             var action = new AgentAction(FromWireName(toolUse.Name), toolUse.Input);
+
+            // Human-in-the-loop approval gate (T7 / AB#226). Config-driven and
+            // default-OFF: if this action kind is not in the configured set, the
+            // gate is skipped entirely and dispatch proceeds exactly as before.
+            // When gated, a non-approval (deny, timeout, transport error) FAILS
+            // CLOSED — the action is NOT dispatched, a denial is recorded with
+            // ActorId "approval-gate", and the run stops as a contract-blocked
+            // step (same control-flow shape as a ContractViolationException).
+            if (_approvalOptions.RequireApprovalForActionKinds.Contains(action.Kind))
+            {
+                var decision = await _approvalGate.RequestAsync(action, contract, ct).ConfigureAwait(false);
+                if (!decision.Approved)
+                {
+                    var denialEntry = BuildApprovalDenialEntry(
+                        contract, step, observation, interpretationText, action, decision.Reason, response.Usage, stepStart);
+                    ledger.Add(denialEntry);
+                    await _runStore.AppendLedgerEntryAsync(denialEntry, ct).ConfigureAwait(false);
+
+                    return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step);
+                }
+            }
 
             ActionResult actionResult;
             try
@@ -494,6 +549,42 @@ public sealed class IdeAnt : IExecutionAnt
             ExpectedResult: new Expectation("action dispatched through the sandbox", EmptyJson()),
             ActualResult: actionResult,
             VerificationResult: verification,
+            Confidence: StepConfidence,
+            Usage: stepUsage,
+            StartedAt: stepStart,
+            FinishedAt: _clock.GetUtcNow());
+    }
+
+    // Records a fail-closed approval denial. Mirrors BuildLedgerEntry's shape
+    // exactly but stamps ActorId "approval-gate", marks the action as not
+    // executed (ActionResultStatus.Error with the denial reason), and fails
+    // verification — so the audit trail shows the action was blocked, not run.
+    private ExecutionLedgerEntry BuildApprovalDenialEntry(
+        ExecutionContract contract,
+        int step,
+        ObservationView observation,
+        string interpretationText,
+        AgentAction action,
+        string denialReason,
+        ModelUsage stepUsage,
+        DateTimeOffset stepStart)
+    {
+        return new ExecutionLedgerEntry(
+            EntryId: Ulid.New(),
+            RunId: contract.RunId,
+            TaskId: contract.TaskId,
+            ContractId: contract.ContractId,
+            StepNumber: step,
+            ActorId: "approval-gate",
+            ObservedState: observation.ToObservation(),
+            Interpretation: new Interpretation(
+                Summary: string.IsNullOrWhiteSpace(interpretationText) ? "(no interpretation text)" : interpretationText,
+                Hypotheses: []),
+            ChosenAction: action,
+            RejectedActions: [],
+            ExpectedResult: new Expectation("action dispatched through the sandbox", EmptyJson()),
+            ActualResult: new ActionResult(ActionResultStatus.Error, EmptyJson(), denialReason, 0),
+            VerificationResult: new Verification(VerificationStatus.Fail, "approval gate: " + denialReason, []),
             Confidence: StepConfidence,
             Usage: stepUsage,
             StartedAt: stepStart,

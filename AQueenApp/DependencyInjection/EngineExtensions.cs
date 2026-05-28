@@ -75,6 +75,11 @@ public static partial class ServicesExtensions
         services.AddScoped<IActionHandler, RunTestsHandler>();
         services.AddScoped<IActionDispatcher, ActionDispatcher>();
 
+        // Human-in-the-loop approval gate (T7 / AB#226). Registered through the
+        // interface; consults Comms via ICommsClient. Config-driven and
+        // default-OFF (see ApprovalOptions.RequireApprovalForActionKinds).
+        services.AddScoped<IApprovalGate, CommsApprovalGate>();
+
         // Execution Ant. v1 has one type; routing is hardcoded (the King role,
         // folded into Planner per ADR-0004).
         services.AddScoped<IExecutionAnt, IdeAnt>();
