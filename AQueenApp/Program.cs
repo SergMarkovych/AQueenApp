@@ -17,6 +17,14 @@ namespace AQueenApp
                 var factory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<AQueenContext>>();
                 using var context = factory.CreateDbContext();
                 context.Database.Migrate();
+
+                // SQLite over the Azure Files SMB mount needs WAL journal mode; the default
+                // rollback journal takes exclusive locks that stall/corrupt over SMB. Persisted
+                // in the db file, so setting it once on startup is enough. Skip for InMemory.
+                if (context.Database.IsSqlite())
+                {
+                    context.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL;");
+                }
             }
 
             host.Run();

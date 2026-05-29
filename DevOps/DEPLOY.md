@@ -142,25 +142,15 @@ az webapp deploy \
 
 ---
 
-## 10. Required app-code change — WAL mode (OWNER ACTION)
+## 10. WAL mode — already implemented (no owner action)
 
-The Azure Files SMB mount works reliably with SQLite only when WAL (Write-Ahead Log) mode
-is enabled.
+The Azure Files SMB mount works reliably with SQLite only in WAL (Write-Ahead Log) mode.
+**This is already done in code** — `AQueenApp/Program.cs` runs `PRAGMA journal_mode=WAL;`
+on `AQueenContext` at startup (provider-guarded via `Database.IsSqlite()`, so the InMemory
+test path is unaffected). No owner action needed.
 
-In the app's DbContext initialization or startup, execute this pragma once on the connection:
-
-```csharp
-PRAGMA journal_mode=WAL;
-```
-
-With Microsoft.Data.Sqlite:
-
-```csharp
-connection.Execute("PRAGMA journal_mode=WAL;");
-```
-
-The WAL files (`aqueen.db-shm` and `aqueen.db-wal`) will also land on the Azure Files share,
-co-located with the main `.db` file.
+The WAL side-car files (`aqueen.db-shm`, `aqueen.db-wal`) land on the Azure Files share
+co-located with the main `.db` file — that is correct.
 
 ---
 
