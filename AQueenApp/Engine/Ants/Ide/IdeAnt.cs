@@ -26,6 +26,13 @@ public sealed class IdeAnt : IExecutionAnt
     private const string ActorId = "ide-ant";
     private const int MaxOutputTokens = 4096;
 
+    // A weaker model sometimes narrates a fix in prose instead of emitting a
+    // tool call. When that happens while criteria still fail, re-prompt once
+    // (bounded) rather than stopping — give the model another turn to act.
+    // The consecutive cap is the guard against an infinite narrate→nudge loop;
+    // a real ToolUseBlock resets it.
+    private const int MaxConsecutiveNoToolUseNudges = 2;
+
     // The model is not asked for a structured confidence at v1; the Ant records
     // a flat value meaning "took a contract-valid action". Structured confidence
     // extraction is a later refinement.
@@ -52,6 +59,9 @@ public sealed class IdeAnt : IExecutionAnt
         + "oldContent (the edit is a whole-file compare-and-swap). Copy oldContent verbatim "
         + "from what read_file returned — do not reformat, trim, or 'clean up' whitespace.\n"
         + "- Use run_tests to check progress.\n"
+        + "- After you read a file and identify the bug, immediately call edit_file with the "
+        + "corrected whole-file content — do not describe the fix in prose. Reply without a tool "
+        + "call only when the tests already pass.\n"
         + "- When the tests pass, reply with a short confirmation and NO tool call.\n"
         + "The next message lists the EXACT bounds for THIS contract. Any out-of-bounds "
         + "action is rejected by the sandbox, so stay inside them.";
@@ -139,6 +149,8 @@ public sealed class IdeAnt : IExecutionAnt
                 "Observation:\n" + observation.RawText + "\nDecide the next action to make the tests pass."),
         ]));
 
+        var consecutiveNoToolUseNudges = 0;
+
         for (var step = 1; step <= contract.MaxSteps; step++)
         {
             ct.ThrowIfCancellationRequested();
@@ -190,15 +202,36 @@ public sealed class IdeAnt : IExecutionAnt
 
             if (toolUse is null)
             {
-                // The model declined to act — it believes it is done. Verify.
+                // The model returned prose with no tool call. If all criteria
+                // already pass, it legitimately stopped — succeed. Otherwise a
+                // weaker model may have narrated the fix instead of calling a
+                // tool; re-prompt once (bounded) to nudge it back into action
+                // rather than terminating immediately. The consecutive cap
+                // bounds the narrate→nudge loop.
                 var criteria = EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir);
                 if (AllPass(criteria))
                 {
                     return Success(ledger, criteria, usage, runStart, step - 1);
                 }
 
+                if (consecutiveNoToolUseNudges < MaxConsecutiveNoToolUseNudges)
+                {
+                    consecutiveNoToolUseNudges++;
+                    messages.Add(new Message(MessageRole.User,
+                    [
+                        new TextBlock(
+                            "Your previous reply contained no tool call. To make progress you MUST respond "
+                            + "with a tool call — call edit_file with the corrected whole-file content to apply "
+                            + "the fix, or run_tests to check progress. Do not describe the change in prose."),
+                    ]));
+                    continue;
+                }
+
                 return Stop(StopCondition.VerificationFailed, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step - 1);
             }
+
+            // A real tool call was produced — reset the no-tool-use nudge counter.
+            consecutiveNoToolUseNudges = 0;
 
             var action = new AgentAction(FromWireName(toolUse.Name), toolUse.Input);
 
