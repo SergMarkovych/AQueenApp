@@ -1,10 +1,30 @@
 # Azure Pipelines release for AQueenApp.
-# Fill in service connection name, subscription id, resource group, and App Service name.
+# Owner: fill in the pipeline variables/parameters marked with <angle-brackets> before first run.
 
 parameters:
   - name: environment
     type: string
     default: 'dev'
+    values:
+      - dev
+      - prod
+
+  # Azure DevOps service connection with Contributor + User Access Administrator
+  # on the target resource group (needed for RBAC role assignment in Bicep).
+  # Create in: Project Settings > Service connections > New > Azure Resource Manager.
+  - name: azureServiceConnection
+    type: string
+    default: '<azure-service-connection>'
+
+  # Azure subscription GUID — shown in: az account show --query id -o tsv
+  - name: subscriptionId
+    type: string
+    default: '<subscription-id>'
+
+  # Azure region for resource group creation (must match parameters file).
+  - name: location
+    type: string
+    default: 'East US'
 
 stages:
   - stage: Deploy_${{ parameters.environment }}
@@ -13,7 +33,7 @@ stages:
       - deployment: DeployAQueenApp
         environment: 'aqueen-${{ parameters.environment }}'
         pool:
-          vmImage: 'windows-latest'
+          vmImage: 'ubuntu-latest'
         strategy:
           runOnce:
             deploy:
@@ -22,23 +42,24 @@ stages:
                   artifact: drop
 
                 - task: AzureResourceManagerTemplateDeployment@3
-                  displayName: 'Deploy Bicep'
+                  displayName: 'Deploy Bicep — infra'
                   inputs:
                     deploymentScope: 'Resource Group'
-                    azureResourceManagerConnection: '<azure-service-connection>'
-                    subscriptionId: '<subscription-id>'
+                    azureResourceManagerConnection: ${{ parameters.azureServiceConnection }}
+                    subscriptionId: ${{ parameters.subscriptionId }}
                     action: 'Create Or Update Resource Group'
                     resourceGroupName: 'aqueen-${{ parameters.environment }}-rg'
-                    location: 'East US'
+                    location: ${{ parameters.location }}
                     templateLocation: 'Linked artifact'
                     csmFile: '$(Pipeline.Workspace)/drop/DevOps/Bicep/main.bicep'
                     csmParametersFile: '$(Pipeline.Workspace)/drop/DevOps/Bicep/parameters.${{ parameters.environment }}.json'
                     deploymentMode: 'Incremental'
 
                 - task: AzureWebApp@1
-                  displayName: 'Deploy AQueenApp'
+                  displayName: 'Deploy AQueenApp zip'
                   inputs:
-                    azureSubscription: '<azure-service-connection>'
-                    appType: 'webApp'
+                    azureSubscription: ${{ parameters.azureServiceConnection }}
+                    appType: 'webAppLinux'
                     appName: 'aqueen-${{ parameters.environment }}-app'
                     package: '$(Pipeline.Workspace)/drop/AQueenApp.zip'
+                    runtimeStack: 'DOTNETCORE|10.0'

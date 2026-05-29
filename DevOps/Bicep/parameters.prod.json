@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "appServiceName":        { "value": "aqueen-prod-app" },
+    "appServicePlanName":    { "value": "aqueen-prod-plan" },
+    "appServicePlanSku":     { "value": "B1" },
+    "appInsightsName":       { "value": "aqueen-prod-appi" },
+    "storageAccountName":    { "value": "aqueenprodstore" },
+    "fileShareName":         { "value": "aqueen-data" },
+    "keyVaultName":          { "value": "aqueen-prod-kv" },
+    "dbMountPath":           { "value": "/mnt/aqueen-data" },
+    "dbFileName":            { "value": "aqueen.db" },
+    "commsClientBaseAddress":{ "value": "https://comms-prod-app.azurewebsites.net" },
+    "location":              { "value": "eastus" }
+  }
+}
