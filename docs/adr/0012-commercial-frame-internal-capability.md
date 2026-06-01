@@ -1,6 +1,6 @@
 # ADR 0012 — AQueenApp commercial frame: internal capability (Tariff Hawk a tripwire-gated consumer)
 
-- Status: **Accepted** — 2026-05-31
+- Status: **Proposed** — leaning O1, pending an internal-value test (see *Validation gate*). Downgraded from Accepted on 2026-06-01 after a `/critic-senior` pass flagged the load-bearing assumption as untested.
 - Date: 2026-05-31
 - Deciders: Serg (via a `/ceo-senior` strategic-decision pass)
 - Relates to: [ADR-0011](0011-tariffhawk-as-domain-consumer.md) (the domain-pack API whose drift prompted this decision), `Documentation/TariffHawk/adr/0001-v4-mash-ferment-distill-staged.md` (the W27 tripwire), memory `project-aqueenapp-runtime`
@@ -28,6 +28,16 @@ Rationale, by the binding constraint:
 - **O1 + tripwire-gated O3** — O1 and O3 are not mutually exclusive: O3 is just O1 with a named first consumer. Committing O1 as the standing frame, with O3 reachable only via the tripwire, **dissolves the drift worry** — ADR-0011 serves O1 (a clean extension API is good internal-tool hygiene) and becomes O3 only when Tariff Hawk proves a concrete need.
 
 The real risk is not the ADR-0011 API; it is **letting the W27 tripwire slip** — building `TariffHawkDomainPack` before Tariff Hawk has a real HS-code-audit need.
+
+## Validation gate (added 2026-06-01 after /critic-senior)
+
+The load-bearing assumption is **"AQueenApp's internal force-multiplier value is real and being realized"** — and it has only been *demonstrated* (v1 demo: fix a failing test), never realized on real work. That is load-bearing, unverified, and cheap to test, so it gates this decision:
+
+- **Experiment (by W27):** point AQueenApp at ONE genuine chore on a live repo — a real failing test in `cross-rulings-bench` or AQueenApp itself, not a fixture — and measure whether it completes it AND saves time vs doing it by hand.
+- **Pass** → promote this ADR to Accepted (O1 confirmed).
+- **Fail** → O1 is a hobby-in-disguise; the honest fork is O2-for-credibility, a thin **thesis-out / framework-in** publication, or archive — re-run `/ceo-senior` on those; do NOT default to "internal capability."
+
+Until the experiment runs, the ONLY firm commitment is the drift guard below (no `TariffHawkDomainPack` before a real Tariff Hawk need — which already exists independently as the ADR-tariffhawk-0001 tripwire). `/critic-senior` also surfaced that "O2 is a reversible future move" may be **false** — OSS-framework relevance is time-boxed; the window may not reopen after Tariff Hawk's spike — and that O2's value is credibility/inbound, not revenue, so it was dismissed on the wrong axis. Keep O2 genuinely open pending the test.
 
 ## Consequences
 
