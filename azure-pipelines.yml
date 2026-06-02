@@ -11,7 +11,7 @@ resources:
       type: github
       name: SergMarkovych/Comms
       endpoint: github-sergmarkovych
-      ref: refs/heads/main
+      ref: refs/heads/master
 
 trigger:
   branches:
