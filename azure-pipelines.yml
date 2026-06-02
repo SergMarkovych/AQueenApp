@@ -1,5 +1,17 @@
 # AQueenApp CI/CD — feeds devops-bootstrap design D3
 # AB#10: CI baseline (Build + Test + Publish artifact). Deploy stage stubbed; activates post-AB#2 PAYG.
+# AB#291: AQueenApp.csproj has a filesystem ProjectReference to ..\..\Comms\CommsHelper. The agent
+# checks out only self, so that path is absent and the build can't compile. Check out the sibling
+# Comms repo alongside self (multi-repo) so the relative reference resolves. Until CommsHelper ships
+# as a restorable NuGet (the house *NuGet pattern), this cross-repo checkout is the unblock.
+
+resources:
+  repositories:
+    - repository: Comms
+      type: github
+      name: SergMarkovych/Comms
+      endpoint: github-sergmarkovych
+      ref: refs/heads/main
 
 trigger:
   branches:
@@ -13,7 +25,8 @@ pr:
 
 variables:
   buildConfiguration: 'Release'
-  solution: '$(Build.SourcesDirectory)/AQueenApp.slnx'
+  # Multi-repo checkout moves self into s/AQueenApp (instead of s/), so paths gain an AQueenApp/ segment.
+  solution: '$(Build.SourcesDirectory)/AQueenApp/AQueenApp.slnx'
 
 stages:
   - stage: Build
@@ -23,6 +36,13 @@ stages:
         pool:
           vmImage: 'windows-latest'
         steps:
+          # Explicit paths pin self -> s/AQueenApp and Comms -> s/Comms, so AQueenApp.csproj's
+          # ..\..\Comms\CommsHelper reference resolves to s/Comms/CommsHelper.
+          - checkout: self
+            path: s/AQueenApp
+          - checkout: Comms
+            path: s/Comms
+
           - task: UseDotNet@2
             displayName: 'Use .NET 10 SDK'
             inputs:
@@ -46,7 +66,9 @@ stages:
             displayName: 'Test'
             inputs:
               command: 'test'
-              projects: '**/*AppTest.csproj'
+              # Scope to AQueenApp so the sibling Comms repo's CommsAppTest.csproj isn't picked up
+              # (it isn't in AQueenApp.slnx, so --no-build would fail on it).
+              projects: 'AQueenApp/**/*AppTest.csproj'
               arguments: '--configuration $(buildConfiguration) --no-build --collect:"XPlat Code Coverage"'
 
           - task: DotNetCoreCLI@2
@@ -54,7 +76,7 @@ stages:
             inputs:
               command: 'publish'
               publishWebProjects: false
-              projects: 'AQueenApp/AQueenApp.csproj'
+              projects: 'AQueenApp/AQueenApp/AQueenApp.csproj'
               arguments: '--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory) --no-build'
               zipAfterPublish: true
 
