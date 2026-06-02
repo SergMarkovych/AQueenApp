@@ -37,7 +37,7 @@ public interface IDomainPack
 public interface IDomainVerificationEvaluator
 {
     string DomainId { get; }
-    Task<CheckResult> EvaluateAsync(DomainCheck check, ExecutionContract contract,
+    Task<CriterionResult> EvaluateAsync(DomainCheck check, ExecutionContract contract,
                                     IReadOnlyList<ExecutionLedgerEntry> ledger, CancellationToken ct);
 }
 

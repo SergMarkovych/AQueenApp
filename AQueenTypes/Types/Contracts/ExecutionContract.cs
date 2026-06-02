@@ -30,4 +30,5 @@ public sealed record ExecutionContract(
     string ModelProfileRef,
     DateTimeOffset CreatedAt,
     DateTimeOffset SealedAt,
-    DateTimeOffset ExpiresAt);
+    DateTimeOffset ExpiresAt,
+    DomainContext? Domain = null);
