@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace AQueen.Types.Contracts;
@@ -9,6 +10,7 @@ namespace AQueen.Types.Contracts;
 [JsonDerivedType(typeof(ExitCodeCheck), typeDiscriminator: "exitCode")]
 [JsonDerivedType(typeof(FileUnchangedCheck), typeDiscriminator: "fileUnchanged")]
 [JsonDerivedType(typeof(ReferenceTestsCheck), typeDiscriminator: "referenceTests")]
+[JsonDerivedType(typeof(DomainCheck), typeDiscriminator: "domainCheck")]
 public abstract record CheckSpec;
 
 public sealed record ExitCodeCheck(string Command, int Expected) : CheckSpec;
@@ -22,3 +24,5 @@ public sealed record FileUnchangedCheck(string Glob) : CheckSpec;
 // source-must-be-outside-workingDir invariant is enforced by
 // ContractValidator at contract load time (phase 1).
 public sealed record ReferenceTestsCheck(string Source, string Command, int Expected) : CheckSpec;
+
+public sealed record DomainCheck(string DomainId, string RuleId, JsonElement Params) : CheckSpec;

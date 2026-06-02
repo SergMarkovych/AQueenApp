@@ -20,6 +20,14 @@ Project-specific instructions live next to this file. Add your conventions, arch
 - **Result returned from facades** uses a simple `Result<T>` pattern. Adjust to your project's preferred result/error model.
 - **Auth placeholder:** `[Authorize]` on controllers. Wire your real auth (Entra ID, JWT, custom attribute) in `ServiceExtensions.AddAuthentication`.
 
+## Working in a git worktree
+
+The engine references `CommsHelper` via a layout-relative path (`AQueenApp/AQueenApp.csproj`: `..\..\Comms\CommsHelper\CommsHelper.csproj`), which assumes the non-worktree checkout `D:\Git\AQueenApp` → `D:\Git\Comms`. Building or testing from a worktree (e.g. `D:\Git\_wt\AQueenApp-*`) resolves that to `D:\Git\_wt\Comms`, which won't exist. Before running tests from a worktree, add a sibling Comms worktree:
+
+```
+git -C D:/Git/Comms worktree add --detach D:/Git/_wt/Comms master
+```
+
 ## Getting started
 
 See `README.md` in this folder.

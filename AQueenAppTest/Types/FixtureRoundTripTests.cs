@@ -54,6 +54,61 @@ namespace AQueen.Tests.Types
         }
 
         [TestMethod]
+        public void Contract_WithoutDomainKey_DeserializesWithNullDomain()
+        {
+            var json = LoadFixture("contract.json");
+            var contract = JsonSerializer.Deserialize<ExecutionContract>(json, AQueenJson.Options);
+
+            Assert.IsNotNull(contract);
+            Assert.IsNull(contract.Domain);
+        }
+
+        [TestMethod]
+        public void Contract_WithDomain_RoundTripsToStableJson()
+        {
+            var baseJson = LoadFixture("contract.json");
+            var baseContract = JsonSerializer.Deserialize<ExecutionContract>(baseJson, AQueenJson.Options);
+
+            var payload = JsonSerializer.Deserialize<JsonElement>(
+                "{\"hsCode\":\"8471.30\"}", AQueenJson.Options);
+            var checkParams = JsonSerializer.Deserialize<JsonElement>(
+                "{\"corpus\":\"rulings-2026\"}", AQueenJson.Options);
+
+            var domainRule = new VerificationRule(
+                "domain-tariff",
+                ActionKind.RunTests,
+                new DomainCheck("tariff-hawk", "hs-defensible", checkParams));
+
+            var contract = baseContract with
+            {
+                Domain = new DomainContext("tariff-hawk", payload),
+                VerificationRules =
+                [
+                    .. baseContract.VerificationRules,
+                    domainRule,
+                ],
+            };
+
+            var firstJson = JsonSerializer.Serialize(contract, AQueenJson.Options);
+            var first = JsonSerializer.Deserialize<ExecutionContract>(firstJson, AQueenJson.Options);
+            var secondJson = JsonSerializer.Serialize(first, AQueenJson.Options);
+            var second = JsonSerializer.Deserialize<ExecutionContract>(secondJson, AQueenJson.Options);
+
+            Assert.AreEqual(firstJson, secondJson);
+            Assert.IsTrue(firstJson.Contains("\"kind\":\"domainCheck\""));
+
+            Assert.IsNotNull(second.Domain);
+            Assert.AreEqual("tariff-hawk", second.Domain.DomainId);
+
+            var roundTrippedRule = second.VerificationRules[^1];
+            Assert.IsInstanceOfType<DomainCheck>(roundTrippedRule.Check);
+            var domainCheck = (DomainCheck)roundTrippedRule.Check;
+            Assert.AreEqual("tariff-hawk", domainCheck.DomainId);
+            Assert.AreEqual("hs-defensible", domainCheck.RuleId);
+            Assert.AreEqual("rulings-2026", domainCheck.Params.GetProperty("corpus").GetString());
+        }
+
+        [TestMethod]
         public void LedgerEntry_DeserializesIntoExpectedShape()
         {
             var json = LoadFixture("ledger-entry.json");
