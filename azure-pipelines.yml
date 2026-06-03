@@ -35,13 +35,12 @@ stages:
           - task: NuGetAuthenticate@1
             displayName: 'Authenticate to Azure Artifacts (myaitesting2026)'
 
-          - task: DotNetCoreCLI@2
+          # Plain dotnet restore (not DotNetCoreCLI's feed-munging): the task re-adds Azure Artifacts
+          # feeds under a prefixed name (feed-myaitesting2026), which breaks the packageSourceMapping
+          # in nuget.config that maps Comms -> myaitesting2026. NuGetAuthenticate's credential provider
+          # still authenticates the restore.
+          - script: dotnet restore "$(solution)"
             displayName: 'Restore'
-            inputs:
-              command: 'restore'
-              projects: '$(solution)'
-              feedsToUse: 'config'
-              nugetConfigPath: 'nuget.config'
 
           - task: DotNetCoreCLI@2
             displayName: 'Build'
