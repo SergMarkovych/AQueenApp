@@ -41,4 +41,8 @@
          referenced from the AQueen.App.Engine.ModelGateway namespace. -->
     <PackageVersion Include="Anthropic.SDK" Version="5.10.0" />
   </ItemGroup>
+
+  <ItemGroup Label="Comms">
+    <PackageVersion Include="Comms" Version="1.0.0" />
+  </ItemGroup>
 </Project>

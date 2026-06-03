@@ -1,17 +1,8 @@
 # AQueenApp CI/CD — feeds devops-bootstrap design D3
 # AB#10: CI baseline (Build + Test + Publish artifact). Deploy stage stubbed; activates post-AB#2 PAYG.
-# AB#291: AQueenApp.csproj has a filesystem ProjectReference to ..\..\Comms\CommsHelper. The agent
-# checks out only self, so that path is absent and the build can't compile. Check out the sibling
-# Comms repo alongside self (multi-repo) so the relative reference resolves. Until CommsHelper ships
-# as a restorable NuGet (the house *NuGet pattern), this cross-repo checkout is the unblock.
-
-resources:
-  repositories:
-    - repository: Comms
-      type: github
-      name: SergMarkovych/Comms
-      endpoint: github-sergmarkovych
-      ref: refs/heads/master
+# AB#295: AQueenApp consumes CommsHelper via the "Comms" NuGet (myaitesting2026 feed) instead of a
+# cross-repo filesystem ProjectReference, retiring AB#291's multi-repo checkout. NuGetAuthenticate
+# grants restore access to the org feed referenced in nuget.config.
 
 trigger:
   branches:
@@ -25,8 +16,7 @@ pr:
 
 variables:
   buildConfiguration: 'Release'
-  # Multi-repo checkout moves self into s/AQueenApp (instead of s/), so paths gain an AQueenApp/ segment.
-  solution: '$(Build.SourcesDirectory)/AQueenApp/AQueenApp.slnx'
+  solution: '$(Build.SourcesDirectory)/AQueenApp.slnx'
 
 stages:
   - stage: Build
@@ -36,24 +26,21 @@ stages:
         pool:
           vmImage: 'windows-latest'
         steps:
-          # Explicit paths pin self -> s/AQueenApp and Comms -> s/Comms, so AQueenApp.csproj's
-          # ..\..\Comms\CommsHelper reference resolves to s/Comms/CommsHelper.
-          - checkout: self
-            path: s/AQueenApp
-          - checkout: Comms
-            path: s/Comms
-
           - task: UseDotNet@2
             displayName: 'Use .NET 10 SDK'
             inputs:
               packageType: 'sdk'
               version: '10.x'
 
-          - task: DotNetCoreCLI@2
+          - task: NuGetAuthenticate@1
+            displayName: 'Authenticate to Azure Artifacts (myaitesting2026)'
+
+          # Plain dotnet restore (not DotNetCoreCLI's feed-munging): the task re-adds Azure Artifacts
+          # feeds under a prefixed name (feed-myaitesting2026), which breaks the packageSourceMapping
+          # in nuget.config that maps Comms -> myaitesting2026. NuGetAuthenticate's credential provider
+          # still authenticates the restore.
+          - script: dotnet restore "$(solution)"
             displayName: 'Restore'
-            inputs:
-              command: 'restore'
-              projects: '$(solution)'
 
           - task: DotNetCoreCLI@2
             displayName: 'Build'
@@ -66,9 +53,7 @@ stages:
             displayName: 'Test'
             inputs:
               command: 'test'
-              # Scope to AQueenApp so the sibling Comms repo's CommsAppTest.csproj isn't picked up
-              # (it isn't in AQueenApp.slnx, so --no-build would fail on it).
-              projects: 'AQueenApp/**/*AppTest.csproj'
+              projects: '**/*AppTest.csproj'
               arguments: '--configuration $(buildConfiguration) --no-build --collect:"XPlat Code Coverage"'
 
           - task: DotNetCoreCLI@2
@@ -76,10 +61,8 @@ stages:
             inputs:
               command: 'publish'
               publishWebProjects: false
-              projects: 'AQueenApp/AQueenApp/AQueenApp.csproj'
-              # Let publish build (not --no-build): GenerateDepsFile needs the transitive cross-repo
-              # output CommsMessages.dll (CommsTypes' AssemblyName), which --no-build couldn't locate.
-              arguments: '--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory) --no-restore'
+              projects: 'AQueenApp/AQueenApp.csproj'
+              arguments: '--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory) --no-build'
               zipAfterPublish: true
 
           - task: PublishBuildArtifacts@1
