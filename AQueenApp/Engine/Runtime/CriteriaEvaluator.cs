@@ -21,6 +21,15 @@ internal sealed class FileBaseline
             foreach (var file in Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories))
             {
                 var rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
+                // AB#313: skip build/cache output regardless of glob. A src-only
+                // edit rebuilds and copies fresh assemblies into tests/**/bin,
+                // which "tests/**" matches — without this the baseline would
+                // change on every rebuild and FileUnchangedCheck would falsely
+                // abort an otherwise-successful run as a tests-modified violation.
+                if (rel.Split('/').Any(segment => BuildArtifactDirs.Names.Contains(segment)))
+                {
+                    continue;
+                }
                 if (GlobMatcher.Matches(rel, glob))
                 {
                     hashes[rel] = HashFile(file);
