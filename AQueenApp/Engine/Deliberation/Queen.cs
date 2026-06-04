@@ -73,18 +73,21 @@ public sealed class Queen
         var (finalResult, finalFailureHandling) = ApplyReferenceTestPatching(
             antResult.Result, antResult.FailureHandling, augmentedCriteria, antResult.Ledger);
 
-        // Repair & learning: the Critic reviews the ledger. Verdict has a
-        // mechanical floor derived from the (augmented) result + success
-        // criteria; the Critic LLM may escalate but cannot lower it.
-        var (verdict, notes) = await _critic
-            .ReviewAsync(contract, antResult.Ledger, finalResult, augmentedCriteria, ct)
-            .ConfigureAwait(false);
-
         // Phase 1 of ADR-0009: snapshot the working-dir diff. Computed from
         // the ledger's edit_file actions; last-write-wins per path. Written
-        // even when the run failed.
+        // even when the run failed. Computed ONCE here, BEFORE the Critic so
+        // the Critic can see the actual file changes (AB#315) and so the
+        // semantic grader below reuses the same snapshot.
         var diffSnapshot = _diffSnapshotter.Compute(runId, antResult.Ledger);
         await _runStore.WriteDiffSnapshotAsync(diffSnapshot, ct).ConfigureAwait(false);
+
+        // Repair & learning: the Critic reviews the ledger AND the diff. Verdict
+        // has a mechanical floor derived from the (augmented) result + success
+        // criteria; the Critic LLM may escalate but cannot lower it. The diff
+        // lets it flag collateral edits unrelated to the failing test (AB#315).
+        var (verdict, notes) = await _critic
+            .ReviewAsync(contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot, ct)
+            .ConfigureAwait(false);
 
         // Phase 2 of ADR-0009: observational semantic grade. Runs only when
         // there's a diff to grade and the mechanical floor is Success — we

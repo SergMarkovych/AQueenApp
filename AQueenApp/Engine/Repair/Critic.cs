@@ -43,6 +43,12 @@ public sealed class Critic
         + "  * Notes must reference evidence visible in this prompt (criterion ids, step "
         + "numbers, action paths). Do not invent edits, test runs, or files that are "
         + "not present in the ledger.\n"
+        + "- Review the File changes section. If an edit modifies code that is NOT "
+        + "required to make the failing test pass — e.g. it changes a method or region "
+        + "unrelated to the test's target — raise CONCERNS and name the specific file "
+        + "and the unrelated change. Do NOT raise Fail for this on a Pass floor (it is "
+        + "clamped to Concerns); the diff is evidence for a Concerns note, not a hard "
+        + "fail.\n"
         + "Cite the specific step number when you escalate.";
 
     // Constant JSON Schema for the verdict tool — built once.
@@ -71,11 +77,13 @@ public sealed class Critic
         IReadOnlyList<ExecutionLedgerEntry> ledger,
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> successCriteria,
+        DiffSnapshot diff,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
         ArgumentNullException.ThrowIfNull(ledger);
         ArgumentNullException.ThrowIfNull(successCriteria);
+        ArgumentNullException.ThrowIfNull(diff);
 
         var floor = ComputeFloor(runResult, successCriteria);
 
@@ -96,7 +104,7 @@ public sealed class Critic
             CallerActorId: CallerActorId,
             ModelProfileRef: contract.ModelProfileRef,
             SystemPrompt: [new SystemPromptPart(SystemRole, null)],
-            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, floor))])],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, diff, floor))])],
             Tools: tools,
             MaxOutputTokens: 4096,
             Temperature: 0m,
@@ -204,6 +212,7 @@ public sealed class Critic
         IReadOnlyList<ExecutionLedgerEntry> ledger,
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> criteria,
+        DiffSnapshot diff,
         CriticVerdict floor)
     {
         var sb = new StringBuilder();
@@ -251,11 +260,115 @@ public sealed class Critic
             sb.Append('\n');
         }
 
+        // File changes: the actual before/after content per edited path. The
+        // ledger above only names the action+path; without this section the
+        // Critic is diff-blind and cannot notice an edit that ALSO changed a
+        // method unrelated to the failing test (AB#315 / AB#277 retest, where
+        // a fix to ReplaceSubheading2 also flipped Subheading2's return-null to
+        // throw and the Critic never named the collateral change).
+        sb.Append("\nFile changes (").Append(diff.Entries.Count).Append(" file(s)):\n");
+        if (diff.Entries.Count == 0)
+        {
+            sb.Append("  (none)\n");
+        }
+        else
+        {
+            foreach (var e in diff.Entries)
+            {
+                if (e.Status == DiffStatus.Modified)
+                {
+                    sb.Append("  ").Append(e.Path).Append(" (Modified):\n");
+                    var rendered = RenderLineDiff(e.BeforeContent, e.AfterContent);
+                    foreach (var line in rendered.Split('\n'))
+                    {
+                        sb.Append("    ").Append(line).Append('\n');
+                    }
+                }
+                else
+                {
+                    sb.Append("  ").Append(e.Path).Append(" (").Append(e.Status).Append(")\n");
+                }
+            }
+        }
+
         sb.Append("\nSubmit your verdict via the submit_verdict tool. Cite step numbers for any escalation.\n");
         sb.Append("Notes-rule: your notes MUST cite the verdict's evidence (failed criterion id for Fail, ");
-        sb.Append("step number for any escalation). Do NOT make claims about test outcomes that contradict ");
-        sb.Append("the criteria results above (e.g., never write \"tests passed\" when a criterion is Fail).");
+        sb.Append("step number for any escalation, and the specific file + unrelated change from the File ");
+        sb.Append("changes section when you raise Concerns about a collateral edit). Do NOT make claims about ");
+        sb.Append("test outcomes that contradict the criteria results above (e.g., never write \"tests passed\" ");
+        sb.Append("when a criterion is Fail).");
         return sb.ToString();
+    }
+
+    // Compact, deterministic line-diff: trim the common leading and trailing
+    // lines so only the changed window remains, then emit the removed block
+    // (each line prefixed "- ") followed by the added block (prefixed "+ ").
+    // This is intentionally NOT a Myers/LCS diff — a common-prefix/suffix trim
+    // is sufficient to surface "this region changed" to the Critic, and it is
+    // trivially correct and stable. Returns empty when before == after.
+    internal static string RenderLineDiff(string before, string after, int maxLines = 80)
+    {
+        if (string.Equals(before, after, StringComparison.Ordinal))
+        {
+            return string.Empty;
+        }
+
+        // Normalize \r\n -> \n so CRLF/LF differences don't masquerade as content
+        // changes and the prefix/suffix trim lines up cleanly.
+        var beforeLines = before.Replace("\r\n", "\n").Split('\n');
+        var afterLines = after.Replace("\r\n", "\n").Split('\n');
+
+        // Common leading lines.
+        var prefix = 0;
+        var maxPrefix = Math.Min(beforeLines.Length, afterLines.Length);
+        while (prefix < maxPrefix
+            && string.Equals(beforeLines[prefix], afterLines[prefix], StringComparison.Ordinal))
+        {
+            prefix++;
+        }
+
+        // Common trailing lines, without overlapping the common prefix on
+        // either side.
+        var suffix = 0;
+        while (suffix < (beforeLines.Length - prefix)
+            && suffix < (afterLines.Length - prefix)
+            && string.Equals(
+                beforeLines[beforeLines.Length - 1 - suffix],
+                afterLines[afterLines.Length - 1 - suffix],
+                StringComparison.Ordinal))
+        {
+            suffix++;
+        }
+
+        var removed = beforeLines[prefix..(beforeLines.Length - suffix)];
+        var added = afterLines[prefix..(afterLines.Length - suffix)];
+
+        var sb = new StringBuilder();
+        var emitted = 0;
+        var truncated = false;
+        foreach (var line in removed)
+        {
+            if (emitted >= maxLines) { truncated = true; break; }
+            sb.Append("- ").Append(line).Append('\n');
+            emitted++;
+        }
+        if (!truncated)
+        {
+            foreach (var line in added)
+            {
+                if (emitted >= maxLines) { truncated = true; break; }
+                sb.Append("+ ").Append(line).Append('\n');
+                emitted++;
+            }
+        }
+        if (truncated)
+        {
+            sb.Append("... (diff truncated)");
+            return sb.ToString();
+        }
+
+        // Drop the trailing newline left by the last appended line.
+        return sb.ToString().TrimEnd('\n');
     }
 
     private static string? FindCriterionDescription(ExecutionContract contract, string criterionId)

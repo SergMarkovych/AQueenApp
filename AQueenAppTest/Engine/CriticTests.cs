@@ -25,7 +25,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, notes) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Pass, verdict);
@@ -45,7 +45,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(expected, verdict);
@@ -59,7 +59,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, notes) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -74,7 +74,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, notes) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
@@ -92,7 +92,7 @@ namespace AQueen.Tests.Engine
             });
 
             await new Critic(gateway)
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -143,7 +143,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllPassCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -156,7 +156,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
@@ -169,7 +169,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
@@ -190,7 +190,7 @@ namespace AQueen.Tests.Engine
             var criteria = AllPassCriteria();
 
             await critic
-                .ReviewAsync(ContractWithCriteria(), ledger, OutcomeResult.Success, criteria, CancellationToken.None)
+                .ReviewAsync(ContractWithCriteria(), ledger, OutcomeResult.Success, criteria, NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -218,6 +218,7 @@ namespace AQueen.Tests.Engine
                     new[] { EditFileLedgerEntry("src/Calculator.cs") },
                     OutcomeResult.Success,
                     AllPassCriteria(),
+                    NoDiff(),
                     CancellationToken.None)
                 .ConfigureAwait(false);
 
@@ -236,7 +237,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -252,7 +253,7 @@ namespace AQueen.Tests.Engine
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("pass", "ok"); });
             await new Critic(gateway)
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -272,13 +273,131 @@ namespace AQueen.Tests.Engine
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("fail", "x"); });
             await new Critic(gateway)
-                .ReviewAsync(ContractWithCriteria(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), CancellationToken.None)
+                .ReviewAsync(ContractWithCriteria(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
             var userText = ((TextBlock)seen.Messages[0].Content[0]).Text;
             StringAssert.Contains(userText, "Notes-rule:");
             StringAssert.Contains(userText, "never write \"tests passed\"");
+        }
+
+        // --- AB#315: diff-aware Critic -------------------------------------
+
+        [TestMethod]
+        public void RenderLineDiff_MiddleLineChange_ShowsRemovedAndAddedLines()
+        {
+            var before = "line1\nold middle\nline3";
+            var after = "line1\nnew middle\nline3";
+
+            var diff = Critic.RenderLineDiff(before, after);
+
+            // Common first/last lines trimmed; only the changed window renders.
+            StringAssert.Contains(diff, "- old middle");
+            StringAssert.Contains(diff, "+ new middle");
+            Assert.IsFalse(diff.Contains("line1"), "unchanged context should be trimmed");
+            Assert.IsFalse(diff.Contains("line3"), "unchanged context should be trimmed");
+        }
+
+        [TestMethod]
+        public void RenderLineDiff_IdenticalInput_IsEmpty()
+        {
+            Assert.AreEqual(string.Empty, Critic.RenderLineDiff("same\ntext", "same\ntext"));
+        }
+
+        [TestMethod]
+        public void RenderLineDiff_ChangeAtVeryStartAndVeryEnd_RendersBothEnds()
+        {
+            var before = "first old\nmiddle\nlast old";
+            var after = "first new\nmiddle\nlast new";
+
+            var diff = Critic.RenderLineDiff(before, after);
+
+            // No common prefix or suffix line, so the whole content is the window.
+            StringAssert.Contains(diff, "- first old");
+            StringAssert.Contains(diff, "- last old");
+            StringAssert.Contains(diff, "+ first new");
+            StringAssert.Contains(diff, "+ last new");
+        }
+
+        [TestMethod]
+        public void RenderLineDiff_ExceedsMaxLines_AppendsTruncationMarker()
+        {
+            // Disjoint content (no shared prefix/suffix) so the changed window is
+            // every line on both sides — well over the small cap.
+            var before = string.Join("\n", Enumerable.Range(0, 50).Select(i => $"old{i}"));
+            var after = string.Join("\n", Enumerable.Range(0, 50).Select(i => $"new{i}"));
+
+            var diff = Critic.RenderLineDiff(before, after, maxLines: 5);
+
+            StringAssert.Contains(diff, "... (diff truncated)");
+        }
+
+        [TestMethod]
+        public void BuildReviewPrompt_ModifiedEntry_ContainsRenderedDiff()
+        {
+            var before = "public int Subheading2() { return null; }\npublic void ReplaceSubheading2() { /* old */ }";
+            var after = "public int Subheading2() { throw new InvalidOperationException(); }\npublic void ReplaceSubheading2() { /* fixed */ }";
+            var diff = ModifiedDiff("src/HtsCode.cs", before, after);
+
+            var prompt = Critic.BuildReviewPrompt(
+                ContractWithCriteria(),
+                new[] { EditFileLedgerEntry("src/HtsCode.cs") },
+                OutcomeResult.Success,
+                AllPassCriteria(),
+                diff,
+                CriticVerdict.Pass);
+
+            StringAssert.Contains(prompt, "File changes (1 file(s)):");
+            StringAssert.Contains(prompt, "src/HtsCode.cs (Modified):");
+            // The collateral change (return null -> throw) must be visible.
+            StringAssert.Contains(prompt, "- public int Subheading2() { return null; }");
+            StringAssert.Contains(prompt, "+ public int Subheading2() { throw new InvalidOperationException(); }");
+        }
+
+        [TestMethod]
+        public async Task ReviewAsync_OnPassFloor_PassesCollateralDiffToTheModel()
+        {
+            // The whole point of AB#315: prove the Critic now HAS the evidence.
+            // We assert the collateral change reaches the model request, NOT the
+            // model's verdict text (that's model-dependent).
+            ModelRequest seen = null;
+            var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("pass", "ok"); });
+
+            var before = "int Subheading2() { return null; }";
+            var after = "int Subheading2() { throw new InvalidOperationException(); }";
+            var diff = ModifiedDiff("src/HtsCode.cs", before, after);
+
+            await new Critic(gateway)
+                .ReviewAsync(
+                    ContractWithCriteria(),
+                    new[] { EditFileLedgerEntry("src/HtsCode.cs") },
+                    OutcomeResult.Success,
+                    AllPassCriteria(),
+                    diff,
+                    CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsNotNull(seen);
+            var userText = ((TextBlock)seen.Messages[0].Content[0]).Text;
+            StringAssert.Contains(userText, "src/HtsCode.cs (Modified):");
+            StringAssert.Contains(userText, "- int Subheading2() { return null; }");
+            StringAssert.Contains(userText, "+ int Subheading2() { throw new InvalidOperationException(); }");
+        }
+
+        [TestMethod]
+        public async Task SystemRole_CarriesUnrelatedChangeRule()
+        {
+            ModelRequest seen = null;
+            var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("pass", "ok"); });
+            await new Critic(gateway)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsNotNull(seen);
+            var systemText = seen.SystemPrompt[0].Text;
+            StringAssert.Contains(systemText, "Review the File changes section");
+            StringAssert.Contains(systemText, "NOT");
         }
 
         private static ModelResponse BuildToolUseResponse(string verdict, string notes)
@@ -319,6 +438,18 @@ namespace AQueen.Tests.Engine
             InputTokens: 0, OutputTokens: 0,
             CacheReadTokens: 0, CacheCreationTokens: 0,
             Cost: new AQueen.Types.Money("USD", "0.000000"));
+
+        // Empty diff for the tests that aren't about file changes — they only
+        // care about verdict clamping / prompt scaffolding.
+        private static AQueen.Types.DiffSnapshot NoDiff() =>
+            new(Ulid.New(), [], Truncated: false);
+
+        // A snapshot with one Modified entry whose Before/After differ in a
+        // single method body — models the AB#277 collateral-change shape.
+        private static AQueen.Types.DiffSnapshot ModifiedDiff(string path, string before, string after) =>
+            new(Ulid.New(),
+                [new AQueen.Types.DiffEntry(path, AQueen.Types.DiffStatus.Modified, "h-before", "h-after", before, after)],
+                Truncated: false);
 
         private static ExecutionContract MinimalContract()
         {
