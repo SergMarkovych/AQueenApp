@@ -19,7 +19,7 @@ namespace AQueen.App.Engine.Deliberation;
 public sealed class Planner
 {
     // v1 budget / bound defaults — see the v0-plan defaults section.
-    private const int DefaultMaxSteps = 12;
+    private const int DefaultMaxSteps = 30;
     private const int DefaultTokenBudget = 200_000;
     private const string DefaultCostBudgetUsd = "1.00";
     private const string DefaultModelProfileRef = "claude-sonnet-4-6";
