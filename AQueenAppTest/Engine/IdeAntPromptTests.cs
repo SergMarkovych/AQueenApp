@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AQueen.App.Engine.Ants.Ide;
+using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Runtime;
 using AQueen.Tests.Mocks;
@@ -99,7 +100,7 @@ namespace AQueen.Tests.Engine
 
             var contextPart = captured.SystemPrompt[1].Text;
             StringAssert.Contains(contextPart, "Allowed tools and their bounds");
-            StringAssert.Contains(contextPart, "src/**");
+            StringAssert.Contains(contextPart, "path must match glob: " + Planner.ComputeEditableGlob(fixtureDir));
             StringAssert.Contains(contextPart, "tests/**");
             StringAssert.Contains(contextPart, contract.Goal);
         }

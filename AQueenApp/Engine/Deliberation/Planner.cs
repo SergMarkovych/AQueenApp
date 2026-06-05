@@ -103,7 +103,7 @@ public sealed class Planner
             new ActionDescriptor(
                 ActionKind.EditFile,
                 EditFileSchema(),
-                [new PathGlobBound(isAmbiguousGoal ? "**" : "src/**")]),
+                [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))]),
             new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")]),
         ];
 
@@ -183,6 +183,61 @@ public sealed class Planner
         string ReferenceTestsSource,
         string ReferenceTestsCommand,
         int ReferenceTestsExpectedExit);
+
+    // Derives the standard contract's editable region from the repo's actual
+    // project layout: one "<dir>/**" prefix per non-test .csproj, comma-joined
+    // into a single OR-glob. Falls back to "src/**" when no production project
+    // is found or the layout can't be read.
+    internal static string ComputeEditableGlob(string workingDir)
+    {
+        try
+        {
+            var roots = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var csproj in Directory.EnumerateFiles(workingDir, "*.csproj", SearchOption.AllDirectories))
+            {
+                var dir = Path.GetDirectoryName(csproj);
+                if (dir is null) { continue; }
+
+                var relativeDir = Path.GetRelativePath(workingDir, dir).Replace('\\', '/');
+                if (IsExcludedProject(csproj, relativeDir)) { continue; }
+
+                roots.Add(relativeDir is "." or "" ? "**" : relativeDir + "/**");
+            }
+
+            return roots.Count == 0 ? "src/**" : string.Join(',', roots);
+        }
+        catch (IOException)
+        {
+            return "src/**";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return "src/**";
+        }
+    }
+
+    private static bool IsExcludedProject(string csprojPath, string relativeDir)
+    {
+        var segments = relativeDir.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Any(s =>
+                string.Equals(s, "bin", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "obj", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (segments.Length > 0 && string.Equals(segments[0], "tests", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var fileName = Path.GetFileNameWithoutExtension(csprojPath);
+        var dirName = segments.Length > 0 ? segments[^1] : string.Empty;
+        return IsTestName(fileName) || IsTestName(dirName);
+    }
+
+    private static bool IsTestName(string name) =>
+        name.Contains("Test", StringComparison.OrdinalIgnoreCase);
 
     private static JsonElement Parse(string json) => JsonDocument.Parse(json).RootElement;
 
