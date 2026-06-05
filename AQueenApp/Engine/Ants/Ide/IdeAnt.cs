@@ -59,6 +59,9 @@ public sealed class IdeAnt : IExecutionAnt
         + "oldContent (the edit is a whole-file compare-and-swap). Copy oldContent verbatim "
         + "from what read_file returned — do not reformat, trim, or 'clean up' whitespace.\n"
         + "- Use run_tests to check progress.\n"
+        + "- Make the SMALLEST change that makes the failing test pass. Edit only the specific "
+        + "method(s) named or exercised by the failing test. Do NOT modify unrelated methods or "
+        + "files, even if they look similar or you think they could be improved.\n"
         + "- After you read a file and identify the bug, immediately call edit_file with the "
         + "corrected whole-file content — do not describe the fix in prose. Reply without a tool "
         + "call only when the tests already pass.\n"
@@ -158,7 +161,7 @@ public sealed class IdeAnt : IExecutionAnt
 
             if (stepStart >= contract.ExpiresAt)
             {
-                return Stop(StopCondition.TimeoutExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1);
+                return Stop(StopCondition.TimeoutExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
             }
 
             var request = new ModelRequest(
@@ -185,12 +188,12 @@ public sealed class IdeAnt : IExecutionAnt
 
             if (usage.TotalTokens > contract.TokenBudget)
             {
-                return Stop(StopCondition.TokenBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1);
+                return Stop(StopCondition.TokenBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
             }
 
             if (usage.TotalCostUsd > decimal.Parse(contract.CostBudget.Amount, CultureInfo.InvariantCulture))
             {
-                return Stop(StopCondition.CostBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1);
+                return Stop(StopCondition.CostBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
             }
 
             var interpretationText = string.Join("\n",
@@ -227,7 +230,7 @@ public sealed class IdeAnt : IExecutionAnt
                     continue;
                 }
 
-                return Stop(StopCondition.VerificationFailed, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step - 1);
+                return Stop(StopCondition.VerificationFailed, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
             }
 
             // A real tool call was produced — reset the no-tool-use nudge counter.
@@ -252,7 +255,7 @@ public sealed class IdeAnt : IExecutionAnt
                     ledger.Add(denialEntry);
                     await _runStore.AppendLedgerEntryAsync(denialEntry, ct).ConfigureAwait(false);
 
-                    return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step);
+                    return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
                 }
             }
 
@@ -271,7 +274,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ledger.Add(violationEntry);
                 await _runStore.AppendLedgerEntryAsync(violationEntry, ct).ConfigureAwait(false);
 
-                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step);
+                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
             }
 
             // Verify: VerificationRules that apply to this action kind.
@@ -331,7 +334,7 @@ public sealed class IdeAnt : IExecutionAnt
             // already blocks this, but the contract still declares it — check anyway.
             if (FailureConditionTriggered(contract, testBaseline, workingDir))
             {
-                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step);
+                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
             }
 
             // Overall success check.
@@ -348,7 +351,7 @@ public sealed class IdeAnt : IExecutionAnt
                 currentStep: step);
         }
 
-        return Stop(StopCondition.MaxStepsExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, contract.MaxSteps);
+        return Stop(StopCondition.MaxStepsExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, contract.MaxSteps, lastTestExitCode, testBaseline);
     }
 
     // Renders the per-contract constraint surface so the model sees exactly
@@ -521,7 +524,9 @@ public sealed class IdeAnt : IExecutionAnt
         ObservationView lastObservation,
         UsageAccumulator usage,
         DateTimeOffset runStart,
-        int steps)
+        int steps,
+        int? lastTestExitCode,
+        FileBaseline testBaseline)
     {
         var lastActions = ledger
             .TakeLast(5)
@@ -538,11 +543,16 @@ public sealed class IdeAnt : IExecutionAnt
             EscalationTarget: "queen",
             HealerCandidate: true);
 
-        var glob = FindFileUnchangedGlob(contract);
+        // AB#314: evaluate the FINAL criteria against the ACTUAL last test exit
+        // code and the ORIGINAL run-start baseline the loop has been using.
+        // Previously this used `null` (ExitCodeCheck always FAIL even after a
+        // green test run) and a fresh-vs-fresh baseline (FileUnchangedCheck
+        // always PASS even when files changed) — so the reported SuccessCriteria
+        // contradicted the real post-edit verification in the ledger.
         var criteria = EvaluateCriteria(
             contract,
-            lastTestExitCode: null,
-            FileBaseline.Capture(contract.Environment.WorkingDir, glob),
+            lastTestExitCode,
+            testBaseline,
             contract.Environment.WorkingDir);
 
         return new AntRunResult(

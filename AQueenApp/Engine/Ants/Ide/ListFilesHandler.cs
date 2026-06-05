@@ -17,24 +17,9 @@ namespace AQueen.App.Engine.Ants.Ide;
 // the model can ground its guess in the actual file tree.
 public sealed class ListFilesHandler : IActionHandler
 {
-    // Build / cache directories we don't want in the listing. Lowercased keys.
-    private static readonly HashSet<string> ExcludedDirs = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".git",
-        ".vs",
-        ".vscode",
-        ".idea",
-        "bin",
-        "obj",
-        "node_modules",
-        ".venv",
-        "__pycache__",
-        ".pytest_cache",
-        "dist",
-        "build",
-        ".next",
-        ".cache",
-    };
+    // Build / cache directories we don't want in the listing. Shared single
+    // source of truth with FileBaseline (AB#313) — see BuildArtifactDirs.
+    private static readonly HashSet<string> ExcludedDirs = BuildArtifactDirs.Names;
 
     // Per-call cap so the model never gets flooded.
     private const int MaxEntries = 200;
