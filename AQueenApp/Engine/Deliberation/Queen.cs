@@ -22,10 +22,11 @@ public sealed class Queen
     private readonly IDiffSnapshotter _diffSnapshotter;
     private readonly SemanticGrader _semanticGrader;
     private readonly IReferenceTestsRunner _referenceTestsRunner;
+    private readonly IDomainVerificationRunner _domainVerificationRunner;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -35,6 +36,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(diffSnapshotter);
         ArgumentNullException.ThrowIfNull(semanticGrader);
         ArgumentNullException.ThrowIfNull(referenceTestsRunner);
+        ArgumentNullException.ThrowIfNull(domainVerificationRunner);
         _planner = planner;
         _critic = critic;
         _healer = healer;
@@ -43,6 +45,7 @@ public sealed class Queen
         _diffSnapshotter = diffSnapshotter;
         _semanticGrader = semanticGrader;
         _referenceTestsRunner = referenceTestsRunner;
+        _domainVerificationRunner = domainVerificationRunner;
     }
 
     // The runId is supplied by the caller (the HTTP layer registers a run and
@@ -65,6 +68,14 @@ public sealed class Queen
         // Runs BEFORE the Critic so the Critic sees the truth-grade results.
         var augmentedCriteria = await _referenceTestsRunner
             .RunAsync(contract, antResult.SuccessCriteria, ct)
+            .ConfigureAwait(false);
+
+        // Phase 2 of ADR-0011: route DomainCheck criteria to their domain-pack
+        // evaluators (by DomainId) so domain verdicts flow into the same
+        // patching + Critic + Outcome path. No-op for contracts without
+        // DomainChecks.
+        augmentedCriteria = await _domainVerificationRunner
+            .RunAsync(contract, augmentedCriteria, antResult.Ledger, ct)
             .ConfigureAwait(false);
 
         // The reference-tests outcome flips the mechanical result in both
