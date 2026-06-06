@@ -63,6 +63,27 @@ namespace AQueen.App.Business.Run
             }));
         }
 
+        public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync()
+        {
+            var records = runIndex.GetAll();
+            var messages = new List<RunMessage>(records.Count);
+            foreach (var record in records)
+            {
+                messages.Add(new RunMessage
+                {
+                    RunId = record.RunId,
+                    Status = record.Status,
+                    Goal = record.Goal,
+                    WorkingDir = record.WorkingDir,
+                    CreatedAt = record.CreatedAt,
+                    Outcome = record.Outcome,
+                    Error = record.Error,
+                });
+            }
+
+            return Task.FromResult(Result<IReadOnlyList<RunMessage>>.Ok(messages));
+        }
+
         public async Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
         {
             var record = runIndex.Get(runId);

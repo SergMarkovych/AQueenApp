@@ -33,6 +33,13 @@ namespace AQueen.Helper
                 .ConfigureAwait(false);
         }
 
+        public async Task<IReadOnlyList<RunMessage>> GetRunsAsync(CancellationToken ct = default)
+        {
+            return await httpClient
+                .GetFromJsonAsync<IReadOnlyList<RunMessage>>("api/runs", ct)
+                .ConfigureAwait(false);
+        }
+
         public async Task<IReadOnlyList<ExecutionLedgerEntry>> GetLedgerAsync(string runId, CancellationToken ct = default)
         {
             return await httpClient

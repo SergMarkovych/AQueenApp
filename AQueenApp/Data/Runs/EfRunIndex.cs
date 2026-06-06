@@ -50,6 +50,16 @@ namespace AQueen.App.Data.Runs
             return entity is null ? null : ToRecord(entity);
         }
 
+        public IReadOnlyList<RunRecord> GetAll()
+        {
+            using var context = _contextFactory.CreateDbContext();
+            return context.Runs.AsNoTracking()
+                .OrderByDescending(x => x.CreatedAt)
+                .ToList()
+                .Select(ToRecord)
+                .ToList();
+        }
+
         public void MarkRunning(string runId)
         {
             using var context = _contextFactory.CreateDbContext();

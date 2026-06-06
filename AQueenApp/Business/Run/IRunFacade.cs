@@ -13,6 +13,9 @@ namespace AQueen.App.Business.Run
         // Current status + outcome (outcome is null until the run finishes).
         Task<Result<RunMessage>> GetRunAsync(string runId);
 
+        // All registered runs, most-recent-first.
+        Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync();
+
         // The run's ExecutionLedger entries, read back from ledger.jsonl.
         Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId);
     }

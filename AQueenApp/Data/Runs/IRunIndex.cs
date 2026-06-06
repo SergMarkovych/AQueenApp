@@ -33,6 +33,9 @@ namespace AQueen.App.Data.Runs
         // Returns the record, or null if no run has that id.
         RunRecord Get(string runId);
 
+        // All run records, most-recent-first.
+        IReadOnlyList<RunRecord> GetAll();
+
         void MarkRunning(string runId);
 
         void Complete(string runId, Outcome outcome);
