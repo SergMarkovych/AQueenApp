@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AQueen.Messages;
 using AQueen.Types;
+using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 
@@ -20,7 +21,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir)
+        public RunRecord Register(string goal, string workingDir, DomainContext domain = null)
         {
             var record = new RunRecord
             {
@@ -29,6 +30,7 @@ namespace AQueen.App.Data.Runs
                 WorkingDir = workingDir,
                 CreatedAt = _clock.GetUtcNow(),
                 Status = RunStatus.Pending,
+                Domain = domain,
             };
             _runs[record.RunId] = record;
             return record;

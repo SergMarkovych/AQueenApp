@@ -44,7 +44,7 @@ namespace AQueen.App.BackgroundTasks
                 using var scope = scopeFactory.CreateScope();
                 var queen = scope.ServiceProvider.GetRequiredService<Queen>();
                 var outcome = await queen
-                    .RunAsync(Ulid.Parse(runId), record.Goal, record.WorkingDir, ct)
+                    .RunAsync(Ulid.Parse(runId), record.Goal, record.WorkingDir, record.Domain, ct)
                     .ConfigureAwait(false);
                 runIndex.Complete(runId, outcome);
                 logger.LogInformation("Run {RunId} finished: {Result}", runId, outcome.Result);

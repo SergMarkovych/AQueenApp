@@ -23,6 +23,10 @@ namespace AQueen.App.Data.Runs
         // Serialized AQueen.Types.Outcome, populated when the run finishes.
         public string OutcomeJson { get; set; }
 
+        // Serialized AQueen.Types.Contracts.DomainContext (ADR-0011), set at
+        // Register when the run selects a domain. Null for domain-agnostic runs.
+        public string DomainJson { get; set; }
+
         // Set when background execution threw before producing an Outcome.
         public string Error { get; set; }
     }

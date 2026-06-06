@@ -3,6 +3,7 @@ using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Types;
+using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
@@ -50,13 +51,13 @@ public sealed class Queen
 
     // The runId is supplied by the caller (the HTTP layer registers a run and
     // returns its id before execution begins, so 202 responses carry the id).
-    public async Task<Outcome> RunAsync(Ulid runId, string goal, string workingDir, CancellationToken ct)
+    public async Task<Outcome> RunAsync(Ulid runId, string goal, string workingDir, DomainContext domain, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
 
         // Deliberation: produce and seal the contract.
-        var contract = _planner.Plan(goal, workingDir, runId);
+        var contract = _planner.Plan(goal, workingDir, runId, domain);
         await _runStore.WriteContractAsync(contract, ct).ConfigureAwait(false);
 
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.

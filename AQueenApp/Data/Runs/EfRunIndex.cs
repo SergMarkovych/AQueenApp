@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AQueen.Messages;
 using AQueen.Types;
+using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Serialization;
@@ -25,7 +26,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir)
+        public RunRecord Register(string goal, string workingDir, DomainContext domain = null)
         {
             var entity = new RunEntity
             {
@@ -34,6 +35,7 @@ namespace AQueen.App.Data.Runs
                 WorkingDir = workingDir,
                 Status = RunStatus.Pending,
                 CreatedAt = _clock.GetUtcNow(),
+                DomainJson = domain is null ? null : JsonSerializer.Serialize(domain, AQueenJson.Options),
             };
 
             using var context = _contextFactory.CreateDbContext();
@@ -117,6 +119,10 @@ namespace AQueen.App.Data.Runs
                 ? null
                 : JsonSerializer.Deserialize<Outcome>(entity.OutcomeJson, AQueenJson.Options);
 
+            var domain = string.IsNullOrEmpty(entity.DomainJson)
+                ? null
+                : JsonSerializer.Deserialize<DomainContext>(entity.DomainJson, AQueenJson.Options);
+
             return new RunRecord
             {
                 RunId = entity.RunId,
@@ -126,6 +132,7 @@ namespace AQueen.App.Data.Runs
                 Status = entity.Status,
                 Outcome = outcome,
                 Error = entity.Error,
+                Domain = domain,
             };
         }
     }
