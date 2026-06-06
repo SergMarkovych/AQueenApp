@@ -26,6 +26,7 @@ public sealed class Planner
     private static readonly Duration DefaultTimeout = new(TimeSpan.FromMinutes(5));
 
     private readonly TimeProvider _clock;
+    private readonly Dictionary<string, IDomainPack> _packsByDomainId;
 
     public Planner()
         : this(TimeProvider.System)
@@ -33,12 +34,26 @@ public sealed class Planner
     }
 
     public Planner(TimeProvider clock)
+        : this(clock, [])
     {
-        ArgumentNullException.ThrowIfNull(clock);
-        _clock = clock;
     }
 
-    public ExecutionContract Plan(string goal, string workingDir, Ulid runId)
+    // DI resolves this greediest ctor: TimeProvider + every registered
+    // IDomainPack. The other ctors default to no packs so domain-agnostic
+    // tests and call sites keep working.
+    public Planner(TimeProvider clock, IEnumerable<IDomainPack> packs)
+    {
+        ArgumentNullException.ThrowIfNull(clock);
+        ArgumentNullException.ThrowIfNull(packs);
+        _clock = clock;
+        _packsByDomainId = new Dictionary<string, IDomainPack>(StringComparer.Ordinal);
+        foreach (var pack in packs)
+        {
+            _packsByDomainId[pack.DomainId] = pack;
+        }
+    }
+
+    public ExecutionContract Plan(string goal, string workingDir, Ulid runId, DomainContext domain = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
@@ -94,6 +109,33 @@ public sealed class Planner
                 new ForbiddenAction("edit_file forbidden under tests/**", ForbiddenEditTestsPattern()),
             ];
 
+        // ADR-0011 Phase 3: when a domain is selected, append one SuccessCriterion
+        // per pack VerificationRule. DomainChecks are scored by the post-Ant
+        // DomainVerificationRunner over SuccessCriteria — NOT by the in-loop
+        // CriteriaEvaluator (which returns false for DomainCheck), so the pack
+        // rules must land here, not in contract.VerificationRules.
+        if (domain is not null)
+        {
+            // A requested domain with no registered pack is a bad request; fail
+            // at plan time rather than silently producing a domain-less contract.
+            if (!_packsByDomainId.TryGetValue(domain.DomainId, out var pack))
+            {
+                throw new InvalidOperationException(
+                    $"No IDomainPack registered for DomainId '{domain.DomainId}'.");
+            }
+
+            var withDomain = new List<SuccessCriterion>(successCriteria);
+            foreach (var rule in pack.VerificationRules)
+            {
+                withDomain.Add(new SuccessCriterion(
+                    rule.Id,
+                    $"domain rule {rule.Id} ({domain.DomainId})",
+                    rule.Check));
+            }
+
+            successCriteria = withDomain.ToArray();
+        }
+
         // For ambiguous-goal contracts, the agent may edit tests/ in
         // addition to src/, so the edit_file bound widens to **/*.
         ActionDescriptor[] allowedActions =
@@ -136,7 +178,8 @@ public sealed class Planner
             ModelProfileRef: DefaultModelProfileRef,
             CreatedAt: createdAt,
             SealedAt: createdAt,
-            ExpiresAt: createdAt + DefaultTimeout.Value);
+            ExpiresAt: createdAt + DefaultTimeout.Value,
+            Domain: domain);
     }
 
     // ADR-0010 phase 3: fixtures opt into the ambiguous-goal contract shape

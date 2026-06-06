@@ -4,6 +4,7 @@ using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Serialization;
@@ -17,6 +18,11 @@ namespace AQueen.App.Business.Run
         RunStore runStore,
         ILogger<RunFacade> logger) : IRunFacade
     {
+        // Default payload for a domain selected without an explicit payload —
+        // the pack rules still get scored; the empty object is opaque to the
+        // engine (never deserialized here per ADR-0011).
+        private static readonly JsonElement EmptyPayload = JsonDocument.Parse("{}").RootElement;
+
         public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request)
         {
             if (request is null
@@ -32,7 +38,14 @@ namespace AQueen.App.Business.Run
                     "ERRRUN002", $"workingDir does not exist: {request.WorkingDir}");
             }
 
-            var record = runIndex.Register(request.Goal, request.WorkingDir);
+            DomainContext domain = null;
+            if (!string.IsNullOrWhiteSpace(request.DomainId))
+            {
+                var payload = request.DomainPayload ?? EmptyPayload;
+                domain = new DomainContext(request.DomainId, payload);
+            }
+
+            var record = runIndex.Register(request.Goal, request.WorkingDir, domain);
             await runQueue.EnqueueAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} registered and enqueued.", record.RunId);
 

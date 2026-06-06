@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json;
 
 namespace AQueen.Dto
 {
@@ -13,5 +14,12 @@ namespace AQueen.Dto
         [Required]
         [StringLength(1000, MinimumLength = 1)]
         public string WorkingDir { get; set; }
+
+        // Optional domain selector (ADR-0011). When present, the Planner seals a
+        // DomainContext and the registered pack's rules are scored. Omitted by
+        // domain-agnostic callers — back-compat.
+        public string? DomainId { get; set; }
+
+        public JsonElement? DomainPayload { get; set; }
     }
 }
