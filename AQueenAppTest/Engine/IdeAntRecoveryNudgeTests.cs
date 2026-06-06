@@ -81,7 +81,7 @@ namespace AQueen.Tests.Engine
             // the cap (MaxConsecutiveNoToolUseNudges = 2), then stops with
             // VerificationFailed instead of looping forever. With the cap at 2,
             // turns 1 and 2 each consume a nudge; turn 3 exhausts the cap and
-            // stops — well short of MaxSteps (12).
+            // stops — well short of MaxSteps (30).
             var gateway = new FakeModelGateway(_ => TextResponse("I would change the minus to a plus."));
             var ant = BuildAnt(gateway);
 
