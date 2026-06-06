@@ -27,6 +27,14 @@ namespace AQueen.App.Controllers
                 result.Value);
         }
 
+        // GET /api/runs — all registered runs, most-recent-first.
+        [HttpGet]
+        public async Task<IActionResult> GetRuns()
+        {
+            var result = await runFacade.GetRunsAsync().ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : BadRequest(result.Error);
+        }
+
         // GET /api/runs/{runId} — current status; Outcome is populated once terminal.
         [HttpGet("{runId}")]
         public async Task<IActionResult> GetRun(string runId)

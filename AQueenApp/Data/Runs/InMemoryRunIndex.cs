@@ -37,6 +37,8 @@ namespace AQueen.App.Data.Runs
         public RunRecord Get(string runId)
             => _runs.TryGetValue(runId, out var record) ? record : null;
 
+        public IReadOnlyList<RunRecord> GetAll() => _runs.Values.OrderByDescending(r => r.CreatedAt).ToList();
+
         public void MarkRunning(string runId)
         {
             if (_runs.TryGetValue(runId, out var record))

@@ -12,6 +12,8 @@ namespace AQueen.Helper
 
         Task<RunMessage> GetRunAsync(string runId, CancellationToken ct = default);
 
+        Task<IReadOnlyList<RunMessage>> GetRunsAsync(CancellationToken ct = default);
+
         Task<IReadOnlyList<ExecutionLedgerEntry>> GetLedgerAsync(string runId, CancellationToken ct = default);
     }
 }
