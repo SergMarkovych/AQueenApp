@@ -14,6 +14,27 @@ internal static class GlobMatcher
 
         var normalized = relativePath.Replace('\\', '/');
 
+        // A comma-separated pattern is an OR-list of single globs: the path is
+        // editable if it falls under ANY editable root the layout derives.
+        if (pattern.Contains(',', StringComparison.Ordinal))
+        {
+            foreach (var part in pattern.Split(','))
+            {
+                var sub = part.Trim();
+                if (sub.Length > 0 && MatchesSingle(normalized, sub))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return MatchesSingle(normalized, pattern);
+    }
+
+    private static bool MatchesSingle(string normalized, string pattern)
+    {
         if (pattern == "**")
         {
             return true;
