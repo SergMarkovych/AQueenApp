@@ -1,6 +1,9 @@
 using AQueen.App.Data;
+using AQueen.Types.Configurations;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace AQueenApp
 {
@@ -9,6 +12,24 @@ namespace AQueenApp
         public static void Main(string[] args)
         {
             var host = CreateHostBuilder(args).Build();
+
+            using (var scope = host.Services.CreateScope())
+            {
+                // Observability for the human-approval safety gate (AB#352): log the
+                // effective gated kinds at startup so a misconfigured/empty gate is
+                // visible without reading config. Validation already rejected typos.
+                var approvalOptions = scope.ServiceProvider.GetRequiredService<IOptions<ApprovalOptions>>().Value;
+                var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+                var gatedKinds = approvalOptions.RequireApprovalForActionKinds;
+                if (gatedKinds.Count == 0)
+                {
+                    logger.LogInformation("Approval gate: no actions gated (default-off).");
+                }
+                else
+                {
+                    logger.LogInformation("Approval gate: gated action kinds = {GatedActionKinds}.", string.Join(", ", gatedKinds));
+                }
+            }
 
             using (var scope = host.Services.CreateScope())
             {
