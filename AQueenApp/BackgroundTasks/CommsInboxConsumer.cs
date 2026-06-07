@@ -228,18 +228,29 @@ namespace AQueen.App.BackgroundTasks
             // this run key. TryResolve is a no-op (false) when no run is awaiting —
             // an /answer for a run that isn't paused, or one that already timed out.
             var awaiter = services.GetRequiredService<IRunInputAwaiter>();
-            var resolved = awaiter.TryResolve(message.RunId, message.Text);
 
-            if (resolved)
+            if (awaiter.TryResolve(message.RunId, message.Text))
             {
-                logger.LogInformation("Answer resolved the await for run key {RunKey}.", message.RunId);
+                logger.LogInformation("Answer resolved the await for run key {RunKey} via RunId match.", message.RunId);
+                return;
             }
-            else
+
+            // AB#451: AskOwner sends its question one-way via NotifyAsync, not into a
+            // per-run Telegram thread, so the inbound /answer often carries no thread
+            // id and its RunId won't match the awaiting run's key. Fall back to the
+            // solo case: if exactly one run is awaiting input, that's unambiguously
+            // the one this answer is for. Zero or multiple awaiting -> no-op.
+            if (awaiter.TryResolveSingle(message.Text))
             {
                 logger.LogInformation(
-                    "Answer for run key {RunKey} matched no awaiting run; ignoring: {Text}",
-                    message.RunId, Truncate(message.Text));
+                    "Answer for run key {RunKey} resolved the lone awaiting run via single-awaiter fallback.",
+                    message.RunId);
+                return;
             }
+
+            logger.LogWarning(
+                "Answer for run key {RunKey} matched no awaiting run (no RunId match, not exactly one awaiter); ignoring: {Text}",
+                message.RunId, Truncate(message.Text));
         }
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",

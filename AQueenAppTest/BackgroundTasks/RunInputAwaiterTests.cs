@@ -87,6 +87,59 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsFalse(awaiter.TryResolve("never-awaited", "x"));
         }
 
+        [TestMethod]
+        public async Task TryResolveSingle_LoneAwaiter_ResolvesItWithTheAnswer()
+        {
+            // Retrieve — AB#451: exactly one run is parked awaiting input.
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+
+            // Capture
+            var awaiting = awaiter.AwaitAnswerAsync("run-solo", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            await WaitUntilAsync(() => comms.Notifications.Count == 1).ConfigureAwait(false);
+            var resolved = awaiter.TryResolveSingle("staging");
+            var answer = await awaiting.ConfigureAwait(false);
+
+            // Assert — the lone awaiter completed with exactly the supplied answer.
+            Assert.IsTrue(resolved, "TryResolveSingle should resolve the only awaiting run.");
+            Assert.AreEqual("staging", answer);
+        }
+
+        [TestMethod]
+        public void TryResolveSingle_ZeroAwaiters_ReturnsFalse()
+        {
+            // Retrieve — nothing is parked.
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+
+            // Capture + Assert — no awaiting run, so the fallback is a no-op.
+            Assert.IsFalse(awaiter.TryResolveSingle("orphan-answer"));
+        }
+
+        [TestMethod]
+        public async Task TryResolveSingle_TwoAwaiters_ReturnsFalse_AndResolvesNothing()
+        {
+            // Retrieve — two runs awaiting input: the answer is ambiguous.
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+
+            // Capture
+            var awaitingA = awaiter.AwaitAnswerAsync("run-A", "Q for A?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            var awaitingB = awaiter.AwaitAnswerAsync("run-B", "Q for B?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            await WaitUntilAsync(() => comms.Notifications.Count == 2).ConfigureAwait(false);
+            var resolved = awaiter.TryResolveSingle("ambiguous");
+
+            // Assert — false, and neither await completed (both still pending).
+            Assert.IsFalse(resolved, "TryResolveSingle must refuse to guess when two runs are awaiting.");
+            Assert.IsFalse(awaitingA.IsCompleted, "Run A must remain awaiting.");
+            Assert.IsFalse(awaitingB.IsCompleted, "Run B must remain awaiting.");
+
+            // Cleanup — resolve both by key so the parked awaits don't dangle.
+            awaiter.TryResolve("run-A", "a");
+            awaiter.TryResolve("run-B", "b");
+            await Task.WhenAll(awaitingA, awaitingB).ConfigureAwait(false);
+        }
+
         // Real ServiceScopeFactory so the awaiter's per-send scope-resolve of the
         // scoped ICommsClient is exercised, not bypassed.
         private static IRunInputAwaiter Build(ICommsClient comms)

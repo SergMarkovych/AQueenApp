@@ -125,6 +125,30 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("use the staging env", awaiter.Resolved[0].Answer);
         }
 
+        [TestMethod]
+        public async Task AnswerMessage_NonMatchingRunId_ResolvesViaSingleAwaiterFallback()
+        {
+            // Retrieve — keyed TryResolve reports no match (mirrors AskOwner's one-way
+            // question: the inbound /answer's RunId doesn't match the awaiting run),
+            // so the consumer must fall back to the single-awaiter path.
+            var starter = new RecordingRunStarter();
+            var awaiter = new RecordingInputAwaiter(keyedResolves: false);
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", Answer("fresh-thread-id", "use the staging env")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, starter, awaiter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — keyed resolve was tried first, then the fallback resolved with
+            // the answer text.
+            Assert.AreEqual(1, awaiter.Resolved.Count);
+            Assert.AreEqual("fresh-thread-id", awaiter.Resolved[0].RunId);
+            Assert.AreEqual(1, awaiter.SingleResolved.Count);
+            Assert.AreEqual("use the staging env", awaiter.SingleResolved[0]);
+        }
+
         // Builds the consumer over a real ServiceScopeFactory so the per-message
         // scope-resolve path (mirroring RunExecutionService) is exercised, not
         // bypassed.
@@ -223,10 +247,18 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         // Records every TryResolve so the Answer-wiring is observable; reports
-        // resolved=true (a run was awaiting). The consumer only routes the call.
+        // resolved=true (a run was awaiting) by default. The consumer only routes the
+        // call. KeyedResolves controls whether the keyed TryResolve "matches" so the
+        // single-awaiter fallback path can be exercised.
         private sealed class RecordingInputAwaiter : IRunInputAwaiter
         {
+            private readonly bool _keyedResolves;
+
+            public RecordingInputAwaiter(bool keyedResolves = true) => _keyedResolves = keyedResolves;
+
             public List<(string RunId, string Answer)> Resolved { get; } = [];
+
+            public List<string> SingleResolved { get; } = [];
 
             public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
                 => throw new NotSupportedException("The consumer never awaits; it only resolves.");
@@ -234,6 +266,12 @@ namespace AQueen.Tests.BackgroundTasks
             public bool TryResolve(string runId, string answer)
             {
                 Resolved.Add((runId, answer));
+                return _keyedResolves;
+            }
+
+            public bool TryResolveSingle(string answer)
+            {
+                SingleResolved.Add(answer);
                 return true;
             }
         }
