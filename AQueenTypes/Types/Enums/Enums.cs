@@ -23,6 +23,11 @@ public enum ActionKind
     EditFile,
     RunTests,
     ListFiles,
+
+    // AB#449: a control-plane action (not a sandbox/file action). The model emits
+    // it to ask the owner a free-text question mid-run; the IdeAnt loop resolves it
+    // via IRunInputAwaiter rather than the action dispatcher. Wire name: ask_owner.
+    AskOwner,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<AutonomyLevel>))]
@@ -97,6 +102,11 @@ public enum StopCondition
     TokenBudgetExceeded,
     CostBudgetExceeded,
     ModelError,
+
+    // AB#449: an AskOwner action's wait for the owner's free-text answer elapsed
+    // (or was cancelled) without a response. The run safe-pauses — no fabricated
+    // answer is fed back into the loop.
+    AwaitingInputTimedOut,
 }
 
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<MessageRole>))]

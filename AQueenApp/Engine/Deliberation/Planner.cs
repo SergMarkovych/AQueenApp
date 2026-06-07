@@ -147,6 +147,12 @@ public sealed class Planner
                 EditFileSchema(),
                 [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))]),
             new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")]),
+
+            // AB#449: free-text question to the owner. A control-plane action with
+            // no path/command bound — the IdeAnt loop resolves it via
+            // IRunInputAwaiter, not the action dispatcher. Listed here so the model
+            // sees it as an available tool and it passes the allowed-action gate.
+            new ActionDescriptor(ActionKind.AskOwner, AskOwnerSchema(), []),
         ];
 
         return new ExecutionContract(
@@ -295,6 +301,9 @@ public sealed class Planner
 
     private static JsonElement RunTestsSchema() => Parse(
         """{"type":"object","properties":{}}""");
+
+    private static JsonElement AskOwnerSchema() => Parse(
+        """{"type":"object","required":["question"],"properties":{"question":{"type":"string"}}}""");
 
     private static JsonElement ForbiddenEditTestsPattern() => Parse(
         """{"kind":"edit_file","pathGlob":"tests/**"}""");

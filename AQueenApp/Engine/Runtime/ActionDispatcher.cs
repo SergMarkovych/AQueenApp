@@ -177,6 +177,7 @@ public sealed class ActionDispatcher : IActionDispatcher
         ActionKind.ReadFile  => "read_file",
         ActionKind.EditFile  => "edit_file",
         ActionKind.RunTests  => "run_tests",
+        ActionKind.AskOwner  => "ask_owner",
         _                    => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 }
