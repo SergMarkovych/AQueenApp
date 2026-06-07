@@ -51,6 +51,15 @@ namespace AQueen.Tests.Engine
                     continue;
                 }
 
+                // AB#449: AskOwner is a control-plane action handled in the IdeAnt
+                // loop via IRunInputAwaiter — it never reaches the dispatcher (no
+                // IActionHandler is registered for it), so it is out of scope for
+                // this dispatcher-level wire-name regression guard.
+                if (kind == ActionKind.AskOwner)
+                {
+                    continue;
+                }
+
                 // Build minimal valid input per kind so the schema check passes.
                 var input = kind switch
                 {

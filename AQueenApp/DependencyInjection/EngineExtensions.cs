@@ -1,3 +1,4 @@
+using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
@@ -91,7 +92,9 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IActionDispatcher>(),
             sp.GetRequiredService<RunStore>(),
             sp.GetRequiredService<IApprovalGate>(),
-            sp.GetRequiredService<IOptions<ApprovalOptions>>()));
+            sp.GetRequiredService<IOptions<ApprovalOptions>>(),
+            sp.GetRequiredService<IRunInputAwaiter>(),
+            sp.GetRequiredService<IOptions<InboxConsumerOptions>>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();

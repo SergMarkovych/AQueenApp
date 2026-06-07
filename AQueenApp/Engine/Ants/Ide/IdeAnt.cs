@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
@@ -66,6 +67,9 @@ public sealed class IdeAnt : IExecutionAnt
         + "corrected whole-file content — do not describe the fix in prose. Reply without a tool "
         + "call only when the tests already pass.\n"
         + "- When the tests pass, reply with a short confirmation and NO tool call.\n"
+        + "- Use ask_owner ONLY when you are genuinely blocked on a decision a human must make "
+        + "(ambiguous requirement, a choice with no safe default). The run pauses for the owner's "
+        + "reply, which arrives as the next observation. Use it sparingly — avoid approval fatigue.\n"
         + "The next message lists the EXACT bounds for THIS contract. Any out-of-bounds "
         + "action is rejected by the sandbox, so stay inside them.";
 
@@ -75,30 +79,39 @@ public sealed class IdeAnt : IExecutionAnt
     private readonly TimeProvider _clock;
     private readonly IApprovalGate _approvalGate;
     private readonly ApprovalOptions _approvalOptions;
+    private readonly IRunInputAwaiter _inputAwaiter;
+    private readonly TimeSpan _answerTimeout;
 
-    // Production DI ctor: the approval gate + options come from the container.
-    // ApprovalOptions.RequireApprovalForActionKinds is empty by default, so the
-    // gate is never consulted unless configured on (zero behavior change).
+    // Production DI ctor: the approval gate, input awaiter + options come from the
+    // container. ApprovalOptions.RequireApprovalForActionKinds is empty by default,
+    // so the gate is never consulted unless configured on (zero behavior change).
     public IdeAnt(
         IModelGateway gateway,
         IActionDispatcher dispatcher,
         RunStore runStore,
         IApprovalGate approvalGate,
-        IOptions<ApprovalOptions> approvalOptions)
-        : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value)
+        IOptions<ApprovalOptions> approvalOptions,
+        IRunInputAwaiter inputAwaiter,
+        IOptions<InboxConsumerOptions> inboxOptions)
+        : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
+            inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value))
     {
     }
 
     // Test/contract ctors: default to a pass-through gate and no gated kinds so
     // existing constructions (new IdeAnt(gateway, dispatcher, runStore[, clock]))
-    // keep the original ungated behavior.
+    // keep the original ungated behavior. The input awaiter defaults to a no-op
+    // that throws if an AskOwner action is dispatched without one wired — tests
+    // that exercise AskOwner pass an explicit awaiter via the full ctor.
     public IdeAnt(IModelGateway gateway, IActionDispatcher dispatcher, RunStore runStore)
-        : this(gateway, dispatcher, runStore, TimeProvider.System, new AllowAllApprovalGate(), new ApprovalOptions())
+        : this(gateway, dispatcher, runStore, TimeProvider.System, new AllowAllApprovalGate(), new ApprovalOptions(),
+            new UnconfiguredRunInputAwaiter(), DefaultAnswerTimeout)
     {
     }
 
     public IdeAnt(IModelGateway gateway, IActionDispatcher dispatcher, RunStore runStore, TimeProvider clock)
-        : this(gateway, dispatcher, runStore, clock, new AllowAllApprovalGate(), new ApprovalOptions())
+        : this(gateway, dispatcher, runStore, clock, new AllowAllApprovalGate(), new ApprovalOptions(),
+            new UnconfiguredRunInputAwaiter(), DefaultAnswerTimeout)
     {
     }
 
@@ -109,18 +122,43 @@ public sealed class IdeAnt : IExecutionAnt
         TimeProvider clock,
         IApprovalGate approvalGate,
         ApprovalOptions approvalOptions)
+        : this(gateway, dispatcher, runStore, clock, approvalGate, approvalOptions,
+            new UnconfiguredRunInputAwaiter(), DefaultAnswerTimeout)
+    {
+    }
+
+    public IdeAnt(
+        IModelGateway gateway,
+        IActionDispatcher dispatcher,
+        RunStore runStore,
+        TimeProvider clock,
+        IApprovalGate approvalGate,
+        ApprovalOptions approvalOptions,
+        IRunInputAwaiter inputAwaiter,
+        TimeSpan answerTimeout)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
         ArgumentNullException.ThrowIfNull(runStore);
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(approvalGate);
+        ArgumentNullException.ThrowIfNull(inputAwaiter);
         _gateway = gateway;
         _dispatcher = dispatcher;
         _runStore = runStore;
         _clock = clock;
         _approvalGate = approvalGate;
         _approvalOptions = approvalOptions ?? new ApprovalOptions();
+        _inputAwaiter = inputAwaiter;
+        _answerTimeout = answerTimeout > TimeSpan.Zero ? answerTimeout : DefaultAnswerTimeout;
+    }
+
+    private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
+
+    private static TimeSpan AnswerTimeoutFrom(InboxConsumerOptions? options)
+    {
+        var seconds = options?.AnswerTimeoutSeconds ?? new InboxConsumerOptions().AnswerTimeoutSeconds;
+        return seconds > 0 ? TimeSpan.FromSeconds(seconds) : DefaultAnswerTimeout;
     }
 
     public async Task<AntRunResult> RunAsync(ExecutionContract contract, CancellationToken ct)
@@ -237,6 +275,78 @@ public sealed class IdeAnt : IExecutionAnt
             consecutiveNoToolUseNudges = 0;
 
             var action = new AgentAction(FromWireName(toolUse.Name), toolUse.Input);
+
+            // AB#449: AskOwner is a control-plane action, not a sandbox/file action.
+            // It never reaches the action dispatcher (which has no handler for it);
+            // instead the loop parks on IRunInputAwaiter until the owner answers via
+            // the Comms /answer path. The answer is fed back as the next observation.
+            // A timeout or cancellation NEVER fabricates an answer — the run
+            // safe-pauses (StopCondition.AwaitingInputTimedOut). Handled before the
+            // approval gate because asking the owner IS the human-in-the-loop consult.
+            if (action.Kind == ActionKind.AskOwner)
+            {
+                var question = ExtractQuestion(action.Input);
+                if (string.IsNullOrWhiteSpace(question))
+                {
+                    // Malformed AskOwner with no question: treat as a contract
+                    // violation (mirrors a schema failure), record, and stop.
+                    var malformedEntry = BuildLedgerEntry(
+                        contract, step, observation, interpretationText, action,
+                        new ActionResult(ActionResultStatus.Error, EmptyJson(), "ask_owner input has no 'question'.", 0),
+                        new Verification(VerificationStatus.Fail, "ask_owner: missing question", []),
+                        response.Usage, stepStart);
+                    ledger.Add(malformedEntry);
+                    await _runStore.AppendLedgerEntryAsync(malformedEntry, ct).ConfigureAwait(false);
+                    return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                }
+
+                string answer;
+                try
+                {
+                    answer = await _inputAwaiter
+                        .AwaitAnswerAsync(contract.RunId.ToString(), question, _answerTimeout, ct)
+                        .ConfigureAwait(false);
+                }
+                catch (TimeoutException tex)
+                {
+                    // Safe-pause: no answer arrived. Record the pause and stop the
+                    // run without fabricating an answer.
+                    var pauseEntry = BuildLedgerEntry(
+                        contract, step, observation, interpretationText, action,
+                        new ActionResult(ActionResultStatus.Error, EmptyJson(), tex.Message, 0),
+                        new Verification(VerificationStatus.Partial, "ask_owner: no answer within timeout; safe-pause", []),
+                        response.Usage, stepStart);
+                    ledger.Add(pauseEntry);
+                    await _runStore.AppendLedgerEntryAsync(pauseEntry, ct).ConfigureAwait(false);
+                    return Stop(StopCondition.AwaitingInputTimedOut, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                }
+
+                var askResult = new ActionResult(
+                    ActionResultStatus.Ok,
+                    JsonSerializer.SerializeToElement(new JsonObject { ["answer"] = answer }),
+                    null,
+                    0);
+                var askEntry = BuildLedgerEntry(
+                    contract, step, observation, interpretationText, action,
+                    askResult,
+                    new Verification(VerificationStatus.Pass, "ask_owner: answer received", []),
+                    response.Usage, stepStart);
+                ledger.Add(askEntry);
+                await _runStore.AppendLedgerEntryAsync(askEntry, ct).ConfigureAwait(false);
+
+                // Feed the owner's answer back into the conversation as the next
+                // observation (same tool-result shape every other action uses).
+                messages.Add(new Message(MessageRole.User,
+                [
+                    new ToolResultBlock(toolUse.ToolCallId, askResult.Output, false),
+                    new TextBlock($"Owner answered: {answer}\nContinue making the tests pass."),
+                ]));
+                observation = BuildObservation(
+                    lastTestExitCode,
+                    $"owner answered ask_owner question: {answer}",
+                    currentStep: step);
+                continue;
+            }
 
             // Human-in-the-loop approval gate (T7 / AB#226). Config-driven and
             // default-OFF: if this action kind is not in the configured set, the
@@ -429,6 +539,10 @@ public sealed class IdeAnt : IExecutionAnt
         ActionKind.EditFile => "Replace a source file's whole content. Input: { path, oldContent, newContent }. "
             + "oldContent must equal the file's exact current content.",
         ActionKind.RunTests => "Run the project's test command. Input: {}.",
+        ActionKind.AskOwner => "Ask the human owner a free-text question and wait for their answer. "
+            + "Input: { question }. The run pauses until the owner replies; the answer arrives as the "
+            + "next observation. Use ONLY when genuinely blocked on a decision a human must make — "
+            + "use sparingly to avoid approval fatigue.",
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 
@@ -438,6 +552,7 @@ public sealed class IdeAnt : IExecutionAnt
         ActionKind.ReadFile => "read_file",
         ActionKind.EditFile => "edit_file",
         ActionKind.RunTests => "run_tests",
+        ActionKind.AskOwner => "ask_owner",
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 
@@ -447,6 +562,7 @@ public sealed class IdeAnt : IExecutionAnt
         "read_file" => ActionKind.ReadFile,
         "edit_file" => ActionKind.EditFile,
         "run_tests" => ActionKind.RunTests,
+        "ask_owner" => ActionKind.AskOwner,
         _ => throw new ContractViolationException("unknown-tool", $"model requested unknown tool '{name}'."),
     };
 
@@ -661,6 +777,25 @@ public sealed class IdeAnt : IExecutionAnt
     }
 
     private static JsonElement EmptyJson() => JsonDocument.Parse("{}").RootElement;
+
+    private static string ExtractQuestion(JsonElement input)
+        => input.ValueKind == JsonValueKind.Object
+            && input.TryGetProperty("question", out var q)
+            && q.ValueKind == JsonValueKind.String
+                ? q.GetString() ?? string.Empty
+                : string.Empty;
+
+    // Default awaiter for the test/contract ctors that don't wire one. AskOwner is
+    // never emitted by those test scripts, so AwaitAnswerAsync is unreachable in
+    // them; if it ever is reached it throws loudly rather than silently hanging.
+    private sealed class UnconfiguredRunInputAwaiter : IRunInputAwaiter
+    {
+        public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+            => throw new InvalidOperationException(
+                "AskOwner was dispatched but no IRunInputAwaiter is wired into this IdeAnt.");
+
+        public bool TryResolve(string runId, string answer) => false;
+    }
 
     // A built observation plus its human-readable text form (for the model prompt).
     private sealed record ObservationView(JsonElement Payload, string RawText)

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using AQueen.App.BackgroundTasks;
 using AQueen.App.DependencyInjection;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
@@ -47,6 +48,15 @@ namespace AQueen.Tests.Engine
             services.AddApplicationServices();
             services.AddExternalHelpers(configuration);
             services.AddAgentEngine(configuration);
+
+            // AB#449: IdeAnt's production ctor now depends on IRunInputAwaiter (the
+            // AB#438 pause/resume seam) + IOptions<InboxConsumerOptions> for the
+            // answer timeout. AddConfigurations already binds InboxConsumerOptions;
+            // register just the awaiter here (the same registration
+            // AddRunInfrastructure performs) rather than the whole run-infrastructure
+            // subgraph, which would drag in the EF-backed run index this minimal
+            // engine-only container doesn't compose.
+            services.AddSingleton<IRunInputAwaiter, RunInputAwaiter>();
 
             // ValidateOnBuild walks every registration — this is the exact point
             // the ambiguous-constructor error throws if IExecutionAnt is reverted
