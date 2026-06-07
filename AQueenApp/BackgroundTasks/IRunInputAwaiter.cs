@@ -24,5 +24,15 @@ namespace AQueen.App.BackgroundTasks
         // when no AwaitAnswerAsync is parked for runId (unknown/already-resolved =
         // no-op), true when an awaiter was resolved.
         bool TryResolve(string runId, string answer);
+
+        // Single-awaiter fallback for the solo case (AB#451). When the owner's
+        // /answer can't be correlated to a RunId (AskOwner's question goes out via a
+        // one-way NotifyAsync, so the inbound message carries no matching thread id),
+        // resolve the lone parked run if — and only if — EXACTLY ONE run is awaiting
+        // input. Returns true and completes that run's await with `answer`; returns
+        // false (and resolves nothing) when zero or more-than-one runs are awaiting,
+        // because the answer can't be attributed unambiguously. Out of scope here:
+        // multi-run per-run-topic addressing, which is the tracked follow-up.
+        bool TryResolveSingle(string answer);
     }
 }

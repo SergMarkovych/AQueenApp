@@ -28,6 +28,13 @@ namespace AQueen.App.BackgroundTasks
 
         private readonly ConcurrentDictionary<string, TaskCompletionSource<string>> _pending = new();
 
+        // Guards the count-sensitive single-awaiter fallback (AB#451). The "exactly
+        // one awaiting" decision in TryResolveSingle is a read-then-act that a bare
+        // ConcurrentDictionary can't make atomic, so add/remove and the fallback all
+        // take this lock; the keyed TryResolve path doesn't need it (it acts on one
+        // known TCS).
+        private readonly Lock _gate = new();
+
         public async Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(runId);
@@ -36,10 +43,14 @@ namespace AQueen.App.BackgroundTasks
             var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             // A second concurrent await on the same runId would silently orphan the
-            // first awaiter's TCS. Reject it loudly rather than lose a run.
-            if (!_pending.TryAdd(runId, tcs))
+            // first awaiter's TCS. Reject it loudly rather than lose a run. Under the
+            // gate so TryResolveSingle never sees a half-applied count.
+            lock (_gate)
             {
-                throw new InvalidOperationException($"Run {runId} already has a pending answer await.");
+                if (!_pending.TryAdd(runId, tcs))
+                {
+                    throw new InvalidOperationException($"Run {runId} already has a pending answer await.");
+                }
             }
 
             try
@@ -65,8 +76,12 @@ namespace AQueen.App.BackgroundTasks
             }
             finally
             {
-                // Always release the slot, on success, timeout, or cancel.
-                _pending.TryRemove(runId, out _);
+                // Always release the slot, on success, timeout, or cancel. Under the
+                // gate so the count TryResolveSingle reads stays consistent.
+                lock (_gate)
+                {
+                    _pending.TryRemove(runId, out _);
+                }
             }
         }
 
@@ -81,6 +96,27 @@ namespace AQueen.App.BackgroundTasks
             // TrySetResult is false if the TCS was already completed (a duplicate
             // /answer racing the timeout) — treat that as "nothing resolved".
             return tcs.TrySetResult(answer);
+        }
+
+        public bool TryResolveSingle(string answer)
+        {
+            // The "exactly one awaiting" read and the resolve must be one atomic step,
+            // or a second await landing between them would let us resolve the wrong
+            // (now-ambiguous) run. Hold the gate across both.
+            lock (_gate)
+            {
+                if (_pending.Count != 1)
+                {
+                    // Zero awaiting (nothing to resume) or more than one (ambiguous —
+                    // we can't attribute the answer): no-op.
+                    return false;
+                }
+
+                // Single() is safe under the gate: Count == 1 and no concurrent
+                // add/remove can run while we hold it.
+                var tcs = _pending.Values.Single();
+                return tcs.TrySetResult(answer);
+            }
         }
 
         private async Task SendQuestionAsync(string runId, string question, CancellationToken ct)

@@ -298,6 +298,8 @@ namespace AQueen.Tests.Engine
             }
 
             public bool TryResolve(string runId, string answer) => false;
+
+            public bool TryResolveSingle(string answer) => false;
         }
 
         // Throws on await (timeout/cancel) to drive the safe-pause path.
@@ -307,6 +309,8 @@ namespace AQueen.Tests.Engine
                 => Task.FromException<string>(toThrow);
 
             public bool TryResolve(string runId, string answer) => false;
+
+            public bool TryResolveSingle(string answer) => false;
         }
     }
 }

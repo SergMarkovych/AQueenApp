@@ -795,6 +795,8 @@ public sealed class IdeAnt : IExecutionAnt
                 "AskOwner was dispatched but no IRunInputAwaiter is wired into this IdeAnt.");
 
         public bool TryResolve(string runId, string answer) => false;
+
+        public bool TryResolveSingle(string answer) => false;
     }
 
     // A built observation plus its human-readable text form (for the model prompt).
