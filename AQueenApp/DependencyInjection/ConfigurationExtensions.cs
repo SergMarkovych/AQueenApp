@@ -19,6 +19,10 @@ public static partial class ServicesExtensions
         ValidateApprovalActionKinds(configuration);
 
         services.Configure<ApprovalOptions>(configuration.GetSection(ApprovalOptions.SectionName));
+
+        // Comms inbox consumer (AB#365). Default-OFF; the BackgroundService no-ops
+        // unless InboxConsumer:Enabled is true (see InboxConsumerExtensions).
+        services.Configure<InboxConsumerOptions>(configuration.GetSection(InboxConsumerOptions.SectionName));
     }
 
     internal static void ValidateApprovalActionKinds(IConfiguration configuration)

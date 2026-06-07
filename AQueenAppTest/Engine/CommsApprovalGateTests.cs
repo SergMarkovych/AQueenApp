@@ -114,6 +114,9 @@ namespace AQueen.Tests.Engine
                 }
                 return Task.FromResult(_answer);
             }
+
+            public Task<Comms.Dto.InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
+                => Task.FromResult(new Comms.Dto.InboxPollResult { Messages = [], NextCursor = after });
         }
     }
 }
