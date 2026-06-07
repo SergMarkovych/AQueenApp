@@ -7,6 +7,17 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
 
+  <!-- Packaging (AB#340): these shared contract types are consumed out-of-repo
+       (e.g. the TariffHawk domain pack) via a LocalNugetSource folder. PackageId
+       is the stable consume name; bump Version on a breaking contract change.
+       Consumers swap their path/ProjectReference for
+       `<PackageReference Include="AQueen" Version="..." />` once this is packed. -->
+  <PropertyGroup>
+    <PackageId>AQueen</PackageId>
+    <Version>1.0.0</Version>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+
   <!-- Debug-only: embed PDB + full sources into the assembly so consumers
        packing AQueen locally via a LocalNugetSource folder can step
        through this code without a separate symbol server or SourceLink. -->
