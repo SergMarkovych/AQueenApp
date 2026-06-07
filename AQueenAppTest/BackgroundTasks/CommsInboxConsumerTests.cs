@@ -105,15 +105,39 @@ namespace AQueen.Tests.BackgroundTasks
                 "Status should report the AQueen run id back to the owner.");
         }
 
+        [TestMethod]
+        public async Task AnswerMessage_ResolvesTheAwaitingRun()
+        {
+            // Retrieve — a recording awaiter so TryResolve is observable.
+            var starter = new RecordingRunStarter();
+            var awaiter = new RecordingInputAwaiter();
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", Answer("run-1", "use the staging env")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, starter, awaiter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — the Answer was routed to TryResolve with the run key + text.
+            Assert.AreEqual(1, awaiter.Resolved.Count);
+            Assert.AreEqual("run-1", awaiter.Resolved[0].RunId);
+            Assert.AreEqual("use the staging env", awaiter.Resolved[0].Answer);
+        }
+
         // Builds the consumer over a real ServiceScopeFactory so the per-message
         // scope-resolve path (mirroring RunExecutionService) is exercised, not
         // bypassed.
-        private static CommsInboxConsumer Build(ICommsClient comms, IInboxRunStarter starter)
+        private static CommsInboxConsumer Build(
+            ICommsClient comms,
+            IInboxRunStarter starter,
+            IRunInputAwaiter awaiter = null)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
             services.AddScoped(_ => starter);
             services.AddScoped<IRunFacade>(_ => new StubRunFacade());
+            services.AddSingleton(awaiter ?? new RecordingInputAwaiter());
             var provider = services.BuildServiceProvider();
 
             return new CommsInboxConsumer(
@@ -131,6 +155,9 @@ namespace AQueen.Tests.BackgroundTasks
 
         private static InboundMessage Control(string runKey, string text)
             => new() { RunId = runKey, Kind = InboundKind.Control, Text = text, ReceivedAtUtc = DateTimeOffset.UtcNow };
+
+        private static InboundMessage Answer(string runKey, string text)
+            => new() { RunId = runKey, Kind = InboundKind.Answer, Text = text, ReceivedAtUtc = DateTimeOffset.UtcNow };
 
         private static InboxPollResult Poll(string NextCursor, params InboundMessage[] messages)
             => new() { Messages = messages, NextCursor = NextCursor };
@@ -192,6 +219,22 @@ namespace AQueen.Tests.BackgroundTasks
                 IssuedTokens.Add(ct);
                 LastReturnedRunId = $"AQUEEN-RUN-{++_counter}";
                 return Task.FromResult(LastReturnedRunId);
+            }
+        }
+
+        // Records every TryResolve so the Answer-wiring is observable; reports
+        // resolved=true (a run was awaiting). The consumer only routes the call.
+        private sealed class RecordingInputAwaiter : IRunInputAwaiter
+        {
+            public List<(string RunId, string Answer)> Resolved { get; } = [];
+
+            public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+                => throw new NotSupportedException("The consumer never awaits; it only resolves.");
+
+            public bool TryResolve(string runId, string answer)
+            {
+                Resolved.Add((runId, answer));
+                return true;
             }
         }
 

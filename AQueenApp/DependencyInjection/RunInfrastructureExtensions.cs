@@ -15,5 +15,13 @@ public static partial class ServicesExtensions
         services.AddSingleton<IRunIndex, EfRunIndex>();
         services.AddSingleton<RunQueue>();
         services.AddHostedService<RunExecutionService>();
+
+        // Pause/resume rendezvous for runs awaiting human free-text input (AB#438).
+        // Singleton through the interface: both the engine side (the run executor)
+        // and the resolve side (the inbox consumer hosted service) are singletons,
+        // so the parked-TCS table must outlive any request scope. Registered here
+        // (always-on) rather than behind InboxConsumer:Enabled so the engine seam
+        // exists regardless of whether the Telegram inbox is wired.
+        services.AddSingleton<IRunInputAwaiter, RunInputAwaiter>();
     }
 }
