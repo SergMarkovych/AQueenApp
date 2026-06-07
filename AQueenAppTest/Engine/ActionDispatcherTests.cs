@@ -201,6 +201,24 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task FilenameContainingDotDot_PassesTraversalGuard()
+        {
+            // ".." is part of the FILENAME here, not a traversal segment — it must NOT
+            // be rejected as bound-path-traversal (the old substring check wrongly did).
+            var dir = Path.Combine(_workingDir, "src");
+            Directory.CreateDirectory(dir);
+            await File.WriteAllTextAsync(Path.Combine(dir, "lib..v2.cs"), "ok").ConfigureAwait(false);
+
+            var contract = ContractFactory.IdeContract(_workingDir);
+            var action = new AgentAction(ActionKind.ReadFile, Json("""{"path":"src/lib..v2.cs"}"""));
+
+            // Guard passes -> handler reads the file. Pre-fix this threw bound-path-traversal.
+            var result = await _sut.DispatchAsync(action, contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(ActionResultStatus.Ok, result.Status);
+        }
+
+        [TestMethod]
         public async Task RootedPath_Rejected()
         {
             var contract = ContractFactory.IdeContract(_workingDir);
