@@ -3,6 +3,7 @@ using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ledger;
+using Comms.Dto;
 using Comms.Helper;
 using Comms.Models;
 using Microsoft.Extensions.Options;
@@ -114,6 +115,11 @@ namespace AQueen.Tests.Engine
                 }
                 return Task.FromResult(_answer);
             }
+
+            // These tests exercise AskAsync only; the inbox poll mirrors the real
+            // client's empty (204) result so the fake satisfies ICommsClient.
+            public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
+                => Task.FromResult(new InboxPollResult { Messages = [], NextCursor = after ?? string.Empty });
         }
     }
 }
