@@ -28,11 +28,13 @@ namespace AQueen.App.BackgroundTasks
     //   Goal     -> starts a run via the engine seam. SHIPPED.
     //   Control  -> stop | status. SHIPPED (status replies via NotifyAsync).
     //               pause | resume map to stop | status today (the engine has no
-    //               suspend seam yet — see Answer).
-    //   Answer   -> DEFERRED. Resuming a paused run needs an engine suspend/resume
-    //               seam that does not exist (RunExecutionService.cs threads only
-    //               the host stoppingToken; there is no per-run external token or
-    //               wait state). Logged as a follow-up rather than forced.
+    //               suspend seam yet).
+    //   Answer   -> SHIPPED (AB#438). Resolves the run parked on
+    //               IRunInputAwaiter.AwaitAnswerAsync. No-op when nothing is
+    //               awaiting that run key. The engine-side TRIGGER (a decision
+    //               point that calls AwaitAnswerAsync) is the remaining wiring —
+    //               see IRunInputAwaiter; today the only human-in-the-loop point is
+    //               the yes/no CommsApprovalGate, not a free-text question.
     //
     // stop semantics: the consumer owns a CancellationTokenSource per started run
     // and cancels it on a stop control. The current engine does not yet thread an
@@ -118,7 +120,7 @@ namespace AQueen.App.BackgroundTasks
                         await HandleControlAsync(scope.ServiceProvider, message, ct).ConfigureAwait(false);
                         break;
                     case InboundKind.Answer:
-                        HandleAnswer(message);
+                        HandleAnswer(scope.ServiceProvider, message);
                         break;
                     default:
                         logger.LogWarning("Unknown inbox message kind {Kind} for run {RunId}; ignoring.",
@@ -220,14 +222,24 @@ namespace AQueen.App.BackgroundTasks
             await NotifyOwnerAsync(services, $"Run {handle.AQueenRunId}: {status}.", Severity.Info, ct).ConfigureAwait(false);
         }
 
-        private void HandleAnswer(InboundMessage message)
+        private void HandleAnswer(IServiceProvider services, InboundMessage message)
         {
-            // DEFERRED: resume-on-answer needs an engine suspend/resume seam that
-            // does not exist yet. Record the follow-up rather than silently drop.
-            logger.LogInformation(
-                "Answer received for run key {RunKey} but resume-on-answer is not yet supported; "
-                + "treating as a deferred follow-up: {Text}",
-                message.RunId, Truncate(message.Text));
+            // AB#438: resume the run parked on IRunInputAwaiter.AwaitAnswerAsync for
+            // this run key. TryResolve is a no-op (false) when no run is awaiting —
+            // an /answer for a run that isn't paused, or one that already timed out.
+            var awaiter = services.GetRequiredService<IRunInputAwaiter>();
+            var resolved = awaiter.TryResolve(message.RunId, message.Text);
+
+            if (resolved)
+            {
+                logger.LogInformation("Answer resolved the await for run key {RunKey}.", message.RunId);
+            }
+            else
+            {
+                logger.LogInformation(
+                    "Answer for run key {RunKey} matched no awaiting run; ignoring: {Text}",
+                    message.RunId, Truncate(message.Text));
+            }
         }
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
