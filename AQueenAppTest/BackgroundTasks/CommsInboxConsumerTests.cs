@@ -1,0 +1,225 @@
+using System.Collections.Concurrent;
+using AQueen.App.BackgroundTasks;
+using AQueen.App.Business.Run;
+using AQueen.Dto;
+using AQueen.Messages;
+using AQueen.Types.Configurations;
+using Comms.Dto;
+using Comms.Helper;
+using Comms.Models;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.BackgroundTasks
+{
+    // AB#365: the Comms inbox consumer long-polls the owner->AQueen inbox and
+    // drives runs from Telegram messages. Real DI scope factory, no mocking
+    // frameworks: a hand-rolled fake ICommsClient feeds queued inbox results then
+    // empties, and a fake IInboxRunStarter records started goals + hands back a
+    // cancellable run handle so stop is observable.
+    [TestClass]
+    public class CommsInboxConsumerTests
+    {
+        [TestMethod]
+        public async Task GoalMessage_StartsRunThroughSeam()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", Goal("run-1", "make the tests pass")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, starter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — the goal text reached the engine seam.
+            Assert.AreEqual(1, starter.StartedGoals.Count);
+            Assert.AreEqual("make the tests pass", starter.StartedGoals[0]);
+        }
+
+        [TestMethod]
+        public async Task ControlStop_CancelsTheStartedRun()
+        {
+            // Retrieve — same run key for the goal and the stop control.
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", Goal("run-1", "do work")),
+                Poll(NextCursor: "c2", Control("run-1", "stop")),
+                Poll(NextCursor: "c2"));
+            var consumer = Build(comms, starter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — the token the starter received for run-1 was cancelled.
+            Assert.AreEqual(1, starter.IssuedTokens.Count);
+            Assert.IsTrue(starter.IssuedTokens[0].IsCancellationRequested,
+                "Control stop should cancel the run's token.");
+            // And the owner got a stop confirmation.
+            Assert.IsTrue(comms.Notifications.Exists(n => n.Text.Contains("stopped")),
+                "Owner should be notified the run stopped.");
+        }
+
+        [TestMethod]
+        public async Task CursorAdvances_AcrossPolls()
+        {
+            // Retrieve — three polls, each returning a distinct NextCursor.
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "cursor-A"),
+                Poll(NextCursor: "cursor-B"),
+                Poll(NextCursor: "cursor-C"));
+            var consumer = Build(comms, starter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — each poll fed the previous NextCursor back as `after`.
+            // Poll 1 starts at empty; polls 2..4 carry the prior NextCursor. The
+            // 4th poll (script exhausted) carries the last cursor then drains.
+            CollectionAssert.AreEqual(
+                new[] { string.Empty, "cursor-A", "cursor-B", "cursor-C" },
+                comms.SeenCursors);
+        }
+
+        [TestMethod]
+        public async Task ControlStatus_PostsStatusBackToOwner()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", Goal("run-1", "do work")),
+                Poll(NextCursor: "c2", Control("run-1", "status")),
+                Poll(NextCursor: "c2"));
+            var consumer = Build(comms, starter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — a status reply naming the started AQueen run id went out.
+            var startedRunId = starter.LastReturnedRunId;
+            Assert.IsTrue(comms.Notifications.Exists(n => n.Text.Contains(startedRunId)),
+                "Status should report the AQueen run id back to the owner.");
+        }
+
+        // Builds the consumer over a real ServiceScopeFactory so the per-message
+        // scope-resolve path (mirroring RunExecutionService) is exercised, not
+        // bypassed.
+        private static CommsInboxConsumer Build(ICommsClient comms, IInboxRunStarter starter)
+        {
+            var services = new ServiceCollection();
+            services.AddScoped(_ => comms);
+            services.AddScoped(_ => starter);
+            services.AddScoped<IRunFacade>(_ => new StubRunFacade());
+            var provider = services.BuildServiceProvider();
+
+            return new CommsInboxConsumer(
+                provider.GetRequiredService<IServiceScopeFactory>(),
+                Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
+                NullLogger<CommsInboxConsumer>.Instance);
+        }
+
+        // Cancels the loop as soon as the fake runs out of scripted polls, so
+        // PollLoopAsync returns deterministically without a timeout.
+        private static CancellationToken Stop(FakeCommsClient comms) => comms.DrainToken;
+
+        private static InboundMessage Goal(string runKey, string text)
+            => new() { RunId = runKey, Kind = InboundKind.Goal, Text = text, ReceivedAtUtc = DateTimeOffset.UtcNow };
+
+        private static InboundMessage Control(string runKey, string text)
+            => new() { RunId = runKey, Kind = InboundKind.Control, Text = text, ReceivedAtUtc = DateTimeOffset.UtcNow };
+
+        private static InboxPollResult Poll(string NextCursor, params InboundMessage[] messages)
+            => new() { Messages = messages, NextCursor = NextCursor };
+
+        // ICommsClient fake: serves scripted poll results in order, records the
+        // `after` cursor of every poll, captures Notify calls, and signals
+        // DrainToken once the script is exhausted so the consumer's loop exits.
+        private sealed class FakeCommsClient : ICommsClient
+        {
+            private readonly Queue<InboxPollResult> _scripted;
+            private readonly CancellationTokenSource _drain = new();
+
+            public FakeCommsClient(params InboxPollResult[] polls)
+                => _scripted = new Queue<InboxPollResult>(polls);
+
+            public List<string> SeenCursors { get; } = [];
+
+            public List<NotifyMessage> Notifications { get; } = [];
+
+            public CancellationToken DrainToken => _drain.Token;
+
+            public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
+            {
+                SeenCursors.Add(after);
+                if (_scripted.Count == 0)
+                {
+                    _drain.Cancel();
+                    return Task.FromResult(new InboxPollResult { Messages = [], NextCursor = after });
+                }
+
+                return Task.FromResult(_scripted.Dequeue());
+            }
+
+            public Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
+            {
+                Notifications.Add(msg);
+                return Task.CompletedTask;
+            }
+
+            public Task<Answer> AskAsync(ApprovalRequest request, CancellationToken ct)
+                => throw new NotSupportedException("Inbox consumer never asks for approval.");
+        }
+
+        // Records every goal start and the token it was handed, and returns a
+        // distinct AQueen run id so stop/status can be correlated.
+        private sealed class RecordingRunStarter : IInboxRunStarter
+        {
+            private int _counter;
+
+            public List<string> StartedGoals { get; } = [];
+
+            public List<CancellationToken> IssuedTokens { get; } = [];
+
+            public string LastReturnedRunId { get; private set; }
+
+            public Task<string> StartAsync(string goal, CancellationToken ct)
+            {
+                StartedGoals.Add(goal);
+                IssuedTokens.Add(ct);
+                LastReturnedRunId = $"AQUEEN-RUN-{++_counter}";
+                return Task.FromResult(LastReturnedRunId);
+            }
+        }
+
+        // Minimal IRunFacade: status lookups report Running so the status path has
+        // a concrete value to format. Only GetRunAsync is exercised here.
+        private sealed class StubRunFacade : IRunFacade
+        {
+            private readonly ConcurrentDictionary<string, RunStatus> _statuses = new();
+
+            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request)
+                => Task.FromResult(Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
+                {
+                    RunId = Guid.NewGuid().ToString(),
+                    Status = RunStatus.Pending,
+                }));
+
+            public Task<Result<RunMessage>> GetRunAsync(string runId)
+                => Task.FromResult(Result<RunMessage>.Ok(new RunMessage
+                {
+                    RunId = runId,
+                    Status = _statuses.GetValueOrDefault(runId, RunStatus.Running),
+                }));
+
+            public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync()
+                => Task.FromResult(Result<IReadOnlyList<RunMessage>>.Ok([]));
+
+            public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
+                => Task.FromResult(Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>.Ok([]));
+        }
+    }
+}

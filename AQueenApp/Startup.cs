@@ -58,6 +58,10 @@ namespace AQueenApp
 
             services.AddRunInfrastructure();
 
+            // Comms inbox consumer (AB#365). Additive + behind config — registers
+            // nothing unless InboxConsumer:Enabled is true.
+            services.AddInboxConsumer(Configuration);
+
             services.AddHealthChecks();
         }
 

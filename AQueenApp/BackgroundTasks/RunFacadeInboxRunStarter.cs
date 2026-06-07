@@ -1,0 +1,44 @@
+using AQueen.App.Business.Run;
+using AQueen.Dto;
+using AQueen.Types.Configurations;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace AQueen.App.BackgroundTasks
+{
+    // Default IInboxRunStarter: maps a Goal message to a RunRequestDto and
+    // delegates to IRunFacade.StartRunAsync (AB#365). The Telegram Goal supplies
+    // only Text; the working directory comes from InboxConsumerOptions. No new
+    // engine path — this reuses the same Register + enqueue surface as POST
+    // /api/runs, so every inbox-started run runs under the existing
+    // ExecutionContract (bounded, approval-gated, no shell).
+    public sealed class RunFacadeInboxRunStarter(
+        IRunFacade runFacade,
+        IOptions<InboxConsumerOptions> options,
+        ILogger<RunFacadeInboxRunStarter> logger) : IInboxRunStarter
+    {
+        private readonly InboxConsumerOptions _options = options.Value;
+
+        public async Task<string> StartAsync(string goal, CancellationToken ct)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(goal);
+
+            var result = await runFacade.StartRunAsync(new RunRequestDto
+            {
+                Goal = goal,
+                WorkingDir = _options.DefaultWorkingDir,
+            }).ConfigureAwait(false);
+
+            if (!result.IsSuccess)
+            {
+                logger.LogWarning(
+                    "Inbox Goal could not start a run: {Code} {Message}",
+                    result.Error.Code, result.Error.Message);
+                return null;
+            }
+
+            logger.LogInformation("Inbox Goal started run {RunId}.", result.Value.RunId);
+            return result.Value.RunId;
+        }
+    }
+}
