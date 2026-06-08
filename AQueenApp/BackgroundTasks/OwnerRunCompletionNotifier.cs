@@ -1,0 +1,87 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
+using AQueen.Types.Configurations;
+using Comms.Helper;
+using Comms.Models;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace AQueen.App.BackgroundTasks
+{
+    // Default IRunCompletionNotifier (AB#455). Singleton, mirroring IRunInputAwaiter:
+    // both ends of the rendezvous live in singletons that outlive any request scope —
+    // the inbox consumer (a hosted service) registers on start, RunExecutionService
+    // (a hosted service) reports on finish. The owner ChannelId comes from
+    // InboxConsumerOptions, the same source AskOwner routes through, so the result
+    // lands in the same Telegram channel as the ack and the questions.
+    //
+    // ICommsClient is scoped, so it is resolved lazily per-notify through the
+    // injected scope factory (the RunInputAwaiter.SendQuestionAsync pattern), never
+    // captured as a captive scoped dependency.
+    public sealed class OwnerRunCompletionNotifier(
+        IServiceScopeFactory scopeFactory,
+        IOptions<InboxConsumerOptions> options,
+        ILogger<OwnerRunCompletionNotifier> logger) : IRunCompletionNotifier
+    {
+        private readonly InboxConsumerOptions _options = options.Value;
+
+        // Owner-originated run ids -> the goal text, so the result message can echo
+        // a short slice of what the owner asked for. ConcurrentDictionary: the
+        // consumer poll loop and the executor touch it concurrently.
+        private readonly ConcurrentDictionary<string, string> _ownerRuns = new(StringComparer.Ordinal);
+
+        public void Register(string aqueenRunId, string goal)
+        {
+            if (string.IsNullOrWhiteSpace(aqueenRunId))
+            {
+                return;
+            }
+
+            _ownerRuns[aqueenRunId] = goal ?? string.Empty;
+        }
+
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A completion notify that fails to reach the owner must not "
+                + "crash the run executor's drain loop; the failure is logged.")]
+        public async Task NotifyCompletedAsync(string aqueenRunId, string status, string verdict, CancellationToken ct)
+        {
+            // Remove on report so a run is announced once. A run not in the map is an
+            // HTTP-started run (never registered): no owner to notify, no-op.
+            if (string.IsNullOrWhiteSpace(aqueenRunId) || !_ownerRuns.TryRemove(aqueenRunId, out _))
+            {
+                return;
+            }
+
+            var text = string.IsNullOrWhiteSpace(verdict)
+                ? $"Run {ShortId(aqueenRunId)} finished: {status}"
+                : $"Run {ShortId(aqueenRunId)} finished: {status} - {Truncate(verdict)}";
+
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
+                await comms.NotifyAsync(
+                    new NotifyMessage { Text = text, ChannelId = _options.ChannelId, Severity = Severity.Info },
+                    ct).ConfigureAwait(false);
+                logger.LogInformation("Reported run {RunId} completion to owner: {Status}.", aqueenRunId, status);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to report run {RunId} completion to owner.", aqueenRunId);
+            }
+        }
+
+        // First 8 chars are enough to identify a run in a chat message; the full
+        // Ulid is noise on a phone.
+        private static string ShortId(string runId)
+            => string.IsNullOrEmpty(runId) || runId.Length <= 8 ? runId : runId[..8];
+
+        private static string Truncate(string text)
+            => string.IsNullOrEmpty(text) || text.Length <= 160 ? text : text[..160] + "...";
+    }
+}

@@ -166,6 +166,16 @@ namespace AQueen.App.BackgroundTasks
             _runs[message.RunId] = handle;
             logger.LogInformation("Started AQueen run {AQueenRunId} for inbox run key {RunKey}.",
                 aqueenRunId, message.RunId);
+
+            // AB#455: register the run for owner-feedback so RunExecutionService
+            // reports its terminal outcome back, and ACK now so a goal that never
+            // triggers an AskOwner question doesn't leave the owner in silence.
+            services.GetRequiredService<IRunCompletionNotifier>().Register(aqueenRunId, message.Text);
+            await NotifyOwnerAsync(
+                    services,
+                    $"Started run {ShortId(aqueenRunId)} on: {TruncateGoal(message.Text)}",
+                    Severity.Info, ct)
+                .ConfigureAwait(false);
         }
 
         private async Task HandleControlAsync(IServiceProvider services, InboundMessage message, CancellationToken ct)
@@ -219,7 +229,11 @@ namespace AQueen.App.BackgroundTasks
             var runFacade = services.GetRequiredService<IRunFacade>();
             var lookup = await runFacade.GetRunAsync(handle.AQueenRunId).ConfigureAwait(false);
             var status = lookup.IsSuccess ? lookup.Value.Status.ToString() : "Unknown";
-            await NotifyOwnerAsync(services, $"Run {handle.AQueenRunId}: {status}.", Severity.Info, ct).ConfigureAwait(false);
+            var goal = lookup.IsSuccess && !string.IsNullOrWhiteSpace(lookup.Value.Goal)
+                ? $" on: {TruncateGoal(lookup.Value.Goal)}"
+                : string.Empty;
+            await NotifyOwnerAsync(services, $"Run {handle.AQueenRunId}: {status}{goal}.", Severity.Info, ct)
+                .ConfigureAwait(false);
         }
 
         private void HandleAnswer(IServiceProvider services, InboundMessage message)
@@ -289,6 +303,15 @@ namespace AQueen.App.BackgroundTasks
 
         private static string Truncate(string text)
             => string.IsNullOrEmpty(text) || text.Length <= 120 ? text : text[..120] + "...";
+
+        // The ack echoes a short slice of the goal so the owner sees what AQueen
+        // picked up; ~80 chars keeps the Telegram line readable on a phone.
+        private static string TruncateGoal(string text)
+            => string.IsNullOrEmpty(text) || text.Length <= 80 ? text : text[..80] + "...";
+
+        // First 8 chars identify a run in a chat message; the full Ulid is noise.
+        private static string ShortId(string runId)
+            => string.IsNullOrEmpty(runId) || runId.Length <= 8 ? runId : runId[..8];
 
         // Consumer-side state for one inbox-driven run.
         private sealed record RunHandle(string AQueenRunId, CancellationTokenSource Cancellation);

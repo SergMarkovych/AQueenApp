@@ -1,0 +1,28 @@
+namespace AQueen.App.BackgroundTasks
+{
+    // Owner-feedback seam for inbox-originated runs (AB#455). The inbox consumer
+    // starts a run fire-and-forget: it enqueues the goal and returns, so the run's
+    // terminal outcome is produced later by RunExecutionService off the request
+    // thread. That executor has no notion of "this run came from the owner", so
+    // without a seam the owner hears nothing when a run finishes.
+    //
+    // The consumer REGISTERS each owner-originated AQueen run id (plus the goal)
+    // here on start; the executor calls NotifyCompletedAsync at the terminal seam
+    // for EVERY run. Only registered (owner-originated) runs produce a NotifyAsync
+    // to the owner — HTTP-started runs are never registered, so their behavior is
+    // unchanged. The notify reuses the exact ICommsClient.NotifyAsync + configured
+    // ChannelId mechanism AskOwner uses (RunInputAwaiter.SendQuestionAsync), so the
+    // result reaches the same Telegram channel.
+    public interface IRunCompletionNotifier
+    {
+        // Records that an owner-originated run started, so its later completion is
+        // reported back to the owner. Idempotent on run id (last write wins).
+        void Register(string aqueenRunId, string goal);
+
+        // Called by the executor when a run reaches a terminal state. No-ops unless
+        // the run was registered as owner-originated. `status` is the terminal run
+        // status (e.g. Succeeded / Failed / Stopped); `verdict` is an optional short
+        // critic/error note appended to the message when present.
+        Task NotifyCompletedAsync(string aqueenRunId, string status, string verdict, CancellationToken ct);
+    }
+}

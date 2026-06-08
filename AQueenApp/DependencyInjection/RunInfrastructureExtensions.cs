@@ -23,5 +23,13 @@ public static partial class ServicesExtensions
         // (always-on) rather than behind InboxConsumer:Enabled so the engine seam
         // exists regardless of whether the Telegram inbox is wired.
         services.AddSingleton<IRunInputAwaiter, RunInputAwaiter>();
+
+        // Owner-feedback seam for inbox-originated runs (AB#455). Singleton for the
+        // same reason as IRunInputAwaiter: the inbox consumer registers owner runs on
+        // start and RunExecutionService reports their completion — both hosted-service
+        // singletons that must share one registry. Always-on (not behind
+        // InboxConsumer:Enabled) so the executor's completion call has something to
+        // resolve regardless of the inbox flag; it no-ops for unregistered (HTTP) runs.
+        services.AddSingleton<IRunCompletionNotifier, OwnerRunCompletionNotifier>();
     }
 }
