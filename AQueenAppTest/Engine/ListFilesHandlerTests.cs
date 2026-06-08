@@ -35,6 +35,7 @@ namespace AQueen.Tests.Engine
         public void Cleanup()
         {
             try { Directory.Delete(_workingDir, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(_workingDir + "-evil", recursive: true); } catch (IOException) { }
         }
 
         [TestMethod]
@@ -117,6 +118,26 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(result.Ok);
             Assert.IsNotNull(result.Error);
             StringAssert.Contains(result.Error, "directory not found");
+        }
+
+        [TestMethod]
+        public async Task SiblingPrefixPath_RejectedAsEscape()
+        {
+            // Defense-in-depth: the handler's own guard must reject a path resolving to a
+            // SIBLING dir that shares a name-prefix ("...-evil"), independent of the
+            // dispatcher's '..' guard. Pre-fix StartsWith(root) wrongly let this through.
+            var evil = _workingDir + "-evil";
+            Directory.CreateDirectory(evil);
+
+            var handler = new ListFilesHandler();
+            var contract = ContractFactory.IdeContract(_workingDir);
+
+            var siblingName = Path.GetFileName(_workingDir) + "-evil";
+            var input = JsonSerializer.SerializeToElement(new JsonObject { ["path"] = $"../{siblingName}" });
+            var result = await handler.ExecuteAsync(input, contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Ok, "a path escaping workingDir to a sibling-prefix dir must be rejected");
+            StringAssert.Contains(result.Error, "escaped");
         }
 
         private static JsonElement EmptyInput() => JsonDocument.Parse("{}").RootElement;
