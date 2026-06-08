@@ -33,7 +33,13 @@ public sealed class EditFileHandler : IActionHandler
 
         var fullPath = Path.GetFullPath(Path.Combine(contract.Environment.WorkingDir, path));
         var rootFull = Path.GetFullPath(contract.Environment.WorkingDir);
-        if (!fullPath.StartsWith(rootFull, StringComparison.Ordinal))
+        // Anchor the containment check on a trailing separator so a sibling dir that
+        // merely shares a name-prefix ("...\proj-evil" vs "...\proj") is NOT treated as
+        // inside. Both paths come from GetFullPath, so the casing/prefix is consistent.
+        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
+            ? rootFull
+            : rootFull + Path.DirectorySeparatorChar;
+        if (!fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
         {
             return new HandlerResult(
                 Ok: false,

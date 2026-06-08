@@ -102,7 +102,14 @@ public sealed class ActionDispatcher : IActionDispatcher
                     {
                         throw new ContractViolationException("bound-path", "action input 'path' is empty.");
                     }
-                    if (path.Contains("..", StringComparison.Ordinal))
+                    // Reject only an actual ".." path SEGMENT (traversal), not the
+                    // two characters anywhere — otherwise a legitimate filename like
+                    // "src/lib..v2.cs" is wrongly blocked. Normalize separators first.
+                    var normForTraversal = path.Replace('\\', '/');
+                    if (normForTraversal == ".."
+                        || normForTraversal.StartsWith("../", StringComparison.Ordinal)
+                        || normForTraversal.EndsWith("/..", StringComparison.Ordinal)
+                        || normForTraversal.Contains("/../", StringComparison.Ordinal))
                     {
                         throw new ContractViolationException(
                             "bound-path-traversal",
