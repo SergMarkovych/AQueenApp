@@ -48,6 +48,16 @@ namespace AQueen.App.BackgroundTasks
                     .ConfigureAwait(false);
                 runIndex.Complete(runId, outcome);
                 logger.LogInformation("Run {RunId} finished: {Result}", runId, outcome.Result);
+
+                // AB#455: report the terminal outcome back to the owner for
+                // inbox-originated runs (no-op for HTTP runs). Verdict = the critic's
+                // short note when present, so the owner gets the "why" not just the
+                // status. Same scope's ICommsClient + configured ChannelId as AskOwner.
+                var notifier = scope.ServiceProvider.GetRequiredService<IRunCompletionNotifier>();
+                await notifier
+                    .NotifyCompletedAsync(runId, runIndex.Get(runId)?.Status.ToString() ?? outcome.Result.ToString(),
+                        outcome.CriticNotes, ct)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -58,6 +68,35 @@ namespace AQueen.App.BackgroundTasks
             {
                 logger.LogError(ex, "Run {RunId} threw during execution.", runId);
                 runIndex.Fail(runId, ex.Message);
+
+                // AB#455: a run that threw before producing an Outcome still owes the
+                // owner a result. Report Failed + the exception message (no-op for
+                // non-inbox runs).
+                await NotifyOwnerOfFailureAsync(runId, ex.Message, ct).ConfigureAwait(false);
+            }
+        }
+
+        // The execution scope is disposed once the catch runs, so the failure-path
+        // notify takes its own scope to resolve the (singleton) notifier and its
+        // scoped ICommsClient.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A failure-path notify that itself fails must not mask the "
+                + "original run failure; it is logged and swallowed.")]
+        private async Task NotifyOwnerOfFailureAsync(string runId, string error, CancellationToken ct)
+        {
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var notifier = scope.ServiceProvider.GetRequiredService<IRunCompletionNotifier>();
+                await notifier.NotifyCompletedAsync(runId, "Failed", error, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to report run {RunId} failure to owner.", runId);
             }
         }
     }

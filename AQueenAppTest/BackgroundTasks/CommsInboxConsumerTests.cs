@@ -149,19 +149,67 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("use the staging env", awaiter.SingleResolved[0]);
         }
 
+        // AB#455: a goal-start ACKs the owner that the run began, carrying a slice
+        // of the goal text — so a goal that never triggers an AskOwner question no
+        // longer leaves the owner in silence.
+        [TestMethod]
+        public async Task GoalMessage_AcksOwner_WithGoalText()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", Goal("run-1", "make the failing build green")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, starter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — an ack went to the owner naming the goal it started on.
+            var ack = comms.Notifications.Find(n => n.Text.Contains("Started run"));
+            Assert.IsNotNull(ack, "Owner should be acked that the run started.");
+            Assert.IsTrue(ack.Text.Contains("make the failing build green"),
+                "The ack should carry the goal text.");
+            Assert.AreEqual("owner", ack.ChannelId, "The ack must route to the configured owner channel.");
+        }
+
+        // AB#455: every owner-originated goal-start registers its AQueen run id with
+        // the completion notifier so RunExecutionService reports the result later.
+        [TestMethod]
+        public async Task GoalMessage_RegistersRunForCompletionNotice()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var notifier = new RecordingRunCompletionNotifier();
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", Goal("run-1", "ship the feature")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, starter, notifier: notifier);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — the started AQueen run id + goal were registered for follow-up.
+            Assert.AreEqual(1, notifier.Registered.Count);
+            Assert.AreEqual(starter.LastReturnedRunId, notifier.Registered[0].RunId);
+            Assert.AreEqual("ship the feature", notifier.Registered[0].Goal);
+        }
+
         // Builds the consumer over a real ServiceScopeFactory so the per-message
         // scope-resolve path (mirroring RunExecutionService) is exercised, not
         // bypassed.
         private static CommsInboxConsumer Build(
             ICommsClient comms,
             IInboxRunStarter starter,
-            IRunInputAwaiter awaiter = null)
+            IRunInputAwaiter awaiter = null,
+            IRunCompletionNotifier notifier = null)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
             services.AddScoped(_ => starter);
             services.AddScoped<IRunFacade>(_ => new StubRunFacade());
-            services.AddSingleton(awaiter ?? new RecordingInputAwaiter());
+            services.AddSingleton<IRunInputAwaiter>(awaiter ?? new RecordingInputAwaiter());
+            services.AddSingleton(notifier ?? new RecordingRunCompletionNotifier());
             var provider = services.BuildServiceProvider();
 
             return new CommsInboxConsumer(
@@ -273,6 +321,23 @@ namespace AQueen.Tests.BackgroundTasks
             {
                 SingleResolved.Add(answer);
                 return true;
+            }
+        }
+
+        // Records every Register so the goal-start -> completion-notice wiring is
+        // observable, and every NotifyCompleted so the result content can be asserted.
+        private sealed class RecordingRunCompletionNotifier : IRunCompletionNotifier
+        {
+            public List<(string RunId, string Goal)> Registered { get; } = [];
+
+            public List<(string RunId, string Status, string Verdict)> Completed { get; } = [];
+
+            public void Register(string aqueenRunId, string goal) => Registered.Add((aqueenRunId, goal));
+
+            public Task NotifyCompletedAsync(string aqueenRunId, string status, string verdict, CancellationToken ct)
+            {
+                Completed.Add((aqueenRunId, status, verdict));
+                return Task.CompletedTask;
             }
         }
 
