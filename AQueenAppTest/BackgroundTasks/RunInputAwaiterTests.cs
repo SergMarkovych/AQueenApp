@@ -2,6 +2,7 @@ using AQueen.App.BackgroundTasks;
 using AQueen.Types.Configurations;
 using Comms.Dto;
 using Comms.Helper;
+using Comms.Messages;
 using Comms.Models;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -140,9 +141,50 @@ namespace AQueen.Tests.BackgroundTasks
             await Task.WhenAll(awaitingA, awaitingB).ConfigureAwait(false);
         }
 
+        // AB#453: when the run has a forum topic, the question is threaded into it so
+        // the owner's reply carries that thread id back.
+        [TestMethod]
+        public async Task AwaitAnswerAsync_WithTopic_ThreadsQuestionIntoTheTopic()
+        {
+            // Retrieve — a run with a known topic thread.
+            var comms = new FakeCommsClient();
+            var topicMap = new RunTopicMap();
+            topicMap.Set("run-topic", 4242);
+            var awaiter = Build(comms, topicMap);
+
+            // Capture
+            var awaiting = awaiter.AwaitAnswerAsync("run-topic", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            await WaitUntilAsync(() => comms.Notifications.Count == 1).ConfigureAwait(false);
+            awaiter.TryResolve("run-topic", "staging");
+            await awaiting.ConfigureAwait(false);
+
+            // Assert — the question went out threaded into the run's topic.
+            Assert.AreEqual(4242, comms.Notifications[0].MessageThreadId,
+                "The question must be threaded into the run's forum topic.");
+        }
+
+        // AB#453: a run with no topic threads to null (the group root) — harmless.
+        [TestMethod]
+        public async Task AwaitAnswerAsync_NoTopic_SendsWithNullThreadId()
+        {
+            // Retrieve — no topic registered for this run.
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+
+            // Capture
+            var awaiting = awaiter.AwaitAnswerAsync("run-no-topic", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            await WaitUntilAsync(() => comms.Notifications.Count == 1).ConfigureAwait(false);
+            awaiter.TryResolve("run-no-topic", "staging");
+            await awaiting.ConfigureAwait(false);
+
+            // Assert — no thread id, so it routes to the group root.
+            Assert.IsNull(comms.Notifications[0].MessageThreadId,
+                "With no topic the question must carry a null thread id.");
+        }
+
         // Real ServiceScopeFactory so the awaiter's per-send scope-resolve of the
         // scoped ICommsClient is exercised, not bypassed.
-        private static IRunInputAwaiter Build(ICommsClient comms)
+        private static IRunInputAwaiter Build(ICommsClient comms, IRunTopicMap topicMap = null)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
@@ -151,6 +193,7 @@ namespace AQueen.Tests.BackgroundTasks
             return new RunInputAwaiter(
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 TimeProvider.System,
+                topicMap ?? new RunTopicMap(),
                 Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
                 NullLogger<RunInputAwaiter>.Instance);
         }
@@ -185,6 +228,12 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
                 => throw new NotSupportedException("The awaiter never polls the inbox.");
+
+            public Task<Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
+                => throw new NotSupportedException("The awaiter never creates topics.");
+
+            public Task<Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => throw new NotSupportedException("The awaiter never closes topics.");
         }
     }
 }

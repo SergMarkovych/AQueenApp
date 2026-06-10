@@ -21,6 +21,7 @@ namespace AQueen.App.BackgroundTasks
     // captured as a captive scoped dependency.
     public sealed class OwnerRunCompletionNotifier(
         IServiceScopeFactory scopeFactory,
+        IRunTopicMap topicMap,
         IOptions<InboxConsumerOptions> options,
         ILogger<OwnerRunCompletionNotifier> logger) : IRunCompletionNotifier
     {
@@ -65,6 +66,11 @@ namespace AQueen.App.BackgroundTasks
                     new NotifyMessage { Text = text, ChannelId = _options.ChannelId, Severity = Severity.Info },
                     ct).ConfigureAwait(false);
                 logger.LogInformation("Reported run {RunId} completion to owner: {Status}.", aqueenRunId, status);
+
+                // AB#453: the run is over — close its forum topic (best-effort) and drop
+                // the correlation. Done after the result notify so the owner still gets
+                // the outcome even if the close fails.
+                await CloseRunTopicAsync(comms, aqueenRunId, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -73,6 +79,39 @@ namespace AQueen.App.BackgroundTasks
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "Failed to report run {RunId} completion to owner.", aqueenRunId);
+            }
+        }
+
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A topic-close failure is cosmetic (the topic lingers open); it "
+                + "must not crash the drain loop. The mapping is dropped regardless.")]
+        private async Task CloseRunTopicAsync(ICommsClient comms, string aqueenRunId, CancellationToken ct)
+        {
+            var threadId = topicMap.GetThreadId(aqueenRunId);
+            try
+            {
+                if (threadId is int tid)
+                {
+                    var result = await comms.CloseTopicAsync(tid, ct).ConfigureAwait(false);
+                    if (!result.IsSuccess)
+                    {
+                        logger.LogWarning(
+                            "Could not close Telegram topic {ThreadId} for run {RunId} ({Code} {Message}).",
+                            tid, aqueenRunId, result.Error?.Code, result.Error?.Message);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Closing Telegram topic for run {RunId} threw; dropping the mapping anyway.", aqueenRunId);
+            }
+            finally
+            {
+                topicMap.Remove(aqueenRunId);
             }
         }
 

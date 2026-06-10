@@ -58,6 +58,12 @@ namespace AQueen.Tests.Engine
             // engine-only container doesn't compose.
             services.AddSingleton<IRunInputAwaiter, RunInputAwaiter>();
 
+            // AB#453: RunInputAwaiter now also depends on IRunTopicMap (per-run topic
+            // correlation for tier-1 answer routing). Register it here too — the same
+            // singleton AddRunInfrastructure adds — so this minimal engine-only graph
+            // still validates.
+            services.AddSingleton<IRunTopicMap, RunTopicMap>();
+
             // ValidateOnBuild walks every registration — this is the exact point
             // the ambiguous-constructor error throws if IExecutionAnt is reverted
             // to AddScoped<IExecutionAnt, IdeAnt>(). ValidateScopes mirrors the

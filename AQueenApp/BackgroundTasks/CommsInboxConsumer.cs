@@ -167,6 +167,14 @@ namespace AQueen.App.BackgroundTasks
             logger.LogInformation("Started AQueen run {AQueenRunId} for inbox run key {RunKey}.",
                 aqueenRunId, message.RunId);
 
+            // AB#453: create a per-run Telegram forum topic so a concurrent /answer can
+            // be routed to THIS run by its thread id (TryResolveSingle can't when 2+
+            // runs are awaiting). Keyed by the AQueen run id — the same id the awaiter's
+            // _pending uses (IdeAnt parks on contract.RunId.ToString()) so the inbound
+            // thread->run->awaiter chain lines up. Best-effort: a topic-create failure
+            // logs and continues — the run still works via the single-awaiter fallback.
+            await CreateRunTopicAsync(services, aqueenRunId, message.Text, ct).ConfigureAwait(false);
+
             // AB#455: register the run for owner-feedback so RunExecutionService
             // reports its terminal outcome back, and ACK now so a goal that never
             // triggers an AskOwner question doesn't leave the owner in silence.
@@ -176,6 +184,40 @@ namespace AQueen.App.BackgroundTasks
                     $"Started run {ShortId(aqueenRunId)} on: {TruncateGoal(message.Text)}",
                     Severity.Info, ct)
                 .ConfigureAwait(false);
+        }
+
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A topic-create failure must not break the run: it degrades to "
+                + "the single-awaiter fallback. The failure is logged and the run continues.")]
+        private async Task CreateRunTopicAsync(IServiceProvider services, string aqueenRunId, string goal, CancellationToken ct)
+        {
+            try
+            {
+                var comms = services.GetRequiredService<ICommsClient>();
+                var topicMap = services.GetRequiredService<IRunTopicMap>();
+                var result = await comms.CreateTopicAsync(aqueenRunId, TopicName(aqueenRunId, goal), ct).ConfigureAwait(false);
+
+                if (result.IsSuccess)
+                {
+                    topicMap.Set(aqueenRunId, result.Value);
+                    logger.LogInformation("Created Telegram topic {ThreadId} for run {RunId}.", result.Value, aqueenRunId);
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "Could not create a Telegram topic for run {RunId} ({Code} {Message}); "
+                        + "answers will fall back to single-awaiter routing.",
+                        aqueenRunId, result.Error?.Code, result.Error?.Message);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Topic creation threw for run {RunId}; continuing without a topic.", aqueenRunId);
+            }
         }
 
         private async Task HandleControlAsync(IServiceProvider services, InboundMessage message, CancellationToken ct)
@@ -238,32 +280,45 @@ namespace AQueen.App.BackgroundTasks
 
         private void HandleAnswer(IServiceProvider services, InboundMessage message)
         {
-            // AB#438: resume the run parked on IRunInputAwaiter.AwaitAnswerAsync for
-            // this run key. TryResolve is a no-op (false) when no run is awaiting —
-            // an /answer for a run that isn't paused, or one that already timed out.
+            // AB#453: resume the run parked on IRunInputAwaiter.AwaitAnswerAsync via a
+            // three-tier resolve, most-specific first.
             var awaiter = services.GetRequiredService<IRunInputAwaiter>();
+            var topicMap = services.GetRequiredService<IRunTopicMap>();
 
-            if (awaiter.TryResolve(message.RunId, message.Text))
+            // Tier 1 (topic): the /answer arrived inside a run's forum topic, so its
+            // thread id pins the exact run even when several runs are awaiting input.
+            // This is the keystone that fixes multi-run routing.
+            if (message.MessageThreadId is int threadId
+                && topicMap.GetRunId(threadId) is string mappedRunId
+                && awaiter.TryResolve(mappedRunId, message.Text))
             {
-                logger.LogInformation("Answer resolved the await for run key {RunKey} via RunId match.", message.RunId);
+                logger.LogInformation(
+                    "Answer for run key {RunKey} resolved run {MappedRunId} via topic thread {ThreadId} (tier 1).",
+                    message.RunId, mappedRunId, threadId);
                 return;
             }
 
-            // AB#451: AskOwner sends its question one-way via NotifyAsync, not into a
-            // per-run Telegram thread, so the inbound /answer often carries no thread
-            // id and its RunId won't match the awaiting run's key. Fall back to the
-            // solo case: if exactly one run is awaiting input, that's unambiguously
-            // the one this answer is for. Zero or multiple awaiting -> no-op.
+            // Tier 2 (direct): the inbound RunId itself matches an awaiting run's key
+            // (back-compat / non-topic correlation).
+            if (awaiter.TryResolve(message.RunId, message.Text))
+            {
+                logger.LogInformation("Answer resolved the await for run key {RunKey} via RunId match (tier 2).", message.RunId);
+                return;
+            }
+
+            // Tier 3 (fallback): AB#451 single-awaiter case — when the answer can't be
+            // correlated by topic or RunId, resolve the lone awaiting run if (and only
+            // if) exactly one is awaiting. Zero or multiple awaiting -> no-op.
             if (awaiter.TryResolveSingle(message.Text))
             {
                 logger.LogInformation(
-                    "Answer for run key {RunKey} resolved the lone awaiting run via single-awaiter fallback.",
+                    "Answer for run key {RunKey} resolved the lone awaiting run via single-awaiter fallback (tier 3).",
                     message.RunId);
                 return;
             }
 
             logger.LogWarning(
-                "Answer for run key {RunKey} matched no awaiting run (no RunId match, not exactly one awaiter); ignoring: {Text}",
+                "Answer for run key {RunKey} matched no awaiting run (no topic, no RunId match, not exactly one awaiter); ignoring: {Text}",
                 message.RunId, Truncate(message.Text));
         }
 
@@ -312,6 +367,14 @@ namespace AQueen.App.BackgroundTasks
         // First 8 chars identify a run in a chat message; the full Ulid is noise.
         private static string ShortId(string runId)
             => string.IsNullOrEmpty(runId) || runId.Length <= 8 ? runId : runId[..8];
+
+        // Telegram forum topic name: short run id + a goal slice so the owner can tell
+        // concurrent runs apart in the topic list.
+        private static string TopicName(string aqueenRunId, string goal)
+        {
+            var label = ShortId(aqueenRunId);
+            return string.IsNullOrWhiteSpace(goal) ? $"Run {label}" : $"Run {label}: {TruncateGoal(goal)}";
+        }
 
         // Consumer-side state for one inbox-driven run.
         private sealed record RunHandle(string AQueenRunId, CancellationTokenSource Cancellation);

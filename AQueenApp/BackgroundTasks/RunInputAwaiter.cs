@@ -21,6 +21,7 @@ namespace AQueen.App.BackgroundTasks
     public sealed class RunInputAwaiter(
         IServiceScopeFactory scopeFactory,
         TimeProvider timeProvider,
+        IRunTopicMap topicMap,
         IOptions<InboxConsumerOptions> options,
         ILogger<RunInputAwaiter> logger) : IRunInputAwaiter
     {
@@ -123,8 +124,17 @@ namespace AQueen.App.BackgroundTasks
         {
             using var scope = scopeFactory.CreateScope();
             var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
+            // AB#453: thread the question into the run's forum topic when it has one, so
+            // the owner's reply comes back carrying that thread id and tier-1 routing can
+            // pin it to this run. Null (no topic) routes to the group root — harmless.
             await comms.NotifyAsync(
-                new NotifyMessage { Text = question, ChannelId = _options.ChannelId, Severity = Severity.Info },
+                new NotifyMessage
+                {
+                    Text = question,
+                    ChannelId = _options.ChannelId,
+                    Severity = Severity.Info,
+                    MessageThreadId = topicMap.GetThreadId(runId),
+                },
                 ct).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} paused awaiting a human answer; question sent to owner.", runId);
         }
