@@ -42,10 +42,15 @@ public sealed class ListFilesHandler : IActionHandler
 
         var rootFull = Path.GetFullPath(contract.Environment.WorkingDir);
         var fullPath = Path.GetFullPath(Path.Combine(rootFull, relPath));
+        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
+            ? rootFull
+            : rootFull + Path.DirectorySeparatorChar;
 
         // Bounds already checked path is under the allowed glob; double-check
-        // it didn't escape the working dir via `..` etc.
-        if (!fullPath.StartsWith(rootFull, StringComparison.Ordinal))
+        // it didn't escape the working dir via `..` etc. The root dir itself is a
+        // valid listing target, so equality counts as contained.
+        if (!string.Equals(fullPath, rootFull, StringComparison.Ordinal)
+            && !fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
         {
             return Task.FromResult(new HandlerResult(
                 Ok: false,

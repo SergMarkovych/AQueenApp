@@ -23,7 +23,10 @@ public sealed class ReadFileHandler : IActionHandler
 
         var fullPath = Path.GetFullPath(Path.Combine(contract.Environment.WorkingDir, path));
         var rootFull = Path.GetFullPath(contract.Environment.WorkingDir);
-        if (!fullPath.StartsWith(rootFull, StringComparison.Ordinal))
+        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
+            ? rootFull
+            : rootFull + Path.DirectorySeparatorChar;
+        if (!fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
         {
             return new HandlerResult(
                 Ok: false,
