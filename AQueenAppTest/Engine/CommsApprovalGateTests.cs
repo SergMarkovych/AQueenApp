@@ -4,6 +4,7 @@ using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ledger;
 using Comms.Helper;
+using Comms.Messages;
 using Comms.Models;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -117,6 +118,12 @@ namespace AQueen.Tests.Engine
 
             public Task<Comms.Dto.InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
                 => Task.FromResult(new Comms.Dto.InboxPollResult { Messages = [], NextCursor = after });
+
+            public Task<Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
+                => throw new NotSupportedException("The approval gate never creates topics.");
+
+            public Task<Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => throw new NotSupportedException("The approval gate never closes topics.");
         }
     }
 }

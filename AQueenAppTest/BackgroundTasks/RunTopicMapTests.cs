@@ -1,0 +1,91 @@
+using AQueen.App.BackgroundTasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.BackgroundTasks
+{
+    // AB#453: the in-memory, bidirectional run<->topic correlation backing tier-1
+    // answer routing. Pure synchronous memory ops — no DI, no async.
+    [TestClass]
+    public class RunTopicMapTests
+    {
+        [TestMethod]
+        public void Set_ThenGet_RoundTripsBothDirections()
+        {
+            // Retrieve
+            var map = new RunTopicMap();
+
+            // Capture
+            map.Set("run-1", 42);
+
+            // Assert — forward and reverse both resolve.
+            Assert.AreEqual(42, map.GetThreadId("run-1"));
+            Assert.AreEqual("run-1", map.GetRunId(42));
+        }
+
+        [TestMethod]
+        public void GetThreadId_UnknownRun_ReturnsNull()
+        {
+            // Retrieve
+            var map = new RunTopicMap();
+
+            // Capture + Assert
+            Assert.IsNull(map.GetThreadId("never-set"));
+        }
+
+        [TestMethod]
+        public void GetRunId_UnknownThread_ReturnsNull()
+        {
+            // Retrieve
+            var map = new RunTopicMap();
+
+            // Capture + Assert
+            Assert.IsNull(map.GetRunId(999));
+        }
+
+        [TestMethod]
+        public void Remove_ClearsBothDirections()
+        {
+            // Retrieve
+            var map = new RunTopicMap();
+            map.Set("run-1", 42);
+
+            // Capture
+            map.Remove("run-1");
+
+            // Assert — neither direction resolves after removal.
+            Assert.IsNull(map.GetThreadId("run-1"), "Forward direction must be cleared.");
+            Assert.IsNull(map.GetRunId(42), "Reverse direction must be cleared.");
+        }
+
+        [TestMethod]
+        public void Remove_UnknownRun_IsNoOp()
+        {
+            // Retrieve
+            var map = new RunTopicMap();
+            map.Set("run-keep", 7);
+
+            // Capture — removing an absent run must not disturb existing entries.
+            map.Remove("run-absent");
+
+            // Assert
+            Assert.AreEqual(7, map.GetThreadId("run-keep"));
+            Assert.AreEqual("run-keep", map.GetRunId(7));
+        }
+
+        [TestMethod]
+        public void Set_OverwriteRunWithNewThread_RepointsForwardAndReverse()
+        {
+            // Retrieve — a run that re-registers under a different thread id.
+            var map = new RunTopicMap();
+            map.Set("run-1", 10);
+
+            // Capture
+            map.Set("run-1", 20);
+
+            // Assert — the run now resolves to the new thread, and the new reverse entry
+            // resolves back to the run.
+            Assert.AreEqual(20, map.GetThreadId("run-1"));
+            Assert.AreEqual("run-1", map.GetRunId(20));
+        }
+    }
+}

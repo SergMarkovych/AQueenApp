@@ -2,6 +2,7 @@ using AQueen.App.BackgroundTasks;
 using AQueen.Types.Configurations;
 using Comms.Dto;
 using Comms.Helper;
+using Comms.Messages;
 using Comms.Models;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -92,7 +93,30 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(1, comms.Notifications.Count, "A run should be announced exactly once.");
         }
 
-        private static OwnerRunCompletionNotifier Build(ICommsClient comms)
+        // AB#453: when a run with a forum topic completes, the notifier closes that
+        // topic and drops the correlation so a later /answer can't be misrouted to it.
+        [TestMethod]
+        public async Task RegisteredRun_WithTopic_OnComplete_ClosesTopic_AndClearsMapping()
+        {
+            // Retrieve — a run with a known topic thread.
+            var comms = new FakeCommsClient();
+            var topicMap = new RunTopicMap();
+            topicMap.Set("01ABCDEF2222GGGG", 5150);
+            var notifier = Build(comms, topicMap);
+            notifier.Register("01ABCDEF2222GGGG", "do work");
+
+            // Capture
+            await notifier.NotifyCompletedAsync("01ABCDEF2222GGGG", "Succeeded", null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert — the topic was closed by its thread id, and both directions of the
+            // mapping are gone.
+            CollectionAssert.AreEqual(new[] { 5150 }, comms.ClosedThreadIds);
+            Assert.IsNull(topicMap.GetThreadId("01ABCDEF2222GGGG"), "Forward mapping must be cleared.");
+            Assert.IsNull(topicMap.GetRunId(5150), "Reverse mapping must be cleared.");
+        }
+
+        private static OwnerRunCompletionNotifier Build(ICommsClient comms, IRunTopicMap topicMap = null)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
@@ -100,14 +124,18 @@ namespace AQueen.Tests.BackgroundTasks
 
             return new OwnerRunCompletionNotifier(
                 provider.GetRequiredService<IServiceScopeFactory>(),
+                topicMap ?? new RunTopicMap(),
                 Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
                 NullLogger<OwnerRunCompletionNotifier>.Instance);
         }
 
-        // Minimal ICommsClient fake: captures Notify calls; poll/ask are unused here.
+        // Minimal ICommsClient fake: captures Notify + CloseTopic calls; poll/ask/create
+        // are unused here.
         private sealed class FakeCommsClient : ICommsClient
         {
             public List<NotifyMessage> Notifications { get; } = [];
+
+            public List<int> ClosedThreadIds { get; } = [];
 
             public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
                 => throw new NotSupportedException("The completion notifier never polls.");
@@ -120,6 +148,15 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<Answer> AskAsync(ApprovalRequest request, CancellationToken ct)
                 => throw new NotSupportedException("The completion notifier never asks for approval.");
+
+            public Task<Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
+                => throw new NotSupportedException("The completion notifier never creates topics.");
+
+            public Task<Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+            {
+                ClosedThreadIds.Add(messageThreadId);
+                return Task.FromResult(Result.Ok());
+            }
         }
     }
 }

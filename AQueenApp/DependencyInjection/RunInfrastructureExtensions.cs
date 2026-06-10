@@ -24,6 +24,12 @@ public static partial class ServicesExtensions
         // exists regardless of whether the Telegram inbox is wired.
         services.AddSingleton<IRunInputAwaiter, RunInputAwaiter>();
 
+        // Per-run Telegram forum-topic correlation (AB#453). Singleton for the same
+        // reason as IRunInputAwaiter: the inbox consumer sets the mapping on goal
+        // start and the completion notifier clears it on finish — both hosted-service
+        // singletons that must share one cross-run table.
+        services.AddSingleton<IRunTopicMap, RunTopicMap>();
+
         // Owner-feedback seam for inbox-originated runs (AB#455). Singleton for the
         // same reason as IRunInputAwaiter: the inbox consumer registers owner runs on
         // start and RunExecutionService reports their completion — both hosted-service
