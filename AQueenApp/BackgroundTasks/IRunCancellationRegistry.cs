@@ -1,0 +1,25 @@
+namespace AQueen.App.BackgroundTasks
+{
+    // Per-run cancellation seam (AB#502). The run queue carries only a run id
+    // string, so the executor and the inbox consumer cannot share a
+    // CancellationTokenSource directly. The executor REGISTERS a run under its
+    // id when it starts (linking the host-shutdown token), threads the returned
+    // token into the queen, and UNREGISTERS in a finally; the inbox consumer
+    // CANCELS by run id when the owner sends /control stop. In-memory, keyed by
+    // AQueen run id — the same lifetime argument as IRunInputAwaiter: both ends
+    // are hosted-service singletons that must share one table.
+    public interface IRunCancellationRegistry
+    {
+        // Creates a CTS linked to hostToken, stores it under runId, and returns
+        // its token. The executor passes the returned token (not the raw host
+        // token) into the run so a /control stop can cancel just this run.
+        CancellationToken Register(string runId, CancellationToken hostToken);
+
+        // Cancels the run's stored CTS if present. No-op for an unknown run
+        // (the run already finished and unregistered, or never registered).
+        void Cancel(string runId);
+
+        // Removes and disposes the run's CTS. Safe against double-unregister.
+        void Unregister(string runId);
+    }
+}

@@ -46,5 +46,10 @@ namespace AQueen.App.Data.Runs
         void Complete(string runId, Outcome outcome);
 
         void Fail(string runId, string error);
+
+        // A run that was cancelled (owner /control stop or host shutdown) did not fail —
+        // record it as Stopped, not Failed, so run history stays honest. reason is the
+        // free-text cause (e.g. "Stopped" / "Interrupted").
+        void MarkStopped(string runId, string reason);
     }
 }

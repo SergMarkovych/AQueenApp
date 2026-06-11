@@ -36,12 +36,12 @@ namespace AQueen.App.BackgroundTasks
     //               see IRunInputAwaiter; today the only human-in-the-loop point is
     //               the yes/no CommsApprovalGate, not a free-text question.
     //
-    // stop semantics: the consumer owns a CancellationTokenSource per started run
-    // and cancels it on a stop control. The current engine does not yet thread an
-    // external per-run token past RunFacade.StartRunAsync (it enqueues with
-    // CancellationToken.None — RunFacade.cs:49), so stop records intent and frees
-    // the consumer's handle; mid-flight engine interruption is the same deferred
-    // per-run-token plumbing as Answer-resume.
+    // stop semantics (AB#502): a stop control cancels the run's executor-side token
+    // via the shared IRunCancellationRegistry (keyed by the AQueen run id), so the
+    // in-flight run is truly interrupted — the executor's cancellation catch then
+    // closes the run's topic, drops the map, and tells the owner. The consumer's own
+    // per-run CTS predates the registry and now only carries the start-path token to
+    // IInboxRunStarter; it is retained for that contract.
     public sealed class CommsInboxConsumer(
         IServiceScopeFactory scopeFactory,
         IOptions<InboxConsumerOptions> options,
@@ -247,6 +247,11 @@ namespace AQueen.App.BackgroundTasks
         {
             if (_runs.TryRemove(runKey, out var handle))
             {
+                // AB#502: cancel the executor's per-run token via the shared registry so
+                // the in-flight run actually stops. The consumer-side CTS (which only
+                // ever reached IInboxRunStarter, never the executor) is cancelled +
+                // disposed too, keeping the existing start-path token contract intact.
+                services.GetRequiredService<IRunCancellationRegistry>().Cancel(handle.AQueenRunId);
                 handle.Cancellation.Cancel();
                 handle.Cancellation.Dispose();
                 logger.LogInformation("Control '{Command}' cancelled run {AQueenRunId} (key {RunKey}).",

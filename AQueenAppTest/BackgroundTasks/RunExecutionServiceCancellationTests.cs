@@ -1,0 +1,163 @@
+using AQueen.App.BackgroundTasks;
+using AQueen.App.Data.Runs;
+using AQueen.Messages;
+using AQueen.Types;
+using AQueen.Types.Contracts;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.BackgroundTasks
+{
+    // AB#502: when a run is cancelled (owner /control stop, or host shutdown) the
+    // executor must clean up the run's Telegram topic + map and tell the owner
+    // honestly — never report a normal completion — and must re-throw ONLY on host
+    // shutdown so a /control stop keeps the drain loop alive. The cancellation
+    // handling is exercised directly via the internal seam, so the full Queen graph
+    // is not required to prove the leak fix.
+    [TestClass]
+    public class RunExecutionServiceCancellationTests
+    {
+        [TestMethod]
+        public async Task ControlStop_CleansUpAndDoesNotRethrow()
+        {
+            // Retrieve
+            var notifier = new RecordingNotifier();
+            var index = new RecordingIndex();
+            var service = Build(notifier, index);
+
+            // Capture — only the per-run token cancelled; the host token is alive.
+            var rethrow = await service.HandleRunCancellationAsync("run-1", CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert — owner told the run Stopped (not completed), topic-close/map-remove
+            // path reached, run failed honestly, and the loop is NOT torn down.
+            Assert.IsFalse(rethrow, "A /control stop must not re-throw — the drain loop continues.");
+            Assert.AreEqual(1, notifier.Completed.Count, "Cleanup must notify the owner exactly once.");
+            Assert.AreEqual("Stopped", notifier.Completed[0].Status, "A control-stop status must be honest: Stopped.");
+            Assert.AreEqual("Stopped", index.StoppedWith, "The run must be marked Stopped (not Failed) on cancellation.");
+        }
+
+        [TestMethod]
+        public async Task HostShutdown_CleansUpThenRethrows()
+        {
+            // Retrieve
+            var notifier = new RecordingNotifier();
+            var index = new RecordingIndex();
+            var service = Build(notifier, index);
+            using var host = new CancellationTokenSource();
+            host.Cancel();
+
+            // Capture — the host (stopping) token is cancelled: shutdown.
+            var rethrow = await service.HandleRunCancellationAsync("run-1", host.Token).ConfigureAwait(false);
+
+            // Assert — cleanup still ran (owner told Interrupted), and the caller must
+            // re-throw to preserve shutdown semantics.
+            Assert.IsTrue(rethrow, "Host shutdown must re-throw after cleanup.");
+            Assert.AreEqual(1, notifier.Completed.Count, "Cleanup must run before propagating on shutdown.");
+            Assert.AreEqual("Interrupted", notifier.Completed[0].Status, "A host-shutdown status must be honest: Interrupted.");
+        }
+
+        [TestMethod]
+        public async Task Cleanup_UsesFreshNonCancelledToken()
+        {
+            // Retrieve — the notifier records the token it was handed.
+            var notifier = new RecordingNotifier();
+            var service = Build(notifier, new RecordingIndex());
+
+            // Capture
+            await service.HandleRunCancellationAsync("run-1", CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — cleanup must use a fresh, NOT-already-cancelled token, else
+            // NotifyCompletedAsync would no-op and the topic would leak.
+            Assert.IsFalse(notifier.LastToken.IsCancellationRequested,
+                "Cleanup must pass a fresh token so the topic-close/map-remove path actually runs.");
+        }
+
+        [TestMethod]
+        public async Task Cleanup_NotifierThrows_DoesNotPropagate()
+        {
+            // Retrieve — a notifier whose NotifyCompletedAsync (CloseTopic-equivalent)
+            // throws; the executor must swallow it so the drain loop survives.
+            var notifier = new RecordingNotifier { Throw = true };
+            var index = new RecordingIndex();
+            var service = Build(notifier, index);
+
+            // Capture — must not throw despite the cleanup failure.
+            var rethrow = await service.HandleRunCancellationAsync("run-1", CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert — control-stop still returns no-rethrow; the run was still failed.
+            Assert.IsFalse(rethrow);
+            Assert.AreEqual("Stopped", index.StoppedWith, "The run must still be marked Stopped even if cleanup throws.");
+        }
+
+        private static RunExecutionService Build(IRunCompletionNotifier notifier, IRunIndex index)
+        {
+            var services = new ServiceCollection();
+            services.AddScoped(_ => notifier);
+            var provider = services.BuildServiceProvider();
+
+            return new RunExecutionService(
+                new RunQueue(),
+                provider.GetRequiredService<IServiceScopeFactory>(),
+                index,
+                new RunCancellationRegistry(),
+                NullLogger<RunExecutionService>.Instance);
+        }
+
+        // Records NotifyCompleted calls + the token handed to cleanup; can throw to
+        // simulate a CloseTopic failure on the cancel path.
+        private sealed class RecordingNotifier : IRunCompletionNotifier
+        {
+            public List<(string RunId, string Status, string Verdict)> Completed { get; } = [];
+
+            public CancellationToken LastToken { get; private set; }
+
+            public bool Throw { get; set; }
+
+            public void Register(string aqueenRunId, string goal)
+            {
+            }
+
+            public Task NotifyCompletedAsync(string aqueenRunId, string status, string verdict, CancellationToken ct)
+            {
+                LastToken = ct;
+                if (Throw)
+                {
+                    throw new InvalidOperationException("Simulated CloseTopic failure.");
+                }
+
+                Completed.Add((aqueenRunId, status, verdict));
+                return Task.CompletedTask;
+            }
+        }
+
+        // Minimal IRunIndex recording only the Fail(status) the cancel path uses.
+        private sealed class RecordingIndex : IRunIndex
+        {
+            public string FailedWith { get; private set; }
+
+            public RunRecord Register(string goal, string workingDir, DomainContext domain = null)
+                => throw new NotSupportedException();
+
+            public RunRecord Get(string runId) => null;
+
+            public IReadOnlyList<RunRecord> GetAll() => [];
+
+            public void MarkRunning(string runId)
+            {
+            }
+
+            public void Complete(string runId, Outcome outcome)
+            {
+            }
+
+            public void Fail(string runId, string error) => FailedWith = error;
+
+            public string StoppedWith { get; private set; }
+
+            public void MarkStopped(string runId, string reason) => StoppedWith = reason;
+        }
+    }
+}

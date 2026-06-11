@@ -113,6 +113,21 @@ namespace AQueen.App.Data.Runs
             context.SaveChanges();
         }
 
+        public void MarkStopped(string runId, string reason)
+        {
+            using var context = _contextFactory.CreateDbContext();
+            var entity = context.Runs.FirstOrDefault(x => x.RunId == runId);
+            if (entity is null)
+            {
+                return;
+            }
+
+            entity.Status = RunStatus.Stopped;
+            entity.Error = reason;
+            entity.CompletedAt = _clock.GetUtcNow();
+            context.SaveChanges();
+        }
+
         private static RunRecord ToRecord(RunEntity entity)
         {
             var outcome = string.IsNullOrEmpty(entity.OutcomeJson)

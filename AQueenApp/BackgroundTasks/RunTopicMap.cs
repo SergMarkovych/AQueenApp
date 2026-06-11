@@ -22,6 +22,14 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
+            // AB#502: a re-Set to a different thread leaves the old thread->run
+            // reverse entry dangling; drop it so the reverse dict can't accumulate
+            // orphans that would mis-route a later /answer.
+            if (_byRun.TryGetValue(runId, out var oldThread) && oldThread != messageThreadId)
+            {
+                _byThread.TryRemove(oldThread, out _);
+            }
+
             _byRun[runId] = messageThreadId;
             _byThread[messageThreadId] = runId;
         }

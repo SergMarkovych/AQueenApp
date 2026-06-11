@@ -73,5 +73,14 @@ namespace AQueen.App.Data.Runs
                 record.Status = RunStatus.Failed;
             }
         }
+
+        public void MarkStopped(string runId, string reason)
+        {
+            if (_runs.TryGetValue(runId, out var record))
+            {
+                record.Error = reason;
+                record.Status = RunStatus.Stopped;
+            }
+        }
     }
 }
