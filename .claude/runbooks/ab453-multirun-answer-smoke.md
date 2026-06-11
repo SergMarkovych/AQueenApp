@@ -26,7 +26,7 @@ Merged state under test: Comms `origin/master` (`#22` `3d281c2` + `#23` `fdbeaae
 | 2 | A Telegram **bot** added to that group as an admin with **Manage Topics** permission | yes | Topic create/close calls Telegram `createForumTopic`/`closeForumTopic` via the bot. |
 | 3 | The **owner chat id** = the supergroup's chat id (the id ChatId-auth compares against) | yes | Owner-message auth is chat-id only (`TelegramUpdateProcessor.IsFromOwner`). |
 | 4 | Comms + AQueen deployed/running, reachable to each other, with a **matching API key** | per env | See §2. Comms gate is fail-closed (`Comms:ApiKey` required); AQueen must send the same key. |
-| 5 | A goal/task that reliably reaches an **`AskOwner`** pause | — | <!-- gap: no specific goal string is committed. Use whatever task the team knows triggers IRunInputAwaiter.AwaitAnswerAsync. Without one, drive two AskOwner pauses via a test injection. See §5 gap. --> |
+| 5 | A goal that makes a run pause on **`AskOwner`** | — | **Model-dependent — no fixed goal guarantees it.** A run pauses only when the model emits the `ask_owner` tool (`IdeAnt.cs:306-308`), which it's instructed to do only when "genuinely blocked on a decision a human must make" (`IdeAnt.cs:70-72`). Use the best-effort phrasings in §3 step 2; for a *guaranteed* two-run pause use the deterministic seam in §5a. |
 
 ## 2. Config checklist (exact keys)
 
@@ -58,7 +58,10 @@ Merged state under test: Comms `origin/master` (`#22` `3d281c2` + `#23` `fdbeaae
 Run both services (deployed, or locally `dotnet run --project CommsApp` and `dotnet run --project AQueenApp` on distinct ports). Tail both logs.
 
 1. **Confirm the consumer is polling.** AQueen log: `Comms inbox consumer started; polling from cursor '{Cursor}'.` (`CommsInboxConsumer.cs:65`). If you instead see `Comms inbox consumer disabled (InboxConsumer:Enabled=false); not polling.` → fix §2 and restart.
-2. **Start run A.** In the supergroup (General topic), send `/goal <task that reaches AskOwner>`.
+2. **Start run A.** In the supergroup (General topic), send a goal worded to maximize an `ask_owner` (model still decides — see §1.5). Best-effort phrasings: state a real fork with no safe default and explicitly tell it to ask, e.g.
+   - `/goal Implement the cache as either in-memory or file-based — these are not equivalent; ask me which before proceeding.`
+   - `/goal The requirement is ambiguous between rounding tax up vs down; ask me which to use, don't assume.`
+   If the run finishes without pausing, the model chose a default — retry with a sharper fork, or use the deterministic seam (§5a).
    - Comms log: `Enqueued owner inbound Goal for run {RunId}.` (`TelegramUpdateProcessor.cs:106`).
    - AQueen log: `Started AQueen run {A} for inbox run key {RunKey}.` then `Created Telegram topic {threadIdA} for run {A}.` (`CommsInboxConsumer.cs:167,203`).
    - A new **forum topic** appears in the group; run A's question is posted **inside that topic** (`Run {A} paused awaiting a human answer; question sent to owner.` `RunInputAwaiter.cs:139`).
@@ -84,7 +87,15 @@ Run both services (deployed, or locally `dotnet run --project CommsApp` and `dot
 
 With both runs still awaiting, send a bare `/answer x` in the group **General** area (NOT inside a topic). Expected: **no** tier-1 resolve; you should see tier-3 attempt and, with 2 awaiting, the **ignore** warning (`:320`) — i.e. the old ambiguity. This confirms the green result in §4 came from topic correlation, not luck.
 
-<!-- gap: §1.5 / §3.1 — no committed goal string is known to deterministically trigger AskOwner. If the deployed task set doesn't pause on AskOwner on demand, drive two concurrent AwaitAnswerAsync pauses via a test seam/injection to exercise the routing, then still do one real Telegram round-trip for the topic create/answer path. -->
+## 5a. Determinism — why the live smoke can't be fully scripted, and what to rely on
+
+`AskOwner` is **inherently model-dependent**: a run pauses only if the model emits the `ask_owner` tool (`IdeAnt.cs:306-308`), which it's told to use only when genuinely blocked (`IdeAnt.cs:70-72`). There is **no goal string that guarantees a pause** — §3 step 2 only raises the odds. So split the proof:
+
+- **The routing logic (the actual AB#453 fix) is proven deterministically by tests, not the live smoke.** The keystone unit test `HandleAnswer_TwoAwaitingRuns_TopicThreadRoutesToCorrectRun` (`AQueenAppTest/BackgroundTasks/CommsInboxConsumerTests.cs`) parks two awaiting runs and asserts a thread-id answer resolves the correct one via tier 1, never tier 3. That's the guarantee; the live smoke does not need to re-prove it.
+- **For a guaranteed end-to-end two-run pause without depending on the model:** `IdeAnt` takes an injectable `IRunInputAwaiter` + a scriptable `IModelGateway` (constructor at `IdeAnt.cs:138`; doubles at `AQueenAppTest/Engine/IdeAntAskOwnerTests.cs:286-306`). A scripted gateway that emits `ask_owner` + a blocking awaiter parks a run on demand — drive two and resolve each. Use this if you need a repeatable harness; it's the deterministic complement to AB#502's lifecycle work.
+- **What the LIVE smoke uniquely proves (and tests can't):** the real Telegram round-trip — that the bot actually creates a forum topic per run, threads the question into it, and that an owner reply *inside* that topic carries `message_thread_id` back through Comms to tier-1. That plumbing is the only thing requiring a human + a real bot; everything else is covered by tests.
+
+So: run §3 best-effort to exercise the real Telegram path at least once; lean on the keystone test for the routing guarantee.
 
 ## 6. Troubleshooting
 
@@ -126,5 +137,5 @@ Stop both services. The per-run topics auto-close on run completion; manually de
 
 ## Gaps flagged (per runbook audit)
 
-- **§1.5 / §5:** no committed goal string known to deterministically trigger `AskOwner`; the operator must supply one or use a test injection to create the two concurrent pauses.
+- **`AskOwner` determinism (resolved, not eliminated):** investigated — a pause is inherently model-dependent (`IdeAnt.cs:306-308`); no goal guarantees it. §3 gives best-effort phrasings, §5a splits the proof (routing → keystone test; real-Telegram plumbing → live smoke; guaranteed pause → injectable-awaiter seam). The residual is intrinsic to a model-driven loop, not a doc gap.
 - Sections 7/9/10/11 of the canonical 12-section template (cost, glossary, where-to-ask) are omitted as N/A for an acceptance smoke.
