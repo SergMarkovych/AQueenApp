@@ -15,6 +15,7 @@ namespace AQueen.App.BackgroundTasks
         RunQueue queue,
         IServiceScopeFactory scopeFactory,
         IRunIndex runIndex,
+        IRunCancellationRegistry cancellation,
         ILogger<RunExecutionService> logger) : BackgroundService
     {
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -28,7 +29,7 @@ namespace AQueen.App.BackgroundTasks
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A background worker must not terminate because one run threw; "
                 + "the failure is recorded against the run and the loop continues.")]
-        private async Task ExecuteRunAsync(string runId, CancellationToken ct)
+        private async Task ExecuteRunAsync(string runId, CancellationToken stoppingToken)
         {
             var record = runIndex.Get(runId);
             if (record is null)
@@ -39,12 +40,17 @@ namespace AQueen.App.BackgroundTasks
 
             runIndex.MarkRunning(runId);
 
+            // AB#502: register a per-run token linked to the host token so /control
+            // stop can cancel THIS run by id without tearing down the host. The queen
+            // gets the linked token, not the raw host token.
+            var runToken = cancellation.Register(runId, stoppingToken);
+
             try
             {
                 using var scope = scopeFactory.CreateScope();
                 var queen = scope.ServiceProvider.GetRequiredService<Queen>();
                 var outcome = await queen
-                    .RunAsync(Ulid.Parse(runId), record.Goal, record.WorkingDir, record.Domain, ct)
+                    .RunAsync(Ulid.Parse(runId), record.Goal, record.WorkingDir, record.Domain, runToken)
                     .ConfigureAwait(false);
                 runIndex.Complete(runId, outcome);
                 logger.LogInformation("Run {RunId} finished: {Result}", runId, outcome.Result);
@@ -56,13 +62,15 @@ namespace AQueen.App.BackgroundTasks
                 var notifier = scope.ServiceProvider.GetRequiredService<IRunCompletionNotifier>();
                 await notifier
                     .NotifyCompletedAsync(runId, runIndex.Get(runId)?.Status.ToString() ?? outcome.Result.ToString(),
-                        outcome.CriticNotes, ct)
+                        outcome.CriticNotes, runToken)
                     .ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException) when (runToken.IsCancellationRequested)
             {
-                // Host is shutting down — leave the run in its current state.
-                throw;
+                if (await HandleRunCancellationAsync(runId, stoppingToken).ConfigureAwait(false))
+                {
+                    throw;
+                }
             }
             catch (Exception ex)
             {
@@ -72,7 +80,55 @@ namespace AQueen.App.BackgroundTasks
                 // AB#455: a run that threw before producing an Outcome still owes the
                 // owner a result. Report Failed + the exception message (no-op for
                 // non-inbox runs).
-                await NotifyOwnerOfFailureAsync(runId, ex.Message, ct).ConfigureAwait(false);
+                await NotifyOwnerOfFailureAsync(runId, ex.Message, stoppingToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                cancellation.Unregister(runId);
+            }
+        }
+
+        // AB#502: a cancelled run did NOT complete — either the host is shutting down
+        // (stoppingToken cancelled) or the owner sent /control stop (only the per-run
+        // token cancelled, host alive). Either way, clean up the run's topic + map and
+        // tell the owner honestly, then signal whether the caller must re-throw:
+        // host-shutdown propagates (preserve shutdown semantics), a /control stop is
+        // swallowed so the executor keeps draining the queue. Returns true to re-throw.
+        internal async Task<bool> HandleRunCancellationAsync(string runId, CancellationToken stoppingToken)
+        {
+            var hostShutdown = stoppingToken.IsCancellationRequested;
+            var status = hostShutdown ? "Interrupted" : "Stopped";
+            runIndex.MarkStopped(runId, status);
+            await CleanupCancelledRunAsync(runId, status).ConfigureAwait(false);
+
+            if (!hostShutdown)
+            {
+                logger.LogInformation("Run {RunId} stopped by owner control; continuing drain loop.", runId);
+            }
+
+            return hostShutdown;
+        }
+
+        // The run/host token that aborted the run is already cancelled, so cleanup
+        // (close the Telegram topic + drop the map + tell the owner) needs a FRESH,
+        // bounded token — otherwise NotifyCompletedAsync would no-op on the cancelled
+        // token and the topic would leak (the exact bug this fixes). Best-effort: a
+        // cleanup failure is logged, never rethrown, so it cannot crash the drain loop.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "Cleanup on the cancel path is best-effort; its failure must "
+                + "not mask the original cancellation or crash the drain loop.")]
+        private async Task CleanupCancelledRunAsync(string runId, string status)
+        {
+            try
+            {
+                using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                using var scope = scopeFactory.CreateScope();
+                var notifier = scope.ServiceProvider.GetRequiredService<IRunCompletionNotifier>();
+                await notifier.NotifyCompletedAsync(runId, status, verdict: null, cleanupCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Cleanup after cancelling run {RunId} failed; topic may linger open.", runId);
             }
         }
 

@@ -63,6 +63,36 @@ namespace AQueen.Tests.BackgroundTasks
                 "Owner should be notified the run stopped.");
         }
 
+        // AB#502: a stop control must cancel the EXECUTOR's per-run token (the one the
+        // registry hands the run), keyed by the AQueen run id — not just free the
+        // consumer's bookkeeping handle.
+        [TestMethod]
+        public async Task ControlStop_CancelsRegistryTokenForAQueenRunId()
+        {
+            // Retrieve — a real registry; pre-register the run the way the executor does.
+            var starter = new RecordingRunStarter();
+            var registry = new RunCancellationRegistry();
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", Goal("run-1", "do work")),
+                Poll(NextCursor: "c2", Control("run-1", "stop")),
+                Poll(NextCursor: "c2"));
+            var consumer = Build(comms, starter, cancellation: registry);
+
+            // The executor registers the run under its AQueen id before running the
+            // queen; mimic that so the consumer's Cancel has a token to fire. The goal
+            // poll runs first and assigns LastReturnedRunId, but registration must
+            // exist before the stop poll — register against the id the starter mints.
+            var runToken = registry.Register("AQUEEN-RUN-1", CancellationToken.None);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — the executor-side token for the AQueen run id was cancelled.
+            Assert.AreEqual("AQUEEN-RUN-1", starter.LastReturnedRunId);
+            Assert.IsTrue(runToken.IsCancellationRequested,
+                "Control stop must cancel the executor's per-run token via the registry.");
+        }
+
         [TestMethod]
         public async Task CursorAdvances_AcrossPolls()
         {
@@ -331,7 +361,8 @@ namespace AQueen.Tests.BackgroundTasks
             IInboxRunStarter starter,
             IRunInputAwaiter awaiter = null,
             IRunCompletionNotifier notifier = null,
-            IRunTopicMap topicMap = null)
+            IRunTopicMap topicMap = null,
+            IRunCancellationRegistry cancellation = null)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
@@ -340,6 +371,7 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton<IRunInputAwaiter>(awaiter ?? new RecordingInputAwaiter());
             services.AddSingleton(notifier ?? new RecordingRunCompletionNotifier());
             services.AddSingleton<IRunTopicMap>(topicMap ?? new RunTopicMap());
+            services.AddSingleton(cancellation ?? new RunCancellationRegistry());
             var provider = services.BuildServiceProvider();
 
             return new CommsInboxConsumer(

@@ -87,5 +87,21 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(20, map.GetThreadId("run-1"));
             Assert.AreEqual("run-1", map.GetRunId(20));
         }
+
+        // AB#502: re-Set to a new thread must drop the stale reverse entry so the
+        // thread->run dict can't accumulate orphans that mis-route a later /answer.
+        [TestMethod]
+        public void Set_OverwriteRunWithNewThread_RemovesStaleReverseEntry()
+        {
+            // Retrieve
+            var map = new RunTopicMap();
+            map.Set("run-1", 10);
+
+            // Capture — re-point run-1 at a different thread.
+            map.Set("run-1", 20);
+
+            // Assert — the OLD thread no longer resolves to the run (no orphan reverse entry).
+            Assert.IsNull(map.GetRunId(10), "The stale reverse entry for the old thread must be removed.");
+        }
     }
 }

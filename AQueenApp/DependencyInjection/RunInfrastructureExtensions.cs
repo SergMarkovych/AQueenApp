@@ -37,5 +37,12 @@ public static partial class ServicesExtensions
         // InboxConsumer:Enabled) so the executor's completion call has something to
         // resolve regardless of the inbox flag; it no-ops for unregistered (HTTP) runs.
         services.AddSingleton<IRunCompletionNotifier, OwnerRunCompletionNotifier>();
+
+        // Per-run cancellation registry (AB#502). Singleton for the same reason as
+        // IRunInputAwaiter: the executor registers a run's linked token on start and
+        // the inbox consumer cancels it by run id on /control stop — both hosted-service
+        // singletons that must share one table. Always-on so the executor can register
+        // regardless of whether the inbox is wired.
+        services.AddSingleton<IRunCancellationRegistry, RunCancellationRegistry>();
     }
 }
