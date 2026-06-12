@@ -1,6 +1,6 @@
 # ADR 0012 — AQueenApp commercial frame: internal capability (Tariff Hawk a tripwire-gated consumer)
 
-- Status: **Proposed** — leaning O1. Internal-value test ran 2026-06-04 (AB#277 / PR #36): **capability confirmed, force-multiplier NOT yet** — the first real chore net-cost time and exposed 3 runtime defects (AB#313/314/315; AB#315 still open). Promote to Accepted only after a clean *unattended* time-saving run. See *Validation gate → Result*.
+- Status: **Proposed** — leaning O1. Internal-value test ran 2026-06-04 (AB#277 / PR #36): **capability confirmed, force-multiplier NOT yet** — the first real chore net-cost time and exposed 3 runtime defects (AB#313/314/315, now all Closed). The unattended gate ran 2026-06-12 (AB#509) — not met, but never *fairly* tested; one bounded final gate by W27. See *Validation gate → Result (2026-06-12)*.
 - Date: 2026-05-31
 - Deciders: Serg (via a `/ceo-senior` strategic-decision pass)
 - Relates to: [ADR-0011](0011-tariffhawk-as-domain-consumer.md) (the domain-pack API whose drift prompted this decision), `Documentation/TariffHawk/adr/0001-v4-mash-ferment-distill-staged.md` (the W27 tripwire), memory `project-aqueenapp-runtime`
@@ -44,6 +44,21 @@ The load-bearing assumption is **"AQueenApp's internal force-multiplier value is
 **Refined gate (supersedes the Pass/Fail above).** Neither promote nor reject yet. Promote to Accepted only after **(a)** PR #36 merges and AB#315 closes, then **(b)** one clean *unattended* real chore that nets time-saved (the tool *accelerates* work, not merely completes-after-debugging). If that stalls past W27 or fails, fall to the O2 / thesis-out / archive fork. Status stays **Proposed**.
 
 Until that refined gate is met, the ONLY firm commitment is the drift guard below (no `TariffHawkDomainPack` before a real Tariff Hawk need — which already exists independently as the ADR-tariffhawk-0001 tripwire). `/critic-senior` also surfaced that "O2 is a reversible future move" may be **false** — OSS-framework relevance is time-boxed; the window may not reopen after Tariff Hawk's spike — and that O2's value is credibility/inbound, not revenue, so it was dismissed on the wrong axis. Keep O2 genuinely open pending the test.
+
+**Result (2026-06-12 — AB#509: gate (b) attempted, NOT met, but never *fairly* tested).** Gate condition (a) is now MET — PR #36 merged and AB#313/314/315 are all Closed. Gate (b), the unattended time-saving run, was built (harness `tools/bench/run-unattended-chore.ps1`, `/critic-senior`-reviewed, merged in #59) and run three times against a real `cross-rulings-bench` chore. All three failed the gate — but each was confounded, so this is **not yet a fair test**:
+
+- **Run 1** (qwen2.5-coder:7b, latent-bug chore): a *false* success — 0 edits, bug unchanged, because the Planner's auto-derived criteria (`tests-pass` + `tests-untouched`) were already satisfied by a buggy-but-green repo and even *forbade* the test the goal asked for (→ AB#520, AB#521).
+- **Run 2** (7b, a fair red-test chore): genuine failure — the 7b looped `run_tests` 20× and never investigated or edited. Model floor (→ AB#519).
+- **Run 3** (qwen2.5-coder:14b, same chore): the model **investigated correctly** (read the failing test, identified the target class) but the run **crashed on a missing Comms dependency** (`localhost:5080` refused → unhandled exception), not on anything the model did (→ AB#518).
+
+The encouraging read: the blocker moved **outward from the model** each run — by run 3 the model was doing the right things, and the remaining blockers are cheap runtime/criteria fixes (AB#518–521), not intelligence.
+
+**Final gate (the AB#510 call, 2026-06-12 — supersedes the refined gate above; hard deadline W27 = 2026-07-02).** Neither promote nor archive; status stays **Proposed**. Run ONE clean, fair test: fix **AB#518** (Comms-notify robustness) so a run completes with Comms down, then one unattended run with a capable model (14b/Claude) on a fair test-driven chore, harness-verified (AB#521).
+
+- **Pass** (a real fix that nets time saved) → promote to **Accepted** (O1).
+- **Fail, or not done by W27** → the gate is spent: fork to **O2 (OSS-for-credibility)** or archive — **no further internal iteration, no default-to-internal.**
+
+This is one *bounded* iteration (≈1 day), not open-ended — the hard W27 date and the "no further iteration on fail" rule are the kill discipline. Load-bearing assumption: AB#518 + a capable model is enough; if the 14b *still* can't fix a fair chore after AB#518, that is the real fail signal. Tracked as ADO **AB#510**; backlog **AB#518–521**.
 
 ## Consequences
 
