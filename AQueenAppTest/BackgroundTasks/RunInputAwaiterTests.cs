@@ -184,41 +184,40 @@ namespace AQueen.Tests.BackgroundTasks
 
         // AB#518: a Comms outage when sending the question (NotifyAsync throws, e.g.
         // HttpRequestException "connection refused" because the Comms service is down)
-        // must NOT fault the await — that exception propagated out of the run and
+        // must NOT crash the run — that exception once propagated out of the run and
         // crashed RunExecutionService, leaving the run failed with no outcome.json.
-        // The send is best-effort: it is logged and swallowed, the run still parks
-        // and is resolvable, so the outcome is always produced.
+        // It must ALSO fail-fast: an undelivered question has zero chance of an answer,
+        // so AwaitAnswerAsync must reach the safe-pause signal (TimeoutException) PROMPTLY
+        // rather than park the serial executor for the whole answer timeout. The timeout
+        // here is deliberately large (1 hour) so a pass proves the fail-fast path, not a
+        // race against an expiring timer.
         [TestMethod]
-        public async Task AwaitAnswerAsync_CommsOutageOnSend_DoesNotFaultTheAwait_AndStillResolves()
+        public async Task AwaitAnswerAsync_CommsOutageOnSend_FailFastsToSafePause_WellUnderTimeout()
         {
             // Retrieve — a Comms client that throws on every NotifyAsync (service down).
             var comms = new ThrowingCommsClient(
                 new HttpRequestException("Connection refused (localhost:5080)"));
             var awaiter = Build(comms);
 
-            // Capture — park the await despite the failed send, then resolve it once
-            // the run is parked (TryResolve has a side effect, so it is called exactly
-            // once and the success is captured, not re-evaluated).
-            var awaiting = awaiter.AwaitAnswerAsync(
-                "run-outage", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            // Capture — a 1-hour timeout; the run must NOT park on it. The send fails,
+            // so the await must reach safe-pause immediately. Measure the elapsed time.
+            var hourTimeout = TimeSpan.FromHours(1);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var ex = await Assert.ThrowsExactlyAsync<TimeoutException>(
+                () => awaiter.AwaitAnswerAsync("run-outage", "Which env?", hourTimeout, CancellationToken.None))
+                .ConfigureAwait(false);
+            sw.Stop();
 
-            bool resolved = false;
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (!resolved && DateTime.UtcNow < deadline)
-            {
-                resolved = awaiter.TryResolve("run-outage", "staging");
-                if (!resolved)
-                {
-                    await Task.Delay(5).ConfigureAwait(false);
-                }
-            }
+            // Assert — safe-paused promptly (well under the configured 1h timeout),
+            // proving it fail-fasted on the failed send instead of parking the executor.
+            Assert.IsTrue(sw.Elapsed < TimeSpan.FromSeconds(5),
+                $"Expected a prompt fail-fast safe-pause; took {sw.Elapsed.TotalSeconds:0.#}s.");
+            Assert.IsTrue(ex.Message.Contains("could not be delivered", StringComparison.Ordinal),
+                "The safe-pause must be attributed to the undelivered question.");
 
-            var answer = await awaiting.ConfigureAwait(false);
-
-            // Assert — the run parked despite the failed send, and the Comms failure
-            // did not surface: the await completed normally with the supplied answer.
-            Assert.IsTrue(resolved, "The run must park despite the failed question send.");
-            Assert.AreEqual("staging", answer);
+            // And the slot was released: a late TryResolve finds nothing to resolve.
+            Assert.IsFalse(awaiter.TryResolve("run-outage", "too-late"),
+                "After a fail-fast safe-pause the awaiter slot must be removed.");
         }
 
         // ICommsClient fake that throws on NotifyAsync to simulate a Comms outage.
