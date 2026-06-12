@@ -1,0 +1,205 @@
+#requires -Version 7.0
+# Unattended real-chore runner + time measurement for the ADR-0012 promotion gate (AB#509).
+#
+# Runs AQueenApp against ONE real (non-fixture) chore UNATTENDED — POST the goal, poll to terminal,
+# NO human intervention after submit — then computes net-time-saved vs an operator-supplied human
+# baseline and emits an ACCELERATION / NO-ACCELERATION verdict. The gate (ADR-0012): a clean
+# unattended run that NETS time saved, not merely completes-after-debugging.
+#
+# Reversibility (the bet is kill-gated — keep runs reversible): the agent edits -WorkingDir IN PLACE.
+# Point it at a throwaway COPY or `git worktree` of the target repo, NEVER the live checkout. Because
+# inspection cannot tell a precious checkout from a throwaway worktree, this script REFUSES any
+# -WorkingDir inside a git repo (clean or dirty) unless you pass -AllowInPlaceEdits to confirm.
+#
+# Example:
+#   # 1. Start AQueen with the model config under test (see tools/bench/README.md step 1).
+#   # 2. Stage a throwaway copy/worktree of the target repo, then:
+#   pwsh -NoProfile -File tools/bench/run-unattended-chore.ps1 `
+#       -Goal 'Fix the failing CbpHttpSource ingest test.' `
+#       -WorkingDir 'D:/git/_scratch/cross-rulings-bench-copy' `
+#       -HumanBaselineMinutes 25 -Label cbp-ingest -AllowInPlaceEdits
+#   # 3. Fill -ReviewMinutes with the ACTUAL post-run human review/fix time and re-run the accounting
+#   #    (without it the verdict is ACCELERATION-PROVISIONAL, never a final gate pass).
+
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string] $Goal,
+    [Parameter(Mandatory)][string] $WorkingDir,            # throwaway copy/worktree of the real repo
+    [Parameter(Mandatory)][double] $HumanBaselineMinutes,  # measured/estimated by-hand time this run must beat
+    [double] $ReviewMinutes = 0,                           # post-run human review/fix time; omit on first pass
+    [string] $ApiBase = 'http://localhost:5000',
+    [int]    $TimeoutSec = 1800,
+    [int]    $PollSec = 3,
+    [string] $ResultsRoot = 'D:\git\AQueenApp\tools\bench\results\unattended',
+    [string] $Label = 'chore',
+    [switch] $AllowInPlaceEdits
+)
+
+$ErrorActionPreference = 'Stop'
+$reviewAccounted = $PSBoundParameters.ContainsKey('ReviewMinutes')
+
+# --- guards ---------------------------------------------------------------
+if (-not (Test-Path -LiteralPath $WorkingDir)) { throw "WorkingDir not found: $WorkingDir" }
+if ($HumanBaselineMinutes -le 0) { throw "HumanBaselineMinutes must be > 0 (the by-hand time this run must beat)." }
+
+# Reversibility guard. The agent edits WorkingDir in place. Dirtiness is NOT a safety axis (a clean
+# live checkout is the most likely precious target), so detect git-repo MEMBERSHIP via the repo
+# toplevel and require explicit acknowledgement for any repo. Fail CLOSED if git can't be run.
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    throw "git not found on PATH — required for the reversibility check. Install git, or stage a non-git throwaway copy and re-run."
+}
+$toplevel = (git -C $WorkingDir rev-parse --show-toplevel 2>$null)
+if ($LASTEXITCODE -eq 0 -and $toplevel) {
+    if (-not $AllowInPlaceEdits) {
+        throw "WorkingDir is inside git repo '$toplevel' and the agent edits IN PLACE. Use a throwaway COPY or ``git worktree`` (never the live checkout), then pass -AllowInPlaceEdits to confirm."
+    }
+    Write-Host ("  -AllowInPlaceEdits set; treating git repo '{0}' as a throwaway. Hope you staged a copy/worktree." -f $toplevel) -ForegroundColor DarkYellow
+}
+else {
+    Write-Host "  WARNING: WorkingDir is not a git repo — edits are NOT git-reversible. Ensure it is a throwaway copy." -ForegroundColor Yellow
+}
+
+# --- API helpers (mirror tools/bench/run-bench.ps1) -----------------------
+function Start-AqueenRun {
+    param([string]$ApiBase, [string]$Goal, [string]$WorkingDir)
+    $body = @{ goal = $Goal; workingDir = ($WorkingDir -replace '\\', '/') } | ConvertTo-Json -Compress
+    return (Invoke-RestMethod -Method POST -Uri "$ApiBase/api/runs" -ContentType 'application/json' -Body $body).runId
+}
+function Wait-AqueenRun {
+    param([string]$ApiBase, [string]$RunId, [int]$TimeoutSec, [int]$PollSec)
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds $PollSec
+        try { $r = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId" }
+        catch { Write-Host "    [poll error: $($_.Exception.Message)]" -ForegroundColor DarkYellow; continue }
+        if ($r.status -in @('succeeded', 'failed', 'stopped')) { return $r }
+        if ($r.PSObject.Properties['error'] -and $r.error) { return $r }
+    }
+    throw "Run $RunId did not reach terminal state in $TimeoutSec s"
+}
+
+# --- health probe (fail loud, like run-bench) -----------------------------
+try { $null = Invoke-RestMethod -Method GET -Uri "$ApiBase/health" -TimeoutSec 5 }
+catch { throw "AQueen API not reachable at $ApiBase/health -- start the app first (tools/bench/README.md step 1). Raw: $($_.Exception.Message)" }
+
+$stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+New-Item -ItemType Directory -Force -Path $ResultsRoot | Out-Null
+
+Write-Host "Unattended chore run ($Label) -- UNATTENDED: no intervention after submit." -ForegroundColor Cyan
+Write-Host ("  Goal:           {0}" -f $Goal)
+Write-Host ("  WorkingDir:     {0}" -f $WorkingDir)
+Write-Host ("  Human baseline: {0} min" -f $HumanBaselineMinutes)
+Write-Host ''
+
+# Run + measure inside try/catch so a timeout/abort still PRESERVES the timing evidence (a slow-but-
+# succeeding chore is exactly the case worth measuring — losing its record defeats the experiment).
+$start = Get-Date
+$runId = $null
+$record = $null
+try {
+    $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $Goal -WorkingDir $WorkingDir
+    if (-not $runId) { throw "POST /api/runs returned no runId — cannot track the run." }
+    Write-Host ("  runId={0} -- polling to terminal..." -f $runId) -ForegroundColor DarkGray
+    $resp = Wait-AqueenRun -ApiBase $ApiBase -RunId $runId -TimeoutSec $TimeoutSec -PollSec $PollSec
+    $end = Get-Date
+
+    $outcome = if ($resp.PSObject.Properties['outcome']) { $resp.outcome } else { $null }
+    $agentWallMin = [math]::Round(($end - $start).TotalMinutes, 2)
+    $success = [bool]($outcome -and $outcome.result -eq 'success')
+    $netSavedMin = [math]::Round($HumanBaselineMinutes - ($agentWallMin + $ReviewMinutes), 2)
+
+    # Gate: ACCELERATION only if SUCCEEDED *and* net-saved time *and* review time was actually
+    # accounted. An unaccounted run is PROVISIONAL — never a final gate pass — so no downstream
+    # reader (AB#510) can mistake an unreviewed success for acceleration.
+    $verdict =
+    if (-not $success) { 'NO-ACCELERATION' }
+    elseif ($netSavedMin -le 0) { 'NO-ACCELERATION' }
+    elseif (-not $reviewAccounted) { 'ACCELERATION-PROVISIONAL' }
+    else { 'ACCELERATION' }
+
+    $record = [ordered]@{
+        label            = $Label
+        runId            = $runId
+        goal             = $Goal
+        workingDir       = $WorkingDir
+        status           = $resp.status
+        result           = if ($outcome) { $outcome.result } else { $null }
+        totalSteps       = if ($outcome) { $outcome.totalSteps } else { $null }
+        criticVerdict    = if ($outcome) { $outcome.criticVerdict } else { $null }
+        agentWallMinutes = $agentWallMin
+        humanBaselineMin = $HumanBaselineMinutes
+        reviewMinutes    = $ReviewMinutes
+        reviewAccounted  = $reviewAccounted
+        netTimeSavedMin  = $netSavedMin
+        verdict          = $verdict
+        startedAt        = $start.ToString('o')
+        endedAt          = $end.ToString('o')
+        host             = $env:COMPUTERNAME
+    }
+}
+catch {
+    # Preserve timing + the failure so a slow/aborted run still produces evidence.
+    $end = Get-Date
+    $agentWallMin = [math]::Round(($end - $start).TotalMinutes, 2)
+    $record = [ordered]@{
+        label            = $Label
+        runId            = $runId
+        goal             = $Goal
+        workingDir       = $WorkingDir
+        status           = 'aborted'
+        result           = $null
+        totalSteps       = $null
+        criticVerdict    = $null
+        agentWallMinutes = $agentWallMin
+        humanBaselineMin = $HumanBaselineMinutes
+        reviewMinutes    = $ReviewMinutes
+        reviewAccounted  = $reviewAccounted
+        netTimeSavedMin  = $null
+        verdict          = 'NO-ACCELERATION'
+        error            = $_.Exception.Message
+        startedAt        = $start.ToString('o')
+        endedAt          = $end.ToString('o')
+        host             = $env:COMPUTERNAME
+    }
+    Write-Host ("  ABORTED after {0} min: {1}" -f $agentWallMin, $_.Exception.Message) -ForegroundColor Red
+}
+
+# --- persist (always) -----------------------------------------------------
+$jsonl = Join-Path $ResultsRoot "unattended-$stamp.jsonl"
+$record | ConvertTo-Json -Depth 6 -Compress | Add-Content -LiteralPath $jsonl -Encoding utf8
+
+$md = @(
+    "# Unattended chore run -- $stamp ($Label)"
+    ""
+    "**Verdict: $($record.verdict)**   (gate = result success AND net time saved > 0 AND review accounted)"
+    ""
+    "| field | value |"
+    "|---|---|"
+    "| result / status | $($record.result) / $($record.status) |"
+    "| critic verdict | $($record.criticVerdict) |"
+    "| steps | $($record.totalSteps) |"
+    "| agent wall (min) | $($record.agentWallMinutes) |"
+    "| human baseline (min) | $HumanBaselineMinutes |"
+    "| post-run review (min) | $ReviewMinutes |"
+    "| review accounted? | $reviewAccounted |"
+    "| **net time saved (min)** | **$($record.netTimeSavedMin)** |"
+    "| runId | $($record.runId) |"
+    ""
+    "Goal: $Goal"
+    ""
+    "WorkingDir: $WorkingDir"
+    ""
+    "ACCELERATION-PROVISIONAL means review time was NOT accounted (-ReviewMinutes omitted). Re-run the"
+    "accounting with the ACTUAL post-run human review/fix time before recording the ADR-0012 decision"
+    "(AB#510). An unattended *success* that needed heavy human review afterwards is not yet a force-multiplier."
+)
+$mdFile = Join-Path $ResultsRoot "unattended-$stamp.md"
+$md -join "`n" | Set-Content -LiteralPath $mdFile -Encoding utf8
+
+$color = switch ($record.verdict) { 'ACCELERATION' { 'Green' } 'ACCELERATION-PROVISIONAL' { 'Yellow' } default { 'Red' } }
+Write-Host ''
+Write-Host ("VERDICT: {0}  (result={1}, agentWall={2}min, baseline={3}min, review={4}min{5}, netSaved={6}min)" -f `
+        $record.verdict, $record.result, $record.agentWallMinutes, $HumanBaselineMinutes, $ReviewMinutes, `
+    $(if (-not $reviewAccounted) { ' [unaccounted]' } else { '' }), $record.netTimeSavedMin) -ForegroundColor $color
+Write-Host ("Wrote {0}" -f $jsonl) -ForegroundColor Cyan
+Write-Host ("Wrote {0}" -f $mdFile) -ForegroundColor Cyan
