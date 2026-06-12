@@ -182,6 +182,63 @@ namespace AQueen.Tests.BackgroundTasks
                 "With no topic the question must carry a null thread id.");
         }
 
+        // AB#518: a Comms outage when sending the question (NotifyAsync throws, e.g.
+        // HttpRequestException "connection refused" because the Comms service is down)
+        // must NOT crash the run — that exception once propagated out of the run and
+        // crashed RunExecutionService, leaving the run failed with no outcome.json.
+        // It must ALSO fail-fast: an undelivered question has zero chance of an answer,
+        // so AwaitAnswerAsync must reach the safe-pause signal (TimeoutException) PROMPTLY
+        // rather than park the serial executor for the whole answer timeout. The timeout
+        // here is deliberately large (1 hour) so a pass proves the fail-fast path, not a
+        // race against an expiring timer.
+        [TestMethod]
+        public async Task AwaitAnswerAsync_CommsOutageOnSend_FailFastsToSafePause_WellUnderTimeout()
+        {
+            // Retrieve — a Comms client that throws on every NotifyAsync (service down).
+            var comms = new ThrowingCommsClient(
+                new HttpRequestException("Connection refused (localhost:5080)"));
+            var awaiter = Build(comms);
+
+            // Capture — a 1-hour timeout; the run must NOT park on it. The send fails,
+            // so the await must reach safe-pause immediately. Measure the elapsed time.
+            var hourTimeout = TimeSpan.FromHours(1);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var ex = await Assert.ThrowsExactlyAsync<TimeoutException>(
+                () => awaiter.AwaitAnswerAsync("run-outage", "Which env?", hourTimeout, CancellationToken.None))
+                .ConfigureAwait(false);
+            sw.Stop();
+
+            // Assert — safe-paused promptly (well under the configured 1h timeout),
+            // proving it fail-fasted on the failed send instead of parking the executor.
+            Assert.IsTrue(sw.Elapsed < TimeSpan.FromSeconds(5),
+                $"Expected a prompt fail-fast safe-pause; took {sw.Elapsed.TotalSeconds:0.#}s.");
+            Assert.IsTrue(ex.Message.Contains("could not be delivered", StringComparison.Ordinal),
+                "The safe-pause must be attributed to the undelivered question.");
+
+            // And the slot was released: a late TryResolve finds nothing to resolve.
+            Assert.IsFalse(awaiter.TryResolve("run-outage", "too-late"),
+                "After a fail-fast safe-pause the awaiter slot must be removed.");
+        }
+
+        // ICommsClient fake that throws on NotifyAsync to simulate a Comms outage.
+        private sealed class ThrowingCommsClient(Exception toThrow) : ICommsClient
+        {
+            public Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
+                => throw toThrow;
+
+            public Task<Answer> AskAsync(ApprovalRequest request, CancellationToken ct)
+                => throw new NotSupportedException();
+
+            public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
+                => throw new NotSupportedException();
+
+            public Task<Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
+                => throw new NotSupportedException();
+
+            public Task<Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => throw new NotSupportedException();
+        }
+
         // Real ServiceScopeFactory so the awaiter's per-send scope-resolve of the
         // scoped ICommsClient is exercised, not bypassed.
         private static IRunInputAwaiter Build(ICommsClient comms, IRunTopicMap topicMap = null)
