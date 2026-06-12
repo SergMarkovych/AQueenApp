@@ -111,3 +111,31 @@ across spaces and tokens leak into other positional parameters.
   needs a goal that describes the bug shape without revealing the
   hidden reference-test inputs). Each row in `results.jsonl` carries
   `goalSource: 'fixture' | 'default'` to make the dispatch auditable.
+
+## Unattended real-chore run (ADR-0012 gate)
+
+`run-unattended-chore.ps1` is the sibling harness for the ADR-0012 promotion
+gate (AB#509). Unlike the bake-off above (multi-trial *fixtures*), it runs
+AQueen against **one real chore, unattended**, and measures whether it *nets
+time saved* vs a human baseline — the actual gate criterion.
+
+```powershell
+pwsh -NoProfile -File tools\bench\run-unattended-chore.ps1 `
+    -Goal 'Fix the failing CbpHttpSource ingest test.' `
+    -WorkingDir 'D:\git\_scratch\cross-rulings-bench-copy' `
+    -HumanBaselineMinutes 25 -Label cbp-ingest -AllowInPlaceEdits
+```
+
+- **The agent edits `-WorkingDir` IN PLACE** (`EditFileHandler` temp+renames
+  under WorkingDir — there is no internal sandbox). Point it at a throwaway
+  COPY or `git worktree`, NEVER the live checkout. The guard refuses any
+  git-repo WorkingDir (clean or dirty, including subdirs) unless
+  `-AllowInPlaceEdits`, and fails closed if `git` is unavailable.
+- **Verdict** is `ACCELERATION` only if the run succeeded AND net time saved
+  > 0 AND post-run review time was accounted. Omitting `-ReviewMinutes` yields
+  `ACCELERATION-PROVISIONAL` (never a final gate pass) — re-run the accounting
+  with the real review/fix time before recording the AB#510 decision. An
+  unattended *success* that needed heavy human review afterwards is not yet a
+  force-multiplier.
+- Output: `tools\bench\results\unattended\unattended-<stamp>.{jsonl,md}`
+  (under the gitignored `results/` tree).
