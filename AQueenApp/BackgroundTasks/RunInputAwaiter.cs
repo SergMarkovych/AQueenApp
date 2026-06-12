@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using AQueen.Types.Configurations;
 using Comms.Helper;
 using Comms.Models;
@@ -120,23 +121,46 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
+        // AB#518: sending the question is best-effort. A Comms outage (e.g. the
+        // service is down — HttpRequestException "connection refused") must NOT
+        // propagate out of the run: it would crash RunExecutionService and leave
+        // the run failed with no outcome.json. We log and swallow the send failure;
+        // the run still parks and safe-pauses on AwaitAnswerAsync's timeout
+        // (StopCondition.AwaitingInputTimedOut), so the outcome is always written.
+        // Genuine caller cancellation is re-thrown so the engine's own path runs.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A failure to deliver the question to the owner (Comms down) "
+                + "must not crash the run; it is logged and the run safe-pauses on timeout.")]
         private async Task SendQuestionAsync(string runId, string question, CancellationToken ct)
         {
-            using var scope = scopeFactory.CreateScope();
-            var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
-            // AB#453: thread the question into the run's forum topic when it has one, so
-            // the owner's reply comes back carrying that thread id and tier-1 routing can
-            // pin it to this run. Null (no topic) routes to the group root — harmless.
-            await comms.NotifyAsync(
-                new NotifyMessage
-                {
-                    Text = question,
-                    ChannelId = _options.ChannelId,
-                    Severity = Severity.Info,
-                    MessageThreadId = topicMap.GetThreadId(runId),
-                },
-                ct).ConfigureAwait(false);
-            logger.LogInformation("Run {RunId} paused awaiting a human answer; question sent to owner.", runId);
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
+                // AB#453: thread the question into the run's forum topic when it has one, so
+                // the owner's reply comes back carrying that thread id and tier-1 routing can
+                // pin it to this run. Null (no topic) routes to the group root — harmless.
+                await comms.NotifyAsync(
+                    new NotifyMessage
+                    {
+                        Text = question,
+                        ChannelId = _options.ChannelId,
+                        Severity = Severity.Info,
+                        MessageThreadId = topicMap.GetThreadId(runId),
+                    },
+                    ct).ConfigureAwait(false);
+                logger.LogInformation("Run {RunId} paused awaiting a human answer; question sent to owner.", runId);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex,
+                    "Run {RunId} could not send its question to the owner (Comms unreachable); "
+                    + "the run will park and safe-pause on the answer timeout.", runId);
+            }
         }
     }
 }

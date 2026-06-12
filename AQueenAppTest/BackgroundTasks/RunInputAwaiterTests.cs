@@ -182,6 +182,64 @@ namespace AQueen.Tests.BackgroundTasks
                 "With no topic the question must carry a null thread id.");
         }
 
+        // AB#518: a Comms outage when sending the question (NotifyAsync throws, e.g.
+        // HttpRequestException "connection refused" because the Comms service is down)
+        // must NOT fault the await — that exception propagated out of the run and
+        // crashed RunExecutionService, leaving the run failed with no outcome.json.
+        // The send is best-effort: it is logged and swallowed, the run still parks
+        // and is resolvable, so the outcome is always produced.
+        [TestMethod]
+        public async Task AwaitAnswerAsync_CommsOutageOnSend_DoesNotFaultTheAwait_AndStillResolves()
+        {
+            // Retrieve — a Comms client that throws on every NotifyAsync (service down).
+            var comms = new ThrowingCommsClient(
+                new HttpRequestException("Connection refused (localhost:5080)"));
+            var awaiter = Build(comms);
+
+            // Capture — park the await despite the failed send, then resolve it once
+            // the run is parked (TryResolve has a side effect, so it is called exactly
+            // once and the success is captured, not re-evaluated).
+            var awaiting = awaiter.AwaitAnswerAsync(
+                "run-outage", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
+
+            bool resolved = false;
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!resolved && DateTime.UtcNow < deadline)
+            {
+                resolved = awaiter.TryResolve("run-outage", "staging");
+                if (!resolved)
+                {
+                    await Task.Delay(5).ConfigureAwait(false);
+                }
+            }
+
+            var answer = await awaiting.ConfigureAwait(false);
+
+            // Assert — the run parked despite the failed send, and the Comms failure
+            // did not surface: the await completed normally with the supplied answer.
+            Assert.IsTrue(resolved, "The run must park despite the failed question send.");
+            Assert.AreEqual("staging", answer);
+        }
+
+        // ICommsClient fake that throws on NotifyAsync to simulate a Comms outage.
+        private sealed class ThrowingCommsClient(Exception toThrow) : ICommsClient
+        {
+            public Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
+                => throw toThrow;
+
+            public Task<Answer> AskAsync(ApprovalRequest request, CancellationToken ct)
+                => throw new NotSupportedException();
+
+            public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
+                => throw new NotSupportedException();
+
+            public Task<Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
+                => throw new NotSupportedException();
+
+            public Task<Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => throw new NotSupportedException();
+        }
+
         // Real ServiceScopeFactory so the awaiter's per-send scope-resolve of the
         // scoped ICommsClient is exercised, not bypassed.
         private static IRunInputAwaiter Build(ICommsClient comms, IRunTopicMap topicMap = null)
