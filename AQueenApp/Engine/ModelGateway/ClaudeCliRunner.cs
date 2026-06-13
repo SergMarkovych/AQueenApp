@@ -7,14 +7,15 @@ namespace AQueen.App.Engine.ModelGateway;
 
 // Real IClaudeCliRunner. Shells claude.exe with subscription auth (no API key):
 //
-//   claude -p "<prompt>" --output-format json --tools "" --max-turns 1 [--model <m>]
+//   <prompt on stdin> | claude -p --output-format json --tools "" --max-turns 1 [--model <m>]
 //
-// --tools "" disables the built-in tool surface and --max-turns 1 hard-caps the
-// agent loop, so the call returns in a single turn (num_turns:1) instead of
-// running multi-turn tool use. (--allowedTools is the auto-APPROVE list, NOT a
-// restriction — empirically it still let the agent edit files; --tools ""
-// + --max-turns 1 is the correct single-call mechanism. See ADR-0013.) Empty
-// stdin is redirected in to avoid the CLI's ~3s "wait for piped input" delay.
+// The prompt is piped on STDIN, not passed as a CLI argument: a real gateway
+// prompt is ~39k chars and an argv entry that large fails with "Argument list
+// too long". --tools "" disables the built-in tool surface and --max-turns 1
+// hard-caps the agent loop, so the call returns in a single turn (num_turns:1)
+// instead of running multi-turn tool use. (--allowedTools is the auto-APPROVE
+// list, NOT a restriction — empirically it still let the agent edit files;
+// --tools "" + --max-turns 1 is the correct single-call mechanism. See ADR-0013.)
 // Stdout carries the result envelope; stderr is folded into the failure message
 // so a non-zero exit is diagnosable.
 public sealed class ClaudeCliRunner : IClaudeCliRunner
@@ -42,7 +43,6 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
             CreateNoWindow = true,
         };
         psi.ArgumentList.Add("-p");
-        psi.ArgumentList.Add(prompt);
         psi.ArgumentList.Add("--output-format");
         psi.ArgumentList.Add("json");
         psi.ArgumentList.Add("--tools");
@@ -67,11 +67,30 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
                 $"Failed to start claude CLI at '{_settings.ExePath}'. Ensure claude.exe is installed and on PATH.", ex);
         }
 
-        // Close stdin immediately (empty input) so the CLI doesn't wait on it.
-        process.StandardInput.Close();
-
+        // Start the output readers BEFORE writing stdin. A large prompt written to a
+        // stdin pipe nobody is draining could deadlock against a CLI that emits output
+        // before consuming all input (both pipes full, both sides blocked). Reading
+        // concurrently with the write removes that hazard.
         var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
         var stderrTask = process.StandardError.ReadToEndAsync(ct);
+
+        // The prompt goes on STDIN, not as a CLI argument. A real gateway prompt is
+        // ~39k chars; passing it as an argv entry fails with "Argument list too long"
+        // (the OS arg-length cap) and the CLI exits non-zero. `claude -p` with no
+        // positional prompt reads the prompt from stdin. Write it, then close stdin so
+        // the CLI stops waiting for input. A broken-pipe write (CLI errored before
+        // reading) is swallowed — the exit code + stderr below are the real diagnosis.
+        try
+        {
+            await process.StandardInput.WriteAsync(prompt.AsMemory(), ct).ConfigureAwait(false);
+            process.StandardInput.Close();
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(_settings.TimeoutSeconds));
