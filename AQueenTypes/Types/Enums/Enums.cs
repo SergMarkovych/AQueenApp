@@ -24,6 +24,11 @@ public enum ActionKind
     RunTests,
     ListFiles,
 
+    // AB#538: targeted find/replace edit (wire name replace_in_file). Replaces a
+    // unique snippet in a file rather than rewriting the whole file. Unblocks
+    // models that propose line-level edits.
+    ReplaceInFile,
+
     // AB#449: a control-plane action (not a sandbox/file action). The model emits
     // it to ask the owner a free-text question mid-run; the IdeAnt loop resolves it
     // via IRunInputAwaiter rather than the action dispatcher. Wire name: ask_owner.

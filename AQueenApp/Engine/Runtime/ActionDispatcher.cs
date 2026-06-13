@@ -180,11 +180,12 @@ public sealed class ActionDispatcher : IActionDispatcher
 
     private static string ActionKindWireName(ActionKind kind) => kind switch
     {
-        ActionKind.ListFiles => "list_files",
-        ActionKind.ReadFile  => "read_file",
-        ActionKind.EditFile  => "edit_file",
-        ActionKind.RunTests  => "run_tests",
-        ActionKind.AskOwner  => "ask_owner",
+        ActionKind.ListFiles      => "list_files",
+        ActionKind.ReadFile       => "read_file",
+        ActionKind.EditFile       => "edit_file",
+        ActionKind.ReplaceInFile  => "replace_in_file",
+        ActionKind.RunTests       => "run_tests",
+        ActionKind.AskOwner       => "ask_owner",
         _                    => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 }

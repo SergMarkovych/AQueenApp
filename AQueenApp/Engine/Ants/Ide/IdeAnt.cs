@@ -97,15 +97,19 @@ public sealed class IdeAnt : IExecutionAnt
         + "Use 'src/Foo.cs', NOT an absolute path like 'D:/...' or '/home/...'. "
         + "Absolute or rooted paths are rejected by the sandbox.\n"
         + "- Use read_file to inspect a source file before editing it.\n"
-        + "- Use edit_file to fix bugs. You MUST pass the exact current whole-file content as "
+        + "- PREFER replace_in_file for targeted fixes: pass the exact snippet to change as "
+        + "oldString (copied verbatim from read_file, with enough surrounding context that it is "
+        + "UNIQUE in the file) and its replacement as newString. oldString must match EXACTLY ONCE — "
+        + "if it is rejected as not-found or ambiguous, re-read the file and copy a longer unique snippet.\n"
+        + "- Use edit_file only to rewrite a WHOLE file. You MUST pass the exact current whole-file content as "
         + "oldContent (the edit is a whole-file compare-and-swap). Copy oldContent verbatim "
         + "from what read_file returned — do not reformat, trim, or 'clean up' whitespace.\n"
         + "- Use run_tests to check progress.\n"
         + "- Make the SMALLEST change that makes the failing test pass. Edit only the specific "
         + "method(s) named or exercised by the failing test. Do NOT modify unrelated methods or "
         + "files, even if they look similar or you think they could be improved.\n"
-        + "- After you read a file and identify the bug, immediately call edit_file with the "
-        + "corrected whole-file content — do not describe the fix in prose. Reply without a tool "
+        + "- After you read a file and identify the bug, immediately call replace_in_file (or edit_file "
+        + "for a whole-file rewrite) with the fix — do not describe the fix in prose. Reply without a tool "
         + "call only when the tests already pass.\n"
         + "- When the tests pass, reply with a short confirmation and NO tool call.\n"
         + "- Use ask_owner ONLY when you are genuinely blocked on a decision a human must make "
@@ -740,6 +744,10 @@ public sealed class IdeAnt : IExecutionAnt
         ActionKind.ReadFile => "Read a source file's full contents. Input: { path }.",
         ActionKind.EditFile => "Replace a source file's whole content. Input: { path, oldContent, newContent }. "
             + "oldContent must equal the file's exact current content.",
+        ActionKind.ReplaceInFile => "Find/replace a unique snippet in a source file. Input: { path, oldString, newString }. "
+            + "oldString MUST occur EXACTLY ONCE in the file — copy it verbatim from read_file with enough "
+            + "surrounding context to be unique. Zero matches or multiple matches are rejected (no write). "
+            + "Output: { path, occurrencesReplaced, bytesWritten }.",
         ActionKind.RunTests => "Run the project's test command. Input: {}.",
         ActionKind.AskOwner => "Ask the human owner a free-text question and wait for their answer. "
             + "Input: { question }. The run pauses until the owner replies; the answer arrives as the "
@@ -753,6 +761,7 @@ public sealed class IdeAnt : IExecutionAnt
         ActionKind.ListFiles => "list_files",
         ActionKind.ReadFile => "read_file",
         ActionKind.EditFile => "edit_file",
+        ActionKind.ReplaceInFile => "replace_in_file",
         ActionKind.RunTests => "run_tests",
         ActionKind.AskOwner => "ask_owner",
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
@@ -763,6 +772,7 @@ public sealed class IdeAnt : IExecutionAnt
         "list_files" => ActionKind.ListFiles,
         "read_file" => ActionKind.ReadFile,
         "edit_file" => ActionKind.EditFile,
+        "replace_in_file" => ActionKind.ReplaceInFile,
         "run_tests" => ActionKind.RunTests,
         "ask_owner" => ActionKind.AskOwner,
         _ => throw new ContractViolationException("unknown-tool", $"model requested unknown tool '{name}'."),
