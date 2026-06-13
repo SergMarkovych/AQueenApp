@@ -17,6 +17,7 @@
 #   pwsh -NoProfile -File tools/bench/run-unattended-chore.ps1 `
 #       -Goal 'Fix the failing CbpHttpSource ingest test.' `
 #       -WorkingDir 'D:/git/_scratch/cross-rulings-bench-copy' `
+#       -PreconditionTestCmd 'dotnet test tests/CrossRulingsBench.Tests --nologo' `
 #       -HumanBaselineMinutes 25 -Label cbp-ingest -AllowInPlaceEdits
 #   # 3. Fill -ReviewMinutes with the ACTUAL post-run human review/fix time and re-run the accounting
 #   #    (without it the verdict is ACCELERATION-PROVISIONAL, never a final gate pass).
@@ -25,6 +26,7 @@
 param(
     [Parameter(Mandatory)][string] $Goal,
     [Parameter(Mandatory)][string] $WorkingDir,            # throwaway copy/worktree of the real repo
+    [Parameter(Mandatory)][string] $PreconditionTestCmd,   # cmd that runs the TARGET failing test in WorkingDir; MUST currently FAIL (red)
     [Parameter(Mandatory)][double] $HumanBaselineMinutes,  # measured/estimated by-hand time this run must beat
     [double] $ReviewMinutes = 0,                           # post-run human review/fix time; omit on first pass
     [string] $ApiBase = 'http://localhost:5000',
@@ -58,6 +60,25 @@ if ($LASTEXITCODE -eq 0 -and $toplevel) {
 else {
     Write-Host "  WARNING: WorkingDir is not a git repo — edits are NOT git-reversible. Ensure it is a throwaway copy." -ForegroundColor Yellow
 }
+
+# Measurement-integrity guard. A chore whose target test ALREADY PASSES cannot be measured: a no-op
+# (agent does nothing) scores tests-pass:pass and is credited as false ACCELERATION. Observed in
+# runId 01KTYKG84AQH78QR0Q6Z3BDN2X (AB#509): the clone was green at step 0, the agent only ran
+# list_files, and the harness reported +11.8 min "saved". So REQUIRE the target test to be RED here,
+# before submit. Run the operator-supplied command in WorkingDir; require a NON-ZERO exit. Fail
+# CLOSED — Invoke-Expression surfacing a missing-command error (via $ErrorActionPreference='Stop')
+# is the correct refusal, never a silent pass.
+Write-Host ("  Precondition: target test must be RED -- {0}" -f $PreconditionTestCmd) -ForegroundColor DarkGray
+Push-Location -LiteralPath $WorkingDir
+try { Invoke-Expression $PreconditionTestCmd 2>&1 | Out-Null; $preExit = $LASTEXITCODE }
+finally { Pop-Location }
+if ($null -eq $preExit) {
+    throw "Precondition command produced no process exit code. Supply a process-based test invocation (e.g. 'dotnet test ...') so RED/GREEN can be detected. Cmd: $PreconditionTestCmd"
+}
+if ($preExit -eq 0) {
+    throw "INVALID PRECONDITION: target test already PASSES (exit 0) in '$WorkingDir' BEFORE the run. The defect is absent, so a no-op would score as false ACCELERATION (see AB#509). Reset the repo to its broken state and re-run. Cmd: $PreconditionTestCmd"
+}
+Write-Host ("  Precondition OK: target test is RED (exit {0}) — the defect is present." -f $preExit) -ForegroundColor DarkGreen
 
 # --- API helpers (mirror tools/bench/run-bench.ps1) -----------------------
 function Start-AqueenRun {
@@ -105,14 +126,26 @@ try {
 
     $outcome = if ($resp.PSObject.Properties['outcome']) { $resp.outcome } else { $null }
     $agentWallMin = [math]::Round(($end - $start).TotalMinutes, 2)
-    $success = [bool]($outcome -and $outcome.result -eq 'success')
+    $runtimeSuccess = [bool]($outcome -and $outcome.result -eq 'success')
+
+    # Independent goal verification (AB#521): do NOT trust outcome.result. Re-run the SAME target test
+    # in WorkingDir AFTER the run; the goal is met only if it now PASSES (exit 0). The precondition
+    # proved it was RED before, so a GREEN here means the run actually fixed it — not a no-op credited
+    # against an already-green tree (the AB#509 run-1 failure mode).
+    Push-Location -LiteralPath $WorkingDir
+    try { Invoke-Expression $PreconditionTestCmd 2>&1 | Out-Null; $postExit = $LASTEXITCODE }
+    finally { Pop-Location }
+    $goalVerified = ($postExit -eq 0)
+    $success = $runtimeSuccess -and $goalVerified
     $netSavedMin = [math]::Round($HumanBaselineMinutes - ($agentWallMin + $ReviewMinutes), 2)
 
-    # Gate: ACCELERATION only if SUCCEEDED *and* net-saved time *and* review time was actually
-    # accounted. An unaccounted run is PROVISIONAL — never a final gate pass — so no downstream
-    # reader (AB#510) can mistake an unreviewed success for acceleration.
+    # Gate: ACCELERATION only if the goal was INDEPENDENTLY verified (target test green) *and*
+    # net-saved time *and* review time was actually accounted. A runtime "success" whose target test
+    # is still RED is SUSPECT-NOOP — never ACCELERATION — so no downstream reader (AB#510) can mistake
+    # a no-op/false success for acceleration.
     $verdict =
-    if (-not $success) { 'NO-ACCELERATION' }
+    if ($runtimeSuccess -and -not $goalVerified) { 'SUSPECT-NOOP' }
+    elseif (-not $success) { 'NO-ACCELERATION' }
     elseif ($netSavedMin -le 0) { 'NO-ACCELERATION' }
     elseif (-not $reviewAccounted) { 'ACCELERATION-PROVISIONAL' }
     else { 'ACCELERATION' }
@@ -126,6 +159,8 @@ try {
         result           = if ($outcome) { $outcome.result } else { $null }
         totalSteps       = if ($outcome) { $outcome.totalSteps } else { $null }
         criticVerdict    = if ($outcome) { $outcome.criticVerdict } else { $null }
+        goalVerified     = $goalVerified
+        verifyExitCode   = $postExit
         agentWallMinutes = $agentWallMin
         humanBaselineMin = $HumanBaselineMinutes
         reviewMinutes    = $ReviewMinutes
@@ -171,12 +206,13 @@ $record | ConvertTo-Json -Depth 6 -Compress | Add-Content -LiteralPath $jsonl -E
 $md = @(
     "# Unattended chore run -- $stamp ($Label)"
     ""
-    "**Verdict: $($record.verdict)**   (gate = result success AND net time saved > 0 AND review accounted)"
+    "**Verdict: $($record.verdict)**   (gate = goal independently verified [target test green post-run] AND net time saved > 0 AND review accounted; SUSPECT-NOOP = runtime success but target test still red)"
     ""
     "| field | value |"
     "|---|---|"
     "| result / status | $($record.result) / $($record.status) |"
     "| critic verdict | $($record.criticVerdict) |"
+    "| goal verified (target test green post-run) | $($record.goalVerified) (exit $($record.verifyExitCode)) |"
     "| steps | $($record.totalSteps) |"
     "| agent wall (min) | $($record.agentWallMinutes) |"
     "| human baseline (min) | $HumanBaselineMinutes |"
