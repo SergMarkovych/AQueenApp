@@ -55,6 +55,76 @@ public sealed class RunStore
             .ConfigureAwait(false);
     }
 
+    // Append-only activity journal (replay cursor) — distinct from ledger.jsonl.
+    // Written AFTER an activity's side-effect completes; a present entry means
+    // the side-effect already landed and must be replayed, not re-executed.
+    public async Task AppendActivityAsync(ActivityJournalEntry entry, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        var dir = RunDirectory(entry.RunId);
+        Directory.CreateDirectory(dir);
+        var line = JsonSerializer.Serialize(entry, AQueenJson.Options) + "\n";
+        await File.AppendAllTextAsync(Path.Combine(dir, "journal.jsonl"), line, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    // Reads the ordered journal for a run. Returns empty when no journal exists
+    // (a fresh run). The order is append order, which is also activity order.
+    public async Task<IReadOnlyList<ActivityJournalEntry>> ReadJournalAsync(Ulid runId, CancellationToken ct)
+    {
+        var path = Path.Combine(RunDirectory(runId), "journal.jsonl");
+        if (!File.Exists(path))
+        {
+            return [];
+        }
+
+        var lines = await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false);
+        var entries = new List<ActivityJournalEntry>();
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            ActivityJournalEntry? entry;
+            try
+            {
+                entry = JsonSerializer.Deserialize<ActivityJournalEntry>(line, AQueenJson.Options);
+            }
+            catch (JsonException) when (IsLastContentLine(lines, i))
+            {
+                // A process killed mid-append leaves a torn final line. Tolerate it:
+                // skip the partial trailing record so the run can still resume (the
+                // unfinished activity simply re-executes live). A parse failure on any
+                // EARLIER line is genuine mid-file corruption and must still throw.
+                break;
+            }
+
+            if (entry is not null)
+            {
+                entries.Add(entry);
+            }
+        }
+        return entries;
+    }
+
+    // A torn write only ever affects the FINAL record. A line is the last
+    // content line when every later line is blank, so a parse failure there is
+    // a truncated tail (skip-safe), not mid-file corruption (must fail loud).
+    private static bool IsLastContentLine(string[] lines, int index)
+    {
+        for (var j = index + 1; j < lines.Length; j++)
+        {
+            if (!string.IsNullOrWhiteSpace(lines[j]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public async Task WriteOutcomeAsync(Outcome outcome, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(outcome);

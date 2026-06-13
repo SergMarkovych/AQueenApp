@@ -11,6 +11,18 @@ internal sealed class FileBaseline
 
     private FileBaseline(Dictionary<string, string> hashes) => _hashes = hashes;
 
+    // AB#528: the run-start baseline must survive a kill/resume. The loop journals
+    // this hash set once at run start and restores it on resume, so the baseline
+    // reflects the ORIGINAL pre-edit state — not the already-mutated working dir a
+    // resume sees. FileUnchangedCheck then yields the same verdict fresh vs resumed.
+    public IReadOnlyDictionary<string, string> Hashes => _hashes;
+
+    public static FileBaseline FromHashes(IReadOnlyDictionary<string, string> hashes)
+    {
+        ArgumentNullException.ThrowIfNull(hashes);
+        return new FileBaseline(new Dictionary<string, string>(hashes, StringComparer.Ordinal));
+    }
+
     public static FileBaseline Capture(string root, string glob)
     {
         var fullRoot = Path.GetFullPath(root);
