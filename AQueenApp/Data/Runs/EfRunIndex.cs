@@ -55,9 +55,11 @@ namespace AQueen.App.Data.Runs
         public IReadOnlyList<RunRecord> GetAll()
         {
             using var context = _contextFactory.CreateDbContext();
+            // SQLite cannot translate ORDER BY on DateTimeOffset; materialize
+            // first, then order client-side. The run index is bounded.
             return context.Runs.AsNoTracking()
-                .OrderByDescending(x => x.CreatedAt)
                 .ToList()
+                .OrderByDescending(x => x.CreatedAt)
                 .Select(ToRecord)
                 .ToList();
         }
