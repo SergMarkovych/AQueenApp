@@ -1,0 +1,114 @@
+{
+  "task_id": "A-001-durable-exec-comparison",
+  "schema_version": "1.0",
+  "parent_id": null,
+  "charter_ref": null,
+  "intent": "Исследовать 3 ведущих durable-execution фреймворка 2026 года и выдать сравнительную таблицу строго в JSON.",
+  "assumptions": [
+    "Доступны web_search и web_fetch",
+    "Открытых источников достаточно для 3 фреймворков"
+  ],
+  "inputs": [
+    {
+      "name": "topic",
+      "type": "text",
+      "value": "durable execution frameworks for LLM agents",
+      "location": null,
+      "description": "Тема исследования"
+    }
+  ],
+  "output_spec": {
+    "type": "json",
+    "format": "application/json",
+    "schema": {
+      "type": "object",
+      "required": ["frameworks"],
+      "properties": {
+        "frameworks": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": ["name", "mechanism", "pros", "cons"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "mechanism": { "type": "string", "minLength": 1 },
+              "pros": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+              "cons": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "location": "ledger://A-001/output.json",
+    "description": "Сравнение ровно 3 фреймворков, каждый с name/mechanism/pros/cons"
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC1",
+      "description": "Выход — валидный JSON, соответствующий output_spec.schema",
+      "check_type": "deterministic",
+      "check_ref": "benchmark/verifiers/A_001.py::validate_json",
+      "required": true,
+      "weight": 1
+    },
+    {
+      "id": "AC2",
+      "description": "Ровно 3 фреймворка, у каждого непустые name/mechanism/pros/cons",
+      "check_type": "deterministic",
+      "check_ref": "benchmark/verifiers/A_001.py::check_three_complete",
+      "required": true,
+      "weight": 1
+    },
+    {
+      "id": "AC3",
+      "description": "Механизм каждого фреймворка корректно отнесён к journal-replay или checkpointing",
+      "check_type": "llm_rubric",
+      "check_ref": "benchmark/rubrics/mechanism_classification.md",
+      "required": true,
+      "weight": 1
+    }
+  ],
+  "constraints": {
+    "max_tokens": 60000,
+    "max_wall_clock_seconds": 600,
+    "max_cost_usd": 1.0,
+    "policy": ["no fabricated sources"]
+  },
+  "allowed_tools": ["web_search", "web_fetch"],
+  "termination_conditions": {
+    "success_predicate": "all required acceptance_criteria pass",
+    "failure_predicates": [
+      "budget exhausted",
+      "fewer than 3 frameworks found after 8 searches"
+    ],
+    "max_steps": 25,
+    "max_no_progress_steps": 4,
+    "requires_verification": true
+  },
+  "verification_method": {
+    "gate1": {
+      "model_tier": "cheap",
+      "scope": "JSON-формат валиден и на каждом шаге есть прогресс",
+      "blocking": true
+    },
+    "gate2": {
+      "model_tier": "strong",
+      "scope": "Полная проверка всех acceptance_criteria",
+      "blocking": true
+    },
+    "deterministic_verifier_ref": "benchmark/verifiers/A_001.py",
+    "evidence_required": ["source_urls", "final_json"]
+  },
+  "decomposition": { "strategy": "none", "subtask_ids": [], "max_depth": null },
+  "ledger_ref": null,
+  "status": "draft",
+  "metadata": {
+    "created_at": "2026-06-11T00:00:00Z",
+    "created_by": "Sergii",
+    "version": 1,
+    "priority": "normal"
+  },
+  "extensions": {}
+}
