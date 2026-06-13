@@ -162,7 +162,7 @@ namespace AQueen.Tests.Engine
                         RedirectStandardError = true,
                     };
                     using var proc = System.Diagnostics.Process.Start(psi)!;
-                    proc.WaitForExit();
+                    await proc.WaitForExitAsync();
                     linkCreated = Directory.Exists(linkDir);
                 }
                 catch
