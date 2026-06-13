@@ -14,6 +14,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
 using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Ants.Ide;
@@ -171,19 +172,40 @@ public sealed class IdeAnt : IExecutionAnt
         var messages = new List<Message>();
         var tools = ToToolDefinitions(contract);
 
-        // Baseline for FileUnchangedCheck success criteria (e.g. tests/** untouched).
-        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
-        var testBaseline = FileBaseline.Capture(workingDir, fileUnchangedGlob);
-
         var usage = new UsageAccumulator();
 
-        // Initial observe: run the test command once so the model sees the failing state.
-        var initialTest = await ProcessRunner
-            .RunAsync(contract.Environment.TestCommand, workingDir, ct)
-            .ConfigureAwait(false);
-        int? lastTestExitCode = initialTest.ExitCode;
+        var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
 
-        var observation = BuildObservation(lastTestExitCode, TrimOutput(initialTest), currentStep: 0);
+        // Baseline for FileUnchangedCheck success criteria (e.g. tests/** untouched).
+        // AB#528: journal the run-start hash set so a resume RESTORES the original
+        // pre-edit baseline instead of recapturing from the already-mutated working
+        // dir — otherwise FileUnchangedCheck could yield opposite results fresh vs
+        // resumed. Captured live once, then replayed deterministically on resume.
+        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
+        var (baselineHashes, _) = await journal
+            .RunActivityAsync(0, "baseline",
+                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
+                    FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
+                ct)
+            .ConfigureAwait(false);
+        var testBaseline = FileBaseline.FromHashes(baselineHashes);
+
+        // Initial observe: run the test command once so the model sees the failing
+        // state. Journaled as step 0 so a resume does not re-run the test command.
+        var (initialVerify, _) = await journal
+            .RunActivityAsync(0, "verify",
+                async token =>
+                {
+                    var run = await ProcessRunner
+                        .RunAsync(contract.Environment.TestCommand, workingDir, token)
+                        .ConfigureAwait(false);
+                    return new VerifyResult(run.ExitCode, TrimOutput(run));
+                },
+                ct)
+            .ConfigureAwait(false);
+        int? lastTestExitCode = initialVerify.ExitCode;
+
+        var observation = BuildObservation(lastTestExitCode, initialVerify.TrimmedOutput ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
         [
             new TextBlock(
@@ -192,12 +214,42 @@ public sealed class IdeAnt : IExecutionAnt
 
         var consecutiveNoToolUseNudges = 0;
 
+        // AB#528: the timeout budget measures LIVE work time (wall time actually
+        // spent executing steps across the original + any resumed passes), NOT
+        // wall-clock since createdAt. A run killed and resumed minutes later must
+        // not trip the deadline on downtime. Per step we journal the cumulative
+        // live-elapsed recorded BEFORE that step ("clock" activity); on resume a
+        // replayed step returns its ORIGINAL recorded cumulative (not re-timed),
+        // so the accumulator is reconstructed exactly, then live timing resumes
+        // for new steps. For an uninterrupted run cumulative live time ~= wall
+        // clock, so normal-case timeout semantics are unchanged.
+        var liveElapsed = TimeSpan.Zero;
+        DateTimeOffset? lastStepStart = null;
+
         for (var step = 1; step <= contract.MaxSteps; step++)
         {
             ct.ThrowIfCancellationRequested();
             var stepStart = _clock.GetUtcNow();
 
-            if (stepStart >= contract.ExpiresAt)
+            // Fold the previous step's live duration into the accumulator. A
+            // replayed step's "clock" below overwrites this with its recorded
+            // value, so resumed steps never contribute re-execution time.
+            if (lastStepStart is { } prior)
+            {
+                liveElapsed += stepStart - prior;
+            }
+            lastStepStart = stepStart;
+
+            var (recordedElapsedMs, elapsedReplayed) = await journal
+                .RunActivityAsync(step, "clock",
+                    _ => Task.FromResult(liveElapsed.TotalMilliseconds), ct)
+                .ConfigureAwait(false);
+            if (elapsedReplayed)
+            {
+                liveElapsed = TimeSpan.FromMilliseconds(recordedElapsedMs);
+            }
+
+            if (liveElapsed >= contract.Timeout.Value)
             {
                 return Stop(StopCondition.TimeoutExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
             }
@@ -221,7 +273,9 @@ public sealed class IdeAnt : IExecutionAnt
                 StopSequences: [],
                 CacheStrategy: CacheStrategy.CacheSystemAndTools);
 
-            var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
+            var (response, _) = await journal
+                .RunActivityAsync(step, "model", token => _gateway.CallAsync(request, token), ct)
+                .ConfigureAwait(false);
             usage.Add(response.Usage);
 
             if (usage.TotalTokens > contract.TokenBudget)
@@ -301,10 +355,20 @@ public sealed class IdeAnt : IExecutionAnt
                 }
 
                 string answer;
+                bool answerReplayed;
                 try
                 {
-                    answer = await _inputAwaiter
-                        .AwaitAnswerAsync(contract.RunId.ToString(), question, _answerTimeout, ct)
+                    // Journal the owner's answer through the same replay primitive as
+                    // every other non-deterministic activity. On a fresh run this awaits
+                    // the owner and records the answer; on resume it returns the recorded
+                    // answer WITHOUT re-prompting (zero duplicate side-effect). A timeout
+                    // or host-shutdown cancellation throws out of the activity BEFORE the
+                    // journal append, so an unresolved await is never journaled and the
+                    // step re-awaits live on resume.
+                    (answer, answerReplayed) = await journal
+                        .RunActivityAsync(step, "ask_owner",
+                            token => _inputAwaiter.AwaitAnswerAsync(contract.RunId.ToString(), question, _answerTimeout, token),
+                            ct)
                         .ConfigureAwait(false);
                 }
                 catch (TimeoutException tex)
@@ -332,7 +396,10 @@ public sealed class IdeAnt : IExecutionAnt
                     new Verification(VerificationStatus.Pass, "ask_owner: answer received", []),
                     response.Usage, stepStart);
                 ledger.Add(askEntry);
-                await _runStore.AppendLedgerEntryAsync(askEntry, ct).ConfigureAwait(false);
+                if (!answerReplayed)
+                {
+                    await _runStore.AppendLedgerEntryAsync(askEntry, ct).ConfigureAwait(false);
+                }
 
                 // Feed the owner's answer back into the conversation as the next
                 // observation (same tool-result shape every other action uses).
@@ -370,9 +437,13 @@ public sealed class IdeAnt : IExecutionAnt
             }
 
             ActionResult actionResult;
+            bool actionReplayed;
             try
             {
-                actionResult = await _dispatcher.DispatchAsync(action, contract, ct).ConfigureAwait(false);
+                (actionResult, actionReplayed) = await journal
+                    .RunActivityAsync(step, "action",
+                        token => _dispatcher.DispatchAsync(action, contract, token), ct)
+                    .ConfigureAwait(false);
             }
             catch (ContractViolationException cve)
             {
@@ -402,10 +473,18 @@ public sealed class IdeAnt : IExecutionAnt
             if (verificationRule is not null && actionResult.Status == ActionResultStatus.Ok)
             {
                 // v1: the only verification rule re-runs the test command.
-                var verifyTest = await ProcessRunner
-                    .RunAsync(contract.Environment.TestCommand, workingDir, ct)
+                var (verifyResult, _) = await journal
+                    .RunActivityAsync(step, "verify",
+                        async token =>
+                        {
+                            var verifyTest = await ProcessRunner
+                                .RunAsync(contract.Environment.TestCommand, workingDir, token)
+                                .ConfigureAwait(false);
+                            return new VerifyResult(verifyTest.ExitCode, null);
+                        },
+                        ct)
                     .ConfigureAwait(false);
-                lastTestExitCode = verifyTest.ExitCode;
+                lastTestExitCode = verifyResult.ExitCode;
                 var rulePass = CriteriaEvaluator.Passes(verificationRule.Check, lastTestExitCode, testBaseline, workingDir);
                 verification = new Verification(
                     rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
@@ -431,7 +510,10 @@ public sealed class IdeAnt : IExecutionAnt
                 contract, step, observation, interpretationText, action,
                 actionResult, verification, response.Usage, stepStart);
             ledger.Add(entry);
-            await _runStore.AppendLedgerEntryAsync(entry, ct).ConfigureAwait(false);
+            if (!actionReplayed)
+            {
+                await _runStore.AppendLedgerEntryAsync(entry, ct).ConfigureAwait(false);
+            }
 
             // Feed the action result back into the conversation.
             messages.Add(new Message(MessageRole.User,
@@ -803,6 +885,68 @@ public sealed class IdeAnt : IExecutionAnt
     private sealed record ObservationView(JsonElement Payload, string RawText)
     {
         public Observation ToObservation() => new("v1-ide-observation", Payload);
+    }
+
+    // What the verify activity journals: the test exit code drives control flow
+    // downstream (verification status, criteria evaluation); capturing it inside
+    // the journaled result makes replay deterministic without re-running the test
+    // command. TrimmedOutput is captured only for the step-0 initial observe,
+    // whose text feeds the first model prompt — null for per-step verifies.
+    private sealed record VerifyResult(int? ExitCode, string? TrimmedOutput);
+
+    // Durable-Functions-style replay cursor for one run. Holds the journal loaded
+    // at run start keyed by (stepNumber, kind); RunActivityAsync replays a present
+    // key without executing, else executes once and appends. The journal IS the
+    // cursor — no explicit resumeFromStep is threaded.
+    private sealed class RunJournalContext
+    {
+        private readonly RunStore _runStore;
+        private readonly Ulid _runId;
+        private readonly Dictionary<(int Step, string Kind), string> _replay;
+
+        private RunJournalContext(RunStore runStore, Ulid runId, Dictionary<(int, string), string> replay)
+        {
+            _runStore = runStore;
+            _runId = runId;
+            _replay = replay;
+        }
+
+        public static async Task<RunJournalContext> LoadAsync(RunStore runStore, Ulid runId, CancellationToken ct)
+        {
+            var journal = await runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
+            var replay = new Dictionary<(int, string), string>(journal.Count);
+            foreach (var entry in journal)
+            {
+                replay[(entry.StepNumber, entry.Kind)] = entry.ResultJson;
+            }
+            return new RunJournalContext(runStore, runId, replay);
+        }
+
+        // Replay-or-execute. On a journaled key: deserialize the stored result and
+        // return it WITHOUT running activity (no model call, no side-effect),
+        // Replayed=true. Otherwise: run activity, serialize, append to the journal
+        // AFTER the side-effect completed, return Replayed=false.
+        public async Task<(T Value, bool Replayed)> RunActivityAsync<T>(
+            int stepNumber,
+            string kind,
+            Func<CancellationToken, Task<T>> activity,
+            CancellationToken ct)
+        {
+            if (_replay.TryGetValue((stepNumber, kind), out var journaledJson))
+            {
+                var replayed = JsonSerializer.Deserialize<T>(journaledJson, AQueenJson.Options)
+                    ?? throw new InvalidOperationException(
+                        $"journal entry for (step {stepNumber}, kind '{kind}') deserialized to null.");
+                return (replayed, true);
+            }
+
+            var value = await activity(ct).ConfigureAwait(false);
+            var json = JsonSerializer.Serialize(value, AQueenJson.Options);
+            await _runStore
+                .AppendActivityAsync(new ActivityJournalEntry(_runId, stepNumber, kind, json, DateTimeOffset.UtcNow), ct)
+                .ConfigureAwait(false);
+            return (value, false);
+        }
     }
 
     // Accumulates per-call usage into run totals.

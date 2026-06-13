@@ -1,0 +1,526 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AQueen.App.BackgroundTasks;
+using AQueen.App.Engine.Ants.Ide;
+using AQueen.App.Engine.ModelGateway;
+using AQueen.App.Engine.Persistence;
+using AQueen.App.Engine.Runtime;
+using AQueen.Types;
+using AQueen.Types.Configurations;
+using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    // AB#528: durable activity journaling + kill-mid-run resume. The IdeAnt loop
+    // journals each non-deterministic activity (model / action / verify) to
+    // journal.jsonl AFTER its side-effect lands. A resume re-invokes RunAsync with
+    // the same runId + same RunStore: journaled activities replay from disk with
+    // no model call and no side-effect, then the loop continues LIVE from the first
+    // un-journaled activity. The load-bearing guarantee: zero duplicate side-effects.
+    [TestClass]
+    public class IdeAntDurabilityTests
+    {
+        private string _workingDir;
+        private string _sourcePath;
+        private string _runsRoot;
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-dur-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path.Combine(_workingDir, "src"));
+            _sourcePath = Path.Combine(_workingDir, "src", "Calculator.cs");
+            File.WriteAllText(_sourcePath, OriginalSource);
+            _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_workingDir, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(_runsRoot, recursive: true); } catch (IOException) { }
+        }
+
+        [TestMethod]
+        public async Task KillMidRun_Resume_ReplaysJournaledSteps_WithZeroDuplicateSideEffects()
+        {
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // Pass 1: step 1 emits the edit, the edit lands + journals, then the
+            // step-2 model call faults (simulated process kill AFTER step 1's
+            // activities are journaled).
+            var spyEdit = new SpyEditFileHandler();
+            var pass1Gateway = new ScriptedGateway(killOnStep: 2);
+            var ant1 = BuildAnt(pass1Gateway, spyEdit, runStore);
+
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(1, spyEdit.InvocationCount, "Pass 1 must apply the edit exactly once before the kill.");
+            var afterPass1 = await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false);
+            Assert.AreEqual(FixedSource, afterPass1, "The edit side-effect must have landed before the kill.");
+
+            var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEquivalent(
+                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model"), (1, "action"), (1, "verify"), (2, "clock") },
+                journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
+                "Pass 1 must journal the step-0 baseline + observe, step 1's clock/model/action/verify, and step 2's clock (written before the step-2 model call faults).");
+
+            // Pass 2 (resume): re-invoke RunAsync with the SAME runId + SAME RunStore.
+            // The journaled step-1 activities replay from disk — the edit handler is
+            // NOT invoked again, the gateway is NOT called for step 1 — and the loop
+            // continues LIVE from the un-journaled step-2 model call (a text-stop).
+            var spyEdit2 = new SpyEditFileHandler();
+            var pass2Gateway = new ScriptedGateway(killOnStep: null);
+            var ant2 = BuildAnt(pass2Gateway, spyEdit2, runStore);
+
+            _ = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(0, spyEdit2.InvocationCount,
+                "Resume must NOT re-execute the journaled edit — its side-effect already landed in pass 1.");
+            Assert.AreEqual(1, pass2Gateway.LiveCallCount,
+                "Resume replays step 1's model call from the journal; only the un-journaled step-2 call goes live.");
+            Assert.AreEqual(2, pass2Gateway.FirstLiveStep,
+                "The first LIVE model call on resume must be step 2 — step 1 was replayed.");
+
+            var afterResume = await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false);
+            Assert.AreEqual(FixedSource, afterResume,
+                "The file content after resume must equal the single edit applied in pass 1 — no duplicate write.");
+
+            // The edit handler was invoked EXACTLY ONCE across both passes.
+            Assert.AreEqual(1, spyEdit.InvocationCount + spyEdit2.InvocationCount,
+                "Across the kill + resume, the side-effecting edit must run exactly once (zero duplicates).");
+        }
+
+        [TestMethod]
+        public async Task UninterruptedRun_AndResumedRun_ProduceTheSameOutcome()
+        {
+            // Control: a single uninterrupted run reaches the same terminal outcome
+            // as the kill+resume run, with the edit applied exactly once.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            var spyEdit = new SpyEditFileHandler();
+            var gateway = new ScriptedGateway(killOnStep: null);
+            var ant = BuildAnt(gateway, spyEdit, runStore);
+
+            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(1, spyEdit.InvocationCount, "An uninterrupted run applies the edit exactly once.");
+            var content = await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false);
+            Assert.AreEqual(FixedSource, content);
+            Assert.AreEqual(OutcomeResult.Stopped, result.Result,
+                "With empty success criteria and MaxSteps=2, the scripted edit→stop flow terminates as Stopped (MaxStepsExceeded) without faulting.");
+        }
+
+        [TestMethod]
+        public async Task ResumeLongAfterDeadline_ReplaysJournaledSteps_AndReachesSameOutcome()
+        {
+            // AB#528 FIX 1: the timeout budget must measure LIVE execution time, not
+            // wall-clock since createdAt. A run killed mid-way and resumed long after
+            // the original deadline must still replay journaled steps and continue to
+            // the same terminal outcome — the downtime between kill and resume does
+            // NOT consume the budget. The contract is built ONCE (not re-Planned), so
+            // its 5-minute Timeout is fixed across both passes.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // Anchor the fake clock at the contract's CreatedAt so the absolute
+            // wall-clock deadline (CreatedAt + 5-min Timeout) is meaningful: pass-1
+            // steps sit just after CreatedAt (well inside it), and the +1h advance
+            // below pushes past it — tripping the OLD absolute-deadline check on
+            // resume, which this test guards against.
+            var clock = new ManualClock(contract.CreatedAt);
+
+            // Pass 1: step 1 applies the edit + journals; the step-2 model call faults
+            // (simulated kill). Each pass-1 step consumes only milliseconds of LIVE time.
+            var spyEdit1 = new SpyEditFileHandler();
+            var pass1Gateway = new ScriptedGateway(killOnStep: 2);
+            var ant1 = BuildAnt(pass1Gateway, spyEdit1, runStore, clock);
+
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(1, spyEdit1.InvocationCount, "Pass 1 must apply the edit exactly once before the kill.");
+
+            // Advance the clock FAR past the original 5-minute deadline. With an
+            // absolute wall-clock deadline this alone would force an immediate
+            // TimeoutExceeded on resume before any journaled step replayed.
+            clock.Advance(TimeSpan.FromHours(1));
+
+            var spyEdit2 = new SpyEditFileHandler();
+            var pass2Gateway = new ScriptedGateway(killOnStep: null);
+            var ant2 = BuildAnt(pass2Gateway, spyEdit2, runStore, clock);
+
+            var resumed = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(0, spyEdit2.InvocationCount,
+                "Resume must replay the journaled edit, not re-execute it — even resuming an hour past the original deadline.");
+            Assert.AreEqual(OutcomeResult.Stopped, resumed.Result,
+                "Resume must reach the same terminal outcome as an uninterrupted control run, not TimeoutExceeded.");
+            Assert.IsNotNull(resumed.FailureHandling);
+            Assert.AreNotEqual(AQueen.Types.Enums.StopCondition.TimeoutExceeded, resumed.FailureHandling!.StopCondition,
+                "A resume past the original wall-clock deadline must NOT trip the live-time budget on downtime.");
+
+            var afterResume = await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false);
+            Assert.AreEqual(FixedSource, afterResume, "The single pass-1 edit must be the only write.");
+        }
+
+        [TestMethod]
+        public async Task TailEditReExecutedAfterMidWriteKill_IsIdempotent_NoDuplicateWrite()
+        {
+            // The hardest idempotency edge: a process killed AFTER the edit's
+            // File.Move landed but BEFORE its journal write. On resume the action
+            // is NOT journaled, so it re-executes LIVE. Simulated directly: the
+            // file already holds the fixed content (the landed side-effect), and
+            // the re-executed edit carries the ORIGINAL oldContent. EditFileHandler's
+            // compare-and-swap must reject it (current != oldContent) and NOT write
+            // a second time — proving the tail re-execute cannot duplicate the write.
+            await File.WriteAllTextAsync(_sourcePath, FixedSource).ConfigureAwait(false);
+            var before = await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false);
+
+            var contract = DurabilityContract(_workingDir, Ulid.New());
+            var input = JsonSerializer.SerializeToElement(new JsonObject
+            {
+                ["path"] = "src/Calculator.cs",
+                ["oldContent"] = OriginalSource,
+                ["newContent"] = FixedSource,
+            });
+
+            var result = await new EditFileHandler()
+                .ExecuteAsync(input, contract, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsFalse(result.Ok, "The re-executed tail edit must be rejected by the CAS guard, not re-applied.");
+            var after = await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false);
+            Assert.AreEqual(before, after, "A re-executed tail edit must not write the file a second time.");
+        }
+
+        [TestMethod]
+        public async Task ReadJournal_TolerantOfTornFinalLine_ReturnsWellFormedPrefix()
+        {
+            // AB#528 FIX 2: a process killed mid-File.AppendAllTextAsync leaves a
+            // truncated final line. ReadJournalAsync must skip that torn tail and
+            // return the well-formed prefix so the run can still resume.
+            var runId = Ulid.New();
+            var runStore = new RunStore(_runsRoot);
+
+            await runStore.AppendActivityAsync(
+                new ActivityJournalEntry(runId, 0, "verify", "{\"ExitCode\":1,\"TrimmedOutput\":\"x\"}", DateTimeOffset.UnixEpoch),
+                CancellationToken.None).ConfigureAwait(false);
+            await runStore.AppendActivityAsync(
+                new ActivityJournalEntry(runId, 1, "model", "{\"ok\":true}", DateTimeOffset.UnixEpoch),
+                CancellationToken.None).ConfigureAwait(false);
+
+            // Append a torn final line: a partial JSON object with no terminating
+            // brace, exactly what a mid-append kill leaves behind.
+            var journalPath = Path.Combine(runStore.RunDirectory(runId), "journal.jsonl");
+            await File.AppendAllTextAsync(journalPath, "{\"RunId\":\"01HZZ", CancellationToken.None).ConfigureAwait(false);
+
+            var entries = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            CollectionAssert.AreEquivalent(
+                new[] { (0, "verify"), (1, "model") },
+                entries.Select(e => (e.StepNumber, e.Kind)).ToArray(),
+                "The torn final line must be skipped, leaving the two well-formed entries.");
+        }
+
+        [TestMethod]
+        public async Task ReadJournal_FailsLoudOnMidFileCorruption()
+        {
+            // AB#528 FIX 2 (negative): a parse failure on a NON-last line is genuine
+            // corruption, not a torn tail — it must still throw, never be silently
+            // swallowed (which would let a run resume from a wrong cursor).
+            var runId = Ulid.New();
+            var runStore = new RunStore(_runsRoot);
+            var journalPath = Path.Combine(runStore.RunDirectory(runId), "journal.jsonl");
+            Directory.CreateDirectory(runStore.RunDirectory(runId));
+
+            // A corrupt FIRST line followed by a well-formed last line.
+            await runStore.AppendActivityAsync(
+                new ActivityJournalEntry(runId, 1, "model", "{\"ok\":true}", DateTimeOffset.UnixEpoch),
+                CancellationToken.None).ConfigureAwait(false);
+            var good = await File.ReadAllTextAsync(journalPath).ConfigureAwait(false);
+            await File.WriteAllTextAsync(journalPath, "{not valid json}\n" + good, CancellationToken.None).ConfigureAwait(false);
+
+            await Assert.ThrowsExactlyAsync<JsonException>(
+                () => runStore.ReadJournalAsync(runId, CancellationToken.None)).ConfigureAwait(false);
+        }
+
+        [TestMethod]
+        public async Task KillAfterOwnerAnswered_Resume_ReplaysAnswer_WithoutReprompting()
+        {
+            // AB#528 replay-safety gap: the AskOwner branch retrieves a human answer
+            // via IRunInputAwaiter, an external side-effect. Journaled through the
+            // replay primitive (kind "ask_owner"), a resume after the owner answered
+            // must replay the recorded answer and NOT re-prompt the human.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // Pass 1: step 1 asks the owner; the answer is awaited + journaled; then
+            // the step-2 model call faults (simulated kill AFTER the answer landed).
+            var awaiter1 = new CountingInputAwaiter("use option B");
+            var pass1Gateway = new AskOwnerGateway(killOnStep: 2);
+            var ant1 = BuildAskOwnerAnt(pass1Gateway, awaiter1, runStore);
+
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(1, awaiter1.CallCount, "Pass 1 must await the owner exactly once before the kill.");
+
+            var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEquivalent(
+                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model"), (1, "ask_owner"), (2, "clock") },
+                journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
+                "Pass 1 must journal the step-0 baseline + observe, step 1's clock/model/ask_owner, and step 2's clock (written before the step-2 model call faults).");
+
+            // Pass 2 (resume): SAME runId + SAME RunStore. The journaled step-1 model
+            // and ask_owner activities replay from disk — the awaiter is NOT called
+            // again — and the loop continues LIVE from the un-journaled step-2 model
+            // call (a text-stop → MaxStepsExceeded).
+            var awaiter2 = new CountingInputAwaiter("DIFFERENT answer that must never be used");
+            var pass2Gateway = new AskOwnerGateway(killOnStep: null);
+            var ant2 = BuildAskOwnerAnt(pass2Gateway, awaiter2, runStore);
+
+            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(0, awaiter2.CallCount,
+                "Resume must NOT re-prompt the owner — the answer already landed in pass 1.");
+            Assert.AreEqual(1, awaiter1.CallCount + awaiter2.CallCount,
+                "Across the kill + resume, the owner is awaited exactly once (zero duplicate prompts).");
+            Assert.AreEqual(2, pass2Gateway.FirstLiveStep,
+                "The first LIVE model call on resume must be step 2 — step 1's decision was replayed.");
+            Assert.AreEqual(OutcomeResult.Stopped, result.Result,
+                "With empty success criteria and MaxSteps=2, the replayed ask_owner step then a step-2 text-stop terminates as Stopped (MaxStepsExceeded).");
+        }
+
+        private IdeAnt BuildAnt(IModelGateway gateway, SpyEditFileHandler spyEdit, RunStore runStore)
+            => BuildAnt(gateway, spyEdit, runStore, TimeProvider.System);
+
+        private IdeAnt BuildAnt(IModelGateway gateway, SpyEditFileHandler spyEdit, RunStore runStore, TimeProvider clock)
+        {
+            var dispatcher = new ActionDispatcher(
+            [
+                new ListFilesHandler(),
+                new ReadFileHandler(),
+                spyEdit,
+                new RunTestsHandler(),
+            ]);
+            return new IdeAnt(gateway, dispatcher, runStore, clock);
+        }
+
+        private IdeAnt BuildAskOwnerAnt(IModelGateway gateway, IRunInputAwaiter awaiter, RunStore runStore)
+        {
+            // AskOwner never reaches the dispatcher, so an empty-handler dispatcher
+            // is fine. The full ctor wires the counting awaiter so the loop can park
+            // on it; a generous timeout keeps the synchronous fake from racing it.
+            var dispatcher = new ActionDispatcher([]);
+            return new IdeAnt(
+                gateway, dispatcher, runStore, TimeProvider.System,
+                new AllowAllApprovalGate(), new ApprovalOptions(),
+                awaiter, TimeSpan.FromMinutes(5));
+        }
+
+        private ExecutionContract DurabilityContract(string workingDir, Ulid runId)
+        {
+            // The verify rule's ExitCodeCheck only compares the exit code, so a
+            // cheap exit-0 command stands in for `dotnet test` — keeping the test
+            // fast and free of fixture-build flakiness. Drop the file-unchanged
+            // criteria/conditions so the single src edit cannot trip them.
+            var baseContract = new AQueen.App.Engine.Deliberation.Planner().Plan(
+                "make the failing test pass", workingDir, runId);
+            return baseContract with
+            {
+                Environment = baseContract.Environment with { TestCommand = ExitZeroCommand },
+                SuccessCriteria = [],
+                FailureConditions = [],
+                MaxSteps = 2,
+            };
+        }
+
+        // Cross-platform exit-0 command available wherever these .NET tests run.
+        private static string ExitZeroCommand => "dotnet --version";
+
+        private const string OriginalSource =
+            "namespace SampleProject;\n\npublic static class Calculator\n{\n    public static int Add(int x, int y) => x - y;\n}\n";
+
+        private static readonly string FixedSource =
+            OriginalSource.Replace("x - y", "x + y", StringComparison.Ordinal);
+
+        // Scripted model: step 1 emits the real edit; thereafter text-stops. When
+        // KillOnStep is set, the model call for that step throws to simulate a
+        // process kill mid-run (after the prior steps' activities have journaled).
+        private sealed class ScriptedGateway : IModelGateway
+        {
+            private readonly int? _killOnStep;
+
+            public ScriptedGateway(int? killOnStep) => _killOnStep = killOnStep;
+
+            public int LiveCallCount { get; private set; }
+            public int FirstLiveStep { get; private set; } = -1;
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                LiveCallCount++;
+                if (FirstLiveStep < 0)
+                {
+                    FirstLiveStep = request.StepNumber;
+                }
+
+                if (_killOnStep is { } kill && request.StepNumber == kill)
+                {
+                    throw new InvalidOperationException("simulated process kill mid-run");
+                }
+
+                if (request.StepNumber == 1)
+                {
+                    var input = new JsonObject
+                    {
+                        ["path"] = "src/Calculator.cs",
+                        ["oldContent"] = OriginalSource,
+                        ["newContent"] = FixedSource,
+                    };
+                    return Task.FromResult(ToolUseResponse("call-edit", "edit_file", input));
+                }
+
+                return Task.FromResult(TextResponse("Tests pass. Done."));
+            }
+        }
+
+        // Wraps the real EditFileHandler so the test counts how many times the
+        // side-effecting edit actually executes — the duplicate-side-effect probe.
+        private sealed class SpyEditFileHandler : IActionHandler
+        {
+            private readonly EditFileHandler _inner = new();
+
+            public int InvocationCount { get; private set; }
+
+            public ActionKind Kind => ActionKind.EditFile;
+
+            public Task<HandlerResult> ExecuteAsync(JsonElement input, ExecutionContract contract, CancellationToken ct)
+            {
+                InvocationCount++;
+                return _inner.ExecuteAsync(input, contract, ct);
+            }
+        }
+
+        // Scripted model: step 1 asks the owner; thereafter text-stops. When
+        // KillOnStep is set, that step's model call throws to simulate a process
+        // kill mid-run (after the prior steps' activities — including the owner
+        // answer — have journaled).
+        private sealed class AskOwnerGateway : IModelGateway
+        {
+            private readonly int? _killOnStep;
+
+            public AskOwnerGateway(int? killOnStep) => _killOnStep = killOnStep;
+
+            public int FirstLiveStep { get; private set; } = -1;
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                if (FirstLiveStep < 0)
+                {
+                    FirstLiveStep = request.StepNumber;
+                }
+
+                if (_killOnStep is { } kill && request.StepNumber == kill)
+                {
+                    throw new InvalidOperationException("simulated process kill mid-run");
+                }
+
+                if (request.StepNumber == 1)
+                {
+                    var input = new JsonObject { ["question"] = "Which option should I use?" };
+                    return Task.FromResult(ToolUseResponse("call-ask", "ask_owner", input));
+                }
+
+                return Task.FromResult(TextResponse("Proceeding with the owner's answer. Done."));
+            }
+        }
+
+        // Fake awaiter that records the owner's answer and counts how many times it
+        // is prompted — the duplicate-prompt probe. Resolves synchronously so the
+        // test needs no real Comms round-trip.
+        private sealed class CountingInputAwaiter : IRunInputAwaiter
+        {
+            private readonly string _answer;
+
+            public CountingInputAwaiter(string answer) => _answer = answer;
+
+            public int CallCount { get; private set; }
+
+            public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+            {
+                CallCount++;
+                return Task.FromResult(_answer);
+            }
+
+            public bool TryResolve(string runId, string answer) => false;
+
+            public bool TryResolveSingle(string answer) => false;
+        }
+
+        private static ModelResponse ToolUseResponse(string toolCallId, string toolName, JsonObject input)
+            => new(
+                CallId: Ulid.New(),
+                ModelId: "fake-model",
+                Content:
+                [
+                    new TextBlock("Applying the fix."),
+                    new ToolUseBlock(toolCallId, toolName, JsonSerializer.SerializeToElement(input)),
+                ],
+                StopReason: StopReason.ToolUse,
+                Usage: ZeroUsage(),
+                Attempt: 1,
+                DurationMs: 1,
+                TotalDurationMs: 1);
+
+        private static ModelResponse TextResponse(string text)
+            => new(
+                CallId: Ulid.New(),
+                ModelId: "fake-model",
+                Content: [new TextBlock(text)],
+                StopReason: StopReason.EndTurn,
+                Usage: ZeroUsage(),
+                Attempt: 1,
+                DurationMs: 1,
+                TotalDurationMs: 1);
+
+        // Controllable clock so the FIX-1 test can advance time past the original
+        // deadline between passes. Each GetUtcNow auto-ticks a millisecond so that
+        // within a pass consecutive steps record strictly increasing live-elapsed,
+        // mirroring real wall-clock progression without a Stopwatch dependency.
+        private sealed class ManualClock : TimeProvider
+        {
+            private DateTimeOffset _now;
+
+            public ManualClock(DateTimeOffset start) => _now = start;
+
+            public void Advance(TimeSpan by) => _now += by;
+
+            public override DateTimeOffset GetUtcNow()
+            {
+                var snapshot = _now;
+                _now += TimeSpan.FromMilliseconds(1);
+                return snapshot;
+            }
+        }
+
+        private static ModelUsage ZeroUsage() => new(
+            InputTokens: 0, OutputTokens: 0,
+            CacheReadTokens: 0, CacheCreationTokens: 0,
+            Cost: new Money("USD", "0.000000"));
+    }
+}
