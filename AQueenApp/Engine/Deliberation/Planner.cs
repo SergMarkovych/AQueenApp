@@ -146,6 +146,10 @@ public sealed class Planner
                 ActionKind.EditFile,
                 EditFileSchema(),
                 [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))]),
+            new ActionDescriptor(
+                ActionKind.ReplaceInFile,
+                ReplaceInFileSchema(),
+                [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))]),
             new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")]),
 
             // AB#449: free-text question to the owner. A control-plane action with
@@ -298,6 +302,9 @@ public sealed class Planner
 
     private static JsonElement EditFileSchema() => Parse(
         """{"type":"object","required":["path","oldContent","newContent"],"properties":{"path":{"type":"string"},"oldContent":{"type":"string"},"newContent":{"type":"string"}}}""");
+
+    private static JsonElement ReplaceInFileSchema() => Parse(
+        """{"type":"object","required":["path","oldString","newString"],"properties":{"path":{"type":"string"},"oldString":{"type":"string"},"newString":{"type":"string"}}}""");
 
     private static JsonElement RunTestsSchema() => Parse(
         """{"type":"object","properties":{}}""");

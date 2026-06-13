@@ -59,7 +59,7 @@ public sealed class EditFileHandler : IActionHandler
 
         // CAS: compare line-ending-normalized, trailing-newline-stripped content.
         // Real character-level drift still fails.
-        if (!string.Equals(Canonicalize(current), Canonicalize(oldContent), StringComparison.Ordinal))
+        if (!string.Equals(FileEditing.Canonicalize(current), FileEditing.Canonicalize(oldContent), StringComparison.Ordinal))
         {
             return new HandlerResult(
                 Ok: false,
@@ -72,7 +72,7 @@ public sealed class EditFileHandler : IActionHandler
         // line-endings/trailing-newline differ) is a no-op by the file's own
         // canonical-equality semantics, so we reject it rather than writing it as a
         // change. This gives the agent feedback instead of silently burning steps.
-        if (string.Equals(Canonicalize(newContent), Canonicalize(current), StringComparison.Ordinal))
+        if (string.Equals(FileEditing.Canonicalize(newContent), FileEditing.Canonicalize(current), StringComparison.Ordinal))
         {
             return new HandlerResult(
                 Ok: false,
@@ -82,10 +82,10 @@ public sealed class EditFileHandler : IActionHandler
 
         // Preserve the file's original line-ending convention and trailing-newline
         // presence on write.
-        var convention = DetectLineEndingConvention(current);
-        var hadTrailingNewline = HasTrailingNewline(current);
-        var body = ApplyLineEndingConvention(StripTrailingNewlines(newContent), convention);
-        var contentToWrite = hadTrailingNewline ? body + LineEnding(convention) : body;
+        var convention = FileEditing.DetectLineEndingConvention(current);
+        var hadTrailingNewline = FileEditing.HasTrailingNewline(current);
+        var body = FileEditing.ApplyLineEndingConvention(FileEditing.StripTrailingNewlines(newContent), convention);
+        var contentToWrite = hadTrailingNewline ? body + FileEditing.LineEnding(convention) : body;
 
         var dir = Path.GetDirectoryName(fullPath)!;
         var tmp = Path.Combine(dir, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
@@ -105,62 +105,4 @@ public sealed class EditFileHandler : IActionHandler
             Output: JsonSerializer.SerializeToElement(output),
             Error: null);
     }
-
-    private enum LineEndingConvention { Lf, Crlf, Cr }
-
-    private static LineEndingConvention DetectLineEndingConvention(string text)
-    {
-        for (var i = 0; i < text.Length; i++)
-        {
-            if (text[i] == '\r')
-            {
-                return i + 1 < text.Length && text[i + 1] == '\n'
-                    ? LineEndingConvention.Crlf
-                    : LineEndingConvention.Cr;
-            }
-
-            if (text[i] == '\n')
-            {
-                return LineEndingConvention.Lf;
-            }
-        }
-        return LineEndingConvention.Lf;
-    }
-
-    private static string Canonicalize(string text)
-        => StripTrailingNewlines(NormalizeLineEndings(text));
-
-    private static string NormalizeLineEndings(string text)
-        => text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
-
-    private static string StripTrailingNewlines(string text)
-    {
-        var end = text.Length;
-        while (end > 0 && (text[end - 1] == '\n' || text[end - 1] == '\r'))
-        {
-            end--;
-        }
-        return text[..end];
-    }
-
-    private static bool HasTrailingNewline(string text)
-        => text.Length > 0 && (text[^1] == '\n' || text[^1] == '\r');
-
-    private static string ApplyLineEndingConvention(string text, LineEndingConvention convention)
-    {
-        var lf = NormalizeLineEndings(text);
-        return convention switch
-        {
-            LineEndingConvention.Crlf => lf.Replace("\n", "\r\n", StringComparison.Ordinal),
-            LineEndingConvention.Cr => lf.Replace('\n', '\r'),
-            _ => lf,
-        };
-    }
-
-    private static string LineEnding(LineEndingConvention convention) => convention switch
-    {
-        LineEndingConvention.Crlf => "\r\n",
-        LineEndingConvention.Cr => "\r",
-        _ => "\n",
-    };
 }

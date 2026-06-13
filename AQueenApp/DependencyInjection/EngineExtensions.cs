@@ -82,6 +82,7 @@ public static partial class ServicesExtensions
         services.AddScoped<IActionHandler, ListFilesHandler>();
         services.AddScoped<IActionHandler, ReadFileHandler>();
         services.AddScoped<IActionHandler, EditFileHandler>();
+        services.AddScoped<IActionHandler, ReplaceInFileHandler>();
         services.AddScoped<IActionHandler, RunTestsHandler>();
         services.AddScoped<IActionDispatcher, ActionDispatcher>();
 
