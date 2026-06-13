@@ -75,7 +75,7 @@ namespace AQueen.App.BackgroundTasks
         private bool IsResumable(RunRecord record)
         {
             var statusResumable = record.Status == RunStatus.Running
-                || (record.Status == RunStatus.Stopped && record.Error == "Interrupted");
+                || (record.Status == RunStatus.Stopped && record.Error == RunInterruption.InterruptedReason);
             if (!statusResumable)
             {
                 return false;

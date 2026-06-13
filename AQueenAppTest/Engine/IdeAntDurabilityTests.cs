@@ -384,6 +384,55 @@ namespace AQueen.Tests.Engine
                 "Once outcome.json exists, the completed run must never be resumed again.");
         }
 
+        [TestMethod]
+        public async Task KillWhileOwnerQuestionPending_Resume_ReExecutesAskOwner_RePromptsOnce()
+        {
+            // WHY: documents INTENTIONAL re-prompt-on-resume for an UN-answered
+            // ask_owner. The kill lands while AwaitAnswerAsync is still pending (no
+            // answer journaled), so resume must re-ask the owner exactly once. This
+            // pins the behavior so a future change (e.g. persisting in-flight awaits)
+            // cannot silently stop re-prompting an unresolved question.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // Pass 1: step 1 asks the owner; the await is pending when the process is
+            // killed, so AwaitAnswerAsync throws BEFORE the ask_owner journal append —
+            // no answer is recorded. The gateway never kills here; the kill is the
+            // un-resolved await dying mid-flight.
+            var awaiter1 = new KillWhilePendingInputAwaiter();
+            var pass1Gateway = new AskOwnerGateway(killOnStep: null);
+            var ant1 = BuildAskOwnerAnt(pass1Gateway, awaiter1, runStore);
+
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(1, awaiter1.CallCount, "Pass 1 must await the owner exactly once before the kill.");
+
+            var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEquivalent(
+                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model") },
+                journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
+                "An un-resolved ask_owner is NOT journaled: only the step-0 baseline + observe and step 1's clock/model are present (the await died before the ask_owner append).");
+
+            // Pass 2 (resume): SAME runId + SAME RunStore. Step 1's clock + model
+            // replay from disk, but the un-journaled ask_owner re-executes LIVE — the
+            // owner IS re-asked. The pass-2 awaiter answers, and the loop continues to
+            // the step-2 text-stop.
+            var awaiter2 = new CountingInputAwaiter("use option B");
+            var pass2Gateway = new AskOwnerGateway(killOnStep: null);
+            var ant2 = BuildAskOwnerAnt(pass2Gateway, awaiter2, runStore);
+
+            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(1, awaiter2.CallCount,
+                "Resume must re-prompt the owner exactly once — the question was never answered before the kill.");
+            Assert.AreEqual(2, pass2Gateway.FirstLiveStep,
+                "The first LIVE model call on resume must be step 2 — step 1's model decision was replayed.");
+            Assert.AreEqual(OutcomeResult.Stopped, result.Result,
+                "With empty success criteria and MaxSteps=2, the re-asked ask_owner step then a step-2 text-stop terminates as Stopped (MaxStepsExceeded).");
+        }
+
         private static RunResumptionService BuildResumption(IRunIndex index, RunStore runStore, RunQueue queue)
             => new(index, runStore, queue, NullLogger<RunResumptionService>.Instance);
 
@@ -603,6 +652,25 @@ namespace AQueen.Tests.Engine
             {
                 CallCount++;
                 return Task.FromResult(_answer);
+            }
+
+            public bool TryResolve(string runId, string answer) => false;
+
+            public bool TryResolveSingle(string answer) => false;
+        }
+
+        // Fake awaiter whose await is "pending" when the process dies: it throws
+        // instead of resolving, mirroring a kill that lands after the model chose
+        // ask_owner but before any answer arrives — so nothing is journaled for the
+        // ask_owner activity and resume must re-prompt live.
+        private sealed class KillWhilePendingInputAwaiter : IRunInputAwaiter
+        {
+            public int CallCount { get; private set; }
+
+            public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+            {
+                CallCount++;
+                throw new InvalidOperationException("simulated process kill while owner question pending");
             }
 
             public bool TryResolve(string runId, string answer) => false;

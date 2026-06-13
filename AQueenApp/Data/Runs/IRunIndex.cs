@@ -4,6 +4,19 @@ using AQueen.Types.Contracts;
 
 namespace AQueen.App.Data.Runs
 {
+    // Stop-reason strings persisted to a run's Error field by MarkStopped, shared
+    // by the write site (RunExecutionService) and the resume read site
+    // (RunResumptionService) so the resumable predicate cannot drift from the value
+    // the executor records.
+    public static class RunInterruption
+    {
+        // Host shutdown / hard kill: the run is resumable on next startup.
+        public const string InterruptedReason = "Interrupted";
+
+        // Owner /control stop: deliberate, not resumable.
+        public const string StoppedReason = "Stopped";
+    }
+
     // Mutable in-flight state of a single run. Outcome / Error are populated
     // when the run reaches a terminal state.
     public sealed class RunRecord
