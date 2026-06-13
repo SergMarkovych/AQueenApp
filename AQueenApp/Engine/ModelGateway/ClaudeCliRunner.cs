@@ -7,12 +7,16 @@ namespace AQueen.App.Engine.ModelGateway;
 
 // Real IClaudeCliRunner. Shells claude.exe with subscription auth (no API key):
 //
-//   claude -p "<prompt>" --output-format json --allowedTools "" [--model <m>]
+//   claude -p "<prompt>" --output-format json --tools "" --max-turns 1 [--model <m>]
 //
-// --allowedTools "" disables the agent loop so the call returns in a single turn
-// (num_turns:1). Empty stdin is redirected in to avoid the CLI's ~3s "wait for
-// piped input" delay. Stdout carries the result envelope; stderr is folded into
-// the failure message so a non-zero exit is diagnosable.
+// --tools "" disables the built-in tool surface and --max-turns 1 hard-caps the
+// agent loop, so the call returns in a single turn (num_turns:1) instead of
+// running multi-turn tool use. (--allowedTools is the auto-APPROVE list, NOT a
+// restriction — empirically it still let the agent edit files; --tools ""
+// + --max-turns 1 is the correct single-call mechanism. See ADR-0013.) Empty
+// stdin is redirected in to avoid the CLI's ~3s "wait for piped input" delay.
+// Stdout carries the result envelope; stderr is folded into the failure message
+// so a non-zero exit is diagnosable.
 public sealed class ClaudeCliRunner : IClaudeCliRunner
 {
     private readonly ClaudeCliSettings _settings;
@@ -41,8 +45,10 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         psi.ArgumentList.Add(prompt);
         psi.ArgumentList.Add("--output-format");
         psi.ArgumentList.Add("json");
-        psi.ArgumentList.Add("--allowedTools");
+        psi.ArgumentList.Add("--tools");
         psi.ArgumentList.Add(string.Empty);
+        psi.ArgumentList.Add("--max-turns");
+        psi.ArgumentList.Add("1");
         if (!string.IsNullOrWhiteSpace(_settings.Model))
         {
             psi.ArgumentList.Add("--model");
@@ -85,22 +91,98 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
             TryKill(process);
             throw;
         }
+        finally
+        {
+            // Drain the pipes even on the timeout/cancel paths so the reader tasks
+            // can't outlive the process and leave a dangling handle.
+            await WhenAllSwallowing(stdoutTask, stderrTask).ConfigureAwait(false);
+        }
 
         var stdout = await stdoutTask.ConfigureAwait(false);
         var stderr = await stderrTask.ConfigureAwait(false);
 
         if (process.ExitCode != 0)
         {
+            // A weekly / 5-hour subscription cap or an expired session is a HARD
+            // cap — retry-backoff won't clear it, so surface a distinct, clearly
+            // named exception instead of a generic "exited code 1". RetryPolicy
+            // treats ClaudeCliSubscriptionException as non-transient (only
+            // TimeoutException retries), so the diagnostic isn't buried under
+            // three pointless retries.
+            var trimmed = stderr?.Trim() ?? string.Empty;
+            if (LooksLikeSubscriptionOrAuthFailure(trimmed))
+            {
+                throw new ClaudeCliSubscriptionException(
+                    "claude CLI failed with a subscription-limit or auth/session issue (not a transient error — "
+                    + "retrying will not clear a usage cap or expired session). CLI stderr: "
+                    + (trimmed.Length > 0 ? trimmed : "<none>"));
+            }
+
             var message = new StringBuilder()
                 .Append("claude CLI exited with code ").Append(process.ExitCode).Append('.');
-            if (!string.IsNullOrWhiteSpace(stderr))
+            if (trimmed.Length > 0)
             {
-                message.Append(' ').Append(stderr.Trim());
+                message.Append(' ').Append(trimmed);
             }
             throw new InvalidOperationException(message.ToString());
         }
 
         return stdout;
+    }
+
+    // Heuristic over the CLI's stderr for the two hard-cap classes that a retry
+    // can never clear: subscription usage limits and auth/session expiry. Matched
+    // on substrings the claude CLI emits for these conditions.
+    private static bool LooksLikeSubscriptionOrAuthFailure(string stderr)
+    {
+        if (string.IsNullOrEmpty(stderr))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<string> markers =
+        [
+            "usage limit",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "quota",
+            "weekly limit",
+            "5-hour limit",
+            "5 hour limit",
+            "subscription",
+            "not authenticated",
+            "unauthenticated",
+            "authentication",
+            "session expired",
+            "please log in",
+            "please login",
+            "/login",
+            "invalid api key",
+        ];
+
+        foreach (var marker in markers)
+        {
+            if (stderr.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static async Task WhenAllSwallowing(params Task[] tasks)
+    {
+        try
+        {
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Reader-task faults are diagnosed via the awaited results / exit code
+            // below; the finally only needs to ensure the tasks have completed.
+        }
     }
 
     private static void TryKill(Process process)
@@ -115,5 +197,21 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         catch (InvalidOperationException)
         {
         }
+    }
+}
+
+// Distinct error class for a claude CLI failure that is a HARD cap — a weekly /
+// 5-hour subscription usage limit, or an expired/missing auth session. These are
+// deliberately NOT transient: backoff-retry cannot clear a usage cap, so the
+// gateway lets this propagate as a clear, named diagnostic instead of burning
+// the retry budget. See ADR-0013.
+public sealed class ClaudeCliSubscriptionException : Exception
+{
+    public ClaudeCliSubscriptionException(string message) : base(message)
+    {
+    }
+
+    public ClaudeCliSubscriptionException(string message, Exception inner) : base(message, inner)
+    {
     }
 }

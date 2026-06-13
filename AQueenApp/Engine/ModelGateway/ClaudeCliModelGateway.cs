@@ -15,14 +15,16 @@ namespace AQueen.App.Engine.ModelGateway;
 
 // Optional model provider — the local Claude Code CLI (claude.exe) driven under
 // subscription auth (NO API key) as a single-completion model. Selected when
-// ModelGateway:Provider = "claude-cli". See ADR-0010.
+// ModelGateway:Provider = "claude-cli". See ADR-0013.
 //
 // The whole ModelRequest is flattened into one prompt (system + conversation +
 // tool catalogue + a strict "emit one {name,arguments} JSON object" trailer);
-// the CLI is invoked with --allowedTools "" so it answers in a single turn
-// rather than running its own agent loop. The envelope's `.result` text is the
-// model's reply, from which TryParseInlineToolCall extracts the ToolUseBlock —
-// the same fallback the Ollama/llama.cpp gateways use for content-embedded calls.
+// the CLI is invoked with --tools "" --max-turns 1 so it answers in a single
+// turn rather than running its own agent loop. The envelope's `.result` text is
+// the model's reply, from which TryParseInlineToolCall extracts the ToolUseBlock
+// — the same fallback the Ollama/llama.cpp gateways use for content-embedded
+// calls. A num_turns > 1 in the envelope means the single-call contract was
+// violated (the agent looped), and is treated as a failed call.
 //
 // Cost comes straight from the envelope's total_cost_usd (subscription-billed,
 // but the CLI still reports a notional cost), unlike the local-server providers
@@ -159,6 +161,10 @@ public sealed class ClaudeCliModelGateway : IModelGateway
     // into text; TryParseInlineToolCall then recovers the structured call.
     internal static string BuildPrompt(ModelRequest request)
     {
+        // Repo file content (tool results, prior messages) is flattened verbatim
+        // into this prompt and is UNTRUSTED — a prompt-injection boundary. The CLI
+        // runs key-free with --tools ""/--max-turns 1, so injected instructions
+        // can't drive tool use; acceptable for controlled-repo experiments only.
         var sb = new StringBuilder();
 
         if (request.SystemPrompt.Count > 0)
@@ -270,6 +276,18 @@ public sealed class ClaudeCliModelGateway : IModelGateway
         {
             throw new InvalidOperationException(
                 $"claude CLI reported an error (subtype: {envelope.Subtype ?? "unknown"}).");
+        }
+
+        // Defense-in-depth against the --tools ""/--max-turns 1 single-call
+        // contract failing: a num_turns > 1 means the CLI ran its agent loop and
+        // possibly mutated state, so the result is NOT a single completion and
+        // must not be trusted as one.
+        if (envelope.NumTurns > 1)
+        {
+            throw new ClaudeCliMultiTurnException(
+                $"claude CLI returned num_turns={envelope.NumTurns}; the single-call contract "
+                + "(--tools \"\" --max-turns 1) was violated, so the result cannot be trusted as a "
+                + "single completion. See ADR-0013.");
         }
 
         return envelope;
@@ -440,6 +458,7 @@ public sealed class ClaudeCliModelGateway : IModelGateway
         [JsonPropertyName("type")] public string Type { get; set; }
         [JsonPropertyName("subtype")] public string Subtype { get; set; }
         [JsonPropertyName("is_error")] public bool IsError { get; set; }
+        [JsonPropertyName("num_turns")] public int NumTurns { get; set; }
         [JsonPropertyName("result")] public string Result { get; set; }
         [JsonPropertyName("stop_reason")] public string StopReason { get; set; }
         [JsonPropertyName("model")] public string ModelId { get; set; }
@@ -453,5 +472,19 @@ public sealed class ClaudeCliModelGateway : IModelGateway
         [JsonPropertyName("output_tokens")] public int OutputTokens { get; set; }
         [JsonPropertyName("cache_creation_input_tokens")] public int CacheCreationInputTokens { get; set; }
         [JsonPropertyName("cache_read_input_tokens")] public int CacheReadInputTokens { get; set; }
+    }
+}
+
+// Distinct error class for a single-call-contract violation: the CLI returned
+// num_turns > 1, meaning it ran its agent loop despite --tools ""/--max-turns 1.
+// Treated as a failed call (audited as ClaudeCliMultiTurnException). See ADR-0013.
+public sealed class ClaudeCliMultiTurnException : Exception
+{
+    public ClaudeCliMultiTurnException(string message) : base(message)
+    {
+    }
+
+    public ClaudeCliMultiTurnException(string message, Exception inner) : base(message, inner)
+    {
     }
 }

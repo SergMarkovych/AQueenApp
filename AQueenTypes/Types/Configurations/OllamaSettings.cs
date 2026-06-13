@@ -23,9 +23,9 @@ namespace AQueen.Types.Configurations
     }
 
     // Local Claude Code CLI (claude.exe) used as a single-completion model under
-    // the user's subscription auth — NO API key. Invoked with --allowedTools ""
-    // so it answers in one turn instead of running an agent loop. Selected when
-    // ModelGateway:Provider = "claude-cli". See ADR-0010.
+    // the user's subscription auth — NO API key. Invoked with --tools ""
+    // --max-turns 1 so it answers in one turn instead of running an agent loop.
+    // Selected when ModelGateway:Provider = "claude-cli". See ADR-0013.
     public class ClaudeCliSettings
     {
         // Path to the claude executable. Resolved against PATH when left as the
@@ -44,7 +44,7 @@ namespace AQueen.Types.Configurations
 
     public class ModelGatewayOptions
     {
-        // "anthropic" | "ollama" | "llamacpp" | "claude-cli". See ADR-0007, ADR-0008, ADR-0010.
+        // "anthropic" | "ollama" | "llamacpp" | "claude-cli". See ADR-0007, ADR-0008, ADR-0013.
         public string Provider { get; set; } = "anthropic";
 
         // When true, each successful model call writes its raw request and

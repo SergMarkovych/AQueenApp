@@ -149,10 +149,96 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual("model_error", auditor.Rows[^1].StopReason);
         }
 
-        // Returns the same canned envelope for every invocation.
+        [TestMethod]
+        public async Task MultiTurnEnvelope_ThrowsAndAuditsFailure()
+        {
+            // num_turns > 1 means the agent loop ran despite --tools ""/--max-turns 1,
+            // so the single-call contract was violated. ParseEnvelope rejects it and
+            // the gateway audits a non-transient failure.
+            var envelope = """
+            {"type":"result","subtype":"success","is_error":false,"num_turns":2,
+             "result":"{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/Foo.cs\"}}",
+             "stop_reason":"end_turn",
+             "usage":{"input_tokens":19631,"output_tokens":31},
+             "total_cost_usd":0.333}
+            """;
+            var auditor = new CollectingAuditor();
+            var sut = Build(new FakeClaudeCliRunner(envelope), auditor);
+
+            var ex = await Assert.ThrowsExactlyAsync<ClaudeCliMultiTurnException>(
+                () => sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None)).ConfigureAwait(false);
+
+            StringAssert.Contains(ex.Message, "num_turns=2");
+            Assert.IsTrue(auditor.Rows.Any(r => r.Outcome == "failed"));
+            Assert.AreEqual("ClaudeCliMultiTurnException", auditor.Rows[^1].ErrorClass);
+        }
+
+        [TestMethod]
+        public async Task ResultIsApologyProse_BehavesAsNoToolCall()
+        {
+            // The model declined / apologised instead of emitting an action JSON.
+            // No JSON object is recoverable, so this is a successful call carrying a
+            // single TextBlock (no ToolUseBlock) — the same shape Ollama produces
+            // when the model answers in prose. Must NOT crash.
+            var envelope = """
+            {"type":"result","subtype":"success","is_error":false,"num_turns":1,
+             "result":"I'm sorry, but I can't help with that request.",
+             "stop_reason":"end_turn",
+             "usage":{"input_tokens":42,"output_tokens":12},
+             "total_cost_usd":0.002}
+            """;
+            var auditor = new CollectingAuditor();
+            var sut = Build(new FakeClaudeCliRunner(envelope), auditor);
+
+            var response = await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(response.Content.OfType<ToolUseBlock>().Any());
+            var text = response.Content.OfType<TextBlock>().Single();
+            Assert.AreEqual("I'm sorry, but I can't help with that request.", text.Text);
+            Assert.AreEqual(StopReason.EndTurn, response.StopReason);
+            Assert.AreEqual("success", auditor.Rows[^1].Outcome);
+        }
+
+        [TestMethod]
+        public async Task TransientFailureThenSuccess_RetriesOnceThenSucceeds()
+        {
+            // First invocation throws a transient error (TimeoutException), second
+            // returns a clean envelope. The gateway should audit one "retried" row
+            // then return the success — proving the scripted queue is actually used
+            // and the retry path works.
+            var success = """
+            {"type":"result","subtype":"success","is_error":false,"num_turns":1,
+             "result":"{\"name\":\"run_tests\",\"arguments\":{}}",
+             "stop_reason":"end_turn",
+             "usage":{"input_tokens":10,"output_tokens":5},
+             "total_cost_usd":0.001}
+            """;
+            var runner = new FakeClaudeCliRunner(success)
+                .EnqueueThrow(new TimeoutException("claude CLI did not complete within 120s."))
+                .EnqueueSuccess(success);
+            var auditor = new CollectingAuditor();
+            var sut = Build(runner, auditor);
+
+            var response = await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(2, runner.CallCount);
+            var tool = response.Content.OfType<ToolUseBlock>().Single();
+            Assert.AreEqual("run_tests", tool.Name);
+            Assert.AreEqual(2, response.Attempt);
+
+            Assert.AreEqual(2, auditor.Rows.Count);
+            Assert.AreEqual("retried", auditor.Rows[0].Outcome);
+            Assert.AreEqual("TimeoutException", auditor.Rows[0].ErrorClass);
+            Assert.AreEqual("success", auditor.Rows[1].Outcome);
+        }
+
+        // Programmable IClaudeCliRunner. By default returns the same canned
+        // envelope for every invocation; tests can instead enqueue an ordered
+        // script of outcomes (success envelope or scripted throw) that the
+        // gateway pulls in call order — exercising the retry path.
         private sealed class FakeClaudeCliRunner : IClaudeCliRunner
         {
-            private readonly ConcurrentQueue<string> _scripted = new();
+            private readonly ConcurrentQueue<Func<string>> _scripted = new();
             private readonly string _default;
 
             public FakeClaudeCliRunner(string envelope)
@@ -162,10 +248,26 @@ namespace AQueen.Tests.Engine
 
             public int CallCount { get; private set; }
 
+            public FakeClaudeCliRunner EnqueueSuccess(string envelope)
+            {
+                _scripted.Enqueue(() => envelope);
+                return this;
+            }
+
+            public FakeClaudeCliRunner EnqueueThrow(Exception ex)
+            {
+                _scripted.Enqueue(() => throw ex);
+                return this;
+            }
+
             public Task<string> RunAsync(string prompt, CancellationToken ct)
             {
                 CallCount++;
-                return Task.FromResult(_scripted.TryDequeue(out var scripted) ? scripted : _default);
+                if (_scripted.TryDequeue(out var step))
+                {
+                    return Task.FromResult(step());
+                }
+                return Task.FromResult(_default);
             }
         }
     }
