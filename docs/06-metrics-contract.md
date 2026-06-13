@@ -8,7 +8,7 @@ Sources:
 - Measurement implementation: `tools/bench/run-bench.ps1`, `tools/bench/aggregate.ps1`, `aqueen-eval/src/aqueen_eval/analyzer.py:76-77` (existing suspect-pass proxy)
 - Work item: AB#525 (this doc); consumed by AB#527 (computation + baseline), gated at AB#533 (GATE A)
 
-Status: **proposed** — thresholds below are RECOMMENDED, pending owner sign-off (see §6).
+Status: **accepted** — thresholds ratified by the owner 2026-06-13 (see §6).
 
 ---
 
@@ -81,9 +81,9 @@ The threshold values in §3 (the **+10 pp** lift and the `<= 5%` trajectory targ
 |---|---|
 | Proposed by | Claude (AB#525) |
 | Date proposed | 2026-06-13 |
-| `pass^k` lift threshold | `+10 pp` over baseline _(pending sign-off)_ |
-| `false-completion` rule | `<= baseline`, trajectory `<= 5%` _(pending sign-off)_ |
+| `pass^k` lift threshold | `+10 pp` over baseline **(ratified)** |
+| `false-completion` rule | `<= baseline`, trajectory `<= 5%` **(ratified)** |
 | auditability | `100%` |
-| Owner sign-off | _[ ] pending — Sergii_ |
+| Owner sign-off | **[x] Sergii — 2026-06-13** |
 
-Once signed, set Status to **accepted** and close AB#525; that unblocks the baseline capture (AB#527) which the whole gate depends on.
+Ratified 2026-06-13: these thresholds now bind GATE A (AB#533). The baseline capture (AB#527) can proceed.
