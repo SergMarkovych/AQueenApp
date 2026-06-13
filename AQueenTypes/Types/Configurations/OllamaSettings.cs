@@ -22,9 +22,29 @@ namespace AQueen.Types.Configurations
         public string ModelLabel { get; set; } = "llamacpp";
     }
 
+    // Local Claude Code CLI (claude.exe) used as a single-completion model under
+    // the user's subscription auth — NO API key. Invoked with --tools ""
+    // --max-turns 1 so it answers in one turn instead of running an agent loop.
+    // Selected when ModelGateway:Provider = "claude-cli". See ADR-0013.
+    public class ClaudeCliSettings
+    {
+        // Path to the claude executable. Resolved against PATH when left as the
+        // bare command name.
+        public string ExePath { get; set; } = "claude";
+
+        // Optional model override passed via --model. When empty the CLI uses
+        // whatever the subscription session defaults to. Also written into
+        // ModelCallAuditRow.ModelId when the envelope omits a model name.
+        public string Model { get; set; } = "claude-cli";
+
+        // Hard wall-clock cap for a single claude invocation. The retry policy
+        // still gives up after MaxAttempts.
+        public int TimeoutSeconds { get; set; } = 120;
+    }
+
     public class ModelGatewayOptions
     {
-        // "anthropic" | "ollama" | "llamacpp". See ADR-0007 and ADR-0008.
+        // "anthropic" | "ollama" | "llamacpp" | "claude-cli". See ADR-0007, ADR-0008, ADR-0013.
         public string Provider { get; set; } = "anthropic";
 
         // When true, each successful model call writes its raw request and
