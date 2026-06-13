@@ -19,6 +19,9 @@ namespace AQueen.App.Engine.Ants.Ide;
 // line-ending convention and trailing-newline presence. The write goes to a
 // temp file in the same directory and renames into place to avoid half-written
 // files on crash.
+//
+// Like edit_file, the write re-applies a single detected line-ending convention to
+// the WHOLE file (not just the edited span), so a mixed-ending file is normalized.
 public sealed class ReplaceInFileHandler : IActionHandler
 {
     public ActionKind Kind => ActionKind.ReplaceInFile;
@@ -32,20 +35,12 @@ public sealed class ReplaceInFileHandler : IActionHandler
         var oldString = input.GetProperty("oldString").GetString()!;
         var newString = input.GetProperty("newString").GetString()!;
 
-        var fullPath = Path.GetFullPath(Path.Combine(contract.Environment.WorkingDir, path));
-        var rootFull = Path.GetFullPath(contract.Environment.WorkingDir);
-        // Anchor the containment check on a trailing separator so a sibling dir that
-        // merely shares a name-prefix ("...\proj-evil" vs "...\proj") is NOT treated as
-        // inside. Both paths come from GetFullPath, so the casing/prefix is consistent.
-        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
-            ? rootFull
-            : rootFull + Path.DirectorySeparatorChar;
-        if (!fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        if (!FileEditing.TryEnsureContained(contract.Environment.WorkingDir, path, out var fullPath, out var escapeError))
         {
             return new HandlerResult(
                 Ok: false,
                 Output: JsonDocument.Parse("{}").RootElement,
-                Error: $"resolved path '{fullPath}' escaped workingDir '{rootFull}'.");
+                Error: escapeError);
         }
 
         if (!File.Exists(fullPath))
@@ -99,9 +94,22 @@ public sealed class ReplaceInFileHandler : IActionHandler
         var body = FileEditing.ApplyLineEndingConvention(FileEditing.StripTrailingNewlines(replacedLf), convention);
         var contentToWrite = hadTrailingNewline ? body + FileEditing.LineEnding(convention) : body;
 
+        var bytes = Encoding.UTF8.GetBytes(contentToWrite);
+
+        // No-op-by-result guard: oldString != newString can still produce a file
+        // byte-identical to disk (e.g. the replacement re-emits the same bytes after
+        // convention re-application). Reject it with feedback rather than burning a step.
+        var currentBytes = await File.ReadAllBytesAsync(fullPath, ct).ConfigureAwait(false);
+        if (bytes.AsSpan().SequenceEqual(currentBytes))
+        {
+            return new HandlerResult(
+                Ok: false,
+                Output: JsonDocument.Parse("{}").RootElement,
+                Error: "replace is a no-op: the resulting file is identical to the current content; nothing changed.");
+        }
+
         var dir = Path.GetDirectoryName(fullPath)!;
         var tmp = Path.Combine(dir, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
-        var bytes = Encoding.UTF8.GetBytes(contentToWrite);
         await File.WriteAllBytesAsync(tmp, bytes, ct).ConfigureAwait(false);
         File.Move(tmp, fullPath, overwrite: true);
 

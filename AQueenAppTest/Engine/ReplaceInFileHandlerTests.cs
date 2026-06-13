@@ -125,5 +125,105 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(res.Error, "escaped");
             Assert.AreEqual("secret", await File.ReadAllTextAsync(victim)); // never written
         }
+
+        [TestMethod]
+        public async Task SymlinkUnderRoot_RejectedAsEscape()
+        {
+            // A symlink/junction UNDER workingDir pointing OUTSIDE it passes the lexical
+            // GetFullPath+StartsWith gate (GetFullPath does not resolve reparse points);
+            // the resolve-final-target check must catch it. Symlink creation needs
+            // privileges (Developer Mode / admin) that may not exist in the test env, so
+            // guard: only assert when the link could actually be created.
+            var evil = _root + "-evil";
+            Directory.CreateDirectory(evil);
+            var victim = Path.Combine(evil, "x.cs");
+            await File.WriteAllTextAsync(victim, "secret");
+
+            var linkDir = Path.Combine(_root, "src", "link");
+            var linkCreated = false;
+            try
+            {
+                Directory.CreateSymbolicLink(linkDir, evil);
+                linkCreated = Directory.Exists(linkDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                Assert.Inconclusive($"symlink creation unavailable in this environment: {ex.GetType().Name}");
+            }
+
+            if (!linkCreated)
+            {
+                Assert.Inconclusive("symlink creation reported success but no link present");
+            }
+
+            var res = await Replace("src/link/x.cs", "secret", "hacked");
+
+            Assert.IsFalse(res.Ok, "a path resolving through a symlink to outside workingDir must be rejected");
+            StringAssert.Contains(res.Error, "escaped");
+            Assert.AreEqual("secret", await File.ReadAllTextAsync(victim)); // outside file unchanged
+        }
+
+        [TestMethod]
+        public async Task EmptyOldString_NotFound()
+        {
+            var file = Path.Combine(_root, "src", "empty.cs");
+            await File.WriteAllTextAsync(file, "content\n");
+            var res = await Replace("src/empty.cs", "", "x");
+
+            Assert.IsFalse(res.Ok);
+            StringAssert.Contains(res.Error, "not found");
+            Assert.AreEqual("content\n", await File.ReadAllTextAsync(file)); // untouched
+        }
+
+        [TestMethod]
+        public async Task CrOnlyFile_RoundTripsCorrectly()
+        {
+            var file = Path.Combine(_root, "src", "cr.cs");
+            await File.WriteAllTextAsync(file, "a\rb\rc\r"); // CR-only line endings + trailing
+            var res = await Replace("src/cr.cs", "b", "B"); // model sends a plain token
+
+            Assert.IsTrue(res.Ok, res.Error);
+            Assert.AreEqual("a\rB\rc\r", await File.ReadAllTextAsync(file)); // CR convention preserved
+        }
+
+        [TestMethod]
+        public async Task MultiLineOldString_LfMatchesCrlfFile()
+        {
+            var file = Path.Combine(_root, "src", "multi.cs");
+            await File.WriteAllTextAsync(file, "one\r\ntwo\r\nthree\r\n"); // CRLF
+            var res = await Replace("src/multi.cs", "one\ntwo", "X\nY"); // model sent LF for a span crossing CRLF
+
+            Assert.IsTrue(res.Ok, res.Error);
+            Assert.AreEqual("X\r\nY\r\nthree\r\n", await File.ReadAllTextAsync(file)); // convention re-applied
+        }
+
+        [TestMethod]
+        public async Task SpecialChars_MatchedLiterally()
+        {
+            // Pins IndexOf-not-regex behavior: $, \, {, " are literal, not metacharacters.
+            var file = Path.Combine(_root, "src", "special.cs");
+            await File.WriteAllTextAsync(file, "var s = \"$x\\{y}\";\n");
+            var res = await Replace("src/special.cs", "\"$x\\{y}\"", "\"plain\"");
+
+            Assert.IsTrue(res.Ok, res.Error);
+            Assert.AreEqual("var s = \"plain\";\n", await File.ReadAllTextAsync(file));
+        }
+
+        [TestMethod]
+        public async Task NoOpByResult_IdenticalBytes_Rejected()
+        {
+            // oldString != newString as raw strings, but both differ only by a trailing
+            // newline that the file's convention re-application collapses, so the resulting
+            // bytes equal the file on disk. The handler must reject it as a no-op and leave
+            // the file untouched (whether caught by the oldString==newString guard or the
+            // result-vs-disk backstop — both report "no-op").
+            var file = Path.Combine(_root, "src", "result.cs");
+            await File.WriteAllTextAsync(file, "a\nb\n"); // LF + trailing
+            var res = await Replace("src/result.cs", "b\n", "b"); // raw strings differ; net bytes identical
+
+            Assert.IsFalse(res.Ok);
+            StringAssert.Contains(res.Error, "no-op");
+            Assert.AreEqual("a\nb\n", await File.ReadAllTextAsync(file)); // untouched
+        }
     }
 }

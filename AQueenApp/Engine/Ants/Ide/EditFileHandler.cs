@@ -31,20 +31,12 @@ public sealed class EditFileHandler : IActionHandler
         var oldContent = input.GetProperty("oldContent").GetString()!;
         var newContent = input.GetProperty("newContent").GetString()!;
 
-        var fullPath = Path.GetFullPath(Path.Combine(contract.Environment.WorkingDir, path));
-        var rootFull = Path.GetFullPath(contract.Environment.WorkingDir);
-        // Anchor the containment check on a trailing separator so a sibling dir that
-        // merely shares a name-prefix ("...\proj-evil" vs "...\proj") is NOT treated as
-        // inside. Both paths come from GetFullPath, so the casing/prefix is consistent.
-        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
-            ? rootFull
-            : rootFull + Path.DirectorySeparatorChar;
-        if (!fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        if (!FileEditing.TryEnsureContained(contract.Environment.WorkingDir, path, out var fullPath, out var escapeError))
         {
             return new HandlerResult(
                 Ok: false,
                 Output: JsonDocument.Parse("{}").RootElement,
-                Error: $"resolved path '{fullPath}' escaped workingDir '{rootFull}'.");
+                Error: escapeError);
         }
 
         if (!File.Exists(fullPath))

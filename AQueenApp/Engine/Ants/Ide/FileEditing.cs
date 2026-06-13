@@ -12,6 +12,80 @@ internal static class FileEditing
 {
     internal enum LineEndingConvention { Lf, Crlf, Cr }
 
+    // Shared sandbox-containment check for the file-mutation handlers. The lexical
+    // GetFullPath + trailing-sep StartsWith gate is necessary but NOT sufficient:
+    // GetFullPath does not resolve reparse points, so a symlink/junction UNDER
+    // workingDir pointing outside it passes the lexical check and the subsequent
+    // File.Move/WriteAllBytes would follow the link and write outside the sandbox.
+    // So after the lexical gate we resolve the final link target of the file (or its
+    // nearest existing ancestor dir, for the defensive new-file case) and re-run the
+    // same trailing-sep StartsWith on the real path.
+    internal static bool TryEnsureContained(
+        string workingDir,
+        string relativePath,
+        out string fullPath,
+        out string? error)
+    {
+        fullPath = Path.GetFullPath(Path.Combine(workingDir, relativePath));
+        var rootFull = Path.GetFullPath(workingDir);
+
+        // Anchor the containment check on a trailing separator so a sibling dir that
+        // merely shares a name-prefix ("...\proj-evil" vs "...\proj") is NOT treated as
+        // inside. Both paths come from GetFullPath, so the casing/prefix is consistent.
+        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
+            ? rootFull
+            : rootFull + Path.DirectorySeparatorChar;
+
+        if (!fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        {
+            error = $"resolved path '{fullPath}' escaped workingDir '{rootFull}'.";
+            return false;
+        }
+
+        // Resolve reparse points and re-check. ResolveLinkTarget(true) returns null when
+        // the path is not a link, so fall back to the path as-is in that case.
+        var realPath = ResolveRealPath(fullPath);
+        if (!realPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        {
+            error = $"resolved path '{realPath}' escaped workingDir '{rootFull}'.";
+            return false;
+        }
+
+        error = null;
+        return true;
+    }
+
+    private static string ResolveRealPath(string fullPath)
+    {
+        if (File.Exists(fullPath))
+        {
+            var resolved = new FileInfo(fullPath).ResolveLinkTarget(returnFinalTarget: true);
+            return resolved?.FullName ?? fullPath;
+        }
+
+        // New-file case (edit/replace require existence, so this is defensive): resolve the
+        // nearest existing ancestor directory's final target, then re-append the unresolved
+        // tail so a junctioned parent can't smuggle the write outside the sandbox.
+        var dir = Path.GetDirectoryName(fullPath);
+        while (dir is not null && !Directory.Exists(dir))
+        {
+            dir = Path.GetDirectoryName(dir);
+        }
+        if (dir is null)
+        {
+            return fullPath;
+        }
+
+        var resolvedDir = new DirectoryInfo(dir).ResolveLinkTarget(returnFinalTarget: true);
+        if (resolvedDir is null)
+        {
+            return fullPath;
+        }
+
+        var tail = Path.GetRelativePath(dir, fullPath);
+        return Path.GetFullPath(Path.Combine(resolvedDir.FullName, tail));
+    }
+
     internal static LineEndingConvention DetectLineEndingConvention(string text)
     {
         for (var i = 0; i < text.Length; i++)
