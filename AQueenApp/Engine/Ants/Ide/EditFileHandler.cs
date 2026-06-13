@@ -67,6 +67,19 @@ public sealed class EditFileHandler : IActionHandler
                 Error: "oldContent does not match current file content (mental-model drift; re-read the file).");
         }
 
+        // No-op guard: if the submitted content is canonically identical to the
+        // current content, nothing would change. A formatting-only "change" (only
+        // line-endings/trailing-newline differ) is a no-op by the file's own
+        // canonical-equality semantics, so we reject it rather than writing it as a
+        // change. This gives the agent feedback instead of silently burning steps.
+        if (string.Equals(Canonicalize(newContent), Canonicalize(current), StringComparison.Ordinal))
+        {
+            return new HandlerResult(
+                Ok: false,
+                Output: JsonDocument.Parse("{}").RootElement,
+                Error: "edit is a no-op: newContent is identical to the current file content; nothing changed — re-read the file and make a real change.");
+        }
+
         // Preserve the file's original line-ending convention and trailing-newline
         // presence on write.
         var convention = DetectLineEndingConvention(current);
