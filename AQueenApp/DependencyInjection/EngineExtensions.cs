@@ -66,6 +66,13 @@ public static partial class ServicesExtensions
             });
             services.AddSingleton<IModelGateway, LlamaCppModelGateway>();
         }
+        else if (string.Equals(provider, "claude-cli", StringComparison.OrdinalIgnoreCase))
+        {
+            // Local Claude Code CLI under subscription auth (no API key).
+            // The runner shells claude.exe; settings bind from ClaudeCliSettings.
+            services.AddSingleton<IClaudeCliRunner, ClaudeCliRunner>();
+            services.AddSingleton<IModelGateway, ClaudeCliModelGateway>();
+        }
         else
         {
             services.AddSingleton<IModelGateway, AnthropicModelGateway>();

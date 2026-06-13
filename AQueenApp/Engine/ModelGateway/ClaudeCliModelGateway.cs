@@ -1,0 +1,457 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using AQueen.Types;
+using AQueen.Types.Configurations;
+using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
+using Microsoft.Extensions.Options;
+
+namespace AQueen.App.Engine.ModelGateway;
+
+// Optional model provider — the local Claude Code CLI (claude.exe) driven under
+// subscription auth (NO API key) as a single-completion model. Selected when
+// ModelGateway:Provider = "claude-cli". See ADR-0010.
+//
+// The whole ModelRequest is flattened into one prompt (system + conversation +
+// tool catalogue + a strict "emit one {name,arguments} JSON object" trailer);
+// the CLI is invoked with --allowedTools "" so it answers in a single turn
+// rather than running its own agent loop. The envelope's `.result` text is the
+// model's reply, from which TryParseInlineToolCall extracts the ToolUseBlock —
+// the same fallback the Ollama/llama.cpp gateways use for content-embedded calls.
+//
+// Cost comes straight from the envelope's total_cost_usd (subscription-billed,
+// but the CLI still reports a notional cost), unlike the local-server providers
+// which hardcode $0.000000.
+public sealed class ClaudeCliModelGateway : IModelGateway
+{
+    private readonly IClaudeCliRunner _runner;
+    private readonly IModelCallAuditor _auditor;
+    private readonly IModelBodyCapturer _bodyCapturer;
+    private readonly ClaudeCliSettings _settings;
+    private readonly TimeProvider _clock;
+    private readonly Random _jitter;
+
+    public ClaudeCliModelGateway(
+        IClaudeCliRunner runner,
+        IOptions<ClaudeCliSettings> settings,
+        IModelCallAuditor auditor,
+        IModelBodyCapturer bodyCapturer)
+        : this(runner, settings.Value, auditor, bodyCapturer, TimeProvider.System, Random.Shared)
+    {
+    }
+
+    internal ClaudeCliModelGateway(
+        IClaudeCliRunner runner,
+        ClaudeCliSettings settings,
+        IModelCallAuditor auditor,
+        IModelBodyCapturer bodyCapturer,
+        TimeProvider clock,
+        Random jitter)
+    {
+        ArgumentNullException.ThrowIfNull(runner);
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(auditor);
+        ArgumentNullException.ThrowIfNull(bodyCapturer);
+        ArgumentNullException.ThrowIfNull(clock);
+        ArgumentNullException.ThrowIfNull(jitter);
+        _runner = runner;
+        _settings = settings;
+        _auditor = auditor;
+        _bodyCapturer = bodyCapturer;
+        _clock = clock;
+        _jitter = jitter;
+    }
+
+    public async Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ct.ThrowIfCancellationRequested();
+
+        var requestHash = HashJson(request);
+        var totalStart = _clock.GetUtcNow();
+
+        for (var attempt = 1; attempt <= RetryPolicy.MaxAttempts; attempt++)
+        {
+            var attemptStart = _clock.GetUtcNow();
+            var callId = Ulid.New();
+
+            try
+            {
+                var prompt = BuildPrompt(request);
+                var envelopeJson = await _runner.RunAsync(prompt, ct).ConfigureAwait(false);
+
+                await _bodyCapturer.WriteAsync(
+                    request.RunId, callId, attempt, prompt, envelopeJson, ct)
+                    .ConfigureAwait(false);
+
+                var envelope = ParseEnvelope(envelopeJson);
+
+                var attemptEnd = _clock.GetUtcNow();
+                var content = MapResponseContent(envelope);
+                var stopReason = MapStopReason(envelope, content);
+                var modelId = string.IsNullOrEmpty(envelope.ModelId) ? _settings.Model : envelope.ModelId;
+
+                var usage = new ModelUsage(
+                    InputTokens: envelope.Usage?.InputTokens ?? 0,
+                    OutputTokens: envelope.Usage?.OutputTokens ?? 0,
+                    CacheReadTokens: envelope.Usage?.CacheReadInputTokens ?? 0,
+                    CacheCreationTokens: envelope.Usage?.CacheCreationInputTokens ?? 0,
+                    Cost: new Money("USD", FormatCost(envelope.TotalCostUsd)));
+
+                var response = new ModelResponse(
+                    CallId: callId,
+                    ModelId: modelId,
+                    Content: content,
+                    StopReason: stopReason,
+                    Usage: usage,
+                    Attempt: attempt,
+                    DurationMs: (int)(attemptEnd - attemptStart).TotalMilliseconds,
+                    TotalDurationMs: (int)(attemptEnd - totalStart).TotalMilliseconds);
+
+                await _auditor.WriteAsync(BuildAuditRow(
+                    request, callId, modelId, attempt, attemptStart, attemptEnd,
+                    usage, stopReason.ToString(),
+                    outcome: "success",
+                    errorClass: null,
+                    requestHash: requestHash,
+                    responseHash: HashJson(response)), ct).ConfigureAwait(false);
+
+                return response;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested
+                                       && RetryPolicy.IsTransient(ex)
+                                       && attempt < RetryPolicy.MaxAttempts)
+            {
+                await _auditor.WriteAsync(BuildAuditRow(
+                    request, callId, _settings.Model, attempt, attemptStart, _clock.GetUtcNow(),
+                    usage: null,
+                    stopReason: "model_error",
+                    outcome: "retried",
+                    errorClass: ex.GetType().Name,
+                    requestHash: requestHash,
+                    responseHash: null), ct).ConfigureAwait(false);
+                await Task.Delay(RetryPolicy.ComputeBackoff(attempt, _jitter), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                await _auditor.WriteAsync(BuildAuditRow(
+                    request, callId, _settings.Model, attempt, attemptStart, _clock.GetUtcNow(),
+                    usage: null,
+                    stopReason: "model_error",
+                    outcome: "failed",
+                    errorClass: ex.GetType().Name,
+                    requestHash: requestHash,
+                    responseHash: null), ct).ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        throw new InvalidOperationException("RetryPolicy.MaxAttempts exhausted without throwing — unreachable.");
+    }
+
+    // Flattens the typed request into one prompt. The CLI has no structured tool
+    // surface, so the tool catalogue and an exacting output contract are baked
+    // into text; TryParseInlineToolCall then recovers the structured call.
+    internal static string BuildPrompt(ModelRequest request)
+    {
+        var sb = new StringBuilder();
+
+        if (request.SystemPrompt.Count > 0)
+        {
+            sb.Append(string.Join("\n\n", request.SystemPrompt.Select(p => p.Text)));
+            sb.Append("\n\n");
+        }
+
+        sb.Append("# Conversation\n");
+        foreach (var message in request.Messages)
+        {
+            switch (message.Role)
+            {
+                case MessageRole.User:
+                    RenderUserBlocks(sb, message.Content);
+                    break;
+                case MessageRole.Assistant:
+                    RenderAssistantBlocks(sb, message.Content);
+                    break;
+                default:
+                    throw new InvalidOperationException($"Unknown MessageRole {message.Role}.");
+            }
+        }
+
+        if (request.Tools.Count > 0)
+        {
+            sb.Append("\n# Available tools\n");
+            foreach (var tool in request.Tools)
+            {
+                sb.Append(tool.Name).Append(": ").Append(tool.Description).Append('\n');
+                sb.Append("schema: ").Append(tool.InputSchema.GetRawText()).Append('\n');
+            }
+
+            var names = string.Join(", ", request.Tools.Select(t => t.Name));
+            sb.Append("\n# Response format\n");
+            sb.Append("Respond with ONLY a single JSON object {\"name\":\"<one of: ")
+              .Append(names)
+              .Append(">\",\"arguments\":{...}} whose arguments match that tool's schema. ");
+            sb.Append("No prose, no markdown fences, no tool use.");
+        }
+
+        return sb.ToString();
+    }
+
+    private static void RenderUserBlocks(StringBuilder sb, IReadOnlyList<ContentBlock> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case ToolResultBlock toolResult:
+                    sb.Append("TOOL RESULT (").Append(toolResult.ToolCallId).Append("): ")
+                      .Append(toolResult.Output.GetRawText()).Append('\n');
+                    break;
+                case TextBlock textBlock:
+                    sb.Append("USER: ").Append(textBlock.Text).Append('\n');
+                    break;
+                default:
+                    sb.Append("USER: ").Append(JsonSerializer.Serialize(block)).Append('\n');
+                    break;
+            }
+        }
+    }
+
+    private static void RenderAssistantBlocks(StringBuilder sb, IReadOnlyList<ContentBlock> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case TextBlock textBlock:
+                    sb.Append("ASSISTANT: ").Append(textBlock.Text).Append('\n');
+                    break;
+                case ToolUseBlock toolUse:
+                    sb.Append("ASSISTANT TOOL CALL (").Append(toolUse.ToolCallId).Append("): ")
+                      .Append("{\"name\":\"").Append(toolUse.Name).Append("\",\"arguments\":")
+                      .Append(toolUse.Input.GetRawText()).Append("}\n");
+                    break;
+                default:
+                    sb.Append("ASSISTANT: ").Append(JsonSerializer.Serialize(block)).Append('\n');
+                    break;
+            }
+        }
+    }
+
+    internal static ClaudeCliEnvelope ParseEnvelope(string envelopeJson)
+    {
+        if (string.IsNullOrWhiteSpace(envelopeJson))
+        {
+            throw new InvalidOperationException("claude CLI returned an empty response.");
+        }
+
+        ClaudeCliEnvelope envelope;
+        try
+        {
+            envelope = JsonSerializer.Deserialize<ClaudeCliEnvelope>(envelopeJson, CliJson);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException("claude CLI returned a non-JSON envelope.", ex);
+        }
+
+        if (envelope is null)
+        {
+            throw new InvalidOperationException("claude CLI returned a null envelope.");
+        }
+
+        if (envelope.IsError)
+        {
+            throw new InvalidOperationException(
+                $"claude CLI reported an error (subtype: {envelope.Subtype ?? "unknown"}).");
+        }
+
+        return envelope;
+    }
+
+    internal static List<ContentBlock> MapResponseContent(ClaudeCliEnvelope envelope)
+    {
+        var content = new List<ContentBlock>();
+        var result = envelope?.Result;
+        if (string.IsNullOrWhiteSpace(result))
+        {
+            return content;
+        }
+
+        var toolUse = TryParseInlineToolCall(result);
+        if (toolUse is not null)
+        {
+            content.Add(toolUse);
+        }
+        else
+        {
+            content.Add(new TextBlock(result));
+        }
+
+        return content;
+    }
+
+    // Shape: {"name":"<tool>","arguments":{...}}, optionally wrapped in ```json
+    // fences or preceded by prose. Same recovery the Ollama gateway performs on
+    // content-embedded tool calls.
+    internal static ToolUseBlock TryParseInlineToolCall(string text)
+    {
+        var candidate = StripCodeFence(text.Trim());
+        var open = candidate.IndexOf('{');
+        var close = candidate.LastIndexOf('}');
+        if (open < 0 || close <= open)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(candidate[open..(close + 1)]);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+            if (!root.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
+            {
+                return null;
+            }
+            var fnName = name.GetString();
+            if (string.IsNullOrEmpty(fnName))
+            {
+                return null;
+            }
+
+            JsonElement args;
+            if (root.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object)
+            {
+                args = a.Clone();
+            }
+            else if (root.TryGetProperty("parameters", out var p) && p.ValueKind == JsonValueKind.Object)
+            {
+                args = p.Clone();
+            }
+            else
+            {
+                args = JsonDocument.Parse("{}").RootElement.Clone();
+            }
+
+            return new ToolUseBlock(ToolCallId: Ulid.New().Value, Name: fnName, Input: args);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string StripCodeFence(string text)
+    {
+        if (!text.StartsWith("```", StringComparison.Ordinal))
+        {
+            return text;
+        }
+        var firstNewline = text.IndexOf('\n');
+        var closeFence = text.LastIndexOf("```", StringComparison.Ordinal);
+        if (firstNewline <= 0 || closeFence <= firstNewline)
+        {
+            return text;
+        }
+        return text[(firstNewline + 1)..closeFence].Trim();
+    }
+
+    private static StopReason MapStopReason(ClaudeCliEnvelope envelope, IReadOnlyList<ContentBlock> content)
+    {
+        if (content.OfType<ToolUseBlock>().Any())
+        {
+            return StopReason.ToolUse;
+        }
+
+        return envelope?.StopReason switch
+        {
+            "end_turn"      => StopReason.EndTurn,
+            "max_tokens"    => StopReason.MaxTokens,
+            "stop_sequence" => StopReason.StopSequence,
+            _               => StopReason.EndTurn,
+        };
+    }
+
+    // total_cost_usd is a JSON number; render it through Money's decimal-as-string
+    // convention to avoid float drift across the ledger boundary.
+    private static string FormatCost(decimal? costUsd)
+        => (costUsd ?? 0m).ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+
+    private static string HashJson<T>(T value)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(value, AQueenJson.Options);
+        return Convert.ToHexString(SHA256.HashData(bytes));
+    }
+
+    private static ModelCallAuditRow BuildAuditRow(
+        ModelRequest request,
+        Ulid callId,
+        string modelId,
+        int attempt,
+        DateTimeOffset startedAt,
+        DateTimeOffset finishedAt,
+        ModelUsage usage,
+        string stopReason,
+        string outcome,
+        string errorClass,
+        string requestHash,
+        string responseHash)
+        => new(
+            CallId: callId,
+            RunId: request.RunId,
+            ContractId: request.ContractId,
+            TaskId: request.TaskId,
+            StepNumber: request.StepNumber,
+            CallerActorId: request.CallerActorId,
+            ModelId: modelId,
+            Attempt: attempt,
+            StartedAt: startedAt,
+            FinishedAt: finishedAt,
+            DurationMs: (int)(finishedAt - startedAt).TotalMilliseconds,
+            InputTokens: usage?.InputTokens ?? 0,
+            OutputTokens: usage?.OutputTokens ?? 0,
+            CacheReadTokens: usage?.CacheReadTokens ?? 0,
+            CacheCreationTokens: usage?.CacheCreationTokens ?? 0,
+            Cost: usage?.Cost ?? new Money("USD", "0.000000"),
+            StopReason: stopReason,
+            Outcome: outcome,
+            ErrorClass: errorClass,
+            RequestHash: requestHash,
+            ResponseHash: responseHash);
+
+    private static readonly JsonSerializerOptions CliJson = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    // --- claude --output-format json envelope ---
+
+    internal sealed class ClaudeCliEnvelope
+    {
+        [JsonPropertyName("type")] public string Type { get; set; }
+        [JsonPropertyName("subtype")] public string Subtype { get; set; }
+        [JsonPropertyName("is_error")] public bool IsError { get; set; }
+        [JsonPropertyName("result")] public string Result { get; set; }
+        [JsonPropertyName("stop_reason")] public string StopReason { get; set; }
+        [JsonPropertyName("model")] public string ModelId { get; set; }
+        [JsonPropertyName("total_cost_usd")] public decimal? TotalCostUsd { get; set; }
+        [JsonPropertyName("usage")] public ClaudeCliUsage Usage { get; set; }
+    }
+
+    internal sealed class ClaudeCliUsage
+    {
+        [JsonPropertyName("input_tokens")] public int InputTokens { get; set; }
+        [JsonPropertyName("output_tokens")] public int OutputTokens { get; set; }
+        [JsonPropertyName("cache_creation_input_tokens")] public int CacheCreationInputTokens { get; set; }
+        [JsonPropertyName("cache_read_input_tokens")] public int CacheReadInputTokens { get; set; }
+    }
+}
