@@ -80,6 +80,30 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task NoOp_IdenticalContent_RejectedAndUnchanged()
+        {
+            var file = Path.Combine(_root, "src", "noop.cs");
+            await File.WriteAllTextAsync(file, "a\nb\n");
+            var res = await Edit("src/noop.cs", "a\nb", "a\nb"); // newContent == oldContent: true no-op
+
+            Assert.IsFalse(res.Ok);
+            StringAssert.Contains(res.Error, "no-op");
+            Assert.AreEqual("a\nb\n", await File.ReadAllTextAsync(file)); // untouched
+        }
+
+        [TestMethod]
+        public async Task NoOp_FormattingOnlyChange_Rejected()
+        {
+            var file = Path.Combine(_root, "src", "fmt.cs");
+            await File.WriteAllTextAsync(file, "a\nb\n");        // LF
+            var res = await Edit("src/fmt.cs", "a\nb", "a\r\nb"); // CRLF only — canonically identical
+
+            Assert.IsFalse(res.Ok);
+            StringAssert.Contains(res.Error, "no-op");
+            Assert.AreEqual("a\nb\n", await File.ReadAllTextAsync(file)); // untouched
+        }
+
+        [TestMethod]
         public async Task SiblingPrefixPath_RejectedAsEscape()
         {
             // Defense-in-depth: the handler's own guard must reject a path resolving to a
