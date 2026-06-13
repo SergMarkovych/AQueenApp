@@ -42,10 +42,17 @@ internal static class FileEditing
             return false;
         }
 
-        // Resolve reparse points and re-check. ResolveLinkTarget(true) returns null when
-        // the path is not a link, so fall back to the path as-is in that case.
+        // Authoritative check: resolve reparse points on BOTH the target and the root,
+        // then compare in resolved space. Resolving the root too means a symlinked
+        // ANCESTOR of workingDir doesn't cause a false escape, while a symlink/junction
+        // UNDER workingDir pointing outside is correctly rejected — including a
+        // junctioned PARENT directory, which a leaf-only resolve missed.
+        var realRoot = ResolveDirChain(rootFull);
+        var realRootWithSep = realRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? realRoot
+            : realRoot + Path.DirectorySeparatorChar;
         var realPath = ResolveRealPath(fullPath);
-        if (!realPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        if (!realPath.StartsWith(realRootWithSep, StringComparison.Ordinal))
         {
             error = $"resolved path '{realPath}' escaped workingDir '{rootFull}'.";
             return false;
@@ -55,35 +62,80 @@ internal static class FileEditing
         return true;
     }
 
+    // A path that cannot be contained in any workingDir — returned on a resolution
+    // failure (e.g. a symlink cycle) so containment fails CLOSED rather than open.
+    private static readonly string ResolutionFailedSentinel =
+        Path.Combine(Path.GetTempPath(), "__aqueen_unresolved__", Guid.NewGuid().ToString("N"));
+
+    // Canonicalize fullPath by resolving reparse points on the leaf AND every ancestor
+    // directory — a junctioned/symlinked PARENT (e.g. src/out -> outside) escapes even
+    // when the leaf file itself is not a link, so resolving only the leaf is unsafe.
     private static string ResolveRealPath(string fullPath)
     {
-        if (File.Exists(fullPath))
+        try
         {
-            var resolved = new FileInfo(fullPath).ResolveLinkTarget(returnFinalTarget: true);
-            return resolved?.FullName ?? fullPath;
+            var parent = Path.GetDirectoryName(fullPath);
+            if (parent is null)
+            {
+                return fullPath;
+            }
+
+            var realParent = ResolveDirChain(parent);
+            var leafPath = Path.GetFullPath(Path.Combine(realParent, Path.GetFileName(fullPath)));
+
+            // If the leaf itself is a link, chase it too.
+            if (File.Exists(leafPath))
+            {
+                var leafTarget = new FileInfo(leafPath).ResolveLinkTarget(returnFinalTarget: true);
+                if (leafTarget is not null)
+                {
+                    return Path.GetFullPath(leafTarget.FullName);
+                }
+            }
+            return leafPath;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ResolutionFailedSentinel;
+        }
+    }
+
+    // Resolve a directory's canonical path, chasing reparse points on it AND its
+    // ancestors (recursing toward the root) so nested junctions resolve fully.
+    private static string ResolveDirChain(string dir)
+    {
+        if (Directory.Exists(dir))
+        {
+            // Defensive: ResolveLinkTarget throws on some roots (e.g. a drive root the
+            // recursion walks up to). A throw means "can't resolve here" → treat as a
+            // non-link and keep walking, rather than failing the whole resolve.
+            FileSystemInfo? target = null;
+            try
+            {
+                target = new DirectoryInfo(dir).ResolveLinkTarget(returnFinalTarget: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+            if (target is not null)
+            {
+                return Path.GetFullPath(target.FullName);
+            }
+
+            var parent = Path.GetDirectoryName(dir);
+            if (parent is null)
+            {
+                return dir;
+            }
+            return Path.GetFullPath(Path.Combine(ResolveDirChain(parent), Path.GetFileName(dir)));
         }
 
-        // New-file case (edit/replace require existence, so this is defensive): resolve the
-        // nearest existing ancestor directory's final target, then re-append the unresolved
-        // tail so a junctioned parent can't smuggle the write outside the sandbox.
-        var dir = Path.GetDirectoryName(fullPath);
-        while (dir is not null && !Directory.Exists(dir))
+        var p = Path.GetDirectoryName(dir);
+        if (p is null)
         {
-            dir = Path.GetDirectoryName(dir);
+            return dir;
         }
-        if (dir is null)
-        {
-            return fullPath;
-        }
-
-        var resolvedDir = new DirectoryInfo(dir).ResolveLinkTarget(returnFinalTarget: true);
-        if (resolvedDir is null)
-        {
-            return fullPath;
-        }
-
-        var tail = Path.GetRelativePath(dir, fullPath);
-        return Path.GetFullPath(Path.Combine(resolvedDir.FullName, tail));
+        return Path.GetFullPath(Path.Combine(ResolveDirChain(p), Path.GetFileName(dir)));
     }
 
     internal static LineEndingConvention DetectLineEndingConvention(string text)

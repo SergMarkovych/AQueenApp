@@ -139,6 +139,7 @@ namespace AQueen.Tests.Engine
             var victim = Path.Combine(evil, "x.cs");
             await File.WriteAllTextAsync(victim, "secret");
 
+            Directory.CreateDirectory(Path.Combine(_root, "src"));
             var linkDir = Path.Combine(_root, "src", "link");
             var linkCreated = false;
             try
@@ -148,12 +149,36 @@ namespace AQueen.Tests.Engine
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
             {
-                Assert.Inconclusive($"symlink creation unavailable in this environment: {ex.GetType().Name}");
+                // Symbolic links need Developer Mode/admin; a directory JUNCTION does not.
+                // Fall back to `mklink /J` so the escape is actually exercised everywhere
+                // (including dev machines and CI agents without symlink privilege).
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkDir}\" \"{evil}\"")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                    };
+                    using var proc = System.Diagnostics.Process.Start(psi)!;
+                    proc.WaitForExit();
+                    linkCreated = Directory.Exists(linkDir);
+                }
+                catch
+                {
+                    // fall through to Inconclusive below
+                }
+
+                if (!linkCreated)
+                {
+                    Assert.Inconclusive($"neither symlink nor junction could be created here: {ex.GetType().Name}");
+                }
             }
 
             if (!linkCreated)
             {
-                Assert.Inconclusive("symlink creation reported success but no link present");
+                Assert.Inconclusive("link creation reported success but no link present");
             }
 
             var res = await Replace("src/link/x.cs", "secret", "hacked");
