@@ -92,6 +92,16 @@ public enum SemanticGrade
     Concerns,
 }
 
+// AB#532: the Gate-1 inline critic's decision. "proceed" is a no-op; "flag"
+// injects a corrective nudge into the conversation so the model can self-
+// correct. A single flag never hard-aborts — the stall detector owns abort.
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<Gate1Decision>))]
+public enum Gate1Decision
+{
+    Proceed,
+    Flag,
+}
+
 [JsonConverter(typeof(CamelCaseEnumConverter<StopCondition>))]
 public enum StopCondition
 {
@@ -107,6 +117,13 @@ public enum StopCondition
     // (or was cancelled) without a response. The run safe-pauses — no fabricated
     // answer is fed back into the loop.
     AwaitingInputTimedOut,
+
+    // AB#532: the stall detector saw the SAME action signature (kind + canonical
+    // input) repeat across K consecutive steps — the run is looping uselessly.
+    // Safe-pause (maps to OutcomeResult.Stopped), not a failure. Re-planning will
+    // not break a deterministic loop, so the Stop assembly marks it not a Healer
+    // candidate and escalates to the queen.
+    Stuck,
 }
 
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<MessageRole>))]

@@ -21,4 +21,8 @@ public sealed record ExecutionLedgerEntry(
     decimal Confidence,
     ModelUsage Usage,
     DateTimeOffset StartedAt,
-    DateTimeOffset FinishedAt);
+    DateTimeOffset FinishedAt,
+    // AB#532: nullable + last so existing ledger.jsonl lines deserialize
+    // unchanged (and a null value is omitted on write). Only steps where
+    // Gate-1 ran carry a verdict.
+    GateVerdict? Gate1Verdict = null);
