@@ -31,14 +31,24 @@ refusal); 9/9 `ClaudeCli` unit tests pass; and a live AQueen run (runId
 `01KTZZ18JQTRNBTDN4GTS5QDZG`, `Provider=claude-cli`, `modelId=sonnet`) produced a
 clean step-1 action (`list_files`, `stopReason: ToolUse`, success) — no refusal.
 
-**Open issue (not yet fixed).** In that live run, **step 2** (whose prompt carries
-step 1's tool result) failed `claude CLI exited with code 1` (~4.5s, 0 tokens,
-empty stderr). It does **not** reproduce standalone with an approximated step-2
-prompt (clean exit-0 action), so it depends on AQueen's *actual* large system
-prompt / full conversation, which isn't captured (`CaptureBodies` off; capture
-only happens on success). Diagnosing it needs the runner to log the exact
-system+user prompt on failure, then a re-run. Until then the provider is proven
-for the single-call path but not the full multi-step loop.
+**The step-2 "failure" was the subscription cap, not a bug (resolved).** In that
+live run, step 2 failed `claude CLI exited with code 1`. A faithful repro (real
+GeneralRules system prompt + the actual `list_files` tool result) reproduced it and
+showed the cause in the **stdout** envelope: `api_error_status:429`,
+`is_error:true`, `result:"You've hit your session limit · resets 4:50am"`. The
+subscription session cap was simply exhausted mid-run — step 1 worked, step 2 hit
+the cap. This is the documented *non-determinism / subscription-rate-limit* caveat,
+not a gateway defect.
+
+It did surface a real **runner-diagnosis gap (fixed)**: a 429 / session-limit
+arrives in the **stdout** envelope with stderr empty, but the runner's
+`LooksLikeSubscriptionOrAuthFailure` only scanned stderr — so it misreported the cap
+as a generic "exited code 1" instead of the intended `ClaudeCliSubscriptionException`.
+Fixed: the runner now scans both channels and matches `session limit` /
+`api_error_status":429`; unit-tested (`SessionLimitEnvelope_IsRecognisedAsSubscriptionFailure`).
+
+A full multi-step run on a fresh subscription quota is still pending (the cap resets
+on a timer); the single-call path and the gateway split are validated.
 
 The arg-size + single-call mechanism analysis below is retained as the record.
 

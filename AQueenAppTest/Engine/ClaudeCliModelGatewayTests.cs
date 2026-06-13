@@ -28,6 +28,26 @@ namespace AQueen.Tests.Engine
                 jitter: new Random(Seed: 42));
         }
 
+        // A subscription session/usage cap surfaces in the STDOUT envelope
+        // (api_error_status:429, result:"You've hit your session limit …"), with
+        // stderr empty. The runner must recognise it so a 429 is classified as a
+        // non-transient ClaudeCliSubscriptionException, not a generic "exited code 1".
+        [TestMethod]
+        public void SessionLimitEnvelope_IsRecognisedAsSubscriptionFailure()
+        {
+            var envelope =
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,"
+                + "\"api_error_status\":429,\"num_turns\":1,"
+                + "\"result\":\"You've hit your session limit · resets 4:50am (America/Toronto)\"}";
+
+            Assert.IsTrue(ClaudeCliRunner.LooksLikeSubscriptionOrAuthFailure(envelope),
+                "429 / session-limit envelope must be classified as a subscription failure.");
+            Assert.IsFalse(
+                ClaudeCliRunner.LooksLikeSubscriptionOrAuthFailure(
+                    "{\"name\":\"run_tests\",\"arguments\":{}}"),
+                "a normal action JSON must NOT be misclassified as a subscription failure.");
+        }
+
         [TestMethod]
         public async Task WellFormedResultActionJson_ProducesToolUseBlock()
         {

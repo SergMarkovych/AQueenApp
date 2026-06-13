@@ -147,20 +147,30 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
             // treats ClaudeCliSubscriptionException as non-transient (only
             // TimeoutException retries), so the diagnostic isn't buried under
             // three pointless retries.
-            var trimmed = stderr?.Trim() ?? string.Empty;
-            if (LooksLikeSubscriptionOrAuthFailure(trimmed))
+            // The 429 / session-limit / auth message can arrive on EITHER channel:
+            // raw startup failures on stderr, but a usage/session cap surfaces in the
+            // STDOUT envelope ("api_error_status":429, "result":"You've hit your
+            // session limit …", is_error:true) with stderr empty. Scan both.
+            var trimmedErr = stderr?.Trim() ?? string.Empty;
+            var trimmedOut = stdout?.Trim() ?? string.Empty;
+            var combined = (trimmedOut + "\n" + trimmedErr).Trim();
+            if (LooksLikeSubscriptionOrAuthFailure(combined))
             {
                 throw new ClaudeCliSubscriptionException(
                     "claude CLI failed with a subscription-limit or auth/session issue (not a transient error — "
-                    + "retrying will not clear a usage cap or expired session). CLI stderr: "
-                    + (trimmed.Length > 0 ? trimmed : "<none>"));
+                    + "retrying will not clear a usage cap or expired session). CLI output: "
+                    + (combined.Length > 0 ? Truncate(combined, 500) : "<none>"));
             }
 
             var message = new StringBuilder()
                 .Append("claude CLI exited with code ").Append(process.ExitCode).Append('.');
-            if (trimmed.Length > 0)
+            if (trimmedErr.Length > 0)
             {
-                message.Append(' ').Append(trimmed);
+                message.Append(' ').Append(trimmedErr);
+            }
+            else if (trimmedOut.Length > 0)
+            {
+                message.Append(" stdout: ").Append(Truncate(trimmedOut, 500));
             }
             throw new InvalidOperationException(message.ToString());
         }
@@ -171,7 +181,7 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
     // Heuristic over the CLI's stderr for the two hard-cap classes that a retry
     // can never clear: subscription usage limits and auth/session expiry. Matched
     // on substrings the claude CLI emits for these conditions.
-    private static bool LooksLikeSubscriptionOrAuthFailure(string stderr)
+    internal static bool LooksLikeSubscriptionOrAuthFailure(string stderr)
     {
         if (string.IsNullOrEmpty(stderr))
         {
@@ -181,9 +191,11 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         ReadOnlySpan<string> markers =
         [
             "usage limit",
+            "session limit",
             "rate limit",
             "rate_limit",
             "too many requests",
+            "api_error_status\":429",
             "quota",
             "weekly limit",
             "5-hour limit",
@@ -222,6 +234,9 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
             // below; the finally only needs to ensure the tasks have completed.
         }
     }
+
+    private static string Truncate(string s, int max) =>
+        s.Length <= max ? s : s[..max] + "…";
 
     private static void TryDeleteFile(string? path)
     {
