@@ -35,6 +35,46 @@ public sealed class IdeAnt : IExecutionAnt
     // a real ToolUseBlock resets it.
     private const int MaxConsecutiveNoToolUseNudges = 2;
 
+    // AB#532 stall detector: if the SAME action signature (kind + canonical
+    // input JSON) repeats across this many consecutive steps, the run is looping
+    // uselessly — abort via Stop(StopCondition.Stuck). The real property: K
+    // consecutive IDENTICAL actions trip it — including repeated run_tests (input
+    // {}) with no intervening change, which IS a stuck loop and SHOULD trip.
+    // Legitimate progress issues DIFFERENT actions, which resets the streak the
+    // moment the signature changes. Deterministic (reads in-memory step
+    // signatures), so on resume the replayed ledger rebuilds the same streak — no
+    // journaling needed.
+    private const int MaxConsecutiveRepeatedActions = 3;
+
+    // AB#532 Gate-1 inline critic cadence: every N steps run a cheap, fast model
+    // check ("on-track? last action well-formed?") yielding a forced structured
+    // verdict. The model call is journaled (kind "gate1") so a resume replays the
+    // recorded verdict with no live call. A "flag" injects a corrective nudge; it
+    // never hard-aborts (the stall detector owns abort).
+    private const int Gate1CadenceSteps = 3;
+
+    private const int Gate1MaxOutputTokens = 256;
+    private const string Gate1ActorId = "gate1";
+    private const string Gate1Tool = "gate_verdict";
+
+    private const string Gate1SystemRole =
+        "You are Gate-1, a fast inline reviewer of an IDE coding agent's run. Given the "
+        + "recent conversation, decide whether the run is on-track and the last action is "
+        + "well-formed. Reply ONLY by calling gate_verdict: 'proceed' if fine, 'flag' with a "
+        + "one-sentence reason if the agent is off-track or its last action is malformed.";
+
+    private static readonly JsonElement Gate1ToolSchema = JsonDocument.Parse(
+        """
+        {
+          "type": "object",
+          "required": ["verdict", "reason"],
+          "properties": {
+            "verdict": { "type": "string", "enum": ["proceed", "flag"] },
+            "reason":  { "type": "string" }
+          }
+        }
+        """).RootElement;
+
     // The model is not asked for a structured confidence at v1; the Ant records
     // a flat value meaning "took a contract-valid action". Structured confidence
     // extraction is a later refinement.
@@ -213,6 +253,11 @@ public sealed class IdeAnt : IExecutionAnt
         ]));
 
         var consecutiveNoToolUseNudges = 0;
+
+        // AB#532 stall detector state. Rebuilt identically on resume because the
+        // signatures are derived from the (replayed) per-step ChosenAction.
+        string? lastActionSignature = null;
+        var consecutiveRepeatedActions = 0;
 
         // AB#528: the timeout budget measures LIVE work time (wall time actually
         // spent executing steps across the original + any resumed passes), NOT
@@ -506,21 +551,74 @@ public sealed class IdeAnt : IExecutionAnt
                     []);
             }
 
+            // Feed the action result back into the conversation BEFORE Gate-1 so
+            // the gate reviews the conversation including this step's outcome.
+            messages.Add(new Message(MessageRole.User,
+            [
+                new ToolResultBlock(toolUse.ToolCallId, actionResult.Output, actionResult.Status == ActionResultStatus.Error),
+                new TextBlock($"Verification: test command exit code is {FormatExitCode(lastTestExitCode)}. Continue or, if tests pass, stop."),
+            ]));
+
+            // Overall success check runs BEFORE the Gate-1 block: on a cadence step
+            // where this action already converges the run, a Gate-1 call would be
+            // pure waste (its nudge is discarded by the immediate Success return).
+            // Evaluate criteria first and skip Gate-1 when the run is done.
+            var allCriteria = EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir);
+            var converged = AllPass(allCriteria);
+
+            // AB#532 Gate-1: every N steps run the cheap inline critic, UNLESS this
+            // step already converged (above). The model call is journaled (kind
+            // "gate1") so a resume replays the recorded verdict + usage with no live
+            // call. A "flag" injects a corrective nudge into the conversation (same
+            // mechanism as the no-tool-use nudge) so the model can self-correct; it
+            // NEVER hard-aborts.
+            GateVerdict? gate1Verdict = null;
+            if (!converged && step % Gate1CadenceSteps == 0)
+            {
+                // Account Gate-1 usage EXACTLY like the main model call: the
+                // activity journals the full Gate1Result (verdict + usage) so on
+                // resume the recorded usage replays, and usage.Add runs
+                // unconditionally on both the live and replayed path — keeping the
+                // budget identical fresh-vs-resumed.
+                var (gate1Result, _) = await journal
+                    .RunActivityAsync(step, Gate1ActorId,
+                        token => CallGate1Async(contract, messages, step, token), ct)
+                    .ConfigureAwait(false);
+                gate1Verdict = gate1Result.Verdict;
+                usage.Add(gate1Result.Usage);
+
+                // Gate-1 spend can be what tips the run over budget. Re-check here,
+                // before this step's ledger entry is appended, so the stop reports
+                // step - 1 (matching the main model call's pre-entry budget stops).
+                if (usage.TotalTokens > contract.TokenBudget)
+                {
+                    return Stop(StopCondition.TokenBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
+                }
+
+                if (usage.TotalCostUsd > decimal.Parse(contract.CostBudget.Amount, CultureInfo.InvariantCulture))
+                {
+                    return Stop(StopCondition.CostBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
+                }
+            }
+
             var entry = BuildLedgerEntry(
                 contract, step, observation, interpretationText, action,
-                actionResult, verification, response.Usage, stepStart);
+                actionResult, verification, response.Usage, stepStart, gate1Verdict);
             ledger.Add(entry);
             if (!actionReplayed)
             {
                 await _runStore.AppendLedgerEntryAsync(entry, ct).ConfigureAwait(false);
             }
 
-            // Feed the action result back into the conversation.
-            messages.Add(new Message(MessageRole.User,
-            [
-                new ToolResultBlock(toolUse.ToolCallId, actionResult.Output, actionResult.Status == ActionResultStatus.Error),
-                new TextBlock($"Verification: test command exit code is {FormatExitCode(lastTestExitCode)}. Continue or, if tests pass, stop."),
-            ]));
+            if (gate1Verdict is { Verdict: Gate1Decision.Flag } flagged)
+            {
+                messages.Add(new Message(MessageRole.User,
+                [
+                    new TextBlock(
+                        "Gate-1 review flagged this step: " + flagged.Reason
+                        + " Reconsider your approach and take a corrective action."),
+                ]));
+            }
 
             // Failure conditions (e.g. tests/** modified). The forbidden-action gate
             // already blocks this, but the contract still declares it — check anyway.
@@ -529,11 +627,33 @@ public sealed class IdeAnt : IExecutionAnt
                 return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
             }
 
-            // Overall success check.
-            var allCriteria = EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir);
-            if (AllPass(allCriteria))
+            if (converged)
             {
                 return Success(ledger, allCriteria, usage, runStart, step);
+            }
+
+            // AB#532 stall detector: track the per-step action signature (kind +
+            // canonical input). The same signature repeating across K consecutive
+            // steps means the run is looping uselessly — safe-pause as Stuck. A
+            // changed signature resets the streak. Placed after the success check
+            // so a converging run is never mislabelled stuck.
+            var actionSignature = ComputeActionSignature(action);
+            if (lastActionSignature is not null && string.Equals(actionSignature, lastActionSignature, StringComparison.Ordinal))
+            {
+                consecutiveRepeatedActions++;
+            }
+            else
+            {
+                consecutiveRepeatedActions = 1;
+            }
+            lastActionSignature = actionSignature;
+            if (consecutiveRepeatedActions >= MaxConsecutiveRepeatedActions)
+            {
+                observation = BuildObservation(
+                    lastTestExitCode,
+                    $"stall detected: action '{action.Kind}' repeated {consecutiveRepeatedActions} consecutive steps",
+                    currentStep: step);
+                return Stop(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
             }
 
             // Next observation for the following step.
@@ -731,6 +851,8 @@ public sealed class IdeAnt : IExecutionAnt
             .Select(e => e.ChosenAction)
             .ToList();
 
+        // AB#532: a Stuck stop is a deterministic loop — re-planning will not break
+        // it, so it is NOT a Healer candidate (escalation stays the queen).
         var failure = new FailureHandling(
             StopCondition: stopCondition,
             CapturedObservedState: lastObservation.ToObservation(),
@@ -739,7 +861,7 @@ public sealed class IdeAnt : IExecutionAnt
             EnvironmentSnapshotRef: string.Empty,
             LedgerRefs: ledger.Select(e => e.EntryId).ToList(),
             EscalationTarget: "queen",
-            HealerCandidate: true);
+            HealerCandidate: stopCondition != StopCondition.Stuck);
 
         // AB#314: evaluate the FINAL criteria against the ACTUAL last test exit
         // code and the ORIGINAL run-start baseline the loop has been using.
@@ -772,7 +894,8 @@ public sealed class IdeAnt : IExecutionAnt
         ActionResult actionResult,
         Verification verification,
         ModelUsage stepUsage,
-        DateTimeOffset stepStart)
+        DateTimeOffset stepStart,
+        GateVerdict? gate1Verdict = null)
     {
         return new ExecutionLedgerEntry(
             EntryId: Ulid.New(),
@@ -793,7 +916,8 @@ public sealed class IdeAnt : IExecutionAnt
             Confidence: StepConfidence,
             Usage: stepUsage,
             StartedAt: stepStart,
-            FinishedAt: _clock.GetUtcNow());
+            FinishedAt: _clock.GetUtcNow(),
+            Gate1Verdict: gate1Verdict);
     }
 
     // Records a fail-closed approval denial. Mirrors BuildLedgerEntry's shape
@@ -830,6 +954,107 @@ public sealed class IdeAnt : IExecutionAnt
             Usage: stepUsage,
             StartedAt: stepStart,
             FinishedAt: _clock.GetUtcNow());
+    }
+
+    // AB#532 Gate-1: a deliberately cheap forced-tool model call. Light request
+    // (small MaxOutputTokens, no cache strategy, low temperature, single
+    // gate_verdict tool, ToolChoice.Required). Wrapped by the caller in
+    // journal.RunActivityAsync(step, "gate1", ...) so the verdict round-trips on
+    // resume with no live call. Returns a parsed GateVerdict; a missing/garbled
+    // tool call defaults to Proceed (the gate is advisory — it must not abort a
+    // run just because the cheap model failed to format).
+    private async Task<Gate1Result> CallGate1Async(
+        ExecutionContract contract,
+        IReadOnlyList<Message> messages,
+        int step,
+        CancellationToken ct)
+    {
+        var tools = new[]
+        {
+            new ToolDefinition(
+                Name: Gate1Tool,
+                Description: "Submit the Gate-1 verdict. verdict is 'proceed' or 'flag'; reason is a one-sentence rationale.",
+                InputSchema: Gate1ToolSchema,
+                CacheControl: null),
+        };
+
+        var request = new ModelRequest(
+            RunId: contract.RunId,
+            ContractId: contract.ContractId,
+            TaskId: contract.TaskId,
+            StepNumber: step,
+            CallerActorId: Gate1ActorId,
+            ModelProfileRef: contract.ModelProfileRef,
+            SystemPrompt: [new SystemPromptPart(Gate1SystemRole, null)],
+            Messages: messages,
+            Tools: tools,
+            MaxOutputTokens: Gate1MaxOutputTokens,
+            Temperature: 0m,
+            StopSequences: [],
+            CacheStrategy: CacheStrategy.None,
+            ToolChoice: ToolChoice.Required);
+
+        var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
+
+        var toolUse = response.Content
+            .OfType<ToolUseBlock>()
+            .FirstOrDefault(t => string.Equals(t.Name, Gate1Tool, StringComparison.Ordinal));
+        if (toolUse is null)
+        {
+            return new Gate1Result(
+                new GateVerdict(Gate1Decision.Proceed, "gate1: no verdict tool call"),
+                response.Usage);
+        }
+
+        var decision = toolUse.Input.ValueKind == JsonValueKind.Object
+            && toolUse.Input.TryGetProperty("verdict", out var v)
+            && v.ValueKind == JsonValueKind.String
+            && string.Equals(v.GetString(), "flag", StringComparison.Ordinal)
+                ? Gate1Decision.Flag
+                : Gate1Decision.Proceed;
+        var reason = toolUse.Input.ValueKind == JsonValueKind.Object
+            && toolUse.Input.TryGetProperty("reason", out var r)
+            && r.ValueKind == JsonValueKind.String
+                ? r.GetString() ?? string.Empty
+                : string.Empty;
+        return new Gate1Result(new GateVerdict(decision, reason), response.Usage);
+    }
+
+    // AB#532 stall signature: action kind + canonicalized input JSON. Canonical
+    // form sorts object properties recursively so two semantically identical
+    // inputs that differ only in key order hash equal. JsonElement order is
+    // already stable for a given source, but the canonical pass makes the
+    // signature robust to any reformatting on replay.
+    private static string ComputeActionSignature(AgentAction action)
+        => action.Kind + ":" + CanonicalizeJson(action.Input);
+
+    private static string CanonicalizeJson(JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                var sb = new StringBuilder("{");
+                var first = true;
+                foreach (var prop in element.EnumerateObject().OrderBy(p => p.Name, StringComparer.Ordinal))
+                {
+                    if (!first) { sb.Append(','); }
+                    first = false;
+                    sb.Append(JsonSerializer.Serialize(prop.Name)).Append(':').Append(CanonicalizeJson(prop.Value));
+                }
+                return sb.Append('}').ToString();
+            case JsonValueKind.Array:
+                var arr = new StringBuilder("[");
+                var firstItem = true;
+                foreach (var item in element.EnumerateArray())
+                {
+                    if (!firstItem) { arr.Append(','); }
+                    firstItem = false;
+                    arr.Append(CanonicalizeJson(item));
+                }
+                return arr.Append(']').ToString();
+            default:
+                return element.GetRawText();
+        }
     }
 
     private static ObservationView BuildObservation(int? lastTestExitCode, string lastTestOutput, int currentStep)
@@ -893,6 +1118,13 @@ public sealed class IdeAnt : IExecutionAnt
     // command. TrimmedOutput is captured only for the step-0 initial observe,
     // whose text feeds the first model prompt — null for per-step verifies.
     private sealed record VerifyResult(int? ExitCode, string? TrimmedOutput);
+
+    // AB#532: what the "gate1" activity journals. Carries BOTH the verdict AND the
+    // call's usage so a resume replays the recorded usage — usage.Add then runs on
+    // both the live and replayed path, keeping the budget identical fresh-vs-resumed
+    // (mirrors how the main "model" activity journals the full ModelResponse and
+    // re-adds Usage on replay).
+    private sealed record Gate1Result(GateVerdict Verdict, ModelUsage Usage);
 
     // Durable-Functions-style replay cursor for one run. Holds the journal loaded
     // at run start keyed by (stepNumber, kind); RunActivityAsync replays a present
