@@ -32,6 +32,18 @@ namespace AQueen.Tests.Engine
         // (api_error_status:429, result:"You've hit your session limit …"), with
         // stderr empty. The runner must recognise it so a 429 is classified as a
         // non-transient ClaudeCliSubscriptionException, not a generic "exited code 1".
+        // error_max_turns (model emitted a tool_use block, cut off at --max-turns 1)
+        // is non-deterministic and side-effect-free, so it must be retryable — a fresh
+        // attempt usually returns a clean text action. Subscription caps must NOT retry.
+        [TestMethod]
+        public void RetryClassification_MaxTurnsTransient_SubscriptionNot()
+        {
+            Assert.IsTrue(RetryPolicy.IsTransient(new ClaudeCliMaxTurnsException("x")),
+                "error_max_turns must be transient (retry usually clears a stray tool_use turn).");
+            Assert.IsFalse(RetryPolicy.IsTransient(new ClaudeCliSubscriptionException("x")),
+                "a subscription/usage cap must NOT retry — backoff can't clear it.");
+        }
+
         [TestMethod]
         public void SessionLimitEnvelope_IsRecognisedAsSubscriptionFailure()
         {

@@ -194,10 +194,18 @@ public sealed class ClaudeCliModelGateway : IModelGateway
 
             var names = string.Join(", ", request.Tools.Select(t => t.Name));
             sys.Append("\n# Response format\n");
-            sys.Append("Respond with ONLY a single JSON object {\"name\":\"<one of: ")
+            // Forceful framing is load-bearing for claude-cli: the rules above
+            // ("use list_files / edit_file …") prime Claude Code to ACT, so once the
+            // conversation carries tool results it emits a real tool_use block and,
+            // under --max-turns 1, dies with error_max_turns. Framing it as a tool-less
+            // planning function that only NAMES the next action keeps it to one text turn.
+            sys.Append("You are a planning function: you have NO tools and CANNOT act. ");
+            sys.Append("You do NOT call list_files/read_file/edit_file/run_tests yourself — you only NAME ");
+            sys.Append("the next action and the system performs it. NEVER emit a tool_use / function call. ");
+            sys.Append("Respond with ONLY a single JSON object, as plain TEXT: {\"name\":\"<one of: ")
               .Append(names)
               .Append(">\",\"arguments\":{...}} whose arguments match that tool's schema. ");
-            sys.Append("No prose, no markdown fences, no tool use.");
+            sys.Append("No prose, no markdown fences, no tool_use blocks — only the JSON text.");
         }
 
         // User channel: the conversation. Repo file content (tool results, prior

@@ -47,8 +47,34 @@ as a generic "exited code 1" instead of the intended `ClaudeCliSubscriptionExcep
 Fixed: the runner now scans both channels and matches `session limit` /
 `api_error_status":429`; unit-tested (`SessionLimitEnvelope_IsRecognisedAsSubscriptionFailure`).
 
-A full multi-step run on a fresh subscription quota is still pending (the cap resets
-on a timer); the single-call path and the gateway split are validated.
+**Multi-step on fresh quota — works for read/plan, walls at the edit step.** A
+fresh-quota run revealed the real recurring multi-step failure (distinct from the
+429): once the conversation carries tool results, Claude Code intermittently emits a
+real `tool_use` block (it is fundamentally an agent), which under `--max-turns 1`
+becomes `error_max_turns`. Two follow-on fixes:
+3. **Forceful "tool-less planning function" framing** in the system channel
+   ("you have NO tools, NEVER emit a tool_use, only NAME the action as text JSON").
+   This got the loop past the early steps.
+4. **`error_max_turns` classified transient → retried.** It is non-deterministic and
+   side-effect-free (no tool ran), so a retry usually yields a clean text action.
+   `ClaudeCliMaxTurnsException` is now `RetryPolicy.IsTransient` (unit-tested,
+   `RetryClassification_MaxTurnsTransient_SubscriptionNot`).
+
+Result (runId `01KV19VTS3JD60DJB44FB3405D`): the loop now drives `list_files →
+list_files (recovered on retry attempt 3) → read_file`, all clean. But **step 4, the
+edit step, hit `error_max_turns` on all 3 retries and the run stopped — the bug was
+NOT fixed** (target test re-run: still RED). Producing an `edit_file` action means
+emitting the entire corrected file as JSON text, and Claude Code strongly prefers to
+use its real Edit *tool* instead; retries don't clear it.
+
+**Net verdict:** claude-cli is **viable for read/plan actions** (robust with retries)
+but **walls at the edit/act step** — as architected (`--max-turns 1`, edit-as-JSON-text)
+it cannot complete a chore that requires an edit. Closing that gap is a deeper
+redesign (e.g. let the CLI use its real edit tool and capture the diff, or raise the
+turn budget and reconcile multi-turn output) — out of scope for this kill-gated bet.
+The arg-size / persona-split / 429-diagnosis / max-turns-retry fixes are kept as
+genuine improvements; the provider is best-effort for read/plan, not a full
+autonomous-loop driver. Subscription rate limits also apply (key-free ≠ unlimited).
 
 The arg-size + single-call mechanism analysis below is retained as the record.
 

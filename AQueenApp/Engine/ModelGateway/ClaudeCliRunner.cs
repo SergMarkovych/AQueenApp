@@ -162,6 +162,19 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
                     + (combined.Length > 0 ? Truncate(combined, 500) : "<none>"));
             }
 
+            // error_max_turns: the model emitted a tool_use block and was cut off at
+            // --max-turns 1. claude -p is fundamentally an agent and intermittently
+            // tries to ACT (worst at the edit step) instead of just naming the action.
+            // No tool ran (--tools "") and nothing mutated, so this is SAFE to RETRY —
+            // the model is non-deterministic and usually returns a clean text action on
+            // a fresh attempt. Thrown as a transient exception (see RetryPolicy).
+            if (trimmedOut.Contains("error_max_turns", StringComparison.Ordinal))
+            {
+                throw new ClaudeCliMaxTurnsException(
+                    "claude CLI returned error_max_turns (model attempted tool_use under --max-turns 1; "
+                    + "no action taken — retryable). stdout: " + Truncate(trimmedOut, 400));
+            }
+
             var message = new StringBuilder()
                 .Append("claude CLI exited with code ").Append(process.ExitCode).Append('.');
             if (trimmedErr.Length > 0)
@@ -282,6 +295,21 @@ public sealed class ClaudeCliSubscriptionException : Exception
     }
 
     public ClaudeCliSubscriptionException(string message, Exception inner) : base(message, inner)
+    {
+    }
+}
+
+// claude CLI returned error_max_turns — the model emitted a tool_use block and was
+// cut off at --max-turns 1. No tool ran and nothing mutated (--tools ""), and the
+// model is non-deterministic, so this IS transient: RetryPolicy.IsTransient returns
+// true for it, and a retry usually yields a clean single-turn text action. See ADR-0013.
+public sealed class ClaudeCliMaxTurnsException : Exception
+{
+    public ClaudeCliMaxTurnsException(string message) : base(message)
+    {
+    }
+
+    public ClaudeCliMaxTurnsException(string message, Exception inner) : base(message, inner)
     {
     }
 }

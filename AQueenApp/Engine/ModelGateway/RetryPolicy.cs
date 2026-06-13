@@ -16,6 +16,7 @@ internal static class RetryPolicy
         return ex switch
         {
             TimeoutException                                                  => true,
+            ClaudeCliMaxTurnsException                                        => true, // stray tool_use cut off; safe + non-deterministic → retry
             HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests }     => true,
             HttpRequestException { StatusCode: HttpStatusCode.InternalServerError } => true,
             HttpRequestException { StatusCode: HttpStatusCode.BadGateway }          => true,
