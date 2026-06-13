@@ -1,10 +1,12 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AQueen.App.BackgroundTasks;
+using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Runtime;
+using AQueen.Messages;
 using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
@@ -12,6 +14,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -304,6 +307,190 @@ namespace AQueen.Tests.Engine
                 "With empty success criteria and MaxSteps=2, the replayed ask_owner step then a step-2 text-stop terminates as Stopped (MaxStepsExceeded).");
         }
 
+        // AB#537 integration: the startup resumption scan must target a genuinely
+        // mid-flight run on disk, the re-drive must complete it via journal replay with
+        // zero duplicate side-effects, and once an outcome lands the scan must stop
+        // flagging it. Uses a real RunStore + real IdeAnt partial run for the journal,
+        // so this exercises the AB#537 predicate against true on-disk state rather than
+        // synthetic fixtures. A full Queen.RunAsync drive is not assembled here — the
+        // Critic's live model call makes that infeasible in this harness — so the
+        // re-drive is proven at the IdeAnt level (the same seam Queen calls), and the
+        // outcome.json transition is applied via RunStore.WriteOutcomeAsync, exactly as
+        // Queen does at run end (Queen.cs:135).
+        [TestMethod]
+        public async Task Resumption_FlagsPartiallyJournaledRun_ReDrivesIt_ThenStopsFlaggingOnceComplete()
+        {
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // Pass 1: apply the edit + journal it, then fault on the step-2 model call
+            // (simulated kill). This leaves journal.jsonl present and NO outcome.json —
+            // the exact mid-flight state AB#537 resumes.
+            var spyEdit1 = new SpyEditFileHandler();
+            var ant1 = BuildAnt(new ScriptedGateway(killOnStep: 2), spyEdit1, runStore);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.IsTrue(runStore.HasJournal(runId), "Pass 1 must leave a journal on disk.");
+            Assert.IsFalse(runStore.HasOutcome(runId), "Pass 1 (killed mid-run) must NOT have written an outcome.");
+
+            // The index reflects a hard kill: Status stays Running.
+            var index = new ScanSeedIndex();
+            index.Add(runId.Value, RunStatus.Running, error: null);
+
+            // The scan flags exactly this run.
+            var firstQueue = new RunQueue();
+            await BuildResumption(index, runStore, firstQueue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainQueueAsync(firstQueue).ConfigureAwait(false);
+            CollectionAssert.AreEqual(new[] { runId.Value }, enqueued,
+                "The partially-journaled, no-outcome Running run is the one resumable candidate.");
+
+            // Re-drive (what RunExecutionService does on dequeue): the journaled step-1
+            // edit replays from disk — the handler is NOT invoked again — and the loop
+            // continues live to a terminal outcome.
+            var spyEdit2 = new SpyEditFileHandler();
+            var ant2 = BuildAnt(new ScriptedGateway(killOnStep: null), spyEdit2, runStore);
+            var outcome = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(0, spyEdit2.InvocationCount, "Resume must replay the journaled edit, not re-execute it.");
+            Assert.AreEqual(1, spyEdit1.InvocationCount + spyEdit2.InvocationCount,
+                "Across kill + resume the edit side-effect runs exactly once (zero duplicates).");
+            Assert.AreEqual(OutcomeResult.Stopped, outcome.Result, "The re-drive reaches the same terminal outcome as the control run.");
+
+            // Run end writes outcome.json (as Queen.cs:135 does) and the index goes
+            // terminal. The scan keys off file EXISTENCE, so a minimal Outcome built
+            // from the ant result suffices to flip the resumable predicate.
+            var finalOutcome = new Outcome(
+                RunId: runId,
+                ContractId: contract.ContractId,
+                TaskId: contract.TaskId,
+                Result: outcome.Result,
+                TotalSteps: outcome.TotalSteps,
+                TotalDurationMs: outcome.TotalDurationMs,
+                TotalUsage: outcome.TotalUsage,
+                SuccessCriteria: outcome.SuccessCriteria,
+                CriticVerdict: CriticVerdict.Pass,
+                CriticNotes: "done",
+                FailureHandling: outcome.FailureHandling);
+            await runStore.WriteOutcomeAsync(finalOutcome, CancellationToken.None).ConfigureAwait(false);
+            index.SetStatus(runId.Value, RunStatus.Stopped, error: null);
+
+            // A second startup scan must NOT re-flag the now-completed run.
+            var secondQueue = new RunQueue();
+            await BuildResumption(index, runStore, secondQueue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var afterComplete = await DrainQueueAsync(secondQueue).ConfigureAwait(false);
+            Assert.AreEqual(0, afterComplete.Count,
+                "Once outcome.json exists, the completed run must never be resumed again.");
+        }
+
+        [TestMethod]
+        public async Task KillWhileOwnerQuestionPending_Resume_ReExecutesAskOwner_RePromptsOnce()
+        {
+            // WHY: documents INTENTIONAL re-prompt-on-resume for an UN-answered
+            // ask_owner. The kill lands while AwaitAnswerAsync is still pending (no
+            // answer journaled), so resume must re-ask the owner exactly once. This
+            // pins the behavior so a future change (e.g. persisting in-flight awaits)
+            // cannot silently stop re-prompting an unresolved question.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // Pass 1: step 1 asks the owner; the await is pending when the process is
+            // killed, so AwaitAnswerAsync throws BEFORE the ask_owner journal append —
+            // no answer is recorded. The gateway never kills here; the kill is the
+            // un-resolved await dying mid-flight.
+            var awaiter1 = new KillWhilePendingInputAwaiter();
+            var pass1Gateway = new AskOwnerGateway(killOnStep: null);
+            var ant1 = BuildAskOwnerAnt(pass1Gateway, awaiter1, runStore);
+
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(1, awaiter1.CallCount, "Pass 1 must await the owner exactly once before the kill.");
+
+            var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEquivalent(
+                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model") },
+                journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
+                "An un-resolved ask_owner is NOT journaled: only the step-0 baseline + observe and step 1's clock/model are present (the await died before the ask_owner append).");
+
+            // Pass 2 (resume): SAME runId + SAME RunStore. Step 1's clock + model
+            // replay from disk, but the un-journaled ask_owner re-executes LIVE — the
+            // owner IS re-asked. The pass-2 awaiter answers, and the loop continues to
+            // the step-2 text-stop.
+            var awaiter2 = new CountingInputAwaiter("use option B");
+            var pass2Gateway = new AskOwnerGateway(killOnStep: null);
+            var ant2 = BuildAskOwnerAnt(pass2Gateway, awaiter2, runStore);
+
+            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(1, awaiter2.CallCount,
+                "Resume must re-prompt the owner exactly once — the question was never answered before the kill.");
+            Assert.AreEqual(2, pass2Gateway.FirstLiveStep,
+                "The first LIVE model call on resume must be step 2 — step 1's model decision was replayed.");
+            Assert.AreEqual(OutcomeResult.Stopped, result.Result,
+                "With empty success criteria and MaxSteps=2, the re-asked ask_owner step then a step-2 text-stop terminates as Stopped (MaxStepsExceeded).");
+        }
+
+        private static RunResumptionService BuildResumption(IRunIndex index, RunStore runStore, RunQueue queue)
+            => new(index, runStore, queue, NullLogger<RunResumptionService>.Instance);
+
+        private static async Task<List<string>> DrainQueueAsync(RunQueue queue)
+        {
+            var result = new List<string>();
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+            try
+            {
+                await foreach (var id in queue.DequeueAllAsync(cts.Token).ConfigureAwait(false))
+                {
+                    result.Add(id);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            return result;
+        }
+
+        private sealed class ScanSeedIndex : IRunIndex
+        {
+            private readonly List<RunRecord> _records = [];
+
+            public void Add(string runId, RunStatus status, string error)
+                => _records.Add(new RunRecord
+                {
+                    RunId = runId,
+                    Goal = "g",
+                    WorkingDir = "w",
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    Status = status,
+                    Error = error,
+                });
+
+            public void SetStatus(string runId, RunStatus status, string error)
+            {
+                var record = _records.Find(r => r.RunId == runId)!;
+                record.Status = status;
+                record.Error = error;
+            }
+
+            public IReadOnlyList<RunRecord> GetAll() => _records;
+
+            public RunRecord Get(string runId) => _records.Find(r => r.RunId == runId);
+
+            public RunRecord Register(string goal, string workingDir, DomainContext domain = null)
+                => throw new NotSupportedException();
+
+            public void MarkRunning(string runId) => throw new NotSupportedException();
+
+            public void Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+
+            public void Fail(string runId, string error) => throw new NotSupportedException();
+
+            public void MarkStopped(string runId, string reason) => throw new NotSupportedException();
+        }
+
         private IdeAnt BuildAnt(IModelGateway gateway, SpyEditFileHandler spyEdit, RunStore runStore)
             => BuildAnt(gateway, spyEdit, runStore, TimeProvider.System);
 
@@ -465,6 +652,25 @@ namespace AQueen.Tests.Engine
             {
                 CallCount++;
                 return Task.FromResult(_answer);
+            }
+
+            public bool TryResolve(string runId, string answer) => false;
+
+            public bool TryResolveSingle(string answer) => false;
+        }
+
+        // Fake awaiter whose await is "pending" when the process dies: it throws
+        // instead of resolving, mirroring a kill that lands after the model chose
+        // ask_owner but before any answer arrives — so nothing is journaled for the
+        // ask_owner activity and resume must re-prompt live.
+        private sealed class KillWhilePendingInputAwaiter : IRunInputAwaiter
+        {
+            public int CallCount { get; private set; }
+
+            public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+            {
+                CallCount++;
+                throw new InvalidOperationException("simulated process kill while owner question pending");
             }
 
             public bool TryResolve(string runId, string answer) => false;

@@ -125,6 +125,18 @@ public sealed class RunStore
         return true;
     }
 
+    // True when the run has a journal.jsonl on disk — i.e. it has begun executing
+    // (at least one activity was attempted). A resumable run must have one; a run
+    // that never started has nothing to replay.
+    public bool HasJournal(Ulid runId)
+        => File.Exists(Path.Combine(RunDirectory(runId), "journal.jsonl"));
+
+    // True when outcome.json exists. WriteOutcomeAsync only writes it at run END,
+    // so its absence means the run is unfinished — the load-bearing signal the
+    // resumption scan uses to distinguish a mid-flight run from a completed one.
+    public bool HasOutcome(Ulid runId)
+        => File.Exists(Path.Combine(RunDirectory(runId), "outcome.json"));
+
     public async Task WriteOutcomeAsync(Outcome outcome, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(outcome);

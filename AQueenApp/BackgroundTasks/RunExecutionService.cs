@@ -97,7 +97,7 @@ namespace AQueen.App.BackgroundTasks
         internal async Task<bool> HandleRunCancellationAsync(string runId, CancellationToken stoppingToken)
         {
             var hostShutdown = stoppingToken.IsCancellationRequested;
-            var status = hostShutdown ? "Interrupted" : "Stopped";
+            var status = hostShutdown ? RunInterruption.InterruptedReason : RunInterruption.StoppedReason;
             runIndex.MarkStopped(runId, status);
             await CleanupCancelledRunAsync(runId, status).ConfigureAwait(false);
 

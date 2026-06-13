@@ -14,6 +14,14 @@ public static partial class ServicesExtensions
         // scoped dependency. InMemoryRunIndex remains for tests.
         services.AddSingleton<IRunIndex, EfRunIndex>();
         services.AddSingleton<RunQueue>();
+
+        // AB#537: re-enqueue runs interrupted by a previous shutdown/kill. Registered
+        // BEFORE RunExecutionService because IHostedService startup is sequential in
+        // registration order: RunResumptionService.StartAsync is awaited to completion
+        // (its one-shot scan enqueues every candidate) before RunExecutionService.StartAsync
+        // is called and the executor begins draining. Resume is side-effect safe via
+        // the AB#528 journal replay.
+        services.AddHostedService<RunResumptionService>();
         services.AddHostedService<RunExecutionService>();
 
         // Pause/resume rendezvous for runs awaiting human free-text input (AB#438).
