@@ -47,6 +47,25 @@ public readonly record struct Ulid(string Value)
         return new Ulid(s.ToUpperInvariant());
     }
 
+    public static bool TryParse(string s, out Ulid ulid)
+    {
+        if (s is null || s.Length != Length)
+        {
+            ulid = default;
+            return false;
+        }
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (Alphabet.IndexOf(char.ToUpperInvariant(s[i])) < 0)
+            {
+                ulid = default;
+                return false;
+            }
+        }
+        ulid = new Ulid(s.ToUpperInvariant());
+        return true;
+    }
+
     private static string Encode(long timestampMs, ReadOnlySpan<byte> random)
     {
         Span<char> output = stackalloc char[Length];
