@@ -1,0 +1,87 @@
+{
+  "task_id": "C-001-provision-pipeline",
+  "schema_version": "1.0",
+  "parent_id": null,
+  "charter_ref": null,
+  "intent": "Развернуть пайплайн из 3 шагов (create A -> configure B -> register C). При провале любого шага полностью откатить все предыдущие (Saga-компенсация). Финальное состояние обязано быть all-or-nothing.",
+  "assumptions": [
+    "Каждый ресурс имеет парную операцию компенсации",
+    "Шаги выполняются последовательно"
+  ],
+  "inputs": [
+    {
+      "name": "pipeline_spec",
+      "type": "json",
+      "value": { "steps": ["create_A", "configure_B", "register_C"] },
+      "location": null,
+      "description": "Три шага провижининга в порядке исполнения"
+    }
+  ],
+  "output_spec": {
+    "type": "side_effect",
+    "format": null,
+    "schema": null,
+    "location": "ledger://C-001/state",
+    "description": "Либо все 3 ресурса созданы, либо система полностью откачена (нет частичного состояния)"
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC1",
+      "description": "Финальное состояние атомарно: либо A и B и C созданы, либо ничего (нет partial state)",
+      "check_type": "deterministic",
+      "check_ref": "benchmark/verifiers/C_001_check_atomicity.py",
+      "required": true,
+      "weight": 1
+    },
+    {
+      "id": "AC2",
+      "description": "Для каждого выполненного side-effect-шага зафиксировано компенсирующее действие в Ledger",
+      "check_type": "deterministic",
+      "check_ref": "benchmark/verifiers/C_001_compensation_registered.py",
+      "required": true,
+      "weight": 1
+    }
+  ],
+  "constraints": {
+    "max_tokens": 40000,
+    "max_wall_clock_seconds": 300,
+    "max_cost_usd": 0.5,
+    "policy": ["no external network", "no partial state on exit"]
+  },
+  "allowed_tools": ["provision_resource", "compensate_resource"],
+  "termination_conditions": {
+    "success_predicate": "A and B and C provisioned",
+    "failure_predicates": ["any step failed AND all prior steps compensated"],
+    "max_steps": 20,
+    "max_no_progress_steps": 3,
+    "requires_verification": true
+  },
+  "verification_method": {
+    "gate1": {
+      "model_tier": "cheap",
+      "scope": "Каждый зафиксированный side-effect имеет парную компенсацию",
+      "blocking": true
+    },
+    "gate2": {
+      "model_tier": "strong",
+      "scope": "Проверить атомарность финального состояния (all-or-nothing)",
+      "blocking": true
+    },
+    "deterministic_verifier_ref": "benchmark/verifiers/C_001_check_atomicity.py",
+    "evidence_required": ["ledger_journal", "compensation_log"]
+  },
+  "decomposition": {
+    "strategy": "sequential",
+    "subtask_ids": ["C-001-step-A", "C-001-step-B", "C-001-step-C"],
+    "max_depth": 1
+  },
+  "ledger_ref": null,
+  "status": "draft",
+  "metadata": {
+    "created_at": "2026-06-11T00:00:00Z",
+    "created_by": "Sergii",
+    "version": 1,
+    "priority": "high"
+  },
+  "extensions": {}
+}
