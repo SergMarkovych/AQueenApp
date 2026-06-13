@@ -248,6 +248,10 @@ namespace AQueen.Tests.Engine
 
             public int CallCount { get; private set; }
 
+            public string? LastSystemPrompt { get; private set; }
+
+            public string? LastUserPrompt { get; private set; }
+
             public FakeClaudeCliRunner EnqueueSuccess(string envelope)
             {
                 _scripted.Enqueue(() => envelope);
@@ -260,9 +264,11 @@ namespace AQueen.Tests.Engine
                 return this;
             }
 
-            public Task<string> RunAsync(string prompt, CancellationToken ct)
+            public Task<string> RunAsync(string systemPrompt, string userPrompt, CancellationToken ct)
             {
                 CallCount++;
+                LastSystemPrompt = systemPrompt;
+                LastUserPrompt = userPrompt;
                 if (_scripted.TryDequeue(out var step))
                 {
                     return Task.FromResult(step());

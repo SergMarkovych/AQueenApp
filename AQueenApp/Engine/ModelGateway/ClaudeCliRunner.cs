@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Text;
 using AQueen.Types.Configurations;
 using Microsoft.Extensions.Options;
@@ -7,17 +8,22 @@ namespace AQueen.App.Engine.ModelGateway;
 
 // Real IClaudeCliRunner. Shells claude.exe with subscription auth (no API key):
 //
-//   <prompt on stdin> | claude -p --output-format json --tools "" --max-turns 1 [--model <m>]
+//   <user prompt on stdin> | claude -p --system-prompt-file <sys> --output-format json --tools "" --max-turns 1 [--model <m>]
 //
-// The prompt is piped on STDIN, not passed as a CLI argument: a real gateway
-// prompt is ~39k chars and an argv entry that large fails with "Argument list
-// too long". --tools "" disables the built-in tool surface and --max-turns 1
-// hard-caps the agent loop, so the call returns in a single turn (num_turns:1)
-// instead of running multi-turn tool use. (--allowedTools is the auto-APPROVE
-// list, NOT a restriction — empirically it still let the agent edit files;
-// --tools "" + --max-turns 1 is the correct single-call mechanism. See ADR-0013.)
-// Stdout carries the result envelope; stderr is folded into the failure message
-// so a non-zero exit is diagnosable.
+// TWO channels, deliberately split (see ADR-0013):
+//   - system prompt (persona + tool catalogue + the "emit ONLY JSON" contract)
+//     goes via --system-prompt-file. Claude Code reads a USER message that
+//     reassigns its identity ("you are a model gateway, respond with ONLY JSON")
+//     as a prompt-injection attempt and REFUSES; the identical content as a
+//     SYSTEM prompt is legitimate config it honours. The file form is required
+//     because a ~39k system prompt exceeds the argv length cap (--system-prompt
+//     as an argument would re-hit "Argument list too long").
+//   - the user/conversation prompt is piped on STDIN (same arg-size reason).
+// --tools "" disables the built-in tool surface and --max-turns 1 hard-caps the
+// agent loop, so the call returns in a single turn (num_turns:1) instead of
+// running multi-turn tool use. (--allowedTools is the auto-APPROVE list, NOT a
+// restriction.) Stdout carries the result envelope; stderr is folded into the
+// failure message so a non-zero exit is diagnosable.
 public sealed class ClaudeCliRunner : IClaudeCliRunner
 {
     private readonly ClaudeCliSettings _settings;
@@ -28,10 +34,13 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         _settings = settings.Value;
     }
 
-    public async Task<string> RunAsync(string prompt, CancellationToken ct)
+    public async Task<string> RunAsync(string systemPrompt, string userPrompt, CancellationToken ct)
     {
-        ArgumentNullException.ThrowIfNull(prompt);
+        ArgumentNullException.ThrowIfNull(systemPrompt);
+        ArgumentNullException.ThrowIfNull(userPrompt);
         ct.ThrowIfCancellationRequested();
+
+        string? sysFile = null;
 
         var psi = new ProcessStartInfo
         {
@@ -49,6 +58,15 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         psi.ArgumentList.Add(string.Empty);
         psi.ArgumentList.Add("--max-turns");
         psi.ArgumentList.Add("1");
+        if (!string.IsNullOrEmpty(systemPrompt))
+        {
+            // Written to a temp file (not --system-prompt) so a ~39k system prompt
+            // doesn't re-hit the argv length cap. UTF-8 no BOM (File default).
+            sysFile = Path.Combine(Path.GetTempPath(), $"aqueen-claudecli-sys-{Guid.NewGuid():N}.txt");
+            await File.WriteAllTextAsync(sysFile, systemPrompt, ct).ConfigureAwait(false);
+            psi.ArgumentList.Add("--system-prompt-file");
+            psi.ArgumentList.Add(sysFile);
+        }
         if (!string.IsNullOrWhiteSpace(_settings.Model))
         {
             psi.ArgumentList.Add("--model");
@@ -82,7 +100,7 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         // reading) is swallowed — the exit code + stderr below are the real diagnosis.
         try
         {
-            await process.StandardInput.WriteAsync(prompt.AsMemory(), ct).ConfigureAwait(false);
+            await process.StandardInput.WriteAsync(userPrompt.AsMemory(), ct).ConfigureAwait(false);
             process.StandardInput.Close();
         }
         catch (IOException)
@@ -115,6 +133,7 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
             // Drain the pipes even on the timeout/cancel paths so the reader tasks
             // can't outlive the process and leave a dangling handle.
             await WhenAllSwallowing(stdoutTask, stderrTask).ConfigureAwait(false);
+            TryDeleteFile(sysFile);
         }
 
         var stdout = await stdoutTask.ConfigureAwait(false);
@@ -201,6 +220,23 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         {
             // Reader-task faults are diagnosed via the awaited results / exit code
             // below; the finally only needs to ensure the tasks have completed.
+        }
+    }
+
+    private static void TryDeleteFile(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(path);
+        }
+        catch
+        {
+            // Best-effort temp cleanup; a leaked temp file is not worth failing the call.
         }
     }
 

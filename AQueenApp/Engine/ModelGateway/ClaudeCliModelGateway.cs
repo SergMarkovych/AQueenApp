@@ -84,11 +84,16 @@ public sealed class ClaudeCliModelGateway : IModelGateway
 
             try
             {
-                var prompt = BuildPrompt(request);
-                var envelopeJson = await _runner.RunAsync(prompt, ct).ConfigureAwait(false);
+                var (systemPrompt, userPrompt) = BuildPrompt(request);
+                var envelopeJson = await _runner.RunAsync(systemPrompt, userPrompt, ct).ConfigureAwait(false);
 
+                // Capture both channels so the audited request body matches what the
+                // CLI actually received (system via --system-prompt-file, user via stdin).
+                var capturedPrompt = string.IsNullOrEmpty(systemPrompt)
+                    ? userPrompt
+                    : $"# System prompt (--system-prompt-file)\n{systemPrompt}\n\n# User prompt (stdin)\n{userPrompt}";
                 await _bodyCapturer.WriteAsync(
-                    request.RunId, callId, attempt, prompt, envelopeJson, ct)
+                    request.RunId, callId, attempt, capturedPrompt, envelopeJson, ct)
                     .ConfigureAwait(false);
 
                 var envelope = ParseEnvelope(envelopeJson);
@@ -156,57 +161,67 @@ public sealed class ClaudeCliModelGateway : IModelGateway
         throw new InvalidOperationException("RetryPolicy.MaxAttempts exhausted without throwing — unreachable.");
     }
 
-    // Flattens the typed request into one prompt. The CLI has no structured tool
-    // surface, so the tool catalogue and an exacting output contract are baked
-    // into text; TryParseInlineToolCall then recovers the structured call.
-    internal static string BuildPrompt(ModelRequest request)
+    // Splits the typed request into TWO prompts: the SYSTEM channel (persona,
+    // tool catalogue, output contract) and the USER channel (conversation). The
+    // split is load-bearing — the gateway framing ("you are X, emit ONLY JSON")
+    // in a user message trips Claude Code's prompt-injection refusal; as a system
+    // prompt it is honoured. The runner sends System via --system-prompt-file and
+    // User via stdin. The CLI has no structured tool surface, so the catalogue and
+    // an exacting output contract are baked into the system text; TryParseInlineToolCall
+    // then recovers the structured call from the reply. See ADR-0013.
+    internal static (string System, string User) BuildPrompt(ModelRequest request)
     {
-        // Repo file content (tool results, prior messages) is flattened verbatim
-        // into this prompt and is UNTRUSTED — a prompt-injection boundary. The CLI
-        // runs key-free with --tools ""/--max-turns 1, so injected instructions
-        // can't drive tool use; acceptable for controlled-repo experiments only.
-        var sb = new StringBuilder();
-
+        // System channel: persona + tool catalogue + the JSON output contract.
+        var sys = new StringBuilder();
         if (request.SystemPrompt.Count > 0)
         {
-            sb.Append(string.Join("\n\n", request.SystemPrompt.Select(p => p.Text)));
-            sb.Append("\n\n");
+            sys.Append(string.Join("\n\n", request.SystemPrompt.Select(p => p.Text)));
         }
 
-        sb.Append("# Conversation\n");
+        if (request.Tools.Count > 0)
+        {
+            if (sys.Length > 0)
+            {
+                sys.Append("\n\n");
+            }
+
+            sys.Append("# Available tools\n");
+            foreach (var tool in request.Tools)
+            {
+                sys.Append(tool.Name).Append(": ").Append(tool.Description).Append('\n');
+                sys.Append("schema: ").Append(tool.InputSchema.GetRawText()).Append('\n');
+            }
+
+            var names = string.Join(", ", request.Tools.Select(t => t.Name));
+            sys.Append("\n# Response format\n");
+            sys.Append("Respond with ONLY a single JSON object {\"name\":\"<one of: ")
+              .Append(names)
+              .Append(">\",\"arguments\":{...}} whose arguments match that tool's schema. ");
+            sys.Append("No prose, no markdown fences, no tool use.");
+        }
+
+        // User channel: the conversation. Repo file content (tool results, prior
+        // messages) is flattened verbatim here and is UNTRUSTED — a prompt-injection
+        // boundary. The CLI runs key-free with --tools ""/--max-turns 1, so injected
+        // instructions can't drive tool use; acceptable for controlled-repo experiments only.
+        var user = new StringBuilder();
+        user.Append("# Conversation\n");
         foreach (var message in request.Messages)
         {
             switch (message.Role)
             {
                 case MessageRole.User:
-                    RenderUserBlocks(sb, message.Content);
+                    RenderUserBlocks(user, message.Content);
                     break;
                 case MessageRole.Assistant:
-                    RenderAssistantBlocks(sb, message.Content);
+                    RenderAssistantBlocks(user, message.Content);
                     break;
                 default:
                     throw new InvalidOperationException($"Unknown MessageRole {message.Role}.");
             }
         }
 
-        if (request.Tools.Count > 0)
-        {
-            sb.Append("\n# Available tools\n");
-            foreach (var tool in request.Tools)
-            {
-                sb.Append(tool.Name).Append(": ").Append(tool.Description).Append('\n');
-                sb.Append("schema: ").Append(tool.InputSchema.GetRawText()).Append('\n');
-            }
-
-            var names = string.Join(", ", request.Tools.Select(t => t.Name));
-            sb.Append("\n# Response format\n");
-            sb.Append("Respond with ONLY a single JSON object {\"name\":\"<one of: ")
-              .Append(names)
-              .Append(">\",\"arguments\":{...}} whose arguments match that tool's schema. ");
-            sb.Append("No prose, no markdown fences, no tool use.");
-        }
-
-        return sb.ToString();
+        return (sys.ToString(), user.ToString());
     }
 
     private static void RenderUserBlocks(StringBuilder sb, IReadOnlyList<ContentBlock> blocks)

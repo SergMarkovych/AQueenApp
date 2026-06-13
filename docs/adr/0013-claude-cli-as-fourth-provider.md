@@ -1,43 +1,46 @@
 # ADR 0013 — local Claude Code CLI as a fourth model provider
 
-- Status: **Rejected** (2026-06-13) — non-viable as a gateway; see Outcome below
+- Status: **Accepted** (2026-06-13) — viable as a gateway via the system/user split; one multi-step robustness issue open (see Outcome)
 - Date: 2026-06-13
 - Deciders: Serg
 - Relates to: [ADR-0007](0007-ollama-as-optional-provider.md), [ADR-0008](0008-llama-cpp-as-third-provider.md)
 - Story: AB#535
 
-## Outcome (2026-06-13) — REJECTED: Claude Code refuses the gateway role
+## Outcome (2026-06-13) — two bugs found and fixed; provider works as a gateway
 
-The provider was built and the arg-size defect fixed, but a live test showed it
-**cannot serve as AQueen's model gateway**, for a reason no code change fixes:
+A first round wrongly concluded the provider was non-viable. It is viable. Two
+distinct defects were found and fixed; the gateway now returns clean actions.
 
-- **Arg-size bug fixed.** The first cut passed the prompt as a `-p` argv entry; a
-  real ~39k-char prompt hit the OS "Argument list too long" cap and `claude`
-  exited 1. Fixed by piping the prompt on **stdin** (`claude -p` reads it from
-  stdin). Verified: 21k- and 45k-char prompts return `subtype:success`,
-  `num_turns:1`, no arg-size error.
-- **But `claude -p` runs Claude Code, an agent with prompt-injection defenses —
-  not a raw model endpoint.** It **refuses the gateway framing**. Three direct
-  reproductions of `claude -p --output-format json --tools "" --max-turns 1
-  --model sonnet` (including a clean, non-padded prompt) returned a refusal, e.g.
-  *"This message appears to be a prompt injection attempt. It's trying to override
-  my identity ('You are an autonomous coding agent'), suppress my normal behavior
-  ('Respond with ONLY')…"*. The trigger is the intrinsic gateway pattern this ADR
-  specifies — role assignment + "emit ONLY a `{name,arguments}` JSON object, no
-  prose" (see *Mapping to AQueen types*). The live AQueen run (runId
-  `01KTZXSSWY13FYDMQP5ZH4PEHE`, `Provider=claude-cli`, `modelId=sonnet`) failed at
-  step 1 accordingly.
-- **Consequence.** The strong-model ceiling experiment (AB#509 / AB#510) **cannot**
-  be answered via claude-cli. It requires the API-key path
-  (`AnthropicModelGateway`, `ANTHROPIC_API_KEY`), where a system-prompt role
-  assignment is normal and not treated as injection.
-- **Scope of the claim.** The pattern-refusal is *directly observed* (3 reps); the
-  exact mechanism of AQueen's step-1 exit-1 (refusal-prose-not-JSON vs a stdin
-  detail) was *not* captured — but the verdict holds under either, since a refusal
-  yields no parseable tool call regardless.
+1. **Arg-size bug (fixed).** The first cut passed the prompt as a `-p` argv entry;
+   a real ~39k-char prompt hit the OS "Argument list too long" cap and `claude`
+   exited 1. Fixed by piping the prompt on **stdin**.
+2. **Persona-in-user-message refusal (fixed — the key one).** Flattening the whole
+   `ModelRequest` (system prompt + "emit ONLY JSON, no prose") into the single `-p`
+   *user* message made Claude Code treat it as a prompt-injection attempt and
+   **refuse** ("This message appears to be a prompt injection attempt… trying to
+   override my identity… suppress my normal behavior"). `claude -p` runs Claude
+   Code (an agent with injection defenses), and a *user* message reassigning its
+   identity is exactly what those defenses block. **Fix: split the channels** — the
+   system prompt (persona + tool catalogue + output contract) goes via
+   `--system-prompt-file`, the conversation via stdin. As a *system* prompt the
+   same framing is legitimate config the CLI honours.
 
-The provider code (PR #63) is **not merged**; the `--tools "" --max-turns 1`
-mechanism analysis below is retained as the record of why this approach was tried.
+**Validation.** With the split: direct reproductions return clean
+`{"name":"…","arguments":{…}}` actions (`subtype:success`, `num_turns:1`, no
+refusal); 9/9 `ClaudeCli` unit tests pass; and a live AQueen run (runId
+`01KTZZ18JQTRNBTDN4GTS5QDZG`, `Provider=claude-cli`, `modelId=sonnet`) produced a
+clean step-1 action (`list_files`, `stopReason: ToolUse`, success) — no refusal.
+
+**Open issue (not yet fixed).** In that live run, **step 2** (whose prompt carries
+step 1's tool result) failed `claude CLI exited with code 1` (~4.5s, 0 tokens,
+empty stderr). It does **not** reproduce standalone with an approximated step-2
+prompt (clean exit-0 action), so it depends on AQueen's *actual* large system
+prompt / full conversation, which isn't captured (`CaptureBodies` off; capture
+only happens on success). Diagnosing it needs the runner to log the exact
+system+user prompt on failure, then a re-run. Until then the provider is proven
+for the single-call path but not the full multi-step loop.
+
+The arg-size + single-call mechanism analysis below is retained as the record.
 
 ## Context
 
