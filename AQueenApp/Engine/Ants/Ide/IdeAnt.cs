@@ -35,6 +35,14 @@ public sealed class IdeAnt : IExecutionAnt
     // a real ToolUseBlock resets it.
     private const int MaxConsecutiveNoToolUseNudges = 2;
 
+    // AB#542: a weaker model sometimes emits a tool call with an unknown/null
+    // name (qwen2.5-coder:14b did real work, then emitted a null tool name).
+    // An unknown tool used to abort the whole run via ContractViolationException.
+    // Instead, re-prompt (bounded) with the valid tool names so the model can
+    // self-correct; a valid tool call resets the streak. Only when the cap is
+    // exhausted does the run terminate as a contract violation (prior behavior).
+    private const int MaxConsecutiveInvalidToolNudges = 2;
+
     // AB#532 stall detector: if the SAME action signature (kind + canonical
     // input JSON) repeats across this many consecutive steps, the run is looping
     // uselessly — abort via Stop(StopCondition.Stuck). The real property: K
@@ -257,6 +265,7 @@ public sealed class IdeAnt : IExecutionAnt
         ]));
 
         var consecutiveNoToolUseNudges = 0;
+        var consecutiveInvalidToolNudges = 0;
 
         // AB#532 stall detector state. Rebuilt identically on resume because the
         // signatures are derived from the (replayed) per-step ChosenAction.
@@ -377,7 +386,44 @@ public sealed class IdeAnt : IExecutionAnt
             // A real tool call was produced — reset the no-tool-use nudge counter.
             consecutiveNoToolUseNudges = 0;
 
-            var action = new AgentAction(FromWireName(toolUse.Name), toolUse.Input);
+            // AB#542: the tool name is unknown/null. Rather than abort the whole
+            // run, mirror the no-tool-use path: record the bad call as a non-fatal
+            // step error, re-prompt with the valid tool names so the model can
+            // self-correct, and bound the retries. Only when the cap is exhausted
+            // does the run terminate as a contract violation (prior behavior).
+            if (!TryFromWireName(toolUse.Name, out var actionKind))
+            {
+                var invalidToolName = string.IsNullOrEmpty(toolUse.Name) ? "(null)" : toolUse.Name;
+                var invalidAction = new AgentAction(default, toolUse.Input);
+                var invalidEntry = BuildLedgerEntry(
+                    contract, step, observation, interpretationText, invalidAction,
+                    new ActionResult(ActionResultStatus.Error, EmptyJson(),
+                        $"model requested unknown tool '{invalidToolName}'.", 0),
+                    new Verification(VerificationStatus.Fail, "contract violation: unknown-tool", []),
+                    response.Usage, stepStart);
+                ledger.Add(invalidEntry);
+                await _runStore.AppendLedgerEntryAsync(invalidEntry, ct).ConfigureAwait(false);
+
+                if (consecutiveInvalidToolNudges < MaxConsecutiveInvalidToolNudges)
+                {
+                    consecutiveInvalidToolNudges++;
+                    messages.Add(new Message(MessageRole.User,
+                    [
+                        new TextBlock(
+                            $"Your previous reply requested an unknown tool '{invalidToolName}'. "
+                            + "You MUST call one of the available tools by its exact name: "
+                            + ValidWireNames() + ". Respond with a valid tool call."),
+                    ]));
+                    continue;
+                }
+
+                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+            }
+
+            // A valid tool call was produced — reset the invalid-tool nudge counter.
+            consecutiveInvalidToolNudges = 0;
+
+            var action = new AgentAction(actionKind, toolUse.Input);
 
             // AB#449: AskOwner is a control-plane action, not a sandbox/file action.
             // It never reaches the action dispatcher (which has no handler for it);
@@ -767,16 +813,24 @@ public sealed class IdeAnt : IExecutionAnt
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 
-    private static ActionKind FromWireName(string name) => name switch
+    private static bool TryFromWireName(string? name, out ActionKind kind)
     {
-        "list_files" => ActionKind.ListFiles,
-        "read_file" => ActionKind.ReadFile,
-        "edit_file" => ActionKind.EditFile,
-        "replace_in_file" => ActionKind.ReplaceInFile,
-        "run_tests" => ActionKind.RunTests,
-        "ask_owner" => ActionKind.AskOwner,
-        _ => throw new ContractViolationException("unknown-tool", $"model requested unknown tool '{name}'."),
-    };
+        switch (name)
+        {
+            case "list_files": kind = ActionKind.ListFiles; return true;
+            case "read_file": kind = ActionKind.ReadFile; return true;
+            case "edit_file": kind = ActionKind.EditFile; return true;
+            case "replace_in_file": kind = ActionKind.ReplaceInFile; return true;
+            case "run_tests": kind = ActionKind.RunTests; return true;
+            case "ask_owner": kind = ActionKind.AskOwner; return true;
+            default: kind = default; return false;
+        }
+    }
+
+    // Single source of truth for the valid wire tool names: derived from the
+    // ActionKind->WireName mapping, so adding a tool never leaves this stale.
+    private static string ValidWireNames()
+        => string.Join(", ", Enum.GetValues<ActionKind>().Select(WireName));
 
     private static string FindFileUnchangedGlob(ExecutionContract contract)
     {
