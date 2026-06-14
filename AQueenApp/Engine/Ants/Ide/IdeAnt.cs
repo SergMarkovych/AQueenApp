@@ -135,6 +135,23 @@ public sealed class IdeAnt : IExecutionAnt
     private readonly IRunInputAwaiter _inputAwaiter;
     private readonly TimeSpan _answerTimeout;
 
+    // AB#546 last-resort escalation. Optional: when _delegate is null or
+    // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
+    // (the pure-spine path stays byte-identical — the delegate is never called).
+    private readonly IClaudeCliDelegate? _delegate;
+    private readonly EscalationSettings _escalation;
+
+    // The wall conditions that are escalation-eligible. Resource caps, the
+    // safe-pause AwaitingInputTimedOut, ModelError, and Success are deliberately
+    // excluded: escalating on a budget/timeout cap would defeat the cap.
+    private static readonly StopCondition[] DefaultWalledConditions =
+    [
+        StopCondition.Stuck,
+        StopCondition.MaxStepsExceeded,
+        StopCondition.VerificationFailed,
+        StopCondition.ContractViolated,
+    ];
+
     // Production DI ctor: the approval gate, input awaiter + options come from the
     // container. ApprovalOptions.RequireApprovalForActionKinds is empty by default,
     // so the gate is never consulted unless configured on (zero behavior change).
@@ -145,9 +162,11 @@ public sealed class IdeAnt : IExecutionAnt
         IApprovalGate approvalGate,
         IOptions<ApprovalOptions> approvalOptions,
         IRunInputAwaiter inputAwaiter,
-        IOptions<InboxConsumerOptions> inboxOptions)
+        IOptions<InboxConsumerOptions> inboxOptions,
+        IClaudeCliDelegate? escalationDelegate = null,
+        IOptions<EscalationSettings>? escalationOptions = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
-            inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value))
+            inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value)
     {
     }
 
@@ -188,7 +207,9 @@ public sealed class IdeAnt : IExecutionAnt
         IApprovalGate approvalGate,
         ApprovalOptions approvalOptions,
         IRunInputAwaiter inputAwaiter,
-        TimeSpan answerTimeout)
+        TimeSpan answerTimeout,
+        IClaudeCliDelegate? escalationDelegate = null,
+        EscalationSettings? escalationSettings = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -204,6 +225,8 @@ public sealed class IdeAnt : IExecutionAnt
         _approvalOptions = approvalOptions ?? new ApprovalOptions();
         _inputAwaiter = inputAwaiter;
         _answerTimeout = answerTimeout > TimeSpan.Zero ? answerTimeout : DefaultAnswerTimeout;
+        _delegate = escalationDelegate;
+        _escalation = escalationSettings ?? new EscalationSettings();
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -214,10 +237,117 @@ public sealed class IdeAnt : IExecutionAnt
         return seconds > 0 ? TimeSpan.FromSeconds(seconds) : DefaultAnswerTimeout;
     }
 
+    // Thin wrapper (AB#546): run the local-model loop, then — only when configured
+    // and only when the loop WALLED — try the last-resort claude-cli escalation
+    // once. With escalation off (the default) this is a pure pass-through, so the
+    // pure-spine path is byte-identical: _delegate is never touched and the result
+    // is returned exactly as RunCoreAsync produced it.
     public async Task<AntRunResult> RunAsync(ExecutionContract contract, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
 
+        var coreResult = await RunCoreAsync(contract, ct).ConfigureAwait(false);
+
+        if (!ShouldEscalate(coreResult))
+        {
+            return coreResult;
+        }
+
+        return await TryEscalateAsync(contract, coreResult, ct).ConfigureAwait(false);
+    }
+
+    // Escalate IFF: enabled, a delegate was injected, and the loop walled on an
+    // escalation-eligible StopCondition. Resource caps / safe-pauses / success are
+    // never eligible (see DefaultWalledConditions). Evaluated without any side
+    // effect so the default-OFF path can't touch the delegate.
+    private bool ShouldEscalate(AntRunResult coreResult)
+    {
+        if (!_escalation.Enabled || _delegate is null)
+        {
+            return false;
+        }
+
+        if (coreResult.FailureHandling is not { } failure)
+        {
+            return false;
+        }
+
+        var walled = _escalation.WalledConditions is { Length: > 0 } configured
+            ? configured
+            : DefaultWalledConditions;
+        return Array.IndexOf(walled, failure.StopCondition) >= 0;
+    }
+
+    // Delegate the chore to the claude-cli full agent ONCE, then re-verify with the
+    // loop's REAL success-criteria evaluation. Returns an escalated Success only if
+    // the contract now passes; otherwise the ORIGINAL walled result, unchanged.
+    private async Task<AntRunResult> TryEscalateAsync(
+        ExecutionContract contract,
+        AntRunResult walledResult,
+        CancellationToken ct)
+    {
+        var workingDir = contract.Environment.WorkingDir;
+
+        var delegateResult = await _delegate!
+            .RunAsync(BuildEscalationPrompt(contract), workingDir, ct)
+            .ConfigureAwait(false);
+
+        // A failed or escaped delegation is not trusted — return the walled result.
+        if (!delegateResult.Succeeded || delegateResult.EscapeDetected)
+        {
+            return walledResult;
+        }
+
+        // Re-verify with the SAME machinery the loop uses: re-run the contract's
+        // test command for a fresh exit code, then evaluate the contract's success
+        // criteria against the run-start baseline. No weaker "exit 0" shortcut —
+        // AllPass is the same gate a converged loop step passes through.
+        var verify = await ProcessRunner
+            .RunAsync(contract.Environment.TestCommand, workingDir, ct)
+            .ConfigureAwait(false);
+        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
+        // Re-verify the tests-untouched criterion against the ORIGINAL run-start
+        // baseline (journaled at step 0 by RunCoreAsync), NOT a fresh post-delegate
+        // capture: a delegate that edited a test to force a pass would otherwise be
+        // baselined against its own tampering and the cheat would go undetected.
+        var escalationJournal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
+        var (baselineHashes, _) = await escalationJournal
+            .RunActivityAsync(0, "baseline",
+                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
+                    FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
+                ct)
+            .ConfigureAwait(false);
+        var testBaseline = FileBaseline.FromHashes(baselineHashes);
+        var criteria = EvaluateCriteria(contract, verify.ExitCode, testBaseline, workingDir);
+
+        if (!AllPass(criteria))
+        {
+            return walledResult;
+        }
+
+        return walledResult with
+        {
+            Result = OutcomeResult.Success,
+            SuccessCriteria = criteria,
+            FailureHandling = null,
+            Escalated = true,
+        };
+    }
+
+    // The chore handed to the full agent: the contract goal plus a tight directive
+    // to make the test command pass by editing source only. The delegate is
+    // sandbox-contained (cwd + no --add-dir + protected-path backstop), so the
+    // prompt does not re-state path bounds — containment is enforced, not asked.
+    private static string BuildEscalationPrompt(ExecutionContract contract)
+        => "A local coding agent attempted this task and could not complete it. "
+            + "Take over and finish it.\n\n"
+            + "Goal: " + contract.Goal + "\n\n"
+            + "Make the project's test command pass: " + contract.Environment.TestCommand + "\n"
+            + "Edit only source files needed to make the failing test pass. Do not modify the tests. "
+            + "When you are done, run the test command and confirm it passes.";
+
+    private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, CancellationToken ct)
+    {
         var workingDir = contract.Environment.WorkingDir;
         var runStart = _clock.GetUtcNow();
         var ledger = new List<ExecutionLedgerEntry>();

@@ -14,4 +14,8 @@ public sealed record AntRunResult(
     ModelUsage TotalUsage,
     IReadOnlyList<CriterionResult> SuccessCriteria,
     IReadOnlyList<ExecutionLedgerEntry> Ledger,
-    FailureHandling? FailureHandling);
+    FailureHandling? FailureHandling,
+    // AB#546: true when this Success was produced by the last-resort claude-cli
+    // escalation re-verifying after the local model walled. Default false keeps the
+    // pure-spine path's results byte-identical. Full audit/metrics is AB#547.
+    bool Escalated = false);
