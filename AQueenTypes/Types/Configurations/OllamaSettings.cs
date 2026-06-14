@@ -73,6 +73,28 @@ namespace AQueen.Types.Configurations
         public string[] ProtectedPaths { get; set; } = [];
     }
 
+    // Last-resort escalation (AB#546): when the local-model run WALLS (gives up
+    // without success), delegate the chore ONCE to the claude-cli full agent
+    // (ClaudeCliDelegateSettings), re-verify against the contract, and return
+    // success only if it now passes. Default-OFF is load-bearing: with
+    // Enabled=false the pure-spine IdeAnt path is byte-identical (the delegate is
+    // never constructed or called), so the GATE-A baseline is untouched.
+    public class EscalationSettings
+    {
+        // Master switch. False => no escalation, pure-spine behavior.
+        public bool Enabled { get; set; }
+
+        // Optional model override for the delegated claude-cli run. When empty the
+        // delegate uses its own configured model (ClaudeCliDelegateSettings.Model).
+        public string? DelegateModel { get; set; }
+
+        // The wall conditions that are escalation-eligible. Null/empty => the
+        // default set: a local model that gave up without success. Resource caps
+        // (Timeout, TokenBudget, CostBudget), AwaitingInputTimedOut and Success are
+        // NEVER escalation-eligible — escalating on a budget cap would defeat the cap.
+        public AQueen.Types.Enums.StopCondition[]? WalledConditions { get; set; }
+    }
+
     public class ModelGatewayOptions
     {
         // "anthropic" | "ollama" | "llamacpp" | "claude-cli". See ADR-0007, ADR-0008, ADR-0013.

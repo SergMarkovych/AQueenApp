@@ -103,6 +103,9 @@ public static partial class ServicesExtensions
         // folded into Planner per ADR-0004). Constructed via an explicit factory:
         // IdeAnt exposes several public constructors (production + test seams), which
         // the container cannot disambiguate on its own, so name the deps here.
+        // AB#546: the last-resort claude-cli escalation delegate + its settings are
+        // passed as optional ctor args. They are inert unless EscalationSettings:Enabled
+        // is true, so wiring them here does not change the default pure-spine behavior.
         services.AddScoped<IExecutionAnt>(sp => new IdeAnt(
             sp.GetRequiredService<IModelGateway>(),
             sp.GetRequiredService<IActionDispatcher>(),
@@ -110,7 +113,9 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IApprovalGate>(),
             sp.GetRequiredService<IOptions<ApprovalOptions>>(),
             sp.GetRequiredService<IRunInputAwaiter>(),
-            sp.GetRequiredService<IOptions<InboxConsumerOptions>>()));
+            sp.GetRequiredService<IOptions<InboxConsumerOptions>>(),
+            sp.GetRequiredService<IClaudeCliDelegate>(),
+            sp.GetRequiredService<IOptions<EscalationSettings>>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
