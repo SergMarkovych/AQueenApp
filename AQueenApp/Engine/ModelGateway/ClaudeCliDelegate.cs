@@ -1,0 +1,351 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using AQueen.Types.Configurations;
+using AQueen.Types.Gateway;
+using Microsoft.Extensions.Options;
+
+namespace AQueen.App.Engine.ModelGateway;
+
+// Runs the claude CLI as a full autonomous agent against a sandbox directory.
+//
+// Invocation: claude -p --output-format json --dangerously-skip-permissions
+//             --max-turns <N>   (prompt on stdin, WorkingDirectory = sandboxDir)
+//
+// CONTAINMENT (load-bearing, security): the PRIMARY containment is cwd + the absence
+// of --add-dir — with the process WorkingDirectory set to the sandbox and no extra
+// directory grant, claude's file tools (Read/Edit/Write) are scoped to that directory.
+// The escape check below is the BACKSTOP: a hash snapshot of configured PROTECTED
+// paths is taken before and after; if any protected path changed, EscapeDetected is
+// set and the delegation is treated as FAILED (its result is not trusted). The
+// residual risk this does NOT close is Bash: --dangerously-skip-permissions lets the
+// agent run arbitrary shell commands, which can read or write anywhere the OS user
+// can. That residual is accepted per owner sign-off for controlled-repo experiments
+// only (AB#545), and the protected-path backstop at least flags an out-of-sandbox
+// write after the fact.
+public sealed class ClaudeCliDelegate : IClaudeCliDelegate
+{
+    private readonly IClaudeCliProcess _process;
+    private readonly ClaudeCliDelegateSettings _settings;
+
+    public ClaudeCliDelegate(IClaudeCliProcess process, IOptions<ClaudeCliDelegateSettings> settings)
+        : this(process, settings?.Value!)
+    {
+    }
+
+    internal ClaudeCliDelegate(IClaudeCliProcess process, ClaudeCliDelegateSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(process);
+        ArgumentNullException.ThrowIfNull(settings);
+        _process = process;
+        _settings = settings;
+    }
+
+    public async Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(taskPrompt);
+        ArgumentNullException.ThrowIfNull(sandboxDir);
+        ct.ThrowIfCancellationRequested();
+
+        var sandboxRoot = Path.GetFullPath(sandboxDir);
+        if (!Directory.Exists(sandboxRoot))
+        {
+            throw new DirectoryNotFoundException($"Sandbox directory does not exist: '{sandboxRoot}'.");
+        }
+
+        var beforeSandbox = SnapshotTree(sandboxRoot);
+        var protectedRoots = ResolveProtectedRoots(sandboxRoot);
+        var beforeProtected = SnapshotProtected(protectedRoots, sandboxRoot);
+
+        var request = BuildProcessRequest(taskPrompt, sandboxRoot);
+        var result = await _process.RunAsync(request, ct).ConfigureAwait(false);
+
+        var afterSandbox = SnapshotTree(sandboxRoot);
+        var afterProtected = SnapshotProtected(protectedRoots, sandboxRoot);
+
+        var diff = DiffTrees(beforeSandbox, afterSandbox);
+        var escapeDetected = ProtectedChanged(beforeProtected, afterProtected);
+
+        var (envelopeOk, notes, costUsd, numTurns) = ClassifyEnvelope(result);
+
+        // A protected path changing forces failure regardless of what the CLI reported:
+        // the run cannot be trusted once it has touched something outside the sandbox.
+        var succeeded = envelopeOk && !escapeDetected;
+
+        return new DelegateResult(
+            Succeeded: succeeded,
+            Diff: diff,
+            Notes: notes,
+            CostUsd: costUsd,
+            NumTurns: numTurns,
+            EscapeDetected: escapeDetected);
+    }
+
+    // No --add-dir: keeps claude's file tools scoped to the WorkingDirectory (the
+    // sandbox). --dangerously-skip-permissions lets the agent actually use Edit/Bash
+    // without an interactive approval prompt (there is no human at the console).
+    internal ClaudeCliProcessRequest BuildProcessRequest(string taskPrompt, string sandboxRoot)
+    {
+        var args = new List<string>
+        {
+            "-p",
+            "--output-format",
+            "json",
+            "--dangerously-skip-permissions",
+            "--max-turns",
+            _settings.MaxTurns.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        };
+        if (!string.IsNullOrWhiteSpace(_settings.Model))
+        {
+            args.Add("--model");
+            args.Add(_settings.Model);
+        }
+
+        return new ClaudeCliProcessRequest(
+            ExePath: _settings.ExePath,
+            Arguments: args,
+            StdinPrompt: taskPrompt,
+            WorkingDirectory: sandboxRoot,
+            TimeoutSeconds: _settings.TimeoutSeconds);
+    }
+
+    // (ok, notes, costUsd, numTurns). A non-zero exit, an is_error envelope, a
+    // subscription/auth cap or a non-JSON envelope all classify as not-ok; the CLI's
+    // result text (or the failure detail) is surfaced as Notes. Reuses the runner's
+    // subscription-marker heuristic so a usage cap is reported, not mistaken for success.
+    internal static (bool Ok, string? Notes, decimal CostUsd, int NumTurns) ClassifyEnvelope(
+        ClaudeCliProcessResult result)
+    {
+        var stdout = result.Stdout?.Trim() ?? string.Empty;
+        var stderr = result.Stderr?.Trim() ?? string.Empty;
+        var combined = (stdout + "\n" + stderr).Trim();
+
+        if (ClaudeCliRunner.LooksLikeSubscriptionOrAuthFailure(combined))
+        {
+            return (false, "claude CLI hit a subscription/usage limit or auth issue: " + Truncate(combined, 400), 0m, 0);
+        }
+
+        DelegateEnvelope? envelope = null;
+        if (stdout.Length > 0)
+        {
+            try
+            {
+                envelope = JsonSerializer.Deserialize<DelegateEnvelope>(stdout, CliJson);
+            }
+            catch (JsonException)
+            {
+                envelope = null;
+            }
+        }
+
+        if (envelope is null)
+        {
+            var detail = stderr.Length > 0 ? stderr : stdout;
+            return (false, $"claude CLI delegate failed (exit {result.ExitCode}): " + Truncate(detail, 400), 0m, 0);
+        }
+
+        var cost = envelope.TotalCostUsd ?? 0m;
+        var turns = envelope.NumTurns;
+        var ok = result.ExitCode == 0 && !envelope.IsError;
+        var notes = string.IsNullOrWhiteSpace(envelope.Result)
+            ? (ok ? null : $"claude CLI delegate reported an error (subtype: {envelope.Subtype ?? "unknown"}).")
+            : envelope.Result;
+
+        return (ok, notes, cost, turns);
+    }
+
+    // The sandbox's parent is added to the protected set at runtime so a sibling run's
+    // directory (and the runs/ root) is also guarded by the backstop.
+    private IReadOnlyList<string> ResolveProtectedRoots(string sandboxRoot)
+    {
+        var roots = new List<string>();
+        foreach (var configured in _settings.ProtectedPaths ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(configured))
+            {
+                continue;
+            }
+
+            // Only ABSOLUTE protected paths are honored. A relative entry resolves
+            // against the service's working dir (bin/ at runtime), not the repo, so it
+            // would silently guard the wrong location — skip it rather than give a
+            // false sense of protection.
+            if (!Path.IsPathFullyQualified(configured))
+            {
+                continue;
+            }
+
+            var full = Path.GetFullPath(configured);
+            if (Directory.Exists(full) || File.Exists(full))
+            {
+                roots.Add(full);
+            }
+        }
+
+        var parent = Directory.GetParent(sandboxRoot)?.FullName;
+        if (parent is not null)
+        {
+            roots.Add(parent);
+        }
+
+        // The sandbox itself is the one place changes are expected — never guard it,
+        // even if a configured protected path nests it.
+        return roots
+            .Where(r => !PathEqualsOrContains(sandboxRoot, r) && !IsSameOrUnder(r, sandboxRoot))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static Dictionary<string, string> SnapshotTree(string root)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(root, file).Replace('\\', '/');
+            map[rel] = HashFile(file);
+        }
+
+        return map;
+    }
+
+    // Protected paths are guarded by a flat content-hash over every file under each
+    // root. The sandbox subtree is excluded — when a protected root is the sandbox's
+    // PARENT, its recursive walk would otherwise re-include the sandbox files and a
+    // legitimate sandbox edit would falsely trip the escape check. A change to any
+    // remaining file is an escape signal; the map is keyed by absolute path.
+    private static Dictionary<string, string> SnapshotProtected(IReadOnlyList<string> roots, string sandboxRoot)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in roots)
+        {
+            if (File.Exists(root))
+            {
+                map[root] = HashFile(root);
+                continue;
+            }
+
+            if (!Directory.Exists(root))
+            {
+                continue;
+            }
+
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                if (IsSameOrUnder(file, sandboxRoot))
+                {
+                    continue;
+                }
+
+                map[file] = HashFile(file);
+            }
+        }
+
+        return map;
+    }
+
+    private static bool ProtectedChanged(
+        IReadOnlyDictionary<string, string> before,
+        IReadOnlyDictionary<string, string> after)
+    {
+        if (before.Count != after.Count)
+        {
+            return true;
+        }
+
+        foreach (var (path, hash) in before)
+        {
+            if (!after.TryGetValue(path, out var afterHash) || !string.Equals(hash, afterHash, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IReadOnlyList<FileChange> DiffTrees(
+        IReadOnlyDictionary<string, string> before,
+        IReadOnlyDictionary<string, string> after)
+    {
+        var changes = new List<FileChange>();
+
+        foreach (var (rel, afterHash) in after)
+        {
+            if (!before.TryGetValue(rel, out var beforeHash))
+            {
+                changes.Add(new FileChange(rel, FileChangeKind.Added, null, afterHash));
+            }
+            else if (!string.Equals(beforeHash, afterHash, StringComparison.Ordinal))
+            {
+                changes.Add(new FileChange(rel, FileChangeKind.Modified, beforeHash, afterHash));
+            }
+        }
+
+        foreach (var (rel, beforeHash) in before)
+        {
+            if (!after.ContainsKey(rel))
+            {
+                changes.Add(new FileChange(rel, FileChangeKind.Deleted, beforeHash, null));
+            }
+        }
+
+        return changes
+            .OrderBy(c => c.RelativePath, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static string HashFile(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            return Convert.ToHexString(SHA256.HashData(stream));
+        }
+        catch (IOException)
+        {
+            // A file that can't be read (locked / vanished mid-snapshot) is hashed as a
+            // sentinel so a later read difference still registers as a change.
+            return "UNREADABLE";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return "UNREADABLE";
+        }
+    }
+
+    private static bool IsSameOrUnder(string candidate, string root)
+    {
+        var c = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidate));
+        var r = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        if (string.Equals(c, r, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return c.StartsWith(r + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool PathEqualsOrContains(string sandbox, string candidate)
+        => string.Equals(
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(sandbox)),
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidate)),
+            StringComparison.OrdinalIgnoreCase);
+
+    private static string Truncate(string s, int max) =>
+        s.Length <= max ? s : s[..max] + "…";
+
+    private static readonly JsonSerializerOptions CliJson = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    internal sealed class DelegateEnvelope
+    {
+        [JsonPropertyName("type")] public string? Type { get; set; }
+        [JsonPropertyName("subtype")] public string? Subtype { get; set; }
+        [JsonPropertyName("is_error")] public bool IsError { get; set; }
+        [JsonPropertyName("num_turns")] public int NumTurns { get; set; }
+        [JsonPropertyName("result")] public string? Result { get; set; }
+        [JsonPropertyName("total_cost_usd")] public decimal? TotalCostUsd { get; set; }
+    }
+}
