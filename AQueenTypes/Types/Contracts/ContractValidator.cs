@@ -34,6 +34,23 @@ public static class ContractValidator
             }
         }
 
+        // Spec-smell gate, mirroring tools/contract/validate_contract.py:47-54
+        // (the canonical reference validator) and MAST FM-1.x (false-completion
+        // failure mode): a contract that declares success criteria but makes
+        // NONE of them machine-checkable can never be mechanically verified, so
+        // a "success" is unfalsifiable. Block execution. Machine-checkable =
+        // ExitCodeCheck / FileUnchangedCheck / ReferenceTestsCheck; DomainCheck
+        // (and any unrecognized CheckSpec) is not. Empty SuccessCriteria does
+        // NOT trigger this (matches the reference rule `if crits and not machine`).
+        if (contract.SuccessCriteria.Count > 0
+            && !contract.SuccessCriteria.Any(c =>
+                c.Check is ExitCodeCheck or FileUnchangedCheck or ReferenceTestsCheck))
+        {
+            violations.Add(
+                "successCriteria: no criterion is machine-checkable "
+                + "(all are domainCheck/unrecognized) — spec-smell, execution blocked");
+        }
+
         return violations;
     }
 
