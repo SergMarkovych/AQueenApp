@@ -42,6 +42,37 @@ namespace AQueen.Types.Configurations
         public int TimeoutSeconds { get; set; } = 120;
     }
 
+    // Local Claude Code CLI driven as a FULL autonomous agent (the opposite of
+    // ClaudeCliSettings / ADR-0013, which walls the CLI at --max-turns 1 / --tools "").
+    // Here the CLI is allowed its real Edit/Bash tools to actually perform a bounded
+    // delegated sub-task, contained to a run's sandbox directory. See AB#545.
+    public class ClaudeCliDelegateSettings
+    {
+        // Path to the claude executable. Resolved against PATH when left as the
+        // bare command name.
+        public string ExePath { get; set; } = "claude";
+
+        // Optional model override passed via --model. Empty => subscription default.
+        public string Model { get; set; } = string.Empty;
+
+        // Agent-loop turn budget. The delegate is a full agent (unlike the gateway's
+        // --max-turns 1), so this is generous enough to read, edit and re-run tests.
+        public int MaxTurns { get; set; } = 30;
+
+        // Hard wall-clock cap for a single delegated run.
+        public int TimeoutSeconds { get; set; } = 600;
+
+        // Paths whose contents must NOT change during a delegated run. The escape
+        // check snapshots these before/after and fails the delegation if any changed.
+        // The cwd-scoped sandbox is the primary containment; this is the backstop.
+        // MUST be ABSOLUTE: relative entries resolve against the service's working
+        // directory (the bin/ dir at runtime), not the repo, so they silently fail to
+        // match the intended roots and give false confidence. Empty by default; the
+        // consumer (AB#546) supplies the real absolute source roots. The sandbox's
+        // parent is always added at runtime regardless of this list.
+        public string[] ProtectedPaths { get; set; } = [];
+    }
+
     public class ModelGatewayOptions
     {
         // "anthropic" | "ollama" | "llamacpp" | "claude-cli". See ADR-0007, ADR-0008, ADR-0013.
