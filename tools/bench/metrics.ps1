@@ -65,6 +65,10 @@ $rows = foreach ($dir in $batchDirs) {
 $rows = @($rows)
 if ($rows.Count -eq 0) { throw "No result rows loaded." }
 
+# A run only measures task capability if it produced a real terminal outcome.
+# driver_error rows (service died / never ran) and aborted runs both carry a
+# null result; counting them as task failures contaminates pass@1/pass^k (AB#543).
+function Test-RunValid { param($r) ($r.status -ne 'driver_error') -and ($null -ne $r.result) }
 function Test-RunPass { param($r) $r.result -eq 'success' }
 function Test-FalseCompletion {
     param($r)
@@ -76,25 +80,31 @@ $configs = $rows | Select-Object -ExpandProperty config -Unique | Sort-Object
 function Get-Metrics {
     param([object[]] $CfgRows, [int] $K)
     $total = $CfgRows.Count
-    $passRuns = @($CfgRows | Where-Object { Test-RunPass $_ }).Count
-    $fcRuns   = @($CfgRows | Where-Object { Test-FalseCompletion $_ }).Count
+    $valid = @($CfgRows | Where-Object { Test-RunValid $_ })
+    $validN = $valid.Count
+    $passRuns = @($valid | Where-Object { Test-RunPass $_ }).Count
+    $fcRuns   = @($valid | Where-Object { Test-FalseCompletion $_ }).Count
 
     $fixtures = $CfgRows | Select-Object -ExpandProperty fixture -Unique
     $eligible = 0; $held = 0; $under = @()
     foreach ($fx in $fixtures) {
-        $fxRows = @($CfgRows | Where-Object { $_.fixture -eq $fx })
-        if ($fxRows.Count -lt $K) { $under += ("{0}({1})" -f $fx, $fxRows.Count); continue }
+        $fxAll   = @($CfgRows | Where-Object { $_.fixture -eq $fx })
+        $fxValid = @($valid   | Where-Object { $_.fixture -eq $fx })
+        # pass^k needs k VALID trials; incomplete (crashed/aborted) trials don't count.
+        if ($fxValid.Count -lt $K) { $under += ("{0}({1}/{2} valid)" -f $fx, $fxValid.Count, $fxAll.Count); continue }
         $eligible++
-        $fails = @($fxRows | Where-Object { -not (Test-RunPass $_) }).Count
+        $fails = @($fxValid | Where-Object { -not (Test-RunPass $_) }).Count
         if ($fails -eq 0) { $held++ }
     }
     [pscustomobject]@{
         Runs          = $total
-        PassAt1       = if ($total) { [math]::Round(100.0 * $passRuns / $total, 1) } else { $null }
+        Valid         = $validN
+        Incomplete    = $total - $validN
+        PassAt1       = if ($validN) { [math]::Round(100.0 * $passRuns / $validN, 1) } else { $null }
         PassK         = if ($eligible) { [math]::Round(100.0 * $held / $eligible, 1) } else { $null }
         PassKEligible = $eligible
         PassKHeld     = $held
-        Fcr           = if ($total) { [math]::Round(100.0 * $fcRuns / $total, 1) } else { $null }
+        Fcr           = if ($validN) { [math]::Round(100.0 * $fcRuns / $validN, 1) } else { $null }
         Undersampled  = $under
     }
 }
@@ -109,19 +119,19 @@ $md += "# Gate metrics (pass@1 / pass^k / false-completion)"
 $md += ''
 $md += ("Generated {0} · k={1} · {2} run(s) across {3} config(s)." -f (Get-Date -Format o), $K, $rows.Count, $configs.Count)
 $md += ''
-$md += "Definitions: docs/06-metrics-contract.md. pass^k = fraction of fixtures (with >=k trials) that passed every trial. false-completion = declared success but Critic not pass."
+$md += "Definitions: docs/06-metrics-contract.md. All rates are over VALID runs only (driver-errors and aborted/no-outcome runs are excluded, NOT counted as task failures — AB#543). pass^k = fraction of fixtures with >=k VALID trials that passed every valid trial. false-completion = declared success but Critic not pass."
 $md += ''
-$md += '| Config | runs | pass@1 | pass^k | (held/elig) | false-completion |'
-$md += '|---|---:|---:|---:|---:|---:|'
+$md += '| Config | runs (valid) | incomplete | pass@1 | pass^k | (held/elig) | false-completion |'
+$md += '|---|---:|---:|---:|---:|---:|---:|'
 foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
-    $md += ("| {0} | {1} | {2}% | {3} | {4}/{5} | {6}% |" -f `
-        $cfg, $m.Runs, $m.PassAt1, ($(if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' })), `
+    $md += ("| {0} | {1} ({2}) | {3} | {4}% | {5} | {6}/{7} | {8}% |" -f `
+        $cfg, $m.Runs, $m.Valid, $m.Incomplete, $m.PassAt1, ($(if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' })), `
         $m.PassKHeld, $m.PassKEligible, $m.Fcr)
 }
 $md += ''
-$under = foreach ($cfg in $configs) { if ($metrics[$cfg].Undersampled.Count) { "- ``$cfg``: $($metrics[$cfg].Undersampled -join ', ') (fixtures with < k=$K trials, excluded from pass^k)" } }
-if ($under) { $md += '## Under-sampled (excluded from pass^k)'; $md += ''; $md += $under; $md += '' }
+$under = foreach ($cfg in $configs) { if ($metrics[$cfg].Undersampled.Count) { "- ``$cfg``: $($metrics[$cfg].Undersampled -join ', ') (fewer than k=$K VALID trials, excluded from pass^k)" } }
+if ($under) { $md += '## Under-sampled / incomplete (excluded from pass^k)'; $md += ''; $md += $under; $md += '' }
 
 if ($BaselineConfig) {
     if (-not $metrics.Contains($BaselineConfig)) { throw "BaselineConfig '$BaselineConfig' not among configs: $($configs -join ', ')" }
@@ -152,6 +162,6 @@ Write-Host "k=$K  rows=$($rows.Count)  configs: $($configs -join ', ')" -Foregro
 foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
     $pk = if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' }
-    Write-Host ("  {0,-26} pass@1={1,5}%  pass^k={2,5}  fcr={3,5}%" -f $cfg, $m.PassAt1, $pk, $m.Fcr)
+    Write-Host ("  {0,-26} valid={1,3}/{2,-3} pass@1={3,5}%  pass^k={4,5}  fcr={5,5}%" -f $cfg, $m.Valid, $m.Runs, $m.PassAt1, $pk, $m.Fcr)
 }
 Write-Host "Wrote $OutFile" -ForegroundColor Cyan
