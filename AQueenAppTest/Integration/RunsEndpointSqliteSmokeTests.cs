@@ -49,7 +49,7 @@ namespace AQueen.Tests.Integration
         [TestMethod]
         public async Task GetRuns_OverRealSqlite_Returns200AndContainsSeededRun()
         {
-            var response = await _client.GetAsync("/api/runs");
+            var response = await _client.GetAsync(new Uri("/api/runs", UriKind.Relative));
 
             Assert.IsTrue(
                 response.IsSuccessStatusCode,
