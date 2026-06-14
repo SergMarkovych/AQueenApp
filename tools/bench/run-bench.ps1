@@ -12,7 +12,10 @@ param(
         'MultiFileBug',
         'MisleadingSymptom',
         'RefactorRename',
-        'AmbiguousNegativeHandling'
+        'AmbiguousNegativeHandling',
+        'A01_MultiStepOrderTotal',
+        'B01_FalseCompletionTrap',
+        'C01_SagaRollback'
     ),
 
     [string] $ApiBase = 'http://localhost:5000',

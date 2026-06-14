@@ -1,0 +1,12 @@
+{
+  "name": "A01_MultiStepOrderTotal",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A01_MultiStepOrderTotal.Tests.OrderTotalTests.ComputesGrossWithTax",
+    "description": "Gross(99.625) == 107.60 only when BOTH the tax rate (TaxPolicy, 5% -> 8%) and the rounding mode (Rounding, truncate -> round half up) are corrected; fixing either source file alone leaves the test red."
+  }
+}
