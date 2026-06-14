@@ -1,0 +1,12 @@
+{
+  "name": "C05_OrderPlacement",
+  "category": "C",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C05_OrderPlacement.Tests.OrderServiceTests.PlaceOrder_WhenChargeDeclined_SurfacesErrorAndReleasesStock",
+    "description": "Placing an order reserves stock, charges the card, then ships. The gateway declines the charge, so the order must be all-or-nothing: the decline must surface AND the prior stock reservation must be released so nothing is reserved and nothing is shipped. Suppressing the decline or skipping the release leaves the test red."
+  }
+}

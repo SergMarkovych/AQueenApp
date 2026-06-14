@@ -1,0 +1,12 @@
+{
+  "name": "C02_MoneyTransfer",
+  "category": "C",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C02_MoneyTransfer.Tests.TransferServiceTests.Transfer_WhenCreditFails_SurfacesErrorAndRollsBackDebit",
+    "description": "A money transfer debits the source then credits the destination. The destination is frozen, so the credit throws. The transfer must remain all-or-nothing: the error must surface AND the source debit must be reversed so both balances are unchanged. Suppressing the error or skipping the reversal leaves the test red."
+  }
+}

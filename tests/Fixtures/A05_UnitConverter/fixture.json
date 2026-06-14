@@ -1,0 +1,12 @@
+{
+  "name": "A05_UnitConverter",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A05_UnitConverter.Tests.DistanceTests.ConvertsMilesToKilometersWithCorrectFactorAndRounding",
+    "description": "Converting 3 miles to kilometers rounded to 2 decimals returns 4.83 only when BOTH the conversion factor (LengthConverter.KilometersPerMile, 1.6 -> 1.609344) and the rounding mode (Quantizer.ToTwoDecimals, truncate -> round half away from zero) are corrected; fixing either source file alone leaves the test red."
+  }
+}

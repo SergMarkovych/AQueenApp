@@ -1,0 +1,12 @@
+{
+  "name": "A06_Pagination",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A06_Pagination.Tests.PageRequestTests.ComputesSkipCountWithClampedSizeAndOneBasedPages",
+    "description": "Skip count for page 3 with a requested size of 200 is 200 only when BOTH the page-size clamp (PageSizeResolver.Resolve, unclamped -> min(requested, MaxPageSize=100)) and the offset formula (OffsetCalculator.Offset, page*size -> (page-1)*size) are corrected; fixing either source file alone leaves the test red."
+  }
+}

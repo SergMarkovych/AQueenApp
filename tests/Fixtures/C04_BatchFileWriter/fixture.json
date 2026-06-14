@@ -1,0 +1,12 @@
+{
+  "name": "C04_BatchFileWriter",
+  "category": "C",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C04_BatchFileWriter.Tests.BatchWriterTests.WriteAll_WhenAWriteFails_SurfacesErrorAndDeletesPriorFiles",
+    "description": "A batch writer writes three files to an in-memory filesystem with a two-file quota; the third write throws. The batch must be atomic: the error must surface AND the two files written before it must be deleted so the filesystem is left empty. Suppressing the error or skipping the deletes leaves the test red."
+  }
+}

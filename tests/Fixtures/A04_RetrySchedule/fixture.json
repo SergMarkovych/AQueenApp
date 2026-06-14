@@ -1,0 +1,12 @@
+{
+  "name": "A04_RetrySchedule",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A04_RetrySchedule.Tests.RetryPolicyTests.ProducesExponentialBackoffForEveryRetryBeforeGivingUp",
+    "description": "A maxAttempts=4, base=100ms policy yields [100, 200, 400] only when BOTH the backoff formula (BackoffCalculator.DelayMs, linear -> exponential 2^(attempt-1)) and the retry count bound (RetryPolicy.Schedule, '< MaxAttempts - 1' -> '< MaxAttempts') are corrected; fixing either source file alone leaves the test red."
+  }
+}
