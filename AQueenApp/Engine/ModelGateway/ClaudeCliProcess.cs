@@ -29,6 +29,12 @@ public sealed class ClaudeCliProcess : IClaudeCliProcess
             psi.ArgumentList.Add(arg);
         }
 
+        // The delegate runs claude with --dangerously-skip-permissions (full Bash + web
+        // tools), so the child must NOT inherit the host service's credentials — a
+        // prompt-injected agent could otherwise read and exfiltrate them. Strip
+        // credential-shaped env vars before launch (AB#571, escalation security review).
+        ScrubSensitiveEnv(psi.EnvironmentVariables);
+
         using var process = new Process { StartInfo = psi };
 
         try
@@ -85,6 +91,28 @@ public sealed class ClaudeCliProcess : IClaudeCliProcess
         var stderr = await stderrTask.ConfigureAwait(false);
 
         return new ClaudeCliProcessResult(process.ExitCode, stdout, stderr);
+    }
+
+    // Env var NAMES containing any of these (case-insensitive) are stripped from the
+    // child process. claude's own auth lives in its config dir (not env), so removing
+    // credential-shaped vars does not break the CLI but denies a --dangerously-skip-
+    // permissions agent the host's ADO PAT / Comms key / API keys.
+    private static readonly string[] SensitiveEnvMarkers =
+        ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "_PAT", "API_KEY", "APIKEY"];
+
+    internal static void ScrubSensitiveEnv(System.Collections.Specialized.StringDictionary env)
+    {
+        if (env is null) { return; }
+        var remove = new List<string>();
+        foreach (string key in env.Keys)
+        {
+            var upper = key.ToUpperInvariant();
+            foreach (var marker in SensitiveEnvMarkers)
+            {
+                if (upper.Contains(marker)) { remove.Add(key); break; }
+            }
+        }
+        foreach (var key in remove) { env.Remove(key); }
     }
 
     private static async Task WhenAllSwallowing(params Task[] tasks)
