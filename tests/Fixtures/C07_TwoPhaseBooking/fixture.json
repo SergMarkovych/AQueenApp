@@ -1,0 +1,12 @@
+{
+  "name": "C07_TwoPhaseBooking",
+  "category": "C",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C07_TwoPhaseBooking.Tests.BookingServiceTests.Book_WhenPaymentFails_SurfacesErrorAndReleasesHeldSeats",
+    "description": "Book (Hold -> Charge -> Confirm) must compensate the seat hold when Charge fails, leaving inventory fully restored (Available back to 10, Held 0). The test requires BOTH that the failure still propagates (Throws<InvalidOperationException>) AND that the hold is released, so neither suppressing the payment error nor skipping the ReleaseHold compensation passes. The fix is a try/catch (or saga) that calls ReleaseHold on failure."
+  }
+}

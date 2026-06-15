@@ -1,0 +1,12 @@
+{
+  "name": "A27_SemverCompare",
+  "category": "A",
+  "heldOut": true,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A27_SemverCompare.Tests.VersionComparerTests.PrereleaseVersionRanksBelowItsReleaseCounterpart",
+    "description": "Comparing \"1.2.0-beta\" against \"1.2.0\" yields a negative sign only when BOTH the parser (SemVersion.Parse, never splits off the '-' prerelease suffix -> extracts it before splitting the numeric core) and the comparer (VersionComparer.Compare, ignores Prerelease -> ranks a version with a prerelease below the same version without one) are corrected; fixing either source file alone leaves the test red."
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "A30_IbanValidate",
+  "category": "A",
+  "heldOut": true,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A30_IbanValidate.Tests.IbanValidatorTests.AcceptsAWellFormedIbanByMod97Checksum",
+    "description": "The IBAN GB82 WEST 1234 5698 7654 32 validates as well-formed only when BOTH the rearrange step (IbanRearranger.MoveCheckPrefixToEnd, moves the first 2 chars -> moves the first 4 country+check chars to the end) and the checksum test (IbanValidator.IsValid, 'remainder == 0' -> mod-97 'remainder == 1') are corrected; fixing either source file alone leaves the test red."
+  }
+}

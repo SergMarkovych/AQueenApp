@@ -1,0 +1,12 @@
+{
+  "name": "A15_GraphShortestPath",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A15_GraphShortestPath.Tests.DijkstraTests.FindsShortestPathThroughIntermediateNodes",
+    "description": "ShortestPath(A->D) == 4 only when BOTH the frontier selection (PriorityFrontier.PopClosest picks the farthest node instead of the closest) and the distance initialization (Dijkstra seeds every node at 0 instead of infinity) are corrected; fixing either source file alone leaves the test red."
+  }
+}

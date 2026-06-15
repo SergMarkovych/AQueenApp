@@ -1,0 +1,12 @@
+{
+  "name": "A19_LruCache",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A19_LruCache.Tests.LruCacheTests.EvictsLeastRecentlyUsedAfterAccessRefreshesRecency",
+    "description": "After Put A, Put B, Get A, Put C the cache keeps A and C and drops B only when BOTH the recency tracking (RecencyList.MarkUsed does not remove the prior occurrence before promoting, leaving stale duplicates) and the eviction victim (LruCache evicts MostRecent instead of LeastRecent) are corrected; fixing either source file alone leaves the test red."
+  }
+}

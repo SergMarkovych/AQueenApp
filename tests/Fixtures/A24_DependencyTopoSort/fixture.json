@@ -1,0 +1,12 @@
+{
+  "name": "A24_DependencyTopoSort",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A24_DependencyTopoSort.Tests.TopologicalSorterTests.OrdersDependenciesBeforeDependentsAlongAChain",
+    "description": "Topologically sorting the chain a->b->c yields [c, b, a] only when BOTH the edge direction (DependencyGraph.AddDependency, stores dependency->dependent -> stores dependent->dependency) and the DFS visit order (TopologicalSorter.Sort, pre-order Add-before-recurse -> post-order Add-after-recurse) are corrected; fixing either source file alone leaves the test red."
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "A07_IntervalMerge",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A07_IntervalMerge.Tests.IntervalMergerTests.MergesUnsortedTouchingAndOverlappingIntervals",
+    "description": "Merging unsorted intervals [8,10],[1,3],[3,5],[4,6] yields [1,6],[8,10] only when BOTH the touching-interval predicate (Interval.OverlapsOrAdjacent uses strict '<' and misses adjacency, must be '<='/'>=') and the missing pre-sort (IntervalMerger.Merge does not order by Start before the single-pass sweep) are corrected; fixing either source file alone leaves the test red."
+  }
+}

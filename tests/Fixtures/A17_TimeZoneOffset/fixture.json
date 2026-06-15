@@ -1,0 +1,12 @@
+{
+  "name": "A17_TimeZoneOffset",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A17_TimeZoneOffset.Tests.ConversionPolicyTests.ConvertsUtcToLocalWallClockWithDaylightSaving",
+    "description": "ToLocalWallClock returns 08:00 only when BOTH the DST adjustment (OffsetCalculator subtracts the saving hour instead of adding it) and the conversion direction (ConversionPolicy applies the offset with the wrong sign) are corrected; fixing either source file alone leaves the test red."
+  }
+}

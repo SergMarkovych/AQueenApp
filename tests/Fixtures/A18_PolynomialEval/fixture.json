@@ -1,0 +1,12 @@
+{
+  "name": "A18_PolynomialEval",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A18_PolynomialEval.Tests.HornerEvaluatorTests.EvaluatesCubicPolynomialAtPoint",
+    "description": "Evaluate(5+3x+2x^3, 2) == 27 only when BOTH the coefficient ordering (Polynomial.CoefficientsHighestFirst returns lowest-degree-first instead of reversing) and the Horner fold (HornerEvaluator uses acc + c*x instead of acc*x + c) are corrected; fixing either source file alone leaves the test red."
+  }
+}

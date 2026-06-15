@@ -1,0 +1,12 @@
+{
+  "name": "A09_UrlBuilder",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A09_UrlBuilder.Tests.UrlBuilderTests.BuildsEncodedQueryStringWithQuestionMarkSeparator",
+    "description": "Building a URL with query params q='red shoes' and page='2' yields 'https://api.example.com/search?q=red%20shoes&page=2' only when BOTH the value escaping (QueryEncoder.Encode returns the raw value unescaped; must percent-encode via Uri.EscapeDataString so a space becomes %20) and the query separator (UrlBuilder.Build joins the first param with '&' instead of '?') are corrected; fixing either source file alone leaves the test red."
+  }
+}

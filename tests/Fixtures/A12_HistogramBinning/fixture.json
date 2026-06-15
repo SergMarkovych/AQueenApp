@@ -1,0 +1,12 @@
+{
+  "name": "A12_HistogramBinning",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A12_HistogramBinning.Tests.HistogramTests.BinsOneValueIntoEachOfFiveEqualWidthBins",
+    "description": "Binning values 10,30,50,70,90 over [0,100) into 5 equal-width bins yields [1,1,1,1,1] only when BOTH the bin-index formula (BinIndex.Compute divides by binCount instead of binWidth) and the bin-array allocation (Histogram.Build allocates binCount-1 slots, dropping the top bin) are corrected; fixing either source file alone leaves the test red."
+  }
+}

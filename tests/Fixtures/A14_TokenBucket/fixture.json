@@ -1,0 +1,12 @@
+{
+  "name": "A14_TokenBucket",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A14_TokenBucket.Tests.RateLimiterTests.EnforcesRefillRateAndExactBalanceAcrossAcquireSequence",
+    "description": "A token bucket (capacity 10, refill 5/s, start 10) over the acquire sequence (t0 cost10, t0 cost1, t1 cost5, t1 cost1) yields accept/reject pattern [true,false,true,false] only when BOTH the refill math (TokenBucket.Refill multiplies elapsed by capacity instead of refillPerSecond and never caps at capacity) and the admission test (RateLimiter.TryAcquire uses strict '>' so an exact-balance request is wrongly rejected; must be '>=') are corrected; fixing either source file alone leaves the test red."
+  }
+}

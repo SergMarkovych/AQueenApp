@@ -1,0 +1,12 @@
+{
+  "name": "A25_DiscountTier",
+  "category": "A",
+  "heldOut": true,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A25_DiscountTier.Tests.PriceCalculatorTests.AppliesTierDiscountAtTheTierBoundary",
+    "description": "Net payable on a 100 order is 90 only when BOTH the tier boundary test (TierTable.RateFor, exclusive 'amount > Threshold' -> inclusive 'amount >= Threshold') and the discount application (PriceCalculator.NetPayable, 'amount * rate' -> 'amount * (1 - rate)') are corrected; fixing either source file alone leaves the test red."
+  }
+}

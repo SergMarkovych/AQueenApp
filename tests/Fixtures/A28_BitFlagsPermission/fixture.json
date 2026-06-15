@@ -1,0 +1,12 @@
+{
+  "name": "A28_BitFlagsPermission",
+  "category": "A",
+  "heldOut": true,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A28_BitFlagsPermission.Tests.PermissionSetTests.GrantingRepeatedAndDistinctFlagsKeepsThemIndependent",
+    "description": "Granting Read, Read, Delete leaves Read and Delete set and Write unset only when BOTH the flag values (Permission.Delete, 3 (overlaps Read|Write) -> 4 (distinct power of two)) and the accumulation operator (PermissionSet.Grant, additive '_granted += value' -> bitwise '_granted |= value') are corrected; fixing either source file alone leaves the test red."
+  }
+}

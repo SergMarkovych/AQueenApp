@@ -1,0 +1,12 @@
+{
+  "name": "A23_JsonPathResolver",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A23_JsonPathResolver.Tests.JsonPathResolverTests.ResolvesDottedPathWithArrayIndexIntoNestedDocument",
+    "description": "Resolving \"users[1].name\" returns \"bob\" only when BOTH the path tokenizer (PathParser.Parse, splits on '/' -> splits on '.') and the resolver step (JsonPathResolver.Resolve, ignores PathSegment.Index -> indexes into the matched IReadOnlyList when Index is set) are corrected; fixing either source file alone leaves the test red."
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "A29_MovingAverage",
+  "category": "A",
+  "heldOut": true,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A29_MovingAverage.Tests.MovingAverageTests.ComputesTrailingAverageWithPartialLeadingWindows",
+    "description": "The window-3 trailing moving average of [1,2,3,4,5] is [1,1.5,2,3,4] only when BOTH the window bound (WindowSelector.TrailingWindow, loop 'i < endIndex' excludes the current sample -> 'i <= endIndex') and the divisor (MovingAverage.Compute, fixed 'sum / windowSize' -> 'sum / window.Count' for partial leading windows) are corrected; fixing either source file alone leaves the test red."
+  }
+}
