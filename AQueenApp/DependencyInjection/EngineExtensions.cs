@@ -119,6 +119,13 @@ public static partial class ServicesExtensions
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
+
+        // Intent -> Task Contract compiler (AB#531). Standalone service; reuses
+        // Planner.BuildContract for the contract scaffold. Not wired into the run loop.
+        services.Configure<ContractCompilerOptions>(
+            configuration.GetSection(ContractCompilerOptions.SectionName));
+        services.AddScoped<ContractCompiler>();
+
         services.AddScoped<Critic>();
         services.AddScoped<SemanticGrader>();
         services.AddScoped<IReferenceTestsRunner, ReferenceTestsRunner>();

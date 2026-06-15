@@ -58,7 +58,6 @@ public sealed class Planner
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
 
-        var createdAt = _clock.GetUtcNow();
         var fixtureMarker = TryReadFixtureMarker(workingDir);
         var isAmbiguousGoal = fixtureMarker?.IsAmbiguousGoal ?? false;
 
@@ -92,6 +91,61 @@ public sealed class Planner
                     new FileUnchangedCheck("tests/**")),
             ];
 
+        // Domain-pack criteria + the unregistered-pack guard are applied inside
+        // BuildContract so the ContractCompiler (which also calls BuildContract)
+        // gets identical domain handling — single source of truth for the scaffold.
+        return BuildContract(goal, workingDir, runId, domain, successCriteria);
+    }
+
+    // Assembles the full ExecutionContract from caller-supplied success criteria.
+    // Plan derives the mechanical criteria (tests-pass/-untouched or reference
+    // tests, plus any appended domain rules) and calls this; the ContractCompiler
+    // reuses it so the contract scaffold (defaults, EnvironmentSpec, editable-glob,
+    // failure/forbidden derivation) lives in ONE place. The ambiguous-goal shape is
+    // re-derived here from the working dir's fixture marker so the failure/forbidden/
+    // editable-glob branches stay identical to what Plan produced inline.
+    internal ExecutionContract BuildContract(
+        string goal,
+        string workingDir,
+        Ulid runId,
+        DomainContext domain,
+        IReadOnlyList<SuccessCriterion> successCriteria)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(goal);
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
+        ArgumentNullException.ThrowIfNull(successCriteria);
+
+        // ADR-0011 Phase 3: when a domain is selected, append one SuccessCriterion
+        // per pack VerificationRule. DomainChecks are scored by the post-Ant
+        // DomainVerificationRunner over SuccessCriteria — NOT by the in-loop
+        // CriteriaEvaluator (which returns false for DomainCheck), so the pack
+        // rules must land here, not in contract.VerificationRules. A requested
+        // domain with no registered pack is a bad request — fail loud rather than
+        // silently producing a domain-less contract (parity for every caller).
+        if (domain is not null)
+        {
+            if (!_packsByDomainId.TryGetValue(domain.DomainId, out var pack))
+            {
+                throw new InvalidOperationException(
+                    $"No IDomainPack registered for DomainId '{domain.DomainId}'.");
+            }
+
+            var withDomain = new List<SuccessCriterion>(successCriteria);
+            foreach (var rule in pack.VerificationRules)
+            {
+                withDomain.Add(new SuccessCriterion(
+                    rule.Id,
+                    $"domain rule {rule.Id} ({domain.DomainId})",
+                    rule.Check));
+            }
+
+            successCriteria = withDomain;
+        }
+
+        var createdAt = _clock.GetUtcNow();
+        var fixtureMarker = TryReadFixtureMarker(workingDir);
+        var isAmbiguousGoal = fixtureMarker?.IsAmbiguousGoal ?? false;
+
         FailureCondition[] failureConditions = isAmbiguousGoal
             ? []
             :
@@ -108,33 +162,6 @@ public sealed class Planner
             [
                 new ForbiddenAction("edit_file forbidden under tests/**", ForbiddenEditTestsPattern()),
             ];
-
-        // ADR-0011 Phase 3: when a domain is selected, append one SuccessCriterion
-        // per pack VerificationRule. DomainChecks are scored by the post-Ant
-        // DomainVerificationRunner over SuccessCriteria — NOT by the in-loop
-        // CriteriaEvaluator (which returns false for DomainCheck), so the pack
-        // rules must land here, not in contract.VerificationRules.
-        if (domain is not null)
-        {
-            // A requested domain with no registered pack is a bad request; fail
-            // at plan time rather than silently producing a domain-less contract.
-            if (!_packsByDomainId.TryGetValue(domain.DomainId, out var pack))
-            {
-                throw new InvalidOperationException(
-                    $"No IDomainPack registered for DomainId '{domain.DomainId}'.");
-            }
-
-            var withDomain = new List<SuccessCriterion>(successCriteria);
-            foreach (var rule in pack.VerificationRules)
-            {
-                withDomain.Add(new SuccessCriterion(
-                    rule.Id,
-                    $"domain rule {rule.Id} ({domain.DomainId})",
-                    rule.Check));
-            }
-
-            successCriteria = withDomain.ToArray();
-        }
 
         // For ambiguous-goal contracts, the agent may edit tests/ in
         // addition to src/, so the edit_file bound widens to **/*.

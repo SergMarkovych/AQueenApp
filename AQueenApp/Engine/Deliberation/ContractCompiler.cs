@@ -1,0 +1,267 @@
+using System.Text;
+using System.Text.Json;
+using AQueen.App.Engine.ModelGateway;
+using AQueen.Types.Configurations;
+using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using Microsoft.Extensions.Options;
+
+namespace AQueen.App.Engine.Deliberation;
+
+// Intent -> Task Contract compiler (AB#531, package step 9). Turns a natural-
+// language intent into a VALID ExecutionContract via a single LLM call wrapped in
+// a validate-and-regenerate loop. It never returns a contract until that contract
+// passes ContractValidator AND carries >= 1 non-empty machine-checkable success
+// criterion. The LLM only proposes the Goal + SuccessCriteria (a ContractDraft);
+// Planner.BuildContract fills every other field so the contract scaffold lives in
+// ONE place. Standalone — NOT wired into Queen/RunExecutionService.
+public sealed class ContractCompiler
+{
+    private const string CallerActorId = "contract-compiler";
+    private const string CompileContractTool = "compile_contract";
+
+    private const string SystemRole =
+        "You are the Contract Compiler for AQueen. You translate a natural-language "
+        + "intent into a machine-verifiable task contract draft by calling the "
+        + "compile_contract tool. Do not answer in free text. Rules:\n"
+        + "- Restate the intent as a concise, imperative goal.\n"
+        + "- Emit at least ONE success criterion, and at least one of them MUST be "
+        + "machine-checkable: a check with kind 'exitCode', 'fileUnchanged', or "
+        + "'referenceTests'. A contract whose criteria are all 'domainCheck' (or that "
+        + "has no criteria) is rejected.\n"
+        + "- Prefer an exitCode check on a test/build command (e.g. command "
+        + "'dotnet test', expected 0) as the primary machine-checkable criterion.\n"
+        + "- Every criterion needs a non-empty id and a non-empty description.\n"
+        + "- Ids must be short, stable, kebab-case identifiers (e.g. 'tests-pass').";
+
+    // Constant JSON Schema for the compile_contract tool — built once. The check
+    // object documents the discriminated 'kind' union; the machine-checkable kinds
+    // (exitCode / fileUnchanged / referenceTests) carry their own fields. The model
+    // emits one shape per criterion and System.Text.Json materializes the matching
+    // CheckSpec from the 'kind' discriminator.
+    private static readonly JsonElement CompileToolSchema = JsonDocument.Parse(
+        """
+        {
+          "type": "object",
+          "required": ["goal", "successCriteria"],
+          "properties": {
+            "goal": {
+              "type": "string",
+              "description": "The intent restated as a concise imperative goal."
+            },
+            "successCriteria": {
+              "type": "array",
+              "minItems": 1,
+              "description": "Machine-verifiable acceptance criteria. At least one check.kind must be exitCode, fileUnchanged, or referenceTests.",
+              "items": {
+                "type": "object",
+                "required": ["id", "description", "check"],
+                "properties": {
+                  "id": { "type": "string", "description": "Short kebab-case identifier, non-empty." },
+                  "description": { "type": "string", "description": "Human-readable description, non-empty." },
+                  "check": {
+                    "type": "object",
+                    "required": ["kind"],
+                    "description": "Discriminated on 'kind'. Use a machine-checkable kind for at least one criterion.",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": ["exitCode", "fileUnchanged", "referenceTests", "domainCheck"]
+                      },
+                      "command": { "type": "string", "description": "exitCode: the command to run, e.g. 'dotnet test'." },
+                      "expected": { "type": "integer", "description": "exitCode/referenceTests: the expected exit code, e.g. 0." },
+                      "glob": { "type": "string", "description": "fileUnchanged: glob of files that must stay unmodified, e.g. 'tests/**'." },
+                      "source": { "type": "string", "description": "referenceTests: path OUTSIDE the working dir holding the hidden test suite." }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        """).RootElement;
+
+    private static readonly JsonSerializerOptions DraftJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    private readonly IModelGateway _gateway;
+    private readonly Planner _planner;
+    private readonly int _maxAttempts;
+
+    public ContractCompiler(IModelGateway gateway, Planner planner, IOptions<ContractCompilerOptions> options)
+    {
+        ArgumentNullException.ThrowIfNull(gateway);
+        ArgumentNullException.ThrowIfNull(planner);
+        ArgumentNullException.ThrowIfNull(options);
+        _gateway = gateway;
+        _planner = planner;
+        _maxAttempts = Math.Max(1, options.Value.MaxAttempts);
+    }
+
+    public async Task<ExecutionContract> CompileAsync(
+        string intent,
+        string workingDir,
+        Ulid runId,
+        DomainContext domain,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(intent);
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
+
+        IReadOnlyList<string> lastViolations = [];
+
+        for (var attempt = 1; attempt <= _maxAttempts; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var request = BuildRequest(intent, runId, lastViolations);
+            var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
+
+            var (draft, parseViolation) = TryParseDraft(response);
+            if (draft is null)
+            {
+                lastViolations = [parseViolation!];
+                continue;
+            }
+
+            var contract = _planner.BuildContract(draft.Goal, workingDir, runId, domain, draft.SuccessCriteria);
+
+            var violations = CollectViolations(draft, contract);
+            if (violations.Count == 0)
+            {
+                return contract;
+            }
+
+            lastViolations = violations;
+        }
+
+        throw new ContractCompilationException(intent, _maxAttempts, lastViolations);
+    }
+
+    private static ModelRequest BuildRequest(string intent, Ulid runId, IReadOnlyList<string> priorViolations)
+    {
+        var tools = new[]
+        {
+            new ToolDefinition(
+                Name: CompileContractTool,
+                Description: "Emit the task contract draft: a goal plus one or more machine-verifiable success criteria. At least one criterion's check.kind must be exitCode, fileUnchanged, or referenceTests.",
+                InputSchema: CompileToolSchema,
+                CacheControl: null),
+        };
+
+        return new ModelRequest(
+            RunId: runId,
+            ContractId: Ulid.Empty,
+            TaskId: Ulid.Empty,
+            StepNumber: 0,
+            CallerActorId: CallerActorId,
+            ModelProfileRef: "claude-sonnet-4-6",
+            SystemPrompt: [new SystemPromptPart(SystemRole, null)],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildUserPrompt(intent, priorViolations))])],
+            Tools: tools,
+            MaxOutputTokens: 4096,
+            Temperature: 0m,
+            StopSequences: [],
+            CacheStrategy: CacheStrategy.None,
+            ToolChoice: ToolChoice.Required);
+    }
+
+    private static string BuildUserPrompt(string intent, IReadOnlyList<string> priorViolations)
+    {
+        var sb = new StringBuilder();
+        sb.Append("Intent:\n").Append(intent).Append('\n');
+
+        if (priorViolations.Count > 0)
+        {
+            sb.Append("\nYour previous draft was REJECTED for the following reason(s). ")
+              .Append("Correct ALL of them in this attempt:\n");
+            foreach (var v in priorViolations)
+            {
+                sb.Append("  - ").Append(v).Append('\n');
+            }
+        }
+
+        sb.Append("\nCall compile_contract with the goal and success criteria.");
+        return sb.ToString();
+    }
+
+    // Pulls the compile_contract ToolUseBlock and deserializes its Input into a
+    // ContractDraft. A missing tool block or a deserialization failure is a recorded
+    // invalid attempt (regenerate), never an unhandled crash.
+    private static (ContractDraft? Draft, string? Violation) TryParseDraft(ModelResponse response)
+    {
+        var toolUse = response.Content
+            .OfType<ToolUseBlock>()
+            .FirstOrDefault(t => string.Equals(t.Name, CompileContractTool, StringComparison.Ordinal));
+
+        if (toolUse is null)
+        {
+            return (null, "model did not call the compile_contract tool");
+        }
+
+        try
+        {
+            var draft = toolUse.Input.Deserialize<ContractDraft>(DraftJsonOptions);
+            if (draft is null)
+            {
+                return (null, "compile_contract input deserialized to null");
+            }
+            if (draft.SuccessCriteria is null)
+            {
+                return (null, "compile_contract draft has no successCriteria array");
+            }
+            return (draft, null);
+        }
+        catch (JsonException ex)
+        {
+            return (null, "compile_contract input was not valid ContractDraft JSON: " + ex.Message);
+        }
+        catch (NotSupportedException ex)
+        {
+            // System.Text.Json throws NotSupportedException on an unknown polymorphic
+            // 'kind' discriminator — treat it as an invalid draft, not a crash.
+            return (null, "compile_contract draft carried an unrecognized check kind: " + ex.Message);
+        }
+    }
+
+    // Compiler-level acceptance is STRICTER than the runtime ContractValidator:
+    //   1. >= 1 success criterion (the runtime validator allows zero);
+    //   2. every criterion has a non-empty id and description;
+    //   3. ContractValidator.Validate returns empty (machine-checkable rule etc.).
+    private static IReadOnlyList<string> CollectViolations(ContractDraft draft, ExecutionContract contract)
+    {
+        var violations = new List<string>();
+
+        if (draft.SuccessCriteria.Count == 0)
+        {
+            violations.Add("successCriteria: at least one success criterion is required");
+        }
+
+        for (var i = 0; i < draft.SuccessCriteria.Count; i++)
+        {
+            var crit = draft.SuccessCriteria[i];
+            if (string.IsNullOrWhiteSpace(crit.Id))
+            {
+                violations.Add($"successCriteria[{i}]: id is empty or whitespace");
+            }
+            if (crit.Check is null)
+            {
+                var checkLocator = string.IsNullOrWhiteSpace(crit.Id) ? i.ToString() : crit.Id;
+                violations.Add($"successCriteria[{checkLocator}]: check is missing");
+            }
+            if (string.IsNullOrWhiteSpace(crit.Description))
+            {
+                var locator = string.IsNullOrWhiteSpace(crit.Id) ? i.ToString() : crit.Id;
+                violations.Add($"successCriteria[{locator}]: description is empty or whitespace");
+            }
+        }
+
+        violations.AddRange(ContractValidator.Validate(contract));
+
+        return violations;
+    }
+}
