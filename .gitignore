@@ -64,6 +64,8 @@ tests/Fixtures/.aqueen-runs/
 ## Aggregator output (aggregate.md) when generated. These are operator
 ## artifacts, never part of the source tree.
 tools/bench/results/
+## Critic gold-set validation reports (AB#551) — per-run operator artifacts.
+results/
 
 ## Scratch JSON used to pass HEREDOC-style payloads to `gh pr create` /
 ## `gh api repos/.../merges`. Agents create these ad-hoc, then delete

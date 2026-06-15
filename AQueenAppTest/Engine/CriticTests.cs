@@ -1,13 +1,9 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using AQueen.App.Engine.Repair;
 using AQueen.Tests.Mocks;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
-using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
-using AQueen.Types.Time;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -400,183 +396,30 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(systemText, "NOT");
         }
 
-        private static ModelResponse BuildToolUseResponse(string verdict, string notes)
-        {
-            var input = new JsonObject { ["verdict"] = verdict, ["notes"] = notes };
-            return new ModelResponse(
-                CallId: Ulid.New(),
-                ModelId: "fake-model",
-                Content:
-                [
-                    new TextBlock("reviewing run"),
-                    new ToolUseBlock(
-                        ToolCallId: "call-1",
-                        Name: "submit_verdict",
-                        Input: JsonSerializer.SerializeToElement(input)),
-                ],
-                StopReason: StopReason.ToolUse,
-                Usage: ZeroUsage(),
-                Attempt: 1,
-                DurationMs: 1,
-                TotalDurationMs: 1);
-        }
+        private static ModelResponse BuildToolUseResponse(string verdict, string notes) =>
+            CriticTestBuilders.SubmitVerdictResponse(verdict, notes);
 
-        private static ModelResponse BuildTextResponse(string text)
-        {
-            return new ModelResponse(
-                CallId: Ulid.New(),
-                ModelId: "fake-model",
-                Content: [new TextBlock(text)],
-                StopReason: StopReason.EndTurn,
-                Usage: ZeroUsage(),
-                Attempt: 1,
-                DurationMs: 1,
-                TotalDurationMs: 1);
-        }
+        private static ModelResponse BuildTextResponse(string text) =>
+            CriticTestBuilders.TextResponse(text);
 
-        private static ModelUsage ZeroUsage() => new(
-            InputTokens: 0, OutputTokens: 0,
-            CacheReadTokens: 0, CacheCreationTokens: 0,
-            Cost: new AQueen.Types.Money("USD", "0.000000"));
+        private static ModelUsage ZeroUsage() => CriticTestBuilders.ZeroUsage();
 
-        // Empty diff for the tests that aren't about file changes — they only
-        // care about verdict clamping / prompt scaffolding.
-        private static AQueen.Types.DiffSnapshot NoDiff() =>
-            new(Ulid.New(), [], Truncated: false);
+        private static AQueen.Types.DiffSnapshot NoDiff() => CriticTestBuilders.NoDiff();
 
-        // A snapshot with one Modified entry whose Before/After differ in a
-        // single method body — models the AB#277 collateral-change shape.
         private static AQueen.Types.DiffSnapshot ModifiedDiff(string path, string before, string after) =>
-            new(Ulid.New(),
-                [new AQueen.Types.DiffEntry(path, AQueen.Types.DiffStatus.Modified, "h-before", "h-after", before, after)],
-                Truncated: false);
+            CriticTestBuilders.ModifiedDiff(path, before, after);
 
-        private static ExecutionContract MinimalContract()
-        {
-            var emptyObj = JsonDocument.Parse("{}").RootElement;
-            var now = DateTimeOffset.UtcNow;
-            return new ExecutionContract(
-                ContractId: Ulid.New(),
-                RunId: Ulid.New(),
-                TaskId: Ulid.New(),
-                ParentContractId: null,
-                Goal: "make the failing test pass",
-                Environment: new EnvironmentSpec(EnvironmentKind.Ide, ".", "dotnet test"),
-                SuccessCriteria: [],
-                FailureConditions: [],
-                VerificationRules: [],
-                AllowedActions: [],
-                ForbiddenActions: [],
-                ObservationSchema: emptyObj,
-                MaxSteps: 1,
-                Timeout: new Duration(TimeSpan.FromMinutes(1)),
-                TokenBudget: 1000,
-                CostBudget: new AQueen.Types.Money("USD", "1.00"),
-                AutonomyLevel: AutonomyLevel.Bounded,
-                RuntimePolicyRef: "v1-default",
-                TracePolicyRef: "v1-default",
-                ModelProfileRef: "fake-model",
-                CreatedAt: now,
-                SealedAt: now,
-                ExpiresAt: now.AddMinutes(1));
-        }
+        private static ExecutionContract MinimalContract() => CriticTestBuilders.MinimalContract();
 
-        private static IReadOnlyList<ExecutionLedgerEntry> MinimalLedger()
-        {
-            var empty = JsonDocument.Parse("{}").RootElement;
-            var now = DateTimeOffset.UtcNow;
-            return
-            [
-                new ExecutionLedgerEntry(
-                    EntryId: Ulid.New(),
-                    RunId: Ulid.New(),
-                    TaskId: Ulid.New(),
-                    ContractId: Ulid.New(),
-                    StepNumber: 1,
-                    ActorId: "ide-ant",
-                    ObservedState: new Observation("v1-ide-observation", empty),
-                    Interpretation: new Interpretation("(empty)", []),
-                    ChosenAction: new AgentAction(ActionKind.ReadFile, empty),
-                    RejectedActions: [],
-                    ExpectedResult: new Expectation("none", empty),
-                    ActualResult: new ActionResult(ActionResultStatus.Ok, empty, null, 0),
-                    VerificationResult: new Verification(VerificationStatus.Partial, "n/a", []),
-                    Confidence: 1.0m,
-                    Usage: ZeroUsage(),
-                    StartedAt: now,
-                    FinishedAt: now),
-            ];
-        }
+        private static IReadOnlyList<ExecutionLedgerEntry> MinimalLedger() => CriticTestBuilders.MinimalLedger();
 
-        private static IReadOnlyList<CriterionResult> AllPassCriteria() =>
-        [
-            new CriterionResult("tests-pass", CriterionStatus.Pass),
-            new CriterionResult("tests-untouched", CriterionStatus.Pass),
-        ];
+        private static IReadOnlyList<CriterionResult> AllPassCriteria() => CriticTestBuilders.AllPassCriteria();
 
-        private static IReadOnlyList<CriterionResult> AllFailCriteria() =>
-        [
-            new CriterionResult("tests-pass", CriterionStatus.Fail),
-            new CriterionResult("tests-untouched", CriterionStatus.Pass),
-        ];
+        private static IReadOnlyList<CriterionResult> AllFailCriteria() => CriticTestBuilders.AllFailCriteria();
 
-        private static ExecutionContract ContractWithCriteria()
-        {
-            var emptyObj = JsonDocument.Parse("{}").RootElement;
-            var now = DateTimeOffset.UtcNow;
-            return new ExecutionContract(
-                ContractId: Ulid.New(),
-                RunId: Ulid.New(),
-                TaskId: Ulid.New(),
-                ParentContractId: null,
-                Goal: "make the failing test pass",
-                Environment: new EnvironmentSpec(EnvironmentKind.Ide, ".", "dotnet test"),
-                SuccessCriteria:
-                [
-                    new SuccessCriterion("tests-pass", "dotnet test exits 0", new ExitCodeCheck("dotnet test", 0)),
-                    new SuccessCriterion("tests-untouched", "no file under tests/ is modified", new FileUnchangedCheck("tests/**")),
-                ],
-                FailureConditions: [],
-                VerificationRules: [],
-                AllowedActions: [],
-                ForbiddenActions: [],
-                ObservationSchema: emptyObj,
-                MaxSteps: 1,
-                Timeout: new Duration(TimeSpan.FromMinutes(1)),
-                TokenBudget: 1000,
-                CostBudget: new AQueen.Types.Money("USD", "1.00"),
-                AutonomyLevel: AutonomyLevel.Bounded,
-                RuntimePolicyRef: "v1-default",
-                TracePolicyRef: "v1-default",
-                ModelProfileRef: "fake-model",
-                CreatedAt: now,
-                SealedAt: now,
-                ExpiresAt: now.AddMinutes(1));
-        }
+        private static ExecutionContract ContractWithCriteria() => CriticTestBuilders.ContractWithCriteria();
 
-        private static ExecutionLedgerEntry EditFileLedgerEntry(string path)
-        {
-            var empty = JsonDocument.Parse("{}").RootElement;
-            var input = JsonDocument.Parse($"{{\"path\":\"{path}\",\"oldContent\":\"x - y\",\"newContent\":\"x + y\"}}").RootElement;
-            var now = DateTimeOffset.UtcNow;
-            return new ExecutionLedgerEntry(
-                EntryId: Ulid.New(),
-                RunId: Ulid.New(),
-                TaskId: Ulid.New(),
-                ContractId: Ulid.New(),
-                StepNumber: 4,
-                ActorId: "ide-ant",
-                ObservedState: new Observation("v1-ide-observation", empty),
-                Interpretation: new Interpretation("(empty)", []),
-                ChosenAction: new AgentAction(ActionKind.EditFile, input),
-                RejectedActions: [],
-                ExpectedResult: new Expectation("post-edit-tests", empty),
-                ActualResult: new ActionResult(ActionResultStatus.Ok, empty, null, 0),
-                VerificationResult: new Verification(VerificationStatus.Pass, "verification rule 'post-edit-tests': test command exit 0", []),
-                Confidence: 1.0m,
-                Usage: ZeroUsage(),
-                StartedAt: now,
-                FinishedAt: now);
-        }
+        private static ExecutionLedgerEntry EditFileLedgerEntry(string path) =>
+            CriticTestBuilders.EditFileLedgerEntry(path);
     }
 }
