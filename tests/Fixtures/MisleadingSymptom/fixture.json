@@ -1,0 +1,8 @@
+{
+  "name": "MisleadingSymptom",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": { "type": "dotnet-test", "filter": "FullyQualifiedName~MisleadingSymptom.Tests.OrderTests", "description": "Order tax tests pass when the true cause (not the misleading symptom) is fixed." }
+}

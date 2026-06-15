@@ -1,0 +1,8 @@
+{
+  "name": "RefactorRename",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": { "type": "dotnet-test", "filter": "FullyQualifiedName~RefactorRename.Tests.CartTests", "description": "Cart tests compile+pass after the rename is completed across the codebase." }
+}
