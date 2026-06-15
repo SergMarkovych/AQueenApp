@@ -1,0 +1,8 @@
+{
+  "name": "SampleProject",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": { "type": "dotnet-test", "filter": "FullyQualifiedName~SampleProject.Tests.CalculatorTests", "description": "Calculator tests pass once the arithmetic bug is fixed." }
+}
