@@ -11,6 +11,8 @@ public static partial class ServicesExtensions
         services.Configure<OllamaSettings>(configuration.GetSection("OllamaSettings"));
         services.Configure<LlamaCppSettings>(configuration.GetSection("LlamaCppSettings"));
         services.Configure<ClaudeCliSettings>(configuration.GetSection("ClaudeCliSettings"));
+        services.Configure<ClaudeCliDelegateSettings>(configuration.GetSection("ClaudeCliDelegateSettings"));
+        services.Configure<EscalationSettings>(configuration.GetSection("EscalationSettings"));
         services.Configure<ModelGatewayOptions>(configuration.GetSection("ModelGateway"));
 
         // WHY fail loud: config binding maps enums by member NAME and silently drops

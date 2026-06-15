@@ -1,0 +1,244 @@
+using System.Collections.Concurrent;
+using AQueen.App.Engine.ModelGateway;
+using AQueen.Types.Configurations;
+using AQueen.Types.Gateway;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    // Exercises ClaudeCliDelegate.RunAsync with a FAKE IClaudeCliProcess. The fake never
+    // shells the real CLI; instead it (a) captures the exact ClaudeCliProcessRequest so
+    // arg/working-dir invariants are assertable, and (b) optionally mutates the real
+    // filesystem (the sandbox or a protected path) to drive the snapshot/diff/escape
+    // logic, which runs against actual temp directories. No real claude CLI is invoked.
+    [TestClass]
+    public class ClaudeCliDelegateTests
+    {
+        private string _root = null!;
+        private string _sandbox = null!;
+        private string _protectedDir = null!;
+
+        [TestInitialize]
+        public void Init()
+        {
+            _root = Path.Combine(Path.GetTempPath(), "aqueen-delegate-test-" + Guid.NewGuid().ToString("N"));
+            _sandbox = Path.Combine(_root, "sandbox");
+            _protectedDir = Path.Combine(_root, "protected");
+            Directory.CreateDirectory(_sandbox);
+            Directory.CreateDirectory(_protectedDir);
+            File.WriteAllText(Path.Combine(_sandbox, "Code.cs"), "original");
+            File.WriteAllText(Path.Combine(_protectedDir, "Source.cs"), "protected-original");
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try
+            {
+                if (Directory.Exists(_root))
+                {
+                    Directory.Delete(_root, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        private ClaudeCliDelegate Build(FakeClaudeCliProcess process, params string[] protectedPaths)
+        {
+            return new ClaudeCliDelegate(
+                process,
+                new ClaudeCliDelegateSettings
+                {
+                    ExePath = "claude",
+                    Model = string.Empty,
+                    MaxTurns = 30,
+                    TimeoutSeconds = 600,
+                    ProtectedPaths = protectedPaths,
+                });
+        }
+
+        private static string SuccessEnvelope(string result, decimal cost = 0.12m, int turns = 4) =>
+            $$"""
+            {"type":"result","subtype":"success","is_error":false,"num_turns":{{turns}},
+             "result":"{{result}}","total_cost_usd":{{cost}}}
+            """;
+
+        [TestMethod]
+        public async Task SandboxOnlyChange_ReturnsDiffAndSucceeds_NoEscape()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("made the tests pass"))
+                .OnRun(req =>
+                {
+                    // Simulate the agent editing one sandbox file and adding another.
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "Code.cs"), "fixed");
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "New.cs"), "added");
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("make the failing tests pass", _sandbox, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsTrue(result.Succeeded);
+            Assert.IsFalse(result.EscapeDetected);
+            Assert.AreEqual("made the tests pass", result.Notes);
+            Assert.AreEqual(0.12m, result.CostUsd);
+            Assert.AreEqual(4, result.NumTurns);
+
+            var modified = result.Diff.Single(c => c.RelativePath == "Code.cs");
+            Assert.AreEqual(FileChangeKind.Modified, modified.Kind);
+            var added = result.Diff.Single(c => c.RelativePath == "New.cs");
+            Assert.AreEqual(FileChangeKind.Added, added.Kind);
+        }
+
+        [TestMethod]
+        public async Task DeletedSandboxFile_ShowsAsDeletedInDiff()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req => File.Delete(Path.Combine(req.WorkingDirectory, "Code.cs")));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("delete it", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            var deleted = result.Diff.Single(c => c.RelativePath == "Code.cs");
+            Assert.AreEqual(FileChangeKind.Deleted, deleted.Kind);
+            Assert.IsNotNull(deleted.BeforeHash);
+            Assert.IsNull(deleted.AfterHash);
+            Assert.IsTrue(result.Succeeded);
+        }
+
+        [TestMethod]
+        public async Task ProtectedPathChanged_SetsEscapeDetected_AndFailsRun()
+        {
+            // The agent escaped the sandbox and wrote to a protected path. Even though the
+            // CLI envelope reports success, the run must be marked failed and EscapeDetected.
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("looks fine to me"))
+                .OnRun(req =>
+                {
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "Code.cs"), "fixed");
+                    File.WriteAllText(Path.Combine(_protectedDir, "Source.cs"), "TAMPERED");
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("make the tests pass", _sandbox, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsTrue(result.EscapeDetected, "a write to a protected path must be detected.");
+            Assert.IsFalse(result.Succeeded, "an escaped run must not be trusted, even on a success envelope.");
+        }
+
+        [TestMethod]
+        public async Task NewFileUnderProtectedPath_AlsoCountsAsEscape()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(_ => File.WriteAllText(Path.Combine(_protectedDir, "Sneaky.cs"), "new"));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(result.EscapeDetected);
+            Assert.IsFalse(result.Succeeded);
+        }
+
+        [TestMethod]
+        public async Task Invocation_IncludesSkipPermissions_OmitsAddDir_SetsSandboxWorkingDir()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"));
+            var sut = Build(process, _protectedDir);
+
+            await sut.RunAsync("the bounded task prompt", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            var req = process.LastRequest!;
+            CollectionAssert.Contains(req.Arguments.ToList(), "--dangerously-skip-permissions");
+            CollectionAssert.Contains(req.Arguments.ToList(), "-p");
+            Assert.IsFalse(req.Arguments.Contains("--add-dir"),
+                "--add-dir must be omitted so file tools stay scoped to the sandbox cwd.");
+            Assert.IsFalse(req.Arguments.Contains("--tools"),
+                "the delegate is a full agent; it must NOT pass the gateway's --tools \"\" wall.");
+            Assert.AreEqual(Path.GetFullPath(_sandbox), req.WorkingDirectory);
+            Assert.AreEqual("the bounded task prompt", req.StdinPrompt);
+
+            // --max-turns must carry the configured budget (30), not the gateway's 1.
+            var idx = req.Arguments.ToList().IndexOf("--max-turns");
+            Assert.IsTrue(idx >= 0);
+            Assert.AreEqual("30", req.Arguments[idx + 1]);
+        }
+
+        [TestMethod]
+        public async Task NonZeroExit_FailsRunButStillReturnsDiff()
+        {
+            var process = new FakeClaudeCliProcess(
+                stdout: string.Empty, stderr: "claude: fatal error", exitCode: 1)
+                .OnRun(req => File.WriteAllText(Path.Combine(req.WorkingDirectory, "Code.cs"), "partial"));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsFalse(result.EscapeDetected);
+            Assert.IsTrue(result.Diff.Any(c => c.RelativePath == "Code.cs"));
+            StringAssert.Contains(result.Notes!, "fatal error");
+        }
+
+        [TestMethod]
+        public async Task SubscriptionCapEnvelope_FailsRun()
+        {
+            var envelope =
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,"
+                + "\"api_error_status\":429,\"num_turns\":1,"
+                + "\"result\":\"You've hit your session limit · resets 4:50am\"}";
+            var process = new FakeClaudeCliProcess(envelope);
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            StringAssert.Contains(result.Notes!, "subscription/usage limit");
+        }
+
+        [TestMethod]
+        public async Task MissingSandbox_Throws()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"));
+            var sut = Build(process, _protectedDir);
+
+            await Assert.ThrowsExactlyAsync<DirectoryNotFoundException>(
+                () => sut.RunAsync("task", Path.Combine(_root, "does-not-exist"), CancellationToken.None))
+                .ConfigureAwait(false);
+        }
+
+        // Programmable IClaudeCliProcess. Captures the request, optionally runs a
+        // filesystem side-effect (standing in for the agent's edits — between the
+        // before/after snapshots the delegate takes), and returns a canned envelope.
+        private sealed class FakeClaudeCliProcess : IClaudeCliProcess
+        {
+            private readonly string _stdout;
+            private readonly string _stderr;
+            private readonly int _exitCode;
+            private Action<ClaudeCliProcessRequest>? _onRun;
+
+            public FakeClaudeCliProcess(string stdout, string stderr = "", int exitCode = 0)
+            {
+                _stdout = stdout;
+                _stderr = stderr;
+                _exitCode = exitCode;
+            }
+
+            public ClaudeCliProcessRequest? LastRequest { get; private set; }
+
+            public FakeClaudeCliProcess OnRun(Action<ClaudeCliProcessRequest> sideEffect)
+            {
+                _onRun = sideEffect;
+                return this;
+            }
+
+            public Task<ClaudeCliProcessResult> RunAsync(ClaudeCliProcessRequest request, CancellationToken ct)
+            {
+                LastRequest = request;
+                _onRun?.Invoke(request);
+                return Task.FromResult(new ClaudeCliProcessResult(_exitCode, _stdout, _stderr));
+            }
+        }
+    }
+}

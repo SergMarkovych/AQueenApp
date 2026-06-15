@@ -58,6 +58,19 @@ public sealed class Queen
 
         // Deliberation: produce and seal the contract.
         var contract = _planner.Plan(goal, workingDir, runId, domain);
+
+        // validate_before_execute gate (AB#530): a sealed-but-invalid contract
+        // must never run. Fires BEFORE the contract is persisted and BEFORE the
+        // Ant, so an unverifiable contract leaves no run tree and does no work.
+        // The throw propagates to RunExecutionService's catch -> runIndex.Fail,
+        // which records the run Failed with the concrete violations. No local
+        // try/catch here by design — the propagation IS the failure path.
+        var violations = ContractValidator.Validate(contract);
+        if (violations.Count > 0)
+        {
+            throw new ContractValidationException(violations);
+        }
+
         await _runStore.WriteContractAsync(contract, ct).ConfigureAwait(false);
 
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.

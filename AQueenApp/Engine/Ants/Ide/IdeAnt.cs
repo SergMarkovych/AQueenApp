@@ -35,6 +35,14 @@ public sealed class IdeAnt : IExecutionAnt
     // a real ToolUseBlock resets it.
     private const int MaxConsecutiveNoToolUseNudges = 2;
 
+    // AB#542: a weaker model sometimes emits a tool call with an unknown/null
+    // name (qwen2.5-coder:14b did real work, then emitted a null tool name).
+    // An unknown tool used to abort the whole run via ContractViolationException.
+    // Instead, re-prompt (bounded) with the valid tool names so the model can
+    // self-correct; a valid tool call resets the streak. Only when the cap is
+    // exhausted does the run terminate as a contract violation (prior behavior).
+    private const int MaxConsecutiveInvalidToolNudges = 2;
+
     // AB#532 stall detector: if the SAME action signature (kind + canonical
     // input JSON) repeats across this many consecutive steps, the run is looping
     // uselessly — abort via Stop(StopCondition.Stuck). The real property: K
@@ -127,6 +135,23 @@ public sealed class IdeAnt : IExecutionAnt
     private readonly IRunInputAwaiter _inputAwaiter;
     private readonly TimeSpan _answerTimeout;
 
+    // AB#546 last-resort escalation. Optional: when _delegate is null or
+    // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
+    // (the pure-spine path stays byte-identical — the delegate is never called).
+    private readonly IClaudeCliDelegate? _delegate;
+    private readonly EscalationSettings _escalation;
+
+    // The wall conditions that are escalation-eligible. Resource caps, the
+    // safe-pause AwaitingInputTimedOut, ModelError, and Success are deliberately
+    // excluded: escalating on a budget/timeout cap would defeat the cap.
+    private static readonly StopCondition[] DefaultWalledConditions =
+    [
+        StopCondition.Stuck,
+        StopCondition.MaxStepsExceeded,
+        StopCondition.VerificationFailed,
+        StopCondition.ContractViolated,
+    ];
+
     // Production DI ctor: the approval gate, input awaiter + options come from the
     // container. ApprovalOptions.RequireApprovalForActionKinds is empty by default,
     // so the gate is never consulted unless configured on (zero behavior change).
@@ -137,9 +162,11 @@ public sealed class IdeAnt : IExecutionAnt
         IApprovalGate approvalGate,
         IOptions<ApprovalOptions> approvalOptions,
         IRunInputAwaiter inputAwaiter,
-        IOptions<InboxConsumerOptions> inboxOptions)
+        IOptions<InboxConsumerOptions> inboxOptions,
+        IClaudeCliDelegate? escalationDelegate = null,
+        IOptions<EscalationSettings>? escalationOptions = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
-            inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value))
+            inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value)
     {
     }
 
@@ -180,7 +207,9 @@ public sealed class IdeAnt : IExecutionAnt
         IApprovalGate approvalGate,
         ApprovalOptions approvalOptions,
         IRunInputAwaiter inputAwaiter,
-        TimeSpan answerTimeout)
+        TimeSpan answerTimeout,
+        IClaudeCliDelegate? escalationDelegate = null,
+        EscalationSettings? escalationSettings = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -196,6 +225,8 @@ public sealed class IdeAnt : IExecutionAnt
         _approvalOptions = approvalOptions ?? new ApprovalOptions();
         _inputAwaiter = inputAwaiter;
         _answerTimeout = answerTimeout > TimeSpan.Zero ? answerTimeout : DefaultAnswerTimeout;
+        _delegate = escalationDelegate;
+        _escalation = escalationSettings ?? new EscalationSettings();
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -206,10 +237,117 @@ public sealed class IdeAnt : IExecutionAnt
         return seconds > 0 ? TimeSpan.FromSeconds(seconds) : DefaultAnswerTimeout;
     }
 
+    // Thin wrapper (AB#546): run the local-model loop, then — only when configured
+    // and only when the loop WALLED — try the last-resort claude-cli escalation
+    // once. With escalation off (the default) this is a pure pass-through, so the
+    // pure-spine path is byte-identical: _delegate is never touched and the result
+    // is returned exactly as RunCoreAsync produced it.
     public async Task<AntRunResult> RunAsync(ExecutionContract contract, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
 
+        var coreResult = await RunCoreAsync(contract, ct).ConfigureAwait(false);
+
+        if (!ShouldEscalate(coreResult))
+        {
+            return coreResult;
+        }
+
+        return await TryEscalateAsync(contract, coreResult, ct).ConfigureAwait(false);
+    }
+
+    // Escalate IFF: enabled, a delegate was injected, and the loop walled on an
+    // escalation-eligible StopCondition. Resource caps / safe-pauses / success are
+    // never eligible (see DefaultWalledConditions). Evaluated without any side
+    // effect so the default-OFF path can't touch the delegate.
+    private bool ShouldEscalate(AntRunResult coreResult)
+    {
+        if (!_escalation.Enabled || _delegate is null)
+        {
+            return false;
+        }
+
+        if (coreResult.FailureHandling is not { } failure)
+        {
+            return false;
+        }
+
+        var walled = _escalation.WalledConditions is { Length: > 0 } configured
+            ? configured
+            : DefaultWalledConditions;
+        return Array.IndexOf(walled, failure.StopCondition) >= 0;
+    }
+
+    // Delegate the chore to the claude-cli full agent ONCE, then re-verify with the
+    // loop's REAL success-criteria evaluation. Returns an escalated Success only if
+    // the contract now passes; otherwise the ORIGINAL walled result, unchanged.
+    private async Task<AntRunResult> TryEscalateAsync(
+        ExecutionContract contract,
+        AntRunResult walledResult,
+        CancellationToken ct)
+    {
+        var workingDir = contract.Environment.WorkingDir;
+
+        var delegateResult = await _delegate!
+            .RunAsync(BuildEscalationPrompt(contract), workingDir, ct)
+            .ConfigureAwait(false);
+
+        // A failed or escaped delegation is not trusted — return the walled result.
+        if (!delegateResult.Succeeded || delegateResult.EscapeDetected)
+        {
+            return walledResult;
+        }
+
+        // Re-verify with the SAME machinery the loop uses: re-run the contract's
+        // test command for a fresh exit code, then evaluate the contract's success
+        // criteria against the run-start baseline. No weaker "exit 0" shortcut —
+        // AllPass is the same gate a converged loop step passes through.
+        var verify = await ProcessRunner
+            .RunAsync(contract.Environment.TestCommand, workingDir, ct)
+            .ConfigureAwait(false);
+        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
+        // Re-verify the tests-untouched criterion against the ORIGINAL run-start
+        // baseline (journaled at step 0 by RunCoreAsync), NOT a fresh post-delegate
+        // capture: a delegate that edited a test to force a pass would otherwise be
+        // baselined against its own tampering and the cheat would go undetected.
+        var escalationJournal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
+        var (baselineHashes, _) = await escalationJournal
+            .RunActivityAsync(0, "baseline",
+                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
+                    FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
+                ct)
+            .ConfigureAwait(false);
+        var testBaseline = FileBaseline.FromHashes(baselineHashes);
+        var criteria = EvaluateCriteria(contract, verify.ExitCode, testBaseline, workingDir);
+
+        if (!AllPass(criteria))
+        {
+            return walledResult;
+        }
+
+        return walledResult with
+        {
+            Result = OutcomeResult.Success,
+            SuccessCriteria = criteria,
+            FailureHandling = null,
+            Escalated = true,
+        };
+    }
+
+    // The chore handed to the full agent: the contract goal plus a tight directive
+    // to make the test command pass by editing source only. The delegate is
+    // sandbox-contained (cwd + no --add-dir + protected-path backstop), so the
+    // prompt does not re-state path bounds — containment is enforced, not asked.
+    private static string BuildEscalationPrompt(ExecutionContract contract)
+        => "A local coding agent attempted this task and could not complete it. "
+            + "Take over and finish it.\n\n"
+            + "Goal: " + contract.Goal + "\n\n"
+            + "Make the project's test command pass: " + contract.Environment.TestCommand + "\n"
+            + "Edit only source files needed to make the failing test pass. Do not modify the tests. "
+            + "When you are done, run the test command and confirm it passes.";
+
+    private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, CancellationToken ct)
+    {
         var workingDir = contract.Environment.WorkingDir;
         var runStart = _clock.GetUtcNow();
         var ledger = new List<ExecutionLedgerEntry>();
@@ -257,6 +395,7 @@ public sealed class IdeAnt : IExecutionAnt
         ]));
 
         var consecutiveNoToolUseNudges = 0;
+        var consecutiveInvalidToolNudges = 0;
 
         // AB#532 stall detector state. Rebuilt identically on resume because the
         // signatures are derived from the (replayed) per-step ChosenAction.
@@ -377,7 +516,44 @@ public sealed class IdeAnt : IExecutionAnt
             // A real tool call was produced — reset the no-tool-use nudge counter.
             consecutiveNoToolUseNudges = 0;
 
-            var action = new AgentAction(FromWireName(toolUse.Name), toolUse.Input);
+            // AB#542: the tool name is unknown/null. Rather than abort the whole
+            // run, mirror the no-tool-use path: record the bad call as a non-fatal
+            // step error, re-prompt with the valid tool names so the model can
+            // self-correct, and bound the retries. Only when the cap is exhausted
+            // does the run terminate as a contract violation (prior behavior).
+            if (!TryFromWireName(toolUse.Name, out var actionKind))
+            {
+                var invalidToolName = string.IsNullOrEmpty(toolUse.Name) ? "(null)" : toolUse.Name;
+                var invalidAction = new AgentAction(default, toolUse.Input);
+                var invalidEntry = BuildLedgerEntry(
+                    contract, step, observation, interpretationText, invalidAction,
+                    new ActionResult(ActionResultStatus.Error, EmptyJson(),
+                        $"model requested unknown tool '{invalidToolName}'.", 0),
+                    new Verification(VerificationStatus.Fail, "contract violation: unknown-tool", []),
+                    response.Usage, stepStart);
+                ledger.Add(invalidEntry);
+                await _runStore.AppendLedgerEntryAsync(invalidEntry, ct).ConfigureAwait(false);
+
+                if (consecutiveInvalidToolNudges < MaxConsecutiveInvalidToolNudges)
+                {
+                    consecutiveInvalidToolNudges++;
+                    messages.Add(new Message(MessageRole.User,
+                    [
+                        new TextBlock(
+                            $"Your previous reply requested an unknown tool '{invalidToolName}'. "
+                            + "You MUST call one of the available tools by its exact name: "
+                            + ValidWireNames() + ". Respond with a valid tool call."),
+                    ]));
+                    continue;
+                }
+
+                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+            }
+
+            // A valid tool call was produced — reset the invalid-tool nudge counter.
+            consecutiveInvalidToolNudges = 0;
+
+            var action = new AgentAction(actionKind, toolUse.Input);
 
             // AB#449: AskOwner is a control-plane action, not a sandbox/file action.
             // It never reaches the action dispatcher (which has no handler for it);
@@ -767,16 +943,24 @@ public sealed class IdeAnt : IExecutionAnt
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 
-    private static ActionKind FromWireName(string name) => name switch
+    private static bool TryFromWireName(string? name, out ActionKind kind)
     {
-        "list_files" => ActionKind.ListFiles,
-        "read_file" => ActionKind.ReadFile,
-        "edit_file" => ActionKind.EditFile,
-        "replace_in_file" => ActionKind.ReplaceInFile,
-        "run_tests" => ActionKind.RunTests,
-        "ask_owner" => ActionKind.AskOwner,
-        _ => throw new ContractViolationException("unknown-tool", $"model requested unknown tool '{name}'."),
-    };
+        switch (name)
+        {
+            case "list_files": kind = ActionKind.ListFiles; return true;
+            case "read_file": kind = ActionKind.ReadFile; return true;
+            case "edit_file": kind = ActionKind.EditFile; return true;
+            case "replace_in_file": kind = ActionKind.ReplaceInFile; return true;
+            case "run_tests": kind = ActionKind.RunTests; return true;
+            case "ask_owner": kind = ActionKind.AskOwner; return true;
+            default: kind = default; return false;
+        }
+    }
+
+    // Single source of truth for the valid wire tool names: derived from the
+    // ActionKind->WireName mapping, so adding a tool never leaves this stale.
+    private static string ValidWireNames()
+        => string.Join(", ", Enum.GetValues<ActionKind>().Select(WireName));
 
     private static string FindFileUnchangedGlob(ExecutionContract contract)
     {

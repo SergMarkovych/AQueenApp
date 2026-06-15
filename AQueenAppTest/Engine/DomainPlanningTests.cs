@@ -46,6 +46,32 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void Plan_MatchingDomain_ContractPassesValidateBeforeExecuteGate()
+        {
+            // Cross-layer invariant the AB#530 gate depends on: the Planner's
+            // domain path APPENDS DomainChecks onto the base machine-checkable
+            // criteria (never replaces them), so a domain run's sealed contract
+            // always passes ContractValidator.Validate and is never blocked
+            // before execution. Pins the implicit coupling between Planner and
+            // the validate_before_execute gate so a future domain-only Planner
+            // path fails here loudly instead of breaking runs in production.
+            var pack = new FakeDomainPack("billing",
+            [
+                new VerificationRule("invoice-balanced", ActionKind.EditFile,
+                    new DomainCheck("billing", "invoice-balanced", EmptyObj)),
+            ]);
+            var planner = new Planner(TimeProvider.System, [pack]);
+            var domain = new DomainContext("billing", EmptyObj);
+
+            var contract = planner.Plan("make it balance", WorkingDir(), Ulid.New(), domain);
+
+            var violations = ContractValidator.Validate(contract);
+            Assert.AreEqual(0, violations.Count,
+                "A domain-path Planner contract must pass the validate_before_execute gate: "
+                + string.Join("; ", violations));
+        }
+
+        [TestMethod]
         public void Plan_DomainNull_NoDomainCriteriaAndDomainUnset()
         {
             var pack = new FakeDomainPack("billing",
