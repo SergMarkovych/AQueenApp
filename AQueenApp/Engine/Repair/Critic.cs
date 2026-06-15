@@ -124,6 +124,11 @@ public sealed class Critic
         return (ClampToFloor(rawVerdict, floor), rawNotes);
     }
 
+    // Layer 1 (deterministic oracle, spec §9 / ADR-003): the mechanical floor.
+    // Computed unconditionally at the top of ReviewAsync, so it runs on 100% of
+    // reviews and is authoritative-for-correctness — it fails fast on a failed
+    // criterion or a Failure run before the LLM is ever consulted. The Layer-2
+    // rubric (ClampToFloor) can never move correctness past this boundary.
     internal static CriticVerdict ComputeFloor(OutcomeResult runResult, IReadOnlyList<CriterionResult> criteria)
     {
         if (runResult == OutcomeResult.Failure)
@@ -144,10 +149,35 @@ public sealed class Critic
         return CriticVerdict.Pass;
     }
 
-    // Clamp rules:
-    //   1. Verdicts below the floor are raised to the floor (unchanged from before).
-    //   2. When the floor is Pass, the LLM is additionally capped at Concerns — it
-    //      cannot promote to Fail. Tonight (2026-05-17) two of two successful LLM
+    // True iff at least one result corresponds to a machine-checkable
+    // criterion on the contract — i.e. a deterministic oracle (spec §9 /
+    // ADR-003) exists, so Layer 1 governs correctness and the Layer-2 rubric is
+    // skipped for correctness (only its soft Concerns survive). Machine-checkable
+    // mirrors ContractValidator: ExitCodeCheck / FileUnchangedCheck /
+    // ReferenceTestsCheck; DomainCheck and unrecognized kinds are NOT oracles.
+    internal static bool HasDeterministicOracle(
+        ExecutionContract contract, IReadOnlyList<CriterionResult> criteria)
+    {
+        foreach (var c in criteria)
+        {
+            foreach (var crit in contract.SuccessCriteria)
+            {
+                if (string.Equals(crit.Id, c.CriterionId, StringComparison.Ordinal)
+                    && crit.Check is ExitCodeCheck or FileUnchangedCheck or ReferenceTestsCheck)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Layer-2 clamp (spec §9 / ADR-003): the LLM rubric is SECONDARY. It can
+    // never set correctness past the boundary Layer 1 fixed:
+    //   1. A sub-floor verdict is raised to the floor — the rubric cannot turn a
+    //      deterministic Fail into Pass.
+    //   2. On a Pass floor the rubric is capped at Concerns — it cannot
+    //      standalone-promote to Fail. (2026-05-17) two of two successful LLM
     //      Critic runs confabulated a Fail on a Pass floor with hallucinated
     //      reasoning ("step N edited under src/ which violates the tests/-untouched
     //      rule"). Fail must come from the mechanical criteria, not LLM narration.
