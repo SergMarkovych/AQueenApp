@@ -18,6 +18,8 @@ namespace AQueen.Tests.Engine
                 ["PATH"] = "C:\\bin",
                 ["USERPROFILE"] = "C:\\Users\\x",
                 ["SYSTEMROOT"] = "C:\\Windows",
+                ["LD_LIBRARY_PATH"] = "/usr/lib",
+                ["MY_TOOL_PATH"] = "C:\\tool",
                 ["AZURE_DEVOPS_EXT_PAT"] = "pat-secret",
                 ["COMMS_API_KEY"] = "comms-secret",
                 ["ANTHROPIC_API_KEY"] = "ak-secret",
@@ -32,6 +34,8 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(env.ContainsKey("PATH"), "benign PATH must remain");
             Assert.IsTrue(env.ContainsKey("USERPROFILE"), "benign USERPROFILE must remain");
             Assert.IsTrue(env.ContainsKey("SYSTEMROOT"), "benign SYSTEMROOT must remain");
+            Assert.IsTrue(env.ContainsKey("LD_LIBRARY_PATH"), "*_PATH must NOT be stripped by the _PAT rule");
+            Assert.IsTrue(env.ContainsKey("MY_TOOL_PATH"), "*_PATH must NOT be stripped by the _PAT rule");
             Assert.IsFalse(env.ContainsKey("AZURE_DEVOPS_EXT_PAT"), "ADO PAT must be stripped");
             Assert.IsFalse(env.ContainsKey("COMMS_API_KEY"));
             Assert.IsFalse(env.ContainsKey("ANTHROPIC_API_KEY"));

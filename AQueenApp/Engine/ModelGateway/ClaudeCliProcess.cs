@@ -98,7 +98,7 @@ public sealed class ClaudeCliProcess : IClaudeCliProcess
     // credential-shaped vars does not break the CLI but denies a --dangerously-skip-
     // permissions agent the host's ADO PAT / Comms key / API keys.
     private static readonly string[] SensitiveEnvMarkers =
-        ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "_PAT", "API_KEY", "APIKEY"];
+        ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY"];
 
     internal static void ScrubSensitiveEnv(System.Collections.Specialized.StringDictionary env)
     {
@@ -107,10 +107,17 @@ public sealed class ClaudeCliProcess : IClaudeCliProcess
         foreach (string key in env.Keys)
         {
             var upper = key.ToUpperInvariant();
-            foreach (var marker in SensitiveEnvMarkers)
+            // EndsWith("_PAT"), not Contains: a substring match would also strip
+            // benign *_PATH vars (LD_LIBRARY_PATH etc.) a delegated tool may need.
+            var sensitive = upper.EndsWith("_PAT", System.StringComparison.Ordinal);
+            if (!sensitive)
             {
-                if (upper.Contains(marker)) { remove.Add(key); break; }
+                foreach (var marker in SensitiveEnvMarkers)
+                {
+                    if (upper.Contains(marker)) { sensitive = true; break; }
+                }
             }
+            if (sensitive) { remove.Add(key); }
         }
         foreach (var key in remove) { env.Remove(key); }
     }
