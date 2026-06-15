@@ -19,4 +19,8 @@ public sealed record Outcome(
     string CriticNotes,
     FailureHandling? FailureHandling,
     SemanticGrade? SemanticGrade = null,
-    string? SemanticGradeNotes = null);
+    string? SemanticGradeNotes = null,
+    // AB#547: true when the run reached success only via the claude-cli escalation
+    // delegate (AB#546). Default false. The bench/metrics segregate escalated runs so
+    // they never count toward the pure-spine pass^k baseline.
+    bool Escalated = false);

@@ -242,6 +242,7 @@ foreach ($fx in $Fixtures) {
                 totalDurationMs = if ($outcome) { $outcome.totalDurationMs } else { $null }
                 criticVerdict   = if ($outcome) { $outcome.criticVerdict } else { $null }
                 criticNotes     = if ($outcome) { $outcome.criticNotes } else { $null }
+                escalated       = if ($outcome -and $outcome.PSObject.Properties['escalated']) { [bool]$outcome.escalated } else { $false }
                 error           = if ($resp.PSObject.Properties['error']) { $resp.error } else { $null }
                 startedAt       = $cellStart.ToString('o')
                 endedAt         = $cellEnd.ToString('o')
@@ -265,6 +266,7 @@ foreach ($fx in $Fixtures) {
                 totalDurationMs = $null
                 criticVerdict   = $null
                 criticNotes     = $null
+                escalated       = $false
                 error           = $_.Exception.Message
                 startedAt       = $cellStart.ToString('o')
                 endedAt         = $cellEnd.ToString('o')
