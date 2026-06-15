@@ -1,5 +1,6 @@
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Ants;
+using AQueen.App.Engine.Baseline;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.ModelGateway;
@@ -132,5 +133,15 @@ public static partial class ServicesExtensions
         services.AddScoped<IDomainVerificationRunner, DomainVerificationRunner>();
         services.AddScoped<Healer>();
         services.AddScoped<Queen>();
+
+        // AB#554: the "A-prime" ungoverned baseline codepath, additive and separate
+        // from Queen/IdeAnt. BaselineAnt is registered as its CONCRETE type (not as
+        // IExecutionAnt) so it does NOT collide with or replace the governed
+        // IExecutionAnt -> IdeAnt registration above. Invoked explicitly by the
+        // benchmark/test, never on the default run path. HTTP routing is a deferred
+        // follow-up (shares the seam with AB#527).
+        services.AddScoped<BaselineContractBuilder>();
+        services.AddScoped<BaselineAnt>();
+        services.AddScoped<BaselineRunner>();
     }
 }
