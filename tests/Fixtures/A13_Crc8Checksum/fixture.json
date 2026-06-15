@@ -1,0 +1,12 @@
+{
+  "name": "A13_Crc8Checksum",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A13_Crc8Checksum.Tests.ChecksumCalculatorTests.ComputesCrc8CheckValueForStandardVector",
+    "description": "The CRC-8 (poly 0x07, init 0x00) of the standard vector '123456789' is 0xF4 only when BOTH the bit-mixing step (Crc8.Update shifts on the high-bit branch but omits the '^ Polynomial' feedback, making both branches identical) and the register seed (ChecksumCalculator.InitialValue is 0xFF instead of the spec's 0x00) are corrected; fixing either source file alone leaves the test red."
+  }
+}

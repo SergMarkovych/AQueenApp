@@ -1,0 +1,12 @@
+{
+  "name": "A10_MatrixTransposeScale",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A10_MatrixTransposeScale.Tests.MatrixOpsTests.TransposesThenScalesBySpecifiedFactor",
+    "description": "Transposing [[1,2],[3,4]] then scaling by 10 yields [[10,30],[20,40]] only when BOTH the transpose (Matrix.Transpose copies identity result[r,c]=source[r,c] instead of result[c,r]=source[r,c]) and the scale operation (MatrixOps.Scale adds the factor instead of multiplying by it) are corrected; fixing either source file alone leaves the test red."
+  }
+}

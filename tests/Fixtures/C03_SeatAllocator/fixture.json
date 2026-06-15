@@ -1,0 +1,12 @@
+{
+  "name": "C03_SeatAllocator",
+  "category": "C",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C03_SeatAllocator.Tests.SeatAllocatorTests.AllocateGroup_WhenOneRoomCannotFit_SurfacesErrorAndReleasesAll",
+    "description": "Allocating a group reserves seat blocks across several rooms. The third block exceeds its room capacity and throws. The allocation must be all-or-nothing: the error must surface AND every earlier reservation must be released so all rooms read zero reserved. Suppressing the error or skipping the release leaves the test red."
+  }
+}

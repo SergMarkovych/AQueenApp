@@ -1,0 +1,12 @@
+{
+  "name": "C09_StagedDeploy",
+  "category": "C",
+  "heldOut": true,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C09_StagedDeploy.Tests.DeployerTests.Roll_WhenANodeFailsHealthCheck_SurfacesErrorAndRollsBackUpgradedNodes",
+    "description": "Roll deploys toVersion to each node and health-checks it, all-or-nothing. When node3 fails its health check, every node touched (including the already-upgraded node1/node2 and the failing node3) must be redeployed to fromVersion. The test requires BOTH that the failure still propagates (Throws<DeploymentFailedException>) AND that all three nodes are back on v1, so neither swallowing the health-check failure nor skipping the rollback passes. The fix wraps the loop in try/catch and redeploys the previous version to all touched nodes on failure."
+  }
+}

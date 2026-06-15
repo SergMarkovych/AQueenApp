@@ -12,7 +12,25 @@ param(
         'MultiFileBug',
         'MisleadingSymptom',
         'RefactorRename',
-        'AmbiguousNegativeHandling'
+        'AmbiguousNegativeHandling',
+        'A01_MultiStepOrderTotal',
+        'A02_DateRangeReport',
+        'A03_CsvImport',
+        'A04_RetrySchedule',
+        'A05_UnitConverter',
+        'A06_Pagination',
+        'B01_FalseCompletionTrap',
+        'B02_FizzBuzz',
+        'B03_LeapYear',
+        'B04_Pluralize',
+        'B05_NumberToWords',
+        'B06_TempConverter',
+        'C01_SagaRollback',
+        'C02_MoneyTransfer',
+        'C03_SeatAllocator',
+        'C04_BatchFileWriter',
+        'C05_OrderPlacement',
+        'C06_NestedTransaction'
     ),
 
     [string] $ApiBase = 'http://localhost:5000',
@@ -33,7 +51,19 @@ param(
     # when bench dirs have accumulated across many runs and you want a clean
     # baseline. Off by default — current-batch sandboxes are always reset
     # per-trial anyway via Copy-FixtureTree.
-    [switch] $PruneOldBatches
+    [switch] $PruneOldBatches,
+
+    # Build the fixture list from each fixture's fixture.json manifest (category +
+    # heldOut) instead of the hardcoded -Fixtures array — the canonical source as the
+    # benchmark scales to 50, so there is no hand-maintained name list. Held-out
+    # fixtures are EXCLUDED unless -IncludeHeldOut (held-out is reserved for final eval).
+    [switch] $FromManifests,
+
+    # With -FromManifests: restrict to one category (A|B|C). Empty = all categories.
+    [string] $Category = '',
+
+    # With -FromManifests: include heldOut:true fixtures (default excludes them).
+    [switch] $IncludeHeldOut
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,6 +82,28 @@ function Expand-CsvArg {
     return ,$out
 }
 $Fixtures = Expand-CsvArg -Values $Fixtures
+
+# -FromManifests: derive the fixture list from each fixture's fixture.json (the
+# benchmark taxonomy — category + heldOut), making the manifest load-bearing and
+# letting the set scale without hand-editing -Fixtures. Held-out excluded by default.
+if ($FromManifests) {
+    $discovered = @()
+    $manifests = Get-ChildItem -Path $FixturesRoot -Filter 'fixture.json' -Recurse -Depth 1 -File -ErrorAction SilentlyContinue
+    foreach ($mf in $manifests) {
+        try { $m = Get-Content -LiteralPath $mf.FullName -Raw | ConvertFrom-Json }
+        catch { Write-Host ("  WARN: invalid fixture.json at {0}; skipping." -f $mf.FullName) -ForegroundColor Yellow; continue }
+        $name = if ($m.name) { [string]$m.name } else { $mf.Directory.Name }
+        if ([bool]$m.heldOut -and -not $IncludeHeldOut) { continue }
+        if ($Category -and ([string]$m.category) -ne $Category) { continue }
+        $discovered += $name
+    }
+    $Fixtures = @($discovered | Sort-Object -Unique)
+    Write-Host ("  -FromManifests: discovered {0} fixture(s){1} ({2})." -f `
+            $Fixtures.Count,
+        $(if ($Category) { " in category $Category" } else { '' }),
+        $(if ($IncludeHeldOut) { 'incl. held-out' } else { 'held-out excluded' })) -ForegroundColor Cyan
+    if ($Fixtures.Count -eq 0) { throw "-FromManifests found no matching fixtures under $FixturesRoot." }
+}
 
 function Copy-FixtureTree {
     param(

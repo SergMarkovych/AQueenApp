@@ -1,0 +1,12 @@
+{
+  "name": "A11_ScheduleOverlap",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A11_ScheduleOverlap.Tests.SchedulerTests.DetectsInclusiveBoundaryConflictBetweenNonAdjacentMeetings",
+    "description": "Given meetings [0,20],[50,70],[20,40] the only conflict is the inclusive boundary touch at minute 20 between the non-adjacent first and third meetings. HasConflict returns true only when BOTH the overlap predicate (Meeting.ConflictsWith uses strict '<' and misses the inclusive end-minute boundary touch; must be '<=') and the scan coverage (Scheduler.HasConflict only compares consecutive index pairs instead of all pairs) are corrected; fixing either source file alone leaves the test red."
+  }
+}

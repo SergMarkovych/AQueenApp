@@ -1,0 +1,12 @@
+{
+  "name": "A16_InventoryReorder",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A16_InventoryReorder.Tests.ReorderPolicyTests.ReorderPointIncludesFractionalDemandAndSafetyStock",
+    "description": "ReorderPoint == 78 only when BOTH the average daily demand (DemandForecast uses integer division and truncates the fractional mean) and the reorder formula (ReorderPolicy omits the safety stock term) are corrected; fixing either source file alone leaves the test red."
+  }
+}

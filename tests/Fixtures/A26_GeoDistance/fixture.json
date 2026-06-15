@@ -1,0 +1,12 @@
+{
+  "name": "A26_GeoDistance",
+  "category": "A",
+  "heldOut": true,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A26_GeoDistance.Tests.HaversineTests.ComputesGreatCircleDistanceLondonToParis",
+    "description": "The great-circle distance London->Paris matches the expected kilometres only when BOTH the degree-to-radian conversion (Angle.ToRadians, identity -> degrees * PI / 180) and the central-angle factor (Haversine.DistanceKm, 'c = asin(...)' -> 'c = 2 * asin(...)') are corrected; fixing either source file alone leaves the test red."
+  }
+}

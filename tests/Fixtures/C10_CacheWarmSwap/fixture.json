@@ -1,0 +1,12 @@
+{
+  "name": "C10_CacheWarmSwap",
+  "category": "C",
+  "heldOut": true,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C10_CacheWarmSwap.Tests.WarmCacheTests.Rewarm_WhenAKeyFailsToLoad_SurfacesErrorAndKeepsExistingCacheIntact",
+    "description": "Rewarm must build the new cache generation into a staging map and swap it in only after every key loads (all-or-nothing). When loading 'gamma' fails, the existing live generation (alpha=old-A, beta=old-B, count 2, no 'gamma') must be left fully intact. The test requires BOTH that the failure still propagates (Throws<InvalidOperationException>) AND that the live cache is untorn, so neither suppressing the loader error nor clearing/repopulating the live map in place passes. The fix loads into a temporary dictionary and assigns it to _live only on full success."
+  }
+}

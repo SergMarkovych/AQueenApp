@@ -1,0 +1,12 @@
+{
+  "name": "C08_JournalPosting",
+  "category": "C",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C08_JournalPosting.Tests.JournalPosterTests.PostJournal_WhenALaterLineHitsClosedAccount_SurfacesErrorAndReversesPriorPostings",
+    "description": "PostJournal must post every journal line all-or-nothing. When a later line hits a closed account and Post throws, the prior lines (cash -100, revenue +90) must be reversed so balances return to opening (cash 1000, revenue 0). The test requires BOTH that the failure still propagates (Throws<InvalidOperationException>) AND that the prior postings are reversed, so neither suppressing the error nor skipping reversal passes. The fix tracks applied lines and posts compensating deltas on failure."
+  }
+}

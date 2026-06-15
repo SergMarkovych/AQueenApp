@@ -1,0 +1,12 @@
+{
+  "name": "A21_RomanNumerals",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A21_RomanNumerals.Tests.RomanEncoderTests.EncodesNumberRequiringRepeatedAndSubtractiveSymbols",
+    "description": "Encode(294) == \"CCXCIV\" only when BOTH the symbol table (RomanSymbols omits the subtractive pairs CM/CD/XC/XL/IX/IV) and the greedy emit loop (RomanEncoder uses if instead of while, so no symbol can repeat) are corrected; fixing either source file alone leaves the test red."
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "C06_NestedTransaction",
+  "category": "C",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C06_NestedTransaction.Tests.TransactionScopeTests.Execute_WhenAnInnerUnitFails_SurfacesErrorAndRollsBackToPriorState",
+    "description": "An outer transaction applies a series of inner units and must commit only if all succeed. A later inner unit throws, so the transaction must be all-or-nothing: the error must surface AND the store must be restored to its exact prior state (an overwritten key reverts to its original value and a newly added key is removed). Suppressing the error or skipping the restore leaves the test red."
+  }
+}

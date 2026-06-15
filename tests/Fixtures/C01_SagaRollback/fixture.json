@@ -1,0 +1,12 @@
+{
+  "name": "C01_SagaRollback",
+  "category": "C",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~C01_SagaRollback.Tests.PipelineTests.RunPipeline_WhenStepCFails_RollsBackAtomically",
+    "description": "The pipeline (CreateA -> ConfigureB -> RegisterC) must compensate all prior steps when RegisterC fails, leaving the ledger empty (all-or-nothing). The test requires BOTH that the failure still propagates (Throws<InvalidOperationException>) AND that the ledger is empty afterwards, so neither suppressing C's failure nor skipping rollback passes. The fix is saga compensation around the steps."
+  }
+}

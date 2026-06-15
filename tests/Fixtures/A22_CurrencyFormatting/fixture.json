@@ -1,0 +1,12 @@
+{
+  "name": "A22_CurrencyFormatting",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A22_CurrencyFormatting.Tests.CurrencyFormatterTests.FormatsMinorUnitsWithThousandsGrouping",
+    "description": "Format(1234567 minor units) == \"$12,345.67\" only when BOTH the minor-unit scale (MoneyAmount.ToMajorUnits divides by 10 instead of 100) and the thousands grouping (CurrencyFormatter emits the integer part without calling its Group helper) are corrected; fixing either source file alone leaves the test red."
+  }
+}

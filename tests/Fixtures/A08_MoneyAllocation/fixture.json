@@ -1,0 +1,12 @@
+{
+  "name": "A08_MoneyAllocation",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A08_MoneyAllocation.Tests.MoneyAllocatorTests.SplitsRemainderCentsToEarliestPartsAndPreservesTotal",
+    "description": "Allocating 100 cents across 3 parts yields [34,33,33] summing to 100 only when BOTH the leftover-cents computation (AllocationMath.Remainder returns the quotient totalCents/parts instead of the modulo totalCents%parts) and the distribution direction (MoneyAllocator subtracts 1 from the earliest parts instead of adding 1) are corrected; fixing either source file alone leaves the test red."
+  }
+}

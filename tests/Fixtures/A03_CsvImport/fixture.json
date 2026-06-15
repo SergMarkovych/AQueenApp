@@ -1,0 +1,12 @@
+{
+  "name": "A03_CsvImport",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A03_CsvImport.Tests.CsvRowTests.ParsesQuotedFieldsWithEmbeddedDelimitersAndEscapedQuotes",
+    "description": "Parsing a quoted CSV line yields [\"id\", \"Smith, John\", \"say \\\"hi\\\"\"] only when BOTH the field delimiter (CsvTokenizer, ';' -> ',') and the quote stripping/unescaping (FieldDecoder.Decode, identity -> strip outer quotes and collapse doubled quotes) are corrected; fixing either source file alone leaves the test red."
+  }
+}

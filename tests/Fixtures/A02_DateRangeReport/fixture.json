@@ -1,0 +1,12 @@
+{
+  "name": "A02_DateRangeReport",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A02_DateRangeReport.Tests.BusinessDayCalendarTests.CountsInclusiveBusinessDaysAcrossAWeekendSpan",
+    "description": "Counting business days over 2026-06-08..2026-06-15 returns 6 only when BOTH the inclusive day count (DateRange.InclusiveDays, off-by-one) and the weekend exclusion (BusinessDayCalendar.IsBusinessDay, returns true for every day) are corrected; fixing either source file alone leaves the test red."
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "A20_Percentile",
+  "category": "A",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~A20_Percentile.Tests.PercentileCalculatorTests.InterpolatesFortiethPercentileOfUnorderedSamples",
+    "description": "Percentile(40) over an unordered sample set == 29 only when BOTH the ordering (SampleSet.Sorted returns the values unsorted) and the rank index (PercentileCalculator scales by Count instead of Count-1) are corrected; fixing either source file alone leaves the test red."
+  }
+}
