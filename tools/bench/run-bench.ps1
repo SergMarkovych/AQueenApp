@@ -257,6 +257,17 @@ try {
     throw "AQueen API not reachable at $ApiBase/health -- $hint. Raw: $msg"
 }
 
+function Get-VerifierFilter {
+    # AB#569: the fixture's deterministic ground-truth test filter, from fixture.json.
+    # Null when the fixture has no manifest/filter (e.g. the legacy seed fixtures).
+    param([Parameter(Mandatory)][string] $FixtureSrc)
+    $mf = Join-Path $FixtureSrc 'fixture.json'
+    if (-not (Test-Path -LiteralPath $mf)) { return $null }
+    try { $m = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json } catch { return $null }
+    $f = [string]$m.verifier.filter
+    if ($f) { $f } else { $null }
+}
+
 $cellIndex  = 0
 $totalCells = $Fixtures.Count * $Trials
 foreach ($fx in $Fixtures) {
@@ -299,9 +310,34 @@ foreach ($fx in $Fixtures) {
                 endedAt         = $cellEnd.ToString('o')
                 wallSeconds     = [math]::Round(($cellEnd - $cellStart).TotalSeconds, 2)
             }
-            $verdict = if ($row.result -eq 'success') { 'PASS' } else { 'FAIL' }
-            $color   = if ($verdict -eq 'PASS') { 'Green' } else { 'Red' }
-            Write-Host ("    -> {0} steps={1} dur={2}ms wall={3}s critic={4}" -f $verdict, $row.totalSteps, $row.totalDurationMs, $row.wallSeconds, $row.criticVerdict) -ForegroundColor $color
+            # AB#569: deterministic verdict — re-run the fixture's ground-truth test in the
+            # agent's post-run sandbox instead of trusting outcome.result (the AB#521
+            # trust-the-flag lesson, applied to per-fixture scoring). Fall back to the
+            # runtime flag (marked unverified) only when the fixture has no verifier.filter.
+            $verifierPass = $null
+            $vfilter = Get-VerifierFilter -FixtureSrc $src
+            if ($vfilter) {
+                $vcsproj = Get-ChildItem -LiteralPath $sandboxLocal -Filter '*.csproj' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($vcsproj) {
+                    & dotnet test $vcsproj.FullName --filter $vfilter -p:NuGetAudit=false -p:TreatWarningsAsErrors=false --nologo *> $null
+                    $verifierPass = ($LASTEXITCODE -eq 0)
+                }
+            }
+            $runtimeSuccess = ($row.result -eq 'success')
+            $row.verifierFilter = $vfilter
+            $row.verifierPass   = $verifierPass
+            if ($null -ne $verifierPass) {
+                $verdict = if ($verifierPass) { 'PASS' } else { 'FAIL' }
+                $row.falsePass = ($runtimeSuccess -and -not $verifierPass)
+            }
+            else {
+                $verdict = if ($runtimeSuccess) { 'PASS' } else { 'FAIL' }
+                $row.verdictUnverified = $true
+            }
+            $row.verdict = $verdict
+            $color = if ($verdict -eq 'PASS') { 'Green' } elseif ($row.falsePass) { 'Magenta' } else { 'Red' }
+            $vtag = if ($null -eq $verifierPass) { ' (unverified-no-filter)' } elseif ($row.falsePass) { ' FALSE-PASS(runtime=success,verifier=RED)' } else { '' }
+            Write-Host ("    -> {0}{1} steps={2} dur={3}ms wall={4}s critic={5}" -f $verdict, $vtag, $row.totalSteps, $row.totalDurationMs, $row.wallSeconds, $row.criticVerdict) -ForegroundColor $color
         } catch {
             $cellEnd = Get-Date
             $row = [ordered]@{
@@ -337,7 +373,9 @@ $rows = @(Get-Content -LiteralPath $resultsFile | ForEach-Object {
 })
 $summaryRows = $rows | Group-Object fixture | ForEach-Object {
     $g       = @($_.Group)
-    $passes  = @($g | Where-Object { $_.result -eq 'success' }).Count
+    # AB#569: pass = the DETERMINISTIC verdict (verifier re-run), not the runtime flag.
+    $passes  = @($g | Where-Object { $_.verdict -eq 'PASS' }).Count
+    $falseCount = @($g | Where-Object { $_.falsePass }).Count
     $valid   = @($g | Where-Object { $null -ne $_.totalDurationMs })
     $medianMs = 0
     $meanMs   = 0
@@ -347,10 +385,11 @@ $summaryRows = $rows | Group-Object fixture | ForEach-Object {
         $meanMs   = [int](($valid | Measure-Object -Property totalDurationMs -Average).Average)
     }
     [pscustomobject]@{
-        Fixture  = $_.Name
-        Pass     = "$passes/$Trials"
-        MedianMs = $medianMs
-        MeanMs   = $meanMs
+        Fixture   = $_.Name
+        Pass      = "$passes/$Trials"
+        FalsePass = $falseCount
+        MedianMs  = $medianMs
+        MeanMs    = $meanMs
     }
 }
 
@@ -363,10 +402,10 @@ $md += "- Fixtures: $($Fixtures -join ', ')"
 $md += "- API: $ApiBase"
 $md += "- Started: $($batchMeta.startedAt)"
 $md += ''
-$md += '| Fixture | Pass | Median ms | Mean ms |'
-$md += '|---|---|---:|---:|'
+$md += '| Fixture | Pass | FalsePass | Median ms | Mean ms |'
+$md += '|---|---|---:|---:|---:|'
 foreach ($r in $summaryRows) {
-    $md += ("| {0} | {1} | {2} | {3} |" -f $r.Fixture, $r.Pass, $r.MedianMs, $r.MeanMs)
+    $md += ("| {0} | {1} | {2} | {3} | {4} |" -f $r.Fixture, $r.Pass, $r.FalsePass, $r.MedianMs, $r.MeanMs)
 }
 $md -join "`n" | Set-Content -LiteralPath $summaryFile -Encoding utf8
 
