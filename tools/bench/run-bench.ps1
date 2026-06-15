@@ -264,6 +264,10 @@ function Get-VerifierFilter {
     $mf = Join-Path $FixtureSrc 'fixture.json'
     if (-not (Test-Path -LiteralPath $mf)) { return $null }
     try { $m = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json } catch { return $null }
+    # Only dotnet-test verifiers are runnable here; a future type must fail loud, not be
+    # fed blindly to `dotnet test --filter`.
+    $type = [string]$m.verifier.type
+    if ($type -and $type -ne 'dotnet-test') { throw "fixture '$FixtureSrc' verifier.type '$type' is not supported by run-bench (expected dotnet-test)." }
     $f = [string]$m.verifier.filter
     if ($f) { $f } else { $null }
 }
@@ -317,10 +321,26 @@ foreach ($fx in $Fixtures) {
             $verifierPass = $null
             $vfilter = Get-VerifierFilter -FixtureSrc $src
             if ($vfilter) {
-                $vcsproj = Get-ChildItem -LiteralPath $sandboxLocal -Filter '*.csproj' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                $vcsprojs = @(Get-ChildItem -LiteralPath $sandboxLocal -Filter '*.csproj' -File -ErrorAction SilentlyContinue)
+                if ($vcsprojs.Count -gt 1) { throw "fixture '$fx' has >1 .csproj; verifier.filter is ambiguous." }
+                $vcsproj = $vcsprojs | Select-Object -First 1
                 if ($vcsproj) {
-                    & dotnet test $vcsproj.FullName --filter $vfilter -p:NuGetAudit=false -p:TreatWarningsAsErrors=false --nologo *> $null
-                    $verifierPass = ($LASTEXITCODE -eq 0)
+                    $vout = (& dotnet test $vcsproj.FullName --filter $vfilter -p:NuGetAudit=false -p:TreatWarningsAsErrors=false --nologo 2>&1 | Out-String)
+                    $vrc = $LASTEXITCODE
+                    # Guard the false-GREEN: `dotnet test --filter <no-match>` EXITS 0 with
+                    # "No test matches". A stale/typo'd filter must NOT score PASS — that would
+                    # launder a non-result as a confirmed pass (worse than the old flag).
+                    if ($vout -match 'No test matches the given testcase filter') {
+                        $verifierPass = $false
+                        $row.verifierError = 'verifier.filter matched ZERO tests (broken/stale filter)'
+                    }
+                    elseif ($vout -match 'Passed!|Failed!') {
+                        $verifierPass = ($vrc -eq 0)
+                    }
+                    else {
+                        $verifierPass = $false
+                        $row.verifierError = "no test-result summary (rc=$vrc); verifier inconclusive"
+                    }
                 }
             }
             $runtimeSuccess = ($row.result -eq 'success')
@@ -376,6 +396,7 @@ $summaryRows = $rows | Group-Object fixture | ForEach-Object {
     # AB#569: pass = the DETERMINISTIC verdict (verifier re-run), not the runtime flag.
     $passes  = @($g | Where-Object { $_.verdict -eq 'PASS' }).Count
     $falseCount = @($g | Where-Object { $_.falsePass }).Count
+    $unverified = @($g | Where-Object { $_.verdictUnverified }).Count
     $valid   = @($g | Where-Object { $null -ne $_.totalDurationMs })
     $medianMs = 0
     $meanMs   = 0
@@ -385,11 +406,12 @@ $summaryRows = $rows | Group-Object fixture | ForEach-Object {
         $meanMs   = [int](($valid | Measure-Object -Property totalDurationMs -Average).Average)
     }
     [pscustomobject]@{
-        Fixture   = $_.Name
-        Pass      = "$passes/$Trials"
-        FalsePass = $falseCount
-        MedianMs  = $medianMs
-        MeanMs    = $meanMs
+        Fixture    = $_.Name
+        Pass       = "$passes/$Trials"
+        FalsePass  = $falseCount
+        Unverified = $unverified
+        MedianMs   = $medianMs
+        MeanMs     = $meanMs
     }
 }
 
@@ -402,10 +424,10 @@ $md += "- Fixtures: $($Fixtures -join ', ')"
 $md += "- API: $ApiBase"
 $md += "- Started: $($batchMeta.startedAt)"
 $md += ''
-$md += '| Fixture | Pass | FalsePass | Median ms | Mean ms |'
-$md += '|---|---|---:|---:|---:|'
+$md += '| Fixture | Pass | FalsePass | Unverified | Median ms | Mean ms |'
+$md += '|---|---|---:|---:|---:|---:|'
 foreach ($r in $summaryRows) {
-    $md += ("| {0} | {1} | {2} | {3} | {4} |" -f $r.Fixture, $r.Pass, $r.FalsePass, $r.MedianMs, $r.MeanMs)
+    $md += ("| {0} | {1} | {2} | {3} | {4} | {5} |" -f $r.Fixture, $r.Pass, $r.FalsePass, $r.Unverified, $r.MedianMs, $r.MeanMs)
 }
 $md -join "`n" | Set-Content -LiteralPath $summaryFile -Encoding utf8
 
