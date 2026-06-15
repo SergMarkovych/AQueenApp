@@ -143,7 +143,8 @@ public sealed class Queen
             CriticNotes: notes,
             FailureHandling: finalFailureHandling,
             SemanticGrade: semanticGrade,
-            SemanticGradeNotes: semanticGradeNotes);
+            SemanticGradeNotes: semanticGradeNotes,
+            Escalated: antResult.Escalated);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 

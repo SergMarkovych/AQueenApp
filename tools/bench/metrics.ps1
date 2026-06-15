@@ -77,35 +77,43 @@ function Test-FalseCompletion {
 
 $configs = $rows | Select-Object -ExpandProperty config -Unique | Sort-Object
 
+# AB#547: an escalation run reached success only via the claude-cli delegate, not the
+# pure spine — it must NOT count toward the GATE-A pass^k baseline. Segregate it.
+function Test-Escalated { param($r) [bool]($r.PSObject.Properties['escalated'] -and $r.escalated) }
+
 function Get-Metrics {
     param([object[]] $CfgRows, [int] $K)
     $total = $CfgRows.Count
     $valid = @($CfgRows | Where-Object { Test-RunValid $_ })
-    $validN = $valid.Count
-    $passRuns = @($valid | Where-Object { Test-RunPass $_ }).Count
-    $fcRuns   = @($valid | Where-Object { Test-FalseCompletion $_ }).Count
+    $pure  = @($valid | Where-Object { -not (Test-Escalated $_) })
+    $escal = @($valid | Where-Object { Test-Escalated $_ })
+    $validN = $pure.Count
+    $passRuns = @($pure | Where-Object { Test-RunPass $_ }).Count
+    $fcRuns   = @($pure | Where-Object { Test-FalseCompletion $_ }).Count
 
     $fixtures = $CfgRows | Select-Object -ExpandProperty fixture -Unique
     $eligible = 0; $held = 0; $under = @()
     foreach ($fx in $fixtures) {
         $fxAll   = @($CfgRows | Where-Object { $_.fixture -eq $fx })
-        $fxValid = @($valid   | Where-Object { $_.fixture -eq $fx })
-        # pass^k needs k VALID trials; incomplete (crashed/aborted) trials don't count.
-        if ($fxValid.Count -lt $K) { $under += ("{0}({1}/{2} valid)" -f $fx, $fxValid.Count, $fxAll.Count); continue }
+        # pass^k uses PURE-SPINE valid trials only; escalated + driver-error trials don't count.
+        $fxValid = @($pure    | Where-Object { $_.fixture -eq $fx })
+        if ($fxValid.Count -lt $K) { $under += ("{0}({1}/{2} pure)" -f $fx, $fxValid.Count, $fxAll.Count); continue }
         $eligible++
         $fails = @($fxValid | Where-Object { -not (Test-RunPass $_) }).Count
         if ($fails -eq 0) { $held++ }
     }
     [pscustomobject]@{
-        Runs          = $total
-        Valid         = $validN
-        Incomplete    = $total - $validN
-        PassAt1       = if ($validN) { [math]::Round(100.0 * $passRuns / $validN, 1) } else { $null }
-        PassK         = if ($eligible) { [math]::Round(100.0 * $held / $eligible, 1) } else { $null }
-        PassKEligible = $eligible
-        PassKHeld     = $held
-        Fcr           = if ($validN) { [math]::Round(100.0 * $fcRuns / $validN, 1) } else { $null }
-        Undersampled  = $under
+        Runs            = $total
+        Valid           = $validN
+        Incomplete      = $total - $valid.Count
+        PassAt1         = if ($validN) { [math]::Round(100.0 * $passRuns / $validN, 1) } else { $null }
+        PassK           = if ($eligible) { [math]::Round(100.0 * $held / $eligible, 1) } else { $null }
+        PassKEligible   = $eligible
+        PassKHeld       = $held
+        Fcr             = if ($validN) { [math]::Round(100.0 * $fcRuns / $validN, 1) } else { $null }
+        Undersampled    = $under
+        EscalatedRuns   = $escal.Count
+        EscalatedPassed = @($escal | Where-Object { Test-RunPass $_ }).Count
     }
 }
 
@@ -119,15 +127,15 @@ $md += "# Gate metrics (pass@1 / pass^k / false-completion)"
 $md += ''
 $md += ("Generated {0} · k={1} · {2} run(s) across {3} config(s)." -f (Get-Date -Format o), $K, $rows.Count, $configs.Count)
 $md += ''
-$md += "Definitions: docs/06-metrics-contract.md. All rates are over VALID runs only (driver-errors and aborted/no-outcome runs are excluded, NOT counted as task failures — AB#543). pass^k = fraction of fixtures with >=k VALID trials that passed every valid trial. false-completion = declared success but Critic not pass."
+$md += "Definitions: docs/06-metrics-contract.md. Rates are over PURE-SPINE valid runs only — driver-errors/aborts are excluded (AB#543) and escalation runs (spine+delegate, AB#547) are segregated out so they never inflate the pass^k baseline; the escalated column reports them separately. pass^k = fraction of fixtures with >=k pure-spine valid trials that passed every trial. false-completion = declared success but Critic not pass."
 $md += ''
-$md += '| Config | runs (valid) | incomplete | pass@1 | pass^k | (held/elig) | false-completion |'
-$md += '|---|---:|---:|---:|---:|---:|---:|'
+$md += '| Config | runs (valid) | incomplete | pass@1 | pass^k | (held/elig) | false-completion | escalated (passed) |'
+$md += '|---|---:|---:|---:|---:|---:|---:|---:|'
 foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
-    $md += ("| {0} | {1} ({2}) | {3} | {4}% | {5} | {6}/{7} | {8}% |" -f `
+    $md += ("| {0} | {1} ({2}) | {3} | {4}% | {5} | {6}/{7} | {8}% | {9} ({10}) |" -f `
         $cfg, $m.Runs, $m.Valid, $m.Incomplete, $m.PassAt1, ($(if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' })), `
-        $m.PassKHeld, $m.PassKEligible, $m.Fcr)
+        $m.PassKHeld, $m.PassKEligible, $m.Fcr, $m.EscalatedRuns, $m.EscalatedPassed)
 }
 $md += ''
 $under = foreach ($cfg in $configs) { if ($metrics[$cfg].Undersampled.Count) { "- ``$cfg``: $($metrics[$cfg].Undersampled -join ', ') (fewer than k=$K VALID trials, excluded from pass^k)" } }
