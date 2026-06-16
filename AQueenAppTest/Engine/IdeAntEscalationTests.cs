@@ -176,6 +176,34 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(result.Escalated);
         }
 
+        [TestMethod]
+        public async Task EscalationEnabled_Escalates_CapturesDelegateAuditInfo()
+        {
+            // AB#570: the delegate's cost/turns/diff surface on the result for audit.
+            var contract = PassingContract(_workingDir, Ulid.New(), maxSteps: 10);
+            var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath) { Cost = 0.05m, Turns = 3 };
+            var ant = BuildAnt(new SameActionGateway(), new RunStore(_runsRoot), fakeDelegate, enabled: true);
+
+            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(result.Escalated);
+            Assert.IsNotNull(result.Escalation, "escalation audit info must be present");
+            Assert.IsTrue(result.Escalation!.DelegateSucceeded);
+            Assert.AreEqual(3, result.Escalation!.NumTurns);
+            Assert.AreEqual(0.05m, result.Escalation!.CostUsd);
+            Assert.AreEqual(0, result.Escalation!.FilesChanged);
+        }
+
+        [TestMethod]
+        public async Task EscalationDisabled_HasNoEscalationInfo()
+        {
+            var contract = PassingContract(_workingDir, Ulid.New(), maxSteps: 10);
+            var ant = BuildAnt(new SameActionGateway(), new RunStore(_runsRoot),
+                new FakeDelegate(true, true, _sourcePath), enabled: false);
+            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsNull(result.Escalation, "a pure-spine run carries no escalation info");
+        }
+
         private IdeAnt BuildAnt(IModelGateway gateway, RunStore runStore, FakeDelegate fakeDelegate, bool enabled)
         {
             var dispatcher = new ActionDispatcher(
@@ -256,6 +284,10 @@ namespace AQueen.Tests.Engine
 
             public int CallCount { get; private set; }
 
+            public decimal Cost { get; init; } = 0m;
+
+            public int Turns { get; init; } = 1;
+
             public Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, CancellationToken ct)
             {
                 CallCount++;
@@ -273,8 +305,8 @@ namespace AQueen.Tests.Engine
                     Succeeded: _succeeds,
                     Diff: [],
                     Notes: "fake",
-                    CostUsd: 0m,
-                    NumTurns: 1,
+                    CostUsd: Cost,
+                    NumTurns: Turns,
                     EscapeDetected: Escape));
             }
         }

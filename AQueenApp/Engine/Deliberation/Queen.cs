@@ -144,7 +144,8 @@ public sealed class Queen
             FailureHandling: finalFailureHandling,
             SemanticGrade: semanticGrade,
             SemanticGradeNotes: semanticGradeNotes,
-            Escalated: antResult.Escalated);
+            Escalated: antResult.Escalated,
+            Escalation: antResult.Escalation);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 

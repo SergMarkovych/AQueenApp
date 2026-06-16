@@ -23,4 +23,7 @@ public sealed record Outcome(
     // AB#547: true when the run reached success only via the claude-cli escalation
     // delegate (AB#546). Default false. The bench/metrics segregate escalated runs so
     // they never count toward the pure-spine pass^k baseline.
-    bool Escalated = false);
+    bool Escalated = false,
+    // AB#570: durable audit of the escalation delegation (cost/turns/diff). Non-null
+    // whenever escalation was attempted; null for a normal pure-spine run.
+    EscalationInfo? Escalation = null);

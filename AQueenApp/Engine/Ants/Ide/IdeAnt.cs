@@ -292,10 +292,18 @@ public sealed class IdeAnt : IExecutionAnt
             .RunAsync(BuildEscalationPrompt(contract), workingDir, ct)
             .ConfigureAwait(false);
 
+        // AB#570: durable audit of the delegation, attached to every escalation outcome.
+        var escalationInfo = new EscalationInfo(
+            DelegateSucceeded: delegateResult.Succeeded,
+            EscapeDetected: delegateResult.EscapeDetected,
+            NumTurns: delegateResult.NumTurns,
+            CostUsd: delegateResult.CostUsd,
+            FilesChanged: delegateResult.Diff.Count);
+
         // A failed or escaped delegation is not trusted — return the walled result.
         if (!delegateResult.Succeeded || delegateResult.EscapeDetected)
         {
-            return walledResult;
+            return walledResult with { Escalation = escalationInfo };
         }
 
         // Re-verify with the SAME machinery the loop uses: re-run the contract's
@@ -322,7 +330,7 @@ public sealed class IdeAnt : IExecutionAnt
 
         if (!AllPass(criteria))
         {
-            return walledResult;
+            return walledResult with { Escalation = escalationInfo };
         }
 
         return walledResult with
@@ -331,6 +339,7 @@ public sealed class IdeAnt : IExecutionAnt
             SuccessCriteria = criteria,
             FailureHandling = null,
             Escalated = true,
+            Escalation = escalationInfo,
         };
     }
 

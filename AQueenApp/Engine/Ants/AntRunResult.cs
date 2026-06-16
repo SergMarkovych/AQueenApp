@@ -1,3 +1,4 @@
+using AQueen.Types;
 using AQueen.Types.Enums;
 using AQueen.Types.Ledger;
 
@@ -18,4 +19,7 @@ public sealed record AntRunResult(
     // AB#546: true when this Success was produced by the last-resort claude-cli
     // escalation re-verifying after the local model walled. Default false keeps the
     // pure-spine path's results byte-identical. Full audit/metrics is AB#547.
-    bool Escalated = false);
+    bool Escalated = false,
+    // AB#570: durable audit of the delegation (cost/turns/diff); set by TryEscalateAsync
+    // whenever escalation was attempted, null otherwise.
+    EscalationInfo? Escalation = null);
