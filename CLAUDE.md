@@ -22,11 +22,7 @@ Project-specific instructions live next to this file. Add your conventions, arch
 
 ## Working in a git worktree
 
-The engine references `CommsHelper` via a layout-relative path (`AQueenApp/AQueenApp.csproj`: `..\..\Comms\CommsHelper\CommsHelper.csproj`), which assumes the non-worktree checkout `D:\Git\AQueenApp` → `D:\Git\Comms`. Building or testing from a worktree (e.g. `D:\Git\_wt\AQueenApp-*`) resolves that to `D:\Git\_wt\Comms`, which won't exist. Before running tests from a worktree, add a sibling Comms worktree:
-
-```
-git -C D:/Git/Comms worktree add --detach D:/Git/_wt/Comms master
-```
+`Comms` is consumed as a **NuGet `PackageReference`** (`AQueenApp/AQueenApp.csproj:40`), restored from the `myaitesting2026` Azure Artifacts feed (or the global NuGet cache) — **not** a layout-relative project reference. So building or testing from a worktree needs **no sibling Comms worktree**. If the feed is unreachable but the package is already cached, restore/build with `-p:NuGetAudit=false`.
 
 ## Getting started
 
