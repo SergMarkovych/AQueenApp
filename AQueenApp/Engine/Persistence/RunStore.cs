@@ -189,6 +189,19 @@ public sealed class RunStore
           .Append(")\n");
         sb.Append("- **Cost:** ").Append(outcome.TotalUsage.Cost.Currency).Append(' ').Append(outcome.TotalUsage.Cost.Amount).Append('\n');
         sb.Append("- **Critic verdict:** ").Append(outcome.CriticVerdict).Append('\n');
+        // AB#570: surface the escalation audit (cost/turns/diff) in the human-readable
+        // outcome too, not just outcome.json. Read from outcome.json fields, so the .md
+        // stays regeneratable. Only present when escalation was attempted.
+        if (outcome.Escalation is { } esc)
+        {
+            sb.Append("- **Escalation:** ")
+              .Append(outcome.Escalated ? "rescued by claude-cli delegate" : "attempted, not rescued")
+              .Append(" (turns ").Append(esc.NumTurns.ToString(CultureInfo.InvariantCulture))
+              .Append(", cost ").Append(esc.CostUsd.ToString(CultureInfo.InvariantCulture))
+              .Append(", files ").Append(esc.FilesChanged.ToString(CultureInfo.InvariantCulture))
+              .Append(esc.EscapeDetected ? ", ESCAPE-DETECTED" : string.Empty)
+              .Append(")\n");
+        }
         sb.Append('\n');
 
         sb.Append("## Success criteria\n\n");
