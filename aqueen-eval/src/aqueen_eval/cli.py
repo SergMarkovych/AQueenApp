@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from aqueen_eval.analyzer import summarize
+from aqueen_eval.gold_validator import load_stats, render_text
 from aqueen_eval.loader import load_runs
 from aqueen_eval.report import render_markdown
 
@@ -22,6 +23,19 @@ def _cmd_summary(args: argparse.Namespace) -> int:
     else:
         sys.stdout.write(report)
     return 0
+
+
+def _cmd_goldstats(args: argparse.Namespace) -> int:
+    report_path = Path(args.report).resolve()
+    stats = load_stats(report_path)
+    text = render_text(stats)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.write_text(text, encoding="utf-8")
+        print(f"Wrote {out_path}.", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+    return 0 if stats.gate_meaningful else 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,6 +58,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Write markdown to this file instead of stdout.",
     )
     sp.set_defaults(func=_cmd_summary)
+
+    gs = sub.add_parser(
+        "gold-stats",
+        help="Wilson 95% CI analysis of a critic gold-set validation report.",
+    )
+    gs.add_argument(
+        "report",
+        help="Path to a critic-gold-validation-<utc>.json report.",
+    )
+    gs.add_argument(
+        "-o", "--out",
+        default=None,
+        help="Write the text report to this file instead of stdout.",
+    )
+    gs.set_defaults(func=_cmd_goldstats)
 
     return parser
 
