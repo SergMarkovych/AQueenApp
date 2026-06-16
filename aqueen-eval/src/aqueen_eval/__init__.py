@@ -3,6 +3,16 @@
 from aqueen_eval.loader import Run, RunOutcome, LedgerEntry, ModelCall, load_runs, load_run
 from aqueen_eval.analyzer import Summary, summarize
 from aqueen_eval.report import render_markdown
+from aqueen_eval.gold_validator import (
+    GoldStats,
+    RateStats,
+    WilsonInterval,
+    analyze,
+    load_report,
+    load_stats,
+    render_text,
+    wilson_interval,
+)
 
 __all__ = [
     "Run",
@@ -14,4 +24,12 @@ __all__ = [
     "load_run",
     "summarize",
     "render_markdown",
+    "GoldStats",
+    "RateStats",
+    "WilsonInterval",
+    "analyze",
+    "load_report",
+    "load_stats",
+    "render_text",
+    "wilson_interval",
 ]
