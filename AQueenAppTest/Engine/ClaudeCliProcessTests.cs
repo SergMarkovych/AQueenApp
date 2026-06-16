@@ -50,5 +50,53 @@ namespace AQueen.Tests.Engine
         {
             ClaudeCliProcess.ScrubSensitiveEnv(null!);
         }
+
+        [TestMethod]
+        public async Task ScrubbedEnv_ReachesChildProcess_SecretAbsent_BenignPresent()
+        {
+            // AB#573: prove the scrub reaches a REAL child process, not just a dictionary.
+            // Launch a real process via ClaudeCliProcess (cmd /c set dumps the child env;
+            // no claude, no throttle) with a credential-named sentinel + a benign sentinel
+            // set on the parent; the secret's VALUE must be ABSENT from the child env dump
+            // (scrubbed) while the benign value is present (env passed, not wholesale
+            // cleared). Windows-only: CI runs on windows-latest.
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("uses 'cmd /c set' to dump the child env; Windows-only.");
+                return;
+            }
+
+            const string secretName = "FAKE_AQUEEN_TOKEN";
+            const string secretValue = "SENTINEL_SECRET_DEADBEEF";
+            const string benignName = "FAKE_AQUEEN_MARKER";
+            const string benignValue = "SENTINEL_BENIGN_CAFEBABE";
+
+            Environment.SetEnvironmentVariable(secretName, secretValue);
+            Environment.SetEnvironmentVariable(benignName, benignValue);
+            var dir = Path.Combine(Path.GetTempPath(), $"aqueen-scrub-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var request = new ClaudeCliProcessRequest(
+                    ExePath: "cmd",
+                    Arguments: ["/c", "set"],
+                    StdinPrompt: string.Empty,
+                    WorkingDirectory: dir,
+                    TimeoutSeconds: 30);
+
+                var result = await new ClaudeCliProcess().RunAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+                StringAssert.Contains(result.Stdout, benignValue,
+                    "the child must inherit non-credential env (proves env was passed, not cleared)");
+                Assert.IsFalse(result.Stdout.Contains(secretValue, StringComparison.Ordinal),
+                    "a credential-named (TOKEN) env var's VALUE must be scrubbed from the child process");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(secretName, null);
+                Environment.SetEnvironmentVariable(benignName, null);
+                try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+            }
+        }
     }
 }
