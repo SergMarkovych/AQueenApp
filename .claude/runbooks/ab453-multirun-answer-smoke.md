@@ -51,7 +51,7 @@ Merged state under test: Comms `origin/master` (`#22` `3d281c2` + `#23` `fdbeaae
 | `CommsClient:ApiKey` | **must equal** `Comms:ApiKey` (else 401 / fail-closed) |
 | `CommsClient:PollWaitSeconds` / `MaxTotalWait` / `RetryBackoff` | defaults 30 / 1h / 2s |
 
-> **Port clash:** both apps' launch profiles default to `http://localhost:5001` / `https://localhost:7001`. Running both locally on defaults collides. Give Comms and AQueen distinct ports and set `CommsClient:BaseAddress` to Comms's actual address.
+> **Ports (canonical 5113, AB#549/AB#550):** Comms runs on `http://localhost:5113` (`run-local.ps1` default). AQueen's own launch profile still defaults to `5001`/`7001`, which would collide if you started Comms on a default profile too — so launch AQueen on a distinct port (`--urls http://localhost:5000`) and leave `CommsClient:BaseAddress` at its tracked default `http://localhost:5113`. Full bring-up: `local-hitl-loop.md`.
 
 ## 3. Smoke procedure
 
