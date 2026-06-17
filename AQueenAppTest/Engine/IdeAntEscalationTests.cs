@@ -195,6 +195,33 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task EscalationEnabled_DelegateChangedFiles_FilesChangedReflectsDiffCount()
+        {
+            // The ==0 case is covered above; this pins the positive case. FilesChanged
+            // on the audit equals the delegate's reported diff entry count (IdeAnt.cs
+            // sets FilesChanged: delegateResult.Diff.Count).
+            var contract = PassingContract(_workingDir, Ulid.New(), maxSteps: 10);
+            var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath)
+            {
+                Cost = 0.05m,
+                Turns = 3,
+                Diff =
+                [
+                    new FileChange("src/Calculator.cs", FileChangeKind.Modified, "before", "after"),
+                    new FileChange("src/Helper.cs", FileChangeKind.Added, null, "after"),
+                ],
+            };
+            var ant = BuildAnt(new SameActionGateway(), new RunStore(_runsRoot), fakeDelegate, enabled: true);
+
+            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(result.Escalated);
+            Assert.IsNotNull(result.Escalation);
+            Assert.AreEqual(2, result.Escalation!.FilesChanged,
+                "FilesChanged must reflect the delegate's reported diff entry count.");
+        }
+
+        [TestMethod]
         public async Task EscalationDisabled_HasNoEscalationInfo()
         {
             var contract = PassingContract(_workingDir, Ulid.New(), maxSteps: 10);
@@ -288,6 +315,11 @@ namespace AQueen.Tests.Engine
 
             public int Turns { get; init; } = 1;
 
+            // The sandbox-file diff the fake reports; FilesChanged on the audit is its
+            // count (IdeAnt.cs sets FilesChanged: delegateResult.Diff.Count). Empty by
+            // default so existing tests still see FilesChanged == 0.
+            public IReadOnlyList<FileChange> Diff { get; init; } = [];
+
             public Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, CancellationToken ct)
             {
                 CallCount++;
@@ -303,7 +335,7 @@ namespace AQueen.Tests.Engine
 
                 return Task.FromResult(new DelegateResult(
                     Succeeded: _succeeds,
-                    Diff: [],
+                    Diff: Diff,
                     Notes: "fake",
                     CostUsd: Cost,
                     NumTurns: Turns,
