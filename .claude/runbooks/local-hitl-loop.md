@@ -55,7 +55,7 @@ New-Item "D:/Git/.claude/.approval-mode.$($env:CLAUDE_CODE_SESSION_ID.Substring(
 New-Item D:/Git/.claude/.approval-mode -ItemType File
 ```
 
-Set the `COMMS_API_KEY` User env var to match `Comms:ApiKey` (per the setup-ledger). The next destructive command (e.g. `git push`, `rm -rf`) POSTs to Comms and blocks on the Telegram answer.
+For auth the hook sends `X-Comms-Api-Key`, preferring the `COMMS_API_KEY` env var and falling back to the `apiKey` field in `approval-rules.json`. **Caveat (verified AB#549):** in local dev the `COMMS_API_KEY` User env var is often *not* propagated into the hook's child process, so the `apiKey` field in `approval-rules.json` is the load-bearing value — set it (and `Comms:ApiKey`) to the same key (`dev-local-comms-key` locally). A blank `apiKey` with an unpropagated env var produces 401s. The next destructive command (e.g. `git push`, `rm -rf`) POSTs to Comms and blocks on the Telegram answer.
 
 ## 5. Verify the loop
 
