@@ -22,4 +22,8 @@ public sealed record AntRunResult(
     bool Escalated = false,
     // AB#570: durable audit of the delegation (cost/turns/diff); set by TryEscalateAsync
     // whenever escalation was attempted, null otherwise.
-    EscalationInfo? Escalation = null);
+    EscalationInfo? Escalation = null,
+    // AB#529: true when saga compensation rolled the working dir back to its
+    // before-images because a failure condition triggered. Default false keeps
+    // every non-compensating result byte-identical.
+    bool CompensationApplied = false);
