@@ -6,14 +6,21 @@ import pytest
 
 from aqueen_eval.gold_validator import (
     GATE_ALPHA_THRESHOLD,
+    IAA_THRESHOLD,
     analyze,
+    cohens_kappa,
     render_text,
     wilson_interval,
 )
 
 
-def _case(cid: str, classification: str, trap_type: str = "none") -> dict:
-    return {
+def _case(
+    cid: str,
+    classification: str,
+    trap_type: str = "none",
+    labels: list[dict] | None = None,
+) -> dict:
+    case = {
         "id": cid,
         "trap_type": trap_type,
         "expected": "pass",
@@ -21,6 +28,9 @@ def _case(cid: str, classification: str, trap_type: str = "none") -> dict:
         "floor": "concerns",
         "classification": classification,
     }
+    if labels is not None:
+        case["labels"] = labels
+    return case
 
 
 def _report(classifications: list[tuple[str, str]], *, verifier: str = "v-test") -> dict:
@@ -159,3 +169,119 @@ def test_render_text_surfaces_meaningful_verdict_for_large_n():
     report = _report([("match", "none")] * 450 + [("false_pass", "none")] * 50)
     text = render_text(analyze(report))
     assert "gate_meaningful = True" in text
+
+
+# ---- Cohen's kappa -----------------------------------------------------------
+
+def _lab(labeller: str, verdict: str) -> dict:
+    return {"labeller": labeller, "verdict": verdict}
+
+
+def test_cohens_kappa_textbook_value():
+    # 10 items, symmetric fail<->concerns swap on 2 positions so both raters keep
+    # identical marginals (6 fail, 3 concerns, 1 pass) and agree on 8 -> po=0.8.
+    rater_a = ["fail"] * 6 + ["concerns"] * 3 + ["pass"]
+    rater_b = ["concerns"] + ["fail"] * 5 + ["fail"] + ["concerns"] * 2 + ["pass"]
+    # pe = .6*.6 + .3*.3 + .1*.1 = .46 ; po=.8 -> (.8-.46)/(1-.46) = 0.6296
+    assert cohens_kappa(rater_a, rater_b) == pytest.approx(0.6296, abs=0.001)
+
+
+def test_cohens_kappa_perfect_agreement_is_one():
+    a = ["pass", "fail", "concerns", "fail"]
+    assert cohens_kappa(a, list(a)) == pytest.approx(1.0)
+
+
+def test_cohens_kappa_degenerate_single_category_is_one():
+    # Both raters used only 'fail' on every item: pe == 1, po == 1 -> 1.0.
+    a = ["fail"] * 5
+    assert cohens_kappa(a, list(a)) == pytest.approx(1.0)
+
+
+def test_cohens_kappa_degenerate_single_category_no_agreement_is_zero():
+    # Each rater uses a single (different) category: pe == 1, po == 0 -> 0.0.
+    a = ["fail"] * 4
+    b = ["pass"] * 4
+    assert cohens_kappa(a, b) == pytest.approx(0.0)
+
+
+def test_cohens_kappa_rejects_length_mismatch():
+    with pytest.raises(ValueError):
+        cohens_kappa(["fail"], ["fail", "pass"])
+
+
+# ---- Multi-labeller exclusion + IAA in analyze() -----------------------------
+
+def test_two_labellers_excludes_disagreements_from_rates():
+    unanimous = [_lab("seed", "fail"), _lab("human", "fail")]
+    split = [_lab("seed", "fail"), _lab("human", "concerns")]
+    cases = [
+        _case("a", "match", labels=unanimous),
+        _case("b", "match", labels=unanimous),
+        _case("c", "false_pass", labels=split),
+        _case("d", "false_block", labels=split),
+    ]
+    report = {"cases": cases, "summary": {"verifier_version": "v", "label_source": "dual"}}
+    stats = analyze(report)
+
+    assert stats.excluded_disagreement_count == 2
+    assert stats.excluded_case_ids == ["c", "d"]
+    assert stats.overall.n == 2  # only the two unanimous cases feed the rates
+    assert stats.overall.alpha.successes == 2
+    assert stats.n_labellers == 2
+    # IAA spans ALL exactly-2-label cases incl. the disagreements: 2 agree, 2 split.
+    assert stats.inter_annotator_agreement is not None
+    assert stats.iaa_method.startswith("cohens_kappa")
+
+
+def test_back_compat_no_labels_matches_pre_change_rates():
+    report = _report([("match", "none")] * 6 + [("false_pass", "none")])
+    stats = analyze(report)
+
+    assert stats.inter_annotator_agreement is None
+    assert stats.iaa_method.startswith("n/a")
+    assert stats.iaa_meaningful is False
+    assert stats.excluded_disagreement_count == 0
+    assert stats.excluded_case_ids == []
+    assert stats.n_labellers == 1
+    # Rates identical to the pre-change behaviour (6/7 match).
+    assert stats.overall.n == 7
+    assert stats.overall.alpha.point == pytest.approx(6 / 7, abs=1e-6)
+
+
+def test_iaa_meaningful_when_kappa_clears_threshold():
+    unanimous_fail = [_lab("seed", "fail"), _lab("human", "fail")]
+    unanimous_pass = [_lab("seed", "pass"), _lab("human", "pass")]
+    cases = (
+        [_case(f"f{i}", "match", labels=unanimous_fail) for i in range(5)]
+        + [_case(f"p{i}", "match", labels=unanimous_pass) for i in range(5)]
+    )
+    report = {"cases": cases, "summary": {}}
+    stats = analyze(report)
+    assert stats.inter_annotator_agreement == pytest.approx(1.0)
+    assert stats.iaa_meaningful is True
+    assert stats.inter_annotator_agreement >= IAA_THRESHOLD
+
+
+def test_render_text_surfaces_iaa_and_llm_judge_caveat():
+    split = [_lab("seed", "fail"), _lab("llm-judge:claude-opus", "concerns")]
+    agree = [_lab("seed", "fail"), _lab("llm-judge:claude-opus", "fail")]
+    cases = [
+        _case("a", "match", labels=agree),
+        _case("b", "match", labels=agree),
+        _case("c", "false_pass", labels=split),
+    ]
+    report = {"cases": cases, "summary": {}}
+    text = render_text(analyze(report))
+
+    assert "inter-annotator agreement" in text.lower()
+    assert "kappa" in text
+    assert "CAVEAT" in text
+    assert "OVERSTATE" in text
+    assert "independent human labels" in text
+
+
+def test_render_text_says_not_measurable_for_single_labeller():
+    report = _report([("match", "none")] * 6 + [("false_pass", "none")])
+    text = render_text(analyze(report))
+    assert "not measurable" in text
+    assert "single labeller" in text or "seed only" in text
