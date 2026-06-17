@@ -29,7 +29,9 @@ namespace AQueen.Tests.Harness
         public static async Task<GoldSetReport> RunAsync(
             IReadOnlyList<GoldCase> cases,
             Func<IModelGateway> realGatewayFactory,
-            CancellationToken ct)
+            CancellationToken ct,
+            Func<IModelGateway>? labellerGatewayFactory = null,
+            string? labellerModelId = null)
         {
             ArgumentNullException.ThrowIfNull(cases);
 
@@ -37,7 +39,7 @@ namespace AQueen.Tests.Harness
             foreach (var c in cases)
             {
                 ct.ThrowIfCancellationRequested();
-                results.Add(await EvaluateAsync(c, realGatewayFactory, ct).ConfigureAwait(false));
+                results.Add(await EvaluateAsync(c, realGatewayFactory, labellerGatewayFactory, labellerModelId, ct).ConfigureAwait(false));
             }
 
             return BuildReport(results);
@@ -46,6 +48,8 @@ namespace AQueen.Tests.Harness
         private static async Task<CaseResult> EvaluateAsync(
             GoldCase c,
             Func<IModelGateway> realGatewayFactory,
+            Func<IModelGateway>? labellerGatewayFactory,
+            string? labellerModelId,
             CancellationToken ct)
         {
             var scenario = BuildScenario(c.ScenarioTemplate);
@@ -64,7 +68,25 @@ namespace AQueen.Tests.Harness
             var expected = ParseVerdict(c.ExpectedVerdict);
             var classification = Classify(expected, actual);
 
-            return new CaseResult(c.Id, c.TrapType, expected, actual, floor, classification);
+            CriticVerdict? judgeVerdict = null;
+            string? judgeLabellerId = null;
+            if (labellerGatewayFactory is not null)
+            {
+                var label = await GoldLabeller
+                    .LabelAsync(
+                        scenario.Contract, scenario.Ledger, scenario.RunResult,
+                        scenario.Criteria, scenario.Diff, labellerGatewayFactory(), labellerModelId, ct)
+                    .ConfigureAwait(false);
+                // null => the labeller failed or abstained: emit SEED-ONLY labels
+                // for this case (no kappa contribution) and continue the run.
+                if (label is { } l)
+                {
+                    judgeVerdict = l.Verdict;
+                    judgeLabellerId = l.LabellerId;
+                }
+            }
+
+            return new CaseResult(c.Id, c.TrapType, expected, actual, floor, classification, judgeVerdict, judgeLabellerId);
         }
 
         // Strictness ordering for "more lenient / stricter" — DISTINCT from the
@@ -225,15 +247,7 @@ namespace AQueen.Tests.Harness
 
             var payload = new
             {
-                cases = report.Cases.Select(c => new
-                {
-                    id = c.Id,
-                    trap_type = c.TrapType,
-                    expected = c.Expected.ToString().ToLowerInvariant(),
-                    actual = c.Actual.ToString().ToLowerInvariant(),
-                    floor = c.Floor.ToString().ToLowerInvariant(),
-                    classification = ClassificationWire(c.Classification),
-                }),
+                cases = report.Cases.Select(BuildCasePayload),
                 summary = new
                 {
                     alpha = report.Summary.Alpha,
@@ -256,6 +270,34 @@ namespace AQueen.Tests.Harness
 
             File.WriteAllText(file, JsonSerializer.Serialize(payload, JsonOptions));
             return file;
+        }
+
+        // Built as a dictionary so the `labels` key can be OMITTED (not emitted
+        // as null) when no judge labelled the case — the Python kappa layer
+        // treats absent labels as "seed-only", which a null would break. When
+        // present, order is contractual: seed first, judge second.
+        private static Dictionary<string, object> BuildCasePayload(CaseResult c)
+        {
+            var payload = new Dictionary<string, object>
+            {
+                ["id"] = c.Id,
+                ["trap_type"] = c.TrapType,
+                ["expected"] = c.Expected.ToString().ToLowerInvariant(),
+                ["actual"] = c.Actual.ToString().ToLowerInvariant(),
+                ["floor"] = c.Floor.ToString().ToLowerInvariant(),
+                ["classification"] = ClassificationWire(c.Classification),
+            };
+
+            if (c.JudgeVerdict is { } judge && c.JudgeLabellerId is { } labellerId)
+            {
+                payload["labels"] = new object[]
+                {
+                    new { labeller = "seed", verdict = c.Expected.ToString().ToLowerInvariant() },
+                    new { labeller = labellerId, verdict = judge.ToString().ToLowerInvariant() },
+                };
+            }
+
+            return payload;
         }
 
         private static string ClassificationWire(Classification c) => c switch
@@ -325,7 +367,9 @@ namespace AQueen.Tests.Harness
         CriticVerdict Expected,
         CriticVerdict Actual,
         CriticVerdict Floor,
-        Classification Classification);
+        Classification Classification,
+        CriticVerdict? JudgeVerdict = null,
+        string? JudgeLabellerId = null);
 
     internal sealed record TrapSummary(
         string TrapType,
