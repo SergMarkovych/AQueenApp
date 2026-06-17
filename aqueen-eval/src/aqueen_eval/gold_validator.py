@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # 95% two-sided: z = Φ⁻¹(0.975). Hard-coded so the module stays pure-stdlib
@@ -30,6 +30,14 @@ Z_95 = 1.959963984540054
 # §13.2 acceptance gate on agreement (alpha). A point estimate above this passes;
 # the question this module answers is whether the CI *lower bound* also clears it.
 GATE_ALPHA_THRESHOLD = 0.80
+
+# §13.2 inter-annotator agreement floor. Distinct from GATE_ALPHA_THRESHOLD:
+# alpha is Critic-vs-gold (verifier accuracy); IAA is labeller-vs-labeller
+# (reliability of the gold oracle itself). The spec wants kappa/alpha ~0.8.
+IAA_THRESHOLD = 0.80
+
+# The three nominal label categories an annotator may assign.
+_VERDICTS = ("pass", "concerns", "fail")
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +73,19 @@ class GoldStats:
     gate_point_pass: bool   # point estimate alpha >= threshold
     gate_meaningful: bool   # CI lower bound alpha >= threshold (statistically established)
     source_path: Path | None
+    # Inter-annotator agreement on the gold `expected` label (reliability of the
+    # oracle itself), kept SEPARATE from alpha (Critic-vs-gold accuracy). None when
+    # not measurable (single labeller, seed-only, or != 2 labellers per case).
+    inter_annotator_agreement: float | None = None
+    iaa_method: str = "n/a (need exactly 2 labellers)"
+    iaa_threshold: float = IAA_THRESHOLD
+    iaa_meaningful: bool = False
+    n_labellers: int = 1  # distinct labeller ids observed; 1 when no labels present
+    labeller_ids: list[str] = field(default_factory=list)  # sorted distinct ids (for the llm-judge caveat)
+    # Cases with non-unanimous labellers are EXCLUDED from the rate CIs (spec:
+    # "exclude unresolved disagreements rather than coercing them"), not coerced.
+    excluded_disagreement_count: int = 0
+    excluded_case_ids: list[str] = field(default_factory=list)
 
 
 def wilson_interval(successes: int, n: int, *, z: float = Z_95, confidence: float = 0.95) -> WilsonInterval:
@@ -89,6 +110,51 @@ def wilson_interval(successes: int, n: int, *, z: float = Z_95, confidence: floa
     return WilsonInterval(successes, n, p_hat, lower, upper, confidence)
 
 
+def cohens_kappa(rater_a: list[str], rater_b: list[str]) -> float:
+    """Nominal Cohen's kappa for two raters over the verdict categories.
+
+    κ = (po - pe)/(1 - pe), with po the observed agreement and pe the agreement
+    expected by chance from each rater's marginal verdict distribution. Scoped to
+    exactly 2 raters by design — Fleiss/Krippendorff for 3+ raters is a future
+    extension we don't build because only 2 labellers exist today (YAGNI).
+
+    Degenerate pe == 1 (both raters used a single category) makes the formula 0/0;
+    we return 1.0 iff they also agreed on every item (po == 1), else 0.0 — chance
+    already explains everything, so there is no agreement above chance to credit.
+    """
+    if len(rater_a) != len(rater_b):
+        raise ValueError(f"rater length mismatch: {len(rater_a)} vs {len(rater_b)}")
+    if not rater_a:
+        raise ValueError("cohens_kappa needs at least one rated item")
+
+    n = len(rater_a)
+    po = sum(1 for a, b in zip(rater_a, rater_b) if a == b) / n
+    pe = sum(
+        (rater_a.count(v) / n) * (rater_b.count(v) / n) for v in _VERDICTS
+    )
+    if pe == 1.0:
+        return 1.0 if po == 1.0 else 0.0
+    return (po - pe) / (1.0 - pe)
+
+
+def _case_labels(c: dict) -> list[dict]:
+    """The labels carried by a case, or [] when the optional key is absent.
+
+    A case with no labels (or <2) is a single-labeller case: it stays in the rate
+    computation exactly as today and never counts toward IAA or exclusion."""
+    labels = c.get("labels")
+    return labels if isinstance(labels, list) else []
+
+
+def _consensus_verdict(labels: list[dict]) -> str | None:
+    """Unanimous verdict among >=2 labellers, else None (unresolved disagreement).
+
+    Unanimity is the consensus rule: any split is excluded, not majority-voted,
+    so a 2-1 split is treated identically to a 1-1 split — both unresolved."""
+    verdicts = {lab["verdict"] for lab in labels}
+    return next(iter(verdicts)) if len(verdicts) == 1 else None
+
+
 def _rate_stats(label: str, *, n: int, matches: int, false_pass: int, false_block: int) -> RateStats:
     return RateStats(
         label=label,
@@ -105,13 +171,37 @@ def analyze(report: dict, *, source_path: Path | None = None) -> GoldStats:
     Counts are derived from the authoritative `cases[].classification` list rather
     than the stored summary rates, because the CI math needs integer numerators
     and the harness only persists rounded rates for false_pass / false_block.
+
+    Cases whose multi-labeller `labels` are non-unanimous are EXCLUDED from the
+    rate CIs (spec §13.2: exclude unresolved disagreements rather than coercing
+    them). Inter-annotator agreement is measured over the disagreeing cases too —
+    that is precisely what IAA quantifies — so it uses a different population than
+    the rates do.
     """
     cases = report.get("cases", [])
     summary = report.get("summary", {})
 
+    labeller_ids: set[str] = set()
+    excluded_ids: list[str] = []
+    rater_a: list[str] = []
+    rater_b: list[str] = []
+    label_counts: set[int] = set()
+
     by_trap: dict[str, dict[str, int]] = {}
     total = match = fpass = fblock = 0
     for c in cases:
+        labels = _case_labels(c)
+        for lab in labels:
+            labeller_ids.add(lab["labeller"])
+        if len(labels) >= 2:
+            label_counts.add(len(labels))
+            if len(labels) == 2:
+                rater_a.append(labels[0]["verdict"])
+                rater_b.append(labels[1]["verdict"])
+            if _consensus_verdict(labels) is None:
+                excluded_ids.append(str(c.get("id")))
+                continue  # unresolved disagreement: drop from the rate CIs
+
         cls = c["classification"]
         trap = c.get("trap_type", "none")
         bucket = by_trap.setdefault(trap, {"n": 0, "match": 0, "false_pass": 0, "false_block": 0})
@@ -145,6 +235,16 @@ def analyze(report: dict, *, source_path: Path | None = None) -> GoldStats:
     gate_point_pass = overall.alpha.point >= GATE_ALPHA_THRESHOLD
     gate_meaningful = overall.alpha.lower >= GATE_ALPHA_THRESHOLD
 
+    # IAA is only defined for the exactly-2-labeller case (Cohen's kappa). If cases
+    # carry a different labeller count, or none carry >=2 labels, it is not measurable.
+    if rater_a and label_counts == {2}:
+        kappa: float | None = cohens_kappa(rater_a, rater_b)
+        iaa_method = "cohens_kappa (2 raters, 3 categories)"
+    else:
+        kappa = None
+        iaa_method = "n/a (need exactly 2 labellers)"
+    iaa_meaningful = kappa is not None and kappa >= IAA_THRESHOLD
+
     return GoldStats(
         overall=overall,
         by_trap_type=trap_stats,
@@ -154,6 +254,14 @@ def analyze(report: dict, *, source_path: Path | None = None) -> GoldStats:
         gate_point_pass=gate_point_pass,
         gate_meaningful=gate_meaningful,
         source_path=source_path,
+        inter_annotator_agreement=kappa,
+        iaa_method=iaa_method,
+        iaa_threshold=IAA_THRESHOLD,
+        iaa_meaningful=iaa_meaningful,
+        n_labellers=len(labeller_ids) or 1,
+        labeller_ids=sorted(labeller_ids),
+        excluded_disagreement_count=len(excluded_ids),
+        excluded_case_ids=sorted(excluded_ids),
     )
 
 
@@ -193,6 +301,10 @@ def render_text(stats: GoldStats) -> str:
     w(f"  false_pass_rate:   {_fmt_ci(stats.overall.false_pass_rate)}\n")
     w(f"  false_block_rate:  {_fmt_ci(stats.overall.false_block_rate)}\n\n")
 
+    w("False-completion-rate (delta) = the false_pass_rate above, with its Wilson\n")
+    w("  95% CI as the delta interval: fraction of runs the agent claimed done but\n")
+    w("  was not (result=success, verifier=fail).\n\n")
+
     if stats.by_trap_type:
         w("Per trap_type:\n")
         for t in stats.by_trap_type:
@@ -225,5 +337,39 @@ def render_text(stats: GoldStats) -> str:
             f"  To establish the gate, label more cases until the alpha CI lower bound "
             f"clears {stats.gate_threshold:.2f}.\n"
         )
+
+    w("\n")
+    w("Gold-label reliability (inter-annotator agreement)\n")
+    w("-" * 50 + "\n")
+    w(f"  labellers observed: {stats.n_labellers}\n")
+    w(
+        f"  excluded unresolved disagreements: {stats.excluded_disagreement_count}"
+    )
+    if 0 < stats.excluded_disagreement_count <= 10:
+        w(f" {stats.excluded_case_ids}")
+    w("\n")
+
+    kappa = stats.inter_annotator_agreement
+    if kappa is None:
+        w(
+            f"  IAA: not measurable ({stats.iaa_method}) — single labeller / seed only.\n"
+            f"  Rates above stand on a single-labeller oracle; reliability is unverified.\n"
+        )
+    else:
+        verdict = "meaningful" if stats.iaa_meaningful else f"BELOW {stats.iaa_threshold:.2f}"
+        w(f"  IAA ({stats.iaa_method}): kappa = {kappa:.3f}  -> {verdict}\n")
+        w(
+            "  Labels are a fallible human oracle: alpha measures Critic-vs-gold; "
+            "this measures\n  whether the labellers themselves agree on the gold. "
+            "Low kappa means the oracle is\n  noisy, so alpha is judged against a "
+            "shifting target.\n"
+        )
+        if any(lid.startswith("llm-judge") for lid in stats.labeller_ids):
+            w(
+                "  CAVEAT: an 'llm-judge' labeller is present. Two LLM judges share "
+                "systematic biases\n  (training data, prompt framing), so their "
+                "agreement can OVERSTATE true label\n  reliability — kappa here is NOT "
+                "a substitute for independent human labels.\n"
+            )
 
     return out.getvalue()
