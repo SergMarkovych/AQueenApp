@@ -80,6 +80,48 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task OutcomeMarkdown_RendersOutcomeFields_AndIsDeterministic()
+        {
+            // outcome.md is a deterministic rendering of outcome.json (docs/03 §7) —
+            // the no-BOM test above only checks the byte prefix. Pin the rendered
+            // content, incl. the AB#570 escalation audit line, and that re-rendering
+            // the same Outcome yields byte-identical markdown.
+            var outcome = new Outcome(
+                RunId: _runId,
+                ContractId: Ulid.New(),
+                TaskId: Ulid.New(),
+                Result: OutcomeResult.Success,
+                TotalSteps: 4,
+                TotalDurationMs: 1234,
+                TotalUsage: MinimalUsage(),
+                SuccessCriteria: [new CriterionResult("tests-pass", CriterionStatus.Pass)],
+                CriticVerdict: CriticVerdict.Pass,
+                CriticNotes: "looks good",
+                FailureHandling: null,
+                Escalation: new EscalationInfo(DelegateSucceeded: true, EscapeDetected: false, NumTurns: 3, CostUsd: 0.05m, FilesChanged: 2),
+                Escalated: true);
+
+            await _store.WriteOutcomeAsync(outcome, CancellationToken.None).ConfigureAwait(false);
+
+            var mdPath = Path.Combine(_store.RunDirectory(_runId), "outcome.md");
+            Assert.IsTrue(File.Exists(mdPath), "outcome.md must be written alongside outcome.json.");
+            var md = await File.ReadAllTextAsync(mdPath).ConfigureAwait(false);
+
+            StringAssert.Contains(md, $"# Run {_runId.Value}");
+            StringAssert.Contains(md, "- **Result:** Success");
+            StringAssert.Contains(md, "- **Steps:** 4");
+            StringAssert.Contains(md, "- **Critic verdict:** Pass");
+            StringAssert.Contains(md, "rescued by claude-cli delegate");
+            StringAssert.Contains(md, "files 2");
+            StringAssert.Contains(md, "## Success criteria");
+            StringAssert.Contains(md, "tests-pass: Pass");
+
+            await _store.WriteOutcomeAsync(outcome, CancellationToken.None).ConfigureAwait(false);
+            var md2 = await File.ReadAllTextAsync(mdPath).ConfigureAwait(false);
+            Assert.AreEqual(md, md2, "outcome.md rendering must be deterministic / regeneratable from the Outcome.");
+        }
+
+        [TestMethod]
         public async Task FailureArtifact_DoesNotStartWithUtf8Bom()
         {
             await _store.WriteFailureArtifactAsync(_runId, MinimalFailure(), CancellationToken.None).ConfigureAwait(false);
