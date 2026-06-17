@@ -104,6 +104,58 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task RunAsync_LabellerReturnsNoToolCall_EmitsSeedOnly_RunCompletes()
+        {
+            var cases = DeterministicCases();
+            Assert.IsTrue(cases.Count > 0, "no deterministic gold cases loaded");
+
+            Func<IModelGateway> labellerFactory = () => new FakeModelGateway(
+                _ => CriticTestBuilders.TextResponse("looks fine"));
+
+            var report = await CriticGoldSetValidator
+                .RunAsync(cases, realGatewayFactory: null, CancellationToken.None,
+                    labellerGatewayFactory: labellerFactory)
+                .ConfigureAwait(false);
+
+            var reportPath = CriticGoldSetValidator.WriteReport(report, CriticGoldSetValidator.ResolveResultsDir());
+            using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(reportPath).ConfigureAwait(false));
+            var caseArray = doc.RootElement.GetProperty("cases");
+
+            Assert.AreEqual(cases.Count, caseArray.GetArrayLength(), "run must complete for all cases");
+            foreach (var caseEl in caseArray.EnumerateArray())
+            {
+                Assert.IsFalse(caseEl.TryGetProperty("labels", out _),
+                    $"case {caseEl.GetProperty("id").GetString()} must be seed-only when the labeller emits no submit_verdict tool call");
+            }
+        }
+
+        [TestMethod]
+        public async Task RunAsync_LabellerGatewayThrows_EmitsSeedOnly_RunCompletes()
+        {
+            var cases = DeterministicCases();
+            Assert.IsTrue(cases.Count > 0, "no deterministic gold cases loaded");
+
+            Func<IModelGateway> labellerFactory = () => new FakeModelGateway(
+                _ => throw new HttpRequestException("simulated Ollama 500"));
+
+            var report = await CriticGoldSetValidator
+                .RunAsync(cases, realGatewayFactory: null, CancellationToken.None,
+                    labellerGatewayFactory: labellerFactory)
+                .ConfigureAwait(false);
+
+            var reportPath = CriticGoldSetValidator.WriteReport(report, CriticGoldSetValidator.ResolveResultsDir());
+            using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(reportPath).ConfigureAwait(false));
+            var caseArray = doc.RootElement.GetProperty("cases");
+
+            Assert.AreEqual(cases.Count, caseArray.GetArrayLength(), "a labeller failure must not abort the run");
+            foreach (var caseEl in caseArray.EnumerateArray())
+            {
+                Assert.IsFalse(caseEl.TryGetProperty("labels", out _),
+                    $"case {caseEl.GetProperty("id").GetString()} must be seed-only when the labeller gateway throws");
+            }
+        }
+
+        [TestMethod]
         public async Task RealLabeller_OverSeedSet_ProducesLabels_WhenModelConfigured()
         {
             var realEnabled = string.Equals(
@@ -117,9 +169,14 @@ namespace AQueen.Tests.Engine
             var cases = DeterministicCases();
             Assert.IsTrue(cases.Count > 0, "no deterministic gold cases loaded");
 
+            // Build the container ONCE and resolve the gateway ONCE; the factory
+            // returns the single instance per case so we don't leak N providers.
+            using var sp = BuildRealGatewayProvider();
+            var gateway = sp.GetRequiredService<IModelGateway>();
+
             var report = await CriticGoldSetValidator
                 .RunAsync(cases, realGatewayFactory: null, CancellationToken.None,
-                    labellerGatewayFactory: ResolveRealGateway)
+                    labellerGatewayFactory: () => gateway)
                 .ConfigureAwait(false);
 
             var reportPath = CriticGoldSetValidator.WriteReport(report, CriticGoldSetValidator.ResolveResultsDir());
@@ -139,7 +196,8 @@ namespace AQueen.Tests.Engine
         // IModelGateway — the existing real-gateway test pattern was never exercised live.
         // Build a minimal container with the real engine registration, forcing the Ollama
         // provider so the smoke is deterministic regardless of appsettings.UnitTest.json.
-        private static IModelGateway ResolveRealGateway()
+        // Returns the provider so the caller can dispose it (and its HttpClient) once.
+        private static ServiceProvider BuildRealGatewayProvider()
         {
             var config = new ConfigurationBuilder()
                 .SetBasePath(LocalConfig.WebHostingEnvironmentRoot)
@@ -160,7 +218,7 @@ namespace AQueen.Tests.Engine
             services.AddConfigurations(config);
             services.AddLogging();
             services.AddAgentEngine(config);
-            return services.BuildServiceProvider().GetRequiredService<IModelGateway>();
+            return services.BuildServiceProvider();
         }
     }
 }

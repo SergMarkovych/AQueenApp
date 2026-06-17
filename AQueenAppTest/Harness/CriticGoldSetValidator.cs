@@ -72,13 +72,18 @@ namespace AQueen.Tests.Harness
             string? judgeLabellerId = null;
             if (labellerGatewayFactory is not null)
             {
-                var (jv, jid) = await GoldLabeller
+                var label = await GoldLabeller
                     .LabelAsync(
                         scenario.Contract, scenario.Ledger, scenario.RunResult,
                         scenario.Criteria, scenario.Diff, labellerGatewayFactory(), labellerModelId, ct)
                     .ConfigureAwait(false);
-                judgeVerdict = jv;
-                judgeLabellerId = jid;
+                // null => the labeller failed or abstained: emit SEED-ONLY labels
+                // for this case (no kappa contribution) and continue the run.
+                if (label is { } l)
+                {
+                    judgeVerdict = l.Verdict;
+                    judgeLabellerId = l.LabellerId;
+                }
             }
 
             return new CaseResult(c.Id, c.TrapType, expected, actual, floor, classification, judgeVerdict, judgeLabellerId);

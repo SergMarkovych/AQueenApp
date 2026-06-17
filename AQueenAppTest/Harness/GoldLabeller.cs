@@ -34,7 +34,7 @@ namespace AQueen.Tests.Harness
             + "- fail: a success criterion failed or the run did not achieve its goal.\n"
             + "Base your verdict only on evidence visible in this prompt.";
 
-        public static async Task<(CriticVerdict Verdict, string LabellerId)> LabelAsync(
+        public static async Task<(CriticVerdict Verdict, string LabellerId)?> LabelAsync(
             ExecutionContract contract,
             IReadOnlyList<ExecutionLedgerEntry> ledger,
             OutcomeResult runResult,
@@ -75,14 +75,34 @@ namespace AQueen.Tests.Harness
                 CacheStrategy: CacheStrategy.None,
                 ToolChoice: ToolChoice.Required);
 
-            var response = await gateway.CallAsync(request, ct).ConfigureAwait(false);
+            ModelResponse response;
+            try
+            {
+                response = await gateway.CallAsync(request, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // A labeller call failure (timeout/5xx) must DEGRADE to seed-only,
+                // not abort the run or fabricate a verdict. Abstention is honest.
+                return null;
+            }
 
             var toolUse = response.Content
                 .OfType<ToolUseBlock>()
                 .FirstOrDefault(t => string.Equals(t.Name, Critic.SubmitVerdictTool, StringComparison.Ordinal));
-            var (verdict, _) = toolUse is not null
-                ? Critic.ParseToolInput(toolUse.Input)
-                : (CriticVerdict.Concerns, string.Empty);
+            if (toolUse is null)
+            {
+                // No clean submit_verdict tool call and NO text fallback: the
+                // labeller is a tool-call-or-nothing oracle. Abstain rather than
+                // coerce a fabricated confident verdict into the kappa stats.
+                return null;
+            }
+
+            var (verdict, _) = Critic.ParseToolInput(toolUse.Input);
 
             var modelId = !string.IsNullOrEmpty(labellerModelId)
                 ? labellerModelId
