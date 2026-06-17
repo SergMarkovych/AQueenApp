@@ -234,6 +234,47 @@ namespace AQueen.Tests.Engine
                 "Rollback must restore the before-image byte-for-byte (BOM + CRLF preserved).");
         }
 
+        [TestMethod]
+        public async Task ReplaceInFile_AcrossNestedDirs_FailureTrigger_RestoresAllByteExact()
+        {
+            // A category-C scenario through the REAL loop: replace_in_file mutates
+            // two source files in nested dirs (src/core, src/util), then editing the
+            // trigger file trips the FailureCondition → saga restores every file to
+            // its before-image, byte-for-byte, all-or-nothing. Covers the
+            // replace_in_file side-effecting path (edit_file is covered above).
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            var pathCore = Path.Combine(_workingDir, "src", "core", "A.cs");
+            var pathUtil = Path.Combine(_workingDir, "src", "util", "B.cs");
+            Directory.CreateDirectory(Path.GetDirectoryName(pathCore)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(pathUtil)!);
+            const string OriginalCore = "public class A { int X = 1; }\n";
+            const string OriginalUtil = "public class B { int Y = 9; }\n";
+            await File.WriteAllTextAsync(pathCore, OriginalCore).ConfigureAwait(false);
+            await File.WriteAllTextAsync(pathUtil, OriginalUtil).ConfigureAwait(false);
+
+            var ant = BuildAnt(new ReplaceThenTriggerGateway(), runStore);
+            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Failure, result.Result);
+            Assert.IsTrue(result.CompensationApplied, "replace_in_file edits must be compensated on the failure trigger.");
+            CollectionAssert.AreEqual(System.Text.Encoding.UTF8.GetBytes(OriginalCore),
+                await File.ReadAllBytesAsync(pathCore).ConfigureAwait(false),
+                "src/core/A.cs must be restored byte-for-byte after a replace_in_file edit.");
+            CollectionAssert.AreEqual(System.Text.Encoding.UTF8.GetBytes(OriginalUtil),
+                await File.ReadAllBytesAsync(pathUtil).ConfigureAwait(false),
+                "src/util/B.cs must be restored byte-for-byte after a replace_in_file edit.");
+            Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false),
+                "The trigger file must also be restored.");
+
+            var log = await runStore.ReadCompensationLogAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            var paths = log.Select(e => e.FilePath).ToHashSet();
+            Assert.IsTrue(paths.Contains("src/core/A.cs"), "core file must be snapshotted.");
+            Assert.IsTrue(paths.Contains("src/util/B.cs"), "util file must be snapshotted.");
+        }
+
         private static string Decode(string? base64)
             => base64 is null ? string.Empty : System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(base64));
 
@@ -318,6 +359,35 @@ namespace AQueen.Tests.Engine
                 ["newContent"] = newContent,
             };
             return ToolUseResponse(callId, "edit_file", input);
+        }
+
+        // Steps 1+2 replace_in_file in nested source files (neither trips); step 3
+        // edits the trigger file T, tripping the FileUnchanged(src/T.txt) failure
+        // condition → the saga rolls every snapshotted file back.
+        private sealed class ReplaceThenTriggerGateway : IModelGateway
+        {
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                return request.StepNumber switch
+                {
+                    1 => Task.FromResult(ReplaceResponse("r1", "src/core/A.cs", "int X = 1;", "int X = 2;")),
+                    2 => Task.FromResult(ReplaceResponse("r2", "src/util/B.cs", "int Y = 9;", "int Y = 8;")),
+                    3 => Task.FromResult(EditResponse("r3", "src/T.txt", OriginalT, EditedT)),
+                    _ => Task.FromResult(TextResponse("Done.")),
+                };
+            }
+        }
+
+        private static ModelResponse ReplaceResponse(string callId, string path, string oldString, string newString)
+        {
+            var input = new JsonObject
+            {
+                ["path"] = path,
+                ["oldString"] = oldString,
+                ["newString"] = newString,
+            };
+            return ToolUseResponse(callId, "replace_in_file", input);
         }
 
         private static ModelResponse ToolUseResponse(string toolCallId, string toolName, JsonObject input)
