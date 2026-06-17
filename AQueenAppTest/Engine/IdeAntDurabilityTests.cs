@@ -307,6 +307,64 @@ namespace AQueen.Tests.Engine
                 "With empty success criteria and MaxSteps=2, the replayed ask_owner step then a step-2 text-stop terminates as Stopped (MaxStepsExceeded).");
         }
 
+        [TestMethod]
+        public async Task KillAfterApprovalGranted_Resume_ReplaysDecision_WithoutReAsking()
+        {
+            // AB#574: the HITL approval gate consults Comms (an external side-effect).
+            // Journaled through the replay primitive (kind "approval"), a resume after
+            // the gate granted must replay the recorded decision and NOT re-ask Comms —
+            // the same replay guarantee already proven for ask_owner. Before this fix
+            // the gate sat outside the journal, so resume POSTed a fresh approval
+            // request and blocked on it while the guarded edit replayed-applied.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // Pass 1: step 1 emits the gated edit; the gate grants, the edit lands +
+            // journals; then the step-2 model call faults (simulated kill).
+            var spyEdit1 = new SpyEditFileHandler();
+            var gate1 = new CountingApprovalGate(ApprovalDecision.Allow("approved by human"));
+            var ant1 = BuildApprovalAnt(new ScriptedGateway(killOnStep: 2), spyEdit1, gate1, runStore);
+
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(1, gate1.CallCount, "Pass 1 must consult the gate exactly once before the kill.");
+            Assert.AreEqual(1, spyEdit1.InvocationCount, "Pass 1 must apply the approved edit exactly once.");
+            Assert.AreEqual(FixedSource, await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false),
+                "The approved edit side-effect must have landed before the kill.");
+
+            var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEquivalent(
+                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model"), (1, "approval"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
+                journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
+                "Pass 1 must journal step 1's approval BEFORE its compensation-snapshot and action — the gate decision is durable.");
+
+            // Pass 2 (resume): SAME runId + SAME RunStore. The journaled step-1 approval
+            // and action replay from disk — the gate is NOT consulted again, the edit is
+            // NOT re-applied — and the loop continues LIVE from the un-journaled step-2
+            // model call. gate2 would DENY, so a re-ask would flip the outcome and fail
+            // this test loudly.
+            var spyEdit2 = new SpyEditFileHandler();
+            var gate2 = new CountingApprovalGate(ApprovalDecision.Deny("must never be asked on resume"));
+            var ant2 = BuildApprovalAnt(new ScriptedGateway(killOnStep: null), spyEdit2, gate2, runStore);
+
+            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(0, gate2.CallCount,
+                "Resume must NOT re-ask the gate — the decision already landed in pass 1.");
+            Assert.AreEqual(1, gate1.CallCount + gate2.CallCount,
+                "Across the kill + resume, the gate is consulted exactly once (zero duplicate approval requests).");
+            Assert.AreEqual(0, spyEdit2.InvocationCount,
+                "Resume must replay the journaled edit, not re-execute it.");
+            Assert.AreEqual(1, spyEdit1.InvocationCount + spyEdit2.InvocationCount,
+                "Across kill + resume the approved edit side-effect runs exactly once (zero duplicates).");
+            Assert.AreEqual(FixedSource, await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false),
+                "The file after resume equals the single pass-1 edit — no duplicate write.");
+            Assert.AreEqual(OutcomeResult.Stopped, result.Result,
+                "Resume continues to the same terminal outcome as an uninterrupted control run.");
+        }
+
         // AB#537 integration: the startup resumption scan must target a genuinely
         // mid-flight run on disk, the re-drive must complete it via journal replay with
         // zero duplicate side-effects, and once an outcome lands the scan must stop
@@ -518,6 +576,27 @@ namespace AQueen.Tests.Engine
                 awaiter, TimeSpan.FromMinutes(5));
         }
 
+        // Wires the real dispatcher (with the spy edit handler) plus a gated approval
+        // policy (edit_file requires approval), so the loop consults the gate before
+        // dispatching the edit — the seam exercised by the AB#574 replay test. The
+        // dummy awaiter is never reached (the scripted model emits edit_file, not
+        // ask_owner).
+        private IdeAnt BuildApprovalAnt(IModelGateway gateway, SpyEditFileHandler spyEdit, IApprovalGate gate, RunStore runStore)
+        {
+            var dispatcher = new ActionDispatcher(
+            [
+                new ListFilesHandler(),
+                new ReadFileHandler(),
+                spyEdit,
+                new RunTestsHandler(),
+            ]);
+            var options = new ApprovalOptions { RequireApprovalForActionKinds = [ActionKind.EditFile] };
+            return new IdeAnt(
+                gateway, dispatcher, runStore, TimeProvider.System,
+                gate, options,
+                new CountingInputAwaiter("unused"), TimeSpan.FromMinutes(5));
+        }
+
         private ExecutionContract DurabilityContract(string workingDir, Ulid runId)
         {
             // The verify rule's ExitCodeCheck only compares the exit code, so a
@@ -676,6 +755,19 @@ namespace AQueen.Tests.Engine
             public bool TryResolve(string runId, string answer) => false;
 
             public bool TryResolveSingle(string answer) => false;
+        }
+
+        // Counts how many times the approval gate is consulted — the duplicate-request
+        // probe for the AB#574 journaled-gate replay test. Returns a fixed decision.
+        private sealed class CountingApprovalGate(ApprovalDecision decision) : IApprovalGate
+        {
+            public int CallCount { get; private set; }
+
+            public Task<ApprovalDecision> RequestAsync(AgentAction action, ExecutionContract contract, CancellationToken ct)
+            {
+                CallCount++;
+                return Task.FromResult(decision);
+            }
         }
 
         private static ModelResponse ToolUseResponse(string toolCallId, string toolName, JsonObject input)
