@@ -72,9 +72,9 @@ namespace AQueen.Tests.Engine
 
             var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEquivalent(
-                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model"), (1, "action"), (1, "verify"), (2, "clock") },
+                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
                 journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
-                "Pass 1 must journal the step-0 baseline + observe, step 1's clock/model/action/verify, and step 2's clock (written before the step-2 model call faults).");
+                "Pass 1 must journal the step-0 baseline + observe, step 1's clock/model/compensation-snapshot/action/verify (AB#529: a side-effecting edit captures its before-image), and step 2's clock (written before the step-2 model call faults).");
 
             // Pass 2 (resume): re-invoke RunAsync with the SAME runId + SAME RunStore.
             // The journaled step-1 activities replay from disk — the edit handler is

@@ -134,6 +134,7 @@ public sealed class IdeAnt : IExecutionAnt
     private readonly ApprovalOptions _approvalOptions;
     private readonly IRunInputAwaiter _inputAwaiter;
     private readonly TimeSpan _answerTimeout;
+    private readonly ICompensator _compensator;
 
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
@@ -164,9 +165,10 @@ public sealed class IdeAnt : IExecutionAnt
         IRunInputAwaiter inputAwaiter,
         IOptions<InboxConsumerOptions> inboxOptions,
         IClaudeCliDelegate? escalationDelegate = null,
-        IOptions<EscalationSettings>? escalationOptions = null)
+        IOptions<EscalationSettings>? escalationOptions = null,
+        ICompensator? compensator = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
-            inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value)
+            inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator)
     {
     }
 
@@ -209,7 +211,8 @@ public sealed class IdeAnt : IExecutionAnt
         IRunInputAwaiter inputAwaiter,
         TimeSpan answerTimeout,
         IClaudeCliDelegate? escalationDelegate = null,
-        EscalationSettings? escalationSettings = null)
+        EscalationSettings? escalationSettings = null,
+        ICompensator? compensator = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -227,6 +230,7 @@ public sealed class IdeAnt : IExecutionAnt
         _answerTimeout = answerTimeout > TimeSpan.Zero ? answerTimeout : DefaultAnswerTimeout;
         _delegate = escalationDelegate;
         _escalation = escalationSettings ?? new EscalationSettings();
+        _compensator = compensator ?? new Compensator(runStore);
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -658,7 +662,12 @@ public sealed class IdeAnt : IExecutionAnt
             // step (same control-flow shape as a ContractViolationException).
             if (_approvalOptions.RequireApprovalForActionKinds.Contains(action.Kind))
             {
-                var decision = await _approvalGate.RequestAsync(action, contract, ct).ConfigureAwait(false);
+                // Journal the gate so a durable resume replays the recorded decision
+                // instead of re-asking Comms (resume-desync fix, AB#226).
+                var (decision, _) = await journal
+                    .RunActivityAsync(step, "approval",
+                        token => _approvalGate.RequestAsync(action, contract, token), ct)
+                    .ConfigureAwait(false);
                 if (!decision.Approved)
                 {
                     var denialEntry = BuildApprovalDenialEntry(
@@ -668,6 +677,30 @@ public sealed class IdeAnt : IExecutionAnt
 
                     return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
                 }
+            }
+
+            // AB#529 saga capture: immediately before a side-effecting dispatch,
+            // snapshot the target file's before-image to the durable compensation
+            // log so a later failure trigger can roll it back. Journaled as
+            // (step, "compensation-snapshot") so on resume it REPLAYS the original
+            // snapshot instead of re-reading the already-mutated file — without this
+            // guard a resume would capture the POST-edit content as the "before"
+            // image and rollback would be a no-op. The compensation.jsonl append
+            // lives INSIDE the journaled activity, so it runs exactly once (fresh)
+            // and is skipped on replay. Read-only actions never reach this.
+            if (!IsReadOnlyAction(action.Kind))
+            {
+                await journal
+                    .RunActivityAsync(step, "compensation-snapshot",
+                        async token =>
+                        {
+                            var entry = await CaptureBeforeImageAsync(
+                                contract.RunId, step, action, workingDir, token).ConfigureAwait(false);
+                            await _runStore.AppendCompensationAsync(entry, token).ConfigureAwait(false);
+                            return entry;
+                        },
+                        ct)
+                    .ConfigureAwait(false);
             }
 
             ActionResult actionResult;
@@ -811,9 +844,20 @@ public sealed class IdeAnt : IExecutionAnt
 
             // Failure conditions (e.g. tests/** modified). The forbidden-action gate
             // already blocks this, but the contract still declares it — check anyway.
+            // AB#529: a triggered failure condition is the saga abort signal. Build
+            // the Stop result FIRST so its criteria/FailureHandling reflect the
+            // ACTUAL post-edit state at failure time (the run failed BECAUSE files
+            // changed — AB#314), THEN roll every side-effecting step back to its
+            // durable before-image, and flag that compensation ran. Evaluating after
+            // rollback would mask the very change that triggered the failure.
             if (FailureConditionTriggered(contract, testBaseline, workingDir))
             {
-                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                var stopResult = Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                // Rollback is failure-cleanup: run it on a non-cancellable token so a
+                // run already being torn down via cancellation cannot abort a partial
+                // restore and leave the tree half-rolled-back.
+                await _compensator.RollbackAsync(contract.RunId, workingDir, CancellationToken.None).ConfigureAwait(false);
+                return stopResult with { CompensationApplied = true };
             }
 
             if (converged)
@@ -987,6 +1031,52 @@ public sealed class IdeAnt : IExecutionAnt
     // verification rule for them is by design — not a contract gap.
     private static bool IsReadOnlyAction(ActionKind kind)
         => kind is ActionKind.ReadFile or ActionKind.ListFiles or ActionKind.RunTests;
+
+    // AB#529: snapshot the target file's before-image for a side-effecting action.
+    // The target path lives in the action input under "path" (edit_file /
+    // replace_in_file), relative to the working dir. A missing/unreadable path or
+    // a sandbox-escaping path yields a no-restore entry (ExistedBefore false,
+    // PriorContent null) so the snapshot never throws out of the run loop; the
+    // dispatcher's own containment check is the authority on whether the action
+    // proceeds. An absent file is recorded as ExistedBefore false so rollback
+    // deletes whatever the action creates.
+    private async Task<CompensationEntry> CaptureBeforeImageAsync(
+        Ulid runId,
+        int step,
+        AgentAction action,
+        string workingDir,
+        CancellationToken ct)
+    {
+        var relativePath = ExtractFilePath(action.Input);
+        var recordedAt = _clock.GetUtcNow();
+
+        if (string.IsNullOrEmpty(relativePath)
+            || !FileEditing.TryEnsureContained(workingDir, relativePath, out var fullPath, out _))
+        {
+            return new CompensationEntry(runId, step, relativePath ?? string.Empty, null, false, recordedAt);
+        }
+
+        if (!File.Exists(fullPath))
+        {
+            return new CompensationEntry(runId, step, relativePath, null, false, recordedAt);
+        }
+
+        var priorBytes = await File.ReadAllBytesAsync(fullPath, ct).ConfigureAwait(false);
+        return new CompensationEntry(runId, step, relativePath, Convert.ToBase64String(priorBytes), true, recordedAt);
+    }
+
+    // The mutating handlers (edit_file, replace_in_file) both carry the target
+    // file under the "path" property. Returns null when absent/malformed.
+    private static string? ExtractFilePath(JsonElement input)
+    {
+        if (input.ValueKind == JsonValueKind.Object
+            && input.TryGetProperty("path", out var pathProp)
+            && pathProp.ValueKind == JsonValueKind.String)
+        {
+            return pathProp.GetString();
+        }
+        return null;
+    }
 
     private static List<CriterionResult> EvaluateCriteria(
         ExecutionContract contract,

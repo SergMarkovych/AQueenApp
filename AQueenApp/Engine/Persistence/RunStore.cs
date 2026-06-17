@@ -68,6 +68,60 @@ public sealed class RunStore
             .ConfigureAwait(false);
     }
 
+    // AB#529 saga compensation: append a before-image snapshot. Same atomic-append
+    // + BOM-suppressing serialization as the activity journal; distinct file
+    // (compensation.jsonl) so the replay cursor and the rollback log never mix.
+    public async Task AppendCompensationAsync(CompensationEntry entry, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        var dir = RunDirectory(entry.RunId);
+        Directory.CreateDirectory(dir);
+        var line = JsonSerializer.Serialize(entry, AQueenJson.Options) + "\n";
+        await File.AppendAllTextAsync(Path.Combine(dir, "compensation.jsonl"), line, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    // AB#529: the ordered compensation log for a run. Empty when none exists
+    // (no side-effecting action ran). File order is chronological — the rollback
+    // iterates it in reverse. Tolerates a torn final line the same way the journal
+    // reader does: a process killed mid-append leaves a truncated tail that must
+    // be skipped, while a parse failure on any earlier line is real corruption.
+    public async Task<IReadOnlyList<CompensationEntry>> ReadCompensationLogAsync(Ulid runId, CancellationToken ct)
+    {
+        var path = Path.Combine(RunDirectory(runId), "compensation.jsonl");
+        if (!File.Exists(path))
+        {
+            return [];
+        }
+
+        var lines = await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false);
+        var entries = new List<CompensationEntry>();
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            CompensationEntry? entry;
+            try
+            {
+                entry = JsonSerializer.Deserialize<CompensationEntry>(line, AQueenJson.Options);
+            }
+            catch (JsonException) when (IsLastContentLine(lines, i))
+            {
+                break;
+            }
+
+            if (entry is not null)
+            {
+                entries.Add(entry);
+            }
+        }
+        return entries;
+    }
+
     // Reads the ordered journal for a run. Returns empty when no journal exists
     // (a fresh run). The order is append order, which is also activity order.
     public async Task<IReadOnlyList<ActivityJournalEntry>> ReadJournalAsync(Ulid runId, CancellationToken ct)

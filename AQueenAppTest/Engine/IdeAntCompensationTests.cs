@@ -1,0 +1,354 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AQueen.App.Engine.Ants.Ide;
+using AQueen.App.Engine.ModelGateway;
+using AQueen.App.Engine.Persistence;
+using AQueen.App.Engine.Runtime;
+using AQueen.Types;
+using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    // AB#529 saga compensation: a side-effecting step snapshots the target file's
+    // before-image to a durable log immediately before dispatch; a triggered
+    // FailureCondition rolls every snapshotted file back to its pre-run state, in
+    // reverse order, all-or-nothing. The before-image is journaled
+    // (compensation-snapshot) so a kill-and-resume replays the ORIGINAL snapshot
+    // rather than re-capturing the already-mutated file — the load-bearing
+    // correctness property.
+    //
+    // The FailureCondition glob (src/B.txt) is mirrored into SuccessCriteria so the
+    // run-start baseline (FindFileUnchangedGlob reads it from SuccessCriteria)
+    // hashes src/B.txt at its ORIGINAL content. Editing B then trips the
+    // FileUnchanged failure trigger — reaching the saga abort path that the
+    // forbidden-action gate would otherwise pre-empt for a tests/** edit.
+    [TestClass]
+    public class IdeAntCompensationTests
+    {
+        private string _workingDir;
+        private string _runsRoot;
+        private string _pathA;
+        private string _pathB;
+        private string _pathT;
+
+        private const string OriginalA = "alpha original\n";
+        private const string OriginalB = "beta original\n";
+        private const string OriginalT = "trigger original\n";
+        private const string EditedA = "alpha edited\n";
+        private const string EditedB = "beta edited\n";
+        private const string EditedT = "trigger edited\n";
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-comp-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path.Combine(_workingDir, "src"));
+            _pathA = Path.Combine(_workingDir, "src", "A.txt");
+            _pathB = Path.Combine(_workingDir, "src", "B.txt");
+            _pathT = Path.Combine(_workingDir, "src", "T.txt");
+            File.WriteAllText(_pathA, OriginalA);
+            File.WriteAllText(_pathB, OriginalB);
+            File.WriteAllText(_pathT, OriginalT);
+            _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_workingDir, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(_runsRoot, recursive: true); } catch (IOException) { }
+        }
+
+        [TestMethod]
+        public async Task FailureTrigger_AfterEdits_RestoresAllFiles_AllOrNothing()
+        {
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // Steps 1+2 edit A and B; step 3 edits the trigger file T, which trips the
+            // FileUnchanged(src/T.txt) failure condition → saga rollback restores ALL
+            // three files to their before-images.
+            var gateway = new EditABThenTriggerGateway();
+            var ant = BuildAnt(gateway, runStore);
+
+            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Failure, result.Result, "Editing src/T.txt must trip the failure condition.");
+            Assert.IsTrue(result.CompensationApplied, "Compensation must have run on the failure trigger.");
+
+            Assert.AreEqual(OriginalA, await File.ReadAllTextAsync(_pathA).ConfigureAwait(false),
+                "File A must be restored to its before-image.");
+            Assert.AreEqual(OriginalB, await File.ReadAllTextAsync(_pathB).ConfigureAwait(false),
+                "File B must be restored to its before-image (all-or-nothing).");
+            Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false),
+                "The trigger file T must also be restored to its before-image.");
+
+            var log = await runStore.ReadCompensationLogAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            var byPath = log.ToDictionary(e => e.FilePath, e => e);
+            Assert.AreEqual(OriginalA, Decode(byPath["src/A.txt"].PriorContentBase64), "A's snapshot must hold the original content.");
+            Assert.AreEqual(OriginalB, Decode(byPath["src/B.txt"].PriorContentBase64), "B's snapshot must hold the original content.");
+            Assert.AreEqual(OriginalT, Decode(byPath["src/T.txt"].PriorContentBase64), "T's snapshot must hold the original content.");
+            Assert.IsTrue(byPath["src/A.txt"].ExistedBefore);
+            Assert.IsTrue(byPath["src/B.txt"].ExistedBefore);
+            Assert.IsTrue(byPath["src/T.txt"].ExistedBefore);
+        }
+
+        [TestMethod]
+        public async Task KillMidRun_Resume_RollsBackUsingDurableBeforeImages_NotPostEditContent()
+        {
+            // The load-bearing kill test. Pass 1: edit A + edit B land and their
+            // before-images journal, then a kill BEFORE the loop checks the failure
+            // condition. Pass 2: resume the SAME runId — steps 1+2 replay (no
+            // re-snapshot, no re-edit), the loop reaches FailureConditionTriggered and
+            // rolls back using the DURABLE before-images. If the snapshot guard were
+            // missing, resume would re-capture the EDITED content as the "before"
+            // image and the files would NOT be restored.
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // killOnStep:3 → after steps 1+2 fully journal (edit + snapshot + verify),
+            // the step-3 model call faults BEFORE T is edited and the failure trips.
+            var pass1 = new EditABThenTriggerGateway(killOnStep: 3);
+            var ant1 = BuildAnt(pass1, runStore);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(EditedA, await File.ReadAllTextAsync(_pathA).ConfigureAwait(false),
+                "Pass 1 must have applied edit A before the kill.");
+            Assert.AreEqual(EditedB, await File.ReadAllTextAsync(_pathB).ConfigureAwait(false),
+                "Pass 1 must have applied edit B before the kill.");
+
+            var logAfterPass1 = await runStore.ReadCompensationLogAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            var byPath1 = logAfterPass1.ToDictionary(e => e.FilePath, e => e);
+            Assert.AreEqual(OriginalA, Decode(byPath1["src/A.txt"].PriorContentBase64),
+                "The durable before-image for A must hold the ORIGINAL content even after the edit landed.");
+            Assert.AreEqual(OriginalB, Decode(byPath1["src/B.txt"].PriorContentBase64),
+                "The durable before-image for B must hold the ORIGINAL content even after the edit landed.");
+
+            // Pass 2 (resume): SAME runId + SAME RunStore.
+            var pass2 = new EditABThenTriggerGateway(killOnStep: null);
+            var ant2 = BuildAnt(pass2, runStore);
+            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Failure, result.Result);
+            Assert.IsTrue(result.CompensationApplied, "Resume must compensate on the failure trigger.");
+            Assert.AreEqual(OriginalA, await File.ReadAllTextAsync(_pathA).ConfigureAwait(false),
+                "After kill+resume, A must be restored to its ORIGINAL content via the durable before-image.");
+            Assert.AreEqual(OriginalB, await File.ReadAllTextAsync(_pathB).ConfigureAwait(false),
+                "After kill+resume, B must be restored to its ORIGINAL content via the durable before-image.");
+            Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false),
+                "After kill+resume, the trigger file T must be restored to its ORIGINAL content.");
+
+            var logAfterResume = await runStore.ReadCompensationLogAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(1, logAfterResume.Count(e => e.FilePath == "src/A.txt"),
+                "A's before-image must be captured exactly once across kill + resume (not re-snapshotted post-edit).");
+            Assert.AreEqual(1, logAfterResume.Count(e => e.FilePath == "src/B.txt"),
+                "B's before-image must be captured exactly once across kill + resume.");
+        }
+
+        [TestMethod]
+        public async Task RollbackAsync_CalledTwice_IsIdempotent()
+        {
+            // Calling RollbackAsync twice must yield the same final state — no
+            // exception, no corruption (re-writing identical content / deleting an
+            // already-absent file are both safe).
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            var gateway = new EditABThenTriggerGateway();
+            var ant = BuildAnt(gateway, runStore);
+            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(result.CompensationApplied);
+
+            var compensator = new Compensator(runStore);
+            await compensator.RollbackAsync(runId, _workingDir, CancellationToken.None).ConfigureAwait(false);
+            await compensator.RollbackAsync(runId, _workingDir, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OriginalA, await File.ReadAllTextAsync(_pathA).ConfigureAwait(false),
+                "A must remain restored after a double rollback.");
+            Assert.AreEqual(OriginalB, await File.ReadAllTextAsync(_pathB).ConfigureAwait(false),
+                "B must remain restored after a double rollback.");
+            Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false),
+                "T must remain restored after a double rollback.");
+        }
+
+        [TestMethod]
+        public async Task Rollback_OfCreatedFile_DeletesIt_AndIsIdempotent()
+        {
+            // A snapshot whose ExistedBefore is false (the file did not exist before
+            // the action) must, on rollback, DELETE the file the action created — and
+            // deleting an already-absent file on a second rollback must not throw.
+            // Exercises the Compensator restore logic directly (the prescribed seam):
+            // edit_file cannot create a file, so the loop cannot produce this entry,
+            // but the durable log can carry it (e.g. a future creating handler).
+            var runId = Ulid.New();
+            var runStore = new RunStore(_runsRoot);
+            var createdPath = Path.Combine(_workingDir, "src", "C.txt");
+            await File.WriteAllTextAsync(createdPath, "created during run\n").ConfigureAwait(false);
+
+            await runStore.AppendCompensationAsync(
+                new CompensationEntry(runId, 1, "src/C.txt", null, false, DateTimeOffset.UtcNow),
+                CancellationToken.None).ConfigureAwait(false);
+
+            var compensator = new Compensator(runStore);
+            await compensator.RollbackAsync(runId, _workingDir, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsFalse(File.Exists(createdPath), "A file with no before-image must be deleted on rollback.");
+
+            await compensator.RollbackAsync(runId, _workingDir, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsFalse(File.Exists(createdPath), "Deleting an already-absent file on a second rollback must be a no-op.");
+        }
+
+        [TestMethod]
+        public async Task Rollback_PreservesBomAndCrlf_ByteForByte()
+        {
+            // The before-image is captured and restored as raw bytes, so a file
+            // with a UTF-8 BOM and CRLF endings round-trips byte-for-byte. A string
+            // round-trip (the original implementation) would strip the BOM and could
+            // rewrite the line endings — a tree that looks restored but is not.
+            var runId = Ulid.New();
+            var runStore = new RunStore(_runsRoot);
+            var path = Path.Combine(_workingDir, "src", "bom.txt");
+            var original = new byte[] { 0xEF, 0xBB, 0xBF }
+                .Concat(System.Text.Encoding.UTF8.GetBytes("first\r\nsecond\r\n")).ToArray();
+            await File.WriteAllBytesAsync(path, original).ConfigureAwait(false);
+
+            await runStore.AppendCompensationAsync(
+                new CompensationEntry(runId, 1, "src/bom.txt", Convert.ToBase64String(original), true, DateTimeOffset.UtcNow),
+                CancellationToken.None).ConfigureAwait(false);
+
+            // The action mutates the file (BOM dropped, LF endings, different text).
+            await File.WriteAllTextAsync(path, "mutated\n").ConfigureAwait(false);
+
+            var compensator = new Compensator(runStore);
+            await compensator.RollbackAsync(runId, _workingDir, CancellationToken.None).ConfigureAwait(false);
+
+            CollectionAssert.AreEqual(original, await File.ReadAllBytesAsync(path).ConfigureAwait(false),
+                "Rollback must restore the before-image byte-for-byte (BOM + CRLF preserved).");
+        }
+
+        private static string Decode(string? base64)
+            => base64 is null ? string.Empty : System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(base64));
+
+        private IdeAnt BuildAnt(IModelGateway gateway, RunStore runStore)
+        {
+            var dispatcher = new ActionDispatcher(
+            [
+                new ListFilesHandler(),
+                new ReadFileHandler(),
+                new EditFileHandler(),
+                new ReplaceInFileHandler(),
+                new RunTestsHandler(),
+            ]);
+            return new IdeAnt(gateway, dispatcher, runStore, TimeProvider.System);
+        }
+
+        // FailureCondition + a mirrored SuccessCriterion both key on src/B.txt so the
+        // run-start baseline hashes B at its original content and editing B trips the
+        // failure trigger. The verify command is a cheap exit-0.
+        private ExecutionContract CompensationContract(string workingDir, Ulid runId)
+        {
+            var baseContract = new AQueen.App.Engine.Deliberation.Planner().Plan(
+                "make the failing test pass", workingDir, runId);
+            return baseContract with
+            {
+                Environment = baseContract.Environment with { TestCommand = "dotnet --version" },
+                SuccessCriteria =
+                [
+                    // Mirrors the FailureCondition glob so FindFileUnchangedGlob makes
+                    // the run-start baseline hash src/T.txt at its original content.
+                    new SuccessCriterion("t-unchanged", "src/T.txt unchanged", new FileUnchangedCheck("src/T.txt")),
+                    // A criterion that can never pass (the verify command exits 0, not
+                    // 99) so the run never converges early — it must proceed to the
+                    // step that trips the failure condition.
+                    new SuccessCriterion("never", "never converges", new ExitCodeCheck("dotnet --version", 99)),
+                ],
+                FailureConditions =
+                [
+                    new FailureCondition("edit-t", "src/T.txt modified", new FileUnchangedCheck("src/T.txt")),
+                ],
+                MaxSteps = 5,
+            };
+        }
+
+        // Step 1 edits A, step 2 edits B (neither trips), step 3 edits the trigger
+        // file T (trips the FileUnchanged(src/T.txt) failure condition). With
+        // killOnStep set, that step's model call throws (simulated kill) AFTER the
+        // prior steps' activities — edits + before-image snapshots — journaled.
+        private sealed class EditABThenTriggerGateway : IModelGateway
+        {
+            private readonly int? _killOnStep;
+
+            public EditABThenTriggerGateway() : this(null) { }
+
+            public EditABThenTriggerGateway(int? killOnStep) => _killOnStep = killOnStep;
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+
+                if (_killOnStep is { } kill && request.StepNumber == kill)
+                {
+                    throw new InvalidOperationException("simulated process kill mid-run");
+                }
+
+                return request.StepNumber switch
+                {
+                    1 => Task.FromResult(EditResponse("call-1", "src/A.txt", OriginalA, EditedA)),
+                    2 => Task.FromResult(EditResponse("call-2", "src/B.txt", OriginalB, EditedB)),
+                    3 => Task.FromResult(EditResponse("call-3", "src/T.txt", OriginalT, EditedT)),
+                    _ => Task.FromResult(TextResponse("Done.")),
+                };
+            }
+        }
+
+        private static ModelResponse EditResponse(string callId, string path, string oldContent, string newContent)
+        {
+            var input = new JsonObject
+            {
+                ["path"] = path,
+                ["oldContent"] = oldContent,
+                ["newContent"] = newContent,
+            };
+            return ToolUseResponse(callId, "edit_file", input);
+        }
+
+        private static ModelResponse ToolUseResponse(string toolCallId, string toolName, JsonObject input)
+            => new(
+                CallId: Ulid.New(),
+                ModelId: "fake-model",
+                Content:
+                [
+                    new TextBlock("Applying."),
+                    new ToolUseBlock(toolCallId, toolName, JsonSerializer.SerializeToElement(input)),
+                ],
+                StopReason: StopReason.ToolUse,
+                Usage: ZeroUsage(),
+                Attempt: 1,
+                DurationMs: 1,
+                TotalDurationMs: 1);
+
+        private static ModelResponse TextResponse(string text)
+            => new(
+                CallId: Ulid.New(),
+                ModelId: "fake-model",
+                Content: [new TextBlock(text)],
+                StopReason: StopReason.EndTurn,
+                Usage: ZeroUsage(),
+                Attempt: 1,
+                DurationMs: 1,
+                TotalDurationMs: 1);
+
+        private static ModelUsage ZeroUsage() => new(
+            InputTokens: 0, OutputTokens: 0,
+            CacheReadTokens: 0, CacheCreationTokens: 0,
+            Cost: new Money("USD", "0.000000"));
+    }
+}

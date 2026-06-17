@@ -95,6 +95,10 @@ public static partial class ServicesExtensions
         services.AddScoped<IActionHandler, RunTestsHandler>();
         services.AddScoped<IActionDispatcher, ActionDispatcher>();
 
+        // AB#529 saga compensation: durable before-image rollback on a failure
+        // trigger. Registered through the interface; reuses the RunStore seam.
+        services.AddScoped<ICompensator>(sp => new Compensator(sp.GetRequiredService<RunStore>()));
+
         // Human-in-the-loop approval gate (T7 / AB#226). Registered through the
         // interface; consults Comms via ICommsClient. Config-driven and
         // default-OFF (see ApprovalOptions.RequireApprovalForActionKinds).
@@ -116,7 +120,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IRunInputAwaiter>(),
             sp.GetRequiredService<IOptions<InboxConsumerOptions>>(),
             sp.GetRequiredService<IClaudeCliDelegate>(),
-            sp.GetRequiredService<IOptions<EscalationSettings>>()));
+            sp.GetRequiredService<IOptions<EscalationSettings>>(),
+            sp.GetRequiredService<ICompensator>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
