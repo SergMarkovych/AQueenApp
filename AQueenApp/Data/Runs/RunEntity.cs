@@ -1,4 +1,5 @@
 using AQueen.Messages;
+using AQueen.Types.Enums;
 
 namespace AQueen.App.Data.Runs
 {
@@ -29,5 +30,10 @@ namespace AQueen.App.Data.Runs
 
         // Set when background execution threw before producing an Outcome.
         public string Error { get; set; }
+
+        // AB#555: which orchestrator executes this run, persisted as the enum
+        // string. Nullable so rows created before the column existed read back as
+        // null and map to RunMode.Governed.
+        public RunMode? Mode { get; set; }
     }
 }

@@ -39,6 +39,10 @@ namespace AQueen.App.Migrations
                         .HasMaxLength(2000)
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("Mode")
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("OutcomeJson")
                         .HasColumnType("TEXT");
 

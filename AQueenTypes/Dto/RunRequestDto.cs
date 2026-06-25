@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using AQueen.Types.Enums;
 
 namespace AQueen.Dto
 {
@@ -21,5 +22,9 @@ namespace AQueen.Dto
         public string? DomainId { get; set; }
 
         public JsonElement? DomainPayload { get; set; }
+
+        // AB#555: which orchestrator executes the run. Absent => Governed (the
+        // full Queen pipeline) so existing callers are unchanged.
+        public RunMode? RunMode { get; set; }
     }
 }

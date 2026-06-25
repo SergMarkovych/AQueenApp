@@ -5,6 +5,7 @@ using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Serialization;
@@ -45,7 +46,8 @@ namespace AQueen.App.Business.Run
                 domain = new DomainContext(request.DomainId, payload);
             }
 
-            var record = runIndex.Register(request.Goal, request.WorkingDir, domain);
+            var record = runIndex.Register(
+                request.Goal, request.WorkingDir, domain, request.RunMode ?? RunMode.Governed);
             await runQueue.EnqueueAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} registered and enqueued.", record.RunId);
 
@@ -70,6 +72,7 @@ namespace AQueen.App.Business.Run
                 Status = record.Status,
                 Goal = record.Goal,
                 WorkingDir = record.WorkingDir,
+                Mode = record.Mode,
                 CreatedAt = record.CreatedAt,
                 Outcome = record.Outcome,
                 Error = record.Error,
@@ -88,6 +91,7 @@ namespace AQueen.App.Business.Run
                     Status = record.Status,
                     Goal = record.Goal,
                     WorkingDir = record.WorkingDir,
+                    Mode = record.Mode,
                     CreatedAt = record.CreatedAt,
                     Outcome = record.Outcome,
                     Error = record.Error,

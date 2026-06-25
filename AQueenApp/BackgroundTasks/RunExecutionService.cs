@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Data.Runs;
-using AQueen.App.Engine.Deliberation;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -20,6 +19,7 @@ namespace AQueen.App.BackgroundTasks
         IServiceScopeFactory scopeFactory,
         IRunIndex runIndex,
         IRunCancellationRegistry cancellation,
+        IRunModeDispatcher dispatcher,
         ILogger<RunExecutionService> logger) : BackgroundService
     {
         // AB#577: in-process re-drive guard. The resumption scan and a normal
@@ -89,9 +89,15 @@ namespace AQueen.App.BackgroundTasks
             try
             {
                 using var scope = scopeFactory.CreateScope();
-                var queen = scope.ServiceProvider.GetRequiredService<Queen>();
-                var outcome = await queen
-                    .RunAsync(Ulid.Parse(runId), record.Goal, record.WorkingDir, record.Domain, runToken)
+
+                // AB#555: branch on the persisted RunMode. Governed -> Queen,
+                // APrime -> the ungoverned BaselineRunner; an unrecognized mode
+                // throws here (fail loud) and is recorded as a failed run by the
+                // catch below — never a silent governed fallback.
+                var outcome = await dispatcher
+                    .DispatchAsync(
+                        record.Mode, Ulid.Parse(runId), record.Goal, record.WorkingDir,
+                        record.Domain, scope.ServiceProvider, runToken)
                     .ConfigureAwait(false);
                 runIndex.Complete(runId, outcome);
                 logger.LogInformation("Run {RunId} finished: {Result}", runId, outcome.Result);

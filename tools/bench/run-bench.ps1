@@ -35,6 +35,13 @@ param(
 
     [string] $ApiBase = 'http://localhost:5000',
 
+    # AB#555: which orchestrator the API routes the run to. Governed (default) is
+    # the full Queen pipeline and reproduces today's exact behavior; APrime is the
+    # AB#554 scaffolded-ungoverned BaselineRunner. Sent on the POST body as the
+    # snake_case wire value the RunMode enum's JsonConverter expects.
+    [ValidateSet('Governed', 'APrime')]
+    [string] $RunMode = 'Governed',
+
     [string] $FixturesRoot = 'D:\git\AQueenApp\tests\Fixtures',
 
     [string] $SandboxRoot = 'D:\git\AQueenApp\tests\Fixtures\.aqueen-runs\bench',
@@ -160,13 +167,21 @@ function Resolve-FixtureGoal {
     return $DefaultGoal
 }
 
+# AB#555: map the PowerShell-friendly enum NAME (-RunMode) to the snake_case_lower
+# wire value the RunMode enum's [JsonConverter(SnakeCaseLowerEnumConverter)] expects
+# on POST /api/runs (Governed=>governed, APrime=>a_prime). The API's enum converter
+# matches case-insensitively, but we send the canonical value to be explicit.
+$script:RunModeWire = @{ Governed = 'governed'; APrime = 'a_prime' }
+
 function Start-AqueenRun {
     param(
         [Parameter(Mandatory)][string] $ApiBase,
         [Parameter(Mandatory)][string] $Goal,
-        [Parameter(Mandatory)][string] $WorkingDir
+        [Parameter(Mandatory)][string] $WorkingDir,
+        [Parameter(Mandatory)][string] $RunMode
     )
-    $body = @{ goal = $Goal; workingDir = $WorkingDir } | ConvertTo-Json -Compress
+    $bodyMap = [ordered]@{ goal = $Goal; workingDir = $WorkingDir; runMode = $script:RunModeWire[$RunMode] }
+    $body = $bodyMap | ConvertTo-Json -Compress
     $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/runs" -ContentType 'application/json' -Body $body
     return $resp.runId
 }
@@ -208,6 +223,7 @@ $summaryFile = Join-Path $batchOutDir 'summary.md'
 $batchMeta = [ordered]@{
     batchId          = $batchId
     config           = $Config
+    runMode          = $RunMode
     trials           = $Trials
     fixtures         = $Fixtures
     apiBase          = $ApiBase
@@ -221,6 +237,7 @@ $batchMeta | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $batc
 
 Write-Host ("Batch:    {0}" -f $batchId) -ForegroundColor Cyan
 Write-Host ("Config:   {0}" -f $Config)
+Write-Host ("RunMode:  {0}" -f $RunMode)
 Write-Host ("Fixtures: {0}" -f ($Fixtures -join ', '))
 Write-Host ("Trials:   {0}" -f $Trials)
 Write-Host ("API:      {0}" -f $ApiBase)
@@ -289,7 +306,7 @@ foreach ($fx in $Fixtures) {
         try {
             Copy-FixtureTree -Src $src -Dst $sandboxLocal
             $effectiveGoal = Resolve-FixtureGoal -FixtureSrc $src -DefaultGoal $Goal
-            $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $effectiveGoal -WorkingDir $sandboxApi
+            $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $effectiveGoal -WorkingDir $sandboxApi -RunMode $RunMode
             Write-Host ("  runId={0}" -f $runId) -ForegroundColor DarkGray
             $resp = Wait-AqueenRun -ApiBase $ApiBase -RunId $runId -TimeoutSec $PerRunTimeoutSec -PollSec $PollIntervalSec
             $cellEnd = Get-Date
@@ -298,6 +315,7 @@ foreach ($fx in $Fixtures) {
             $row = [ordered]@{
                 batchId         = $batchId
                 config          = $Config
+                runMode         = $RunMode
                 fixture         = $fx
                 trial           = $t
                 runId           = $runId
@@ -364,6 +382,7 @@ foreach ($fx in $Fixtures) {
             $row = [ordered]@{
                 batchId         = $batchId
                 config          = $Config
+                runMode         = $RunMode
                 fixture         = $fx
                 trial           = $t
                 runId           = $null

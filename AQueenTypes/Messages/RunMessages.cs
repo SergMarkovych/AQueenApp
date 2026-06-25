@@ -38,6 +38,10 @@ namespace AQueen.Messages
 
         public string WorkingDir { get; set; }
 
+        // AB#555: which path executed — Governed (full spine) or APrime
+        // (scaffolded-ungoverned baseline). Lets run history tell them apart.
+        public AQueen.Types.Enums.RunMode Mode { get; set; }
+
         public DateTimeOffset CreatedAt { get; set; }
 
         // Set when the run finished (Succeeded / Failed / Stopped via the engine).

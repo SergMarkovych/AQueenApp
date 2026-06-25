@@ -1,6 +1,7 @@
 using AQueen.Messages;
 using AQueen.Types;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
 
 namespace AQueen.App.Data.Runs
 {
@@ -38,6 +39,10 @@ namespace AQueen.App.Data.Runs
         // ADR-0011: the domain selected for this run, threaded to the Planner.
         // Null for domain-agnostic runs.
         public DomainContext Domain { get; init; }
+
+        // AB#555: which orchestrator executes this run. Defaults to Governed so
+        // pre-existing rows (column added later) read back as the governed path.
+        public RunMode Mode { get; init; }
     }
 
     // The run index: a queryable record of every run and its status. Phase D
@@ -46,7 +51,7 @@ namespace AQueen.App.Data.Runs
     public interface IRunIndex
     {
         // Creates a new run record (status Pending) with a freshly generated id.
-        RunRecord Register(string goal, string workingDir, DomainContext domain = null);
+        RunRecord Register(string goal, string workingDir, DomainContext domain = null, RunMode mode = RunMode.Governed);
 
         // Returns the record, or null if no run has that id.
         RunRecord Get(string runId);

@@ -15,6 +15,11 @@ public static partial class ServicesExtensions
         services.AddSingleton<IRunIndex, EfRunIndex>();
         services.AddSingleton<RunQueue>();
 
+        // AB#555: the run-mode execution seam. Singleton — it is stateless and
+        // resolves the (scoped) Queen / BaselineRunner from the per-run scope it
+        // is handed at dispatch time, so it holds no captive scoped dependency.
+        services.AddSingleton<IRunModeDispatcher, RunModeDispatcher>();
+
         // AB#537: re-enqueue runs interrupted by a previous shutdown/kill. Registered
         // BEFORE RunExecutionService because IHostedService startup is sequential in
         // registration order: RunResumptionService.StartAsync is awaited to completion

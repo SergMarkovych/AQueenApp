@@ -78,6 +78,7 @@ namespace AQueen.Tests.BackgroundTasks
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 index,
                 new RunCancellationRegistry(),
+                new RunModeDispatcher(),
                 NullLogger<RunExecutionService>.Instance,
                 gate);
         }
@@ -89,9 +90,10 @@ namespace AQueen.Tests.BackgroundTasks
             IServiceScopeFactory scopeFactory,
             IRunIndex runIndex,
             IRunCancellationRegistry cancellation,
+            IRunModeDispatcher dispatcher,
             ILogger<RunExecutionService> logger,
             ManualResetEventSlim gate)
-            : RunExecutionService(queue, scopeFactory, runIndex, cancellation, logger)
+            : RunExecutionService(queue, scopeFactory, runIndex, cancellation, dispatcher, logger)
         {
             private int _driveCount;
 
@@ -123,7 +125,7 @@ namespace AQueen.Tests.BackgroundTasks
                 Status = RunStatus.Running,
             };
 
-            public RunRecord Register(string goal, string workingDir, DomainContext domain = null)
+            public RunRecord Register(string goal, string workingDir, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
                 => throw new NotSupportedException();
 
             public RunRecord Get(string id) => id == _record.RunId ? _record : null;

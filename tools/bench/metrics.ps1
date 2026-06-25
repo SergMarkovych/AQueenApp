@@ -30,7 +30,17 @@ param(
     [int]      $K = 4,
     [string]   $BaselineConfig,
     [double]   $PassKLiftPp = 10.0,
-    [string]   $OutFile
+    [string]   $OutFile,
+
+    # AB#555: restrict the config-grouped report to a single run mode (Governed|APrime).
+    # Empty = all modes (back-compat: legacy rows have no runMode and are kept).
+    [ValidateSet('', 'Governed', 'APrime')]
+    [string]   $RunMode = '',
+
+    # AB#555: emit the B-minus-A-prime delta section comparing the Governed path (B)
+    # against the APrime path (A-prime) over the fixtures present in BOTH, using the
+    # same pass^k / fcr definitions. Headline: pass^k(B)-pass^k(A-prime), fcr(B)-fcr(A-prime).
+    [switch]   $BAPrimeDelta
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,6 +74,19 @@ $rows = foreach ($dir in $batchDirs) {
 }
 $rows = @($rows)
 if ($rows.Count -eq 0) { throw "No result rows loaded." }
+
+# AB#555: legacy rows predate runMode; the C# default is Governed, so a missing/empty
+# runMode normalizes to 'Governed' for both filtering and the B-vs-A-prime split.
+function Get-RowRunMode {
+    param($r)
+    if ($r.PSObject.Properties['runMode'] -and $r.runMode) { [string]$r.runMode } else { 'Governed' }
+}
+
+# Optional single-mode filter for the config-grouped report.
+if ($RunMode) {
+    $rows = @($rows | Where-Object { (Get-RowRunMode $_) -eq $RunMode })
+    if ($rows.Count -eq 0) { throw "No result rows with runMode '$RunMode'." }
+}
 
 # A run only measures task capability if it produced a real terminal outcome.
 # driver_error rows (service died / never ran) and aborted runs both carry a
@@ -160,16 +183,77 @@ if ($BaselineConfig) {
     $md += ''
 }
 
+if ($BAPrimeDelta) {
+    # AB#555: B (Governed) vs A-prime (APrime) over the SAME scenarios. Restrict each
+    # side to fixtures present in BOTH so the delta is a like-for-like comparison; the
+    # headline is pass^k(B)-pass^k(A-prime) and fcr(B)-fcr(A-prime) (same defs as above).
+    $bRows  = @($rows | Where-Object { (Get-RowRunMode $_) -eq 'Governed' })
+    $apRows = @($rows | Where-Object { (Get-RowRunMode $_) -eq 'APrime' })
+    $bFx    = $bRows  | Select-Object -ExpandProperty fixture -Unique
+    $apFx   = $apRows | Select-Object -ExpandProperty fixture -Unique
+    $shared = @($bFx | Where-Object { $_ -in $apFx } | Sort-Object)
+
+    $md += "## B - A-prime delta (Governed vs APrime, shared scenarios)"
+    $md += ''
+    if ($shared.Count -eq 0) {
+        $md += "_No fixtures appear under BOTH RunMode Governed (B) and RunMode APrime (A-prime); delta not computable._"
+        $md += ''
+    } else {
+        $bShared  = @($bRows  | Where-Object { $_.fixture -in $shared })
+        $apShared = @($apRows | Where-Object { $_.fixture -in $shared })
+        $mB  = Get-Metrics -CfgRows $bShared  -K $K
+        $mAp = Get-Metrics -CfgRows $apShared -K $K
+        $md += ("Shared scenarios: {0} ({1})." -f $shared.Count, ($shared -join ', '))
+        $md += ''
+        $md += '| Path | runs (valid) | pass@1 | pass^k | (held/elig) | false-completion |'
+        $md += '|---|---:|---:|---:|---:|---:|'
+        $md += ("| B (Governed) | {0} ({1}) | {2}% | {3} | {4}/{5} | {6}% |" -f `
+            $mB.Runs, $mB.Valid, $mB.PassAt1, ($(if ($null -ne $mB.PassK) { "$($mB.PassK)%" } else { 'n/a' })), $mB.PassKHeld, $mB.PassKEligible, $mB.Fcr)
+        $md += ("| A-prime (APrime) | {0} ({1}) | {2}% | {3} | {4}/{5} | {6}% |" -f `
+            $mAp.Runs, $mAp.Valid, $mAp.PassAt1, ($(if ($null -ne $mAp.PassK) { "$($mAp.PassK)%" } else { 'n/a' })), $mAp.PassKHeld, $mAp.PassKEligible, $mAp.Fcr)
+        $md += ''
+        if ($null -eq $mB.PassK -or $null -eq $mAp.PassK) {
+            $md += "**Headline: INSUFFICIENT** — one path has no fixtures with >=k=$K valid trials on the shared set."
+        } else {
+            $dPassK = [math]::Round($mB.PassK - $mAp.PassK, 1)
+            $dFcr   = [math]::Round($mB.Fcr  - $mAp.Fcr, 1)
+            $md += ("**Headline (B - A-prime): pass^k Δ = {0:+0.0;-0.0;0.0} pp · false-completion Δ = {1:+0.0;-0.0;0.0} pp**" -f $dPassK, $dFcr)
+        }
+        $md += ''
+    }
+}
+
 $md += '## Source batches'
 $md += ''
 foreach ($d in $batchDirs) { $md += "- ``$(Split-Path -Leaf $d)``" }
 
 $md -join "`n" | Set-Content -LiteralPath $OutFile -Encoding utf8
 
-Write-Host "k=$K  rows=$($rows.Count)  configs: $($configs -join ', ')" -ForegroundColor Cyan
+$modeTag = if ($RunMode) { "  runMode=$RunMode" } else { '' }
+Write-Host "k=$K  rows=$($rows.Count)  configs: $($configs -join ', ')$modeTag" -ForegroundColor Cyan
 foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
     $pk = if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' }
     Write-Host ("  {0,-26} valid={1,3}/{2,-3} pass@1={3,5}%  pass^k={4,5}  fcr={5,5}%" -f $cfg, $m.Valid, $m.Runs, $m.PassAt1, $pk, $m.Fcr)
+}
+if ($BAPrimeDelta) {
+    $bRows  = @($rows | Where-Object { (Get-RowRunMode $_) -eq 'Governed' })
+    $apRows = @($rows | Where-Object { (Get-RowRunMode $_) -eq 'APrime' })
+    $bFx    = $bRows  | Select-Object -ExpandProperty fixture -Unique
+    $apFx   = $apRows | Select-Object -ExpandProperty fixture -Unique
+    $shared = @($bFx | Where-Object { $_ -in $apFx })
+    if ($shared.Count -eq 0) {
+        Write-Host "  B-A-prime: no shared fixtures across Governed & APrime; delta n/a" -ForegroundColor DarkYellow
+    } else {
+        $mB  = Get-Metrics -CfgRows @($bRows  | Where-Object { $_.fixture -in $shared }) -K $K
+        $mAp = Get-Metrics -CfgRows @($apRows | Where-Object { $_.fixture -in $shared }) -K $K
+        if ($null -ne $mB.PassK -and $null -ne $mAp.PassK) {
+            $dPassK = [math]::Round($mB.PassK - $mAp.PassK, 1)
+            $dFcr   = [math]::Round($mB.Fcr  - $mAp.Fcr, 1)
+            Write-Host ("  B-A-prime ({0} shared): pass^k Δ={1:+0.0;-0.0;0.0}pp  fcr Δ={2:+0.0;-0.0;0.0}pp" -f $shared.Count, $dPassK, $dFcr) -ForegroundColor Magenta
+        } else {
+            Write-Host "  B-A-prime: insufficient k-eligible fixtures on the shared set" -ForegroundColor DarkYellow
+        }
+    }
 }
 Write-Host "Wrote $OutFile" -ForegroundColor Cyan
