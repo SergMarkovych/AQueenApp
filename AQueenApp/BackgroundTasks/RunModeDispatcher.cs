@@ -33,7 +33,7 @@ namespace AQueen.App.BackgroundTasks
                 RunMode.APrime => scope.GetRequiredService<BaselineRunner>()
                     .RunAsync(runId, goal, workingDir, ct),
                 _ => throw new NotSupportedException(
-                    $"RunMode '{mode}' is not implemented (naked path A is AB#527)."),
+                    $"RunMode '{mode}' has no orchestrator (the naked path A is AB#527; an out-of-range value indicates data corruption)."),
             };
         }
     }
