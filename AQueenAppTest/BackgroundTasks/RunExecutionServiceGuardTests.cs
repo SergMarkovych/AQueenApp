@@ -78,6 +78,7 @@ namespace AQueen.Tests.BackgroundTasks
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 index,
                 new RunCancellationRegistry(),
+                new RunModeDispatcher(),
                 NullLogger<RunExecutionService>.Instance,
                 gate);
         }
@@ -89,9 +90,10 @@ namespace AQueen.Tests.BackgroundTasks
             IServiceScopeFactory scopeFactory,
             IRunIndex runIndex,
             IRunCancellationRegistry cancellation,
+            IRunModeDispatcher dispatcher,
             ILogger<RunExecutionService> logger,
             ManualResetEventSlim gate)
-            : RunExecutionService(queue, scopeFactory, runIndex, cancellation, logger)
+            : RunExecutionService(queue, scopeFactory, runIndex, cancellation, dispatcher, logger)
         {
             private int _driveCount;
 
