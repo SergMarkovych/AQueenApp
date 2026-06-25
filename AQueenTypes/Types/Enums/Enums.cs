@@ -41,6 +41,18 @@ public enum AutonomyLevel
     Bounded,
 }
 
+// AB#555: which orchestrator executes a run. Governed is the full Queen
+// pipeline (the default, back-compat). APrime is the AB#554 scaffolded-
+// ungoverned BaselineRunner baseline. The naked path (AB#527) is deliberately
+// NOT a member — an unrecognized mode must fail loud at the executor, never
+// silently behave as Governed.
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<RunMode>))]
+public enum RunMode
+{
+    Governed,
+    APrime,
+}
+
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<EnvironmentKind>))]
 public enum EnvironmentKind
 {

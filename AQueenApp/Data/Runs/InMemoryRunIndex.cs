@@ -21,7 +21,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, DomainContext domain = null)
+        public RunRecord Register(string goal, string workingDir, DomainContext domain = null, RunMode mode = RunMode.Governed)
         {
             var record = new RunRecord
             {
@@ -31,6 +31,7 @@ namespace AQueen.App.Data.Runs
                 CreatedAt = _clock.GetUtcNow(),
                 Status = RunStatus.Pending,
                 Domain = domain,
+                Mode = mode,
             };
             _runs[record.RunId] = record;
             return record;

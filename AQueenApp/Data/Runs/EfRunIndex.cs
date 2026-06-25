@@ -26,7 +26,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, DomainContext domain = null)
+        public RunRecord Register(string goal, string workingDir, DomainContext domain = null, RunMode mode = RunMode.Governed)
         {
             var entity = new RunEntity
             {
@@ -36,6 +36,7 @@ namespace AQueen.App.Data.Runs
                 Status = RunStatus.Pending,
                 CreatedAt = _clock.GetUtcNow(),
                 DomainJson = domain is null ? null : JsonSerializer.Serialize(domain, AQueenJson.Options),
+                Mode = mode,
             };
 
             using var context = _contextFactory.CreateDbContext();
@@ -150,6 +151,7 @@ namespace AQueen.App.Data.Runs
                 Outcome = outcome,
                 Error = entity.Error,
                 Domain = domain,
+                Mode = entity.Mode ?? RunMode.Governed,
             };
         }
     }

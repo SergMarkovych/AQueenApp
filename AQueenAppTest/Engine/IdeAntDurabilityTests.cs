@@ -479,7 +479,7 @@ namespace AQueen.Tests.Engine
 
             public RunRecord Get(string runId) => _records.Find(r => r.RunId == runId);
 
-            public RunRecord Register(string goal, string workingDir, DomainContext domain = null)
+            public RunRecord Register(string goal, string workingDir, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
                 => throw new NotSupportedException();
 
             public void MarkRunning(string runId) => throw new NotSupportedException();

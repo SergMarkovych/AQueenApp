@@ -103,7 +103,18 @@ namespace AQueen.Tests.BackgroundTasks
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 index,
                 new RunCancellationRegistry(),
+                new ThrowingDispatcher(),
                 NullLogger<RunExecutionService>.Instance);
+        }
+
+        // These tests drive HandleRunCancellationAsync directly, never the dispatch
+        // path, so the dispatcher must never be invoked.
+        private sealed class ThrowingDispatcher : IRunModeDispatcher
+        {
+            public Task<Outcome> DispatchAsync(
+                AQueen.Types.Enums.RunMode mode, AQueen.Types.Ids.Ulid runId, string goal, string workingDir,
+                DomainContext domain, IServiceProvider scope, CancellationToken ct)
+                => throw new NotSupportedException("Dispatch must not run on the cancellation path.");
         }
 
         // Records NotifyCompleted calls + the token handed to cleanup; can throw to
@@ -138,7 +149,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             public string FailedWith { get; private set; }
 
-            public RunRecord Register(string goal, string workingDir, DomainContext domain = null)
+            public RunRecord Register(string goal, string workingDir, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
                 => throw new NotSupportedException();
 
             public RunRecord Get(string runId) => null;

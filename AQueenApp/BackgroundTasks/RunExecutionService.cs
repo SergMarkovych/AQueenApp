@@ -1,6 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Data.Runs;
-using AQueen.App.Engine.Deliberation;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -16,6 +15,7 @@ namespace AQueen.App.BackgroundTasks
         IServiceScopeFactory scopeFactory,
         IRunIndex runIndex,
         IRunCancellationRegistry cancellation,
+        IRunModeDispatcher dispatcher,
         ILogger<RunExecutionService> logger) : BackgroundService
     {
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -29,7 +29,7 @@ namespace AQueen.App.BackgroundTasks
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A background worker must not terminate because one run threw; "
                 + "the failure is recorded against the run and the loop continues.")]
-        private async Task ExecuteRunAsync(string runId, CancellationToken stoppingToken)
+        internal async Task ExecuteRunAsync(string runId, CancellationToken stoppingToken)
         {
             var record = runIndex.Get(runId);
             if (record is null)
@@ -48,9 +48,15 @@ namespace AQueen.App.BackgroundTasks
             try
             {
                 using var scope = scopeFactory.CreateScope();
-                var queen = scope.ServiceProvider.GetRequiredService<Queen>();
-                var outcome = await queen
-                    .RunAsync(Ulid.Parse(runId), record.Goal, record.WorkingDir, record.Domain, runToken)
+
+                // AB#555: branch on the persisted RunMode. Governed -> Queen,
+                // APrime -> the ungoverned BaselineRunner; an unrecognized mode
+                // throws here (fail loud) and is recorded as a failed run by the
+                // catch below — never a silent governed fallback.
+                var outcome = await dispatcher
+                    .DispatchAsync(
+                        record.Mode, Ulid.Parse(runId), record.Goal, record.WorkingDir,
+                        record.Domain, scope.ServiceProvider, runToken)
                     .ConfigureAwait(false);
                 runIndex.Complete(runId, outcome);
                 logger.LogInformation("Run {RunId} finished: {Result}", runId, outcome.Result);
