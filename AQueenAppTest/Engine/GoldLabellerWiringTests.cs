@@ -209,7 +209,8 @@ namespace AQueen.Tests.Engine
                 {
                     ["ModelGateway:Provider"] = "ollama",
                     ["OllamaSettings:BaseUrl"] = "http://localhost:11434",
-                    ["OllamaSettings:Model"] = "qwen2.5-coder:14b",
+                    ["OllamaSettings:Model"] =
+                        Environment.GetEnvironmentVariable("AQUEEN_JUDGE_MODEL") ?? "qwen2.5-coder:14b",
                 })
                 .Build();
 
