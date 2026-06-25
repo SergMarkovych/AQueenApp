@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Data.Runs;
 using AQueen.Types.Ids;
@@ -10,7 +11,10 @@ namespace AQueen.App.BackgroundTasks
     // Drains RunQueue and executes each run off the request thread, so
     // POST /api/runs can return 202 immediately. One run at a time at v1
     // (SingleReader queue) — concurrency is a later tuning concern.
-    public sealed class RunExecutionService(
+    //
+    // AB#577: not sealed so the drive seam (DriveRunAsync) is overridable in tests
+    // that must hold a drive in-flight to exercise the duplicate-drive guard.
+    public class RunExecutionService(
         RunQueue queue,
         IServiceScopeFactory scopeFactory,
         IRunIndex runIndex,
@@ -18,6 +22,19 @@ namespace AQueen.App.BackgroundTasks
         IRunModeDispatcher dispatcher,
         ILogger<RunExecutionService> logger) : BackgroundService
     {
+        // AB#577: in-process re-drive guard. The resumption scan and a normal
+        // dequeue both funnel into ExecuteRunAsync, and after a hard kill the
+        // EF-backed index keeps a run at Running with a journal + no outcome —
+        // the SAME on-disk signature whether it was interrupted or is genuinely
+        // still in-flight. So a restart / overlapping resumption can present an
+        // already-executing runId for a second concurrent drive, which is
+        // undefined (journal replay makes ACTIONS idempotent, not two passes).
+        // TryAdd before driving / Remove in finally guarantees one drive per
+        // runId IN THIS PROCESS. Cross-instance overlap (two hosts) is NOT
+        // covered — that needs a persistent lease/CAS on the index and is a
+        // documented follow-up, out of scope for AB#577.
+        private readonly ConcurrentDictionary<string, byte> _inflight = new();
+
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             await foreach (var runId in queue.DequeueAllAsync(stoppingToken).ConfigureAwait(false))
@@ -26,9 +43,6 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-            Justification = "A background worker must not terminate because one run threw; "
-                + "the failure is recorded against the run and the loop continues.")]
         internal async Task ExecuteRunAsync(string runId, CancellationToken stoppingToken)
         {
             var record = runIndex.Get(runId);
@@ -38,6 +52,33 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
+            // AB#577: claim the runId before driving. A false TryAdd means this run
+            // is already being driven in THIS process (a resumption re-enqueue of a
+            // still-executing run, or an overlapping pass) — skip the duplicate drive.
+            if (!_inflight.TryAdd(runId, 0))
+            {
+                logger.LogWarning("Run {RunId} already executing; skipping duplicate drive.", runId);
+                return;
+            }
+
+            try
+            {
+                await DriveRunAsync(runId, record, stoppingToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _inflight.TryRemove(runId, out _);
+            }
+        }
+
+        // The actual Queen-backed drive of one run. AB#577: virtual so a test can
+        // substitute a controllable/blocking fake drive to prove the in-flight
+        // guard funnels two presentations of one runId into exactly one drive.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A background worker must not terminate because one run threw; "
+                + "the failure is recorded against the run and the loop continues.")]
+        internal virtual async Task DriveRunAsync(string runId, RunRecord record, CancellationToken stoppingToken)
+        {
             runIndex.MarkRunning(runId);
 
             // AB#502: register a per-run token linked to the host token so /control

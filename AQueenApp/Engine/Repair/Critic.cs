@@ -19,7 +19,7 @@ namespace AQueen.App.Engine.Repair;
 public sealed class Critic
 {
     private const string CallerActorId = "critic";
-    private const string SubmitVerdictTool = "submit_verdict";
+    internal const string SubmitVerdictTool = "submit_verdict";
 
     private const string SystemRole =
         "You are the Critic for AQueen. You review an execution ledger and submit your "
@@ -52,7 +52,7 @@ public sealed class Critic
         + "Cite the specific step number when you escalate.";
 
     // Constant JSON Schema for the verdict tool — built once.
-    private static readonly JsonElement VerdictToolSchema = JsonDocument.Parse(
+    internal static readonly JsonElement VerdictToolSchema = JsonDocument.Parse(
         """
         {
           "type": "object",
@@ -191,7 +191,7 @@ public sealed class Critic
         return raised;
     }
 
-    private static (CriticVerdict Verdict, string Notes) ParseToolInput(JsonElement input)
+    internal static (CriticVerdict Verdict, string Notes) ParseToolInput(JsonElement input)
     {
         var verdict = input.TryGetProperty("verdict", out var v)
             ? MapVerdict(v.GetString())
@@ -229,7 +229,7 @@ public sealed class Critic
             "Critic returned no submit_verdict tool call and the response was not parseable JSON: " + responseText);
     }
 
-    private static CriticVerdict MapVerdict(string verdictText) => verdictText switch
+    internal static CriticVerdict MapVerdict(string verdictText) => verdictText switch
     {
         "pass" => CriticVerdict.Pass,
         "concerns" => CriticVerdict.Concerns,
