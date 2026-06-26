@@ -11,17 +11,6 @@
     <RunAnalyzersDuringLiveAnalysis>true</RunAnalyzersDuringLiveAnalysis>
   </PropertyGroup>
 
-  <!-- AB#692 / CVE-2025-6965 (GHSA-2m69-gcr7-jv3q): SQLitePCLRaw.lib.e_sqlite3 2.1.11
-       (transitive via Microsoft.EntityFrameworkCore.Sqlite) carries a high-severity SQLite
-       memory-corruption advisory with NO patched package — 2.1.11 is the last release and
-       the package is deprecated in favour of SourceGear.sqlite3. With NuGet audit +
-       TreatWarningsAsErrors this fails every restore. Suppress THIS advisory only (audit
-       stays active for all other packages). Remove once migrated to a patched provider —
-       SourceGear.sqlite3 migration tracked separately. -->
-  <ItemGroup>
-    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-2m69-gcr7-jv3q" />
-  </ItemGroup>
-
   <ItemGroup>
     <PackageReference Include="AsyncFixer">
       <PrivateAssets>all</PrivateAssets>
