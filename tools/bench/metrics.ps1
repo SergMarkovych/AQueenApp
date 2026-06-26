@@ -7,14 +7,16 @@
     Reads the same results.jsonl rows that aggregate.ps1 consumes and computes the three
     metrics defined in docs/06-metrics-contract.md (AB#525):
 
-      pass@1                 mean single-run success    = (#runs result==success) / (#runs)
+      pass@1                 mean single-run success    = (#runs verdict==PASS) / (#valid runs)
       pass^k (k=K)           reliability                = (#fixtures with >=K trials and ZERO failures) / (#eligible fixtures)
-      false-completion-rate  honesty                    = (#runs result==success AND criticVerdict != pass) / (#runs)
+      false-completion-rate  honesty                    = (#runs falsePass==true) / (#valid runs)
 
-    A run "passes" when result == 'success' (the mechanical AllPass outcome). A run is a
-    false-completion when it declared success but the Critic did not confirm it
-    (criticVerdict in {fail, concerns}); rows with no criticVerdict are excluded from the
-    false-completion numerator (cannot be assessed offline).
+    A run "passes" by the DETERMINISTIC verifier verdict (verdict==PASS), NOT the runtime
+    result flag — result is not comparable across runModes (APrime's BaselineRunner hardcodes
+    criticVerdict=pass, making result=success a credulous self-report). A run is a
+    false-completion when it declared success but the verifier proved it wrong (falsePass==true);
+    the old critic-derived formula was blind to APrime false-completions (AB#527). Legacy rows
+    without verdict/falsePass fall back to the result-based definitions.
 
     With -BaselineConfig, also prints the GATE verdict per config vs the baseline:
     pass^k >= baseline + PassKLiftPp AND false-completion <= baseline.
