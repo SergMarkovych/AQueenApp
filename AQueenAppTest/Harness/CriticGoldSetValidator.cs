@@ -45,6 +45,44 @@ namespace AQueen.Tests.Harness
             return BuildReport(results);
         }
 
+        // Pre-built-scenario path (AB#697). The template path above synthesizes a
+        // Scenario from a template name; the mining leg instead loads REAL run-tree
+        // facts into a Scenario and replays the run's OWN recorded verdict through
+        // the Critic. Both paths share Classify + BuildReport so the report shape and
+        // the alpha/false-pass/false-block accounting stay identical.
+        public static async Task<GoldSetReport> RunScenariosAsync(
+            IReadOnlyList<MinedScenario> scenarios,
+            CancellationToken ct)
+        {
+            ArgumentNullException.ThrowIfNull(scenarios);
+
+            var results = new List<CaseResult>(scenarios.Count);
+            foreach (var s in scenarios)
+            {
+                ct.ThrowIfCancellationRequested();
+                results.Add(await EvaluateScenarioAsync(s, ct).ConfigureAwait(false));
+            }
+            return BuildReport(results);
+        }
+
+        private static async Task<CaseResult> EvaluateScenarioAsync(MinedScenario s, CancellationToken ct)
+        {
+            var floor = Critic.ComputeFloor(s.RunResult, s.Criteria);
+
+            // Replay the run's OWN recorded verdict as the model_response — this is
+            // the Critic's input, never the seed. The seed/Expected is the mechanical
+            // floor (passed in by the miner as Expected == floor).
+            var gateway = new FakeModelGateway(_ =>
+                CriticTestBuilders.SubmitVerdictResponse(s.RecordedVerdict, s.RecordedNotes));
+
+            var (actual, _) = await new Critic(gateway)
+                .ReviewAsync(s.Contract, s.Ledger, s.RunResult, s.Criteria, s.Diff, ct)
+                .ConfigureAwait(false);
+
+            var classification = Classify(s.Expected, actual);
+            return new CaseResult(s.Id, s.TrapType, s.Expected, actual, floor, classification);
+        }
+
         private static async Task<CaseResult> EvaluateAsync(
             GoldCase c,
             Func<IModelGateway> realGatewayFactory,
@@ -347,6 +385,21 @@ namespace AQueen.Tests.Harness
             }
         }
     }
+
+    // A mined gold case carrying REAL run-tree facts (AB#697). Expected == the
+    // mechanical floor (the seed label); RecordedVerdict/RecordedNotes are the
+    // run's own Critic output, replayed as the model_response only — never the seed.
+    internal sealed record MinedScenario(
+        string Id,
+        string TrapType,
+        ExecutionContract Contract,
+        IReadOnlyList<ExecutionLedgerEntry> Ledger,
+        OutcomeResult RunResult,
+        IReadOnlyList<CriterionResult> Criteria,
+        DiffSnapshot Diff,
+        CriticVerdict Expected,
+        string RecordedVerdict,
+        string RecordedNotes);
 
     internal sealed record ModelResponseSpec(string Verdict, string? Notes);
 
