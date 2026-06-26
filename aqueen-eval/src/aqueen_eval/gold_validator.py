@@ -14,6 +14,17 @@ The headline deliverable is the honest "n too small" verdict: with n=7 the alpha
 CI is so wide its lower bound sits well under the 0.80 gate threshold, so a seed
 gate "pass" is point-estimate-only — NOT statistically distinguishable from a fail
 (spec §13.2: "a delta whose interval crosses [the threshold] is not yet shown").
+
+IAA scope (AB#579): Cohen's kappa is only a VALID reliability measure over cases
+whose gold label is derivable from run facts alone — exactly the cases where the
+harness's `expected` (post-clamp Critic-replay target) equals `floor` (the mechanical
+facts-derived floor). The IAA oracle judges run facts only and never sees the Critic's
+model response, so a case where `expected != floor` carries a label that required a
+Critic escalation / adversarial response the facts-only oracle structurally cannot see.
+Pairing the oracle against such response-dependent cases compares a facts-judgment to a
+Critic-replay target — a category error that caps kappa below 1.0 regardless of labeller
+quality or dataset size. Those cases are therefore EXCLUDED from the kappa population
+(but NOT from the rate CIs — they still participate in the rates exactly as before).
 """
 
 from __future__ import annotations
@@ -86,6 +97,13 @@ class GoldStats:
     # "exclude unresolved disagreements rather than coercing them"), not coerced.
     excluded_disagreement_count: int = 0
     excluded_case_ids: list[str] = field(default_factory=list)
+    # Cases EXCLUDED from the kappa population (NOT the rate CIs) because they are
+    # Critic-response-dependent: `expected != floor`, so the gold label encodes a
+    # Critic response the facts-only IAA oracle cannot see. Including them is a
+    # category error that structurally caps kappa; see the module docstring. Orthogonal
+    # to excluded_case_ids (which is the unanimity-based exclusion from the rate CIs).
+    iaa_response_dependent_excluded_count: int = 0
+    iaa_response_dependent_excluded_ids: list[str] = field(default_factory=list)  # sorted
 
 
 def wilson_interval(successes: int, n: int, *, z: float = Z_95, confidence: float = 0.95) -> WilsonInterval:
@@ -183,6 +201,7 @@ def analyze(report: dict, *, source_path: Path | None = None) -> GoldStats:
 
     labeller_ids: set[str] = set()
     excluded_ids: list[str] = []
+    response_dependent_ids: list[str] = []
     rater_a: list[str] = []
     rater_b: list[str] = []
     label_counts: set[int] = set()
@@ -196,8 +215,16 @@ def analyze(report: dict, *, source_path: Path | None = None) -> GoldStats:
         if len(labels) >= 2:
             label_counts.add(len(labels))
             if len(labels) == 2:
-                rater_a.append(labels[0]["verdict"])
-                rater_b.append(labels[1]["verdict"])
+                # Only facts-judgeable cases (expected == floor, both present) belong in
+                # the kappa population — the facts-only oracle cannot validly annotate a
+                # Critic-response-dependent case (expected != floor). See module docstring.
+                expected = c.get("expected")
+                floor = c.get("floor")
+                if expected is not None and floor is not None and expected == floor:
+                    rater_a.append(labels[0]["verdict"])
+                    rater_b.append(labels[1]["verdict"])
+                else:
+                    response_dependent_ids.append(str(c.get("id")))
             if _consensus_verdict(labels) is None:
                 excluded_ids.append(str(c.get("id")))
                 continue  # unresolved disagreement: drop from the rate CIs
@@ -262,6 +289,8 @@ def analyze(report: dict, *, source_path: Path | None = None) -> GoldStats:
         labeller_ids=sorted(labeller_ids),
         excluded_disagreement_count=len(excluded_ids),
         excluded_case_ids=sorted(excluded_ids),
+        iaa_response_dependent_excluded_count=len(response_dependent_ids),
+        iaa_response_dependent_excluded_ids=sorted(response_dependent_ids),
     )
 
 
@@ -348,6 +377,13 @@ def render_text(stats: GoldStats) -> str:
     if 0 < stats.excluded_disagreement_count <= 10:
         w(f" {stats.excluded_case_ids}")
     w("\n")
+    w(
+        f"  excluded from kappa as Critic-response-dependent (expected != floor): "
+        f"{stats.iaa_response_dependent_excluded_count}"
+    )
+    if 0 < stats.iaa_response_dependent_excluded_count <= 10:
+        w(f" {stats.iaa_response_dependent_excluded_ids}")
+    w("\n")
 
     kappa = stats.inter_annotator_agreement
     if kappa is None:
@@ -359,9 +395,10 @@ def render_text(stats: GoldStats) -> str:
         verdict = "meaningful" if stats.iaa_meaningful else f"BELOW {stats.iaa_threshold:.2f}"
         w(f"  IAA ({stats.iaa_method}): kappa = {kappa:.3f}  -> {verdict}\n")
         w(
-            "  Labels are a fallible human oracle: alpha measures Critic-vs-gold; "
-            "this measures\n  whether the labellers themselves agree on the gold. "
-            "Low kappa means the oracle is\n  noisy, so alpha is judged against a "
+            "  Computed over facts-judgeable cases only (expected == floor): "
+            "labels are a fallible\n  oracle, so alpha measures Critic-vs-gold while "
+            "this measures whether the labellers\n  themselves agree on the gold. "
+            "Low kappa means the oracle is noisy, so alpha is\n  judged against a "
             "shifting target.\n"
         )
         if any(lid.startswith("llm-judge") for lid in stats.labeller_ids):

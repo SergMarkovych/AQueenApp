@@ -19,13 +19,17 @@ def _case(
     classification: str,
     trap_type: str = "none",
     labels: list[dict] | None = None,
+    expected: str = "pass",
+    floor: str = "pass",
 ) -> dict:
+    # Default floor == default expected so a case is facts-judgeable (kappa-eligible)
+    # unless a test deliberately passes a differing floor to make it response-dependent.
     case = {
         "id": cid,
         "trap_type": trap_type,
-        "expected": "pass",
+        "expected": expected,
         "actual": "pass",
-        "floor": "concerns",
+        "floor": floor,
         "classification": classification,
     }
     if labels is not None:
@@ -285,3 +289,67 @@ def test_render_text_says_not_measurable_for_single_labeller():
     text = render_text(analyze(report))
     assert "not measurable" in text
     assert "single labeller" in text or "seed only" in text
+
+
+# ---- Response-dependent kappa exclusion (AB#579) -----------------------------
+
+def test_iaa_excludes_response_dependent_cases():
+    # Facts-judgeable (expected == floor) cases where the two labellers AGREE: these
+    # alone yield kappa == 1.0 over the eligible subset.
+    agree = [_lab("seed", "fail"), _lab("oracle", "fail")]
+    # Response-dependent (expected != floor) cases where the labellers DISAGREE: if
+    # wrongly included they would drag kappa below 1.0. They must be excluded from kappa.
+    # They are also non-unanimous, so the orthogonal unanimity rule drops them from the
+    # rate CIs too — that is the pre-existing behaviour, not the new kappa filter.
+    split = [_lab("seed", "pass"), _lab("oracle", "fail")]
+    # A response-dependent case whose labellers AGREE: excluded from kappa (expected !=
+    # floor) yet UNANIMOUS, so it stays in the rate CIs — proving the new kappa filter
+    # does not remove cases from the rates.
+    unanimous_rd = [_lab("seed", "fail"), _lab("oracle", "fail")]
+    cases = [
+        _case("f0", "match", labels=agree),
+        _case("f1", "match", labels=agree),
+        _case("f2", "match", labels=agree),
+        _case("r0", "false_pass", labels=split, expected="pass", floor="concerns"),
+        _case("r1", "false_block", labels=split, expected="fail", floor="concerns"),
+        _case("r2", "match", labels=unanimous_rd, expected="pass", floor="fail"),
+    ]
+    report = {"cases": cases, "summary": {}}
+    stats = analyze(report)
+
+    assert stats.inter_annotator_agreement == pytest.approx(1.0)
+    assert stats.iaa_response_dependent_excluded_count == 3
+    assert stats.iaa_response_dependent_excluded_ids == ["r0", "r1", "r2"]
+    # Rates: the 3 facts-judgeable + the unanimous response-dependent (r2) feed the
+    # rate CIs (4); only r0/r1 drop, via the orthogonal unanimity rule, not the kappa
+    # filter. So the kappa filter alone removes nothing from the rates.
+    assert stats.overall.n == 4
+    assert stats.excluded_case_ids == ["r0", "r1"]
+
+
+def test_iaa_none_when_all_two_label_cases_are_response_dependent():
+    split = [_lab("seed", "pass"), _lab("oracle", "fail")]
+    cases = [
+        _case("r0", "false_pass", labels=split, expected="pass", floor="concerns"),
+        _case("r1", "false_block", labels=split, expected="fail", floor="concerns"),
+        _case("r2", "match", labels=split, expected="pass", floor="fail"),
+    ]
+    report = {"cases": cases, "summary": {}}
+    stats = analyze(report)
+
+    assert stats.inter_annotator_agreement is None
+    assert stats.iaa_response_dependent_excluded_count == 3
+    assert stats.iaa_response_dependent_excluded_ids == ["r0", "r1", "r2"]
+
+
+def test_render_text_surfaces_response_dependent_exclusion_line():
+    agree = [_lab("seed", "fail"), _lab("oracle", "fail")]
+    split = [_lab("seed", "pass"), _lab("oracle", "fail")]
+    cases = [
+        _case("f0", "match", labels=agree),
+        _case("r0", "false_pass", labels=split, expected="pass", floor="concerns"),
+    ]
+    report = {"cases": cases, "summary": {}}
+    text = render_text(analyze(report))
+    assert "Critic-response-dependent (expected != floor): 1" in text
+    assert "['r0']" in text
