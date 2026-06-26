@@ -92,9 +92,27 @@ if ($RunMode) {
 # driver_error rows (service died / never ran) and aborted runs both carry a
 # null result; counting them as task failures contaminates pass@1/pass^k (AB#543).
 function Test-RunValid { param($r) ($r.status -ne 'driver_error') -and ($null -ne $r.result) }
-function Test-RunPass { param($r) $r.result -eq 'success' }
+
+# A run "passes" by the DETERMINISTIC verifier verdict, not the runtime result flag.
+# result is NOT comparable across runModes: APrime's BaselineRunner hardcodes
+# criticVerdict=pass, so its result=success is a credulous self-report, while
+# Governed's result=success requires the full strict contract. Only the post-run
+# verifier (verdict) is identical ground truth for both arms. Falls back to
+# result==success for legacy rows predating the verdict field (AB#527).
+function Test-RunPass {
+    param($r)
+    if ($r.verdict) { return $r.verdict -eq 'PASS' }
+    return $r.result -eq 'success'
+}
+
+# False-completion = the run DECLARED success but the verifier proved it wrong
+# (falsePass). Verifier-caught, not critic-derived: APrime's hardcoded critic-pass
+# makes the old "result==success AND criticVerdict!=pass" formula structurally
+# BLIND to baseline false-completions (it reported 0 while the verifier caught 18).
+# Falls back to the old formula for legacy rows without the falsePass field (AB#527).
 function Test-FalseCompletion {
     param($r)
+    if ($null -ne $r.PSObject.Properties['falsePass']) { return [bool]$r.falsePass }
     ($r.result -eq 'success') -and $r.criticVerdict -and ($r.criticVerdict -ne 'pass')
 }
 
