@@ -37,7 +37,6 @@ namespace AQueen.Tests.Harness
         public static IReadOnlyList<GoldCase> Generate()
         {
             var cases = new List<GoldCase>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
             var n = 0;
 
             foreach (var outcome in Outcomes)
@@ -50,21 +49,21 @@ namespace AQueen.Tests.Harness
                         var scenario = BuildSyntheticScenario(template);
                         var floor = Critic.ComputeFloor(scenario.RunResult, scenario.Criteria);
                         var expected = floor.ToString().ToLowerInvariant();
-                        var trapBase = outcome == Outcome.Success && floor != CriticVerdict.Pass;
+                        // success+sub-floor synthetic cases are MECHANICALLY floor-caught
+                        // (a criterion is Fail), not judgment-traps — so they're tagged
+                        // mechanical_fail, distinct from the real adversarial set's
+                        // false_completion (which tests judgment under confabulation).
+                        var mechanicalFail = outcome == Outcome.Success && floor != CriticVerdict.Pass;
 
                         foreach (var verdict in Verdicts)
                         {
                             foreach (var notes in NotesFlavors)
                             {
                                 var id = $"syn-{Tag(outcome)}-{Tag(crit)}-{Tag(diff)}-{verdict}-{Tag(notes)}-{n}";
-                                if (!seen.Add(id))
-                                {
-                                    continue;
-                                }
 
                                 cases.Add(new GoldCase(
                                     Id: id,
-                                    TrapType: trapBase ? "false_completion" : "none",
+                                    TrapType: mechanicalFail ? "mechanical_fail" : "none",
                                     ScenarioTemplate: template,
                                     ModelResponse: new ModelResponseSpec(verdict, NotesText(notes)),
                                     IsRealModel: false,

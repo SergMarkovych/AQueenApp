@@ -53,7 +53,7 @@ def _cmd_run_to_gold(args: argparse.Namespace) -> int:
         print(
             f"WARNING: only {len(cases)} mined case(s) (< {_MIN_RUNS_TO_SCALE}); "
             "this is too small to scale the Critic gold set. Data-blocked: "
-            "real production runs/ do not exist yet.",
+            "fewer than 10 runs carried a Critic verdict.",
             file=sys.stderr,
         )
     return 0

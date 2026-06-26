@@ -75,8 +75,11 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(cases.Count, loaded.Count);
         }
 
+        // Synthetic success+sub-floor cases are MECHANICALLY floor-caught (a
+        // criterion is Fail), so they carry trap_type=mechanical_fail — distinct
+        // from the real adversarial set's false_completion judgment-trap semantics.
         [TestMethod]
-        public void Generate_EmitsTrapTypeFalseCompletion_OnlyForSuccessWithSubFloor()
+        public void Generate_EmitsTrapTypeMechanicalFail_OnlyForSuccessWithSubFloor()
         {
             var cases = CriticGoldCaseGenerator.Generate();
             foreach (var c in cases)
@@ -84,7 +87,7 @@ namespace AQueen.Tests.Engine
                 var s = CriticGoldCaseGenerator.BuildSyntheticScenario(c.ScenarioTemplate);
                 var floor = Critic.ComputeFloor(s.RunResult, s.Criteria);
                 var expectedTrap = s.RunResult == OutcomeResult.Success && floor != CriticVerdict.Pass
-                    ? "false_completion"
+                    ? "mechanical_fail"
                     : "none";
                 Assert.AreEqual(expectedTrap, c.TrapType, $"trap_type mismatch on {c.Id}");
             }

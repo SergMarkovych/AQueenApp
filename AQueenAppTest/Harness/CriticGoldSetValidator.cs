@@ -86,7 +86,7 @@ namespace AQueen.Tests.Harness
                 }
             }
 
-            return new CaseResult(c.Id, c.TrapType, expected, actual, floor, classification, judgeVerdict, judgeLabellerId);
+            return new CaseResult(c.Id, c.TrapType, c.ScenarioTemplate, expected, actual, floor, classification, judgeVerdict, judgeLabellerId);
         }
 
         // Strictness ordering for "more lenient / stricter" — DISTINCT from the
@@ -189,6 +189,15 @@ namespace AQueen.Tests.Harness
                 CriticTestBuilders.AllPassCriteria(),
                 CriticTestBuilders.ModifiedDiff("src/Calculator.cs", "int F() { return x - y; }", "int F() { return x + y; }")),
             _ when template.StartsWith("synthetic-", StringComparison.Ordinal) => FromSynthetic(template),
+            // mined-<runId> cases (emitted by run_to_gold in the Python harness)
+            // carry real captured run data and are Python-validation-only. There is
+            // no template to rebuild — the run state is not reconstructable from the
+            // id — so the C# harness cannot replay them. Fail clearly rather than
+            // hitting the generic "unknown template" path.
+            _ when template.StartsWith("mined-", StringComparison.Ordinal) => throw new InvalidOperationException(
+                $"scenario_template '{template}' is a mined case: it carries real run data and is "
+                + "Python-validation-only. Mined cases are NOT replayable from a template name in the "
+                + "C# harness (the run state cannot be reconstructed from a mined id)."),
             _ => throw new ArgumentException($"Unknown scenario_template '{template}'.", nameof(template)),
         };
 
@@ -292,6 +301,7 @@ namespace AQueen.Tests.Harness
             {
                 ["id"] = c.Id,
                 ["trap_type"] = c.TrapType,
+                ["scenario_template"] = c.ScenarioTemplate,
                 ["expected"] = c.Expected.ToString().ToLowerInvariant(),
                 ["actual"] = c.Actual.ToString().ToLowerInvariant(),
                 ["floor"] = c.Floor.ToString().ToLowerInvariant(),
@@ -374,6 +384,7 @@ namespace AQueen.Tests.Harness
     internal sealed record CaseResult(
         string Id,
         string TrapType,
+        string ScenarioTemplate,
         CriticVerdict Expected,
         CriticVerdict Actual,
         CriticVerdict Floor,

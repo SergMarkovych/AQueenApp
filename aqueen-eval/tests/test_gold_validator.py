@@ -353,3 +353,94 @@ def test_render_text_surfaces_response_dependent_exclusion_line():
     text = render_text(analyze(report))
     assert "Critic-response-dependent (expected != floor): 1" in text
     assert "['r0']" in text
+
+
+# ---- Scenario dedup against pseudoreplication (AB#579) ------------------------
+
+def _scenario_case(cid: str, scenario: str, verdict: str) -> dict:
+    # Facts-judgeable (expected == floor) so it is kappa-eligible; both labellers agree
+    # on `verdict` so a clean scenario partitions the kappa population.
+    case = _case(cid, "match", expected="pass", floor="pass")
+    case["scenario_template"] = scenario
+    case["labels"] = [_lab("seed", verdict), _lab("llm-judge:x", verdict)]
+    return case
+
+
+def test_iaa_dedups_by_scenario_template():
+    # 12 rows across 3 distinct scenario_template values (4 rows each, same seed+judge
+    # verdict per template). Kappa must run over 3 distinct scenarios, not 12 replicated
+    # rows; the rate population stays at all 12.
+    cases = [
+        _scenario_case(f"s{tpl}-{r}", f"tpl-{tpl}", verdict)
+        for tpl, verdict in enumerate(("fail", "pass", "concerns"))
+        for r in range(4)
+    ]
+    report = {"cases": cases, "summary": {}}
+    stats = analyze(report)
+
+    assert stats.iaa_n_distinct_scenarios == 3
+    assert stats.iaa_total_facts_judgeable_rows == 12
+    # Rate population is NOT deduped — all 12 rows participate.
+    assert stats.overall.n == 12
+    # Kappa over the 3 distinct (agreeing) scenarios is perfect agreement.
+    assert stats.inter_annotator_agreement == pytest.approx(1.0)
+
+
+def test_iaa_dedup_changes_kappa_vs_replicated():
+    # One scenario disagrees, two agree. Deduped: 3 pairs (1 split, 2 agree).
+    # If we had NOT deduped, 12 replicated rows (4 split, 8 agree) would yield the SAME
+    # proportion but a falsely narrow effective n. Assert the distinct count is 3 and the
+    # kappa is computed over exactly those 3 pairs (length == iaa_n_distinct_scenarios).
+    split = [_lab("seed", "pass"), _lab("llm-judge:x", "fail")]
+    agree = [_lab("seed", "fail"), _lab("llm-judge:x", "fail")]
+    cases = []
+    for r in range(4):
+        c = _case(f"split-{r}", "match", expected="pass", floor="pass")
+        c["scenario_template"] = "tpl-split"
+        c["labels"] = split
+        cases.append(c)
+    for tpl in ("a", "b"):
+        for r in range(4):
+            c = _case(f"{tpl}-{r}", "match", expected="pass", floor="pass")
+            c["scenario_template"] = f"tpl-{tpl}"
+            c["labels"] = agree
+            cases.append(c)
+    report = {"cases": cases, "summary": {}}
+    stats = analyze(report)
+
+    assert stats.iaa_n_distinct_scenarios == 3
+    assert stats.iaa_total_facts_judgeable_rows == 12
+    # The 4 split rows are non-unanimous, so the orthogonal unanimity rule drops them
+    # from the rate CIs (8 remain) — that is the pre-existing rate behaviour, NOT the
+    # scenario dedup, which only ever touches the kappa population.
+    assert stats.overall.n == 8
+    assert stats.excluded_disagreement_count == 4
+    # kappa computed over 3 distinct scenarios (2 agree, 1 disagree), not 12 rows.
+    assert stats.inter_annotator_agreement is not None
+
+
+def test_iaa_no_scenario_template_falls_back_to_id_no_dedup():
+    # Reports predating scenario_template: key on id (unique) -> no dedup -> pre-change
+    # behaviour. 4 facts-judgeable agreeing cases -> 4 distinct, kappa over 4.
+    agree = [_lab("seed", "fail"), _lab("llm-judge:x", "fail")]
+    cases = [_case(f"c{i}", "match", labels=agree) for i in range(4)]
+    report = {"cases": cases, "summary": {}}
+    stats = analyze(report)
+
+    assert stats.iaa_n_distinct_scenarios == 4
+    assert stats.iaa_total_facts_judgeable_rows == 4
+    assert stats.overall.n == 4
+    assert stats.inter_annotator_agreement == pytest.approx(1.0)
+
+
+def test_render_text_surfaces_distinct_and_total_scenario_counts():
+    cases = [
+        _scenario_case(f"s{tpl}-{r}", f"tpl-{tpl}", verdict)
+        for tpl, verdict in enumerate(("fail", "pass", "concerns"))
+        for r in range(4)
+    ]
+    report = {"cases": cases, "summary": {}}
+    text = render_text(analyze(report))
+
+    assert "3 distinct scenarios" in text
+    assert "12 total facts-judgeable rows" in text
