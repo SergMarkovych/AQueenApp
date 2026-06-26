@@ -104,6 +104,14 @@ class GoldStats:
     # to excluded_case_ids (which is the unanimity-based exclusion from the rate CIs).
     iaa_response_dependent_excluded_count: int = 0
     iaa_response_dependent_excluded_ids: list[str] = field(default_factory=list)  # sorted
+    # Count of DISTINCT labeller-visible scenarios actually fed to cohens_kappa, after the
+    # pseudoreplication dedup (AB#579). Surfaced alongside the total facts-judgeable row
+    # count so a reader can never mistake scenario-replicated rows for independent
+    # observations. Equals the rater-pair length; 0 when kappa is not measurable.
+    iaa_n_distinct_scenarios: int = 0
+    # Total facts-judgeable 2-label rows the dedup ran over (>= iaa_n_distinct_scenarios).
+    # The gap between the two is exactly the scenario replication that would have inflated n.
+    iaa_total_facts_judgeable_rows: int = 0
 
 
 def wilson_interval(successes: int, n: int, *, z: float = Z_95, confidence: float = 0.95) -> WilsonInterval:
@@ -205,6 +213,17 @@ def analyze(report: dict, *, source_path: Path | None = None) -> GoldStats:
     rater_a: list[str] = []
     rater_b: list[str] = []
     label_counts: set[int] = set()
+    # The labeller-visible scenario keys already represented in the kappa population.
+    # Pseudoreplication guard (AB#579): the GoldLabeller prompt is built only from
+    # goal+outcome+criteria+steps+diff and never reads model_response, so N cases that
+    # share one scenario_template produce identical (rater_a, rater_b) verdict pairs.
+    # Feeding all N inflates the effective n and artificially narrows kappa. We keep ONE
+    # representative per distinct scenario. Reports predating scenario_template fall back
+    # to keying on id (every id distinct -> no dedup -> exact pre-change behaviour).
+    iaa_seen_scenarios: set[str] = set()
+    # Total facts-judgeable 2-label rows BEFORE the scenario dedup — the replicated
+    # population. Rendered next to the distinct count so the inflation is visible.
+    iaa_facts_judgeable_rows = 0
 
     by_trap: dict[str, dict[str, int]] = {}
     total = match = fpass = fblock = 0
@@ -221,8 +240,14 @@ def analyze(report: dict, *, source_path: Path | None = None) -> GoldStats:
                 expected = c.get("expected")
                 floor = c.get("floor")
                 if expected is not None and floor is not None and expected == floor:
-                    rater_a.append(labels[0]["verdict"])
-                    rater_b.append(labels[1]["verdict"])
+                    iaa_facts_judgeable_rows += 1
+                    scenario_key = c.get("scenario_template")
+                    if scenario_key is None:
+                        scenario_key = c.get("id")  # pre-field report: id is unique -> no dedup
+                    if scenario_key not in iaa_seen_scenarios:
+                        iaa_seen_scenarios.add(scenario_key)
+                        rater_a.append(labels[0]["verdict"])
+                        rater_b.append(labels[1]["verdict"])
                 else:
                     response_dependent_ids.append(str(c.get("id")))
             if _consensus_verdict(labels) is None:
@@ -291,6 +316,8 @@ def analyze(report: dict, *, source_path: Path | None = None) -> GoldStats:
         excluded_case_ids=sorted(excluded_ids),
         iaa_response_dependent_excluded_count=len(response_dependent_ids),
         iaa_response_dependent_excluded_ids=sorted(response_dependent_ids),
+        iaa_n_distinct_scenarios=len(rater_a) if kappa is not None else 0,
+        iaa_total_facts_judgeable_rows=iaa_facts_judgeable_rows,
     )
 
 
@@ -394,6 +421,13 @@ def render_text(stats: GoldStats) -> str:
     else:
         verdict = "meaningful" if stats.iaa_meaningful else f"BELOW {stats.iaa_threshold:.2f}"
         w(f"  IAA ({stats.iaa_method}): kappa = {kappa:.3f}  -> {verdict}\n")
+        w(
+            f"  IAA computed over {stats.iaa_n_distinct_scenarios} distinct scenarios "
+            f"({stats.iaa_total_facts_judgeable_rows} total facts-judgeable rows) — "
+            "scenario-deduped so\n  replicated rows (same labeller-visible scenario, "
+            "different model_response) do NOT\n  inflate the effective n; kappa is over "
+            "independent observations only.\n"
+        )
         w(
             "  Computed over facts-judgeable cases only (expected == floor): "
             "labels are a fallible\n  oracle, so alpha measures Critic-vs-gold while "
