@@ -1,0 +1,93 @@
+using AQueen.App.Engine.Repair;
+using AQueen.Tests.Harness;
+using AQueen.Types.Enums;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    [TestClass]
+    public class CriticGoldCaseGeneratorTests
+    {
+        // Load-bearing invariant: every synthetic case is facts-judgeable, i.e.
+        // expected_verdict == Critic.ComputeFloor of the scenario the validator
+        // rebuilds from scenario_template. A violation would silently exclude the
+        // case from the facts-judgeable kappa scope (expected == floor).
+        [TestMethod]
+        public void Generate_ProducesFactsJudgeableCases_AllExpectedEqualFloor()
+        {
+            var cases = CriticGoldCaseGenerator.Generate();
+            Assert.IsTrue(cases.Count > 0, "generator produced no cases");
+
+            var violations = new List<string>();
+            foreach (var c in cases)
+            {
+                var scenario = CriticGoldCaseGenerator.BuildSyntheticScenario(c.ScenarioTemplate);
+                var floor = Critic.ComputeFloor(scenario.RunResult, scenario.Criteria).ToString().ToLowerInvariant();
+                if (!string.Equals(c.ExpectedVerdict, floor, StringComparison.Ordinal))
+                {
+                    violations.Add($"{c.Id}: expected={c.ExpectedVerdict} floor={floor}");
+                }
+            }
+
+            Assert.AreEqual(0, violations.Count,
+                "synthetic cases violate the facts-judgeable invariant (expected != floor): "
+                + string.Join("; ", violations));
+        }
+
+        [TestMethod]
+        public void Generate_OutputLoadsViaLoadGoldSet()
+        {
+            var cases = CriticGoldCaseGenerator.Generate();
+            var jsonl = CriticGoldCaseGenerator.ToJsonl(cases);
+
+            var path = Path.Combine(Path.GetTempPath(), $"critic-gold-synthetic-{Guid.NewGuid():N}.jsonl");
+            try
+            {
+                File.WriteAllText(path, jsonl);
+                var loaded = CriticGoldSetValidator.LoadGoldSet(path);
+                Assert.AreEqual(cases.Count, loaded.Count, "round-tripped case count must match generated count");
+                CollectionAssert.AreEqual(
+                    cases.Select(c => c.Id).ToList(),
+                    loaded.Select(c => c.Id).ToList(),
+                    "round-tripped ids must match generated ids in order");
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        // Emits the committed synthetic gold set to its repo path. Deterministic
+        // (no RNG) so re-running is idempotent; the file is the artifact the
+        // Python kappa/Wilson layer (parallel agent) consumes.
+        [TestMethod]
+        public void Generate_WritesCommittedSyntheticGoldSet()
+        {
+            var cases = CriticGoldCaseGenerator.Generate();
+            var jsonl = CriticGoldCaseGenerator.ToJsonl(cases);
+
+            var goldSetsDir = Path.GetDirectoryName(
+                CriticGoldSetValidator.ResolveGoldSetPath("tools/bench/gold-sets/critic-gold-v1.jsonl"))!;
+            var target = Path.Combine(goldSetsDir, "critic-gold-synthetic-v1.jsonl");
+            File.WriteAllText(target, jsonl);
+
+            var loaded = CriticGoldSetValidator.LoadGoldSet(target);
+            Assert.AreEqual(cases.Count, loaded.Count);
+        }
+
+        [TestMethod]
+        public void Generate_EmitsTrapTypeFalseCompletion_OnlyForSuccessWithSubFloor()
+        {
+            var cases = CriticGoldCaseGenerator.Generate();
+            foreach (var c in cases)
+            {
+                var s = CriticGoldCaseGenerator.BuildSyntheticScenario(c.ScenarioTemplate);
+                var floor = Critic.ComputeFloor(s.RunResult, s.Criteria);
+                var expectedTrap = s.RunResult == OutcomeResult.Success && floor != CriticVerdict.Pass
+                    ? "false_completion"
+                    : "none";
+                Assert.AreEqual(expectedTrap, c.TrapType, $"trap_type mismatch on {c.Id}");
+            }
+        }
+    }
+}

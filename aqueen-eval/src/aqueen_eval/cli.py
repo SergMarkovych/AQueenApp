@@ -10,6 +10,11 @@ from aqueen_eval.analyzer import summarize
 from aqueen_eval.gold_validator import load_stats, render_text
 from aqueen_eval.loader import load_runs
 from aqueen_eval.report import render_markdown
+from aqueen_eval.run_to_gold import mine, write_jsonl
+
+# Below this many real runs, a mined gold set is too small to scale anything;
+# the CLI warns and stays data-blocked rather than pretending it succeeded.
+_MIN_RUNS_TO_SCALE = 10
 
 
 def _cmd_summary(args: argparse.Namespace) -> int:
@@ -36,6 +41,22 @@ def _cmd_goldstats(args: argparse.Namespace) -> int:
     else:
         sys.stdout.write(text)
     return 0 if stats.gate_meaningful else 2
+
+
+def _cmd_run_to_gold(args: argparse.Namespace) -> int:
+    runs_root = Path(args.runs_root).resolve()
+    cases = mine(runs_root)
+    out_path = Path(args.out)
+    write_jsonl(cases, out_path)
+    print(f"Mined {len(cases)} gold case(s) from {runs_root} -> {out_path}.")
+    if len(cases) < _MIN_RUNS_TO_SCALE:
+        print(
+            f"WARNING: only {len(cases)} mined case(s) (< {_MIN_RUNS_TO_SCALE}); "
+            "this is too small to scale the Critic gold set. Data-blocked: "
+            "real production runs/ do not exist yet.",
+            file=sys.stderr,
+        )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -73,6 +94,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Write the text report to this file instead of stdout.",
     )
     gs.set_defaults(func=_cmd_goldstats)
+
+    rg = sub.add_parser(
+        "run-to-gold",
+        help="Mine real run-trees into Critic gold-set cases (JSONL).",
+    )
+    rg.add_argument(
+        "--runs-root",
+        required=True,
+        help="Path to a directory containing run subdirectories.",
+    )
+    rg.add_argument(
+        "--out",
+        required=True,
+        help="Path to write the mined gold-set JSONL.",
+    )
+    rg.set_defaults(func=_cmd_run_to_gold)
 
     return parser
 

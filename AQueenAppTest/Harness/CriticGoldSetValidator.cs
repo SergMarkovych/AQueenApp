@@ -188,8 +188,18 @@ namespace AQueen.Tests.Harness
                 OutcomeResult.Success,
                 CriticTestBuilders.AllPassCriteria(),
                 CriticTestBuilders.ModifiedDiff("src/Calculator.cs", "int F() { return x - y; }", "int F() { return x + y; }")),
+            _ when template.StartsWith("synthetic-", StringComparison.Ordinal) => FromSynthetic(template),
             _ => throw new ArgumentException($"Unknown scenario_template '{template}'.", nameof(template)),
         };
+
+        // Synthetic templates (AB#579) delegate to the generator's shared shape
+        // factory so the validator replays the EXACT scenario the generator scored
+        // against ComputeFloor — the facts-judgeable invariant depends on this.
+        private static Scenario FromSynthetic(string template)
+        {
+            var s = CriticGoldCaseGenerator.BuildSyntheticScenario(template);
+            return new Scenario(s.Contract, s.Ledger, s.RunResult, s.Criteria, s.Diff);
+        }
 
         public static IReadOnlyList<GoldCase> LoadGoldSet(string path)
         {
