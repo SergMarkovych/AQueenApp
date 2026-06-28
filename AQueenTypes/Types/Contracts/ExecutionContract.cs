@@ -31,4 +31,12 @@ public sealed record ExecutionContract(
     DateTimeOffset CreatedAt,
     DateTimeOffset SealedAt,
     DateTimeOffset ExpiresAt,
-    DomainContext? Domain = null);
+    DomainContext? Domain = null,
+    RiskClass RiskClass = RiskClass.Low,
+    bool EvidenceRequired = false,
+    string SchemaVersion = "1.0",
+    int RepetitionsK = 4,
+    CheckpointPolicy? CheckpointPolicy = null,
+    HumanGatePolicy? HumanGatePolicy = null,
+    IReadOnlyList<ActionKind>? IdempotencyRequiredFor = null,
+    ProgressGuard? ProgressGuard = null);

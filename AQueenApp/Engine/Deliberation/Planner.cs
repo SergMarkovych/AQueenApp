@@ -167,23 +167,25 @@ public sealed class Planner
         // addition to src/, so the edit_file bound widens to **/*.
         ActionDescriptor[] allowedActions =
         [
-            new ActionDescriptor(ActionKind.ListFiles, ListFilesSchema(), [new PathGlobBound("**")]),
-            new ActionDescriptor(ActionKind.ReadFile, ReadFileSchema(), [new PathGlobBound("**")]),
+            new ActionDescriptor(ActionKind.ListFiles, ListFilesSchema(), [new PathGlobBound("**")], ToolClassFor(ActionKind.ListFiles)),
+            new ActionDescriptor(ActionKind.ReadFile, ReadFileSchema(), [new PathGlobBound("**")], ToolClassFor(ActionKind.ReadFile)),
             new ActionDescriptor(
                 ActionKind.EditFile,
                 EditFileSchema(),
-                [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))]),
+                [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))],
+                ToolClassFor(ActionKind.EditFile)),
             new ActionDescriptor(
                 ActionKind.ReplaceInFile,
                 ReplaceInFileSchema(),
-                [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))]),
-            new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")]),
+                [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))],
+                ToolClassFor(ActionKind.ReplaceInFile)),
+            new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")], ToolClassFor(ActionKind.RunTests)),
 
             // AB#449: free-text question to the owner. A control-plane action with
             // no path/command bound — the IdeAnt loop resolves it via
             // IRunInputAwaiter, not the action dispatcher. Listed here so the model
             // sees it as an available tool and it passes the allowed-action gate.
-            new ActionDescriptor(ActionKind.AskOwner, AskOwnerSchema(), []),
+            new ActionDescriptor(ActionKind.AskOwner, AskOwnerSchema(), [], ToolClassFor(ActionKind.AskOwner)),
         ];
 
         return new ExecutionContract(
@@ -216,8 +218,22 @@ public sealed class Planner
             CreatedAt: createdAt,
             SealedAt: createdAt,
             ExpiresAt: createdAt + DefaultTimeout.Value,
-            Domain: domain);
+            Domain: domain,
+            RiskClass: RiskClass.Medium,
+            EvidenceRequired: true,
+            SchemaVersion: "1.0",
+            RepetitionsK: 4,
+            CheckpointPolicy: new CheckpointPolicy("recoverable"),
+            HumanGatePolicy: new HumanGatePolicy([]),
+            IdempotencyRequiredFor: null,
+            ProgressGuard: new ProgressGuard(3));
     }
+
+    private static ToolClass ToolClassFor(ActionKind kind) => kind switch
+    {
+        ActionKind.ReadFile or ActionKind.ListFiles or ActionKind.RunTests => ToolClass.Read,
+        _ => ToolClass.Write,
+    };
 
     // ADR-0010 phase 3: fixtures opt into the ambiguous-goal contract shape
     // by dropping an aqueen-fixture.json marker into the fixture root.

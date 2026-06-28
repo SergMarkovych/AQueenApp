@@ -59,11 +59,11 @@ public sealed class BaselineContractBuilder
         // layout exactly as the governed contract derives it.
         ActionDescriptor[] allowedActions =
         [
-            new ActionDescriptor(ActionKind.ListFiles, ListFilesSchema(), [new PathGlobBound("**")]),
-            new ActionDescriptor(ActionKind.ReadFile, ReadFileSchema(), [new PathGlobBound("**")]),
-            new ActionDescriptor(ActionKind.EditFile, EditFileSchema(), [new PathGlobBound(Planner.ComputeEditableGlob(workingDir))]),
-            new ActionDescriptor(ActionKind.ReplaceInFile, ReplaceInFileSchema(), [new PathGlobBound(Planner.ComputeEditableGlob(workingDir))]),
-            new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")]),
+            new ActionDescriptor(ActionKind.ListFiles, ListFilesSchema(), [new PathGlobBound("**")], ToolClassFor(ActionKind.ListFiles)),
+            new ActionDescriptor(ActionKind.ReadFile, ReadFileSchema(), [new PathGlobBound("**")], ToolClassFor(ActionKind.ReadFile)),
+            new ActionDescriptor(ActionKind.EditFile, EditFileSchema(), [new PathGlobBound(Planner.ComputeEditableGlob(workingDir))], ToolClassFor(ActionKind.EditFile)),
+            new ActionDescriptor(ActionKind.ReplaceInFile, ReplaceInFileSchema(), [new PathGlobBound(Planner.ComputeEditableGlob(workingDir))], ToolClassFor(ActionKind.ReplaceInFile)),
+            new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")], ToolClassFor(ActionKind.RunTests)),
         ];
 
         return new ExecutionContract(
@@ -102,8 +102,22 @@ public sealed class BaselineContractBuilder
             CreatedAt: createdAt,
             SealedAt: createdAt,
             ExpiresAt: createdAt + DefaultTimeout.Value,
-            Domain: null);
+            Domain: null,
+            RiskClass: RiskClass.Low,
+            EvidenceRequired: false,
+            SchemaVersion: "1.0",
+            RepetitionsK: 4,
+            CheckpointPolicy: new CheckpointPolicy("none"),
+            HumanGatePolicy: new HumanGatePolicy([]),
+            IdempotencyRequiredFor: null,
+            ProgressGuard: new ProgressGuard(3));
     }
+
+    private static ToolClass ToolClassFor(ActionKind kind) => kind switch
+    {
+        ActionKind.ReadFile or ActionKind.ListFiles or ActionKind.RunTests => ToolClass.Read,
+        _ => ToolClass.Write,
+    };
 
     private static JsonElement Parse(string json) => JsonDocument.Parse(json).RootElement;
 
