@@ -289,3 +289,65 @@ def test_render_markdown_includes_overhead_ratio_section(tmp_path):
     assert "## Governance overhead-ratio" in md
     assert "dominance" in md
     assert "Caveat" in md
+
+
+# ---- class_map threading (AB#709: rescue real ULID runs from "unknown") ------
+
+def test_task_class_of_uses_class_map_when_run_id_present(tmp_path):
+    # ULID task_id + no fixture.json => would be "unknown"; the map overrides.
+    run = _make_run(tmp_path / "01ULIDRUN0000000000000000",
+                    task_id="01ULIDTASK000000000000000")
+    assert task_class_of(run) == "unknown"
+    class_map = {"01ULIDRUN0000000000000000": "B"}
+    assert task_class_of(run, class_map) == "B"
+
+
+def test_task_class_of_falls_back_when_run_id_not_in_map(tmp_path):
+    # Map supplied but this run isn't in it -> existing fixture.json logic wins.
+    run = _make_run(tmp_path / "r1", write_fixture_category="C")
+    assert task_class_of(run, {"someone-else": "A"}) == "C"
+
+
+def test_task_class_of_none_map_is_unchanged(tmp_path):
+    run = _make_run(tmp_path / "r1", task_id="A-task")
+    assert task_class_of(run, None) == "A"
+
+
+def test_compute_overhead_ratio_groups_real_style_runs_by_class_map(tmp_path):
+    # Real-style runs: ULID ids, no fixture.json -> all "unknown" without a map.
+    runs = [
+        _make_run(tmp_path / "01ULIDA000000000000000000", task_id="01TASKA0000000000000000",
+                  result="success", grade="concerns", cost="0.01"),
+        _make_run(tmp_path / "01ULIDB000000000000000000", task_id="01TASKB0000000000000000",
+                  result="success", grade="pass", cost="0.01"),
+    ]
+    # No map -> degenerate single "unknown" bucket (the AB#556 bug).
+    degenerate = compute_overhead_ratio(runs, GovernanceParams())
+    assert set(degenerate) == {"unknown"}
+
+    class_map = {
+        "01ULIDA000000000000000000": "A",
+        "01ULIDB000000000000000000": "B",
+    }
+    grouped = compute_overhead_ratio(runs, GovernanceParams(), class_map=class_map)
+    assert set(grouped) == {"A", "B"}
+    assert grouped["A"].runs == 1
+    assert grouped["B"].runs == 1
+
+
+def test_summarize_threads_class_map_into_overhead_ratio(tmp_path):
+    runs = [
+        _make_run(tmp_path / "01ULIDA000000000000000000", task_id="01TASKA0000000000000000",
+                  result="success", grade="pass", cost="0.01"),
+    ]
+    s = summarize(runs, class_map={"01ULIDA000000000000000000": "C"})
+    assert set(s.overhead_ratio_by_task_class) == {"C"}
+
+
+def test_summarize_default_class_map_unchanged(tmp_path):
+    # Default (None) path must behave exactly as before: ULID -> "unknown".
+    runs = [
+        _make_run(tmp_path / "01ULIDA000000000000000000", task_id="01TASKA0000000000000000"),
+    ]
+    s = summarize(runs)
+    assert set(s.overhead_ratio_by_task_class) == {"unknown"}

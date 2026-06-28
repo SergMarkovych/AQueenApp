@@ -8,6 +8,7 @@ UTF-8 or UTF-8 with BOM (`encoding='utf-8-sig'` strips the BOM transparently).
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -235,6 +236,51 @@ def load_run(run_dir: Path) -> Run:
         ledger=ledger,
         model_calls=model_calls,
     )
+
+
+_CLASS_PREFIX_RE = re.compile(r"^([ABC])\d")
+
+
+def build_run_class_map(results_paths: list[Path]) -> dict[str, str]:
+    r"""Join bench `results.jsonl` rows into a `runId -> task class` map.
+
+    Each row maps ``row["runId"]`` to the leading A/B/C letter of
+    ``row["fixture"]`` matched by ``^([ABC])\d`` (e.g. ``A01_MultiStepOrderTotal``
+    -> ``"A"``). A fixture with no A/B/C-number prefix (``SampleProject``,
+    ``MultiFileBug``, ``MisleadingSymptom``, ``RefactorRename``, ...) maps to
+    ``"misc"``. Rows missing ``runId`` or ``fixture``, and any malformed JSON
+    line, are skipped — a bad line never aborts the scan. Maps from every path
+    are merged (a later path wins on a runId collision).
+
+    This is the bridge that makes `task_class_of` non-degenerate on real runtime
+    runs: those records carry a ULID task_id and no fixture.json, so the class is
+    only recoverable by joining on the bench results (which carry both runId and
+    the fixture name).
+    """
+    out: dict[str, str] = {}
+    for path in results_paths:
+        try:
+            handle = Path(path).open("r", encoding="utf-8-sig")
+        except OSError:
+            continue
+        with handle as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                run_id = row.get("runId")
+                fixture = row.get("fixture")
+                if not isinstance(run_id, str) or not isinstance(fixture, str):
+                    continue
+                m = _CLASS_PREFIX_RE.match(fixture)
+                out[run_id] = m.group(1) if m else "misc"
+    return out
 
 
 def load_runs(runs_root: Path) -> list[Run]:
