@@ -13,6 +13,8 @@ from aqueen_eval.gold_validator import analyze
 from aqueen_eval.loader import (
     Contract,
     CriterionResult,
+    FileEdit,
+    LedgerEntry,
     Money,
     Run,
     RunOutcome,
@@ -203,3 +205,74 @@ def test_build_label_prompt_over_fixture() -> None:
     assert "tests-pass: pass" in prompt
     assert "Steps (2):" in prompt
     assert "action=edit_file" in prompt
+
+
+def _edit_entry(step: int, file_edit: FileEdit | None) -> LedgerEntry:
+    return LedgerEntry(
+        entry_id=f"e{step}",
+        run_id="R1",
+        step_number=step,
+        actor_id="ide-ant",
+        chosen_action_kind="edit_file" if file_edit else "read_file",
+        action_status="ok",
+        verification_status="pass",
+        verification_details="",
+        usage=_ZERO_USAGE,
+        duration_ms=1,
+        file_edit=file_edit,
+    )
+
+
+def test_build_label_prompt_includes_file_changes_for_edit_run() -> None:
+    run = _make_run("R1", "success", "pass")
+    edit = FileEdit(path="src/Calculator.cs", new_content="return x + y;", old_content="return x - y;")
+    run = Run(
+        run_id=run.run_id,
+        path=run.path,
+        contract=run.contract,
+        outcome=run.outcome,
+        ledger=[_edit_entry(1, edit)],
+        model_calls=[],
+    )
+
+    prompt = build_label_prompt(run)
+
+    assert "File changes the run made (1 file(s)):" in prompt
+    assert "src/Calculator.cs" in prompt
+    assert "return x + y;" in prompt
+    assert "previous content:" in prompt
+    assert "return x - y;" in prompt
+
+
+def test_build_label_prompt_omits_file_changes_for_no_edit_run() -> None:
+    run = _make_run("R1", "success", "pass")
+    run = Run(
+        run_id=run.run_id,
+        path=run.path,
+        contract=run.contract,
+        outcome=run.outcome,
+        ledger=[_edit_entry(1, None)],
+        model_calls=[],
+    )
+
+    prompt = build_label_prompt(run)
+
+    assert "File changes the run made" not in prompt
+
+
+def test_build_label_prompt_truncates_large_file_content() -> None:
+    run = _make_run("R1", "success", "pass")
+    edit = FileEdit(path="big.cs", new_content="A" * 5000, old_content=None)
+    run = Run(
+        run_id=run.run_id,
+        path=run.path,
+        contract=run.contract,
+        outcome=run.outcome,
+        ledger=[_edit_entry(1, edit)],
+        model_calls=[],
+    )
+
+    prompt = build_label_prompt(run)
+
+    assert "[truncated, 5000 chars total]" in prompt
+    assert "A" * 5000 not in prompt
