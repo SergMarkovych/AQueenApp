@@ -290,6 +290,61 @@ def load_run(run_dir: Path) -> Run:
 _CLASS_PREFIX_RE = re.compile(r"^([ABC])\d")
 
 
+def _fixture_to_class(fixture: str | None) -> str:
+    r"""Map a bench `fixture` name to its task class.
+
+    The leading A/B/C letter matched by ``^([ABC])\d`` wins (e.g.
+    ``A01_MultiStepOrderTotal`` -> ``"A"``). Anything else — a missing fixture, a
+    lowercase prefix, or a non-A/B/C name (``SampleProject``, ``MultiFileBug``,
+    ``RefactorRename``, ...) — maps to ``"misc"``.
+    """
+    if not isinstance(fixture, str):
+        return "misc"
+    m = _CLASS_PREFIX_RE.match(fixture)
+    return m.group(1) if m else "misc"
+
+
+def _iter_results_rows(results_paths: list[Path]):
+    """Yield each parseable JSON-object row across the given results.jsonl paths.
+
+    A path that can't be opened is skipped; a malformed or non-object line is
+    skipped — a bad line never aborts the scan. Later paths are yielded after
+    earlier ones (callers relying on a dict overwrite get last-path-wins)."""
+    for path in results_paths:
+        try:
+            handle = Path(path).open("r", encoding="utf-8-sig")
+        except OSError:
+            continue
+        with handle as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    yield row
+
+
+@dataclass(frozen=True, slots=True)
+class RunMeta:
+    """The bench-side signal for one run, joined on `runId`.
+
+    `category` is the A/B/C/misc task class (see `_fixture_to_class`).
+    `false_pass` is the verifier's ground-truth false-completion flag from
+    `results.jsonl` (`falsePass`) — the real signal AB#711 monetises, distinct
+    from the within-config suspect-pass proxy. `run_mode` is the arm label
+    (`"Governed"` / `"APrime"` / ``""`` for legacy rows) used to split a mixed
+    run set back into its two arms.
+    """
+
+    category: str
+    false_pass: bool
+    run_mode: str
+
+
 def build_run_class_map(results_paths: list[Path]) -> dict[str, str]:
     r"""Join bench `results.jsonl` rows into a `runId -> task class` map.
 
@@ -305,30 +360,45 @@ def build_run_class_map(results_paths: list[Path]) -> dict[str, str]:
     runs: those records carry a ULID task_id and no fixture.json, so the class is
     only recoverable by joining on the bench results (which carry both runId and
     the fixture name).
+
+    Preserved for AB#709 callers; `build_run_meta_map` is the richer join that
+    also carries `falsePass` + `runMode`.
     """
     out: dict[str, str] = {}
-    for path in results_paths:
-        try:
-            handle = Path(path).open("r", encoding="utf-8-sig")
-        except OSError:
+    for row in _iter_results_rows(results_paths):
+        run_id = row.get("runId")
+        fixture = row.get("fixture")
+        # AB#709 contract: a row missing fixture is skipped entirely (not bucketed
+        # as misc) — keep that, distinct from the meta map's missing-fixture rule.
+        if not isinstance(run_id, str) or not isinstance(fixture, str):
             continue
-        with handle as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                run_id = row.get("runId")
-                fixture = row.get("fixture")
-                if not isinstance(run_id, str) or not isinstance(fixture, str):
-                    continue
-                m = _CLASS_PREFIX_RE.match(fixture)
-                out[run_id] = m.group(1) if m else "misc"
+        out[run_id] = _fixture_to_class(fixture)
+    return out
+
+
+def build_run_meta_map(results_paths: list[Path]) -> dict[str, RunMeta]:
+    r"""Join bench `results.jsonl` rows into a `runId -> RunMeta` map.
+
+    Richer sibling of `build_run_class_map`: each row contributes its task
+    `category` (from `fixture`), the verifier `falsePass` flag (bool, default
+    ``False`` when absent), and `runMode` (str, default ``""`` for legacy rows).
+    Only `runId` is required; a row missing it is skipped. Malformed JSON, an
+    unopenable path, and a non-object line are all skipped — a bad line never
+    aborts the scan. Maps from every path are merged (a later path wins on a
+    runId collision).
+    """
+    out: dict[str, RunMeta] = {}
+    for row in _iter_results_rows(results_paths):
+        run_id = row.get("runId")
+        if not isinstance(run_id, str):
+            continue
+        false_pass = row.get("falsePass")
+        run_mode = row.get("runMode")
+        out[run_id] = RunMeta(
+            category=_fixture_to_class(row.get("fixture")),
+            false_pass=bool(false_pass) if isinstance(false_pass, bool) else False,
+            run_mode=run_mode if isinstance(run_mode, str) else "",
+        )
     return out
 
 

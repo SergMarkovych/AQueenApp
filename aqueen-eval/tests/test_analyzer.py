@@ -351,3 +351,180 @@ def test_summarize_default_class_map_unchanged(tmp_path):
     ]
     s = summarize(runs)
     assert set(s.overhead_ratio_by_task_class) == {"unknown"}
+
+
+# ---- AB#711: baseline-relative benefit off the verifier falsePass signal -----
+
+from aqueen_eval.loader import RunMeta
+
+
+def _meta(category: str, *, false_pass: bool, run_mode: str = "Governed") -> RunMeta:
+    return RunMeta(category=category, false_pass=false_pass, run_mode=run_mode)
+
+
+def test_baseline_relative_benefit_uses_prevented_false_completions(tmp_path):
+    # Class A: governed prevented 2 of the baseline's 2 false-completions.
+    governed = [
+        _make_run(tmp_path / "g1", cost="0.01"),
+        _make_run(tmp_path / "g2", cost="0.01"),
+    ]
+    baseline = [
+        _make_run(tmp_path / "b1", cost="0.01"),
+        _make_run(tmp_path / "b2", cost="0.01"),
+    ]
+    meta_map = {
+        "g1": _meta("A", false_pass=False),
+        "g2": _meta("A", false_pass=False),
+        "b1": _meta("A", false_pass=True, run_mode="APrime"),
+        "b2": _meta("A", false_pass=True, run_mode="APrime"),
+    }
+    params = GovernanceParams()
+    stats = compute_overhead_ratio(governed, params, baseline_runs=baseline, meta_map=meta_map)
+    a = stats["A"]
+    assert a.benefit_model == "baseline-relative"
+    per_fc = (
+        params.rework_hours_per_false_completion * params.value_of_time_usd_per_hour
+        + params.incident_cost_usd_per_false_completion
+    )
+    # benefit = (baseline_fc 2 - governed_fc 0) * per_fc
+    assert a.benefit_usd == 2 * per_fc
+    # Tiny token cost -> ratio comfortably >= 1 with two prevented false-completions.
+    assert a.ratio >= 1.0
+    assert a.meets_threshold is True
+
+
+def test_baseline_relative_benefit_floored_at_zero_when_governed_worse(tmp_path):
+    # Governed has MORE false-completions than baseline -> benefit floored at 0,
+    # not negative.
+    governed = [
+        _make_run(tmp_path / "g1", cost="0.01"),
+        _make_run(tmp_path / "g2", cost="0.01"),
+    ]
+    baseline = [_make_run(tmp_path / "b1", cost="0.01")]
+    meta_map = {
+        "g1": _meta("A", false_pass=True),
+        "g2": _meta("A", false_pass=True),
+        "b1": _meta("A", false_pass=True, run_mode="APrime"),
+    }
+    stats = compute_overhead_ratio(governed, GovernanceParams(), baseline_runs=baseline, meta_map=meta_map)
+    a = stats["A"]
+    assert a.benefit_model == "baseline-relative"
+    assert a.benefit_usd == 0.0
+    assert a.ratio == 0.0
+
+
+def test_baseline_relative_partial_prevention(tmp_path):
+    # Baseline 3 false-completions, governed still leaks 1 -> 2 prevented.
+    governed = [_make_run(tmp_path / f"g{i}", cost="0.01") for i in range(3)]
+    baseline = [_make_run(tmp_path / f"b{i}", cost="0.01") for i in range(3)]
+    meta_map = {
+        "g0": _meta("B", false_pass=True),
+        "g1": _meta("B", false_pass=False),
+        "g2": _meta("B", false_pass=False),
+        "b0": _meta("B", false_pass=True, run_mode="APrime"),
+        "b1": _meta("B", false_pass=True, run_mode="APrime"),
+        "b2": _meta("B", false_pass=True, run_mode="APrime"),
+    }
+    params = GovernanceParams()
+    stats = compute_overhead_ratio(governed, params, baseline_runs=baseline, meta_map=meta_map)
+    per_fc = (
+        params.rework_hours_per_false_completion * params.value_of_time_usd_per_hour
+        + params.incident_cost_usd_per_false_completion
+    )
+    assert stats["B"].benefit_usd == 2 * per_fc
+
+
+def test_no_baseline_path_keeps_proxy_benefit(tmp_path):
+    # No baseline_runs -> proxy benefit (suspect-pass), even if a meta_map exists.
+    runs = [
+        _make_run(tmp_path / "a1", result="success", grade="concerns",
+                  cost="0.01", write_fixture_category="A"),
+    ]
+    meta_map = {"a1": _meta("A", false_pass=False)}
+    stats = compute_overhead_ratio(runs, GovernanceParams(), meta_map=meta_map)
+    a = stats["A"]
+    assert a.benefit_model == "proxy"
+    assert a.benefit_usd > 0  # the suspect-pass proxy still fires
+
+
+def test_no_meta_map_with_baseline_keeps_proxy_benefit(tmp_path):
+    # Baseline supplied but no meta_map -> proxy benefit, dominance still computed.
+    governed = [
+        _make_run(tmp_path / "g1", result="success", grade="concerns",
+                  cost="0.01", write_fixture_category="A"),
+    ]
+    baseline = [
+        _make_run(tmp_path / "b1", result="success", grade="pass",
+                  cost="0.01", write_fixture_category="A"),
+    ]
+    stats = compute_overhead_ratio(governed, GovernanceParams(), baseline_runs=baseline)
+    a = stats["A"]
+    assert a.benefit_model == "proxy"
+    assert a.dominance_pass is False  # governed fcr higher than baseline
+
+
+def test_dominance_fcr_uses_falsepass_meta_not_proxy(tmp_path):
+    # The bug: both arms grade="pass", so the suspect-pass PROXY reads 0.00 vs
+    # 0.00 (an uninformative tie). The verifier falsePass meta tells the real
+    # story: baseline leaked false completions, governed didn't. The dominance
+    # fcr criterion must use the SAME falsePass signal the benefit uses.
+    governed = [
+        _make_run(tmp_path / "g1", result="success", grade="pass", cost="0.01"),
+        _make_run(tmp_path / "g2", result="success", grade="pass", cost="0.01"),
+    ]
+    baseline = [
+        _make_run(tmp_path / "b1", result="success", grade="pass", cost="0.01"),
+        _make_run(tmp_path / "b2", result="success", grade="pass", cost="0.01"),
+    ]
+    meta_map = {
+        "g1": _meta("A", false_pass=False),
+        "g2": _meta("A", false_pass=False),
+        "b1": _meta("A", false_pass=True, run_mode="APrime"),
+        "b2": _meta("A", false_pass=True, run_mode="APrime"),
+    }
+    stats = compute_overhead_ratio(
+        governed, GovernanceParams(), baseline_runs=baseline, meta_map=meta_map
+    )
+    a = stats["A"]
+    # Real signal: governed 0.00 vs baseline 1.00 -> NOT a 0-vs-0 proxy tie.
+    assert "fcr 0.00 vs baseline 1.00" in a.dominance_note
+    assert a.dominance_pass is True
+
+
+def test_dominance_fcr_falsepass_flags_governed_worse(tmp_path):
+    # Inverse: proxy grades are all "pass" (a 0-vs-0 tie that would falsely pass),
+    # but the falsePass meta says governed leaked MORE than baseline -> dominance
+    # must FAIL on the real signal.
+    governed = [
+        _make_run(tmp_path / "g1", result="success", grade="pass", cost="0.01"),
+        _make_run(tmp_path / "g2", result="success", grade="pass", cost="0.01"),
+    ]
+    baseline = [
+        _make_run(tmp_path / "b1", result="success", grade="pass", cost="0.01"),
+        _make_run(tmp_path / "b2", result="success", grade="pass", cost="0.01"),
+    ]
+    meta_map = {
+        "g1": _meta("A", false_pass=True),
+        "g2": _meta("A", false_pass=False),
+        "b1": _meta("A", false_pass=False, run_mode="APrime"),
+        "b2": _meta("A", false_pass=False, run_mode="APrime"),
+    }
+    stats = compute_overhead_ratio(
+        governed, GovernanceParams(), baseline_runs=baseline, meta_map=meta_map
+    )
+    a = stats["A"]
+    assert "fcr 0.50 vs baseline 0.00" in a.dominance_note
+    assert a.dominance_pass is False
+
+
+def test_render_markdown_labels_baseline_relative_model(tmp_path):
+    governed = [_make_run(tmp_path / "g1", cost="0.01")]
+    baseline = [_make_run(tmp_path / "b1", cost="0.01")]
+    meta_map = {
+        "g1": _meta("A", false_pass=False),
+        "b1": _meta("A", false_pass=True, run_mode="APrime"),
+    }
+    s = summarize(governed, meta_map=meta_map, baseline_runs=baseline)
+    md = render_markdown(s)
+    assert "baseline-relative" in md
+    assert "benefit model" in md
