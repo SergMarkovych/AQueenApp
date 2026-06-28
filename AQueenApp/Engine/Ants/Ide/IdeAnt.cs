@@ -415,15 +415,16 @@ public sealed class IdeAnt : IExecutionAnt
                 "Observation:\n" + observation.RawText + "\nDecide the next action to make the tests pass."),
         ]));
 
-        // AB#575 sub-item 1: finish an interrupted rollback BEFORE the step loop
-        // re-evaluates the live (non-journaled) failure trigger. A process killed
-        // partway through rollback restored the trigger file first, so the live
-        // trigger no longer fires on resume — the loop would replay the steps, see an
-        // unchanged trigger, never re-run rollback, and leave the other files edited
-        // (all-or-nothing violated). The durable marker (started without complete)
-        // survives the kill; completing the idempotent rollback here and terminating
-        // cleanly bypasses the broken live-trigger recompute.
-        if (_runStore.CompensationIncomplete(contract.RunId))
+        // AB#575 sub-item 1: finish (or re-run) compensation BEFORE the step loop
+        // re-evaluates the live (non-journaled) failure trigger. Once rollback restored
+        // the trigger file, the live trigger no longer fires on resume — the loop would
+        // replay the steps, see an unchanged trigger, never terminate as Failure, and
+        // could continue past the failure point (all-or-nothing / committed-Failure
+        // violated). The durable started marker survives the kill. Gating on started
+        // ALONE (not started-without-complete) covers BOTH kill windows: during
+        // rollback, and after rollback wrote complete but before outcome.json. Rollback
+        // is idempotent, so re-running an already-finished rollback is a no-op.
+        if (_runStore.CompensationStarted(contract.RunId))
         {
             await _compensator.RollbackAsync(contract.RunId, workingDir, CancellationToken.None).ConfigureAwait(false);
             await _runStore.MarkCompensationCompleteAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);

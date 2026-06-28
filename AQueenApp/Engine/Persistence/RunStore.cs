@@ -215,16 +215,15 @@ public sealed class RunStore
             .ConfigureAwait(false);
     }
 
-    // True when a rollback was started but never recorded complete — i.e. a process
-    // was killed PARTWAY THROUGH compensation. The load-bearing signal the resume
-    // hook uses to finish the interrupted (idempotent) rollback before the step loop
-    // re-evaluates the broken live failure trigger.
-    public bool CompensationIncomplete(Ulid runId)
-    {
-        var dir = RunDirectory(runId);
-        return File.Exists(Path.Combine(dir, "compensation.started"))
-            && !File.Exists(Path.Combine(dir, "compensation.complete"));
-    }
+    // True when a run ever BEGAN compensation. started-exists is the recovery signal;
+    // "complete" is diagnostic-only. The only resumable state with "started" present is
+    // a run killed before outcome.json — which always already committed to terminal
+    // Failure — so the resume hook must finish rollback regardless of "complete".
+    // Rollback is idempotent, so re-running a finished rollback is a harmless no-op.
+    // This also covers the after-rollback-before-outcome kill window (both markers
+    // present, no outcome) that a started-without-complete check would miss (AB#575).
+    public bool CompensationStarted(Ulid runId)
+        => File.Exists(Path.Combine(RunDirectory(runId), "compensation.started"));
 
     public async Task WriteOutcomeAsync(Outcome outcome, CancellationToken ct)
     {

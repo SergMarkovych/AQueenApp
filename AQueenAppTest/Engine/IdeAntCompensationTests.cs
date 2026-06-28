@@ -192,6 +192,54 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task KillAfterRollbackBeforeOutcome_Resume_TerminatesFailure_AllOrNothing()
+        {
+            // AB#575: the adjacent crash window. A hard kill can land AFTER rollback
+            // wrote compensation.complete but BEFORE outcome.json is written (the Queen
+            // writes outcome later — past a Critic call + reference tests, a multi-second
+            // gap). State then: BOTH markers + journal-through-trigger + NO outcome.json,
+            // and the tree already restored. The run is still resumable (HasJournal &&
+            // !HasOutcome) and already committed to terminal Failure. A started-without-
+            // complete gate would SKIP recovery here, let the step loop replay against
+            // the restored (un-firing) trigger, and silently continue past the failure
+            // — converting a committed Failure into a non-Failure. The started-ONLY gate
+            // re-runs the idempotent rollback and terminates as Failure.
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            // Pass 1: a full real run reaches the trigger, writes compensation.started +
+            // compensation.complete, rolls every file back, and returns Failure — but
+            // does NOT write outcome.json (only the Queen does, later). That is exactly
+            // the after-rollback/pre-outcome kill window.
+            var pass1 = await BuildAnt(new EditABThenTriggerGateway(), runStore)
+                .RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(OutcomeResult.Failure, pass1.Result);
+            Assert.IsTrue(pass1.CompensationApplied);
+
+            var runDir = runStore.RunDirectory(runId);
+            Assert.IsTrue(File.Exists(Path.Combine(runDir, "compensation.started")), "started marker must be present.");
+            Assert.IsTrue(File.Exists(Path.Combine(runDir, "compensation.complete")), "complete marker must be present.");
+            Assert.IsTrue(File.Exists(Path.Combine(runDir, "journal.jsonl")), "journal through the trigger step must be present.");
+            Assert.IsFalse(runStore.HasOutcome(runId), "outcome.json must NOT exist (the kill landed before the Queen wrote it).");
+
+            // Pass 2 (resume): SAME runId + RunStore. Under started-only recovery, the
+            // hook re-runs the idempotent rollback and terminates as committed Failure.
+            var result = await BuildAnt(new EditABThenTriggerGateway(), runStore)
+                .RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Failure, result.Result,
+                "A resume in the post-rollback/pre-outcome window must terminate as the committed Failure, not continue live.");
+            Assert.IsTrue(result.CompensationApplied, "Resume must re-run (idempotent) rollback to completion.");
+            Assert.AreEqual(OriginalA, await File.ReadAllTextAsync(_pathA).ConfigureAwait(false),
+                "A must remain at its before-image after the post-rollback kill + resume.");
+            Assert.AreEqual(OriginalB, await File.ReadAllTextAsync(_pathB).ConfigureAwait(false),
+                "B must remain at its before-image (all-or-nothing).");
+            Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false),
+                "T must remain at its before-image.");
+        }
+
+        [TestMethod]
         public async Task CompensatedRun_Journal_HoldsTokenNotBeforeImageBytes()
         {
             // AB#575 sub-item 2: the before-image bytes must live ONLY in
