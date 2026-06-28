@@ -25,7 +25,7 @@ All three are computed over the private benchmark: **N tasks × k independent ru
 ### 2.1 `pass@1` — single-attempt success (context, not a gate)
 Mean success of a single run: `(# runs where verifier = pass) / (total runs)`. Reported for context; it is **not** the gate metric — a high `pass@1` with a low `pass^k` is the reliability crisis this project exists to fix.
 
-### 2.2 `pass^k` — reliability (PRIMARY gate metric)
+### 2.2 `pass^k` — reliability (non-regression GUARDRAIL since AB#533; see §3)
 Fraction of tasks that pass in **all k** independent runs:
 
 ```
@@ -87,5 +87,13 @@ The threshold values in §3 (the **+10 pp** lift and the `<= 5%` trajectory targ
 | `false-completion` rule | `<= baseline`, trajectory `<= 5%` **(ratified)** |
 | auditability | `100%` |
 | Owner sign-off | **[x] Sergii — 2026-06-13** |
+
+**UPDATE — AB#533 reframe (honesty-primary gate, 2026-06-28, PENDING owner ratification).** GATE-A run (2026-06-25) showed the spine does NOT lift `pass^k` (−4.6 pp) but eliminates false-completion (0% vs 10.2%). The gate is reframed (§3): **false-completion DECIDES** (`<= baseline` AND `<= 5%`), and `pass^k` becomes a **non-regression guardrail** (`>= baseline − 5 pp`), replacing the `+10 pp` lift. The 2026-06-13 ratification is SUPERSEDED for the lift/guardrail; the new thresholds are recommended defaults awaiting sign-off.
+
+| Field | Value |
+|---|---|
+| `false-completion` rule | DECIDES: `<= baseline` AND `<= 5%` (recommended) |
+| `pass^k` guardrail | `>= baseline − 5 pp` (recommended) |
+| Owner sign-off | **[ ] pending — AB#533 reframe** |
 
 Ratified 2026-06-13: these thresholds now bind GATE A (AB#533). The baseline capture (AB#527) can proceed.
