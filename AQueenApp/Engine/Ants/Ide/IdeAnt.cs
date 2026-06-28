@@ -189,6 +189,14 @@ public sealed class IdeAnt : IExecutionAnt
     {
     }
 
+    // Test seam: inject an ICompensator (e.g. a fault-injecting double that
+    // simulates a process kill mid-rollback) while keeping the ungated defaults.
+    public IdeAnt(IModelGateway gateway, IActionDispatcher dispatcher, RunStore runStore, ICompensator compensator)
+        : this(gateway, dispatcher, runStore, TimeProvider.System, new AllowAllApprovalGate(), new ApprovalOptions(),
+            new UnconfiguredRunInputAwaiter(), DefaultAnswerTimeout, null, null, compensator)
+    {
+    }
+
     public IdeAnt(
         IModelGateway gateway,
         IActionDispatcher dispatcher,
@@ -406,6 +414,22 @@ public sealed class IdeAnt : IExecutionAnt
             new TextBlock(
                 "Observation:\n" + observation.RawText + "\nDecide the next action to make the tests pass."),
         ]));
+
+        // AB#575 sub-item 1: finish an interrupted rollback BEFORE the step loop
+        // re-evaluates the live (non-journaled) failure trigger. A process killed
+        // partway through rollback restored the trigger file first, so the live
+        // trigger no longer fires on resume — the loop would replay the steps, see an
+        // unchanged trigger, never re-run rollback, and leave the other files edited
+        // (all-or-nothing violated). The durable marker (started without complete)
+        // survives the kill; completing the idempotent rollback here and terminating
+        // cleanly bypasses the broken live-trigger recompute.
+        if (_runStore.CompensationIncomplete(contract.RunId))
+        {
+            await _compensator.RollbackAsync(contract.RunId, workingDir, CancellationToken.None).ConfigureAwait(false);
+            await _runStore.MarkCompensationCompleteAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
+            var recoveredStop = Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, 0, lastTestExitCode, testBaseline);
+            return recoveredStop with { CompensationApplied = true };
+        }
 
         var consecutiveNoToolUseNudges = 0;
         var consecutiveInvalidToolNudges = 0;
@@ -688,6 +712,11 @@ public sealed class IdeAnt : IExecutionAnt
             // image and rollback would be a no-op. The compensation.jsonl append
             // lives INSIDE the journaled activity, so it runs exactly once (fresh)
             // and is skipped on replay. Read-only actions never reach this.
+            // AB#575: the activity returns a lightweight token, NOT the full
+            // CompensationEntry — the before-image bytes (PriorContentBase64) live
+            // ONLY in compensation.jsonl, never duplicated into journal.jsonl. Replay
+            // needs only a journaled value to make the activity a no-op; the token
+            // provides that without re-storing the payload.
             if (!IsReadOnlyAction(action.Kind))
             {
                 await journal
@@ -697,7 +726,7 @@ public sealed class IdeAnt : IExecutionAnt
                             var entry = await CaptureBeforeImageAsync(
                                 contract.RunId, step, action, workingDir, token).ConfigureAwait(false);
                             await _runStore.AppendCompensationAsync(entry, token).ConfigureAwait(false);
-                            return entry;
+                            return new CompensationSnapshotToken(entry.StepNumber, entry.FilePath, entry.ExistedBefore);
                         },
                         ct)
                     .ConfigureAwait(false);
@@ -856,7 +885,13 @@ public sealed class IdeAnt : IExecutionAnt
                 // Rollback is failure-cleanup: run it on a non-cancellable token so a
                 // run already being torn down via cancellation cannot abort a partial
                 // restore and leave the tree half-rolled-back.
+                // AB#575: bracket the rollback with durable markers (started before,
+                // complete after) so a process killed PARTWAY THROUGH the restore is
+                // detected on resume and finished — the live trigger may no longer fire
+                // once the trigger file is the first thing the reverse-order restore touches.
+                await _runStore.MarkCompensationStartedAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
                 await _compensator.RollbackAsync(contract.RunId, workingDir, CancellationToken.None).ConfigureAwait(false);
+                await _runStore.MarkCompensationCompleteAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
                 return stopResult with { CompensationApplied = true };
             }
 
@@ -1034,12 +1069,14 @@ public sealed class IdeAnt : IExecutionAnt
 
     // AB#529: snapshot the target file's before-image for a side-effecting action.
     // The target path lives in the action input under "path" (edit_file /
-    // replace_in_file), relative to the working dir. A missing/unreadable path or
-    // a sandbox-escaping path yields a no-restore entry (ExistedBefore false,
-    // PriorContent null) so the snapshot never throws out of the run loop; the
-    // dispatcher's own containment check is the authority on whether the action
-    // proceeds. An absent file is recorded as ExistedBefore false so rollback
-    // deletes whatever the action creates.
+    // replace_in_file), relative to the working dir. A sandbox-escaping path yields
+    // a no-restore entry (ExistedBefore false, PriorContent null) — the dispatcher's
+    // own containment check is the authority on whether the action proceeds. An
+    // absent file is recorded as ExistedBefore false so rollback deletes whatever the
+    // action creates.
+    // AB#575 sub-item 3: a side-effecting action with NO extractable target path is
+    // uncompensable — fail loud rather than emit a misleading empty-path no-restore
+    // entry that would let an uncompensable side-effect proceed silently.
     private async Task<CompensationEntry> CaptureBeforeImageAsync(
         Ulid runId,
         int step,
@@ -1050,10 +1087,15 @@ public sealed class IdeAnt : IExecutionAnt
         var relativePath = ExtractFilePath(action.Input);
         var recordedAt = _clock.GetUtcNow();
 
-        if (string.IsNullOrEmpty(relativePath)
-            || !FileEditing.TryEnsureContained(workingDir, relativePath, out var fullPath, out _))
+        if (string.IsNullOrEmpty(relativePath))
         {
-            return new CompensationEntry(runId, step, relativePath ?? string.Empty, null, false, recordedAt);
+            throw new InvalidOperationException(
+                $"side-effecting action {action.Kind} has no extractable target path; cannot guarantee compensation.");
+        }
+
+        if (!FileEditing.TryEnsureContained(workingDir, relativePath, out var fullPath, out _))
+        {
+            return new CompensationEntry(runId, step, relativePath, null, false, recordedAt);
         }
 
         if (!File.Exists(fullPath))
@@ -1418,6 +1460,13 @@ public sealed class IdeAnt : IExecutionAnt
     // (mirrors how the main "model" activity journals the full ModelResponse and
     // re-adds Usage on replay).
     private sealed record Gate1Result(GateVerdict Verdict, ModelUsage Usage);
+
+    // AB#575 sub-item 2: the journaled return of the compensation-snapshot activity.
+    // A lightweight token so the before-image bytes are stored once (compensation.jsonl)
+    // rather than twice. Captured mirrors CompensationEntry.ExistedBefore (a content
+    // before-image was stored vs delete-on-rollback). Only its presence in the journal
+    // matters for replay; no field is read back.
+    private sealed record CompensationSnapshotToken(int StepNumber, string FilePath, bool Captured);
 
     // Durable-Functions-style replay cursor for one run. Holds the journal loaded
     // at run start keyed by (stepNumber, kind); RunActivityAsync replays a present

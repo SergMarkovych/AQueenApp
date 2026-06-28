@@ -154,6 +154,95 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task KillMidRollback_Resume_CompletesRollback_AllOrNothing()
+        {
+            // AB#575 sub-item 1: a process killed PARTWAY THROUGH rollback (the
+            // trigger file restored, A and B not yet) leaves a resumable run (journal,
+            // no outcome). FIX: the fire site writes a durable compensation.started
+            // marker before rollback and compensation.complete after; a resume detects
+            // the started-without-complete marker and finishes the idempotent rollback
+            // BEFORE the broken live-trigger recompute → all-or-nothing holds.
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            var ant1 = new IdeAnt(
+                new EditABThenTriggerGateway(), Dispatcher(), runStore,
+                new KillAfterFirstRestoreCompensator(runStore));
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+
+            // After the partial rollback: T restored, A + B still edited.
+            Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false),
+                "Pass 1's partial rollback restored the trigger file T first.");
+
+            // Pass 2 (resume): same runId + RunStore, the REAL idempotent compensator.
+            var ant2 = BuildAnt(new EditABThenTriggerGateway(), runStore);
+            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Failure, result.Result,
+                "Resume must re-reach the failure trigger.");
+            Assert.IsTrue(result.CompensationApplied, "Resume must re-run rollback to completion.");
+            Assert.AreEqual(OriginalA, await File.ReadAllTextAsync(_pathA).ConfigureAwait(false),
+                "A must end at its before-image after kill-mid-rollback + resume.");
+            Assert.AreEqual(OriginalB, await File.ReadAllTextAsync(_pathB).ConfigureAwait(false),
+                "B must end at its before-image after kill-mid-rollback + resume (all-or-nothing).");
+            Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false),
+                "T must end at its before-image.");
+        }
+
+        [TestMethod]
+        public async Task CompensatedRun_Journal_HoldsTokenNotBeforeImageBytes()
+        {
+            // AB#575 sub-item 2: the before-image bytes must live ONLY in
+            // compensation.jsonl. journal.jsonl's compensation-snapshot activity must
+            // carry a lightweight token, not a duplicate of the payload — while
+            // rollback still restores correctly.
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            var result = await BuildAnt(new EditABThenTriggerGateway(), runStore)
+                .RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(result.CompensationApplied);
+            Assert.AreEqual(OriginalA, await File.ReadAllTextAsync(_pathA).ConfigureAwait(false),
+                "rollback must still restore A.");
+
+            var runDir = runStore.RunDirectory(runId);
+            var journalText = await File.ReadAllTextAsync(Path.Combine(runDir, "journal.jsonl")).ConfigureAwait(false);
+            var compensationText = await File.ReadAllTextAsync(Path.Combine(runDir, "compensation.jsonl")).ConfigureAwait(false);
+
+            var beforeImageA = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(OriginalA));
+            Assert.IsTrue(compensationText.Contains(beforeImageA, StringComparison.Ordinal),
+                "compensation.jsonl must still hold the full before-image bytes.");
+            Assert.IsFalse(journalText.Contains(beforeImageA, StringComparison.Ordinal),
+                "journal.jsonl must NOT duplicate the before-image bytes.");
+            Assert.IsFalse(journalText.Contains("priorContentBase64", StringComparison.OrdinalIgnoreCase),
+                "journal.jsonl must not carry the PriorContentBase64 field at all.");
+            Assert.IsTrue(journalText.Contains("compensation-snapshot", StringComparison.Ordinal),
+                "the compensation-snapshot activity must still be journaled (the replay no-op guard).");
+        }
+
+        [TestMethod]
+        public async Task SideEffectingAction_WithNoExtractablePath_FailsLoud()
+        {
+            // AB#575 sub-item 3: a side-effecting action whose input lacks a target
+            // path is uncompensable — the run must fail loud (naming the action kind),
+            // not silently proceed with an empty-path no-restore entry.
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            var ex = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => BuildAnt(new PathlessEditGateway(), runStore).RunAsync(contract, CancellationToken.None))
+                .ConfigureAwait(false);
+            StringAssert.Contains(ex.Message, "EditFile",
+                "the failure must name the action kind whose target path could not be extracted.");
+            StringAssert.Contains(ex.Message, "cannot guarantee compensation",
+                "the failure must state that compensation cannot be guaranteed.");
+        }
+
+        [TestMethod]
         public async Task RollbackAsync_CalledTwice_IsIdempotent()
         {
             // Calling RollbackAsync twice must yield the same final state — no
@@ -279,8 +368,10 @@ namespace AQueen.Tests.Engine
             => base64 is null ? string.Empty : System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(base64));
 
         private IdeAnt BuildAnt(IModelGateway gateway, RunStore runStore)
-        {
-            var dispatcher = new ActionDispatcher(
+            => new(gateway, Dispatcher(), runStore, TimeProvider.System);
+
+        private static ActionDispatcher Dispatcher()
+            => new(
             [
                 new ListFilesHandler(),
                 new ReadFileHandler(),
@@ -288,7 +379,34 @@ namespace AQueen.Tests.Engine
                 new ReplaceInFileHandler(),
                 new RunTestsHandler(),
             ]);
-            return new IdeAnt(gateway, dispatcher, runStore, TimeProvider.System);
+
+        // Restores the FIRST reverse-order entry (faithful to Compensator's reverse
+        // iteration — the most recent snapshot is the trigger file), then throws to
+        // simulate a process killed PARTWAY THROUGH rollback before A and B restore.
+        private sealed class KillAfterFirstRestoreCompensator : ICompensator
+        {
+            private readonly RunStore _runStore;
+
+            public KillAfterFirstRestoreCompensator(RunStore runStore) => _runStore = runStore;
+
+            public async Task RollbackAsync(Ulid runId, string workingDir, CancellationToken ct)
+            {
+                var log = await _runStore.ReadCompensationLogAsync(runId, ct).ConfigureAwait(false);
+                if (log.Count > 0)
+                {
+                    var entry = log[^1];
+                    var fullPath = Path.Combine(workingDir, entry.FilePath.Replace('/', Path.DirectorySeparatorChar));
+                    if (entry.ExistedBefore && entry.PriorContentBase64 is not null)
+                    {
+                        await File.WriteAllBytesAsync(fullPath, Convert.FromBase64String(entry.PriorContentBase64), ct).ConfigureAwait(false);
+                    }
+                    else if (File.Exists(fullPath))
+                    {
+                        File.Delete(fullPath);
+                    }
+                }
+                throw new InvalidOperationException("simulated process kill mid-rollback");
+            }
         }
 
         // FailureCondition + a mirrored SuccessCriterion both key on src/B.txt so the
@@ -376,6 +494,22 @@ namespace AQueen.Tests.Engine
                     3 => Task.FromResult(EditResponse("r3", "src/T.txt", OriginalT, EditedT)),
                     _ => Task.FromResult(TextResponse("Done.")),
                 };
+            }
+        }
+
+        // A side-effecting edit_file tool call whose input carries NO "path" property —
+        // ExtractFilePath returns null, so the before-image snapshot is uncompensable.
+        private sealed class PathlessEditGateway : IModelGateway
+        {
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                var input = new JsonObject
+                {
+                    ["oldContent"] = OriginalA,
+                    ["newContent"] = EditedA,
+                };
+                return Task.FromResult(ToolUseResponse("pathless-1", "edit_file", input));
             }
         }
 

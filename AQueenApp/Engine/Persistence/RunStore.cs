@@ -191,6 +191,41 @@ public sealed class RunStore
     public bool HasOutcome(Ulid runId)
         => File.Exists(Path.Combine(RunDirectory(runId), "outcome.json"));
 
+    // AB#575 sub-item 1: durable compensation-recovery markers. The Compensator
+    // restores in REVERSE, so a process killed partway through rollback restores the
+    // failure-trigger file FIRST — leaving the live (non-journaled) trigger looking
+    // un-fired, so a plain resume never re-runs rollback and the other edited files
+    // stay edited (all-or-nothing violated). These run-dir marker files give the
+    // resume hook a signal that survives the kill, independent of the live trigger:
+    // "started" is written before rollback, "complete" after. Same BOM-suppressing
+    // write + File.Exists probe pattern as the other run-dir artifacts.
+    public async Task MarkCompensationStartedAsync(Ulid runId, CancellationToken ct)
+    {
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        await File.WriteAllTextAsync(Path.Combine(dir, "compensation.started"), runId.Value, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    public async Task MarkCompensationCompleteAsync(Ulid runId, CancellationToken ct)
+    {
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        await File.WriteAllTextAsync(Path.Combine(dir, "compensation.complete"), runId.Value, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    // True when a rollback was started but never recorded complete — i.e. a process
+    // was killed PARTWAY THROUGH compensation. The load-bearing signal the resume
+    // hook uses to finish the interrupted (idempotent) rollback before the step loop
+    // re-evaluates the broken live failure trigger.
+    public bool CompensationIncomplete(Ulid runId)
+    {
+        var dir = RunDirectory(runId);
+        return File.Exists(Path.Combine(dir, "compensation.started"))
+            && !File.Exists(Path.Combine(dir, "compensation.complete"));
+    }
+
     public async Task WriteOutcomeAsync(Outcome outcome, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(outcome);
