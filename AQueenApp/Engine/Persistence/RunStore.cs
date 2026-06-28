@@ -191,6 +191,40 @@ public sealed class RunStore
     public bool HasOutcome(Ulid runId)
         => File.Exists(Path.Combine(RunDirectory(runId), "outcome.json"));
 
+    // AB#575 sub-item 1: durable compensation-recovery markers. The Compensator
+    // restores in REVERSE, so a process killed partway through rollback restores the
+    // failure-trigger file FIRST — leaving the live (non-journaled) trigger looking
+    // un-fired, so a plain resume never re-runs rollback and the other edited files
+    // stay edited (all-or-nothing violated). These run-dir marker files give the
+    // resume hook a signal that survives the kill, independent of the live trigger:
+    // "started" is written before rollback, "complete" after. Same BOM-suppressing
+    // write + File.Exists probe pattern as the other run-dir artifacts.
+    public async Task MarkCompensationStartedAsync(Ulid runId, CancellationToken ct)
+    {
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        await File.WriteAllTextAsync(Path.Combine(dir, "compensation.started"), runId.Value, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    public async Task MarkCompensationCompleteAsync(Ulid runId, CancellationToken ct)
+    {
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        await File.WriteAllTextAsync(Path.Combine(dir, "compensation.complete"), runId.Value, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    // True when a run ever BEGAN compensation. started-exists is the recovery signal;
+    // "complete" is diagnostic-only. The only resumable state with "started" present is
+    // a run killed before outcome.json — which always already committed to terminal
+    // Failure — so the resume hook must finish rollback regardless of "complete".
+    // Rollback is idempotent, so re-running a finished rollback is a harmless no-op.
+    // This also covers the after-rollback-before-outcome kill window (both markers
+    // present, no outcome) that a started-without-complete check would miss (AB#575).
+    public bool CompensationStarted(Ulid runId)
+        => File.Exists(Path.Combine(RunDirectory(runId), "compensation.started"));
+
     public async Task WriteOutcomeAsync(Outcome outcome, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(outcome);
