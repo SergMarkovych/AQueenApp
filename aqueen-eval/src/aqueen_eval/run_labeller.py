@@ -148,8 +148,11 @@ def label_run(run: Run, model: str, base_url: str = DEFAULT_BASE_URL) -> str | N
 
     try:
         content = response["message"]["content"]
-        verdict = json.loads(content).get("verdict")
-    except (KeyError, TypeError, ValueError):
+        # Case-fold before the membership test: the C# ParseVerdict lowercases first,
+        # and some Ollama runtimes ignore the `format` enum and return "Pass"/"PASS ",
+        # which would otherwise miss _VERDICTS and abstain, shrinking the kappa n.
+        verdict = (json.loads(content).get("verdict") or "").strip().lower()
+    except (KeyError, TypeError, ValueError, AttributeError):
         return None
 
     return verdict if verdict in _VERDICTS else None

@@ -291,6 +291,47 @@ def test_render_text_says_not_measurable_for_single_labeller():
     assert "single labeller" in text or "seed only" in text
 
 
+# ---- Mined / llm-judge honesty caveats ---------------------------------------
+
+def test_render_text_mined_report_appends_rate_and_kappa_caveats():
+    # A mined-style report: label_source "mined-real-run", an llm-judge labeller, and
+    # one disagreement so the excluded count is non-zero and surfaces in the note.
+    agree = [_lab("seed", "fail"), _lab("llm-judge:qwen2.5:14b", "fail")]
+    split = [_lab("seed", "pass"), _lab("llm-judge:qwen2.5:14b", "fail")]
+    cases = [
+        _case("f0", "match", labels=agree),
+        _case("f1", "match", labels=agree),
+        _case("d0", "false_pass", labels=split),
+    ]
+    report = {"cases": cases, "summary": {"label_source": "mined-real-run"}}
+    stats = analyze(report)
+    text = render_text(stats)
+
+    assert stats.excluded_disagreement_count == 1
+    # (a) rate-population note, with the excluded count interpolated.
+    assert "RATE-POPULATION note" in text
+    assert "labeller-CONSENSUS subset" in text
+    assert "EXCLUDES the 1 disagreement cases" in text
+    assert "agreement-enriched" in text
+    # (b) diff-blind kappa caveat.
+    assert "KAPPA caveat" in text
+    assert "diff-BLIND" in text
+    assert "OPTIMISTIC" in text
+    assert "pending diff-parity" in text
+
+
+def test_render_text_seed_report_omits_mined_caveats():
+    # A seed report (no llm-judge labeller, label_source "seed") must NOT regress into
+    # the mined-only caveats.
+    report = _report([("match", "none")] * 6 + [("false_pass", "none")])
+    assert report["summary"]["label_source"] == "seed"
+    text = render_text(analyze(report))
+
+    assert "RATE-POPULATION note" not in text
+    assert "KAPPA caveat" not in text
+    assert "diff-BLIND" not in text
+
+
 # ---- Response-dependent kappa exclusion (AB#579) -----------------------------
 
 def test_iaa_excludes_response_dependent_cases():

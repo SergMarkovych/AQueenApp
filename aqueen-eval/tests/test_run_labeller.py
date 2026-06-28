@@ -3,6 +3,7 @@ the HTTP seam and the labeller fn are both injected/monkeypatched offline."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -168,6 +169,26 @@ def test_label_run_abstains_on_invalid_verdict(monkeypatch: pytest.MonkeyPatch) 
 def test_label_run_returns_valid_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run_labeller, "_chat", lambda b, p: {"message": {"content": '{"verdict": "concerns"}'}})
     assert label_run(_make_run("R1", "success", "pass"), "qwen2.5:14b") == "concerns"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Pass", "pass"),
+        ("PASS ", "pass"),
+        ("fail\n", "fail"),
+        ("Concerns", "concerns"),
+    ],
+)
+def test_label_run_case_normalizes_verdict(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: str
+) -> None:
+    # Runtimes that ignore the `format` enum can return cased/whitespaced verdicts;
+    # these must normalize (mirroring C# ParseVerdict) instead of abstaining and
+    # shrinking the kappa n. json.dumps so control chars stay valid JSON in transit.
+    body = {"message": {"content": json.dumps({"verdict": raw})}}
+    monkeypatch.setattr(run_labeller, "_chat", lambda b, p: body)
+    assert label_run(_make_run("R1", "success", "pass"), "qwen2.5:14b") == expected
 
 
 # --- prompt mirrors the C# evidence sections over real fixtures ---------------
