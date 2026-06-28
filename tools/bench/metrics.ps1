@@ -37,10 +37,9 @@ param(
     #                        <=5% trajectory target, promoted to a gate condition).
     #   $PassKGuardrailPp  — max acceptable pass^k REGRESSION vs baseline (k=4 is high-variance,
     #                        so a small drop is noise, not a real loss).
-    # $PassKLiftPp is retained for back-compat only; the reframed gate no longer uses it.
+    # (Replaces the old $PassKLiftPp +10pp lift requirement, removed in the AB#533 reframe.)
     [double]   $FcrTargetPct = 5.0,
     [double]   $PassKGuardrailPp = 5.0,
-    [double]   $PassKLiftPp = 10.0,
     [string]   $OutFile,
 
     # AB#555: restrict the config-grouped report to a single run mode (Governed|APrime).

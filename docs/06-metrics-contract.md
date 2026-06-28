@@ -8,7 +8,7 @@ Sources:
 - Measurement implementation: `tools/bench/run-bench.ps1`, `tools/bench/aggregate.ps1`, `aqueen-eval/src/aqueen_eval/analyzer.py:76-77` (existing suspect-pass proxy)
 - Work item: AB#525 (this doc); consumed by AB#527 (computation + baseline), gated at AB#533 (GATE A)
 
-Status: **accepted** — thresholds ratified by the owner 2026-06-13 (see §6).
+Status: **accepted** — thresholds ratified 2026-06-13; gate reframed **honesty-primary** (false-completion decides, `pass^k` a guardrail) and re-ratified 2026-06-28 per AB#533 (see §3, §6).
 
 ---
 
@@ -88,12 +88,12 @@ The threshold values in §3 (the **+10 pp** lift and the `<= 5%` trajectory targ
 | auditability | `100%` |
 | Owner sign-off | **[x] Sergii — 2026-06-13** |
 
-**UPDATE — AB#533 reframe (honesty-primary gate, 2026-06-28, PENDING owner ratification).** GATE-A run (2026-06-25) showed the spine does NOT lift `pass^k` (−4.6 pp) but eliminates false-completion (0% vs 10.2%). The gate is reframed (§3): **false-completion DECIDES** (`<= baseline` AND `<= 5%`), and `pass^k` becomes a **non-regression guardrail** (`>= baseline − 5 pp`), replacing the `+10 pp` lift. The 2026-06-13 ratification is SUPERSEDED for the lift/guardrail; the new thresholds are recommended defaults awaiting sign-off.
+**UPDATE — AB#533 reframe (honesty-primary gate, RATIFIED 2026-06-28).** GATE-A run (2026-06-25) showed the spine does NOT lift `pass^k` (−4.6 pp) but eliminates false-completion (0% vs 10.2%). The gate is reframed (§3): **false-completion DECIDES** (`<= baseline` AND `<= 5%`), and `pass^k` becomes a **non-regression guardrail** (`>= baseline − 5 pp`), replacing the `+10 pp` lift. The 2026-06-13 lift threshold is SUPERSEDED.
 
 | Field | Value |
 |---|---|
-| `false-completion` rule | DECIDES: `<= baseline` AND `<= 5%` (recommended) |
-| `pass^k` guardrail | `>= baseline − 5 pp` (recommended) |
-| Owner sign-off | **[ ] pending — AB#533 reframe** |
+| `false-completion` rule | DECIDES: `<= baseline` AND `<= 5%` **(ratified)** |
+| `pass^k` guardrail | `>= baseline − 5 pp` **(ratified)** |
+| Owner sign-off | **[x] Sergii — 2026-06-28** |
 
-Ratified 2026-06-13: these thresholds now bind GATE A (AB#533). The baseline capture (AB#527) can proceed.
+Ratified 2026-06-28: the honesty-primary gate now binds GATE A (AB#533); the 2026-06-13 `+10 pp` lift is retired.
