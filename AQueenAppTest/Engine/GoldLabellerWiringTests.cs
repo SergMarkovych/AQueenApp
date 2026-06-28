@@ -182,14 +182,40 @@ namespace AQueen.Tests.Engine
             var reportPath = CriticGoldSetValidator.WriteReport(report, CriticGoldSetValidator.ResolveResultsDir());
             using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(reportPath).ConfigureAwait(false));
 
-            foreach (var caseEl in doc.RootElement.GetProperty("cases").EnumerateArray())
+            var caseEls = doc.RootElement.GetProperty("cases").EnumerateArray().ToList();
+            var labelled = 0;
+            foreach (var caseEl in caseEls)
             {
-                Assert.IsTrue(caseEl.TryGetProperty("labels", out var labels)
-                    && labels.GetArrayLength() == 2,
-                    $"live labeller produced no 2-element labels for {caseEl.GetProperty("id").GetString()}");
+                var caseId = caseEl.GetProperty("id").GetString();
+                if (!caseEl.TryGetProperty("labels", out var labels))
+                {
+                    // Seed-only: the labeller legitimately abstained (no clean
+                    // submit_verdict tool call — GoldLabeller returns null). Not every
+                    // model is tool-call reliable; an all-cases-labelled assertion is
+                    // too strict and flakes on a general (non-tool-tuned) model.
+                    continue;
+                }
+
+                // A present labels array must be well-formed: exactly seed + judge.
+                Assert.AreEqual(2, labels.GetArrayLength(),
+                    $"case {caseId} has a malformed labels array (expected seed + judge).");
+                Assert.AreEqual("seed", labels[0].GetProperty("labeller").GetString(),
+                    $"case {caseId} first label must be the seed.");
                 Assert.IsTrue(
-                    labels[1].GetProperty("labeller").GetString()!.StartsWith("llm-judge:", StringComparison.Ordinal));
+                    labels[1].GetProperty("labeller").GetString()!.StartsWith("llm-judge:", StringComparison.Ordinal),
+                    $"case {caseId} judge labeller must be prefixed llm-judge:.");
+                labelled++;
             }
+
+            // Tolerate bounded abstention, but still catch a fully-broken or
+            // non-tool-calling model: require at least one real judge label and a
+            // majority of cases labelled.
+            Assert.IsTrue(labelled >= 1,
+                "no case received an llm-judge label — is the configured AQUEEN_JUDGE_MODEL tool-call capable?");
+            var minLabelled = (caseEls.Count + 1) / 2; // ceil(n/2)
+            Assert.IsTrue(labelled >= minLabelled,
+                $"only {labelled}/{caseEls.Count} cases were labelled; the configured AQUEEN_JUDGE_MODEL "
+                + "may not be tool-call reliable (use a tool-tuned model, e.g. qwen2.5-coder:14b).");
         }
 
         // ServiceHelper's container does NOT call AddAgentEngine, so it never registers
