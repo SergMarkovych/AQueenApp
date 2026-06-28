@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from aqueen_eval.loader import build_run_class_map, load_run, load_runs
+import json
+
+from aqueen_eval.loader import build_run_class_map, file_edits, load_run, load_runs
 
 FIXTURES = Path(__file__).parent / "fixtures" / "runs"
 SUCCESS_RUN = FIXTURES / "01TESTSUCCESS01234567890AB"
@@ -82,6 +84,100 @@ def test_load_run_zero_step_failure_treats_missing_ledger_as_empty():
     assert run.outcome.total_steps == 0
     assert run.ledger == []
     assert run.model_calls == []
+
+
+def _ledger_entry(step: int, action: dict) -> dict:
+    """Minimal ledger entry with the fields the parser requires plus a custom
+    chosenAction, so a test can inject an edit action carrying content."""
+    return {
+        "entryId": f"01TESTEDIT0000000000000E{step}",
+        "runId": "01TESTEDIT01234567890000AB",
+        "taskId": "01TESTEDITTASK00000000000A",
+        "contractId": "01TESTEDITCNTRCT000000000A",
+        "stepNumber": step,
+        "actorId": "ide-ant",
+        "chosenAction": action,
+        "actualResult": {"status": "ok", "output": {}, "durationMs": 1},
+        "verificationResult": {"status": "pass", "details": "", "criteriaResults": []},
+        "usage": {
+            "inputTokens": 1,
+            "outputTokens": 1,
+            "cacheReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "cost": {"currency": "USD", "amount": "0.000000"},
+        },
+    }
+
+
+def test_file_edits_extracts_path_and_content_from_edit_action(tmp_path):
+    """An edit_file action with newContent/oldContent surfaces as a FileEdit with
+    a true before/after; a read_file in the same run contributes nothing."""
+    run_dir = tmp_path / "01TESTEDIT01234567890000AB"
+    run_dir.mkdir()
+    for name in ("contract.json", "outcome.json"):
+        (run_dir / name).write_text((SUCCESS_RUN / name).read_text(encoding="utf-8"), encoding="utf-8")
+
+    ledger = [
+        _ledger_entry(1, {"kind": "read_file", "input": {"path": "src/Calculator.cs"}}),
+        _ledger_entry(
+            2,
+            {
+                "kind": "edit_file",
+                "input": {
+                    "path": "src/Calculator.cs",
+                    "oldContent": "return x - y;",
+                    "newContent": "return x + y;",
+                },
+            },
+        ),
+    ]
+    (run_dir / "ledger.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in ledger), encoding="utf-8"
+    )
+
+    run = load_run(run_dir)
+    edits = file_edits(run)
+
+    assert len(edits) == 1
+    assert edits[0]["path"] == "src/Calculator.cs"
+    assert edits[0]["new_content"] == "return x + y;"
+    assert edits[0]["old_content"] == "return x - y;"
+    # The matching LedgerEntry also carries the structured edit.
+    assert run.ledger[1].file_edit is not None
+    assert run.ledger[1].file_edit.new_content == "return x + y;"
+
+
+def test_file_edits_handles_replace_in_file_string_fields(tmp_path):
+    """`replace_in_file` carries the changed fragment under oldString/newString
+    rather than oldContent/newContent — both kinds must normalize identically."""
+    run_dir = tmp_path / "01TESTRPL012345678900000AB"
+    run_dir.mkdir()
+    for name in ("contract.json", "outcome.json"):
+        (run_dir / name).write_text((SUCCESS_RUN / name).read_text(encoding="utf-8"), encoding="utf-8")
+
+    ledger = [
+        _ledger_entry(
+            1,
+            {
+                "kind": "replace_in_file",
+                "input": {
+                    "path": "src/Calculator.cs",
+                    "oldString": "x - y",
+                    "newString": "x + y",
+                },
+            },
+        )
+    ]
+    (run_dir / "ledger.jsonl").write_text(json.dumps(ledger[0]), encoding="utf-8")
+
+    edits = file_edits(load_run(run_dir))
+    assert edits == [{"path": "src/Calculator.cs", "new_content": "x + y", "old_content": "x - y"}]
+
+
+def test_file_edits_empty_for_read_only_run():
+    """The success fixture's edit_file action carries only a path (no content),
+    so it yields no extractable edit; a read-only/path-only run returns []."""
+    assert file_edits(load_run(SUCCESS_RUN)) == []
 
 
 def test_load_runs_on_nonexistent_directory_returns_empty(tmp_path):

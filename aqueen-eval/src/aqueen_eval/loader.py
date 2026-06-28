@@ -36,6 +36,19 @@ class CriterionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class FileEdit:
+    """One file change a run made, extracted from an edit ledger entry's
+    `chosenAction.input`. `old_content` is present because real run-trees record
+    the before-state for both observed edit kinds (so a true before/after is
+    available); it is still optional because older trees or path-only edit
+    actions omit it. For `replace_in_file` these are the changed fragments, not
+    the whole file; for `edit_file` they are the full file body."""
+    path: str
+    new_content: str
+    old_content: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RunOutcome:
     run_id: str
     contract_id: str
@@ -80,6 +93,7 @@ class LedgerEntry:
     verification_details: str
     usage: Usage
     duration_ms: int
+    file_edit: FileEdit | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,18 +194,53 @@ def _parse_contract(d: dict) -> Contract:
     )
 
 
+# Edit action kinds observed in real run-trees under AQueenApp/runs/*/ledger.jsonl
+# (the loader's verified corpus): `edit_file` carries the full file body in
+# oldContent/newContent; `replace_in_file` carries the changed fragment in
+# oldString/newString. Other kinds (read_file, run_tests, list_files, dir, file,
+# ask_owner) make no file change. Kept as a set so an as-yet-unseen edit kind can
+# be added without touching the parser.
+_EDIT_KINDS = {"edit_file", "replace_in_file"}
+
+
+def _extract_file_edit(action: dict) -> FileEdit | None:
+    """Pull a FileEdit out of an edit action's `input`, or None for non-edit
+    actions / edits that carry no content (e.g. a path-only edit_file). The
+    new/old content live under different keys per kind (newContent vs newString),
+    so both are probed."""
+    if action.get("kind") not in _EDIT_KINDS:
+        return None
+    inp = action.get("input") or {}
+    path = inp.get("path")
+    new_content = inp.get("newContent")
+    if new_content is None:
+        new_content = inp.get("newString")
+    if not path or new_content is None:
+        return None
+    old_content = inp.get("oldContent")
+    if old_content is None:
+        old_content = inp.get("oldString")
+    return FileEdit(
+        path=str(path),
+        new_content=str(new_content),
+        old_content=str(old_content) if old_content is not None else None,
+    )
+
+
 def _parse_ledger_entry(d: dict) -> LedgerEntry:
+    action = d["chosenAction"]
     return LedgerEntry(
         entry_id=d["entryId"],
         run_id=d["runId"],
         step_number=int(d["stepNumber"]),
         actor_id=d["actorId"],
-        chosen_action_kind=str(d["chosenAction"]["kind"]),
+        chosen_action_kind=str(action["kind"]),
         action_status=str(d["actualResult"]["status"]),
         verification_status=str(d["verificationResult"]["status"]),
         verification_details=str(d["verificationResult"].get("details", "")),
         usage=_usage(d["usage"]),
         duration_ms=int(d["actualResult"].get("durationMs", 0)),
+        file_edit=_extract_file_edit(action),
     )
 
 
@@ -301,3 +350,20 @@ def load_runs(runs_root: Path) -> list[Run]:
             continue
         out.append(load_run(child))
     return out
+
+
+def file_edits(run: Run) -> list[dict[str, str]]:
+    """Return the file changes a run made, in ledger order, one dict per edit:
+    `{path, new_content[, old_content]}`. `old_content` is included only when the
+    run-tree recorded it. A run that only read files (or made no edits) returns
+    []. This is the diff-evidence the LLM judge needs to stop being diff-blind."""
+    edits: list[dict[str, str]] = []
+    for entry in run.ledger:
+        fe = entry.file_edit
+        if fe is None:
+            continue
+        d: dict[str, str] = {"path": fe.path, "new_content": fe.new_content}
+        if fe.old_content is not None:
+            d["old_content"] = fe.old_content
+        edits.append(d)
+    return edits

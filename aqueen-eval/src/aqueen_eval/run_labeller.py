@@ -12,13 +12,18 @@ at statistical power.
 This is a FAITHFUL MIRROR of the validated C# oracle
 `AQueenAppTest/Harness/GoldLabeller.cs` (its `SystemRole` + `BuildLabelPrompt`):
 an INDEPENDENT oracle that decides the CORRECT verdict (pass/concerns/fail) from
-the case facts with NO mechanical floor and NO clamp. KNOWN RISK — prompt
-divergence: the loader exposes goal, run outcome, success-criteria results and
-ledger steps, but (unlike GoldLabeller.cs) does NOT deserialize the rendered file
-diff or the per-criterion descriptions, so those evidence sections are omitted
-here. The seed/judge pairing is what feeds Cohen's kappa downstream; any prompt
-drift between this mirror and the C# oracle is the thing to watch when comparing
-kappa across the two harnesses.
+the case facts with NO mechanical floor and NO clamp.
+
+PROMPT PARITY — file changes (AB#698): the judge now sees the file CHANGES each
+run made (loader.file_edits), so it is no longer diff-blind — this exists to
+disentangle "diff-blindness" from "model is genuinely bad" in the low-kappa
+result. PARTIAL parity, not full: we present the AFTER content of each edited file
+(plus the BEFORE content when the run-tree recorded it), NOT GoldLabeller.cs's
+`Critic.RenderLineDiff` rendered unified diff. For `replace_in_file` edits the
+content is the changed fragment, not the whole file. Per-criterion descriptions
+remain absent. The seed/judge pairing is what feeds Cohen's kappa downstream; any
+prompt drift between this mirror and the C# oracle is the thing to watch when
+comparing kappa across the two harnesses.
 """
 
 from __future__ import annotations
@@ -29,10 +34,15 @@ import urllib.request
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from aqueen_eval.loader import Run
+from aqueen_eval.loader import Run, file_edits
 from aqueen_eval.run_to_gold import compute_floor
 
 DEFAULT_BASE_URL = "http://localhost:11434"
+
+# Per-file content cap in the prompt: enough to judge a small-file edit while
+# bounding prompt size when a run rewrites a large file. Truncation is flagged
+# inline so the model knows the content is partial.
+_EDIT_CONTENT_CAP = 1500
 
 # Mirror of GoldLabeller.cs:22-35 (SystemRole). The oracle is shown the case
 # facts and asked for the CORRECT verdict with no floor and no clamp.
@@ -78,10 +88,19 @@ def classify(expected: str, actual: str) -> str:
     return "false_pass" if _LENIENCY[actual] > _LENIENCY[expected] else "false_block"
 
 
+def _cap(text: str) -> str:
+    """Truncate one content block to _EDIT_CONTENT_CAP, flagging the cut so the
+    model treats the body as partial rather than complete."""
+    if len(text) <= _EDIT_CONTENT_CAP:
+        return text
+    return text[:_EDIT_CONTENT_CAP] + f"\n... [truncated, {len(text)} chars total]"
+
+
 def build_label_prompt(run: Run) -> str:
     """Mirror of GoldLabeller.cs BuildLabelPrompt (lines 113-180) over the run
-    facts the loader exposes. Diff + criterion descriptions are intentionally
-    absent — see the module docstring's prompt-divergence note."""
+    facts the loader exposes, now including the file changes the run made (see
+    the module docstring's file-changes parity note). Per-criterion descriptions
+    remain absent."""
     outcome = run.outcome
     parts: list[str] = []
     parts.append(f"Goal: {run.contract.goal}\n")
@@ -101,6 +120,17 @@ def build_label_prompt(run: Run) -> str:
             f"actionStatus={entry.action_status}, "
             f"verification={entry.verification_status}"
         )
+
+    edits = file_edits(run)
+    if edits:
+        parts.append(f"\nFile changes the run made ({len(edits)} file(s)):")
+        for e in edits:
+            parts.append(f"  {e['path']}:")
+            if "old_content" in e:
+                parts.append("    previous content:")
+                parts.append(_cap(e["old_content"]))
+            parts.append("    file set to:")
+            parts.append(_cap(e["new_content"]))
 
     parts.append(
         "\nAs an independent labeller, submit the CORRECT verdict "
