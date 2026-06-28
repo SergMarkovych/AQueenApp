@@ -142,3 +142,150 @@ def test_render_markdown_semantic_grade_section_when_data_exists():
     assert "## Semantic grade" in md
     assert "`concerns`" in md
     assert "Suspect passes" in md
+
+
+# ---- Governance overhead-ratio (spec §13.3, R9) ------------------------------
+
+import json
+
+from aqueen_eval.analyzer import (
+    GovernanceParams,
+    compute_overhead_ratio,
+    task_class_of,
+)
+from aqueen_eval.loader import Contract as Ct
+from aqueen_eval.loader import Money, Run, RunOutcome, Usage
+
+
+def _make_run(
+    run_dir: Path,
+    *,
+    result: str = "success",
+    grade: str | None = None,
+    duration_ms: int = 1000,
+    cost: str = "0.00",
+    task_id: str = "01TASK0000000000000000000",
+    write_fixture_category: str | None = None,
+) -> Run:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if write_fixture_category is not None:
+        (run_dir / "fixture.json").write_text(
+            json.dumps({"category": write_fixture_category}), encoding="utf-8"
+        )
+    outcome = RunOutcome(
+        run_id=run_dir.name, contract_id="c", task_id=task_id,
+        result=result, total_steps=1, total_duration_ms=duration_ms,
+        total_usage=Usage(0, 0, 0, 0, Money("USD", Decimal(cost))),
+        success_criteria=[], critic_verdict=None, critic_notes=None,
+        semantic_grade=grade, semantic_grade_notes=None,
+    )
+    contract = Ct(contract_id="c", run_id=run_dir.name, task_id=task_id, goal="g",
+                  model_profile_ref="m", max_steps=1, timeout="PT5M",
+                  token_budget=0, cost_budget=Money("USD", Decimal("0")),
+                  autonomy_level="bounded")
+    return Run(run_id=run_dir.name, path=run_dir, contract=contract,
+               outcome=outcome, ledger=[], model_calls=[])
+
+
+def test_task_class_of_reads_fixture_category(tmp_path):
+    run = _make_run(tmp_path / "r1", write_fixture_category="B")
+    assert task_class_of(run) == "B"
+
+
+def test_task_class_of_falls_back_to_task_id_leading_letter(tmp_path):
+    run = _make_run(tmp_path / "r1", task_id="C7-refactor-order")
+    assert task_class_of(run) == "C"
+
+
+def test_task_class_of_unknown_when_no_fixture_and_numeric_task_id(tmp_path):
+    run = _make_run(tmp_path / "r1", task_id="01NUMERICLEADING000000000")
+    assert task_class_of(run) == "unknown"
+
+
+def test_task_class_of_does_not_raise_on_malformed_fixture(tmp_path):
+    run_dir = tmp_path / "r1"
+    run_dir.mkdir()
+    (run_dir / "fixture.json").write_text("{ not json", encoding="utf-8")
+    run = _make_run(run_dir, task_id="A-task")  # _make_run won't overwrite fixture
+    assert task_class_of(run) == "A"
+
+
+def test_compute_overhead_ratio_caught_false_completion_meets_threshold(tmp_path):
+    # Class A: one caught false-completion (success + concerns), small real cost.
+    runs = [
+        _make_run(tmp_path / "a1", result="success", grade="concerns",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+        _make_run(tmp_path / "a2", result="success", grade="pass",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+    ]
+    stats = compute_overhead_ratio(runs, GovernanceParams())
+    a = stats["A"]
+    assert a.runs == 2
+    assert a.benefit_usd > 0
+    assert a.ratio >= 1.0
+    assert a.meets_threshold is True
+    assert a.dominance_pass is None  # no baseline supplied
+    assert a.dominance_note == "no baseline"
+
+
+def test_compute_overhead_ratio_no_catch_with_real_cost_below_threshold(tmp_path):
+    # Class B: no caught false-completions but real wall-clock cost -> ratio < 1.
+    runs = [
+        _make_run(tmp_path / "b1", result="success", grade="pass",
+                  duration_ms=600_000, cost="1.00", write_fixture_category="B"),
+        _make_run(tmp_path / "b2", result="failure", grade=None,
+                  duration_ms=600_000, cost="1.00", write_fixture_category="B"),
+    ]
+    stats = compute_overhead_ratio(runs, GovernanceParams())
+    b = stats["B"]
+    assert b.benefit_usd == 0.0
+    assert b.cost_usd > 0
+    assert b.ratio < 1.0
+    assert b.meets_threshold is False
+
+
+def test_dominance_pass_true_when_governed_fcr_lower(tmp_path):
+    # Governed arm: 0 false-completions; baseline arm: 1 of 2 -> governed wins.
+    governed = [
+        _make_run(tmp_path / "g1", result="success", grade="pass",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+        _make_run(tmp_path / "g2", result="success", grade="pass",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+    ]
+    baseline = [
+        _make_run(tmp_path / "b1", result="success", grade="concerns",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+        _make_run(tmp_path / "b2", result="success", grade="pass",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+    ]
+    stats = compute_overhead_ratio(governed, GovernanceParams(), baseline_runs=baseline)
+    assert stats["A"].dominance_pass is True
+
+
+def test_dominance_pass_false_when_governed_fcr_higher(tmp_path):
+    # Governed arm worse on false-completion-rate than baseline -> dominance fails.
+    governed = [
+        _make_run(tmp_path / "g1", result="success", grade="concerns",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+        _make_run(tmp_path / "g2", result="success", grade="pass",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+    ]
+    baseline = [
+        _make_run(tmp_path / "b1", result="success", grade="pass",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+        _make_run(tmp_path / "b2", result="success", grade="pass",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+    ]
+    stats = compute_overhead_ratio(governed, GovernanceParams(), baseline_runs=baseline)
+    assert stats["A"].dominance_pass is False
+
+
+def test_render_markdown_includes_overhead_ratio_section(tmp_path):
+    runs = [
+        _make_run(tmp_path / "a1", result="success", grade="concerns",
+                  duration_ms=1000, cost="0.01", write_fixture_category="A"),
+    ]
+    md = render_markdown(summarize(runs))
+    assert "## Governance overhead-ratio" in md
+    assert "dominance" in md
+    assert "Caveat" in md
