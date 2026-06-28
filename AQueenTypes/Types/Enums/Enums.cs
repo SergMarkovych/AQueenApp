@@ -41,6 +41,22 @@ public enum AutonomyLevel
     Bounded,
 }
 
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<RiskClass>))]
+public enum RiskClass
+{
+    Low,
+    Medium,
+    High,
+    Blocked,
+}
+
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<ToolClass>))]
+public enum ToolClass
+{
+    Read,
+    Write,
+}
+
 // AB#555: which orchestrator executes a run. Governed is the full Queen
 // pipeline (the default, back-compat). APrime is the AB#554 scaffolded-
 // ungoverned BaselineRunner baseline. The naked path (AB#527) is deliberately

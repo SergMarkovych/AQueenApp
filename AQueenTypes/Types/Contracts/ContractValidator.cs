@@ -51,6 +51,21 @@ public static class ContractValidator
                 + "(all are domainCheck/unrecognized) — spec-smell, execution blocked");
         }
 
+        if (contract.RepetitionsK < 4)
+        {
+            violations.Add($"repetitionsK must be >= 4 (was {contract.RepetitionsK})");
+        }
+
+        if (contract.ProgressGuard is { } guard && guard.NoProgressLimit < 1)
+        {
+            violations.Add($"progressGuard.noProgressLimit must be >= 1 (was {guard.NoProgressLimit})");
+        }
+
+        if (string.IsNullOrWhiteSpace(contract.SchemaVersion))
+        {
+            violations.Add("schemaVersion must be non-empty");
+        }
+
         return violations;
     }
 
