@@ -92,4 +92,40 @@ def render_markdown(s: Summary, *, runs_dir: str = "runs/") -> str:
         w("_No model calls recorded._\n")
     w("\n")
 
+    _render_overhead_ratio(w, s)
+
     return out.getvalue()
+
+
+def _dominance_cell(pass_: bool | None, note: str) -> str:
+    label = "n/a" if pass_ is None else ("PASS" if pass_ else "FAIL")
+    return f"{label} ({note})"
+
+
+def _render_overhead_ratio(w, s: Summary) -> None:
+    w("## Governance overhead-ratio\n\n")
+    stats = s.overhead_ratio_by_task_class
+    if not stats:
+        w("_No task-class data._\n\n")
+        return
+    w(
+        "> Caveat: the USD **ratio** below is estimate-driven — it depends entirely "
+        "on `GovernanceParams` (value-of-time, rework hours, incident cost, infra). "
+        "Treat it as directional, not authoritative. The **dominance** column is the "
+        "param-free signal (governed arm vs an ungoverned baseline on "
+        "false-completion-rate + cost/latency guardrails); read it first.\n\n"
+    )
+    w("| task class | runs | cost (USD) | benefit (USD) | ratio | meets >=1 | dominance |\n")
+    w("|---|---:|---:|---:|---:|:--:|---|\n")
+    for tc in sorted(stats):
+        st = stats[tc]
+        w(
+            f"| `{st.task_class}` "
+            f"| {st.runs} "
+            f"| {st.cost_usd:.2f} "
+            f"| {st.benefit_usd:.2f} "
+            f"| {st.ratio:.2f} "
+            f"| {'yes' if st.meets_threshold else 'no'} "
+            f"| {_dominance_cell(st.dominance_pass, st.dominance_note)} |\n"
+        )
+    w("\n")
