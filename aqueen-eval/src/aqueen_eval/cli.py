@@ -10,6 +10,7 @@ from aqueen_eval.analyzer import summarize
 from aqueen_eval.gold_validator import load_stats, render_text
 from aqueen_eval.loader import load_runs
 from aqueen_eval.report import render_markdown
+from aqueen_eval.run_labeller import build_report, write_report
 from aqueen_eval.run_to_gold import mine, write_jsonl
 
 # Below this many real runs, a mined gold set is too small to scale anything;
@@ -56,6 +57,21 @@ def _cmd_run_to_gold(args: argparse.Namespace) -> int:
             "fewer than 10 runs carried a Critic verdict.",
             file=sys.stderr,
         )
+    return 0
+
+
+def _cmd_run_label(args: argparse.Namespace) -> int:
+    runs_root = Path(args.runs_root).resolve()
+    runs = load_runs(runs_root)
+    report = build_report(runs, args.model, sample_n=args.sample, base_url=args.base_url)
+    out_path = Path(args.out)
+    write_report(report, out_path)
+    summary = report["summary"]
+    print(f"Total runs loaded: {len(runs)}")
+    print(f"Cases (with critic_verdict): {summary['total']}")
+    print(f"Labelled (llm-judge): {summary['labelled']}")
+    print(f"Abstained (seed-only): {summary['abstained']}")
+    print(f"Wrote {out_path}.")
     return 0
 
 
@@ -110,6 +126,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to write the mined gold-set JSONL.",
     )
     rg.set_defaults(func=_cmd_run_to_gold)
+
+    rl = sub.add_parser(
+        "run-label",
+        help="Label real run-trees with an LLM judge into a kappa-ready report.",
+    )
+    rl.add_argument(
+        "--runs-root",
+        required=True,
+        help="Path to a directory containing run subdirectories.",
+    )
+    rl.add_argument(
+        "--model",
+        default="qwen2.5:14b",
+        help="Ollama model id for the LLM judge (default: qwen2.5:14b).",
+    )
+    rl.add_argument(
+        "--sample",
+        type=int,
+        default=None,
+        help="Label only the first N runs (default: all).",
+    )
+    rl.add_argument(
+        "--base-url",
+        default="http://localhost:11434",
+        help="Ollama base URL (default: http://localhost:11434).",
+    )
+    rl.add_argument(
+        "--out",
+        required=True,
+        help="Path to write the kappa-ready JSON report.",
+    )
+    rl.set_defaults(func=_cmd_run_label)
 
     return parser
 
