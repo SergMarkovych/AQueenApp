@@ -443,4 +443,32 @@ def render_text(stats: GoldStats) -> str:
                 "a substitute for independent human labels.\n"
             )
 
+    # Mined / llm-judge reports carry two extra honesty caveats the seed/synthetic
+    # render path must NOT get: the rate population is consensus-enriched (so alpha
+    # reads high) and the Python run-tree judge is diff-blind (so kappa reads high).
+    # Detect via label_source OR an llm-judge labeller id; keep ADDITIVE — no math
+    # changes, no effect on the seed render path.
+    is_mined_report = "mined" in stats.label_source or any(
+        lid.startswith("llm-judge") for lid in stats.labeller_ids
+    )
+    if is_mined_report:
+        w("\n")
+        w(
+            "  RATE-POPULATION note: alpha / false-*-rate are computed over the "
+            "labeller-CONSENSUS subset (seed and judge agree); the n shown EXCLUDES "
+            f"the {stats.excluded_disagreement_count} disagreement cases — it is NOT "
+            "the full case count, and it is agreement-enriched (cases the judge "
+            "flagged are dropped), so alpha here is an upper-ish estimate of "
+            "Critic-vs-gold accuracy, not the raw rate over all cases.\n"
+        )
+        w(
+            "  KAPPA caveat: this kappa is from a diff-BLIND Python run-tree judge "
+            "(it does not see the file diff or per-criterion descriptions the C# "
+            "GoldLabeller uses). A diff-blind judge tends to agree with the lenient "
+            "mechanical floor MORE, so this kappa may be OPTIMISTIC and is "
+            "harness-local — NOT comparable to a C#-harness kappa, and not a "
+            "substitute for diff-aware or human labelling. Treat as a "
+            "lower-confidence signal pending diff-parity.\n"
+        )
+
     return out.getvalue()
