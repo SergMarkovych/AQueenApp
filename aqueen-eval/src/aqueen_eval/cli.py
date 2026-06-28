@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aqueen_eval.analyzer import summarize
 from aqueen_eval.gold_validator import load_stats, render_text
-from aqueen_eval.loader import build_run_class_map, load_runs
+from aqueen_eval.loader import Run, RunMeta, build_run_meta_map, load_runs
 from aqueen_eval.report import render_markdown
 from aqueen_eval.run_labeller import build_report, write_report
 from aqueen_eval.run_to_gold import mine, write_jsonl
@@ -34,13 +34,33 @@ def _resolve_results_paths(raw: list[str] | None) -> list[Path]:
     return out
 
 
+def _split_arms(
+    runs: list[Run], meta_map: dict[str, RunMeta]
+) -> tuple[list[Run], list[Run]]:
+    """Split loaded runs into (governed, baseline) by `runMode` from the meta
+    map. APrime rows are the ungoverned baseline; "Governed" and any
+    empty/legacy run (no meta, or blank runMode) fall into the governed arm."""
+    governed: list[Run] = []
+    baseline: list[Run] = []
+    for r in runs:
+        meta = meta_map.get(r.run_id)
+        if meta is not None and meta.run_mode == "APrime":
+            baseline.append(r)
+        else:
+            governed.append(r)
+    return governed, baseline
+
+
 def _cmd_summary(args: argparse.Namespace) -> int:
     runs_root = Path(args.runs_dir).resolve()
     runs = load_runs(runs_root)
-    class_map = build_run_class_map(_resolve_results_paths(args.bench_results))
-    report = render_markdown(
-        summarize(runs, class_map=class_map), runs_dir=str(runs_root)
-    )
+    meta_map = build_run_meta_map(_resolve_results_paths(args.bench_results))
+    if meta_map:
+        governed, baseline = _split_arms(runs, meta_map)
+        summary = summarize(governed, meta_map=meta_map, baseline_runs=baseline)
+    else:
+        summary = summarize(runs)
+    report = render_markdown(summary, runs_dir=str(runs_root))
     if args.out:
         out_path = Path(args.out)
         out_path.write_text(report, encoding="utf-8")
@@ -120,9 +140,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help=(
             "One or more bench results.jsonl files (or batch dirs containing "
-            "results.jsonl). Used to join runId -> task class (A/B/C/misc) so the "
-            "governance overhead-ratio groups real runtime runs by task class "
-            "instead of a single 'unknown' bucket. Omit for today's behaviour."
+            "results.jsonl). Joins runId -> task class (A/B/C/misc) AND the verifier "
+            "falsePass + runMode signals, so the overhead-ratio groups real runtime "
+            "runs by task class and computes baseline-relative benefit (governed vs "
+            "the APrime arm). Pass both arms' results to populate it. Omit for "
+            "today's proxy-benefit behaviour."
         ),
     )
     sp.set_defaults(func=_cmd_summary)

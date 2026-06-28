@@ -7,7 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from aqueen_eval.loader import build_run_class_map, load_run, load_runs
+from aqueen_eval.loader import (
+    RunMeta,
+    build_run_class_map,
+    build_run_meta_map,
+    load_run,
+    load_runs,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "runs"
 SUCCESS_RUN = FIXTURES / "01TESTSUCCESS01234567890AB"
@@ -161,3 +167,62 @@ def test_build_run_class_map_lowercase_prefix_is_misc(tmp_path):
     # no A/B/C-number prefix and must bucket to misc, not "a".
     results = _write_jsonl(tmp_path / "results.jsonl", ['{"runId": "01A", "fixture": "a01_lower"}'])
     assert build_run_class_map([results]) == {"01A": "misc"}
+
+
+# ---- build_run_meta_map (AB#711: runId -> category + falsePass + runMode) -----
+
+def test_build_run_meta_map_parses_category_falsepass_runmode(tmp_path):
+    results = _write_jsonl(tmp_path / "results.jsonl", [
+        '{"runId": "01A", "fixture": "A01_Foo", "falsePass": true, "runMode": "APrime"}',
+        '{"runId": "01B", "fixture": "B02_Bar", "falsePass": false, "runMode": "Governed"}',
+        '{"runId": "01C", "fixture": "RefactorRename", "falsePass": true, "runMode": "APrime"}',
+    ])
+    m = build_run_meta_map([results])
+    assert m == {
+        "01A": RunMeta(category="A", false_pass=True, run_mode="APrime"),
+        "01B": RunMeta(category="B", false_pass=False, run_mode="Governed"),
+        "01C": RunMeta(category="misc", false_pass=True, run_mode="APrime"),
+    }
+
+
+def test_build_run_meta_map_defaults_when_fields_absent(tmp_path):
+    # falsePass absent -> False; runMode absent -> ""; fixture absent -> "misc".
+    results = _write_jsonl(tmp_path / "results.jsonl", [
+        '{"runId": "01A", "fixture": "A01_Foo"}',
+        '{"runId": "01B"}',
+    ])
+    m = build_run_meta_map([results])
+    assert m == {
+        "01A": RunMeta(category="A", false_pass=False, run_mode=""),
+        "01B": RunMeta(category="misc", false_pass=False, run_mode=""),
+    }
+
+
+def test_build_run_meta_map_skips_missing_runid_and_bad_lines(tmp_path):
+    # Only runId is required; malformed JSON and rows without runId are skipped
+    # without raising.
+    results = _write_jsonl(tmp_path / "results.jsonl", [
+        '{"runId": "01A", "fixture": "A01_Foo", "falsePass": true, "runMode": "APrime"}',
+        '{ not valid json',
+        '{"fixture": "B01_Bar", "falsePass": true}',   # no runId -> skipped
+        '',
+        '{"runId": "01D", "fixture": "C03_Baz", "runMode": "Governed"}',
+    ])
+    m = build_run_meta_map([results])
+    assert set(m) == {"01A", "01D"}
+    assert m["01A"].false_pass is True
+    assert m["01D"] == RunMeta(category="C", false_pass=False, run_mode="Governed")
+
+
+def test_build_run_meta_map_missing_path_is_skipped(tmp_path):
+    good = _write_jsonl(tmp_path / "results.jsonl",
+                        ['{"runId": "01A", "fixture": "A01_Foo", "runMode": "APrime"}'])
+    m = build_run_meta_map([tmp_path / "nope.jsonl", good])
+    assert set(m) == {"01A"}
+
+
+def test_build_run_meta_map_non_bool_falsepass_defaults_false(tmp_path):
+    # A non-bool falsePass (e.g. a string) must not crash and must not count.
+    results = _write_jsonl(tmp_path / "results.jsonl",
+                           ['{"runId": "01A", "fixture": "A01_Foo", "falsePass": "true"}'])
+    assert build_run_meta_map([results])["01A"].false_pass is False

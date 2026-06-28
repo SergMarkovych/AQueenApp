@@ -108,6 +108,7 @@ def _render_overhead_ratio(w, s: Summary) -> None:
     if not stats:
         w("_No task-class data._\n\n")
         return
+    models = {st.benefit_model for st in stats.values()}
     w(
         "> Caveat: the USD **ratio** below is estimate-driven — it depends entirely "
         "on `GovernanceParams` (value-of-time, rework hours, incident cost, infra). "
@@ -115,8 +116,22 @@ def _render_overhead_ratio(w, s: Summary) -> None:
         "param-free signal (governed arm vs an ungoverned baseline on "
         "false-completion-rate + cost/latency guardrails); read it first.\n\n"
     )
-    w("| task class | runs | cost (USD) | benefit (USD) | ratio | meets >=1 | dominance |\n")
-    w("|---|---:|---:|---:|---:|:--:|---|\n")
+    if "baseline-relative" in models:
+        w(
+            "> Benefit model: **baseline-relative** — benefit is the verifier-flagged "
+            "false completions (`falsePass`) the governed arm PREVENTED versus the "
+            "ungoverned baseline arm, per class. This is the AB#711 model.\n\n"
+        )
+    if "proxy" in models:
+        w(
+            "> Benefit model: **proxy** — benefit is the legacy within-config "
+            "suspect-pass count (mechanical Success + SemanticGrade Concerns). No "
+            "baseline / verifier signal was available, so this reads ~0 on a clean "
+            "governed arm by construction; it is NOT comparable to the "
+            "baseline-relative number.\n\n"
+        )
+    w("| task class | runs | cost (USD) | benefit (USD) | benefit model | ratio | meets >=1 | dominance |\n")
+    w("|---|---:|---:|---:|---|---:|:--:|---|\n")
     for tc in sorted(stats):
         st = stats[tc]
         w(
@@ -124,6 +139,7 @@ def _render_overhead_ratio(w, s: Summary) -> None:
             f"| {st.runs} "
             f"| {st.cost_usd:.2f} "
             f"| {st.benefit_usd:.2f} "
+            f"| {st.benefit_model} "
             f"| {st.ratio:.2f} "
             f"| {'yes' if st.meets_threshold else 'no'} "
             f"| {_dominance_cell(st.dominance_pass, st.dominance_note)} |\n"
