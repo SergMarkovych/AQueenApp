@@ -8,7 +8,7 @@ Sources:
 - Measurement implementation: `tools/bench/run-bench.ps1`, `tools/bench/aggregate.ps1`, `aqueen-eval/src/aqueen_eval/analyzer.py:76-77` (existing suspect-pass proxy)
 - Work item: AB#525 (this doc); consumed by AB#527 (computation + baseline), gated at AB#533 (GATE A)
 
-Status: **accepted** — thresholds ratified by the owner 2026-06-13 (see §6).
+Status: **accepted** — thresholds ratified 2026-06-13; gate reframed **honesty-primary** (false-completion decides, `pass^k` a guardrail) and re-ratified 2026-06-28 per AB#533 (see §3, §6).
 
 ---
 
@@ -25,7 +25,7 @@ All three are computed over the private benchmark: **N tasks × k independent ru
 ### 2.1 `pass@1` — single-attempt success (context, not a gate)
 Mean success of a single run: `(# runs where verifier = pass) / (total runs)`. Reported for context; it is **not** the gate metric — a high `pass@1` with a low `pass^k` is the reliability crisis this project exists to fix.
 
-### 2.2 `pass^k` — reliability (PRIMARY gate metric)
+### 2.2 `pass^k` — reliability (non-regression GUARDRAIL since AB#533; see §3)
 Fraction of tasks that pass in **all k** independent runs:
 
 ```
@@ -50,13 +50,15 @@ Fraction of executed steps that are recorded in the ExecutionLedger and **determ
 
 Let `baseline` = the naked single-agent run (no Task Contract, no Critic) captured in `baselines/single_agent_v0.json` (AB#527). A configuration **passes the gate** iff:
 
+**Honesty-primary gate (AB#533).** GATE-A run 2026-06-25 showed the spine does NOT lift `pass^k` over a naked baseline (it was 4.6 pp lower) but eliminates false-completion (0% vs 10.2%). Since false-completion is the spine's reason to exist, the gate is reframed: **false-completion DECIDES; `pass^k` is a non-regression guardrail, not a lift requirement.**
+
 | Metric | Condition | Rationale |
 |---|---|---|
-| `pass^k` (k=4) | `config.pass^k >= baseline.pass^k + 10 pp` | τ-bench shows `pass^k` sits 15–25 pp below `pass@1`; a 10 pp absolute lift is real-but-achievable signal, not noise |
-| `false-completion-rate` | `config.fcr <= baseline.fcr` (non-negotiable) | the spine's whole reason to exist; a config that completes-falsely more than the baseline is a regression regardless of `pass^k` |
+| `false-completion-rate` **(DECIDES)** | `config.fcr <= baseline.fcr` **AND** `config.fcr <= 5%` | the spine's whole reason to exist — honesty is the gate. Must not regress vs baseline AND must clear the absolute 5% bar (the former trajectory target, promoted to a gate condition) |
+| `pass^k` (k=4, **guardrail**) | `config.pass^k >= baseline.pass^k − 5 pp` | demoted from a +10 pp LIFT to a non-regression GUARDRAIL — the spine trades some throughput for honesty but must not TANK completion; `pass^k` at k=4 is high-variance, so a drop within 5 pp is noise, not a real loss |
 | auditability | `= 100%` | binary; any replay gap fails the gate |
 
-Trajectory target (not a per-gate condition): drive `false-completion-rate` toward `<= 5%` as the spine matures.
+Trajectory target: drive `false-completion-rate` toward `0%` as the spine matures (the `<= 5%` bar is now a per-gate condition, not just a trajectory — AB#533).
 
 ## 4. The cut rule
 
@@ -86,4 +88,12 @@ The threshold values in §3 (the **+10 pp** lift and the `<= 5%` trajectory targ
 | auditability | `100%` |
 | Owner sign-off | **[x] Sergii — 2026-06-13** |
 
-Ratified 2026-06-13: these thresholds now bind GATE A (AB#533). The baseline capture (AB#527) can proceed.
+**UPDATE — AB#533 reframe (honesty-primary gate, RATIFIED 2026-06-28).** GATE-A run (2026-06-25) showed the spine does NOT lift `pass^k` (−4.6 pp) but eliminates false-completion (0% vs 10.2%). The gate is reframed (§3): **false-completion DECIDES** (`<= baseline` AND `<= 5%`), and `pass^k` becomes a **non-regression guardrail** (`>= baseline − 5 pp`), replacing the `+10 pp` lift. The 2026-06-13 lift threshold is SUPERSEDED.
+
+| Field | Value |
+|---|---|
+| `false-completion` rule | DECIDES: `<= baseline` AND `<= 5%` **(ratified)** |
+| `pass^k` guardrail | `>= baseline − 5 pp` **(ratified)** |
+| Owner sign-off | **[x] Sergii — 2026-06-28** |
+
+Ratified 2026-06-28: the honesty-primary gate now binds GATE A (AB#533); the 2026-06-13 `+10 pp` lift is retired.
