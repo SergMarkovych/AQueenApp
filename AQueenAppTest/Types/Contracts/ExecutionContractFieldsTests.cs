@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AQueen.Types;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
@@ -77,6 +78,31 @@ public class ExecutionContractFieldsTests
 
         Assert.AreEqual(1, violations.Count, string.Join("; ", violations));
         StringAssert.Contains(violations[0], "noProgressLimit");
+    }
+
+    [TestMethod]
+    public void OldContractJson_MissingNewFields_HydratesToSafeDefaults_AndValidates()
+    {
+        var json = JsonSerializer.Serialize(MinimalContract(), AQueenJson.Options);
+        var node = JsonNode.Parse(json)!.AsObject();
+        foreach (var key in new[]
+        {
+            "riskClass", "evidenceRequired", "schemaVersion", "repetitionsK",
+            "checkpointPolicy", "humanGatePolicy", "idempotencyRequiredFor", "progressGuard",
+        })
+        {
+            node.Remove(key);
+        }
+
+        var hydrated = JsonSerializer.Deserialize<ExecutionContract>(node.ToJsonString(), AQueenJson.Options);
+
+        Assert.IsNotNull(hydrated);
+        Assert.AreEqual(RiskClass.Low, hydrated.RiskClass);
+        Assert.AreEqual(4, hydrated.RepetitionsK);
+        Assert.AreEqual("1.0", hydrated.SchemaVersion);
+        Assert.IsNull(hydrated.CheckpointPolicy);
+        Assert.IsNull(hydrated.ProgressGuard);
+        Assert.AreEqual(0, ContractValidator.Validate(hydrated).Count);
     }
 
     private static JsonElement EmptySchema() => JsonDocument.Parse("{}").RootElement;
