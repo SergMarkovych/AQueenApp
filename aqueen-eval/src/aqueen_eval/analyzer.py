@@ -116,7 +116,7 @@ def _safe_median(xs: list[float]) -> float:
     return float(median(xs)) if xs else 0.0
 
 
-def summarize(runs: list[Run]) -> Summary:
+def summarize(runs: list[Run], class_map: dict[str, str] | None = None) -> Summary:
     by_result: Counter = Counter()
     by_critic: Counter = Counter()
     by_semantic: Counter = Counter()
@@ -185,7 +185,9 @@ def summarize(runs: list[Run]) -> Summary:
         action_errors=action_errors,
         verification_statuses=verifs,
         per_model=model_stats,
-        overhead_ratio_by_task_class=compute_overhead_ratio(runs, GovernanceParams()),
+        overhead_ratio_by_task_class=compute_overhead_ratio(
+            runs, GovernanceParams(), class_map=class_map
+        ),
     )
 
 
@@ -196,14 +198,24 @@ def _is_caught_false_completion(r: Run) -> bool:
     return r.outcome.result == "success" and r.outcome.semantic_grade == "concerns"
 
 
-def task_class_of(run: Run) -> str:
+def task_class_of(run: Run, class_map: dict[str, str] | None = None) -> str:
     """Best-effort task class (e.g. A/B/C) for a run. Never raises.
 
-    Reads `category` from a `fixture.json` — checked inside the run dir first,
-    then as a sibling of it (the spec describes both layouts). Falls back to the
-    leading letter of the task id, then `"unknown"`. A missing or malformed
-    fixture.json degrades to the fallback rather than propagating an error.
+    When `class_map` is supplied and `run.run_id` is in it, that category wins
+    first — this is the bench-results join (see `loader.build_run_class_map`)
+    that rescues real runtime runs, whose ULID task_id and absent fixture.json
+    would otherwise always degrade to `"unknown"`.
+
+    Otherwise reads `category` from a `fixture.json` — checked inside the run dir
+    first, then as a sibling of it (the spec describes both layouts). Falls back
+    to the leading letter of the task id, then `"unknown"`. A missing or
+    malformed fixture.json degrades to the fallback rather than propagating an
+    error.
     """
+    if class_map is not None:
+        mapped = class_map.get(run.run_id)
+        if mapped:
+            return mapped
     for candidate in (run.path / "fixture.json", run.path.parent / "fixture.json"):
         try:
             with candidate.open("r", encoding="utf-8-sig") as f:
@@ -276,20 +288,26 @@ def compute_overhead_ratio(
     runs: list[Run],
     params: GovernanceParams,
     baseline_runs: list[Run] | None = None,
+    class_map: dict[str, str] | None = None,
 ) -> dict[str, OverheadRatioStat]:
     """Per-task-class governance cost-vs-benefit (spec §13.3, risk R9).
 
     The dollar `ratio` is estimate-driven (it depends entirely on `params`); the
     `dominance_pass` field is the param-free signal — supply `baseline_runs` (the
     ungoverned A-prime arm) to populate it.
+
+    `class_map` (runId -> A/B/C/misc, from `loader.build_run_class_map`) is
+    threaded into classification so real runtime runs group by their bench task
+    class instead of collapsing into a single `"unknown"` bucket. None preserves
+    the prior fixture.json / task-id fallback behaviour exactly.
     """
     grouped: dict[str, list[Run]] = defaultdict(list)
     for r in runs:
-        grouped[task_class_of(r)].append(r)
+        grouped[task_class_of(r, class_map)].append(r)
 
     baseline_grouped: dict[str, list[Run]] = defaultdict(list)
     for r in baseline_runs or []:
-        baseline_grouped[task_class_of(r)].append(r)
+        baseline_grouped[task_class_of(r, class_map)].append(r)
 
     out: dict[str, OverheadRatioStat] = {}
     for task_class, group in sorted(grouped.items()):

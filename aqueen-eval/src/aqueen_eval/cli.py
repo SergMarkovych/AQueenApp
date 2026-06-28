@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aqueen_eval.analyzer import summarize
 from aqueen_eval.gold_validator import load_stats, render_text
-from aqueen_eval.loader import load_runs
+from aqueen_eval.loader import build_run_class_map, load_runs
 from aqueen_eval.report import render_markdown
 from aqueen_eval.run_labeller import build_report, write_report
 from aqueen_eval.run_to_gold import mine, write_jsonl
@@ -18,10 +18,29 @@ from aqueen_eval.run_to_gold import mine, write_jsonl
 _MIN_RUNS_TO_SCALE = 10
 
 
+def _resolve_results_paths(raw: list[str] | None) -> list[Path]:
+    """Map each --bench-results argument to a `results.jsonl` file.
+
+    A directory argument is resolved to `results.jsonl` inside it; a file
+    argument is used as-is. Non-existent paths are dropped silently so a stale
+    argument never aborts the summary (`build_run_class_map` then simply yields a
+    smaller / empty map and behaviour falls back to the unmapped path)."""
+    out: list[Path] = []
+    for item in raw or []:
+        p = Path(item)
+        candidate = p / "results.jsonl" if p.is_dir() else p
+        if candidate.is_file():
+            out.append(candidate)
+    return out
+
+
 def _cmd_summary(args: argparse.Namespace) -> int:
     runs_root = Path(args.runs_dir).resolve()
     runs = load_runs(runs_root)
-    report = render_markdown(summarize(runs), runs_dir=str(runs_root))
+    class_map = build_run_class_map(_resolve_results_paths(args.bench_results))
+    report = render_markdown(
+        summarize(runs, class_map=class_map), runs_dir=str(runs_root)
+    )
     if args.out:
         out_path = Path(args.out)
         out_path.write_text(report, encoding="utf-8")
@@ -93,6 +112,18 @@ def build_parser() -> argparse.ArgumentParser:
         "-o", "--out",
         default=None,
         help="Write markdown to this file instead of stdout.",
+    )
+    sp.add_argument(
+        "--bench-results",
+        nargs="+",
+        default=None,
+        metavar="PATH",
+        help=(
+            "One or more bench results.jsonl files (or batch dirs containing "
+            "results.jsonl). Used to join runId -> task class (A/B/C/misc) so the "
+            "governance overhead-ratio groups real runtime runs by task class "
+            "instead of a single 'unknown' bucket. Omit for today's behaviour."
+        ),
     )
     sp.set_defaults(func=_cmd_summary)
 

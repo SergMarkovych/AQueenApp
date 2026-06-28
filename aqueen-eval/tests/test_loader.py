@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from aqueen_eval.loader import load_run, load_runs
+from aqueen_eval.loader import build_run_class_map, load_run, load_runs
 
 FIXTURES = Path(__file__).parent / "fixtures" / "runs"
 SUCCESS_RUN = FIXTURES / "01TESTSUCCESS01234567890AB"
@@ -105,3 +105,59 @@ def test_load_runs_strips_utf8_bom(tmp_path):
     # Run was parsed despite the BOM; content matches the original fixture.
     assert run.outcome.result == "success"
     assert len(run.ledger) == 2
+
+
+# ---- build_run_class_map (AB#709: runId -> task class via bench results) ------
+
+def _write_jsonl(path: Path, rows: list[str]) -> Path:
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return path
+
+
+def test_build_run_class_map_parses_abc_prefix_and_misc(tmp_path):
+    results = _write_jsonl(tmp_path / "results.jsonl", [
+        '{"runId": "01A", "fixture": "A01_MultiStepOrderTotal"}',
+        '{"runId": "01B", "fixture": "B02_FizzBuzz"}',
+        '{"runId": "01C", "fixture": "C08_JournalPosting"}',
+        '{"runId": "01D", "fixture": "SampleProject"}',
+        '{"runId": "01E", "fixture": "MultiFileBug"}',
+        '{"runId": "01F", "fixture": "RefactorRename"}',
+    ])
+    m = build_run_class_map([results])
+    assert m == {
+        "01A": "A", "01B": "B", "01C": "C",
+        "01D": "misc", "01E": "misc", "01F": "misc",
+    }
+
+
+def test_build_run_class_map_skips_bad_and_incomplete_lines(tmp_path):
+    results = _write_jsonl(tmp_path / "results.jsonl", [
+        '{"runId": "01A", "fixture": "A01_Foo"}',
+        '{ this is not valid json',          # malformed -> skipped, must not raise
+        '{"fixture": "B01_Bar"}',            # no runId -> skipped
+        '{"runId": "01C"}',                  # no fixture -> skipped
+        '',                                  # blank -> skipped
+        '{"runId": "01D", "fixture": "C03_Baz"}',
+    ])
+    m = build_run_class_map([results])
+    assert m == {"01A": "A", "01D": "C"}
+
+
+def test_build_run_class_map_merges_multiple_paths(tmp_path):
+    a = _write_jsonl(tmp_path / "a.jsonl", ['{"runId": "01A", "fixture": "A01_Foo"}'])
+    b = _write_jsonl(tmp_path / "b.jsonl", ['{"runId": "01B", "fixture": "B01_Bar"}'])
+    m = build_run_class_map([a, b])
+    assert m == {"01A": "A", "01B": "B"}
+
+
+def test_build_run_class_map_missing_path_is_skipped(tmp_path):
+    good = _write_jsonl(tmp_path / "results.jsonl", ['{"runId": "01A", "fixture": "A01_Foo"}'])
+    m = build_run_class_map([tmp_path / "nope.jsonl", good])
+    assert m == {"01A": "A"}
+
+
+def test_build_run_class_map_lowercase_prefix_is_misc(tmp_path):
+    # The regex is anchored on uppercase A/B/C only; a lowercase fixture name has
+    # no A/B/C-number prefix and must bucket to misc, not "a".
+    results = _write_jsonl(tmp_path / "results.jsonl", ['{"runId": "01A", "fixture": "a01_lower"}'])
+    assert build_run_class_map([results]) == {"01A": "misc"}
