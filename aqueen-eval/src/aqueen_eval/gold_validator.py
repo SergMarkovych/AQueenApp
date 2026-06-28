@@ -445,7 +445,9 @@ def render_text(stats: GoldStats) -> str:
 
     # Mined / llm-judge reports carry two extra honesty caveats the seed/synthetic
     # render path must NOT get: the rate population is consensus-enriched (so alpha
-    # reads high) and the Python run-tree judge is diff-blind (so kappa reads high).
+    # reads high), and the kappa has a CONSTRUCT-VALIDITY limit — it measures agreement
+    # with the lenient floor, which a judge can maximize by echoing the criteria line /
+    # rubber-stamping, so a high kappa is NOT proof of a trustworthy oracle.
     # Detect via label_source OR an llm-judge labeller id; keep ADDITIVE — no math
     # changes, no effect on the seed render path.
     is_mined_report = "mined" in stats.label_source or any(
@@ -462,13 +464,15 @@ def render_text(stats: GoldStats) -> str:
             "Critic-vs-gold accuracy, not the raw rate over all cases.\n"
         )
         w(
-            "  KAPPA caveat: this kappa is from a diff-BLIND Python run-tree judge "
-            "(it does not see the file diff or per-criterion descriptions the C# "
-            "GoldLabeller uses). A diff-blind judge tends to agree with the lenient "
-            "mechanical floor MORE, so this kappa may be OPTIMISTIC and is "
-            "harness-local — NOT comparable to a C#-harness kappa, and not a "
-            "substitute for diff-aware or human labelling. Treat as a "
-            "lower-confidence signal pending diff-parity.\n"
+            "  KAPPA caveat (construct validity): kappa measures agreement with the "
+            "deterministic FLOOR — a lenient mechanical oracle whose verdict is largely "
+            "restated in the criteria line the judge reads. So a HIGH kappa can mean the "
+            "judge ECHOES the criteria / rubber-stamps the floor, NOT that it judges "
+            "better; a diff-aware judge agreeing with the lenient floor MORE is also what "
+            "a MORE-LENIENT judge looks like. This kappa does NOT by itself establish a "
+            "trustworthy oracle. Validate against the hand-labelled false-completion "
+            "subset (does the judge CATCH gamed successes the floor misses?) and human "
+            "labels. Harness-local: not comparable to the C# GoldLabeller's rendered-diff prompt.\n"
         )
 
     return out.getvalue()

@@ -313,11 +313,11 @@ def test_render_text_mined_report_appends_rate_and_kappa_caveats():
     assert "labeller-CONSENSUS subset" in text
     assert "EXCLUDES the 1 disagreement cases" in text
     assert "agreement-enriched" in text
-    # (b) diff-blind kappa caveat.
+    # (b) construct-validity kappa caveat.
     assert "KAPPA caveat" in text
-    assert "diff-BLIND" in text
-    assert "OPTIMISTIC" in text
-    assert "pending diff-parity" in text
+    assert "construct validity" in text
+    assert "trustworthy oracle" in text
+    assert "false-completion subset" in text
 
 
 def test_render_text_seed_report_omits_mined_caveats():
@@ -329,7 +329,7 @@ def test_render_text_seed_report_omits_mined_caveats():
 
     assert "RATE-POPULATION note" not in text
     assert "KAPPA caveat" not in text
-    assert "diff-BLIND" not in text
+    assert "construct validity" not in text
 
 
 # ---- Response-dependent kappa exclusion (AB#579) -----------------------------
