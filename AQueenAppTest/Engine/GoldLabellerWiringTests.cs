@@ -182,40 +182,134 @@ namespace AQueen.Tests.Engine
             var reportPath = CriticGoldSetValidator.WriteReport(report, CriticGoldSetValidator.ResolveResultsDir());
             using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(reportPath).ConfigureAwait(false));
 
-            var caseEls = doc.RootElement.GetProperty("cases").EnumerateArray().ToList();
+            // Tolerate bounded abstention, but still catch a fully-broken or
+            // non-tool-calling model. The guard is extracted so it is unit-tested
+            // without a live model (see AssertLabellingHealthy_* tests).
+            AssertLabellingHealthy(doc.RootElement.GetProperty("cases"));
+        }
+
+        // Validates the labelling health of a report's `cases` array (AB#695),
+        // extracted from the live smoke so the loud-failure guard is unit-testable
+        // without a live model. Seed-only cases (the labeller abstained) are
+        // tolerated; a PRESENT labels array must be well-formed (exactly seed +
+        // judge, judge prefixed llm-judge:); and a majority of cases (>= ceil(n/2),
+        // and at least one) must be labelled, else a broken/non-tool-calling model
+        // is failing silently. Throws InvalidOperationException on violation.
+        internal static (int Total, int Labelled) AssertLabellingHealthy(JsonElement casesRoot)
+        {
+            var total = 0;
             var labelled = 0;
-            foreach (var caseEl in caseEls)
+            foreach (var caseEl in casesRoot.EnumerateArray())
             {
+                total++;
                 var caseId = caseEl.GetProperty("id").GetString();
                 if (!caseEl.TryGetProperty("labels", out var labels))
                 {
-                    // Seed-only: the labeller legitimately abstained (no clean
-                    // submit_verdict tool call — GoldLabeller returns null). Not every
-                    // model is tool-call reliable; an all-cases-labelled assertion is
-                    // too strict and flakes on a general (non-tool-tuned) model.
-                    continue;
+                    continue; // seed-only: legitimate abstention, tolerated
                 }
-
-                // A present labels array must be well-formed: exactly seed + judge.
-                Assert.AreEqual(2, labels.GetArrayLength(),
-                    $"case {caseId} has a malformed labels array (expected seed + judge).");
-                Assert.AreEqual("seed", labels[0].GetProperty("labeller").GetString(),
-                    $"case {caseId} first label must be the seed.");
-                Assert.IsTrue(
-                    labels[1].GetProperty("labeller").GetString()!.StartsWith("llm-judge:", StringComparison.Ordinal),
-                    $"case {caseId} judge labeller must be prefixed llm-judge:.");
+                if (labels.GetArrayLength() != 2)
+                {
+                    throw new InvalidOperationException(
+                        $"case {caseId} has a malformed labels array (expected seed + judge).");
+                }
+                if (labels[0].GetProperty("labeller").GetString() != "seed")
+                {
+                    throw new InvalidOperationException($"case {caseId} first label must be the seed.");
+                }
+                if (!labels[1].GetProperty("labeller").GetString()!.StartsWith("llm-judge:", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException($"case {caseId} judge labeller must be prefixed llm-judge:.");
+                }
                 labelled++;
             }
 
-            // Tolerate bounded abstention, but still catch a fully-broken or
-            // non-tool-calling model: require at least one real judge label and a
-            // majority of cases labelled.
-            Assert.IsTrue(labelled >= 1,
-                "no case received an llm-judge label — is the configured AQUEEN_JUDGE_MODEL tool-call capable?");
-            var minLabelled = (caseEls.Count + 1) / 2; // ceil(n/2)
-            Assert.IsTrue(labelled >= minLabelled,
-                $"only {labelled}/{caseEls.Count} cases were labelled; the configured AQUEEN_JUDGE_MODEL "
-                + "may not be tool-call reliable (use a tool-tuned model, e.g. qwen2.5-coder:14b).");
+            if (labelled < 1)
+            {
+                throw new InvalidOperationException(
+                    "no case received an llm-judge label — is the configured AQUEEN_JUDGE_MODEL tool-call capable?");
+            }
+            var minLabelled = (total + 1) / 2; // ceil(n/2)
+            if (labelled < minLabelled)
+            {
+                throw new InvalidOperationException(
+                    $"only {labelled}/{total} cases were labelled; the configured AQUEEN_JUDGE_MODEL "
+                    + "may not be tool-call reliable (use a tool-tuned model, e.g. qwen2.5-coder:14b).");
+            }
+            return (total, labelled);
+        }
+
+        // ---- AssertLabellingHealthy guard unit tests (AB#695, no live model) ----
+
+        private const string LabelledCase =
+            "{\"id\":\"L\",\"labels\":[{\"labeller\":\"seed\",\"verdict\":\"pass\"},{\"labeller\":\"llm-judge:m\",\"verdict\":\"pass\"}]}";
+        private const string SeedOnlyCase = "{\"id\":\"S\"}";
+
+        private static string CasesJson(params string[] caseObjs)
+            => "{\"cases\":[" + string.Join(",", caseObjs) + "]}";
+
+        private static InvalidOperationException AssertThrows(Action act)
+        {
+            try
+            {
+                act();
+            }
+            catch (InvalidOperationException ex)
+            {
+                return ex;
+            }
+            throw new AssertFailedException("expected InvalidOperationException, but none was thrown.");
+        }
+
+        [TestMethod]
+        public void AssertLabellingHealthy_MajorityWellFormed_ReturnsCounts()
+        {
+            // 4 labelled + 3 seed-only of 7 — clears ceil(7/2)=4. Bounded abstention OK.
+            using var doc = JsonDocument.Parse(CasesJson(
+                LabelledCase, LabelledCase, LabelledCase, LabelledCase,
+                SeedOnlyCase, SeedOnlyCase, SeedOnlyCase));
+            var (total, labelled) = AssertLabellingHealthy(doc.RootElement.GetProperty("cases"));
+            Assert.AreEqual(7, total);
+            Assert.AreEqual(4, labelled);
+        }
+
+        [TestMethod]
+        public void AssertLabellingHealthy_AllSeedOnly_Throws()
+        {
+            // A non-tool-calling model labels nothing — must fail loudly, not pass silently.
+            using var doc = JsonDocument.Parse(CasesJson(SeedOnlyCase, SeedOnlyCase, SeedOnlyCase));
+            var ex = AssertThrows(() => AssertLabellingHealthy(doc.RootElement.GetProperty("cases")));
+            StringAssert.Contains(ex.Message, "no case received an llm-judge label");
+        }
+
+        [TestMethod]
+        public void AssertLabellingHealthy_MinorityLabelled_Throws()
+        {
+            // 3 labelled / 7 — below ceil(7/2)=4. A mostly-abstaining model fails loudly.
+            using var doc = JsonDocument.Parse(CasesJson(
+                LabelledCase, LabelledCase, LabelledCase,
+                SeedOnlyCase, SeedOnlyCase, SeedOnlyCase, SeedOnlyCase));
+            var ex = AssertThrows(() => AssertLabellingHealthy(doc.RootElement.GetProperty("cases")));
+            StringAssert.Contains(ex.Message, "3/7 cases were labelled");
+        }
+
+        [TestMethod]
+        public void AssertLabellingHealthy_MalformedLabelsArray_Throws()
+        {
+            // A present labels array with != 2 elements is malformed, not abstention.
+            const string malformed = "{\"id\":\"X\",\"labels\":[{\"labeller\":\"seed\",\"verdict\":\"pass\"}]}";
+            using var doc = JsonDocument.Parse(CasesJson(malformed, LabelledCase));
+            var ex = AssertThrows(() => AssertLabellingHealthy(doc.RootElement.GetProperty("cases")));
+            StringAssert.Contains(ex.Message, "malformed labels array");
+        }
+
+        [TestMethod]
+        public void AssertLabellingHealthy_JudgeNotPrefixed_Throws()
+        {
+            const string badJudge =
+                "{\"id\":\"Y\",\"labels\":[{\"labeller\":\"seed\",\"verdict\":\"pass\"},{\"labeller\":\"human\",\"verdict\":\"pass\"}]}";
+            using var doc = JsonDocument.Parse(CasesJson(badJudge, LabelledCase));
+            var ex = AssertThrows(() => AssertLabellingHealthy(doc.RootElement.GetProperty("cases")));
+            StringAssert.Contains(ex.Message, "llm-judge:");
         }
 
         // ServiceHelper's container does NOT call AddAgentEngine, so it never registers
