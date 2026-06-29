@@ -25,4 +25,7 @@ public sealed record ExecutionLedgerEntry(
     // AB#532: nullable + last so existing ledger.jsonl lines deserialize
     // unchanged (and a null value is omitted on write). Only steps where
     // Gate-1 ran carry a verdict.
-    GateVerdict? Gate1Verdict = null);
+    GateVerdict? Gate1Verdict = null,
+    // AB#560: tamper-evident SHA-256 over the entry with this field excluded.
+    // Stamped by the single writer; null on pre-AB#560 lines (unverifiable, not tampered).
+    string? ContentHash = null);

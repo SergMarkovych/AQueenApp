@@ -50,7 +50,7 @@ public sealed class RunStore
         ArgumentNullException.ThrowIfNull(entry);
         var dir = RunDirectory(entry.RunId);
         Directory.CreateDirectory(dir);
-        var line = JsonSerializer.Serialize(entry, AQueenJson.Options) + "\n";
+        var line = JsonSerializer.Serialize(LedgerEntryHash.Stamp(entry), AQueenJson.Options) + "\n";
         await File.AppendAllTextAsync(Path.Combine(dir, "ledger.jsonl"), line, Utf8NoBom, ct)
             .ConfigureAwait(false);
     }
