@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from statistics import mean, median
 
-from aqueen_eval.loader import Run
+from aqueen_eval.loader import Run, RunMeta
 
 # How much worse the governed arm may be on mean cost / latency before the
 # param-free dominance check fails it. The false-completion-rate is the hard
@@ -68,6 +68,12 @@ class OverheadRatioStat:
     meets_threshold: bool
     dominance_pass: bool | None
     dominance_note: str
+    # Which benefit model produced `benefit_usd`. "baseline-relative" = the
+    # AB#711 verifier-signal model (false-completions PREVENTED vs the ungoverned
+    # baseline arm); "proxy" = the legacy within-config suspect-pass count (used
+    # only when no meta map / no baseline is available). The two are NOT
+    # comparable — the proxy reads ~0 on the governed arm by construction.
+    benefit_model: str = "proxy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +122,21 @@ def _safe_median(xs: list[float]) -> float:
     return float(median(xs)) if xs else 0.0
 
 
-def summarize(runs: list[Run], class_map: dict[str, str] | None = None) -> Summary:
+def summarize(
+    runs: list[Run],
+    class_map: dict[str, str] | None = None,
+    *,
+    meta_map: dict[str, RunMeta] | None = None,
+    baseline_runs: list[Run] | None = None,
+) -> Summary:
+    """Aggregate `runs` (the governed arm) into a `Summary`.
+
+    When `meta_map` (runId -> RunMeta, from `loader.build_run_meta_map`) and
+    `baseline_runs` (the ungoverned APrime arm) are both supplied, the
+    overhead-ratio benefit is computed baseline-relative off the verifier
+    `falsePass` signal (AB#711). With neither, behaviour is unchanged: the
+    legacy within-config suspect-pass proxy. Headline stats summarise `runs`
+    only — the baseline arm is consumed solely for the benefit comparison."""
     by_result: Counter = Counter()
     by_critic: Counter = Counter()
     by_semantic: Counter = Counter()
@@ -186,7 +206,11 @@ def summarize(runs: list[Run], class_map: dict[str, str] | None = None) -> Summa
         verification_statuses=verifs,
         per_model=model_stats,
         overhead_ratio_by_task_class=compute_overhead_ratio(
-            runs, GovernanceParams(), class_map=class_map
+            runs,
+            GovernanceParams(),
+            baseline_runs=baseline_runs,
+            class_map=class_map,
+            meta_map=meta_map,
         ),
     )
 
@@ -237,17 +261,58 @@ def _class_cost(runs: list[Run], params: GovernanceParams) -> float:
     return token_cost + time_cost + infra_cost
 
 
-def _class_benefit(runs: list[Run], params: GovernanceParams) -> float:
-    caught = sum(1 for r in runs if _is_caught_false_completion(r))
-    per_catch = (
+def _per_false_completion_cost(params: GovernanceParams) -> float:
+    """Modelled dollar cost of one false completion that escapes to ship:
+    rework labour + non-labour incident blast-radius."""
+    return (
         params.rework_hours_per_false_completion * params.value_of_time_usd_per_hour
         + params.incident_cost_usd_per_false_completion
     )
-    return caught * per_catch
 
 
-def _false_completion_rate(runs: list[Run]) -> float:
-    return sum(1 for r in runs if _is_caught_false_completion(r)) / len(runs) if runs else 0.0
+def _class_benefit(runs: list[Run], params: GovernanceParams) -> float:
+    """Legacy proxy benefit: within-config suspect-passes the governed arm
+    flagged. Reads ~0 on the governed arm by construction — kept only as the
+    fallback when no baseline / no verifier signal is available (AB#711)."""
+    caught = sum(1 for r in runs if _is_caught_false_completion(r))
+    return caught * _per_false_completion_cost(params)
+
+
+def _false_pass_count(runs: list[Run], meta_map: dict[str, RunMeta]) -> int:
+    """How many of `runs` the verifier flagged as a false completion
+    (`falsePass`), joined on runId. Runs absent from the meta map count 0."""
+    return sum(1 for r in runs if (m := meta_map.get(r.run_id)) is not None and m.false_pass)
+
+
+def _class_benefit_baseline_relative(
+    governed: list[Run],
+    baseline: list[Run],
+    params: GovernanceParams,
+    meta_map: dict[str, RunMeta],
+) -> float:
+    """AB#711 benefit: the false completions the governed arm PREVENTED relative
+    to the ungoverned baseline, valued at `_per_false_completion_cost`. Floored
+    at 0 — the governed arm doing WORSE than baseline is not a negative benefit,
+    it is no governance value (and the dominance check flags it separately)."""
+    prevented = max(0, _false_pass_count(baseline, meta_map) - _false_pass_count(governed, meta_map))
+    return prevented * _per_false_completion_cost(params)
+
+
+def _false_completion_rate(
+    runs: list[Run], meta_map: dict[str, RunMeta] | None = None
+) -> float:
+    """Per-class false-completion rate for the dominance check.
+
+    When a `meta_map` is supplied, the rate is the verifier `falsePass` signal
+    (AB#711) — the SAME signal the baseline-relative benefit uses — so the
+    "governed not worse than baseline" gate reflects real false completions.
+    Falls back to the within-config suspect-pass proxy only when no meta is
+    available."""
+    if not runs:
+        return 0.0
+    if meta_map is not None:
+        return _false_pass_count(runs, meta_map) / len(runs)
+    return sum(1 for r in runs if _is_caught_false_completion(r)) / len(runs)
 
 
 def _mean_cost(runs: list[Run]) -> float:
@@ -267,12 +332,14 @@ def _within_envelope(governed: float, baseline: float) -> bool:
 
 
 def _dominance(
-    governed: list[Run], baseline: list[Run] | None
+    governed: list[Run],
+    baseline: list[Run] | None,
+    meta_map: dict[str, RunMeta] | None = None,
 ) -> tuple[bool | None, str]:
     if not baseline:
         return None, "no baseline"
-    gov_fcr = _false_completion_rate(governed)
-    base_fcr = _false_completion_rate(baseline)
+    gov_fcr = _false_completion_rate(governed, meta_map)
+    base_fcr = _false_completion_rate(baseline, meta_map)
     fcr_ok = gov_fcr <= base_fcr
     cost_ok = _within_envelope(_mean_cost(governed), _mean_cost(baseline))
     lat_ok = _within_envelope(_mean_latency(governed), _mean_latency(baseline))
@@ -289,6 +356,7 @@ def compute_overhead_ratio(
     params: GovernanceParams,
     baseline_runs: list[Run] | None = None,
     class_map: dict[str, str] | None = None,
+    meta_map: dict[str, RunMeta] | None = None,
 ) -> dict[str, OverheadRatioStat]:
     """Per-task-class governance cost-vs-benefit (spec §13.3, risk R9).
 
@@ -296,11 +364,26 @@ def compute_overhead_ratio(
     `dominance_pass` field is the param-free signal — supply `baseline_runs` (the
     ungoverned A-prime arm) to populate it.
 
-    `class_map` (runId -> A/B/C/misc, from `loader.build_run_class_map`) is
-    threaded into classification so real runtime runs group by their bench task
-    class instead of collapsing into a single `"unknown"` bucket. None preserves
-    the prior fixture.json / task-id fallback behaviour exactly.
+    Benefit model (AB#711): when BOTH `meta_map` (runId -> RunMeta, from
+    `loader.build_run_meta_map`) and `baseline_runs` are supplied, benefit is
+    baseline-relative — the verifier-flagged false completions (`falsePass`) the
+    governed arm PREVENTED versus the baseline arm, per class. Otherwise it falls
+    back to the legacy within-config suspect-pass proxy. `OverheadRatioStat.
+    benefit_model` records which model produced each number ("baseline-relative"
+    vs "proxy") — they are not comparable.
+
+    `class_map` (runId -> A/B/C/misc) is threaded into classification so real
+    runtime runs group by their bench task class instead of collapsing into a
+    single `"unknown"` bucket. When omitted but `meta_map` is given, it is derived
+    from the meta categories. None on both preserves the prior fixture.json /
+    task-id fallback behaviour exactly.
     """
+    if class_map is None and meta_map is not None:
+        class_map = {run_id: m.category for run_id, m in meta_map.items()}
+
+    use_baseline = meta_map is not None and baseline_runs is not None
+    benefit_model = "baseline-relative" if use_baseline else "proxy"
+
     grouped: dict[str, list[Run]] = defaultdict(list)
     for r in runs:
         grouped[task_class_of(r, class_map)].append(r)
@@ -312,10 +395,16 @@ def compute_overhead_ratio(
     out: dict[str, OverheadRatioStat] = {}
     for task_class, group in sorted(grouped.items()):
         cost = _class_cost(group, params)
-        benefit = _class_benefit(group, params)
+        base_group = baseline_grouped.get(task_class, [])
+        if use_baseline:
+            benefit = _class_benefit_baseline_relative(group, base_group, params, meta_map)
+        else:
+            benefit = _class_benefit(group, params)
         ratio = benefit / cost if cost else 0.0
         dominance_pass, dominance_note = _dominance(
-            group, baseline_grouped.get(task_class) if baseline_runs is not None else None
+            group,
+            base_group if baseline_runs is not None else None,
+            meta_map if use_baseline else None,
         )
         out[task_class] = OverheadRatioStat(
             task_class=task_class,
@@ -326,5 +415,6 @@ def compute_overhead_ratio(
             meets_threshold=ratio >= 1.0,
             dominance_pass=dominance_pass,
             dominance_note=dominance_note,
+            benefit_model=benefit_model,
         )
     return out
