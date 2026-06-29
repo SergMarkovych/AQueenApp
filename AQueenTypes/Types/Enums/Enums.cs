@@ -41,6 +41,18 @@ public enum AutonomyLevel
     Bounded,
 }
 
+// AB#562: what a durable memory event records. Subject + Kind together form the
+// conflict key the MemoryWriter checks before an append (see MemoryEvent).
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<MemoryEventKind>))]
+public enum MemoryEventKind
+{
+    Decision,
+    Fact,
+    Risk,
+    Failure,
+    ExecutorScorecard,
+}
+
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<RiskClass>))]
 public enum RiskClass
 {

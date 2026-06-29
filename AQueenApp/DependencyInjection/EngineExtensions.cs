@@ -28,6 +28,14 @@ public static partial class ServicesExtensions
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
         services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();
 
+        // AB#562: durable single-writer memory layer. Standalone this PR — not yet
+        // wired into the run loop. MemoryStore is the append-only sink; MemoryWriter
+        // is the only write path and owns conflict surfacing.
+        services.AddSingleton<IMemoryStore>(_ => new MemoryStore("memory"));
+        services.AddSingleton<IMemoryWriter>(sp => new MemoryWriter(
+            sp.GetRequiredService<IMemoryStore>(),
+            sp.GetRequiredService<TimeProvider>()));
+
         // Body capture (debug-only). NullModelBodyCapturer is a no-op;
         // JsonlModelBodyCapturer writes raw bodies to model-bodies.jsonl.
         // Selected via ModelGateway:CaptureBodies.
