@@ -2,6 +2,7 @@ using System.Text.Json;
 using AQueen.App.Engine.Persistence;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
+using AQueen.Types.Memory;
 using AQueen.Types.Serialization;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -94,22 +95,60 @@ public class MemoryWriterTests
     [TestMethod]
     public async Task ConcurrentConflictingWrites_SurfaceTheConflict_NotLostToRace()
     {
-        // Arrange — one writer, two writes with the same (Kind, Subject) but different
-        // Content fired concurrently. The writer must serialize detect-then-append so
-        // the second-to-commit sees the first and records the conflict.
-        var writer = NewWriter();
+        // A store whose reads are slow enough that WITHOUT the writer's serialization
+        // both concurrent writes would read prior state before either appended, both
+        // miss the conflict, and the contradiction would be lost. The deliberate read
+        // delay makes that race deterministic: with the gate removed this test fails;
+        // with it, the second-to-commit reads the first and surfaces the conflict.
+        var writer = new MemoryWriter(new SlowReadStore(readDelay: TimeSpan.FromMilliseconds(75)), TimeProvider.System);
 
-        // Act
         var results = await Task.WhenAll(
             writer.RecordAsync(Ulid.New(), MemoryEventKind.Decision, Subject, "a",
                 Content("{\"newText\":\"x + y\"}"), CancellationToken.None),
             writer.RecordAsync(Ulid.New(), MemoryEventKind.Decision, Subject, "b",
                 Content("{\"newText\":\"x - y\"}"), CancellationToken.None));
 
-        // Assert — exactly one of the two surfaced the conflict (the one that committed
-        // second); the conflict was not lost to the read-check-append race.
-        var withConflict = results.Count(r => r.ConflictsWith.Count > 0);
-        Assert.AreEqual(1, withConflict, "exactly one concurrent conflicting write must surface the conflict");
+        Assert.AreEqual(1, results.Count(r => r.ConflictsWith.Count > 0),
+            "the writer must serialize detect-then-append so the conflict is surfaced, not lost to the read race");
+    }
+
+    [TestMethod]
+    public async Task SameContent_DifferentKeyOrder_IsNotAConflict()
+    {
+        // Arrange — record a decision, then restate it with the SAME content but the
+        // JSON keys in a different order. Canonicalization sorts keys, so this is an
+        // idempotent restatement, not a conflict.
+        var writer = NewWriter();
+        await writer.RecordAsync(Ulid.New(), MemoryEventKind.Decision, Subject, "first",
+            Content("{\"a\":1,\"b\":2}"), CancellationToken.None);
+
+        // Act — same object, keys reversed.
+        var result = await writer.RecordAsync(Ulid.New(), MemoryEventKind.Decision, Subject, "reordered",
+            Content("{\"b\":2,\"a\":1}"), CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(0, result.ConflictsWith.Count, "key-order-only difference must not register as a conflict");
+    }
+
+    private sealed class SlowReadStore : IMemoryStore
+    {
+        private readonly List<MemoryEvent> _events = [];
+        private readonly Lock _gate = new();
+        private readonly TimeSpan _readDelay;
+
+        public SlowReadStore(TimeSpan readDelay) => _readDelay = readDelay;
+
+        public async Task<IReadOnlyList<MemoryEvent>> ReadAllAsync(CancellationToken ct)
+        {
+            await Task.Delay(_readDelay, ct).ConfigureAwait(false);
+            lock (_gate) { return _events.ToList(); }
+        }
+
+        public Task AppendAsync(MemoryEvent evt, CancellationToken ct)
+        {
+            lock (_gate) { _events.Add(evt); }
+            return Task.CompletedTask;
+        }
     }
 
     [TestMethod]

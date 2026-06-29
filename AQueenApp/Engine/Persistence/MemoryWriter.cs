@@ -1,8 +1,8 @@
+using System.Text;
 using System.Text.Json;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Memory;
-using AQueen.Types.Serialization;
 
 namespace AQueen.App.Engine.Persistence;
 
@@ -75,6 +75,43 @@ public sealed class MemoryWriter : IMemoryWriter
         }
     }
 
+    // Canonical form: object keys sorted recursively (ordinal), so two semantically
+    // equal payloads that differ only in key order are NOT read as a conflict. Array
+    // order is significant and preserved.
     private static string Canonical(JsonElement content)
-        => JsonSerializer.Serialize(content, AQueenJson.Options);
+    {
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            WriteCanonical(content, writer);
+        }
+        return Encoding.UTF8.GetString(buffer.ToArray());
+    }
+
+    private static void WriteCanonical(JsonElement element, Utf8JsonWriter writer)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var prop in element.EnumerateObject().OrderBy(p => p.Name, StringComparer.Ordinal))
+                {
+                    writer.WritePropertyName(prop.Name);
+                    WriteCanonical(prop.Value, writer);
+                }
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in element.EnumerateArray())
+                {
+                    WriteCanonical(item, writer);
+                }
+                writer.WriteEndArray();
+                break;
+            default:
+                element.WriteTo(writer);
+                break;
+        }
+    }
 }
