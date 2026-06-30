@@ -1,3 +1,4 @@
+using AQueen.App.BackgroundTasks;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ledger;
@@ -21,7 +22,7 @@ namespace AQueen.App.Engine.Runtime;
 //     mapped to a denial — never propagated, never fail-open.
 //   - Genuine caller cancellation (ct) is re-thrown so the engine's own
 //     cancellation path runs unchanged; it is not swallowed as a denial.
-public sealed class CommsApprovalGate(ICommsClient comms, IOptions<ApprovalOptions> options)
+public sealed class CommsApprovalGate(ICommsClient comms, IRunChannelMap channelMap, IOptions<ApprovalOptions> options)
     : IApprovalGate
 {
     private readonly ApprovalOptions _options = options.Value;
@@ -34,13 +35,22 @@ public sealed class CommsApprovalGate(ICommsClient comms, IOptions<ApprovalOptio
         ArgumentNullException.ThrowIfNull(action);
         ArgumentNullException.ThrowIfNull(contract);
 
+        // AB#729: ask for approval on the run's own channel (the channel its goal
+        // arrived on), falling back to the configured ApprovalOptions.ChannelId for an
+        // unmapped run (HTTP-started, or a single-channel deployment).
+        var channelId = channelMap.Get(contract.RunId.ToString());
+        if (string.IsNullOrEmpty(channelId))
+        {
+            channelId = _options.ChannelId;
+        }
+
         var request = new ApprovalRequest
         {
             Question =
                 $"Approve agent action '{action.Kind}' for contract {contract.ContractId}? "
                 + "Confirm to allow execution; Deny to block it.",
             Choices = YesNo.Choices,
-            ChannelId = _options.ChannelId,
+            ChannelId = channelId,
             PolicyName = _options.PolicyName,
             Severity = Severity.Warning,
         };

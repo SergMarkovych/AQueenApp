@@ -22,6 +22,7 @@ namespace AQueen.App.BackgroundTasks
     public sealed class OwnerRunCompletionNotifier(
         IServiceScopeFactory scopeFactory,
         IRunTopicMap topicMap,
+        IRunChannelMap channelMap,
         IOptions<InboxConsumerOptions> options,
         ILogger<OwnerRunCompletionNotifier> logger) : IRunCompletionNotifier
     {
@@ -58,19 +59,29 @@ namespace AQueen.App.BackgroundTasks
                 ? $"Run {ShortId(aqueenRunId)} finished: {status}"
                 : $"Run {ShortId(aqueenRunId)} finished: {status} - {Truncate(verdict)}";
 
+            // AB#729: route the result back to the run's own channel (the channel its
+            // goal arrived on), falling back to the configured single ChannelId for an
+            // unmapped run (HTTP-started, or single-channel deployment).
+            var channelId = channelMap.Get(aqueenRunId);
+            if (string.IsNullOrEmpty(channelId))
+            {
+                channelId = _options.ChannelId;
+            }
+
             try
             {
                 using var scope = scopeFactory.CreateScope();
                 var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
                 await comms.NotifyAsync(
-                    new NotifyMessage { Text = text, ChannelId = _options.ChannelId, Severity = Severity.Info },
+                    new NotifyMessage { Text = text, ChannelId = channelId, Severity = Severity.Info },
                     ct).ConfigureAwait(false);
-                logger.LogInformation("Reported run {RunId} completion to owner: {Status}.", aqueenRunId, status);
+                logger.LogInformation("Reported run {RunId} completion to owner on channel '{ChannelId}': {Status}.",
+                    aqueenRunId, channelId, status);
 
                 // AB#453: the run is over — close its forum topic (best-effort) and drop
                 // the correlation. Done after the result notify so the owner still gets
-                // the outcome even if the close fails.
-                await CloseRunTopicAsync(comms, aqueenRunId, ct).ConfigureAwait(false);
+                // the outcome even if the close fails. AB#728: close in the run's channel.
+                await CloseRunTopicAsync(comms, aqueenRunId, channelId, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -85,14 +96,15 @@ namespace AQueen.App.BackgroundTasks
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A topic-close failure is cosmetic (the topic lingers open); it "
                 + "must not crash the drain loop. The mapping is dropped regardless.")]
-        private async Task CloseRunTopicAsync(ICommsClient comms, string aqueenRunId, CancellationToken ct)
+        private async Task CloseRunTopicAsync(ICommsClient comms, string aqueenRunId, string channelId, CancellationToken ct)
         {
             var threadId = topicMap.GetThreadId(aqueenRunId);
             try
             {
                 if (threadId is int tid)
                 {
-                    var result = await comms.CloseTopicAsync(tid, ct).ConfigureAwait(false);
+                    // AB#728: close the topic in the run's channel (null/empty => default).
+                    var result = await comms.CloseTopicAsync(tid, channelId, ct).ConfigureAwait(false);
                     if (!result.IsSuccess)
                     {
                         logger.LogWarning(
@@ -112,6 +124,9 @@ namespace AQueen.App.BackgroundTasks
             finally
             {
                 topicMap.Remove(aqueenRunId);
+                // AB#729: the run is terminal — drop its channel binding too so the
+                // registry can't accumulate dead run->channel entries.
+                channelMap.Remove(aqueenRunId);
             }
         }
 

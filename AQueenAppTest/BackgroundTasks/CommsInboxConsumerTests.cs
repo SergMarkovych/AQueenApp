@@ -8,6 +8,7 @@ using Comms.Dto;
 using Comms.Helper;
 using Comms.Models;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -353,6 +354,204 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("lone answer", awaiter.SingleResolved[0]);
         }
 
+        // AB#728: a goal on a MAPPED channel starts the run in that channel's project
+        // working dir, and every outbound (ack + per-run topic) is stamped with that
+        // same channel — "the channel a message arrives on = the project".
+        [TestMethod]
+        public async Task GoalOnMappedChannel_StartsRunInChannelProject_AndStampsOutboundChannel()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll("c1", Goal("conv-1", "ship it", channelId: "comms")),
+                Poll("c1"));
+            var consumer = Build(comms, starter, options: RoutingOptions());
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — the run started in the comms project dir, and the ack + topic both
+            // routed to the comms channel (NOT the configured fallback ChannelId).
+            Assert.AreEqual(1, starter.StartedWorkingDirs.Count);
+            Assert.AreEqual(@"D:\Git\Comms", starter.StartedWorkingDirs[0]);
+            var ack = comms.Notifications.Find(n => n.Text.Contains("Started run"));
+            Assert.IsNotNull(ack, "Owner should be acked the run started.");
+            Assert.AreEqual("comms", ack.ChannelId, "The ack must route to the message's channel.");
+            Assert.AreEqual(1, comms.CreatedTopics.Count);
+            Assert.AreEqual("comms", comms.CreatedTopics[0].ChannelId, "The per-run topic must be created in the run's channel.");
+        }
+
+        // AB#728: the second mapped channel routes to its own project dir, proving the
+        // map (not a hardcoded single dir) drives the routing.
+        [TestMethod]
+        public async Task GoalOnSecondMappedChannel_StartsRunInItsOwnProject()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll("c1", Goal("conv-2", "do work", channelId: "aqueen")),
+                Poll("c1"));
+            var consumer = Build(comms, starter, options: RoutingOptions());
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(@"D:\Git\AQueenApp", starter.StartedWorkingDirs[0]);
+            var ack = comms.Notifications.Find(n => n.Text.Contains("Started run"));
+            Assert.AreEqual("aqueen", ack.ChannelId);
+        }
+
+        // AB#728: a goal on a channel NOT in the map falls back to DefaultWorkingDir
+        // (back-compat), while the reply still goes to the channel it arrived on.
+        [TestMethod]
+        public async Task GoalOnUnmappedChannel_FallsBackToDefaultWorkingDir()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll("c1", Goal("conv-3", "explore", channelId: "unknown")),
+                Poll("c1"));
+            var consumer = Build(comms, starter, options: RoutingOptions());
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — unmapped channel uses the default dir; reply still on its channel.
+            Assert.AreEqual(@"D:\Git\Default", starter.StartedWorkingDirs[0]);
+            var ack = comms.Notifications.Find(n => n.Text.Contains("Started run"));
+            Assert.AreEqual("unknown", ack.ChannelId);
+        }
+
+        // AB#728 back-compat: with NO project map and a channel-less message (single-
+        // channel deployment), the run uses DefaultWorkingDir and replies on the single
+        // configured ChannelId — byte-for-byte the pre-AB#728 behavior.
+        [TestMethod]
+        public async Task GoalWithNoMapAndNoChannel_UsesDefaultDir_AndConfiguredChannel()
+        {
+            // Retrieve — default options: no ProjectChannels, single ChannelId "owner".
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll("c1", Goal("conv-4", "legacy goal")),
+                Poll("c1"));
+            var consumer = Build(comms, starter, options: new InboxConsumerOptions
+            {
+                Enabled = true,
+                ChannelId = "owner",
+                DefaultWorkingDir = @"D:\Git\Default",
+            });
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(@"D:\Git\Default", starter.StartedWorkingDirs[0]);
+            var ack = comms.Notifications.Find(n => n.Text.Contains("Started run"));
+            Assert.AreEqual("owner", ack.ChannelId, "Channel-less message must reply on the configured single channel.");
+        }
+
+        // AB#728: with a project map configured, a goal on a channel NOT in the map logs
+        // a Warning so a key mismatch/misconfig is operator-visible (the run still falls
+        // back to DefaultWorkingDir).
+        [TestMethod]
+        public async Task GoalOnUnmappedChannel_WithMapConfigured_LogsWarning()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var logger = new RecordingLogger<CommsInboxConsumer>();
+            var comms = new FakeCommsClient(
+                Poll("c1", Goal("conv", "explore", channelId: "unknown")),
+                Poll("c1"));
+            var consumer = Build(comms, starter, options: RoutingOptions(), logger: logger);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — a Warning naming the unmapped channel fired.
+            Assert.IsTrue(
+                logger.Entries.Exists(e => e.Level == LogLevel.Warning
+                    && e.Message.Contains("not in ProjectChannels")
+                    && e.Message.Contains("unknown")),
+                "An unmapped inbound channel must log a Warning so a misconfig is operator-visible.");
+        }
+
+        // AB#728: a MAPPED channel must NOT warn (it routed correctly).
+        [TestMethod]
+        public async Task GoalOnMappedChannel_DoesNotWarnAboutMapping()
+        {
+            var starter = new RecordingRunStarter();
+            var logger = new RecordingLogger<CommsInboxConsumer>();
+            var comms = new FakeCommsClient(
+                Poll("c1", Goal("conv", "ship it", channelId: "comms")),
+                Poll("c1"));
+            var consumer = Build(comms, starter, options: RoutingOptions(), logger: logger);
+
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            Assert.IsFalse(
+                logger.Entries.Exists(e => e.Message.Contains("not in ProjectChannels")),
+                "A mapped channel must not log a mapping-miss warning.");
+        }
+
+        // AB#728: single-channel mode (no map configured) must NOT warn, even though
+        // Comms always stamps a non-empty channel key — otherwise every message is noise.
+        [TestMethod]
+        public async Task GoalWithNoMapConfigured_DoesNotWarnAboutMapping()
+        {
+            var starter = new RecordingRunStarter();
+            var logger = new RecordingLogger<CommsInboxConsumer>();
+            var comms = new FakeCommsClient(
+                Poll("c1", Goal("conv", "legacy", channelId: "anything")),
+                Poll("c1"));
+            var consumer = Build(comms, starter, logger: logger, options: new InboxConsumerOptions
+            {
+                Enabled = true,
+                ChannelId = "owner",
+                DefaultWorkingDir = @"D:\Git\Default",
+            });
+
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            Assert.IsFalse(
+                logger.Entries.Exists(e => e.Message.Contains("not in ProjectChannels")),
+                "Single-channel mode (no map) must not warn on every inbound message.");
+        }
+
+        // AB#729: a goal start binds the AQueen run id to its channel in the registry so
+        // later outbound sites (notifier / awaiter / approval gate) can recover it.
+        [TestMethod]
+        public async Task GoalOnMappedChannel_BindsRunToChannelInRegistry()
+        {
+            // Retrieve — a real registry so the binding is observable post-run.
+            var starter = new RecordingRunStarter();
+            var channelMap = new RunChannelMap();
+            var comms = new FakeCommsClient(
+                Poll("c1", Goal("conv-5", "bind me", channelId: "comms")),
+                Poll("c1"));
+            var consumer = Build(comms, starter, channelMap: channelMap, options: RoutingOptions());
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — the started AQueen run id resolves to its channel.
+            Assert.AreEqual("comms", channelMap.Get(starter.LastReturnedRunId));
+        }
+
+        // The owner-defined v1 project map: channel "comms" -> D:\Git\Comms, channel
+        // "aqueen" -> D:\Git\AQueenApp; everything else -> DefaultWorkingDir.
+        private static InboxConsumerOptions RoutingOptions()
+            => new()
+            {
+                Enabled = true,
+                ChannelId = "fallback",
+                DefaultWorkingDir = @"D:\Git\Default",
+                ProjectChannels = new(StringComparer.Ordinal)
+                {
+                    ["comms"] = @"D:\Git\Comms",
+                    ["aqueen"] = @"D:\Git\AQueenApp",
+                },
+            };
+
         // Builds the consumer over a real ServiceScopeFactory so the per-message
         // scope-resolve path (mirroring RunExecutionService) is exercised, not
         // bypassed.
@@ -362,7 +561,10 @@ namespace AQueen.Tests.BackgroundTasks
             IRunInputAwaiter awaiter = null,
             IRunCompletionNotifier notifier = null,
             IRunTopicMap topicMap = null,
-            IRunCancellationRegistry cancellation = null)
+            IRunCancellationRegistry cancellation = null,
+            IRunChannelMap channelMap = null,
+            InboxConsumerOptions options = null,
+            ILogger<CommsInboxConsumer> logger = null)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
@@ -372,23 +574,38 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton(notifier ?? new RecordingRunCompletionNotifier());
             services.AddSingleton<IRunTopicMap>(topicMap ?? new RunTopicMap());
             services.AddSingleton(cancellation ?? new RunCancellationRegistry());
+            services.AddSingleton<IRunChannelMap>(channelMap ?? new RunChannelMap());
             var provider = services.BuildServiceProvider();
 
             return new CommsInboxConsumer(
                 provider.GetRequiredService<IServiceScopeFactory>(),
-                Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
-                NullLogger<CommsInboxConsumer>.Instance);
+                Options.Create(options ?? new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
+                logger ?? NullLogger<CommsInboxConsumer>.Instance);
+        }
+
+        // Captures log entries so a test can assert an operator-visible warning fired.
+        private sealed class RecordingLogger<T> : ILogger<T>
+        {
+            public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+            public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception,
+                Func<TState, Exception, string> formatter)
+                => Entries.Add((logLevel, formatter(state, exception)));
         }
 
         // Cancels the loop as soon as the fake runs out of scripted polls, so
         // PollLoopAsync returns deterministically without a timeout.
         private static CancellationToken Stop(FakeCommsClient comms) => comms.DrainToken;
 
-        private static InboundMessage Goal(string runKey, string text)
-            => new() { RunId = runKey, Kind = InboundKind.Goal, Text = text, ReceivedAtUtc = DateTimeOffset.UtcNow };
+        private static InboundMessage Goal(string runKey, string text, string channelId = null)
+            => new() { RunId = runKey, Kind = InboundKind.Goal, Text = text, ChannelId = channelId, ReceivedAtUtc = DateTimeOffset.UtcNow };
 
-        private static InboundMessage Control(string runKey, string text)
-            => new() { RunId = runKey, Kind = InboundKind.Control, Text = text, ReceivedAtUtc = DateTimeOffset.UtcNow };
+        private static InboundMessage Control(string runKey, string text, string channelId = null)
+            => new() { RunId = runKey, Kind = InboundKind.Control, Text = text, ChannelId = channelId, ReceivedAtUtc = DateTimeOffset.UtcNow };
 
         private static InboundMessage Answer(string runKey, string text)
             => new() { RunId = runKey, Kind = InboundKind.Answer, Text = text, ReceivedAtUtc = DateTimeOffset.UtcNow };
@@ -429,12 +646,14 @@ namespace AQueen.Tests.BackgroundTasks
             // When set, CreateTopicAsync fails (drives the degrade-gracefully path).
             public bool FailTopicCreate { get; set; }
 
-            public List<(string RunId, string Name)> CreatedTopics { get; } = [];
+            public List<(string RunId, string Name, string ChannelId)> CreatedTopics { get; } = [];
 
             public List<int> ClosedThreadIds { get; } = [];
 
             public CancellationToken DrainToken => _drain.Token;
 
+            // The consumer polls ALL channels via the 2-arg overload (admin key); each
+            // returned InboundMessage carries its own ChannelId.
             public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
             {
                 SeenCursors.Add(after);
@@ -447,6 +666,9 @@ namespace AQueen.Tests.BackgroundTasks
                 return Task.FromResult(_scripted.Dequeue());
             }
 
+            public Task<InboxPollResult> PollInboxAsync(string after, string channelId, CancellationToken ct)
+                => PollInboxAsync(after, ct);
+
             public Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
             {
                 Notifications.Add(msg);
@@ -457,8 +679,13 @@ namespace AQueen.Tests.BackgroundTasks
                 => throw new NotSupportedException("Inbox consumer never asks for approval.");
 
             public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
+                => CreateTopicAsync(runId, name, null, ct);
+
+            // AB#728: the consumer creates the topic in the run's channel; record it so a
+            // routing test can assert the topic landed in the right channel.
+            public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
             {
-                CreatedTopics.Add((runId, name));
+                CreatedTopics.Add((runId, name, channelId));
                 if (FailTopicCreate)
                 {
                     return Task.FromResult(Comms.Messages.Result<int>.Fail("topic_failed", "Telegram refused the topic."));
@@ -469,6 +696,9 @@ namespace AQueen.Tests.BackgroundTasks
             }
 
             public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => CloseTopicAsync(messageThreadId, null, ct);
+
+            public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, string channelId, CancellationToken ct)
             {
                 ClosedThreadIds.Add(messageThreadId);
                 return Task.FromResult(Comms.Messages.Result.Ok());
@@ -483,13 +713,16 @@ namespace AQueen.Tests.BackgroundTasks
 
             public List<string> StartedGoals { get; } = [];
 
+            public List<string> StartedWorkingDirs { get; } = [];
+
             public List<CancellationToken> IssuedTokens { get; } = [];
 
             public string LastReturnedRunId { get; private set; }
 
-            public Task<string> StartAsync(string goal, CancellationToken ct)
+            public Task<string> StartAsync(string goal, string workingDir, CancellationToken ct)
             {
                 StartedGoals.Add(goal);
+                StartedWorkingDirs.Add(workingDir);
                 IssuedTokens.Add(ct);
                 LastReturnedRunId = $"AQUEEN-RUN-{++_counter}";
                 return Task.FromResult(LastReturnedRunId);

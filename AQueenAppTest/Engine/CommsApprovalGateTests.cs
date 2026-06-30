@@ -1,3 +1,4 @@
+using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
@@ -75,8 +76,41 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(decision.Reason, "approval_error");
         }
 
-        private static CommsApprovalGate Gate(ICommsClient client)
-            => new(client, Options.Create(new ApprovalOptions { ChannelId = "ops", PolicyName = "default" }));
+        // AB#729: the approval request routes to the run's bound channel; with no
+        // binding it falls back to the configured ApprovalOptions.ChannelId.
+        [TestMethod]
+        public async Task BoundChannel_AsksApprovalOnThatChannel()
+        {
+            // Retrieve — bind the contract's run to channel "comms".
+            var comms = new FakeCommsClient(AnswerWith(YesNo.Confirm, AnswerOutcome.Answered));
+            var contract = Contract();
+            var channelMap = new RunChannelMap();
+            channelMap.Set(contract.RunId.ToString(), "comms");
+            var gate = Gate(comms, channelMap);
+
+            // Capture
+            await gate.RequestAsync(Action(), contract, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — the request carried the run's channel, not the "ops" fallback.
+            Assert.AreEqual("comms", comms.LastRequest.ChannelId);
+        }
+
+        [TestMethod]
+        public async Task UnboundChannel_FallsBackToConfiguredApprovalChannel()
+        {
+            // Retrieve — no channel binding for this run.
+            var comms = new FakeCommsClient(AnswerWith(YesNo.Confirm, AnswerOutcome.Answered));
+            var gate = Gate(comms);
+
+            // Capture
+            await gate.RequestAsync(Action(), Contract(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — falls back to ApprovalOptions.ChannelId ("ops").
+            Assert.AreEqual("ops", comms.LastRequest.ChannelId);
+        }
+
+        private static CommsApprovalGate Gate(ICommsClient client, IRunChannelMap channelMap = null)
+            => new(client, channelMap ?? new RunChannelMap(), Options.Create(new ApprovalOptions { ChannelId = "ops", PolicyName = "default" }));
 
         private static AgentAction Action()
             => new(ActionKind.EditFile, JsonDocument.Parse("""{"path":"src/x.cs"}""").RootElement);
@@ -105,10 +139,14 @@ namespace AQueen.Tests.Engine
 
             public FakeCommsClient(Exception toThrow) => _throw = toThrow;
 
+            // The last approval request the gate sent, so channel routing is assertable.
+            public ApprovalRequest LastRequest { get; private set; }
+
             public Task NotifyAsync(NotifyMessage msg, CancellationToken ct) => Task.CompletedTask;
 
             public Task<Answer> AskAsync(ApprovalRequest request, CancellationToken ct)
             {
+                LastRequest = request;
                 if (_throw is not null)
                 {
                     throw _throw;
@@ -119,10 +157,19 @@ namespace AQueen.Tests.Engine
             public Task<Comms.Dto.InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
                 => Task.FromResult(new Comms.Dto.InboxPollResult { Messages = [], NextCursor = after });
 
+            public Task<Comms.Dto.InboxPollResult> PollInboxAsync(string after, string channelId, CancellationToken ct)
+                => Task.FromResult(new Comms.Dto.InboxPollResult { Messages = [], NextCursor = after });
+
             public Task<Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
                 => throw new NotSupportedException("The approval gate never creates topics.");
 
+            public Task<Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
+                => throw new NotSupportedException("The approval gate never creates topics.");
+
             public Task<Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => throw new NotSupportedException("The approval gate never closes topics.");
+
+            public Task<Result> CloseTopicAsync(int messageThreadId, string channelId, CancellationToken ct)
                 => throw new NotSupportedException("The approval gate never closes topics.");
         }
     }

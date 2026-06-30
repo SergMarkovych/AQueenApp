@@ -492,7 +492,13 @@ namespace AQueen.Tests.Engine
         }
 
         private static RunResumptionService BuildResumption(IRunIndex index, RunStore runStore, RunQueue queue)
-            => new(index, runStore, queue, NullLogger<RunResumptionService>.Instance);
+            => new(
+                index,
+                runStore,
+                queue,
+                new RunChannelMap(),
+                Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.InboxConsumerOptions()),
+                NullLogger<RunResumptionService>.Instance);
 
         private static async Task<List<string>> DrainQueueAsync(RunQueue queue)
         {

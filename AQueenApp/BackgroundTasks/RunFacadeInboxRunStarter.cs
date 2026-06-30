@@ -19,14 +19,21 @@ namespace AQueen.App.BackgroundTasks
     {
         private readonly InboxConsumerOptions _options = options.Value;
 
-        public async Task<string> StartAsync(string goal, CancellationToken ct)
+        public async Task<string> StartAsync(string goal, string workingDir, CancellationToken ct)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(goal);
+
+            // AB#728: the consumer resolves workingDir from the message's channel.
+            // Fall back to DefaultWorkingDir when it hands us nothing (single-project
+            // config, or an unmapped channel) so existing behavior is unchanged.
+            var resolvedWorkingDir = string.IsNullOrWhiteSpace(workingDir)
+                ? _options.DefaultWorkingDir
+                : workingDir;
 
             var result = await runFacade.StartRunAsync(new RunRequestDto
             {
                 Goal = goal,
-                WorkingDir = _options.DefaultWorkingDir,
+                WorkingDir = resolvedWorkingDir,
             }).ConfigureAwait(false);
 
             if (!result.IsSuccess)

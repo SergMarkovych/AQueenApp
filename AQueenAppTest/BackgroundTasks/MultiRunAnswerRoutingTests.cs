@@ -88,6 +88,7 @@ namespace AQueen.Tests.BackgroundTasks
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 TimeProvider.System,
                 topicMap,
+                new RunChannelMap(),
                 Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
                 NullLogger<RunInputAwaiter>.Instance);
         }
@@ -107,6 +108,7 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton(awaiter);
             services.AddSingleton<IRunCompletionNotifier>(new UnusedCompletionNotifier());
             services.AddSingleton(topicMap);
+            services.AddSingleton<IRunChannelMap>(new RunChannelMap());
             var provider = services.BuildServiceProvider();
 
             return new CommsInboxConsumer(
@@ -161,10 +163,19 @@ namespace AQueen.Tests.BackgroundTasks
             public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
                 => throw new NotSupportedException("The awaiter never polls.");
 
+            public Task<InboxPollResult> PollInboxAsync(string after, string channelId, CancellationToken ct)
+                => throw new NotSupportedException("The awaiter never polls.");
+
             public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
                 => throw new NotSupportedException("The awaiter never creates topics.");
 
+            public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
+                => throw new NotSupportedException("The awaiter never creates topics.");
+
             public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => throw new NotSupportedException("The awaiter never closes topics.");
+
+            public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, string channelId, CancellationToken ct)
                 => throw new NotSupportedException("The awaiter never closes topics.");
         }
 
@@ -191,6 +202,9 @@ namespace AQueen.Tests.BackgroundTasks
                 return Task.FromResult(_scripted.Dequeue());
             }
 
+            public Task<InboxPollResult> PollInboxAsync(string after, string channelId, CancellationToken ct)
+                => PollInboxAsync(after, ct);
+
             public Task NotifyAsync(NotifyMessage msg, CancellationToken ct) => Task.CompletedTask;
 
             public Task<Answer> AskAsync(ApprovalRequest request, CancellationToken ct)
@@ -199,7 +213,13 @@ namespace AQueen.Tests.BackgroundTasks
             public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
                 => throw new NotSupportedException("No topics created in the answer path.");
 
+            public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
+                => throw new NotSupportedException("No topics created in the answer path.");
+
             public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => throw new NotSupportedException("No topics closed in the answer path.");
+
+            public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, string channelId, CancellationToken ct)
                 => throw new NotSupportedException("No topics closed in the answer path.");
         }
 
@@ -207,7 +227,7 @@ namespace AQueen.Tests.BackgroundTasks
         // these throw so an accidental call surfaces instead of passing silently.
         private sealed class UnusedRunStarter : IInboxRunStarter
         {
-            public Task<string> StartAsync(string goal, CancellationToken ct)
+            public Task<string> StartAsync(string goal, string workingDir, CancellationToken ct)
                 => throw new NotSupportedException("The answer path never starts a run.");
         }
 
