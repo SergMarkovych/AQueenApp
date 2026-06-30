@@ -291,18 +291,30 @@ public sealed class IdeAnt : IExecutionAnt
     }
 
     // Terminal re-verify applies to NON-success outcomes where the loop genuinely
-    // tried and stopped (stall / max-steps / verification-failed / contract-violated
-    // / resource caps). The safe-pause AwaitingInputTimedOut (resumable — the run is
-    // parked for an owner answer, not finished) and ModelError (the run did not
-    // complete a real attempt) are excluded: promoting them would discard a pending
-    // resume / mask an incomplete attempt.
+    // tried and stopped on its own criteria (stall / max-steps / verification-failed
+    // / resource caps). Three StopConditions are excluded:
+    //   - AwaitingInputTimedOut: a safe-pause (resumable — the run is parked for an
+    //     owner answer, not finished); promoting it would discard a pending resume.
+    //   - ModelError: the run did not complete a real attempt; promoting would mask it.
+    //   - ContractViolated: a control-plane / structural stop (approval-gate denial at
+    //     IdeAnt.cs:792, blocked forbidden-action at IdeAnt.cs:844). A human/policy
+    //     denial must NOT be overridden by a ground-truth pass — promoting it would
+    //     silently complete a run the control plane refused. This mirrors the Queen's
+    //     Failure->Success promotion policy (Queen.IsPromotableStopCondition,
+    //     Queen.cs:234), which excludes ContractViolated for the same reason. (Note: a
+    //     single shared helper isn't reused because terminal re-verify is deliberately
+    //     BROADER than the Queen's policy — it also promotes Stuck/MaxStepsExceeded,
+    //     which the Queen excludes; only the ContractViolated exclusion is shared.)
     private static bool IsTerminalReverifyEligible(AntRunResult coreResult)
     {
         if (coreResult.FailureHandling is not { } failure)
         {
             return false;
         }
-        return failure.StopCondition is not (StopCondition.AwaitingInputTimedOut or StopCondition.ModelError);
+        return failure.StopCondition is not (
+            StopCondition.AwaitingInputTimedOut
+            or StopCondition.ModelError
+            or StopCondition.ContractViolated);
     }
 
     // AB#725 Part B: re-run the contract's REAL test command once and promote a

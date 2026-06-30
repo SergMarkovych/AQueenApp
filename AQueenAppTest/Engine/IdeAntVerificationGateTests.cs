@@ -7,6 +7,7 @@ using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Runtime;
 using AQueen.Tests.Mocks;
 using AQueen.Types;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
@@ -149,10 +150,52 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(result.Escalated);
         }
 
+        // Control-plane denial must NOT be overridden by a ground-truth pass. The
+        // source on disk is ALREADY fixed (so the real test exits 0), but the loop
+        // ends StopCondition.ContractViolated because an approval-gated edit was
+        // DENIED (fail-closed, IdeAnt.cs:804). Under the old broad terminal-reverify
+        // eligibility this would re-run the passing test and promote to Success —
+        // silently overriding the human/policy denial (false completion). The fix
+        // excludes ContractViolated from eligibility, so the run stays the denial
+        // failure even though the working dir passes.
+        [TestMethod]
+        public async Task RunAsync_ContractViolatedByApprovalDenial_WorkingDirPasses_DoesNotPromote()
+        {
+            // Disk already passes the real test; the denied edit is irrelevant to
+            // ground truth — the gate denies on action KIND, before dispatch.
+            await File.WriteAllTextAsync(_sourcePath, FixedSource).ConfigureAwait(false);
+            var contract = ProbeContract() with { VerificationRules = [], FailureConditions = [] };
+            var gate = new FakeApprovalGate(ApprovalDecision.Deny("approval_denied"));
+            var ant = BuildGatedAnt(
+                new FakeModelGateway(EditFixThenStop),
+                new ApprovalOptions { RequireApprovalForActionKinds = [ActionKind.EditFile] },
+                gate);
+
+            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(1, gate.CallCount, "The gated edit must have reached the approval gate.");
+            Assert.AreNotEqual(OutcomeResult.Success, result.Result,
+                "A run halted by an approval-gate denial must NOT be promoted to Success, even though the working dir passes the real test.");
+            Assert.IsNotNull(result.FailureHandling, "An un-promoted denial keeps its FailureHandling.");
+            Assert.AreEqual(StopCondition.ContractViolated, result.FailureHandling!.StopCondition,
+                "The run must remain the control-plane ContractViolated failure, not a promoted Success.");
+            Assert.IsFalse(result.Escalated);
+        }
+
         private IdeAnt BuildAnt(IModelGateway gateway)
         {
             var runStore = new RunStore(_runsRoot);
-            var dispatcher = new ActionDispatcher(
+            return new IdeAnt(gateway, BuildDispatcher(), runStore);
+        }
+
+        private IdeAnt BuildGatedAnt(IModelGateway gateway, ApprovalOptions approvalOptions, IApprovalGate gate)
+        {
+            var runStore = new RunStore(_runsRoot);
+            return new IdeAnt(gateway, BuildDispatcher(), runStore, TimeProvider.System, gate, approvalOptions);
+        }
+
+        private static ActionDispatcher BuildDispatcher()
+            => new(
             [
                 new ListFilesHandler(),
                 new ReadFileHandler(),
@@ -160,8 +203,6 @@ namespace AQueen.Tests.Engine
                 new ReplaceInFileHandler(),
                 new RunTestsHandler(),
             ]);
-            return new IdeAnt(gateway, dispatcher, runStore);
-        }
 
         // A contract whose only success criterion is an exit-0 check on a probe the
         // FIXED source makes pass. The probe is the ground-truth test command.
@@ -281,6 +322,19 @@ namespace AQueen.Tests.Engine
                     _tampered = true;
                 }
                 return Task.FromResult(TextResponse("Done."));
+            }
+        }
+
+        // Deterministic approval gate double — returns a scripted decision, counts
+        // calls. Mirrors the double the approval/escalation tests use.
+        private sealed class FakeApprovalGate(ApprovalDecision decision) : IApprovalGate
+        {
+            public int CallCount { get; private set; }
+
+            public Task<ApprovalDecision> RequestAsync(AgentAction action, ExecutionContract contract, CancellationToken ct)
+            {
+                CallCount++;
+                return Task.FromResult(decision);
             }
         }
     }
