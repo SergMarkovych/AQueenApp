@@ -3,6 +3,7 @@ using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.BackgroundTasks
@@ -17,7 +18,7 @@ namespace AQueen.Tests.BackgroundTasks
         [TestMethod]
         public async Task DispatchAsync_UnsupportedMode_ThrowsNotSupportedBeforeResolving()
         {
-            var dispatcher = new RunModeDispatcher();
+            var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
             using var provider = new ServiceCollection().BuildServiceProvider();
             const RunMode naked = (RunMode)999;
 

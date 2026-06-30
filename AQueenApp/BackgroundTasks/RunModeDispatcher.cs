@@ -1,21 +1,27 @@
+using System.Text.Json;
 using AQueen.App.Engine.Baseline;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Persistence;
 using AQueen.Types;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
+using AQueen.Types.Serialization;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace AQueen.App.BackgroundTasks
 {
     // AB#555: routes a run to its orchestrator. Governed -> the full Queen
-    // pipeline (unchanged). APrime -> the AB#554 ungoverned BaselineRunner.
-    // Both are resolved from the supplied per-run scope. An unrecognized mode
-    // (e.g. a future naked value, AB#527) fails loud BEFORE any execution rather
-    // than silently behaving as Governed.
-    public sealed class RunModeDispatcher : IRunModeDispatcher
+    // pipeline. APrime -> the AB#554 ungoverned BaselineRunner. Both are resolved
+    // from the supplied per-run scope. An unrecognized mode (e.g. a future naked
+    // value, AB#527) fails loud BEFORE any execution rather than silently behaving
+    // as Governed.
+    //
+    // AB#720: a Governed run records a post-verify MemoryEvent off its Outcome.
+    public sealed class RunModeDispatcher(ILogger<RunModeDispatcher> logger) : IRunModeDispatcher
     {
-        public Task<Outcome> DispatchAsync(
+        public async Task<Outcome> DispatchAsync(
             RunMode mode,
             Ulid runId,
             string goal,
@@ -26,15 +32,67 @@ namespace AQueen.App.BackgroundTasks
         {
             ArgumentNullException.ThrowIfNull(scope);
 
-            return mode switch
+            switch (mode)
             {
-                RunMode.Governed => scope.GetRequiredService<Queen>()
-                    .RunAsync(runId, goal, workingDir, domain, ct),
-                RunMode.APrime => scope.GetRequiredService<BaselineRunner>()
-                    .RunAsync(runId, goal, workingDir, ct),
-                _ => throw new NotSupportedException(
-                    $"RunMode '{mode}' has no orchestrator (the naked path A is AB#527; an out-of-range value indicates data corruption)."),
-            };
+                case RunMode.Governed:
+                {
+                    var outcome = await scope.GetRequiredService<Queen>()
+                        .RunAsync(runId, goal, workingDir, domain, ct).ConfigureAwait(false);
+
+                    // WHY governed-only: A-prime is the baseline boundary and must not
+                    // write learned memory (its results must stay uncontaminated by the
+                    // governed path's accumulated knowledge).
+                    await RecordMemoryAsync(scope.GetRequiredService<IMemoryWriter>(), runId, outcome, ct)
+                        .ConfigureAwait(false);
+                    return outcome;
+                }
+
+                case RunMode.APrime:
+                    return await scope.GetRequiredService<BaselineRunner>()
+                        .RunAsync(runId, goal, workingDir, ct).ConfigureAwait(false);
+
+                default:
+                    throw new NotSupportedException(
+                        $"RunMode '{mode}' has no orchestrator (the naked path A is AB#527; an out-of-range value indicates data corruption).");
+            }
+        }
+
+        internal async Task RecordMemoryAsync(
+            IMemoryWriter writer,
+            Ulid runId,
+            Outcome outcome,
+            CancellationToken ct)
+        {
+            ArgumentNullException.ThrowIfNull(writer);
+            ArgumentNullException.ThrowIfNull(outcome);
+
+            var kind = outcome.Result == OutcomeResult.Success
+                ? MemoryEventKind.Decision
+                : MemoryEventKind.Failure;
+
+            var content = JsonSerializer.SerializeToElement(
+                new
+                {
+                    result = outcome.Result.ToString(),
+                    criticVerdict = outcome.CriticVerdict.ToString(),
+                    totalSteps = outcome.TotalSteps,
+                },
+                AQueenJson.Options);
+
+            var result = await writer.RecordAsync(
+                runId,
+                kind,
+                outcome.TaskId.ToString(),
+                "post-verify governed outcome",
+                content,
+                ct).ConfigureAwait(false);
+
+            if (result.ConflictsWith.Count > 0)
+            {
+                logger.LogWarning(
+                    "Governed run {RunId} recorded a decision for task {TaskId} that conflicts with {Count} prior memory event(s): {Prior}",
+                    runId, outcome.TaskId, result.ConflictsWith.Count, string.Join(",", result.ConflictsWith));
+            }
         }
     }
 }
