@@ -79,19 +79,30 @@ namespace AQueen.App.BackgroundTasks
                 },
                 AQueenJson.Options);
 
-            var result = await writer.RecordAsync(
-                runId,
-                kind,
-                outcome.TaskId.ToString(),
-                "post-verify governed outcome",
-                content,
-                ct).ConfigureAwait(false);
-
-            if (result.ConflictsWith.Count > 0)
+            // Best-effort: the run's outcome is already durably written by Queen, so a
+            // memory-write failure must NOT fail an otherwise-complete run — log and move on.
+            try
             {
-                logger.LogWarning(
-                    "Governed run {RunId} recorded a decision for task {TaskId} that conflicts with {Count} prior memory event(s): {Prior}",
-                    runId, outcome.TaskId, result.ConflictsWith.Count, string.Join(",", result.ConflictsWith));
+                var result = await writer.RecordAsync(
+                    runId,
+                    kind,
+                    outcome.TaskId.ToString(),
+                    "post-verify governed outcome",
+                    content,
+                    ct).ConfigureAwait(false);
+
+                if (result.ConflictsWith.Count > 0)
+                {
+                    logger.LogWarning(
+                        "Governed run {RunId} recorded a decision for task {TaskId} that conflicts with {Count} prior memory event(s): {Prior}",
+                        runId, outcome.TaskId, result.ConflictsWith.Count, string.Join(",", result.ConflictsWith));
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogError(ex,
+                    "Post-verify memory write failed for run {RunId} (task {TaskId}); the run outcome is unaffected.",
+                    runId, outcome.TaskId);
             }
         }
     }

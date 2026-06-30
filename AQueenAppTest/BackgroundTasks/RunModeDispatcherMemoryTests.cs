@@ -154,6 +154,22 @@ namespace AQueen.Tests.BackgroundTasks
             }
         }
 
+        [TestMethod]
+        public async Task RecordMemory_WriterThrows_DoesNotPropagate_RunUnaffected()
+        {
+            // A memory-write failure must not fail an otherwise-complete run (the outcome
+            // is already durably written). RecordMemoryAsync must swallow + log, not throw.
+            var logger = new CapturingLogger();
+            var dispatcher = new RunModeDispatcher(logger);
+
+            // Should complete without throwing despite the writer faulting.
+            await dispatcher.RecordMemoryAsync(
+                new ThrowingMemoryWriter(), Ulid.New(), SuccessOutcome(Ulid.New(), totalSteps: 1),
+                CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(1, logger.Errors.Count, "the swallowed failure must be logged as an error");
+        }
+
         private static Outcome SuccessOutcome(Ulid taskId, int totalSteps) => new(
             RunId: Ulid.New(),
             ContractId: Ulid.New(),
@@ -219,6 +235,7 @@ namespace AQueen.Tests.BackgroundTasks
         private sealed class CapturingLogger : ILogger<RunModeDispatcher>
         {
             public List<string> Warnings { get; } = [];
+            public List<string> Errors { get; } = [];
 
             public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -232,7 +249,19 @@ namespace AQueen.Tests.BackgroundTasks
                 {
                     Warnings.Add(formatter(state, exception));
                 }
+                else if (logLevel == LogLevel.Error)
+                {
+                    Errors.Add(formatter(state, exception));
+                }
             }
+        }
+
+        private sealed class ThrowingMemoryWriter : IMemoryWriter
+        {
+            public Task<MemoryWriteResult> RecordAsync(
+                Ulid sourceRunId, MemoryEventKind kind, string subject, string reason,
+                System.Text.Json.JsonElement content, CancellationToken ct)
+                => throw new IOException("simulated memory store failure");
         }
     }
 }
