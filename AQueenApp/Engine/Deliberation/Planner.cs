@@ -203,6 +203,16 @@ public sealed class Planner
                     "post-edit-tests",
                     ActionKind.EditFile,
                     new ExitCodeCheck("dotnet test", 0)),
+                // AB#725 Part C: replace_in_file is the PREFERRED targeted-fix tool
+                // (see IdeAnt system prompt). Without a matching rule the post-action
+                // verify never fires after it, so a correct fix via replace_in_file
+                // leaves the loop's lastTestExitCode stale-failing and the run never
+                // converges. Mirror the edit_file rule so the test re-run + exit-code
+                // refresh happen after replace_in_file too.
+                new VerificationRule(
+                    "post-replace-tests",
+                    ActionKind.ReplaceInFile,
+                    new ExitCodeCheck("dotnet test", 0)),
             ],
             AllowedActions: allowedActions,
             ForbiddenActions: forbiddenActions,
