@@ -39,9 +39,13 @@ public sealed class MemoryWriter : IMemoryWriter
         JsonElement content,
         CancellationToken ct)
     {
-        ArgumentException.ThrowIfNullOrEmpty(subject);
+        ArgumentException.ThrowIfNullOrWhiteSpace(subject);
         ArgumentNullException.ThrowIfNull(reason);
 
+        // Normalize the conflict key: trailing/leading whitespace is never a
+        // meaningful distinction, and an un-normalized subject would let a genuinely
+        // conflicting write ("x" vs "x ") escape detection — the dangerous direction.
+        subject = subject.Trim();
         var incoming = Canonical(content);
 
         await _writeGate.WaitAsync(ct).ConfigureAwait(false);
@@ -51,7 +55,7 @@ public sealed class MemoryWriter : IMemoryWriter
 
             var conflicting = prior
                 .Where(e => e.Kind == kind
-                    && string.Equals(e.Subject, subject, StringComparison.Ordinal)
+                    && string.Equals(e.Subject.Trim(), subject, StringComparison.Ordinal)
                     && !string.Equals(Canonical(e.Content), incoming, StringComparison.Ordinal))
                 .Select(e => e.EventId)
                 .ToList();

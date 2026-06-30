@@ -152,6 +152,24 @@ public class MemoryWriterTests
     }
 
     [TestMethod]
+    public async Task SubjectWhitespaceOnlyDifference_StillConflicts()
+    {
+        // Arrange — subjects differing only by trailing whitespace are the SAME key;
+        // a different-Content write under it must still surface the conflict (the
+        // dangerous false-negative direction).
+        var writer = NewWriter();
+        await writer.RecordAsync(Ulid.New(), MemoryEventKind.Decision, "x", "first",
+            Content("{\"newText\":\"x + y\"}"), CancellationToken.None);
+
+        // Act — same key with a trailing space, different content.
+        var result = await writer.RecordAsync(Ulid.New(), MemoryEventKind.Decision, "x ", "second",
+            Content("{\"newText\":\"x - y\"}"), CancellationToken.None);
+
+        // Assert
+        Assert.IsTrue(result.ConflictsWith.Count > 0, "whitespace-only subject difference must not hide a conflict");
+    }
+
+    [TestMethod]
     public async Task DifferentSubject_NoConflict()
     {
         // Arrange
