@@ -78,7 +78,7 @@ namespace AQueen.Tests.BackgroundTasks
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 index,
                 new RunCancellationRegistry(),
-                new RunModeDispatcher(),
+                new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance),
                 NullLogger<RunExecutionService>.Instance,
                 gate);
         }
