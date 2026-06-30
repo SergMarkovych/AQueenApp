@@ -148,14 +148,33 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
+            // AB#728: the channel the message arrived on IS the project. Resolve its
+            // working dir from the channel->project map (fallback DefaultWorkingDir for
+            // an unmapped/empty channel) and start the run there.
+            var channelId = message.ChannelId;
+            var workingDir = _options.ResolveWorkingDir(channelId);
+
+            // AB#728: make a channel-key MISS observable. A project map is configured but
+            // this inbound channel key isn't in it, so the run lands in DefaultWorkingDir
+            // — usually an operator misconfig (AQueen's ProjectChannels keys must equal
+            // Comms' channel keys). Surface it instead of silently running in the wrong
+            // repo. A blank channel / unconfigured map is normal single-channel mode and
+            // does not warn.
+            if (_options.IsUnmappedChannelMiss(channelId))
+            {
+                logger.LogWarning(
+                    "Inbound channel '{ChannelId}' not in ProjectChannels; running in DefaultWorkingDir {WorkingDir}.",
+                    channelId, workingDir);
+            }
+
             var runStarter = services.GetRequiredService<IInboxRunStarter>();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var aqueenRunId = await runStarter.StartAsync(message.Text, cts.Token).ConfigureAwait(false);
+            var aqueenRunId = await runStarter.StartAsync(message.Text, workingDir, cts.Token).ConfigureAwait(false);
 
             if (aqueenRunId is null)
             {
                 cts.Dispose();
-                await NotifyOwnerAsync(services, $"Could not start a run for: {Truncate(message.Text)}", Severity.Warning, ct)
+                await NotifyOwnerAsync(services, $"Could not start a run for: {Truncate(message.Text)}", Severity.Warning, channelId, ct)
                     .ConfigureAwait(false);
                 return;
             }
@@ -164,8 +183,14 @@ namespace AQueen.App.BackgroundTasks
             // Key by the owner's correlation id so later Control/Answer messages
             // for the same conversation find this run.
             _runs[message.RunId] = handle;
-            logger.LogInformation("Started AQueen run {AQueenRunId} for inbox run key {RunKey}.",
-                aqueenRunId, message.RunId);
+
+            // AB#729: bind this run to its channel so every later OUTBOUND call (status,
+            // completion, topic close, question, approval) routes back to the channel the
+            // owner spoke on — not a single global ChannelId. Keyed by the AQueen run id,
+            // the same key the topic map / awaiter / notifier use.
+            services.GetRequiredService<IRunChannelMap>().Set(aqueenRunId, channelId);
+            logger.LogInformation("Started AQueen run {AQueenRunId} for inbox run key {RunKey} on channel '{ChannelId}' (dir {WorkingDir}).",
+                aqueenRunId, message.RunId, channelId, workingDir);
 
             // AB#453: create a per-run Telegram forum topic so a concurrent /answer can
             // be routed to THIS run by its thread id (TryResolveSingle can't when 2+
@@ -173,7 +198,7 @@ namespace AQueen.App.BackgroundTasks
             // _pending uses (IdeAnt parks on contract.RunId.ToString()) so the inbound
             // thread->run->awaiter chain lines up. Best-effort: a topic-create failure
             // logs and continues — the run still works via the single-awaiter fallback.
-            await CreateRunTopicAsync(services, aqueenRunId, message.Text, ct).ConfigureAwait(false);
+            await CreateRunTopicAsync(services, aqueenRunId, message.Text, channelId, ct).ConfigureAwait(false);
 
             // AB#455: register the run for owner-feedback so RunExecutionService
             // reports its terminal outcome back, and ACK now so a goal that never
@@ -182,20 +207,22 @@ namespace AQueen.App.BackgroundTasks
             await NotifyOwnerAsync(
                     services,
                     $"Started run {ShortId(aqueenRunId)} on: {TruncateGoal(message.Text)}",
-                    Severity.Info, ct)
+                    Severity.Info, channelId, ct)
                 .ConfigureAwait(false);
         }
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A topic-create failure must not break the run: it degrades to "
                 + "the single-awaiter fallback. The failure is logged and the run continues.")]
-        private async Task CreateRunTopicAsync(IServiceProvider services, string aqueenRunId, string goal, CancellationToken ct)
+        private async Task CreateRunTopicAsync(IServiceProvider services, string aqueenRunId, string goal, string channelId, CancellationToken ct)
         {
             try
             {
                 var comms = services.GetRequiredService<ICommsClient>();
                 var topicMap = services.GetRequiredService<IRunTopicMap>();
-                var result = await comms.CreateTopicAsync(aqueenRunId, TopicName(aqueenRunId, goal), ct).ConfigureAwait(false);
+                // AB#728: create the topic in the run's own channel (null/empty => the
+                // Comms default channel, i.e. unchanged single-channel behavior).
+                var result = await comms.CreateTopicAsync(aqueenRunId, TopicName(aqueenRunId, goal), channelId, ct).ConfigureAwait(false);
 
                 if (result.IsSuccess)
                 {
@@ -224,26 +251,29 @@ namespace AQueen.App.BackgroundTasks
         {
             var command = (message.Text ?? string.Empty).Trim().ToLowerInvariant();
 
+            // AB#729: reply on the channel the control arrived on, not a global ChannelId.
+            var channelId = message.ChannelId;
+
             switch (command)
             {
                 case "stop":
                 case "pause":
-                    await StopRunAsync(services, message.RunId, command, ct).ConfigureAwait(false);
+                    await StopRunAsync(services, message.RunId, command, channelId, ct).ConfigureAwait(false);
                     break;
                 case "status":
                 case "resume":
-                    await ReportStatusAsync(services, message.RunId, ct).ConfigureAwait(false);
+                    await ReportStatusAsync(services, message.RunId, channelId, ct).ConfigureAwait(false);
                     break;
                 default:
                     logger.LogWarning("Unknown control command '{Command}' for run {RunId}; ignoring.",
                         command, message.RunId);
-                    await NotifyOwnerAsync(services, $"Unknown command '{command}'. Try: stop, status.", Severity.Info, ct)
+                    await NotifyOwnerAsync(services, $"Unknown command '{command}'. Try: stop, status.", Severity.Info, channelId, ct)
                         .ConfigureAwait(false);
                     break;
             }
         }
 
-        private async Task StopRunAsync(IServiceProvider services, string runKey, string command, CancellationToken ct)
+        private async Task StopRunAsync(IServiceProvider services, string runKey, string command, string channelId, CancellationToken ct)
         {
             if (_runs.TryRemove(runKey, out var handle))
             {
@@ -256,20 +286,20 @@ namespace AQueen.App.BackgroundTasks
                 handle.Cancellation.Dispose();
                 logger.LogInformation("Control '{Command}' cancelled run {AQueenRunId} (key {RunKey}).",
                     command, handle.AQueenRunId, runKey);
-                await NotifyOwnerAsync(services, $"Run {handle.AQueenRunId} stopped.", Severity.Info, ct).ConfigureAwait(false);
+                await NotifyOwnerAsync(services, $"Run {handle.AQueenRunId} stopped.", Severity.Info, channelId, ct).ConfigureAwait(false);
             }
             else
             {
                 logger.LogWarning("Control '{Command}' for unknown run key {RunKey}; nothing to stop.", command, runKey);
-                await NotifyOwnerAsync(services, "No active run to stop.", Severity.Info, ct).ConfigureAwait(false);
+                await NotifyOwnerAsync(services, "No active run to stop.", Severity.Info, channelId, ct).ConfigureAwait(false);
             }
         }
 
-        private async Task ReportStatusAsync(IServiceProvider services, string runKey, CancellationToken ct)
+        private async Task ReportStatusAsync(IServiceProvider services, string runKey, string channelId, CancellationToken ct)
         {
             if (!_runs.TryGetValue(runKey, out var handle))
             {
-                await NotifyOwnerAsync(services, "No active run for that conversation.", Severity.Info, ct).ConfigureAwait(false);
+                await NotifyOwnerAsync(services, "No active run for that conversation.", Severity.Info, channelId, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -279,7 +309,7 @@ namespace AQueen.App.BackgroundTasks
             var goal = lookup.IsSuccess && !string.IsNullOrWhiteSpace(lookup.Value.Goal)
                 ? $" on: {TruncateGoal(lookup.Value.Goal)}"
                 : string.Empty;
-            await NotifyOwnerAsync(services, $"Run {handle.AQueenRunId}: {status}{goal}.", Severity.Info, ct)
+            await NotifyOwnerAsync(services, $"Run {handle.AQueenRunId}: {status}{goal}.", Severity.Info, channelId, ct)
                 .ConfigureAwait(false);
         }
 
@@ -329,13 +359,17 @@ namespace AQueen.App.BackgroundTasks
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A status reply that fails to reach the owner must not crash the loop.")]
-        private async Task NotifyOwnerAsync(IServiceProvider services, string text, Severity severity, CancellationToken ct)
+        private async Task NotifyOwnerAsync(IServiceProvider services, string text, Severity severity, string channelId, CancellationToken ct)
         {
             try
             {
                 var comms = services.GetRequiredService<ICommsClient>();
+                // AB#729: reply on the inbound message's channel; fall back to the
+                // configured single ChannelId when the message carried none (single-
+                // channel deployment), so existing behavior is unchanged.
+                var replyChannelId = string.IsNullOrEmpty(channelId) ? _options.ChannelId : channelId;
                 await comms.NotifyAsync(
-                    new NotifyMessage { Text = text, ChannelId = _options.ChannelId, Severity = severity },
+                    new NotifyMessage { Text = text, ChannelId = replyChannelId, Severity = severity },
                     ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)

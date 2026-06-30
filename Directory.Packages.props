@@ -44,6 +44,6 @@
   </ItemGroup>
 
   <ItemGroup Label="Comms">
-    <PackageVersion Include="Comms" Version="1.0.141" />
+    <PackageVersion Include="Comms" Version="1.0.352" />
   </ItemGroup>
 </Project>

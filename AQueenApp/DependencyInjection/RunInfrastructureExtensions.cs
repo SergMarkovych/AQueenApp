@@ -43,6 +43,14 @@ public static partial class ServicesExtensions
         // singletons that must share one cross-run table.
         services.AddSingleton<IRunTopicMap, RunTopicMap>();
 
+        // Per-run channel correlation (AB#729). Singleton for the same reason as
+        // IRunTopicMap: the inbox consumer binds a run to its channel on goal start and
+        // the completion notifier / awaiter / approval gate read it — all hosted-service
+        // singletons that must share one cross-run table. Always-on so the outbound
+        // sites resolve a channel regardless of the inbox flag; an unmapped run (HTTP /
+        // single-channel) returns null and the sites fall back to their single ChannelId.
+        services.AddSingleton<IRunChannelMap, RunChannelMap>();
+
         // Owner-feedback seam for inbox-originated runs (AB#455). Singleton for the
         // same reason as IRunInputAwaiter: the inbox consumer registers owner runs on
         // start and RunExecutionService reports their completion — both hosted-service

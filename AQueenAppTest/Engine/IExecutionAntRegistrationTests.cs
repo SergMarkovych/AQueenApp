@@ -64,6 +64,12 @@ namespace AQueen.Tests.Engine
             // still validates.
             services.AddSingleton<IRunTopicMap, RunTopicMap>();
 
+            // AB#729: RunInputAwaiter and CommsApprovalGate now also depend on
+            // IRunChannelMap (per-run channel correlation for outbound routing). Register
+            // it here too — the same singleton AddRunInfrastructure adds — so this minimal
+            // engine-only graph still validates under ValidateOnBuild.
+            services.AddSingleton<IRunChannelMap, RunChannelMap>();
+
             // ValidateOnBuild walks every registration — this is the exact point
             // the ambiguous-constructor error throws if IExecutionAnt is reverted
             // to AddScoped<IExecutionAnt, IdeAnt>(). ValidateScopes mirrors the

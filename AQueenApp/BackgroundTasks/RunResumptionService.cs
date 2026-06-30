@@ -2,9 +2,11 @@ using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
+using AQueen.Types.Configurations;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.BackgroundTasks
 {
@@ -19,8 +21,12 @@ namespace AQueen.App.BackgroundTasks
         IRunIndex runIndex,
         RunStore runStore,
         RunQueue queue,
+        IRunChannelMap channelMap,
+        IOptions<InboxConsumerOptions> inboxOptions,
         ILogger<RunResumptionService> logger) : IHostedService
     {
+        private readonly InboxConsumerOptions _inboxOptions = inboxOptions.Value;
+
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "Startup resumption is best-effort: a scan failure must not "
                 + "prevent the host from starting and draining freshly submitted runs.")]
@@ -54,6 +60,14 @@ namespace AQueen.App.BackgroundTasks
                     continue;
                 }
 
+                // AB#729: RunChannelMap is in-memory and lost on restart, so a resumed
+                // run would otherwise fall back to the single configured channel — the
+                // human watching the project channel would never see its approval gate.
+                // Re-bind the run to its project channel by reverse-mapping the PERSISTED
+                // WorkingDir (the inverse of ResolveWorkingDir). No/ambiguous match =>
+                // skip (Set ignores null), keeping the current single-channel fallback.
+                RebindChannel(record);
+
                 await queue.EnqueueAsync(record.RunId, ct).ConfigureAwait(false);
                 resumed++;
                 logger.LogInformation(
@@ -65,6 +79,25 @@ namespace AQueen.App.BackgroundTasks
             {
                 logger.LogInformation("Startup resumption re-enqueued {Count} interrupted run(s).", resumed);
             }
+        }
+
+        // AB#729: re-bind a resumed run to its project channel by reverse-mapping its
+        // persisted WorkingDir through ProjectChannels. Best-effort and quiet on a miss:
+        // a run started in DefaultWorkingDir (or one whose dir maps to no/ambiguous
+        // channel) has no project channel to restore and correctly keeps the single-
+        // channel fallback.
+        private void RebindChannel(RunRecord record)
+        {
+            var channelId = _inboxOptions.ResolveChannelForWorkingDir(record.WorkingDir);
+            if (string.IsNullOrEmpty(channelId))
+            {
+                return;
+            }
+
+            channelMap.Set(record.RunId, channelId);
+            logger.LogInformation(
+                "Re-bound resumed run {RunId} to channel '{ChannelId}' from working dir {WorkingDir}.",
+                record.RunId, channelId, record.WorkingDir);
         }
 
         // A run is resumable only when the index says it was mid-flight AND the

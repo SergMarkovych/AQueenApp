@@ -8,10 +8,13 @@ namespace AQueen.App.BackgroundTasks
     // directory (a Goal message carries only text).
     public interface IInboxRunStarter
     {
-        // Starts an observe-decide-act run for the goal. Returns the AQueen run id
-        // on success, or null if the run could not be started (e.g. the configured
-        // working directory is missing). Every started run stays inside the
-        // ExecutionContract — bounded, approval-gated, no shell.
-        Task<string> StartAsync(string goal, CancellationToken ct);
+        // Starts an observe-decide-act run for the goal in `workingDir`. Returns the
+        // AQueen run id on success, or null if the run could not be started (e.g. the
+        // working directory is missing). AB#728: the caller resolves workingDir from
+        // the message's channel (channel->project map) so the run lands in that
+        // project; a null/blank workingDir means "use the configured DefaultWorkingDir".
+        // Every started run stays inside the ExecutionContract — bounded,
+        // approval-gated, no shell.
+        Task<string> StartAsync(string goal, string workingDir, CancellationToken ct);
     }
 }

@@ -116,7 +116,33 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsNull(topicMap.GetRunId(5150), "Reverse mapping must be cleared.");
         }
 
-        private static OwnerRunCompletionNotifier Build(ICommsClient comms, IRunTopicMap topicMap = null)
+        // AB#729: a run bound to a channel reports its completion AND closes its topic on
+        // that channel — not the configured fallback. An unmapped run still uses the
+        // fallback (covered by the other tests above, which use a default channel map).
+        [TestMethod]
+        public async Task RegisteredRun_BoundToChannel_NotifiesAndClosesOnThatChannel()
+        {
+            // Retrieve — a run with a topic AND a channel binding.
+            var comms = new FakeCommsClient();
+            var topicMap = new RunTopicMap();
+            topicMap.Set("01ABCDEF2222GGGG", 9001);
+            var channelMap = new RunChannelMap();
+            channelMap.Set("01ABCDEF2222GGGG", "comms");
+            var notifier = Build(comms, topicMap, channelMap);
+            notifier.Register("01ABCDEF2222GGGG", "do work");
+
+            // Capture
+            await notifier.NotifyCompletedAsync("01ABCDEF2222GGGG", "Succeeded", null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert — result + topic-close both routed to the run's channel, and the
+            // channel binding is dropped at the terminal seam.
+            Assert.AreEqual("comms", comms.Notifications[0].ChannelId, "Result must route to the run's channel.");
+            CollectionAssert.AreEqual(new[] { "comms" }, comms.ClosedChannelIds);
+            Assert.IsNull(channelMap.Get("01ABCDEF2222GGGG"), "The channel binding must be cleared at completion.");
+        }
+
+        private static OwnerRunCompletionNotifier Build(ICommsClient comms, IRunTopicMap topicMap = null, IRunChannelMap channelMap = null)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
@@ -125,6 +151,7 @@ namespace AQueen.Tests.BackgroundTasks
             return new OwnerRunCompletionNotifier(
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 topicMap ?? new RunTopicMap(),
+                channelMap ?? new RunChannelMap(),
                 Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
                 NullLogger<OwnerRunCompletionNotifier>.Instance);
         }
@@ -137,7 +164,12 @@ namespace AQueen.Tests.BackgroundTasks
 
             public List<int> ClosedThreadIds { get; } = [];
 
+            public List<string> ClosedChannelIds { get; } = [];
+
             public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
+                => throw new NotSupportedException("The completion notifier never polls.");
+
+            public Task<InboxPollResult> PollInboxAsync(string after, string channelId, CancellationToken ct)
                 => throw new NotSupportedException("The completion notifier never polls.");
 
             public Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
@@ -152,9 +184,18 @@ namespace AQueen.Tests.BackgroundTasks
             public Task<Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
                 => throw new NotSupportedException("The completion notifier never creates topics.");
 
+            public Task<Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
+                => throw new NotSupportedException("The completion notifier never creates topics.");
+
             public Task<Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => CloseTopicAsync(messageThreadId, null, ct);
+
+            // AB#728: the notifier closes the topic in the run's channel; capture it so a
+            // routing test can assert the close landed in the right channel.
+            public Task<Result> CloseTopicAsync(int messageThreadId, string channelId, CancellationToken ct)
             {
                 ClosedThreadIds.Add(messageThreadId);
+                ClosedChannelIds.Add(channelId);
                 return Task.FromResult(Result.Ok());
             }
         }

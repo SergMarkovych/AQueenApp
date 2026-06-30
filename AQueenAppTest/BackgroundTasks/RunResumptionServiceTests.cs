@@ -3,9 +3,11 @@ using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
 using AQueen.Types;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.BackgroundTasks
@@ -137,13 +139,68 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(runId, second[0]);
         }
 
-        private RunResumptionService Build(RunQueue queue)
-            => new(_index, _store, queue, NullLogger<RunResumptionService>.Instance);
+        // AB#729: a resumed run is re-bound to its project channel by reverse-mapping
+        // its persisted WorkingDir through ProjectChannels, so its outbound (approval /
+        // notify) keeps going to the project channel after a host restart instead of
+        // falling back to the single configured channel.
+        [TestMethod]
+        public async Task Resume_RebindsChannelFromWorkingDir()
+        {
+            // Retrieve — a mid-flight run persisted with WorkingDir D:\Git\Comms.
+            var runId = await Seed(RunStatus.Running, null, journal: true, outcome: false, workingDir: @"D:\Git\Comms")
+                .ConfigureAwait(false);
+            var channelMap = new RunChannelMap();
+            var options = new InboxConsumerOptions
+            {
+                ProjectChannels = new(StringComparer.Ordinal)
+                {
+                    ["comms"] = @"D:\Git\Comms",
+                    ["aqueen"] = @"D:\Git\AQueenApp",
+                },
+            };
 
-        private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome)
+            // Capture
+            await Build(new RunQueue(), channelMap, options).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — the resumed run is bound back to its project channel.
+            Assert.AreEqual("comms", channelMap.Get(runId), "A resumed run must re-bind to its project channel.");
+        }
+
+        // AB#729: a run whose WorkingDir matches no ProjectChannels entry (started in
+        // DefaultWorkingDir) has no project channel to restore — it stays unbound and
+        // correctly falls back to the configured single channel.
+        [TestMethod]
+        public async Task Resume_UnmappedWorkingDir_LeavesChannelUnbound()
+        {
+            // Retrieve — a run whose dir is not in the map.
+            var runId = await Seed(RunStatus.Running, null, journal: true, outcome: false, workingDir: @"D:\Git\Other")
+                .ConfigureAwait(false);
+            var channelMap = new RunChannelMap();
+            var options = new InboxConsumerOptions
+            {
+                ProjectChannels = new(StringComparer.Ordinal) { ["comms"] = @"D:\Git\Comms" },
+            };
+
+            // Capture
+            await Build(new RunQueue(), channelMap, options).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — no binding restored.
+            Assert.IsNull(channelMap.Get(runId), "An unmapped working dir must leave the run unbound.");
+        }
+
+        private RunResumptionService Build(RunQueue queue, IRunChannelMap channelMap = null, InboxConsumerOptions options = null)
+            => new(
+                _index,
+                _store,
+                queue,
+                channelMap ?? new RunChannelMap(),
+                Options.Create(options ?? new InboxConsumerOptions()),
+                NullLogger<RunResumptionService>.Instance);
+
+        private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd")
         {
             var runId = Ulid.New();
-            _index.Add(runId.Value, status, error);
+            _index.Add(runId.Value, status, error, workingDir);
             var dir = _store.RunDirectory(runId);
             Directory.CreateDirectory(dir);
             if (journal)
@@ -186,12 +243,12 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly List<RunRecord> _records = [];
 
-            public void Add(string runId, RunStatus status, string error)
+            public void Add(string runId, RunStatus status, string error, string workingDir = "wd")
                 => _records.Add(new RunRecord
                 {
                     RunId = runId,
                     Goal = "goal",
-                    WorkingDir = "wd",
+                    WorkingDir = workingDir,
                     CreatedAt = DateTimeOffset.UtcNow,
                     Status = status,
                     Error = error,

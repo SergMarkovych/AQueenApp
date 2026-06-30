@@ -23,6 +23,7 @@ namespace AQueen.App.BackgroundTasks
         IServiceScopeFactory scopeFactory,
         TimeProvider timeProvider,
         IRunTopicMap topicMap,
+        IRunChannelMap channelMap,
         IOptions<InboxConsumerOptions> options,
         ILogger<RunInputAwaiter> logger) : IRunInputAwaiter
     {
@@ -153,6 +154,13 @@ namespace AQueen.App.BackgroundTasks
             // the owner's reply comes back carrying that thread id and tier-1 routing can
             // pin it to this run. Null (no topic) routes to the group root — harmless.
             var threadId = topicMap.GetThreadId(runId);
+            // AB#729: ask on the run's own channel (the channel its goal arrived on),
+            // falling back to the configured single ChannelId for an unmapped run.
+            var channelId = channelMap.Get(runId);
+            if (string.IsNullOrEmpty(channelId))
+            {
+                channelId = _options.ChannelId;
+            }
 
             try
             {
@@ -160,7 +168,7 @@ namespace AQueen.App.BackgroundTasks
                     new NotifyMessage
                     {
                         Text = question,
-                        ChannelId = _options.ChannelId,
+                        ChannelId = channelId,
                         Severity = Severity.Info,
                         MessageThreadId = threadId,
                     },

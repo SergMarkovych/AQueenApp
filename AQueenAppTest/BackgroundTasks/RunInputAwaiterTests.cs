@@ -163,6 +163,45 @@ namespace AQueen.Tests.BackgroundTasks
                 "The question must be threaded into the run's forum topic.");
         }
 
+        // AB#729: when the run is bound to a channel, its question goes out on THAT
+        // channel; an unbound run falls back to the configured single ChannelId.
+        [TestMethod]
+        public async Task AwaitAnswerAsync_BoundChannel_AsksOnThatChannel()
+        {
+            // Retrieve — a run bound to channel "comms".
+            var comms = new FakeCommsClient();
+            var channelMap = new RunChannelMap();
+            channelMap.Set("run-chan", "comms");
+            var awaiter = Build(comms, topicMap: null, channelMap: channelMap);
+
+            // Capture
+            var awaiting = awaiter.AwaitAnswerAsync("run-chan", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            await WaitUntilAsync(() => comms.Notifications.Count == 1).ConfigureAwait(false);
+            awaiter.TryResolve("run-chan", "staging");
+            await awaiting.ConfigureAwait(false);
+
+            // Assert — the question routed to the run's channel, not the "owner" fallback.
+            Assert.AreEqual("comms", comms.Notifications[0].ChannelId);
+        }
+
+        // AB#729: an unbound run falls back to the configured single ChannelId.
+        [TestMethod]
+        public async Task AwaitAnswerAsync_UnboundChannel_AsksOnConfiguredChannel()
+        {
+            // Retrieve — no channel binding for this run.
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+
+            // Capture
+            var awaiting = awaiter.AwaitAnswerAsync("run-unbound", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            await WaitUntilAsync(() => comms.Notifications.Count == 1).ConfigureAwait(false);
+            awaiter.TryResolve("run-unbound", "staging");
+            await awaiting.ConfigureAwait(false);
+
+            // Assert — falls back to the configured "owner" channel.
+            Assert.AreEqual("owner", comms.Notifications[0].ChannelId);
+        }
+
         // AB#453: a run with no topic threads to null (the group root) — harmless.
         [TestMethod]
         public async Task AwaitAnswerAsync_NoTopic_SendsWithNullThreadId()
@@ -232,16 +271,25 @@ namespace AQueen.Tests.BackgroundTasks
             public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
                 => throw new NotSupportedException();
 
+            public Task<InboxPollResult> PollInboxAsync(string after, string channelId, CancellationToken ct)
+                => throw new NotSupportedException();
+
             public Task<Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
                 => throw new NotSupportedException();
 
+            public Task<Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
+                => throw new NotSupportedException();
+
             public Task<Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => throw new NotSupportedException();
+
+            public Task<Result> CloseTopicAsync(int messageThreadId, string channelId, CancellationToken ct)
                 => throw new NotSupportedException();
         }
 
         // Real ServiceScopeFactory so the awaiter's per-send scope-resolve of the
         // scoped ICommsClient is exercised, not bypassed.
-        private static IRunInputAwaiter Build(ICommsClient comms, IRunTopicMap topicMap = null)
+        private static IRunInputAwaiter Build(ICommsClient comms, IRunTopicMap topicMap = null, IRunChannelMap channelMap = null)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
@@ -251,6 +299,7 @@ namespace AQueen.Tests.BackgroundTasks
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 TimeProvider.System,
                 topicMap ?? new RunTopicMap(),
+                channelMap ?? new RunChannelMap(),
                 Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
                 NullLogger<RunInputAwaiter>.Instance);
         }
@@ -286,10 +335,19 @@ namespace AQueen.Tests.BackgroundTasks
             public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
                 => throw new NotSupportedException("The awaiter never polls the inbox.");
 
+            public Task<InboxPollResult> PollInboxAsync(string after, string channelId, CancellationToken ct)
+                => throw new NotSupportedException("The awaiter never polls the inbox.");
+
             public Task<Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
                 => throw new NotSupportedException("The awaiter never creates topics.");
 
+            public Task<Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
+                => throw new NotSupportedException("The awaiter never creates topics.");
+
             public Task<Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
+                => throw new NotSupportedException("The awaiter never closes topics.");
+
+            public Task<Result> CloseTopicAsync(int messageThreadId, string channelId, CancellationToken ct)
                 => throw new NotSupportedException("The awaiter never closes topics.");
         }
     }
