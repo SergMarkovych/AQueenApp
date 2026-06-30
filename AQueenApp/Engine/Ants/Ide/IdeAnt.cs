@@ -260,12 +260,101 @@ public sealed class IdeAnt : IExecutionAnt
 
         var coreResult = await RunCoreAsync(contract, ct).ConfigureAwait(false);
 
+        if (coreResult.Result == OutcomeResult.Success)
+        {
+            return coreResult;
+        }
+
+        // AB#725 Part B: terminal ground-truth re-verification. The in-loop spine
+        // only refreshes lastTestExitCode in the post-mutation verify branch, so a
+        // run can end NON-success while the working dir actually passes the real
+        // test (a fix whose exit code went stale, or a stall/max-steps after the
+        // disk was already corrected). Before finalizing, re-run the SAME real test
+        // command ONCE and re-evaluate the success criteria against the JOURNALED
+        // run-start baseline; promote to Success only on a genuine ground-truth pass.
+        // Cheaper than escalation, so it runs first; a real pass short-circuits.
+        if (IsTerminalReverifyEligible(coreResult))
+        {
+            var reverified = await TryTerminalReverifyAsync(contract, coreResult, ct).ConfigureAwait(false);
+            if (reverified.Result == OutcomeResult.Success)
+            {
+                return reverified;
+            }
+        }
+
         if (!ShouldEscalate(coreResult))
         {
             return coreResult;
         }
 
         return await TryEscalateAsync(contract, coreResult, ct).ConfigureAwait(false);
+    }
+
+    // Terminal re-verify applies to NON-success outcomes where the loop genuinely
+    // tried and stopped (stall / max-steps / verification-failed / contract-violated
+    // / resource caps). The safe-pause AwaitingInputTimedOut (resumable — the run is
+    // parked for an owner answer, not finished) and ModelError (the run did not
+    // complete a real attempt) are excluded: promoting them would discard a pending
+    // resume / mask an incomplete attempt.
+    private static bool IsTerminalReverifyEligible(AntRunResult coreResult)
+    {
+        if (coreResult.FailureHandling is not { } failure)
+        {
+            return false;
+        }
+        return failure.StopCondition is not (StopCondition.AwaitingInputTimedOut or StopCondition.ModelError);
+    }
+
+    // AB#725 Part B: re-run the contract's REAL test command once and promote a
+    // walled NON-success result to Success ONLY on a genuine ground-truth pass.
+    // Mirrors TryEscalateAsync's re-verify shape (the same gate a converged loop
+    // step passes through) MINUS the delegate call: re-run the test for a fresh
+    // exit code, reload the ORIGINAL run-start baseline from the journal (NOT a
+    // fresh capture — else a tests/** tamper would be baselined against itself),
+    // then require AllPass over EvaluateCriteria. The FileUnchangedCheck("tests/**")
+    // criterion stays the anti-gaming guard: the agent cannot edit the graded test,
+    // so re-running it at the end is safe and not reward-hackable. Reference-test
+    // (ambiguous) contracts are deferred to the Queen's post-Ant reference-suite
+    // promotion and skipped here, so the two promotion paths never double-fire.
+    private async Task<AntRunResult> TryTerminalReverifyAsync(
+        ExecutionContract contract,
+        AntRunResult walledResult,
+        CancellationToken ct)
+    {
+        if (contract.SuccessCriteria.Count == 0
+            || contract.SuccessCriteria.Any(c => c.Check is ReferenceTestsCheck))
+        {
+            return walledResult;
+        }
+
+        var workingDir = contract.Environment.WorkingDir;
+
+        var verify = await ProcessRunner
+            .RunAsync(contract.Environment.TestCommand, workingDir, ct)
+            .ConfigureAwait(false);
+
+        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
+        var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
+        var (baselineHashes, _) = await journal
+            .RunActivityAsync(0, "baseline",
+                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
+                    FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
+                ct)
+            .ConfigureAwait(false);
+        var testBaseline = FileBaseline.FromHashes(baselineHashes);
+        var criteria = EvaluateCriteria(contract, verify.ExitCode, testBaseline, workingDir);
+
+        if (!AllPass(criteria))
+        {
+            return walledResult;
+        }
+
+        return walledResult with
+        {
+            Result = OutcomeResult.Success,
+            SuccessCriteria = criteria,
+            FailureHandling = null,
+        };
     }
 
     // Escalate IFF: enabled, a delegate was injected, and the loop walled on an
