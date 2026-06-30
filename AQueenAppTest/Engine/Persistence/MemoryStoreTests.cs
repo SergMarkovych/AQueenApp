@@ -63,4 +63,40 @@ public class MemoryStoreTests
 
         Assert.AreEqual(0, all.Count);
     }
+
+    [TestMethod]
+    public async Task ReadAll_TolerantOfTornFinalLine()
+    {
+        // Arrange — a valid event, then a torn (partial) final line as a crash mid-append
+        // would leave it. The reader must recover the valid event and skip the torn tail.
+        var store = new MemoryStore(_root);
+        await store.AppendAsync(Event(1), CancellationToken.None);
+        var path = Path.Combine(_root, "store.jsonl");
+        // A realistic torn tail: the leading bytes of a serialized event, truncated
+        // mid-write (incomplete JSON), exactly as a crash mid-append would leave it.
+        var torn = JsonSerializer.Serialize(Event(9), AQueenJson.Options);
+        await File.AppendAllTextAsync(path, torn[..(torn.Length / 2)]);
+
+        // Act
+        var all = await store.ReadAllAsync(CancellationToken.None);
+
+        // Assert — the one complete event survives; the torn tail is dropped, not thrown.
+        Assert.AreEqual(1, all.Count);
+    }
+
+    [TestMethod]
+    public async Task ReadAll_FailsLoud_OnCorruptMiddleLine()
+    {
+        // Arrange — a corrupt line followed by a valid one. A non-final bad line is NOT a
+        // torn tail; the reader must fail loud rather than silently drop later events.
+        var store = new MemoryStore(_root);
+        var path = Path.Combine(_root, "store.jsonl");
+        Directory.CreateDirectory(_root);
+        var good = JsonSerializer.Serialize(Event(2), AQueenJson.Options);
+        await File.WriteAllTextAsync(path, "{ this is not json\n" + good + "\n");
+
+        // Act + Assert
+        await Assert.ThrowsExactlyAsync<JsonException>(
+            async () => await store.ReadAllAsync(CancellationToken.None));
+    }
 }

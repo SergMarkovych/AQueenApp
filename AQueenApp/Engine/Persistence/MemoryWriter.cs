@@ -113,6 +113,19 @@ public sealed class MemoryWriter : IMemoryWriter
                 }
                 writer.WriteEndArray();
                 break;
+            case JsonValueKind.Number:
+                // Normalize numeric form so 1, 1.0 and 1e2/100 canonicalize identically
+                // and never read as a (safe-direction) false conflict. Integers stay
+                // exact; everything else collapses through double.
+                if (element.TryGetInt64(out var asLong))
+                {
+                    writer.WriteNumberValue(asLong);
+                }
+                else
+                {
+                    writer.WriteNumberValue(element.GetDouble());
+                }
+                break;
             default:
                 element.WriteTo(writer);
                 break;

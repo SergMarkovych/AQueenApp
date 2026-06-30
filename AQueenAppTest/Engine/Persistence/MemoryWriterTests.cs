@@ -130,6 +130,23 @@ public class MemoryWriterTests
         Assert.AreEqual(0, result.ConflictsWith.Count, "key-order-only difference must not register as a conflict");
     }
 
+    [TestMethod]
+    public async Task SameContent_DifferentNumberForm_IsNotAConflict()
+    {
+        // Arrange — record with integer 1 / 100, then restate with 1.0 / 1e2.
+        // Canonicalization normalizes numeric form, so neither is a conflict.
+        var writer = NewWriter();
+        await writer.RecordAsync(Ulid.New(), MemoryEventKind.Fact, Subject, "first",
+            Content("{\"n\":1,\"big\":100}"), CancellationToken.None);
+
+        // Act — same values, different numeric tokens.
+        var result = await writer.RecordAsync(Ulid.New(), MemoryEventKind.Fact, Subject, "restated",
+            Content("{\"n\":1.0,\"big\":1e2}"), CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(0, result.ConflictsWith.Count, "numeric-form-only difference must not register as a conflict");
+    }
+
     private sealed class SlowReadStore : IMemoryStore
     {
         private readonly List<MemoryEvent> _events = [];
