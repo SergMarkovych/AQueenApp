@@ -26,7 +26,7 @@ namespace AQueen.Tests.BackgroundTasks
     public class RunModeDispatcherMemoryTests
     {
         [TestMethod]
-        public async Task RecordMemory_Governed_RecordsOneEventKeyedOnTaskId()
+        public async Task RecordMemory_Governed_RecordsOneEventKeyedOnGoal()
         {
             var root = NewTempDir();
             try
@@ -36,15 +36,16 @@ namespace AQueen.Tests.BackgroundTasks
                 var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
 
                 var runId = Ulid.New();
+                const string goal = "fix the failing parser test";
                 var outcome = SuccessOutcome(taskId: Ulid.New(), totalSteps: 3);
 
-                await dispatcher.RecordMemoryAsync(writer, runId, outcome, CancellationToken.None)
+                await dispatcher.RecordMemoryAsync(writer, runId, goal, outcome, CancellationToken.None)
                     .ConfigureAwait(false);
 
                 var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
                 Assert.AreEqual(1, events.Count, "Exactly one MemoryEvent should be recorded for a governed outcome.");
-                Assert.AreEqual(outcome.TaskId.ToString(), events[0].Subject,
-                    "Subject must be the run's TaskId (the conflict key).");
+                Assert.AreEqual(goal, events[0].Subject,
+                    "Subject must be the goal (the stable cross-run conflict key), not the per-run TaskId.");
                 Assert.AreEqual(MemoryEventKind.Decision, events[0].Kind,
                     "A Success outcome records a Decision.");
                 Assert.AreEqual(runId, events[0].SourceRunId);
@@ -100,13 +101,16 @@ namespace AQueen.Tests.BackgroundTasks
                 var logger = new CapturingLogger();
                 var dispatcher = new RunModeDispatcher(logger);
 
-                var taskId = Ulid.New();
-                var first = SuccessOutcome(taskId, totalSteps: 1);
-                var second = SuccessOutcome(taskId, totalSteps: 2);
+                // Same GOAL (the stable task identity), different decision content — two
+                // runs of the same task that reached different outcomes. Distinct per-run
+                // TaskIds, as production always has.
+                const string goal = "refactor the auth middleware";
+                var first = SuccessOutcome(Ulid.New(), totalSteps: 1);
+                var second = SuccessOutcome(Ulid.New(), totalSteps: 2);
 
-                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), first, CancellationToken.None)
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), goal, first, CancellationToken.None)
                     .ConfigureAwait(false);
-                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), second, CancellationToken.None)
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), goal, second, CancellationToken.None)
                     .ConfigureAwait(false);
 
                 var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
@@ -118,8 +122,39 @@ namespace AQueen.Tests.BackgroundTasks
                 Assert.AreEqual(events[0].EventId, conflicting.ConflictsWith[0]);
 
                 Assert.AreEqual(1, logger.Warnings.Count, "The conflict must be surfaced via a single warning.");
-                StringAssert.Contains(logger.Warnings[0], taskId.ToString(),
-                    "The warning must name the conflicting task.");
+                StringAssert.Contains(logger.Warnings[0], goal,
+                    "The warning must name the conflicting task (its goal).");
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_DistinctGoals_DoNotConflict()
+        {
+            // The live-production shape: two DIFFERENT tasks (goals). Even with different
+            // decision content they must NOT conflict — conflict is scoped to the same goal.
+            // (Guards against keying on a per-run id, which would make conflicts both
+            // impossible across real runs AND wrongly absent here.)
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var writer = new MemoryWriter(store, TimeProvider.System);
+                var logger = new CapturingLogger();
+                var dispatcher = new RunModeDispatcher(logger);
+
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), "task A", SuccessOutcome(Ulid.New(), 1), CancellationToken.None)
+                    .ConfigureAwait(false);
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), "task B", SuccessOutcome(Ulid.New(), 2), CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(2, events.Count);
+                Assert.IsTrue(events.All(e => e.ConflictsWith is null), "distinct goals must not conflict");
+                Assert.AreEqual(0, logger.Warnings.Count);
             }
             finally
             {
@@ -140,7 +175,7 @@ namespace AQueen.Tests.BackgroundTasks
                 var outcome = SuccessOutcome(taskId: Ulid.New(), totalSteps: 2)
                     with { Result = OutcomeResult.Failure, CriticVerdict = CriticVerdict.Fail };
 
-                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), outcome, CancellationToken.None)
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), "build the export endpoint", outcome, CancellationToken.None)
                     .ConfigureAwait(false);
 
                 var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
@@ -164,7 +199,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             // Should complete without throwing despite the writer faulting.
             await dispatcher.RecordMemoryAsync(
-                new ThrowingMemoryWriter(), Ulid.New(), SuccessOutcome(Ulid.New(), totalSteps: 1),
+                new ThrowingMemoryWriter(), Ulid.New(), "any goal", SuccessOutcome(Ulid.New(), totalSteps: 1),
                 CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, logger.Errors.Count, "the swallowed failure must be logged as an error");

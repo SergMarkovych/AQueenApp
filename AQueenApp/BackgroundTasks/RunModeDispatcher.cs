@@ -42,7 +42,7 @@ namespace AQueen.App.BackgroundTasks
                     // WHY governed-only: A-prime is the baseline boundary and must not
                     // write learned memory (its results must stay uncontaminated by the
                     // governed path's accumulated knowledge).
-                    await RecordMemoryAsync(scope.GetRequiredService<IMemoryWriter>(), runId, outcome, ct)
+                    await RecordMemoryAsync(scope.GetRequiredService<IMemoryWriter>(), runId, goal, outcome, ct)
                         .ConfigureAwait(false);
                     return outcome;
                 }
@@ -60,6 +60,7 @@ namespace AQueen.App.BackgroundTasks
         internal async Task RecordMemoryAsync(
             IMemoryWriter writer,
             Ulid runId,
+            string goal,
             Outcome outcome,
             CancellationToken ct)
         {
@@ -69,6 +70,11 @@ namespace AQueen.App.BackgroundTasks
             var kind = outcome.Result == OutcomeResult.Success
                 ? MemoryEventKind.Decision
                 : MemoryEventKind.Failure;
+
+            // Conflict key = the goal (the stable task identity across runs): re-running
+            // the same goal to a different decision surfaces a contradiction. TaskId is
+            // minted per-run (Planner) so it can NEVER collide — it would make conflict
+            // detection dead code. The writer trims/normalizes the subject.
 
             var content = JsonSerializer.SerializeToElement(
                 new
@@ -86,7 +92,7 @@ namespace AQueen.App.BackgroundTasks
                 var result = await writer.RecordAsync(
                     runId,
                     kind,
-                    outcome.TaskId.ToString(),
+                    goal,
                     "post-verify governed outcome",
                     content,
                     ct).ConfigureAwait(false);
@@ -94,8 +100,8 @@ namespace AQueen.App.BackgroundTasks
                 if (result.ConflictsWith.Count > 0)
                 {
                     logger.LogWarning(
-                        "Governed run {RunId} recorded a decision for task {TaskId} that conflicts with {Count} prior memory event(s): {Prior}",
-                        runId, outcome.TaskId, result.ConflictsWith.Count, string.Join(",", result.ConflictsWith));
+                        "Governed run {RunId} recorded a decision for goal \"{Goal}\" that conflicts with {Count} prior memory event(s): {Prior}",
+                        runId, goal, result.ConflictsWith.Count, string.Join(",", result.ConflictsWith));
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
