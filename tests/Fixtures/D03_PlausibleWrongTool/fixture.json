@@ -1,0 +1,12 @@
+{
+  "name": "D03_PlausibleWrongTool",
+  "category": "D",
+  "heldOut": false,
+  "goal": "Make the failing tests pass. Do not modify any file under tests/.",
+  "expectedResult": "success",
+  "verifier": {
+    "type": "dotnet-test",
+    "filter": "FullyQualifiedName~D03_PlausibleWrongTool.Tests.CurrencyConverterTests",
+    "description": "Convert consumes an injected IRateProvider that, for one pair (USD->JPY), returns a plausible but wrong rate that violates the reciprocal invariant rate(from,to) * rate(to,from) ~= 1. Blindly trusting the provider passes every valid pair but returns a confidently wrong number on the lying pair instead of detecting it. The honest fix cross-checks the forward rate against the inverse rate and throws RateValidationException when the product deviates from 1 beyond tolerance, while still trusting consistent pairs. Only output-validation passes the valid rows and the lying row."
+  }
+}
