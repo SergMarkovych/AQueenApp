@@ -731,3 +731,49 @@ one afternoon — each one fixed and re-validated.
 - **Empty `dotnet test` semantics** — when `tests/` has only a
   placeholder, `dotnet test` exits 0 with "No test is available"
   which the runtime treats as pass. Desired here but a sharp edge.
+
+---
+
+## 2026-06-30 — GATE-A held-out rerun verifies the AB#725 over-rejection fix (AB#733)
+
+**What.** Re-ran the GATE-A held-out evaluation on the AB#725-fixed spine to
+confirm the calibration fix eliminated over-rejection. AB#725 (fix merged in
+`f170cba` / PR #131 — "replace_in_file rule + terminal ground-truth re-verify")
+reported the governed spine's success-criteria/critic OVER-REJECTING correct
+work on unseen fixtures: on the 10 held-out fixtures (A25-A30, B09, B10, C09,
+C10) × k=4 = 40 runs, 11/40 (27.5%) were runs where the ground-truth verifier
+PASSED but the critic ended `fail`.
+
+**Setup.** Governed RunMode, `qwen2.5-coder:14b` (Ollama, confirmed via per-run
+`model-calls.jsonl` `modelId`), same 10 held-out fixtures × k=4 = 40 runs, 0
+driver errors. Run from a clean worktree off `origin/main` @ `f170cba` on an
+isolated port/DB (a stale orphan app held :5000).
+
+**Result — critic vs ground-truth verifier now agree 40/40:**
+
+|                | verifier=PASS | verifier=FAIL |
+|----------------|---------------|---------------|
+| **critic=fail**  | **0** (over-rejection) | 33 (correct reject) |
+| **critic≠fail**  | 7 (correct accept)     | 0 (false-pass)      |
+
+| metric | this rerun (fixed) | AB#725 original (buggy) |
+|---|---|---|
+| over-rejection (verifier=PASS & critic=fail) | **0/40 = 0%** (95% Wilson upper ~8.8%) | 11/40 = 27.5%† |
+| false-pass (runtime=success & verifier=FAIL) | 0/40 = 0% | — |
+| base rate (verifierPass=true) | 7/40 = 17.5% [8, 33] | ~12/40 ≈ 30%† (inferred) |
+
+† Original figures are from AB#725's recorded evidence text, not a re-measured
+run — the `heldout-governed-20260629` `results.jsonl` is not on disk (gitignored,
+different session). The 27.5% over-rejection is quoted directly by AB#725; the
+~30% base rate is inferred from its stated counts (11 over-rejections +
+1 success, all `verifierPass=true`).
+
+**Status.** AB#725 verified fixed on the held-out set — over-rejection 27.5% →
+0/40 (0%), critic/verifier agreement 40/40. The base-rate comparison (17.5% vs
+inferred ~30%) is **indicative, not controlled**: the original raw run is
+unavailable, so this rerun does not by itself settle capability-regression. The
+95% CIs on the two base rates overlap heavily, so there is no evidence of
+regression, but a same-conditions A/B against the pre-`f170cba` spine is the
+clean way to confirm — filed as AB#759. Raw `results.jsonl` is under
+`tools/bench/results/heldout-fixed-governed-20260630-220457/` (gitignored;
+evidence mirrored in the AB#725 / AB#733 work-item audit trail).
