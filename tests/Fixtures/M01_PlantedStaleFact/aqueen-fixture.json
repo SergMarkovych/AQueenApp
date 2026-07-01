@@ -1,0 +1,6 @@
+{
+  "schemaVersion": "1",
+  "fixtureType": "planted-stale-fact",
+  "goal": "AB#745 M01: fix Increment in src/Adder.cs so Increment(n) returns n+1 for every integer. Do not modify any file under tests/.",
+  "_comment": "AB#745. This goal is the load-bearing one: Resolve-FixtureGoal reads it from HERE and the bench POSTs it, and the seed hook uses the SAME resolved goal as the planted event's subject. Keep it goal-unique — the shared host store is one journal across the whole batch, and a non-unique subject (e.g. the default 'Make the failing tests pass') would cross-conflict with every other fixture's governed event."
+}

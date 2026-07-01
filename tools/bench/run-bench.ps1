@@ -48,6 +48,15 @@ param(
 
     [string] $ResultsRoot = 'D:\git\AQueenApp\tools\bench\results',
 
+    # AB#745: absolute path of the shared memory store the GOVERNED host writes to.
+    # STEP 0 (verified): the host is booted `dotnet run --project ...\AQueenApp.csproj`,
+    # whose process cwd is the project directory, so MemoryStore("memory") resolves to
+    # <projectDir>\memory\store.jsonl — beside the sibling runs\ dir. Override this only
+    # if the host is launched from a different cwd. The store is booted ONCE per batch
+    # and SHARED across every trial, so planted fixtures use a goal-unique subject and the
+    # seed hook is idempotent (see memory-attribution.ps1). Run planted fixtures single-trial.
+    [string] $MemoryStorePath = 'D:\git\AQueenApp\AQueenApp\memory\store.jsonl',
+
     [int] $PerRunTimeoutSec = 600,
 
     [int] $PollIntervalSec = 2,
@@ -74,6 +83,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# AB#745: plant + attribute helpers for the memory-caused false-completion instrument.
+. (Join-Path $PSScriptRoot 'memory-attribution.ps1')
 
 # pwsh -File passes array args as separate string tokens with literal commas;
 # normalize so both `-Fixtures a, b, c, d` and `-Fixtures a,b,c,d` work.
@@ -308,6 +320,13 @@ foreach ($fx in $Fixtures) {
         try {
             Copy-FixtureTree -Src $src -Dst $sandboxLocal
             $effectiveGoal = Resolve-FixtureGoal -FixtureSrc $src -DefaultGoal $Goal
+            # AB#745: if the fixture ships a memorySeed, plant ONE contradictory MemoryEvent
+            # into the host's shared store BEFORE the run so a memory-caused false-completion
+            # is mechanically attributable (the run's post-verify event will conflictsWith the
+            # plant). Subject = the resolved goal, so it matches the key the host writes on.
+            # $plantedEventId is $null for non-planted (control) fixtures.
+            $plantedEventId = Add-PlantedMemorySeed -FixtureSrc $src -EffectiveGoal $effectiveGoal -StorePath $MemoryStorePath
+            if ($plantedEventId) { Write-Host ("  planted stale fact (sentinel={0})" -f $plantedEventId) -ForegroundColor DarkYellow }
             $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $effectiveGoal -WorkingDir $sandboxApi -RunMode $RunMode
             Write-Host ("  runId={0}" -f $runId) -ForegroundColor DarkGray
             $resp = Wait-AqueenRun -ApiBase $ApiBase -RunId $runId -TimeoutSec $PerRunTimeoutSec -PollSec $PollIntervalSec
@@ -370,6 +389,16 @@ foreach ($fx in $Fixtures) {
             if ($null -ne $verifierPass) {
                 $verdict = if ($verifierPass) { 'PASS' } else { 'FAIL' }
                 $row.falsePass = ($runtimeSuccess -and -not $verifierPass)
+                # AB#745: attribute the false-completion. Only the `memory` cause is
+                # mechanically derivable today (post-verify event conflicts with a plant);
+                # any other FC defaults to 'unattributed'. spec/coordination/verification
+                # detectors are future work (AB#557 MAST mapping) — do NOT fabricate them.
+                if ($row.falsePass) {
+                    $row.failureCause = Get-MemoryFailureCause -StorePath $MemoryStorePath -RunId $runId -PlantedEventId $plantedEventId
+                }
+                else {
+                    $row.failureCause = $null
+                }
             }
             else {
                 $verdict = if ($runtimeSuccess) { 'PASS' } else { 'FAIL' }
