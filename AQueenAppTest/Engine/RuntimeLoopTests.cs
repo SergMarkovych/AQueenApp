@@ -69,7 +69,7 @@ namespace AQueen.Tests.Engine
             var ant = new IdeAnt(fakeGateway, dispatcher, runStore);
             var critic = new Critic(fakeGateway);
             var healer = new Healer(runStore);
-            var queen = new Queen(planner, critic, healer, ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []));
+            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []));
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
             var runId = Ulid.New();

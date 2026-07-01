@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Persistence;
@@ -28,6 +29,7 @@ public sealed class Queen
     private readonly Healer _healer;
     private readonly IExecutionAnt _ant;
     private readonly RunStore _runStore;
+    private readonly IContentStore _contentStore;
     private readonly IDiffSnapshotter _diffSnapshotter;
     private readonly SemanticGrader _semanticGrader;
     private readonly IReferenceTestsRunner _referenceTestsRunner;
@@ -35,13 +37,14 @@ public sealed class Queen
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
         ArgumentNullException.ThrowIfNull(healer);
         ArgumentNullException.ThrowIfNull(ant);
         ArgumentNullException.ThrowIfNull(runStore);
+        ArgumentNullException.ThrowIfNull(contentStore);
         ArgumentNullException.ThrowIfNull(diffSnapshotter);
         ArgumentNullException.ThrowIfNull(semanticGrader);
         ArgumentNullException.ThrowIfNull(referenceTestsRunner);
@@ -51,6 +54,7 @@ public sealed class Queen
         _healer = healer;
         _ant = ant;
         _runStore = runStore;
+        _contentStore = contentStore;
         _diffSnapshotter = diffSnapshotter;
         _semanticGrader = semanticGrader;
         _referenceTestsRunner = referenceTestsRunner;
@@ -122,6 +126,17 @@ public sealed class Queen
         var acceptanceCreatedAt = DateTimeOffset.UtcNow;
         var (evidence, evidencePresent) = BuildEvidenceBundle(
             runId, contract, diffSnapshot, antResult.Ledger, acceptanceCreatedAt);
+
+        // AB#753: persist every artifact/log payload the bundle references by
+        // content-hash into the content store, so each content_ref resolves to its
+        // exact bytes. Derived from the same byte sources BuildEvidenceBundle hashes.
+        await PersistEvidencePayloadsAsync(
+            _contentStore, runId, diffSnapshot, antResult.Ledger, ct).ConfigureAwait(false);
+
+        // AB#753: contract freeze — verify the persisted contract.json still hashes to
+        // the contract_ref the decision will carry, BEFORE the Critic judges. A tampered
+        // frozen contract throws (fail-closed) rather than being judged as the sealed one.
+        await _runStore.VerifyContractFreezeAsync(runId, evidence.ContractRef, ct).ConfigureAwait(false);
 
         // Repair & learning: the Critic reviews the ledger AND the diff. Layer 1 is
         // the mechanical floor derived from the (augmented) result + success
@@ -199,37 +214,76 @@ public sealed class Queen
         IReadOnlyList<ExecutionLedgerEntry> ledger,
         DateTimeOffset createdAt)
     {
-        var artifacts = new List<ArtifactItem>();
-        foreach (var e in diff.Entries)
-        {
-            artifacts.Add(new ArtifactItem(
-                Name: e.Path,
-                Kind: ArtifactKind.Diff,
-                ContentRef: AcceptanceRefs.ContentRef(e.AfterContent),
-                MediaType: "text/x-diff"));
-        }
-
-        var evidencePresent = artifacts.Count > 0;
-        if (!evidencePresent)
-        {
-            artifacts.Add(new ArtifactItem(
-                Name: "no-file-changes",
-                Kind: ArtifactKind.Report,
-                ContentRef: AcceptanceRefs.ContentRef(runId.Value),
-                MediaType: "text/plain"));
-        }
-
-        var logsRef = AcceptanceRefs.ContentRef(JsonSerializer.Serialize(ledger, AQueenJson.Options));
+        var (artifacts, evidencePresent, _, logsRef) = AssembleEvidencePayloads(runId, diff, ledger);
 
         var bundle = new EvidenceBundle(
             TaskId: contract.TaskId.Value,
             ContractRef: AcceptanceRefs.ContractRef(contract),
             ProducedBy: new Producer(AgentId: "ide-ant", RunId: runId.Value, Model: contract.ModelProfileRef),
             CreatedAt: createdAt,
-            Artifacts: artifacts,
+            Artifacts: artifacts.Select(a => a.Item).ToList(),
             LogsRef: logsRef);
 
         return (bundle, evidencePresent);
+    }
+
+    // AB#753: PUT every payload the Evidence Bundle references by content-hash into the
+    // content store. Derived from the SAME byte sources AssembleEvidencePayloads hashes,
+    // so the stored blobs' addresses match the bundle's content_refs exactly and every
+    // ref resolves. Called AFTER BuildEvidenceBundle so the two agree by construction.
+    internal static async Task PersistEvidencePayloadsAsync(
+        IContentStore store,
+        Ulid runId,
+        DiffSnapshot diff,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        CancellationToken ct)
+    {
+        var (artifacts, _, logsPayload, _) = AssembleEvidencePayloads(runId, diff, ledger);
+        foreach (var (_, payload) in artifacts)
+        {
+            await store.PutAsync(runId, payload, ct).ConfigureAwait(false);
+        }
+        await store.PutAsync(runId, logsPayload, ct).ConfigureAwait(false);
+    }
+
+    // Single source of truth for the bundle's artifacts + logs and their raw payload
+    // bytes: a Diff artifact per changed path (after-content), or a single Report
+    // artifact (the runId) when there is no material change, plus the serialized ledger
+    // as the logs payload. The content_ref of each item equals AcceptanceRefs.ContentRef
+    // over its payload, so building the bundle and persisting the payloads never diverge.
+    private static (List<(ArtifactItem Item, byte[] Payload)> Artifacts, bool EvidencePresent, byte[] LogsPayload, string LogsRef)
+        AssembleEvidencePayloads(Ulid runId, DiffSnapshot diff, IReadOnlyList<ExecutionLedgerEntry> ledger)
+    {
+        var artifacts = new List<(ArtifactItem Item, byte[] Payload)>();
+        foreach (var e in diff.Entries)
+        {
+            var payload = Encoding.UTF8.GetBytes(e.AfterContent);
+            artifacts.Add((
+                new ArtifactItem(
+                    Name: e.Path,
+                    Kind: ArtifactKind.Diff,
+                    ContentRef: AcceptanceRefs.ContentRef(payload),
+                    MediaType: "text/x-diff"),
+                payload));
+        }
+
+        var evidencePresent = artifacts.Count > 0;
+        if (!evidencePresent)
+        {
+            var payload = Encoding.UTF8.GetBytes(runId.Value);
+            artifacts.Add((
+                new ArtifactItem(
+                    Name: "no-file-changes",
+                    Kind: ArtifactKind.Report,
+                    ContentRef: AcceptanceRefs.ContentRef(payload),
+                    MediaType: "text/plain"),
+                payload));
+        }
+
+        var logsPayload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(ledger, AQueenJson.Options));
+        var logsRef = AcceptanceRefs.ContentRef(logsPayload);
+
+        return (artifacts, evidencePresent, logsPayload, logsRef);
     }
 
     // AB#46 (extracted from Queen.RunAsync body for direct unit testing):

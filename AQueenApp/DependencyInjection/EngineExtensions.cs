@@ -25,7 +25,15 @@ public static partial class ServicesExtensions
         services.AddSingleton<ISecretProvider, EnvVarSecretProvider>();
         services.AddSingleton<ModelPricingTable>();
 
-        services.AddSingleton(_ => new RunStore("runs"));
+        // AB#754: the ledger hash-chain signer. Keyed by a secret resolved lazily via
+        // ISecretProvider at first write, so building the DI graph never needs the key;
+        // a run that appends to the ledger fails loud (fail-closed) if it is unset.
+        services.AddSingleton<ILedgerChainSigner, HmacLedgerChainSigner>();
+
+        // AB#754: RunStore is chained in production (signer injected); AB#753: the
+        // content-addressed blob store shares the same runs/ tree.
+        services.AddSingleton(sp => new RunStore("runs", sp.GetRequiredService<ILedgerChainSigner>()));
+        services.AddSingleton<IContentStore>(_ => new FileContentStore("runs"));
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
         services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();
 

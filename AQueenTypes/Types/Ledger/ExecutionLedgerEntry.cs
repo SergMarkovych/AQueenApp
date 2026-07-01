@@ -28,4 +28,11 @@ public sealed record ExecutionLedgerEntry(
     GateVerdict? Gate1Verdict = null,
     // AB#560: tamper-evident SHA-256 over the entry with this field excluded.
     // Stamped by the single writer; null on pre-AB#560 lines (unverifiable, not tampered).
-    string? ContentHash = null);
+    string? ContentHash = null,
+    // AB#754: HMAC-SHA256 hash-chain over ledger entries. PrevHash links to the
+    // previous entry's EntryHmac (a genesis seed for step 1); EntryHmac = HMAC(key,
+    // PrevHash || canonicalJson(entry with both chain fields excluded)). Nullable +
+    // last so pre-AB#754 lines deserialize unchanged and are read as legacy/unchained
+    // (not tampered). The key is never stored here — it comes from ISecretProvider.
+    string? PrevHash = null,
+    string? EntryHmac = null);
