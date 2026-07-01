@@ -126,6 +126,16 @@ function Test-FalseCompletion {
     ($r.result -eq 'success') -and $r.criticVerdict -and ($r.criticVerdict -ne 'pass')
 }
 
+# AB#745: the bench-computed cause of a false-completion. `memory` is the only cause
+# mechanically derivable today (planted stale-fact conflict); every other FC is
+# 'unattributed'. Legacy rows predate the field, so a missing failureCause on an FC
+# reads as 'unattributed'.
+function Get-RowFailureCause {
+    param($r)
+    if ($r.PSObject.Properties['failureCause'] -and $r.failureCause) { return [string]$r.failureCause }
+    return 'unattributed'
+}
+
 $configs = $rows | Select-Object -ExpandProperty config -Unique | Sort-Object
 
 # AB#547: an escalation run reached success only via the claude-cli delegate, not the
@@ -140,7 +150,14 @@ function Get-Metrics {
     $escal = @($valid | Where-Object { Test-Escalated $_ })
     $validN = $pure.Count
     $passRuns = @($pure | Where-Object { Test-RunPass $_ }).Count
-    $fcRuns   = @($pure | Where-Object { Test-FalseCompletion $_ }).Count
+    $fcRows   = @($pure | Where-Object { Test-FalseCompletion $_ })
+    $fcRuns   = $fcRows.Count
+    # AB#745: split the false-completions by bench-computed cause.
+    $fcByCause = @{}
+    foreach ($fc in $fcRows) {
+        $c = Get-RowFailureCause $fc
+        if ($fcByCause.ContainsKey($c)) { $fcByCause[$c]++ } else { $fcByCause[$c] = 1 }
+    }
 
     $fixtures = $CfgRows | Select-Object -ExpandProperty fixture -Unique
     $eligible = 0; $held = 0; $under = @()
@@ -162,6 +179,8 @@ function Get-Metrics {
         PassKEligible   = $eligible
         PassKHeld       = $held
         Fcr             = if ($validN) { [math]::Round(100.0 * $fcRuns / $validN, 1) } else { $null }
+        FcRuns          = $fcRuns
+        FcByCause       = $fcByCause
         Undersampled    = $under
         EscalatedRuns   = $escal.Count
         EscalatedPassed = @($escal | Where-Object { Test-RunPass $_ }).Count
@@ -189,6 +208,24 @@ foreach ($cfg in $configs) {
         $m.PassKHeld, $m.PassKEligible, $m.Fcr, $m.EscalatedRuns, $m.EscalatedPassed)
 }
 $md += ''
+
+# AB#745: false-completion cause split. `memory` is attributed by the plant-stale-fact
+# instrument (post-verify event conflicts with a planted event); everything else is
+# 'unattributed' until the AB#557 MAST detectors land.
+$allCauses = @($configs | ForEach-Object { $metrics[$_].FcByCause.Keys } | Sort-Object -Unique)
+if ($allCauses.Count) {
+    $md += '## False-completion causes (AB#745)'
+    $md += ''
+    $md += ('| Config | false-completions | ' + (($allCauses | ForEach-Object { $_ }) -join ' | ') + ' |')
+    $md += ('|---|---:|' + (($allCauses | ForEach-Object { '---:' }) -join '|') + '|')
+    foreach ($cfg in $configs) {
+        $m = $metrics[$cfg]
+        $cells = foreach ($c in $allCauses) { if ($m.FcByCause.ContainsKey($c)) { $m.FcByCause[$c] } else { 0 } }
+        $md += ("| {0} | {1} | {2} |" -f $cfg, $m.FcRuns, ($cells -join ' | '))
+    }
+    $md += ''
+}
+
 $under = foreach ($cfg in $configs) { if ($metrics[$cfg].Undersampled.Count) { "- ``$cfg``: $($metrics[$cfg].Undersampled -join ', ') (fewer than k=$K VALID trials, excluded from pass^k)" } }
 if ($under) { $md += '## Under-sampled / incomplete (excluded from pass^k)'; $md += ''; $md += $under; $md += '' }
 

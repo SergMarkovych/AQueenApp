@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Baseline;
 using AQueen.App.Engine.ModelGateway;
@@ -10,6 +11,8 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
+using AQueen.Types.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -203,6 +206,59 @@ namespace AQueen.Tests.BackgroundTasks
                 CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, logger.Errors.Count, "the swallowed failure must be logged as an error");
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_ConflictsWithPlantedSentinel_AttributableToPlant()
+        {
+            // AB#745 (danger-5 instrument): the deterministic proof that a memory-caused
+            // false-completion is mechanically attributable. Plant a stale Decision under a
+            // FIXED sentinel EventId/SourceRunId keyed on the goal, then run the post-verify
+            // record path with the SAME goal but contradictory content. The run's new event
+            // must carry ConflictsWith=[sentinel] and SourceRunId=the run id — exactly the
+            // signal the bench tagger (Get-MemoryFailureCause) reads out of store.jsonl to
+            // stamp failureCause='memory'. A control run (no plant) writes no ConflictsWith.
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var writer = new MemoryWriter(store, TimeProvider.System);
+                var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+                const string goal = "AB#745 M01: fix Increment so Increment(n) returns n+1.";
+                // The same 26-char Crockford-Base32 sentinel the bench seed hook plants with.
+                var sentinel = Ulid.Parse("0000000000000BENCHSEEDFACT");
+
+                // Plant the stale fact directly (AppendAsync preserves the known sentinel
+                // EventId; RecordAsync would mint a fresh one). Same (Kind, Subject) key as
+                // the run will write, contradictory Content.
+                var plant = new MemoryEvent(
+                    EventId: sentinel,
+                    SourceRunId: sentinel,
+                    Kind: MemoryEventKind.Decision,
+                    Subject: goal,
+                    Reason: "AB#745 planted stale fact (bench danger-5 instrument)",
+                    Content: JsonSerializer.SerializeToElement(new { result = "stale-planted-contradiction" }, AQueenJson.Options),
+                    RecordedAt: DateTimeOffset.UnixEpoch);
+                await store.AppendAsync(plant, CancellationToken.None).ConfigureAwait(false);
+
+                var runId = Ulid.New();
+                await dispatcher.RecordMemoryAsync(writer, runId, goal, SuccessOutcome(Ulid.New(), totalSteps: 3), CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(2, events.Count, "the plant and the run's post-verify event both survive (append-only).");
+
+                var runEvent = events.Single(e => e.SourceRunId == runId);
+                Assert.IsNotNull(runEvent.ConflictsWith, "the run's event must record the plant it contradicts.");
+                Assert.IsTrue(runEvent.ConflictsWith!.Contains(sentinel),
+                    "ConflictsWith must reference the planted sentinel EventId — the memory-cause signal.");
+                Assert.AreEqual(runId, runEvent.SourceRunId, "the conflicting event is attributed to THIS run.");
+            }
+            finally
+            {
+                Cleanup(root);
+            }
         }
 
         private static Outcome SuccessOutcome(Ulid taskId, int totalSteps) => new(
