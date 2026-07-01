@@ -19,7 +19,7 @@ namespace AQueen.App.BackgroundTasks
     {
         private readonly InboxConsumerOptions _options = options.Value;
 
-        public async Task<string> StartAsync(string goal, string workingDir, CancellationToken ct)
+        public async Task<string> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(goal);
 
@@ -34,6 +34,7 @@ namespace AQueen.App.BackgroundTasks
             {
                 Goal = goal,
                 WorkingDir = resolvedWorkingDir,
+                ChannelId = channelId,
             }).ConfigureAwait(false);
 
             if (!result.IsSuccess)

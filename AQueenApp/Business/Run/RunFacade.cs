@@ -47,7 +47,7 @@ namespace AQueen.App.Business.Run
             }
 
             var record = runIndex.Register(
-                request.Goal, request.WorkingDir, domain, request.RunMode ?? RunMode.Governed);
+                request.Goal, request.WorkingDir, request.ChannelId, domain, request.RunMode ?? RunMode.Governed);
             await runQueue.EnqueueAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} registered and enqueued.", record.RunId);
 

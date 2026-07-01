@@ -169,7 +169,7 @@ namespace AQueen.App.BackgroundTasks
 
             var runStarter = services.GetRequiredService<IInboxRunStarter>();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var aqueenRunId = await runStarter.StartAsync(message.Text, workingDir, cts.Token).ConfigureAwait(false);
+            var aqueenRunId = await runStarter.StartAsync(message.Text, workingDir, channelId, cts.Token).ConfigureAwait(false);
 
             if (aqueenRunId is null)
             {

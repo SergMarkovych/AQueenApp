@@ -166,6 +166,37 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("comms", channelMap.Get(runId), "A resumed run must re-bind to its project channel.");
         }
 
+        // AB#744: a run persisted with an explicit ChannelId restores to THAT channel,
+        // beating the WorkingDir reverse-map. Here the persisted channel ("comms")
+        // differs from what the reverse-map would produce for the WorkingDir
+        // (D:\Git\AQueenApp -> "aqueen"), so this proves the persisted value wins.
+        [TestMethod]
+        public async Task Resume_RestoresPersistedChannelId()
+        {
+            // Retrieve — a mid-flight run whose persisted ChannelId ("comms") does NOT
+            // match its WorkingDir's reverse-mapped channel ("aqueen").
+            var runId = await Seed(
+                    RunStatus.Running, null, journal: true, outcome: false,
+                    workingDir: @"D:\Git\AQueenApp", channelId: "comms")
+                .ConfigureAwait(false);
+            var channelMap = new RunChannelMap();
+            var options = new InboxConsumerOptions
+            {
+                ProjectChannels = new(StringComparer.Ordinal)
+                {
+                    ["comms"] = @"D:\Git\Comms",
+                    ["aqueen"] = @"D:\Git\AQueenApp",
+                },
+            };
+
+            // Capture
+            await Build(new RunQueue(), channelMap, options).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — the persisted channel wins over the WorkingDir reverse-map.
+            Assert.AreEqual("comms", channelMap.Get(runId),
+                "A persisted ChannelId must be restored exactly, not inferred from WorkingDir.");
+        }
+
         // AB#729: a run whose WorkingDir matches no ProjectChannels entry (started in
         // DefaultWorkingDir) has no project channel to restore — it stays unbound and
         // correctly falls back to the configured single channel.
@@ -197,10 +228,10 @@ namespace AQueen.Tests.BackgroundTasks
                 Options.Create(options ?? new InboxConsumerOptions()),
                 NullLogger<RunResumptionService>.Instance);
 
-        private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd")
+        private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd", string channelId = null)
         {
             var runId = Ulid.New();
-            _index.Add(runId.Value, status, error, workingDir);
+            _index.Add(runId.Value, status, error, workingDir, channelId);
             var dir = _store.RunDirectory(runId);
             Directory.CreateDirectory(dir);
             if (journal)
@@ -243,12 +274,13 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly List<RunRecord> _records = [];
 
-            public void Add(string runId, RunStatus status, string error, string workingDir = "wd")
+            public void Add(string runId, RunStatus status, string error, string workingDir = "wd", string channelId = null)
                 => _records.Add(new RunRecord
                 {
                     RunId = runId,
                     Goal = "goal",
                     WorkingDir = workingDir,
+                    ChannelId = channelId,
                     CreatedAt = DateTimeOffset.UtcNow,
                     Status = status,
                     Error = error,
@@ -258,7 +290,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             public RunRecord Get(string runId) => _records.Find(r => r.RunId == runId);
 
-            public RunRecord Register(string goal, string workingDir, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
                 => throw new NotSupportedException();
 
             public void MarkRunning(string runId) => throw new NotSupportedException();

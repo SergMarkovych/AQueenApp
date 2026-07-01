@@ -43,6 +43,11 @@ namespace AQueen.App.Data.Runs
         // AB#555: which orchestrator executes this run. Defaults to Governed so
         // pre-existing rows (column added later) read back as the governed path.
         public RunMode Mode { get; init; }
+
+        // AB#744: the inbound Comms channel the run was started from. Null for runs
+        // not started via the inbox, and for pre-existing rows (column added later)
+        // — resume falls back to reverse-mapping WorkingDir in those cases.
+        public string ChannelId { get; init; }
     }
 
     // The run index: a queryable record of every run and its status. Phase D
@@ -51,7 +56,7 @@ namespace AQueen.App.Data.Runs
     public interface IRunIndex
     {
         // Creates a new run record (status Pending) with a freshly generated id.
-        RunRecord Register(string goal, string workingDir, DomainContext domain = null, RunMode mode = RunMode.Governed);
+        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed);
 
         // Returns the record, or null if no run has that id.
         RunRecord Get(string runId);

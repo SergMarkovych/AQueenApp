@@ -715,14 +715,17 @@ namespace AQueen.Tests.BackgroundTasks
 
             public List<string> StartedWorkingDirs { get; } = [];
 
+            public List<string> StartedChannelIds { get; } = [];
+
             public List<CancellationToken> IssuedTokens { get; } = [];
 
             public string LastReturnedRunId { get; private set; }
 
-            public Task<string> StartAsync(string goal, string workingDir, CancellationToken ct)
+            public Task<string> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
             {
                 StartedGoals.Add(goal);
                 StartedWorkingDirs.Add(workingDir);
+                StartedChannelIds.Add(channelId);
                 IssuedTokens.Add(ct);
                 LastReturnedRunId = $"AQUEEN-RUN-{++_counter}";
                 return Task.FromResult(LastReturnedRunId);

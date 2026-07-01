@@ -88,7 +88,13 @@ namespace AQueen.App.BackgroundTasks
         // channel fallback.
         private void RebindChannel(RunRecord record)
         {
-            var channelId = _inboxOptions.ResolveChannelForWorkingDir(record.WorkingDir);
+            // AB#744: prefer the channel persisted at Register — an exact restore that
+            // beats the WorkingDir reverse-map in the dir-overlap edge case. Keep the
+            // reverse-map as the fallback for pre-existing rows (null ChannelId).
+            var fromPersisted = !string.IsNullOrEmpty(record.ChannelId);
+            var channelId = fromPersisted
+                ? record.ChannelId
+                : _inboxOptions.ResolveChannelForWorkingDir(record.WorkingDir);
             if (string.IsNullOrEmpty(channelId))
             {
                 return;
@@ -96,8 +102,8 @@ namespace AQueen.App.BackgroundTasks
 
             channelMap.Set(record.RunId, channelId);
             logger.LogInformation(
-                "Re-bound resumed run {RunId} to channel '{ChannelId}' from working dir {WorkingDir}.",
-                record.RunId, channelId, record.WorkingDir);
+                "Re-bound resumed run {RunId} to channel '{ChannelId}' ({Source}, working dir {WorkingDir}).",
+                record.RunId, channelId, fromPersisted ? "persisted" : "reverse-mapped", record.WorkingDir);
         }
 
         // A run is resumable only when the index says it was mid-flight AND the

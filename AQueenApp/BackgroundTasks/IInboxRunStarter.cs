@@ -14,7 +14,8 @@ namespace AQueen.App.BackgroundTasks
         // the message's channel (channel->project map) so the run lands in that
         // project; a null/blank workingDir means "use the configured DefaultWorkingDir".
         // Every started run stays inside the ExecutionContract — bounded,
-        // approval-gated, no shell.
-        Task<string> StartAsync(string goal, string workingDir, CancellationToken ct);
+        // approval-gated, no shell. AB#744: channelId (the inbound Comms channel) is
+        // persisted on the RunRecord so a resumed run rebinds to it exactly.
+        Task<string> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct);
     }
 }

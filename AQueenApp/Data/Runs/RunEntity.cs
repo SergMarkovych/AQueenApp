@@ -35,5 +35,11 @@ namespace AQueen.App.Data.Runs
         // string. Nullable so rows created before the column existed read back as
         // null and map to RunMode.Governed.
         public RunMode? Mode { get; set; }
+
+        // AB#744: the inbound Comms channel this run was started from, persisted at
+        // Register so resume rebinds to it exactly instead of reverse-mapping
+        // WorkingDir. Nullable so rows created before the column existed read back
+        // as null and fall back to the WorkingDir reverse-map.
+        public string ChannelId { get; set; }
     }
 }
