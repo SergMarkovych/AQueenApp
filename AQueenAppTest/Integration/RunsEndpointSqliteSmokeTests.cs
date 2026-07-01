@@ -62,6 +62,20 @@ namespace AQueen.Tests.Integration
                 "Response must contain the seeded run id, proving the read path translated on real SQLite.");
         }
 
+        // AB#744: the inbound ChannelId persisted at Register survives a real-SQLite
+        // round-trip, so a run resumed after a restart can rebind to it exactly.
+        [TestMethod]
+        public void Register_WithChannelId_PersistsAndReadsBackOverRealSqlite()
+        {
+            var index = _factory.Services.GetRequiredService<IRunIndex>();
+
+            var registered = index.Register("channel goal", "wd", channelId: "comms");
+            var readBack = index.Get(registered.RunId);
+
+            Assert.IsNotNull(readBack, "The registered run must be readable back from SQLite.");
+            Assert.AreEqual("comms", readBack.ChannelId, "The persisted ChannelId must survive the SQLite round-trip.");
+        }
+
         [TestCleanup]
         public void Cleanup()
         {

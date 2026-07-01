@@ -26,5 +26,10 @@ namespace AQueen.Dto
         // AB#555: which orchestrator executes the run. Absent => Governed (the
         // full Queen pipeline) so existing callers are unchanged.
         public RunMode? RunMode { get; set; }
+
+        // AB#744: the inbound Comms channel the run was started from, carried through
+        // to the RunRecord so resume rebinds to it directly. Absent for HTTP-started
+        // runs and existing callers.
+        public string? ChannelId { get; set; }
     }
 }

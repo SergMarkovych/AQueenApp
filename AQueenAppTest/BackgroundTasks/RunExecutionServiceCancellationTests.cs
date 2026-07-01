@@ -149,7 +149,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             public string FailedWith { get; private set; }
 
-            public RunRecord Register(string goal, string workingDir, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
                 => throw new NotSupportedException();
 
             public RunRecord Get(string runId) => null;

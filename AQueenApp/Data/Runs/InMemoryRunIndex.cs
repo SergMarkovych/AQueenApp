@@ -21,13 +21,14 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, DomainContext domain = null, RunMode mode = RunMode.Governed)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed)
         {
             var record = new RunRecord
             {
                 RunId = Ulid.New().Value,
                 Goal = goal,
                 WorkingDir = workingDir,
+                ChannelId = channelId,
                 CreatedAt = _clock.GetUtcNow(),
                 Status = RunStatus.Pending,
                 Domain = domain,

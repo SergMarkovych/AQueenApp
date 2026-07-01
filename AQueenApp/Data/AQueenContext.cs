@@ -24,6 +24,7 @@ namespace AQueen.App.Data
                 entity.Property(x => x.RunId).HasMaxLength(26);
                 entity.Property(x => x.Goal).HasMaxLength(2000);
                 entity.Property(x => x.WorkingDir).HasMaxLength(1000);
+                entity.Property(x => x.ChannelId).HasMaxLength(200);
                 entity.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
                 entity.Property(x => x.Mode).HasConversion<string>().HasMaxLength(20);
                 entity.HasIndex(x => x.Status);

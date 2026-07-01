@@ -26,13 +26,14 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, DomainContext domain = null, RunMode mode = RunMode.Governed)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed)
         {
             var entity = new RunEntity
             {
                 RunId = Ulid.New().Value,
                 Goal = goal,
                 WorkingDir = workingDir,
+                ChannelId = channelId,
                 Status = RunStatus.Pending,
                 CreatedAt = _clock.GetUtcNow(),
                 DomainJson = domain is null ? null : JsonSerializer.Serialize(domain, AQueenJson.Options),
@@ -146,6 +147,7 @@ namespace AQueen.App.Data.Runs
                 RunId = entity.RunId,
                 Goal = entity.Goal,
                 WorkingDir = entity.WorkingDir,
+                ChannelId = entity.ChannelId,
                 CreatedAt = entity.CreatedAt,
                 Status = entity.Status,
                 Outcome = outcome,
