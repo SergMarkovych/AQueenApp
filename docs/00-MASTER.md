@@ -6,6 +6,13 @@ Status: **v1 delivered** — the agent runtime loop runs end-to-end behind an
 HTTP API, re-architected into the house web-service architecture
 ([ADR-0005](adr/0005-re-architect-as-web-service.md)).
 
+Post-v1: the **verifiable-work spine** (measurement + durability, AB#523) is
+built and **GATE-A passed honesty-primary** ([06-metrics-contract.md](06-metrics-contract.md),
+AB#533) — the spine eliminates false-completion without regressing `pass^k`. The
+**memory layer** write-side has shipped (AB#562/720); its read/recall,
+false-completion attribution, and Verifier provenance re-check are open
+(AB#745–747). Durability is hand-rolled and ratified ([ADR-0014](adr/0014-ratify-hand-rolled-durable-substrate.md)).
+
 ---
 
 ## 1. What AQueen is
@@ -82,11 +89,12 @@ canon, not in code.
 | [03-runtime-security.md](03-runtime-security.md) | **canon** | Model Gateway surface, Anthropic SDK translation, prompt caching, secret broker, audit log, retry policy, Action Sandbox enforcement. |
 | [04-v0-plan.md](04-v0-plan.md) | **delivered** | What v1 ships, in HTTP-API framing. |
 | [05-progress.md](05-progress.md) | **rolling** | Append-only journal of post-v1 work + live-run findings + ranked next steps. |
-| [01-identity-layer.md](01-identity-layer.md) | **deferred** | What an Ant *is* — persistence, capabilities, lineage. |
-| [01-process-layer.md](01-process-layer.md) | **deferred** | Full workflow lifecycle, stage transitions, claim/outcome events. |
-| [01-knowledge-layer.md](01-knowledge-layer.md) | **deferred** | Memory store, retrieval, learning persistence. |
-| [02-critic.md](02-critic.md) | **deferred** | Critic review heuristics (v1 uses a single LLM call). |
-| [02-pheromone.md](02-pheromone.md) | **deferred indefinitely** | Inter-Ant coordination. v1 has one Ant. |
+| [06-metrics-contract.md](06-metrics-contract.md) | **accepted** | The referee: `pass^k`, `false-completion-rate` (primary), auditability; the honesty-primary gate rule (AB#533). |
+| `01-identity-layer.md` | **planned** (not yet written) | What an Ant *is* — persistence, capabilities, lineage. |
+| `01-process-layer.md` | **planned** (not yet written) | Full workflow lifecycle, stage transitions, claim/outcome events. |
+| `01-knowledge-layer.md` | **partially built, spec not yet written** | Memory layer WRITE-side shipped (AB#562/720): `MemoryEvent` append-only, single-writer `IMemoryWriter`, conflict-surfaced, provenance via `SourceRunId`, recorded post-verify. OPEN: cross-run recall (AB#746), FC attribution instrument (AB#745), Verifier provenance re-check (AB#747). |
+| `02-critic.md` | **planned** (not yet written) | Critic review heuristics (v1 uses a single LLM call; see `Engine/Repair/Critic.cs`). |
+| `02-pheromone.md` | **deferred indefinitely** (not written) | Inter-Ant coordination. v1 has one Ant. |
 
 > Namespace note: the three `03-*` specs were written when the engine lived in
 > `AQueen.Host.*` / `AQueen.Core.*`. After the re-architecture the equivalents
@@ -105,6 +113,12 @@ canon, not in code.
 | [0006](adr/0006-hybrid-persistence.md) | Accepted | Hybrid persistence: EF run index over SQLite, JSONL ledgers on disk. |
 | [0007](adr/0007-ollama-as-optional-provider.md) | Accepted — supersedes 0002 in part | Ollama as a second `IModelGateway` provider for local-model runs. |
 | [0008](adr/0008-llama-cpp-as-third-provider.md) | Accepted | llama.cpp + speculative decoding as a third provider for token-heavy workloads. |
+| [0009](adr/0009-semantic-quality-grading.md) | Accepted | Semantic quality grading of outcomes (SemanticGrader) alongside mechanical success. |
+| [0010](adr/0010-ambiguous-goal-fixtures.md) | Accepted | Ambiguous-goal fixtures; contract widens the edit-bound for exploratory goals. |
+| [0011](adr/0011-tariffhawk-as-domain-consumer.md) | Accepted | Tariff Hawk as the first `IDomainPack` consumer; runtime stays domain-agnostic. |
+| [0012](adr/0012-commercial-frame-internal-capability.md) | Proposed | Commercial frame: internal-capability (O1) leaning; gated on an unattended time-saving run. |
+| [0013](adr/0013-claude-cli-as-fourth-provider.md) | Accepted | Claude CLI as a fourth provider for capability escalation on hard steps. |
+| [0014](adr/0014-ratify-hand-rolled-durable-substrate.md) | Accepted | Keep the hand-rolled durable-execution substrate; supersede spec ADR-002 ("adopt an engine"); tripwire-gated. |
 
 ## 6. Build phases
 

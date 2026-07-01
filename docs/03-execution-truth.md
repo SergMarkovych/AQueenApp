@@ -7,7 +7,10 @@ Sources:
 - [docs/04-v0-plan.md](04-v0-plan.md) §8 (defaults)
 - [docs/adr/0001..0004](adr/)
 
-Status: **draft**, Phase 1.
+Status: **draft**, Phase 1 — with post-v1 addenda. The §3 contract and §4 ledger
+schemas below are the v1 canon; fields added since (spine + memory arc) are recorded
+in the **§3.10** and **§4.3** addenda rather than rewritten inline. Verify against the
+`AQueen.Types.*` records, which are the source of truth.
 
 ---
 
@@ -170,6 +173,23 @@ Once `sealedAt` is set:
 3. `tokenBudget` and `costBudget` reduce monotonically over the run; the run MUST stop and escalate before exceeding either.
 4. `expiresAt = createdAt + timeout` is checked by the Ant's loop; a tick past `expiresAt` is a `timeoutExceeded` stop condition.
 
+### 3.10 Post-v1 addendum — spec-declarative contract fields (AB#559)
+
+Shipped fields on `ExecutionContract` not in the v1 pseudocode above (see
+`AQueenTypes/Types/Contracts/ExecutionContract.cs`). Added to align the contract
+with the AQueen Architecture Spec v1.0 Task Contract:
+
+```
+RiskClass              : RiskClass          // default Low; drives gating/checkpoint policy
+EvidenceRequired       : bool               // default false; run must produce checkable evidence
+SchemaVersion          : string             // default "1.0"; pinned per run for replay
+RepetitionsK           : int                // default 4; k for pass^k reliability
+CheckpointPolicy?      : CheckpointPolicy    // consequence-of-loss checkpoint scoping
+HumanGatePolicy?       : HumanGatePolicy     // when a human approval gate applies
+IdempotencyRequiredFor : ActionKind[]?       // action kinds requiring an idempotency key
+Domain?                : object              // domain-pack routing (ADR-0011)
+```
+
 ## 4. ExecutionLedgerEntry — schema
 
 ```
@@ -222,6 +242,16 @@ ModelUsage      { inputTokens: int, outputTokens: int, cacheReadTokens: int, cac
 - `chosenAction.kind` MUST appear in the contract's `allowedActions` and MUST NOT match any `forbiddenActions`.
 - `actualResult.durationMs == finishedAt - startedAt` for action execution.
 - An entry whose `verificationResult.status == "fail"` does not end the run by itself — the loop may continue if `maxSteps` and budgets allow. A FailureHandling record (see §6) is what ends a run unsuccessfully.
+
+### 4.3 Post-v1 addendum — inline gate verdict + tamper-evidence (AB#560)
+
+Shipped on `ExecutionLedgerEntry` (see `AQueenTypes/Types/Ledger/ExecutionLedgerEntry.cs`):
+
+- `Gate1Verdict?` : a per-step inline gate verdict (`GateVerdict` = verdict + reason),
+  written when the in-loop Gate-1 critic runs. Optional; absent on ungated steps.
+- **Content-hash tamper-evidence.** Ledger entries are content-hashed so the
+  append-only stream is tamper-evident (the analysis's "flight recorder" property).
+  This is the ledger-side complement to the memory layer's `MemoryEvent` provenance.
 
 ## 5. Storage layout
 
@@ -416,7 +446,10 @@ Discriminated unions (`CheckSpec`, action input shapes) use `System.Text.Json` p
 
 - Multi-task `TaskGraph` schemas — Phase 4+.
 - Identity layer (what an Ant *is*, persistence, capability registry) — Phase 4.
-- Knowledge layer (memory store schemas) — Phase 4.
+- Knowledge layer (memory store schemas) — write-side **shipped** (AB#562/720:
+  `MemoryEvent`, single-writer `IMemoryWriter`, conflict-surfacing); recall +
+  attribution + Verifier provenance re-check open (AB#745–747). A dedicated
+  `01-knowledge-layer.md` spec is not yet written.
 - Critic heuristics — [docs/02-critic.md](02-critic.md), Phase 4.
 - Anthropic SDK request/response mapping, secret broker, Model Gateway envelope — [docs/03-runtime-security.md](03-runtime-security.md).
 
