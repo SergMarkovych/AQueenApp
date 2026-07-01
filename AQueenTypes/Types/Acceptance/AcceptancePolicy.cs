@@ -17,6 +17,11 @@ public sealed record AcceptancePolicy
 
     public bool EnsembleForHighStakes { get; set; } = true;
 
+    // AB#750: number of independent L2 judge invocations for a high-stakes task
+    // when EnsembleForHighStakes is set. Each call yields one JudgeScore; code
+    // aggregates them (Aggregate) into the single score compared to L2Threshold.
+    public int EnsembleSize { get; set; } = 3;
+
     public AggregateMethod Aggregate { get; set; } = AggregateMethod.Min;
 
     public string Version { get; set; } = "acc-policy-1.0";

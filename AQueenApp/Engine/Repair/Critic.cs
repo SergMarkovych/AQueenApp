@@ -171,14 +171,33 @@ public sealed class Critic
             CacheStrategy: CacheStrategy.None,
             ToolChoice: ToolChoice.Required);
 
-        var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
+        // AB#750: for a high-stakes task with ensemble enabled, invoke the L2 judge
+        // N times (independent calls, same request) and collect a JudgeScore per
+        // call; non-high-stakes stays a single "critic-primary" call. v1 diversity is
+        // per-call only (same gateway) — true multi-PROVIDER diversity depends on
+        // AB#755 (Model Gateway fallback) and is deliberately NOT implemented here.
+        var useEnsemble = contract.RiskClass == RiskClass.High && _policy.EnsembleForHighStakes;
+        var judgeCount = useEnsemble ? Math.Max(1, _policy.EnsembleSize) : 1;
 
-        var toolUse = response.Content
-            .OfType<ToolUseBlock>()
-            .FirstOrDefault(t => string.Equals(t.Name, SubmitAssessmentTool, StringComparison.Ordinal));
-        var (score, rationale) = toolUse is not null
-            ? ParseAssessmentInput(toolUse.Input)
-            : ParseAssessmentFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
+        var judgeResults = new List<(string JudgeId, double Score, string Rationale)>(judgeCount);
+        for (var i = 0; i < judgeCount; i++)
+        {
+            var (judgeScore, judgeRationale) = await RunJudgeAsync(request, ct).ConfigureAwait(false);
+            var judgeId = useEnsemble ? $"critic-{i + 1}" : "critic-primary";
+            judgeResults.Add((judgeId, judgeScore, judgeRationale));
+        }
+
+        var judges = judgeResults.Select(j => new JudgeScore(j.JudgeId, j.Score)).ToList();
+
+        // Deterministic, code-side aggregation: the single score used for the
+        // threshold comparison is re-derivable from the recorded Judges[] + policy.
+        var score = AggregateScores(judgeResults.Select(j => j.Score).ToList(), _policy.Aggregate);
+
+        // Attribute the rationale to the judge whose score drove the aggregate (for
+        // Min, the low judge that dragged it below threshold); fall back to the first
+        // (an even-count Median can average to a value no single judge emitted).
+        var matchIndex = judgeResults.FindIndex(j => j.Score.Equals(score));
+        var rationale = judgeResults[matchIndex >= 0 ? matchIndex : 0].Rationale;
 
         var threshold = _policy.L2Threshold;
         var verdict = CombineScoreOnFloor(floor, score, threshold);
@@ -188,9 +207,9 @@ public sealed class Critic
             Status: score >= threshold ? GateL2Status.Pass : GateL2Status.Fail,
             Score: score,
             Threshold: threshold,
-            HoldoutApplied: false,
+            HoldoutApplied: contract.SuccessCriteria.Any(c => c.Holdout),
             RanAt: now,
-            Judges: [new JudgeScore("critic-primary", score)]);
+            Judges: judges);
 
         var decision = AcceptanceDecisionFactory.Create(
             decisionId: $"dec-{contract.TaskId.Value}-a{acceptance.Attempt}",
@@ -307,6 +326,39 @@ public sealed class Critic
             return floor;
         }
         return CriticVerdict.Concerns;
+    }
+
+    // One independent L2 judge invocation: call the gateway and extract the score
+    // (submit_assessment tool, or the JSON fallback when the model narrates instead).
+    private async Task<(double Score, string Rationale)> RunJudgeAsync(ModelRequest request, CancellationToken ct)
+    {
+        var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
+
+        var toolUse = response.Content
+            .OfType<ToolUseBlock>()
+            .FirstOrDefault(t => string.Equals(t.Name, SubmitAssessmentTool, StringComparison.Ordinal));
+        return toolUse is not null
+            ? ParseAssessmentInput(toolUse.Input)
+            : ParseAssessmentFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
+    }
+
+    // Deterministic ensemble aggregation (ADR-0015 step 5 / AB#750). Reproducible in
+    // code from the recorded Judges[] + policy: Min (default) makes a single low judge
+    // drag the aggregate below threshold; Median is the robust-to-one-outlier option.
+    // scores is never empty (>= 1 judge always runs).
+    internal static double AggregateScores(IReadOnlyList<double> scores, AggregateMethod method) => method switch
+    {
+        AggregateMethod.Median => Median(scores),
+        _ => scores.Min(),
+    };
+
+    private static double Median(IReadOnlyList<double> scores)
+    {
+        var sorted = scores.OrderBy(s => s).ToArray();
+        var mid = sorted.Length / 2;
+        return sorted.Length % 2 == 1
+            ? sorted[mid]
+            : (sorted[mid - 1] + sorted[mid]) / 2.0;
     }
 
     private static GateL1Result BuildGateL1(

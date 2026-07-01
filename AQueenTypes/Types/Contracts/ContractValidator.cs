@@ -42,13 +42,30 @@ public static class ContractValidator
         // ExitCodeCheck / FileUnchangedCheck / ReferenceTestsCheck; DomainCheck
         // (and any unrecognized CheckSpec) is not. Empty SuccessCriteria does
         // NOT trigger this (matches the reference rule `if crits and not machine`).
-        if (contract.SuccessCriteria.Count > 0
-            && !contract.SuccessCriteria.Any(c =>
-                c.Check is ExitCodeCheck or FileUnchangedCheck or ReferenceTestsCheck))
+        var fullHasMachineCheckable = contract.SuccessCriteria.Any(c =>
+            c.Check is ExitCodeCheck or FileUnchangedCheck or ReferenceTestsCheck);
+        if (contract.SuccessCriteria.Count > 0 && !fullHasMachineCheckable)
         {
             violations.Add(
                 "successCriteria: no criterion is machine-checkable "
                 + "(all are domainCheck/unrecognized) — spec-smell, execution blocked");
+        }
+
+        // AB#749 producer-visible-target gate: holdout criteria are withheld from
+        // the producer (anti reward-hacking), so a contract whose ONLY machine-
+        // checkable criteria are holdout leaves the producer nothing falsifiable to
+        // work toward. Require at least one PRODUCER-VISIBLE machine-checkable
+        // criterion. Complements (does not duplicate) the full-set spec-smell rule
+        // above: only fires when the full set HAS a machine-checkable criterion but
+        // all such criteria are holdout — the case the spec-smell rule cannot see.
+        var visibleHasMachineCheckable = contract.ProducerVisibleCriteria().Any(c =>
+            c.Check is ExitCodeCheck or FileUnchangedCheck or ReferenceTestsCheck);
+        if (fullHasMachineCheckable && !visibleHasMachineCheckable)
+        {
+            violations.Add(
+                "successCriteria: no PRODUCER-VISIBLE criterion is machine-checkable "
+                + "(all machine-checkable criteria are holdout) — the producer has nothing "
+                + "falsifiable to work toward, execution blocked");
         }
 
         if (contract.RepetitionsK < 4)
