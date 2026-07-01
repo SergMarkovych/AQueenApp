@@ -758,14 +758,22 @@ isolated port/DB (a stale orphan app held :5000).
 
 | metric | this rerun (fixed) | AB#725 original (buggy) |
 |---|---|---|
-| over-rejection (verifier=PASS & critic=fail) | **0/40 = 0%** (95% Wilson upper ~8.8%) | 11/40 = 27.5% [15.5, 43.9] |
+| over-rejection (verifier=PASS & critic=fail) | **0/40 = 0%** (95% Wilson upper ~8.8%) | 11/40 = 27.5%† |
 | false-pass (runtime=success & verifier=FAIL) | 0/40 = 0% | — |
-| base rate (verifierPass=true) | 7/40 = 17.5% [8, 33] | ~12/40 ≈ 30% [17, 45] |
+| base rate (verifierPass=true) | 7/40 = 17.5% [8, 33] | ~12/40 ≈ 30%† (inferred) |
+
+† Original figures are from AB#725's recorded evidence text, not a re-measured
+run — the `heldout-governed-20260629` `results.jsonl` is not on disk (gitignored,
+different session). The 27.5% over-rejection is quoted directly by AB#725; the
+~30% base rate is inferred from its stated counts (11 over-rejections +
+1 success, all `verifierPass=true`).
 
 **Status.** AB#725 verified fixed on the held-out set — over-rejection 27.5% →
-0%. Base rate 17.5% vs original ~30% is within overlapping 95% CIs (sampling
-noise, not a capability regression); a same-conditions A/B against the
-pre-`f170cba` spine would tighten it but is not required to answer the
-over-rejection question. Raw `results.jsonl` is under
+0/40 (0%), critic/verifier agreement 40/40. The base-rate comparison (17.5% vs
+inferred ~30%) is **indicative, not controlled**: the original raw run is
+unavailable, so this rerun does not by itself settle capability-regression. The
+95% CIs on the two base rates overlap heavily, so there is no evidence of
+regression, but a same-conditions A/B against the pre-`f170cba` spine is the
+clean way to confirm — filed as AB#759. Raw `results.jsonl` is under
 `tools/bench/results/heldout-fixed-governed-20260630-220457/` (gitignored;
 evidence mirrored in the AB#725 / AB#733 work-item audit trail).
