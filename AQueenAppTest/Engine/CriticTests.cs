@@ -21,7 +21,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, notes) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Pass, verdict);
@@ -41,7 +41,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(expected, verdict);
@@ -55,7 +55,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, notes) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -70,7 +70,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, notes) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
@@ -88,7 +88,7 @@ namespace AQueen.Tests.Engine
             });
 
             await new Critic(gateway)
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -139,7 +139,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -152,7 +152,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
@@ -165,7 +165,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
@@ -186,7 +186,7 @@ namespace AQueen.Tests.Engine
             var criteria = AllPassCriteria();
 
             await critic
-                .ReviewAsync(ContractWithCriteria(), ledger, OutcomeResult.Success, criteria, NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(ContractWithCriteria(), ledger, OutcomeResult.Success, criteria, NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -209,7 +209,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(
+                .ReviewDiscreteAsync(
                     ContractWithCriteria(),
                     new[] { EditFileLedgerEntry("src/Calculator.cs") },
                     OutcomeResult.Success,
@@ -233,7 +233,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -249,7 +249,7 @@ namespace AQueen.Tests.Engine
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("pass", "ok"); });
             await new Critic(gateway)
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -269,7 +269,7 @@ namespace AQueen.Tests.Engine
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("fail", "x"); });
             await new Critic(gateway)
-                .ReviewAsync(ContractWithCriteria(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(ContractWithCriteria(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -365,7 +365,7 @@ namespace AQueen.Tests.Engine
             var diff = ModifiedDiff("src/HtsCode.cs", before, after);
 
             await new Critic(gateway)
-                .ReviewAsync(
+                .ReviewDiscreteAsync(
                     ContractWithCriteria(),
                     new[] { EditFileLedgerEntry("src/HtsCode.cs") },
                     OutcomeResult.Success,
@@ -387,7 +387,7 @@ namespace AQueen.Tests.Engine
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("pass", "ok"); });
             await new Critic(gateway)
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewDiscreteAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);

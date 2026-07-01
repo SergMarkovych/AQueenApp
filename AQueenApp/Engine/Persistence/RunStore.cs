@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
@@ -237,6 +238,20 @@ public sealed class RunStore
 
         var markdown = RenderMarkdown(outcome);
         await File.WriteAllTextAsync(Path.Combine(dir, "outcome.md"), markdown, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    // AB#751: the born-verified AcceptanceDecision — a verification record under the
+    // run tree. runId is explicit (the decision carries no RunId field). The
+    // Evidence Bundle it references is content-addressed (evidenceRef); a full
+    // content-addressed blob store for artifact bodies is deferred to AB#753.
+    public async Task WriteAcceptanceAsync(AcceptanceDecision decision, Ulid runId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        var json = JsonSerializer.Serialize(decision, AQueenJson.Indented);
+        await File.WriteAllTextAsync(Path.Combine(dir, "acceptance.json"), json, Utf8NoBom, ct)
             .ConfigureAwait(false);
     }
 

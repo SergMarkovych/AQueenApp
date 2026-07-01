@@ -7,6 +7,7 @@ using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Configurations;
 using Microsoft.Extensions.Options;
 
@@ -139,6 +140,12 @@ public static partial class ServicesExtensions
         services.Configure<ContractCompilerOptions>(
             configuration.GetSection(ContractCompilerOptions.SectionName));
         services.AddScoped<ContractCompiler>();
+
+        // AB#751 / ADR-0015: governance-controlled acceptance policy (L2 threshold,
+        // sample rate, ensemble aggregation, version). Bound from configuration; the
+        // LLM judge never sees these values. Critic resolves it via IOptions.
+        services.Configure<AcceptancePolicy>(
+            configuration.GetSection(AcceptancePolicy.SectionName));
 
         services.AddScoped<Critic>();
         services.AddScoped<SemanticGrader>();

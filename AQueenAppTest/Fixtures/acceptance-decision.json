@@ -1,0 +1,43 @@
+{
+  "schemaVersion": "1.0",
+  "decisionId": "dec-task-001-a1",
+  "taskId": "task-001",
+  "contractRef": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "evidenceRef": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "verdict": "accepted",
+  "attempt": 1,
+  "maxAttempts": 4,
+  "gateL1": {
+    "status": "pass",
+    "criteriaTotal": 2,
+    "criteriaPassed": 2,
+    "ranAt": "2026-06-30T12:00:00+00:00",
+    "failures": []
+  },
+  "gateL2": {
+    "status": "pass",
+    "score": 0.95,
+    "threshold": 0.8,
+    "holdoutApplied": false,
+    "ranAt": "2026-06-30T12:00:00+00:00",
+    "judges": [
+      {
+        "judgeId": "critic-primary",
+        "score": 0.95
+      }
+    ]
+  },
+  "falseCompletionGuard": {
+    "bornVerified": true,
+    "evidencePresent": true,
+    "requiresVerification": true
+  },
+  "decidedBy": {
+    "component": "critic",
+    "deterministicDecision": true,
+    "policyVersion": "acc-policy-1.0"
+  },
+  "nextAction": "emit_completed",
+  "createdAt": "2026-06-30T12:00:00+00:00",
+  "ledgerEventRef": null
+}

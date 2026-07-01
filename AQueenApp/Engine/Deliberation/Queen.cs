@@ -3,10 +3,12 @@ using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
 
 namespace AQueen.App.Engine.Deliberation;
 
@@ -15,6 +17,12 @@ namespace AQueen.App.Engine.Deliberation;
 // and surfaces the final Outcome to the caller (the HTTP RunFacade in Phase D).
 public sealed class Queen
 {
+    // v1 single-pass acceptance: there is no multi-attempt acceptance loop yet, so
+    // every review is attempt 1 of a ceiling that leaves 'rejected' as 'rejected'
+    // (not review_queue). The retry loop that makes these load-bearing is AB#749/750.
+    private const int AcceptanceAttempt = 1;
+    private const int AcceptanceMaxAttempts = 4;
+
     private readonly Planner _planner;
     private readonly Critic _critic;
     private readonly Healer _healer;
@@ -106,13 +114,29 @@ public sealed class Queen
         var diffSnapshot = _diffSnapshotter.Compute(runId, antResult.Ledger);
         await _runStore.WriteDiffSnapshotAsync(diffSnapshot, ct).ConfigureAwait(false);
 
-        // Repair & learning: the Critic reviews the ledger AND the diff. Verdict
-        // has a mechanical floor derived from the (augmented) result + success
-        // criteria; the Critic LLM may escalate but cannot lower it. The diff
-        // lets it flag collateral edits unrelated to the failing test (AB#315).
-        var (verdict, notes) = await _critic
-            .ReviewAsync(contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot, ct)
+        // AB#751: assemble the Evidence Bundle from the run's real artifacts (the
+        // diff the run produced) BEFORE the Critic, so the born-verified
+        // AcceptanceDecision references it by content-hash. evidencePresent tracks
+        // whether MATERIAL work (a diff) exists — a report-only bundle is not
+        // evidence and cannot reach 'accepted'.
+        var acceptanceCreatedAt = DateTimeOffset.UtcNow;
+        var (evidence, evidencePresent) = BuildEvidenceBundle(
+            runId, contract, diffSnapshot, antResult.Ledger, acceptanceCreatedAt);
+
+        // Repair & learning: the Critic reviews the ledger AND the diff. Layer 1 is
+        // the mechanical floor derived from the (augmented) result + success
+        // criteria; Layer 2 is an LLM score combined deterministically against the
+        // governance threshold (ADR-0015). The diff lets it flag collateral edits
+        // unrelated to the failing test (AB#315). The review also yields the
+        // born-verified AcceptanceDecision.
+        var review = await _critic
+            .ReviewAsync(
+                contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot,
+                new AcceptanceInputs(evidence, evidencePresent, AcceptanceAttempt, AcceptanceMaxAttempts),
+                ct)
             .ConfigureAwait(false);
+        var verdict = review.Verdict;
+        var notes = review.Notes;
 
         // Phase 2 of ADR-0009: observational semantic grade. Runs only when
         // there's a diff to grade and the mechanical floor is Success — we
@@ -149,12 +173,63 @@ public sealed class Queen
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 
+        // AB#751: persist the acceptance verification record. ledgerEventRef stays
+        // null until AB#754 hash-chains it into the durable ledger.
+        await _runStore.WriteAcceptanceAsync(review.Decision, runId, ct).ConfigureAwait(false);
+
         if (finalFailureHandling is { } failure)
         {
             await _healer.HandleAsync(failure, contract, ct).ConfigureAwait(false);
         }
 
         return outcome;
+    }
+
+    // AB#751 (extracted from Queen.RunAsync for direct unit testing): assemble the
+    // Evidence Bundle from the run's material artifacts. Each diff entry becomes a
+    // Diff artifact referenced by content-hash (never inlined). evidencePresent is
+    // true iff at least one material (diff) artifact exists — a run with no file
+    // changes gets a single Report artifact so the bundle is schema-valid, but that
+    // report alone is NOT evidence and cannot reach 'accepted' (born-verified). The
+    // full execution trace is referenced via logsRef.
+    internal static (EvidenceBundle Bundle, bool EvidencePresent) BuildEvidenceBundle(
+        Ulid runId,
+        ExecutionContract contract,
+        DiffSnapshot diff,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        DateTimeOffset createdAt)
+    {
+        var artifacts = new List<ArtifactItem>();
+        foreach (var e in diff.Entries)
+        {
+            artifacts.Add(new ArtifactItem(
+                Name: e.Path,
+                Kind: ArtifactKind.Diff,
+                ContentRef: AcceptanceRefs.ContentRef(e.AfterContent),
+                MediaType: "text/x-diff"));
+        }
+
+        var evidencePresent = artifacts.Count > 0;
+        if (!evidencePresent)
+        {
+            artifacts.Add(new ArtifactItem(
+                Name: "no-file-changes",
+                Kind: ArtifactKind.Report,
+                ContentRef: AcceptanceRefs.ContentRef(runId.Value),
+                MediaType: "text/plain"));
+        }
+
+        var logsRef = AcceptanceRefs.ContentRef(JsonSerializer.Serialize(ledger, AQueenJson.Options));
+
+        var bundle = new EvidenceBundle(
+            TaskId: contract.TaskId.Value,
+            ContractRef: AcceptanceRefs.ContractRef(contract),
+            ProducedBy: new Producer(AgentId: "ide-ant", RunId: runId.Value, Model: contract.ModelProfileRef),
+            CreatedAt: createdAt,
+            Artifacts: artifacts,
+            LogsRef: logsRef);
+
+        return (bundle, evidencePresent);
     }
 
     // AB#46 (extracted from Queen.RunAsync body for direct unit testing):
