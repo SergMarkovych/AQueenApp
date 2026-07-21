@@ -8,10 +8,13 @@ using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
 using AQueen.Tests.Mocks;
 using AQueen.Types;
+using AQueen.Types.Configurations;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -69,7 +72,10 @@ namespace AQueen.Tests.Engine
             var ant = new IdeAnt(fakeGateway, dispatcher, runStore);
             var critic = new Critic(fakeGateway);
             var healer = new Healer(runStore);
-            var queen = new Queen(planner, critic, healer, ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []));
+            var recall = new MemoryRecall(
+                new MemoryStore(Path.Combine(_runsRoot, "memory")),
+                Options.Create(new RecallOptions()));
+            var queen = new Queen(planner, critic, healer, ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, NullLogger<Queen>.Instance);
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
             var runId = Ulid.New();

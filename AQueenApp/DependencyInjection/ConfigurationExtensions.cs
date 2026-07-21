@@ -26,6 +26,10 @@ public static partial class ServicesExtensions
         // Comms inbox consumer (AB#365). Default-OFF; the BackgroundService no-ops
         // unless InboxConsumer:Enabled is true (see InboxConsumerExtensions).
         services.Configure<InboxConsumerOptions>(configuration.GetSection(InboxConsumerOptions.SectionName));
+
+        // Governed cross-run memory recall (AB#746). Default-OFF; the recall read
+        // path returns null until Recall:Enabled is true (see MemoryRecall).
+        services.Configure<RecallOptions>(configuration.GetSection(RecallOptions.SectionName));
     }
 
     internal static void ValidateApprovalActionKinds(IConfiguration configuration)

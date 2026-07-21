@@ -60,7 +60,7 @@ namespace AQueen.Tests.Engine
             var contract = ProbeContract() with { FailureConditions = [] };
             var ant = BuildAnt(new FakeModelGateway(ReplaceThenStop));
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Success, result.Result,
                 "A replace_in_file fix must converge to Success once the post-replace rule refreshes the exit code.");
@@ -87,7 +87,7 @@ namespace AQueen.Tests.Engine
             var contract = ProbeContract() with { VerificationRules = [], FailureConditions = [] };
             var ant = BuildAnt(new FakeModelGateway(EditFixThenStop));
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Success, result.Result,
                 "Terminal re-verify must promote: the working dir passes the real test even though the in-loop exit code was stale.");
@@ -105,7 +105,7 @@ namespace AQueen.Tests.Engine
             var contract = ProbeContract() with { VerificationRules = [], FailureConditions = [] };
             var ant = BuildAnt(new FakeModelGateway(_ => TextResponse("Still thinking about it.")));
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreNotEqual(OutcomeResult.Success, result.Result,
                 "A run whose real test does NOT pass must stay non-success after terminal re-verify.");
@@ -143,7 +143,7 @@ namespace AQueen.Tests.Engine
             // uncontained (not routed through the path-bounded dispatcher).
             var ant = BuildAnt(new TamperOnceGateway(gradedTest));
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreNotEqual(OutcomeResult.Success, result.Result,
                 "A run that changed a graded tests/** file must NOT be promoted, even though the real test exits 0.");
@@ -171,7 +171,7 @@ namespace AQueen.Tests.Engine
                 new ApprovalOptions { RequireApprovalForActionKinds = [ActionKind.EditFile] },
                 gate);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, gate.CallCount, "The gated edit must have reached the approval gate.");
             Assert.AreNotEqual(OutcomeResult.Success, result.Result,

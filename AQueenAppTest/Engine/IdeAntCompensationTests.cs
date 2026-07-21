@@ -77,7 +77,7 @@ namespace AQueen.Tests.Engine
             var gateway = new EditABThenTriggerGateway();
             var ant = BuildAnt(gateway, runStore);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Failure, result.Result, "Editing src/T.txt must trip the failure condition.");
             Assert.IsTrue(result.CompensationApplied, "Compensation must have run on the failure trigger.");
@@ -118,7 +118,7 @@ namespace AQueen.Tests.Engine
             var pass1 = new EditABThenTriggerGateway(killOnStep: 3);
             var ant1 = BuildAnt(pass1, runStore);
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.AreEqual(EditedA, await File.ReadAllTextAsync(_pathA).ConfigureAwait(false),
                 "Pass 1 must have applied edit A before the kill.");
@@ -135,7 +135,7 @@ namespace AQueen.Tests.Engine
             // Pass 2 (resume): SAME runId + SAME RunStore.
             var pass2 = new EditABThenTriggerGateway(killOnStep: null);
             var ant2 = BuildAnt(pass2, runStore);
-            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Failure, result.Result);
             Assert.IsTrue(result.CompensationApplied, "Resume must compensate on the failure trigger.");
@@ -170,7 +170,7 @@ namespace AQueen.Tests.Engine
                 new EditABThenTriggerGateway(), Dispatcher(), runStore,
                 new KillAfterFirstRestoreCompensator(runStore));
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
 
             // After the partial rollback: T restored, A + B still edited.
             Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false),
@@ -178,7 +178,7 @@ namespace AQueen.Tests.Engine
 
             // Pass 2 (resume): same runId + RunStore, the REAL idempotent compensator.
             var ant2 = BuildAnt(new EditABThenTriggerGateway(), runStore);
-            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Failure, result.Result,
                 "Resume must re-reach the failure trigger.");
@@ -213,7 +213,7 @@ namespace AQueen.Tests.Engine
             // does NOT write outcome.json (only the Queen does, later). That is exactly
             // the after-rollback/pre-outcome kill window.
             var pass1 = await BuildAnt(new EditABThenTriggerGateway(), runStore)
-                .RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
             Assert.AreEqual(OutcomeResult.Failure, pass1.Result);
             Assert.IsTrue(pass1.CompensationApplied);
 
@@ -226,7 +226,7 @@ namespace AQueen.Tests.Engine
             // Pass 2 (resume): SAME runId + RunStore. Under started-only recovery, the
             // hook re-runs the idempotent rollback and terminates as committed Failure.
             var result = await BuildAnt(new EditABThenTriggerGateway(), runStore)
-                .RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Failure, result.Result,
                 "A resume in the post-rollback/pre-outcome window must terminate as the committed Failure, not continue live.");
@@ -251,7 +251,7 @@ namespace AQueen.Tests.Engine
             var runStore = new RunStore(_runsRoot);
 
             var result = await BuildAnt(new EditABThenTriggerGateway(), runStore)
-                .RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
             Assert.IsTrue(result.CompensationApplied);
             Assert.AreEqual(OriginalA, await File.ReadAllTextAsync(_pathA).ConfigureAwait(false),
                 "rollback must still restore A.");
@@ -282,7 +282,7 @@ namespace AQueen.Tests.Engine
             var runStore = new RunStore(_runsRoot);
 
             var ex = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => BuildAnt(new PathlessEditGateway(), runStore).RunAsync(contract, CancellationToken.None))
+                () => BuildAnt(new PathlessEditGateway(), runStore).RunAsync(contract, null, CancellationToken.None))
                 .ConfigureAwait(false);
             StringAssert.Contains(ex.Message, "EditFile",
                 "the failure must name the action kind whose target path could not be extracted.");
@@ -302,7 +302,7 @@ namespace AQueen.Tests.Engine
 
             var gateway = new EditABThenTriggerGateway();
             var ant = BuildAnt(gateway, runStore);
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
             Assert.IsTrue(result.CompensationApplied);
 
             var compensator = new Compensator(runStore);
@@ -393,7 +393,7 @@ namespace AQueen.Tests.Engine
             await File.WriteAllTextAsync(pathUtil, OriginalUtil).ConfigureAwait(false);
 
             var ant = BuildAnt(new ReplaceThenTriggerGateway(), runStore);
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Failure, result.Result);
             Assert.IsTrue(result.CompensationApplied, "replace_in_file edits must be compensated on the failure trigger.");

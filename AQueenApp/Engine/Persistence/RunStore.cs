@@ -5,6 +5,7 @@ using AQueen.Types;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
 using AQueen.Types.Serialization;
 
 namespace AQueen.App.Engine.Persistence;
@@ -42,6 +43,19 @@ public sealed class RunStore
         Directory.CreateDirectory(dir);
         var json = JsonSerializer.Serialize(contract, AQueenJson.Indented);
         await File.WriteAllTextAsync(Path.Combine(dir, "contract.json"), json, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    // AB#746: the recall snapshot that fed this run's ant. Same write shape as
+    // WriteContractAsync — recall.json is the join point for the AB#745 memory-FC
+    // attribution instrument.
+    public async Task WriteRecallAsync(Ulid runId, RecallContext recall, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(recall);
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        var json = JsonSerializer.Serialize(recall, AQueenJson.Indented);
+        await File.WriteAllTextAsync(Path.Combine(dir, "recall.json"), json, Utf8NoBom, ct)
             .ConfigureAwait(false);
     }
 

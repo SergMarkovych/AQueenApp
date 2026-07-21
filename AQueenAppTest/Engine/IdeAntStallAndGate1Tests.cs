@@ -53,7 +53,7 @@ namespace AQueen.Tests.Engine
             var gateway = new SameActionGateway();
             var ant = BuildAnt(gateway, runStore);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Stopped, result.Result);
             Assert.IsNotNull(result.FailureHandling);
@@ -76,7 +76,7 @@ namespace AQueen.Tests.Engine
             var gateway = new DistinctActionGateway();
             var ant = BuildAnt(gateway, runStore);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsNotNull(result.FailureHandling);
             Assert.AreNotEqual(StopCondition.Stuck, result.FailureHandling!.StopCondition,
@@ -95,7 +95,7 @@ namespace AQueen.Tests.Engine
             var gateway = new Gate1FlagGateway();
             var ant = BuildAnt(gateway, runStore);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             var step3 = result.Ledger.Single(e => e.StepNumber == 3);
             Assert.IsNotNull(step3.Gate1Verdict, "Gate-1 ran at step 3, so its verdict must be on that ledger entry.");
@@ -117,7 +117,7 @@ namespace AQueen.Tests.Engine
             var gateway = new Gate1ProceedGateway();
             var ant = BuildAnt(gateway, runStore);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             var step3 = result.Ledger.Single(e => e.StepNumber == 3);
             Assert.IsNotNull(step3.Gate1Verdict);
@@ -140,7 +140,7 @@ namespace AQueen.Tests.Engine
             var pass1 = new Gate1KillGateway(killOnStep: 4);
             var ant1 = BuildAnt(pass1, runStore);
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.AreEqual(1, pass1.Gate1LiveCallCount, "Pass 1 must make exactly one live gate1 call (step 3).");
 
@@ -152,7 +152,7 @@ namespace AQueen.Tests.Engine
 
             var pass2 = new Gate1KillGateway(killOnStep: null);
             var ant2 = BuildAnt(pass2, runStore);
-            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(0, pass2.Gate1LiveCallCount,
                 "Resume must replay the journaled gate1 verdict — zero live gate1 calls on resume.");
@@ -171,7 +171,7 @@ namespace AQueen.Tests.Engine
             var freshStore = new RunStore(Path.Combine(_runsRoot, "fresh"));
             var freshGateway = new Gate1KillGateway(killOnStep: null);
             var freshAnt = BuildAnt(freshGateway, freshStore);
-            var freshResult = await freshAnt.RunAsync(freshContract, CancellationToken.None).ConfigureAwait(false);
+            var freshResult = await freshAnt.RunAsync(freshContract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, freshGateway.Gate1LiveCallCount,
                 "The uninterrupted control run makes exactly one live gate1 call (step 3).");
@@ -201,7 +201,7 @@ namespace AQueen.Tests.Engine
             var gateway = new Gate1FlagGateway();
             var ant = BuildAnt(gateway, runStore);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Stopped, result.Result);
             Assert.IsNotNull(result.FailureHandling);

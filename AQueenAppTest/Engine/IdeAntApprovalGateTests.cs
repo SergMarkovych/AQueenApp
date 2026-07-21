@@ -53,7 +53,7 @@ namespace AQueen.Tests.Engine
             var gate = new FakeApprovalGate(ApprovalDecision.Allow("approved by human"));
             var ant = BuildAnt(ReadThenEditThenStop, GateKinds(ActionKind.EditFile), gate);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, gate.CallCount, "The gate should have been consulted exactly once (for the edit).");
             var patched = await File.ReadAllTextAsync(_calculatorPath).ConfigureAwait(false);
@@ -72,7 +72,7 @@ namespace AQueen.Tests.Engine
             var gate = new FakeApprovalGate(ApprovalDecision.Deny("approval_denied"));
             var ant = BuildAnt(ReadThenEditThenStop, GateKinds(ActionKind.EditFile), gate);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             var afterRun = await File.ReadAllTextAsync(_calculatorPath).ConfigureAwait(false);
             Assert.AreEqual(_originalCalculator, afterRun, "Denied edit must NOT have been dispatched (file unchanged).");
@@ -94,7 +94,7 @@ namespace AQueen.Tests.Engine
             var gate = new FakeApprovalGate(ApprovalDecision.Deny("approval_timeout"));
             var ant = BuildAnt(ReadThenEditThenStop, GateKinds(ActionKind.EditFile), gate);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             var afterRun = await File.ReadAllTextAsync(_calculatorPath).ConfigureAwait(false);
             Assert.AreEqual(_originalCalculator, afterRun, "Timed-out gated edit must NOT have been dispatched.");
@@ -116,7 +116,7 @@ namespace AQueen.Tests.Engine
             var patched0 = await File.ReadAllTextAsync(_calculatorPath).ConfigureAwait(false);
             Assert.AreEqual(_originalCalculator, patched0);
 
-            _ = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            _ = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(0, gate.CallCount, "With gating off the gate must never be consulted.");
             var patched = await File.ReadAllTextAsync(_calculatorPath).ConfigureAwait(false);

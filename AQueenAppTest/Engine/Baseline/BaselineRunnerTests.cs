@@ -75,7 +75,7 @@ namespace AQueen.Tests.Engine.Baseline
             var ant = new BaselineAnt(gateway, BuildDispatcher());
             var contract = new BaselineContractBuilder().Build("fix the calculator", _workingDir, Ulid.New());
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Success, result.Result);
             Assert.IsNull(result.FailureHandling, "clean done must not produce FailureHandling.");

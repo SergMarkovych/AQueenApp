@@ -1,4 +1,5 @@
 using AQueen.Types.Contracts;
+using AQueen.Types.Memory;
 
 namespace AQueen.App.Engine.Ants;
 
@@ -11,5 +12,8 @@ namespace AQueen.App.Engine.Ants;
 // Supports property here) gets extracted — see ADR-0004 trigger conditions.
 public interface IExecutionAnt
 {
-    Task<AntRunResult> RunAsync(ExecutionContract contract, CancellationToken ct);
+    // AB#746: recall is the governed suspect-by-default cross-run memory context, or
+    // null when recall is disarmed. Only the governed Queen supplies it; the A-prime
+    // baseline path passes null by construction (it must never see recall).
+    Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext? recall, CancellationToken ct);
 }

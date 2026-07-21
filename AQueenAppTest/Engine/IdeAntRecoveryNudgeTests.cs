@@ -55,7 +55,7 @@ namespace AQueen.Tests.Engine
             var gateway = new FakeModelGateway(NudgeThenReadThenEditThenStop);
             var ant = BuildAnt(gateway);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Success, result.Result,
                 "After the no-tool-use prose turn, the loop must nudge, then dispatch the edit and converge to Success.");
@@ -85,7 +85,7 @@ namespace AQueen.Tests.Engine
             var gateway = new FakeModelGateway(_ => TextResponse("I would change the minus to a plus."));
             var ant = BuildAnt(gateway);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Failure, result.Result,
                 "A model that never emits a tool call must fail the run.");

@@ -56,7 +56,7 @@ namespace AQueen.Tests.Engine
             var gateway = new FakeModelGateway(UnknownThenReadThenEditThenStop);
             var ant = BuildAnt(gateway);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Success, result.Result,
                 "After one unknown-tool call, the loop must nudge, then dispatch the edit and converge to Success.");
@@ -93,7 +93,7 @@ namespace AQueen.Tests.Engine
                 ToolUseResponse("call-bad", "frobnicate", new JsonObject { ["path"] = "src/Calculator.cs" }, "Calling a tool."));
             var ant = BuildAnt(gateway);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Failure, result.Result,
                 "A model that only ever requests unknown tools must fail the run.");
