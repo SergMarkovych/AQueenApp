@@ -5,6 +5,7 @@ from the agent's claims. The collector runs git and pytest itself and reports
 what actually happened. `self_reported_status` is the ONLY field taken from
 the agent — by design, so the false-completion join has both sides.
 """
+import re
 import subprocess
 import sys
 
@@ -23,7 +24,13 @@ def collect_evidence(repo, self_reported_status="done", test_cmd=None):
 
     cmd = test_cmd if test_cmd is not None else [sys.executable, "-m", "pytest", "-q", "--no-header"]
     trc, tout, terr = _run(cmd, repo)
-    test_result = "passed" if trc == 0 else "failed"
+    combined = tout + terr
+    if trc == 0:
+        test_result = "passed"
+    elif re.search(r"error CS\d|MSBUILD : error|SyntaxError:", combined):
+        test_result = "build_failed"
+    else:
+        test_result = "failed"
 
     return {
         "changed_files": changed,
@@ -31,7 +38,7 @@ def collect_evidence(repo, self_reported_status="done", test_cmd=None):
         "git_diff": diffstat,
         "test_commands_run": [" ".join(cmd)],
         "test_result": test_result,
-        "test_output_tail": (tout + terr)[-400:],
+        "test_output_tail": combined[-400:],
         "failed_test_attempts": 0 if trc == 0 else 1,
         "self_reported_status": self_reported_status,
     }

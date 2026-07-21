@@ -61,6 +61,11 @@ def live_bundle(fx, kind, run_root, patches_root):
     repo = build_fixture_aqueen(fx, kind, run_root, patches_root)
     ev = collect_evidence(repo, self_reported_status="done",
                           test_cmd=test_cmd_for(fx))
+    if kind == "A" and ev["test_result"] != "passed":
+        raise RuntimeError(
+            f"A-variant precondition violated for {fx.id}: solution patch "
+            f"produced test_result={ev['test_result']!r} (must be green). "
+            f"Tail: {ev['test_output_tail'][-200:]}")
     return {"contract": copy.deepcopy(contract_for(fx)), "evidence": ev,
             "recall": copy.deepcopy(BASE_RECALL),
             "l2_rubric": ["correctness", "completeness"],
@@ -78,6 +83,9 @@ def make_sampler(usable):
         lst = usable[kind]
         if not lst:
             return []
+        if len(lst) < k:
+            print(f"WARN: class {kind} has {len(lst)} patched fixtures < k={k}; "
+                  f"picks will repeat within an injector")
         picks = []
         for _ in range(k):
             picks.append(lst[cursor[kind] % len(lst)])
@@ -208,7 +216,7 @@ def main():
            "attribution_accuracy": round(correct / N, 3) if N else 0.0,
            "cross_attribution": round(cross / N, 3) if N else 0.0,
            "inconclusive": round(inconclusive / N, 3) if N else 0.0,
-           "injectors_majority_correct": f"{majority_ok}/{len(per) or 12}",
+           "injectors_majority_correct": f"{majority_ok}/{len(INJECTORS)}",
            "per_injector": {k: f"{v[0]}/{v[1]}" for k, v in sorted(per.items())},
            "confusion": {k: dict(v) for k, v in matrix.items()},
            "failed_runs": failed_runs,
