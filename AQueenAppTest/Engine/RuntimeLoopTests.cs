@@ -95,6 +95,14 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(File.Exists(Path.Combine(runDir, "outcome.json")), "outcome.json missing");
             Assert.IsTrue(File.Exists(Path.Combine(runDir, "outcome.md")), "outcome.md missing");
 
+            // AB#746 ablation purity: recall is disarmed (default RecallOptions), so the
+            // governed spine is byte-identical to the pre-recall path — RecallAsync
+            // returns null and no recall.json is written. (The disabled-path prompt is
+            // asserted to keep exactly its two parts in
+            // IdeAntPromptTests.RunAsync_FirstStep_SendsContractContextInSystemPrompt.)
+            Assert.IsFalse(File.Exists(Path.Combine(runDir, "recall.json")),
+                "recall.json must NOT be written when recall is disabled.");
+
             // Ledger has at least the read + edit steps.
             var ledgerLines = await File.ReadAllLinesAsync(Path.Combine(runDir, "ledger.jsonl")).ConfigureAwait(false);
             Assert.IsTrue(ledgerLines.Length >= 2, $"Expected >= 2 ledger entries; got {ledgerLines.Length}.");

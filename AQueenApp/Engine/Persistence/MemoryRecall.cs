@@ -30,33 +30,43 @@ public sealed class MemoryRecall(IMemoryStore store, IOptions<RecallOptions> opt
         var all = await _store.ReadAllAsync(ct).ConfigureAwait(false);
 
         // Group by the writer's conflict key. Serving a superseded value is a
-        // MEMORY-class false completion, so return ONLY the latest event per group
-        // (by RecordedAt, tie-break EventId); the count of earlier events rides along
-        // as SupersededCount rather than being returned as stale claims.
-        var claims = all
-            .GroupBy(e => (e.Kind, Subject: e.Subject.Trim()))
+        // MEMORY-class false completion, so return ONLY the latest event per group,
+        // with earlier events counted as SupersededCount rather than returned as
+        // stale claims. "Latest" ties on RecordedAt break by APPEND ORDER (the
+        // store's file order = index), never by EventId: a Ulid's low 80 bits are
+        // random and non-monotonic, so an EventId tie-break would pick the winner
+        // ~50/50 and could surface the superseded value.
+        var indexed = all
+            .Select((e, index) => (Event: e, Index: index))
+            .ToList();
+
+        var claims = indexed
+            .GroupBy(x => (x.Event.Kind, Subject: x.Event.Subject.Trim()))
             .Select(g =>
             {
                 var ordered = g
-                    .OrderByDescending(e => e.RecordedAt)
-                    .ThenByDescending(e => e.EventId.Value, StringComparer.Ordinal)
+                    .OrderByDescending(x => x.Event.RecordedAt)
+                    .ThenByDescending(x => x.Index)
                     .ToList();
                 var latest = ordered[0];
-                return new RecalledClaim(
-                    EventId: latest.EventId,
-                    SourceRunId: latest.SourceRunId,
-                    Kind: latest.Kind,
-                    Subject: g.Key.Subject,
-                    Content: latest.Content,
-                    RecordedAt: latest.RecordedAt,
-                    ConflictsWith: latest.ConflictsWith ?? [],
-                    SupersededCount: ordered.Count - 1,
-                    Suspect: true);
+                return (
+                    Claim: new RecalledClaim(
+                        EventId: latest.Event.EventId,
+                        SourceRunId: latest.Event.SourceRunId,
+                        Kind: latest.Event.Kind,
+                        Subject: g.Key.Subject,
+                        Content: latest.Event.Content,
+                        RecordedAt: latest.Event.RecordedAt,
+                        ConflictsWith: latest.Event.ConflictsWith ?? [],
+                        SupersededCount: ordered.Count - 1,
+                        Suspect: true),
+                    LatestIndex: latest.Index);
             })
-            .OrderByDescending(c => string.Equals(c.Subject, trimmedGoal, StringComparison.Ordinal))
-            .ThenByDescending(c => c.RecordedAt)
-            .ThenByDescending(c => c.EventId.Value, StringComparer.Ordinal)
+            .OrderByDescending(c => string.Equals(c.Claim.Subject, trimmedGoal, StringComparison.Ordinal))
+            .ThenByDescending(c => c.Claim.RecordedAt)
+            .ThenByDescending(c => c.LatestIndex)
             .Take(_options.MaxClaims)
+            .Select(c => c.Claim)
             .ToList();
 
         return new RecallContext(claims);

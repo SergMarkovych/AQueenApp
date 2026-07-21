@@ -1124,8 +1124,11 @@ public sealed class IdeAnt : IExecutionAnt
 
         foreach (var claim in recall.Claims)
         {
+            // Subject is JSON-escaped exactly like Content: a subject containing a
+            // newline or quote must not fabricate structure and break the one-line
+            // quarantine framing (a structural prompt-injection surface).
             sb.Append("- kind=").Append(WireKind(claim.Kind))
-              .Append(" subject=\"").Append(claim.Subject).Append('"')
+              .Append(" subject=").Append(JsonSerializer.Serialize(claim.Subject, AQueenJson.Options))
               .Append(" source_run=").Append(claim.SourceRunId.Value)
               .Append(" recorded_at=").Append(claim.RecordedAt.ToString("O", CultureInfo.InvariantCulture))
               .Append(" conflicts=").Append(claim.ConflictsWith.Count.ToString(CultureInfo.InvariantCulture))

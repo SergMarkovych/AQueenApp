@@ -89,6 +89,38 @@ public class MemoryRecallTests
     }
 
     [TestMethod]
+    public async Task RecallAsync_IdenticalRecordedAt_ReturnsLastAppendedDeterministically()
+    {
+        // Ground truth for "latest" on a RecordedAt tie is APPEND ORDER, not EventId
+        // (Ulid low bits are random). v2 is appended after v1 with an identical fixed
+        // clock; recall must ALWAYS return v2. Looped to catch any nondeterminism.
+        var fixedAt = DateTimeOffset.Parse("2026-06-20T10:00:00+00:00");
+        for (var i = 0; i < 20; i++)
+        {
+            var root = Path.Combine(Path.GetTempPath(), $"aqueen-recall-tie-{Guid.NewGuid():N}");
+            try
+            {
+                var store = new MemoryStore(root);
+                await store.AppendAsync(Event(MemoryEventKind.Decision, "goal", "{\"v\":1}", fixedAt), CancellationToken.None);
+                await store.AppendAsync(Event(MemoryEventKind.Decision, "goal", "{\"v\":2}", fixedAt), CancellationToken.None);
+                var recall = new MemoryRecall(store, Options.Create(new RecallOptions { Enabled = true }));
+
+                var result = await recall.RecallAsync("goal", CancellationToken.None);
+
+                Assert.IsNotNull(result);
+                Assert.AreEqual(1, result.Claims.Count);
+                Assert.AreEqual(2, result.Claims[0].Content.GetProperty("v").GetInt32(),
+                    $"Iteration {i}: last-appended (v2) must win a RecordedAt tie.");
+                Assert.AreEqual(1, result.Claims[0].SupersededCount);
+            }
+            finally
+            {
+                try { Directory.Delete(root, recursive: true); } catch (IOException) { }
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task RecallAsync_SameSubjectDifferentKind_ReturnsSeparateClaims()
     {
         var store = Store();

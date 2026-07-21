@@ -150,23 +150,49 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void BuildRecallContext_IsDeterministic()
+        public void BuildRecallContext_TwoEqualMultiClaimContexts_RenderIdenticallyInClaimOrder()
         {
-            var context = new RecallContext(
+            // Two independently-constructed contexts with the SAME claims in the SAME
+            // order (fixed EventId/SourceRunId so the render is comparable) must produce
+            // byte-identical output, and the rendered claim order must follow the list.
+            var eventIdA = Ulid.Parse("01J0000000000000000000000A");
+            var runIdA = Ulid.Parse("01J0000000000000000000000B");
+            var eventIdB = Ulid.Parse("01J0000000000000000000000C");
+            var runIdB = Ulid.Parse("01J0000000000000000000000D");
+
+            RecallContext Build() => new(
             [
                 new RecalledClaim(
-                    EventId: Ulid.New(),
-                    SourceRunId: Ulid.New(),
-                    Kind: MemoryEventKind.Fact,
-                    Subject: "schema:orders.total",
-                    Content: JsonSerializer.Deserialize<JsonElement>("{\"type\":\"decimal\"}", AQueenJson.Options),
+                    EventId: eventIdA,
+                    SourceRunId: runIdA,
+                    Kind: MemoryEventKind.Decision,
+                    Subject: "first",
+                    Content: JsonSerializer.Deserialize<JsonElement>("{\"n\":1}", AQueenJson.Options),
                     RecordedAt: DateTimeOffset.Parse("2026-06-20T10:15:00+00:00"),
+                    ConflictsWith: [],
+                    SupersededCount: 0,
+                    Suspect: true),
+                new RecalledClaim(
+                    EventId: eventIdB,
+                    SourceRunId: runIdB,
+                    Kind: MemoryEventKind.Fact,
+                    Subject: "second",
+                    Content: JsonSerializer.Deserialize<JsonElement>("{\"n\":2}", AQueenJson.Options),
+                    RecordedAt: DateTimeOffset.Parse("2026-06-20T10:16:00+00:00"),
                     ConflictsWith: [],
                     SupersededCount: 0,
                     Suspect: true),
             ]);
 
-            Assert.AreEqual(IdeAnt.BuildRecallContext(context), IdeAnt.BuildRecallContext(context));
+            var first = IdeAnt.BuildRecallContext(Build());
+            var second = IdeAnt.BuildRecallContext(Build());
+
+            Assert.AreEqual(first, second);
+            // Claim order is preserved: "first" is rendered before "second".
+            Assert.IsTrue(
+                first.IndexOf("subject=\"first\"", StringComparison.Ordinal)
+                    < first.IndexOf("subject=\"second\"", StringComparison.Ordinal),
+                "Claims must render in list order.");
         }
 
         private static string LocateFixture()
