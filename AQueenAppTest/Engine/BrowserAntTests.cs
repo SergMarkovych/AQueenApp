@@ -21,7 +21,7 @@ namespace AQueen.Tests.Engine
             {
                 var contract = ContractFactory.IdeContract(workingDir);
                 await Assert.ThrowsExactlyAsync<NotImplementedException>(
-                    () => ant.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                    () => ant.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
             }
             finally
             {

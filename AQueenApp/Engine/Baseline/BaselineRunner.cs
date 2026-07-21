@@ -59,7 +59,9 @@ public sealed class BaselineRunner
         // Persist the contract purely for audit symmetry with a governed run.
         await _runStore.WriteContractAsync(contract, ct).ConfigureAwait(false);
 
-        var antResult = await _ant.RunAsync(contract, ct).ConfigureAwait(false);
+        // AB#746: null recall by construction — the A-prime baseline must never see
+        // cross-run memory (see BaselineAnt.RunAsync).
+        var antResult = await _ant.RunAsync(contract, recall: null, ct).ConfigureAwait(false);
 
         // Diff snapshot is observational audit only (no Critic consumes it here).
         var diffSnapshot = _diffSnapshotter.Compute(runId, antResult.Ledger);

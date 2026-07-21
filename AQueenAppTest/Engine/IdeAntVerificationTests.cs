@@ -49,7 +49,7 @@ namespace AQueen.Tests.Engine
             // Pre-AB#43 behavior: VerificationStatus.Partial. Post-fix: Pass.
             var ant = BuildAnt(ScriptListFilesThenStop);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             var listFilesEntry = result.Ledger
                 .First(e => e.ChosenAction.Kind == ActionKind.ListFiles);
@@ -86,7 +86,7 @@ namespace AQueen.Tests.Engine
             ]);
             var ant = new IdeAnt(gateway, dispatcher, runStore);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsTrue(callCount >= 2,
                 $"Gateway must be called at least twice: once for list_files, once for the stop decision. Got {callCount}. " +
@@ -112,7 +112,7 @@ namespace AQueen.Tests.Engine
             var ant = BuildAnt(ScriptEditFileThenStop);
             var contractWithoutEditRule = IdeContract(_fixtureDir) with { VerificationRules = [] };
 
-            var result = await ant.RunAsync(contractWithoutEditRule, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contractWithoutEditRule, null, CancellationToken.None).ConfigureAwait(false);
 
             var editEntry = result.Ledger
                 .FirstOrDefault(e => e.ChosenAction.Kind == ActionKind.EditFile);

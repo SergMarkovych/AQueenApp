@@ -8,10 +8,13 @@ using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
 using AQueen.Tests.Mocks;
 using AQueen.Types;
+using AQueen.Types.Configurations;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -69,7 +72,10 @@ namespace AQueen.Tests.Engine
             var ant = new IdeAnt(fakeGateway, dispatcher, runStore);
             var critic = new Critic(fakeGateway);
             var healer = new Healer(runStore);
-            var queen = new Queen(planner, critic, healer, ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []));
+            var recall = new MemoryRecall(
+                new MemoryStore(Path.Combine(_runsRoot, "memory")),
+                Options.Create(new RecallOptions()));
+            var queen = new Queen(planner, critic, healer, ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, NullLogger<Queen>.Instance);
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
             var runId = Ulid.New();
@@ -88,6 +94,14 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(File.Exists(Path.Combine(runDir, "ledger.jsonl")), "ledger.jsonl missing");
             Assert.IsTrue(File.Exists(Path.Combine(runDir, "outcome.json")), "outcome.json missing");
             Assert.IsTrue(File.Exists(Path.Combine(runDir, "outcome.md")), "outcome.md missing");
+
+            // AB#746 ablation purity: recall is disarmed (default RecallOptions), so the
+            // governed spine is byte-identical to the pre-recall path — RecallAsync
+            // returns null and no recall.json is written. (The disabled-path prompt is
+            // asserted to keep exactly its two parts in
+            // IdeAntPromptTests.RunAsync_FirstStep_SendsContractContextInSystemPrompt.)
+            Assert.IsFalse(File.Exists(Path.Combine(runDir, "recall.json")),
+                "recall.json must NOT be written when recall is disabled.");
 
             // Ledger has at least the read + edit steps.
             var ledgerLines = await File.ReadAllLinesAsync(Path.Combine(runDir, "ledger.jsonl")).ConfigureAwait(false);

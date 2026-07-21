@@ -36,6 +36,10 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IMemoryStore>(),
             sp.GetRequiredService<TimeProvider>()));
 
+        // AB#746: the governed cross-run READ half. Deterministic; default-OFF via
+        // RecallOptions (returns null until Recall:Enabled).
+        services.AddSingleton<IMemoryRecall, MemoryRecall>();
+
         // Body capture (debug-only). NullModelBodyCapturer is a no-op;
         // JsonlModelBodyCapturer writes raw bodies to model-bodies.jsonl.
         // Selected via ModelGateway:CaptureBodies.

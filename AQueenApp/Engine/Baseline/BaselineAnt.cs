@@ -11,6 +11,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
 
 namespace AQueen.App.Engine.Baseline;
 
@@ -76,7 +77,11 @@ public sealed class BaselineAnt : IExecutionAnt
         _clock = clock;
     }
 
-    public async Task<AntRunResult> RunAsync(ExecutionContract contract, CancellationToken ct)
+    // AB#746: recall is accepted for IExecutionAnt parity but deliberately ignored —
+    // the A-prime baseline must never consume cross-run memory (its results have to
+    // stay uncontaminated by the governed path's accumulated knowledge). The caller
+    // (BaselineRunner) always passes null; ignoring it here is the structural backstop.
+    public async Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext? recall, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
 

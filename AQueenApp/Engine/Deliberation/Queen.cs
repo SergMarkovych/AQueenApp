@@ -7,6 +7,8 @@ using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
+using Microsoft.Extensions.Logging;
 
 namespace AQueen.App.Engine.Deliberation;
 
@@ -24,10 +26,12 @@ public sealed class Queen
     private readonly SemanticGrader _semanticGrader;
     private readonly IReferenceTestsRunner _referenceTestsRunner;
     private readonly IDomainVerificationRunner _domainVerificationRunner;
+    private readonly IMemoryRecall _recall;
+    private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -38,6 +42,8 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(semanticGrader);
         ArgumentNullException.ThrowIfNull(referenceTestsRunner);
         ArgumentNullException.ThrowIfNull(domainVerificationRunner);
+        ArgumentNullException.ThrowIfNull(recall);
+        ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
         _critic = critic;
         _healer = healer;
@@ -47,6 +53,8 @@ public sealed class Queen
         _semanticGrader = semanticGrader;
         _referenceTestsRunner = referenceTestsRunner;
         _domainVerificationRunner = domainVerificationRunner;
+        _recall = recall;
+        _logger = logger;
     }
 
     // The runId is supplied by the caller (the HTTP layer registers a run and
@@ -73,8 +81,29 @@ public sealed class Queen
 
         await _runStore.WriteContractAsync(contract, ct).ConfigureAwait(false);
 
+        // AB#746: governed cross-run recall. Null when disarmed (default-OFF) — the
+        // ant then behaves exactly as before. Best-effort: recall is illumination, not
+        // load-bearing, so a read/persist failure must NOT fail an otherwise-valid run
+        // (same stance as RunModeDispatcher.RecordMemoryAsync). recall.json is the
+        // join point for the AB#745 memory-FC attribution instrument.
+        RecallContext? recall = null;
+        try
+        {
+            recall = await _recall.RecallAsync(goal, ct).ConfigureAwait(false);
+            if (recall is not null)
+            {
+                await _runStore.WriteRecallAsync(runId, recall, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex,
+                "Governed recall failed for run {RunId}; continuing without recall.", runId);
+            recall = null;
+        }
+
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.
-        var antResult = await _ant.RunAsync(contract, ct).ConfigureAwait(false);
+        var antResult = await _ant.RunAsync(contract, recall, ct).ConfigureAwait(false);
 
         // Phase 2 of ADR-0010: for contracts with ReferenceTestsCheck
         // criteria, materialize the hidden test set into workingDir/tests/

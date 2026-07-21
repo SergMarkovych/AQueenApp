@@ -64,7 +64,7 @@ namespace AQueen.Tests.Engine
             var ant1 = BuildAnt(pass1Gateway, spyEdit, runStore);
 
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.AreEqual(1, spyEdit.InvocationCount, "Pass 1 must apply the edit exactly once before the kill.");
             var afterPass1 = await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false);
@@ -84,7 +84,7 @@ namespace AQueen.Tests.Engine
             var pass2Gateway = new ScriptedGateway(killOnStep: null);
             var ant2 = BuildAnt(pass2Gateway, spyEdit2, runStore);
 
-            _ = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            _ = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(0, spyEdit2.InvocationCount,
                 "Resume must NOT re-execute the journaled edit — its side-effect already landed in pass 1.");
@@ -115,7 +115,7 @@ namespace AQueen.Tests.Engine
             var gateway = new ScriptedGateway(killOnStep: null);
             var ant = BuildAnt(gateway, spyEdit, runStore);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, spyEdit.InvocationCount, "An uninterrupted run applies the edit exactly once.");
             var content = await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false);
@@ -151,7 +151,7 @@ namespace AQueen.Tests.Engine
             var ant1 = BuildAnt(pass1Gateway, spyEdit1, runStore, clock);
 
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.AreEqual(1, spyEdit1.InvocationCount, "Pass 1 must apply the edit exactly once before the kill.");
 
@@ -164,7 +164,7 @@ namespace AQueen.Tests.Engine
             var pass2Gateway = new ScriptedGateway(killOnStep: null);
             var ant2 = BuildAnt(pass2Gateway, spyEdit2, runStore, clock);
 
-            var resumed = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var resumed = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(0, spyEdit2.InvocationCount,
                 "Resume must replay the journaled edit, not re-execute it — even resuming an hour past the original deadline.");
@@ -277,7 +277,7 @@ namespace AQueen.Tests.Engine
             var ant1 = BuildAskOwnerAnt(pass1Gateway, awaiter1, runStore);
 
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.AreEqual(1, awaiter1.CallCount, "Pass 1 must await the owner exactly once before the kill.");
 
@@ -295,7 +295,7 @@ namespace AQueen.Tests.Engine
             var pass2Gateway = new AskOwnerGateway(killOnStep: null);
             var ant2 = BuildAskOwnerAnt(pass2Gateway, awaiter2, runStore);
 
-            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(0, awaiter2.CallCount,
                 "Resume must NOT re-prompt the owner — the answer already landed in pass 1.");
@@ -327,7 +327,7 @@ namespace AQueen.Tests.Engine
             var ant1 = BuildApprovalAnt(new ScriptedGateway(killOnStep: 2), spyEdit1, gate1, runStore);
 
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.AreEqual(1, gate1.CallCount, "Pass 1 must consult the gate exactly once before the kill.");
             Assert.AreEqual(1, spyEdit1.InvocationCount, "Pass 1 must apply the approved edit exactly once.");
@@ -349,7 +349,7 @@ namespace AQueen.Tests.Engine
             var gate2 = new CountingApprovalGate(ApprovalDecision.Deny("must never be asked on resume"));
             var ant2 = BuildApprovalAnt(new ScriptedGateway(killOnStep: null), spyEdit2, gate2, runStore);
 
-            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(0, gate2.CallCount,
                 "Resume must NOT re-ask the gate — the decision already landed in pass 1.");
@@ -388,7 +388,7 @@ namespace AQueen.Tests.Engine
             var spyEdit1 = new SpyEditFileHandler();
             var ant1 = BuildAnt(new ScriptedGateway(killOnStep: 2), spyEdit1, runStore);
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.IsTrue(runStore.HasJournal(runId), "Pass 1 must leave a journal on disk.");
             Assert.IsFalse(runStore.HasOutcome(runId), "Pass 1 (killed mid-run) must NOT have written an outcome.");
@@ -409,7 +409,7 @@ namespace AQueen.Tests.Engine
             // continues live to a terminal outcome.
             var spyEdit2 = new SpyEditFileHandler();
             var ant2 = BuildAnt(new ScriptedGateway(killOnStep: null), spyEdit2, runStore);
-            var outcome = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var outcome = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(0, spyEdit2.InvocationCount, "Resume must replay the journaled edit, not re-execute it.");
             Assert.AreEqual(1, spyEdit1.InvocationCount + spyEdit2.InvocationCount,
@@ -463,7 +463,7 @@ namespace AQueen.Tests.Engine
             var ant1 = BuildAskOwnerAnt(pass1Gateway, awaiter1, runStore);
 
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => ant1.RunAsync(contract, CancellationToken.None)).ConfigureAwait(false);
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.AreEqual(1, awaiter1.CallCount, "Pass 1 must await the owner exactly once before the kill.");
 
@@ -481,7 +481,7 @@ namespace AQueen.Tests.Engine
             var pass2Gateway = new AskOwnerGateway(killOnStep: null);
             var ant2 = BuildAskOwnerAnt(pass2Gateway, awaiter2, runStore);
 
-            var result = await ant2.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, awaiter2.CallCount,
                 "Resume must re-prompt the owner exactly once — the question was never answered before the kill.");

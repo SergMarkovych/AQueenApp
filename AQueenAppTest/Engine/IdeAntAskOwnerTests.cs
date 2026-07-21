@@ -57,7 +57,7 @@ namespace AQueen.Tests.Engine
             var ant = BuildAnt(AskThenStop(question), awaiter);
 
             // Phase 2 — Capture: run the loop (the script asks once, then stops).
-            _ = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            _ = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             // Phase 3/4 — Action already ran; assert the awaiter was consulted with
             // the model's question and the contract's RunId.
@@ -77,7 +77,7 @@ namespace AQueen.Tests.Engine
             var gateway = new RecordingFakeModelGateway(AskThenStop("Which operator?"));
             var ant = BuildAnt(gateway, awaiter);
 
-            _ = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            _ = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             // The request AFTER the ask must contain the answer in its messages.
             var sawAnswer = gateway.Requests
@@ -98,7 +98,7 @@ namespace AQueen.Tests.Engine
             var gateway = new RecordingFakeModelGateway(AskThenEditThenStop("Which operator?"));
             var ant = BuildAnt(gateway, awaiter);
 
-            var result = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(OutcomeResult.Stopped, result.Result, "A timed-out AskOwner safe-pauses (Stopped), not failure.");
             Assert.IsNotNull(result.FailureHandling);
@@ -145,7 +145,7 @@ namespace AQueen.Tests.Engine
             var gateway = new RecordingFakeModelGateway(AskThenStop("Which operator?"));
             var ant = BuildAnt(gateway, awaiter);
 
-            _ = await ant.RunAsync(IdeContract(_fixtureDir), CancellationToken.None).ConfigureAwait(false);
+            _ = await ant.RunAsync(IdeContract(_fixtureDir), null, CancellationToken.None).ConfigureAwait(false);
 
             var firstRequest = gateway.Requests[0];
             Assert.IsTrue(

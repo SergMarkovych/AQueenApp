@@ -70,7 +70,7 @@ namespace AQueen.Tests.Engine
             var gateway = new FakeModelGateway(ReadThenEditThenStop);
             var ant = BuildAnt(gateway);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             // The run stopped as a Failure via the src/** FailureCondition.
             Assert.AreEqual(OutcomeResult.Failure, result.Result,

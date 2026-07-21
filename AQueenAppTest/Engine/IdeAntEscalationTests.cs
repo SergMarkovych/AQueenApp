@@ -58,7 +58,7 @@ namespace AQueen.Tests.Engine
             var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath);
             var ant = BuildAnt(gateway, new RunStore(_runsRoot), fakeDelegate, enabled: false);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(0, fakeDelegate.CallCount, "Delegate must NEVER be called with escalation disabled.");
             Assert.AreEqual(OutcomeResult.Stopped, result.Result);
@@ -77,7 +77,7 @@ namespace AQueen.Tests.Engine
             var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath);
             var ant = BuildAnt(gateway, new RunStore(_runsRoot), fakeDelegate, enabled: true);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, fakeDelegate.CallCount, "Delegate must be called exactly once.");
             Assert.AreEqual(OutcomeResult.Success, result.Result, "Re-verification passed, so the run succeeds.");
@@ -96,7 +96,7 @@ namespace AQueen.Tests.Engine
             var fakeDelegate = new FakeDelegate(succeeds: false, fixesTests: true, _sourcePath);
             var ant = BuildAnt(gateway, new RunStore(_runsRoot), fakeDelegate, enabled: true);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, fakeDelegate.CallCount);
             Assert.AreEqual(OutcomeResult.Stopped, result.Result);
@@ -114,7 +114,7 @@ namespace AQueen.Tests.Engine
             var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath) { Escape = true };
             var ant = BuildAnt(gateway, new RunStore(_runsRoot), fakeDelegate, enabled: true);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, fakeDelegate.CallCount);
             Assert.AreEqual(OutcomeResult.Stopped, result.Result);
@@ -147,7 +147,7 @@ namespace AQueen.Tests.Engine
             var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath) { TamperPath = protectedTest };
             var ant = BuildAnt(gateway, new RunStore(_runsRoot), fakeDelegate, enabled: true);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, fakeDelegate.CallCount);
             Assert.AreNotEqual(OutcomeResult.Success, result.Result,
@@ -169,7 +169,7 @@ namespace AQueen.Tests.Engine
             var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath);
             var ant = BuildAnt(gateway, new RunStore(_runsRoot), fakeDelegate, enabled: true);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(StopCondition.TokenBudgetExceeded, result.FailureHandling?.StopCondition);
             Assert.AreEqual(0, fakeDelegate.CallCount, "Resource caps are not escalation-eligible.");
@@ -184,7 +184,7 @@ namespace AQueen.Tests.Engine
             var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath) { Cost = 0.05m, Turns = 3 };
             var ant = BuildAnt(new SameActionGateway(), new RunStore(_runsRoot), fakeDelegate, enabled: true);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsTrue(result.Escalated);
             Assert.IsNotNull(result.Escalation, "escalation audit info must be present");
@@ -213,7 +213,7 @@ namespace AQueen.Tests.Engine
             };
             var ant = BuildAnt(new SameActionGateway(), new RunStore(_runsRoot), fakeDelegate, enabled: true);
 
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsTrue(result.Escalated);
             Assert.IsNotNull(result.Escalation);
@@ -227,7 +227,7 @@ namespace AQueen.Tests.Engine
             var contract = PassingContract(_workingDir, Ulid.New(), maxSteps: 10);
             var ant = BuildAnt(new SameActionGateway(), new RunStore(_runsRoot),
                 new FakeDelegate(true, true, _sourcePath), enabled: false);
-            var result = await ant.RunAsync(contract, CancellationToken.None).ConfigureAwait(false);
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
             Assert.IsNull(result.Escalation, "a pure-spine run carries no escalation info");
         }
 
