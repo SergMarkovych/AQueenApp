@@ -40,6 +40,12 @@ public sealed class MemoryRecall(IMemoryStore store, IOptions<RecallOptions> opt
             .Select((e, index) => (Event: e, Index: index))
             .ToList();
 
+        // Cross-goal recall is INTENTIONAL (accepted security finding, not scoped to
+        // the current goal): groups span ALL subjects, so a run recalls prior-run
+        // learning across goals — that cross-goal generalization is the subject under
+        // the GATE-B ablation; goal-only scoping would fire solely on exact goal
+        // re-runs. Flip: if goals ever come from untrusted submitters or multi-tenant
+        // use, filter to the current goal (subject match) before arming recall.
         var claims = indexed
             .GroupBy(x => (x.Event.Kind, Subject: x.Event.Subject.Trim()))
             .Select(g =>

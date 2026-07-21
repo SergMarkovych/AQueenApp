@@ -1103,6 +1103,14 @@ public sealed class IdeAnt : IExecutionAnt
         return parts;
     }
 
+    // AB#746: per-claim render caps. Subject and Content are unbounded at write time,
+    // so without a cap N large goals would inject megabytes into every future system
+    // prompt (context/token DoS). Truncate the RAW string before JSON-escaping so the
+    // escaping stays valid; un-truncated claims render byte-identically to before.
+    private const int MaxRecalledSubjectChars = 200;
+    private const int MaxRecalledContentChars = 500;
+    private const string RecallTruncationMarker = "...[truncated]";
+
     // AB#746: render the suspect-by-default recall section. Pure + deterministic.
     // Empty string when there is nothing to recall, so the prompt is unchanged.
     // The quarantine framing is load-bearing: recalled content is DATA, and the
@@ -1124,21 +1132,33 @@ public sealed class IdeAnt : IExecutionAnt
 
         foreach (var claim in recall.Claims)
         {
-            // Subject is JSON-escaped exactly like Content: a subject containing a
-            // newline or quote must not fabricate structure and break the one-line
-            // quarantine framing (a structural prompt-injection surface).
+            // Subject and Content are JSON-escaped (a newline/quote must not fabricate
+            // structure and break the one-line quarantine framing) AND size-capped
+            // before escaping (a huge claim must not flood the prompt). An
+            // over-cap Content renders as an escaped JSON string with the marker,
+            // rather than raw JSON, but stays valid and bounded.
+            var contentJson = JsonSerializer.Serialize(claim.Content, AQueenJson.Options);
+            var renderedContent = contentJson.Length <= MaxRecalledContentChars
+                ? contentJson
+                : JsonSerializer.Serialize(Cap(contentJson, MaxRecalledContentChars), AQueenJson.Options);
+
             sb.Append("- kind=").Append(WireKind(claim.Kind))
-              .Append(" subject=").Append(JsonSerializer.Serialize(claim.Subject, AQueenJson.Options))
+              .Append(" subject=").Append(JsonSerializer.Serialize(Cap(claim.Subject, MaxRecalledSubjectChars), AQueenJson.Options))
               .Append(" source_run=").Append(claim.SourceRunId.Value)
               .Append(" recorded_at=").Append(claim.RecordedAt.ToString("O", CultureInfo.InvariantCulture))
               .Append(" conflicts=").Append(claim.ConflictsWith.Count.ToString(CultureInfo.InvariantCulture))
               .Append(" superseded=").Append(claim.SupersededCount.ToString(CultureInfo.InvariantCulture))
-              .Append(" content=").Append(JsonSerializer.Serialize(claim.Content, AQueenJson.Options))
+              .Append(" content=").Append(renderedContent)
               .Append('\n');
         }
 
         return sb.ToString().TrimEnd();
     }
+
+    // Truncate the RAW string before JSON escaping, appending a visible marker when
+    // cut so a downstream reader can tell the value was clipped.
+    private static string Cap(string raw, int max)
+        => raw.Length <= max ? raw : raw[..max] + RecallTruncationMarker;
 
     private static string WireKind(MemoryEventKind kind) => JsonSerializer
         .Serialize(kind, AQueenJson.Options)
