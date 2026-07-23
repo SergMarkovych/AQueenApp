@@ -475,11 +475,14 @@ namespace AQueen.Tests.Engine
                 provenance);
 
             StringAssert.Contains(prompt, "Memory provenance (2 claim(s)");
-            StringAssert.Contains(prompt, "RESOLVED");
-            StringAssert.Contains(prompt, "UNRESOLVED");
+            StringAssert.Contains(prompt, "SOURCE-RUN-EXISTS");
+            StringAssert.Contains(prompt, "NO-SOURCE-RUN");
             StringAssert.Contains(prompt, MemoryProvenanceResolver.NoCompletedRunReason);
             StringAssert.Contains(prompt, "Provenance-rule:");
             StringAssert.Contains(prompt, "you MUST name that reliance in your notes");
+            // The honest-framing token must not carry the old overclaiming marker.
+            Assert.IsFalse(prompt.Contains("RESOLVED", StringComparison.Ordinal),
+                "the bare RESOLVED token overclaims content verification and must be gone");
         }
 
         [TestMethod]
@@ -502,6 +505,30 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void BuildReviewPrompt_AllClaimsResolved_StillRendersScopeLimit()
+        {
+            // The case that previously carried NO caveat at all: every claim resolves, so
+            // the unverifiable instruction is (correctly) absent — but the scope limit must
+            // still render, because SOURCE-RUN-EXISTS is an existence check on the source
+            // run, not verification of the claim's content. Run ids are directory names on
+            // disk, so a poisoned claim can borrow a real one and look clean here.
+            var provenance = new[] { Resolved(), Resolved() };
+
+            var prompt = Critic.BuildReviewPrompt(
+                MinimalContract(),
+                MinimalLedger(),
+                OutcomeResult.Success,
+                AllPassCriteria(),
+                NoDiff(),
+                CriticVerdict.Pass,
+                provenance);
+
+            StringAssert.Contains(prompt, "Provenance-scope:");
+            StringAssert.Contains(prompt, "does NOT verify the claim's content against that run's ledger");
+            StringAssert.Contains(prompt, "must not be treated as evidence the claim is true");
+        }
+
+        [TestMethod]
         public void BuildReviewPrompt_NullProvenance_OmitsProvenanceSectionEntirely()
         {
             var prompt = Critic.BuildReviewPrompt(
@@ -513,8 +540,16 @@ namespace AQueen.Tests.Engine
                 CriticVerdict.Pass,
                 null);
 
+            // Load-bearing: the disarmed prompt must stay byte-identical to the pre-AB#747
+            // baseline. Neither the section, the markers, nor the scope line may appear.
             Assert.IsFalse(prompt.Contains("Memory provenance", StringComparison.Ordinal),
                 "no provenance section when recall is disarmed (null provenance)");
+            Assert.IsFalse(prompt.Contains("Provenance-scope:", StringComparison.Ordinal),
+                "the scope limit must not leak into the disarmed prompt");
+            Assert.IsFalse(prompt.Contains("Provenance-rule:", StringComparison.Ordinal),
+                "the unverifiable instruction must not leak into the disarmed prompt");
+            Assert.IsFalse(prompt.Contains("SOURCE-RUN-EXISTS", StringComparison.Ordinal),
+                "no provenance marker in the disarmed prompt");
         }
 
         private static ProvenanceCheckResult Resolved() =>

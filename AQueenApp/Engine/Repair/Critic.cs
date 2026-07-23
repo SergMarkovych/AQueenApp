@@ -366,17 +366,22 @@ public sealed class Critic
 
         // AB#747: memory provenance re-resolved against the run store. Rendered only
         // when recall armed (provenance non-null). Deterministic, typed values only —
-        // this is mechanical evidence for the Critic, not model narration.
+        // this is mechanical evidence for the Critic, not model narration. The marker
+        // is SOURCE-RUN-EXISTS, not "RESOLVED": the probe only proves a run with that id
+        // finished. Run ids ARE the run-tree directory names on disk, so anyone able to
+        // poison memory can copy a real run id onto forged content and earn the stamp —
+        // hence the scope limit below renders unconditionally, including on an
+        // all-resolved run, so a clean list never reads as a clean bill of health.
         if (provenance is not null)
         {
             sb.Append("\nMemory provenance (").Append(provenance.Count)
-              .Append(" claim(s), re-resolved against the run store):\n");
+              .Append(" claim(s), source run id re-resolved against the run store):\n");
             var anyUnresolved = false;
             foreach (var p in provenance)
             {
                 sb.Append("  - event ").Append(p.EventId.Value)
                   .Append(" source_run=").Append(p.SourceRunId.Value)
-                  .Append(": ").Append(p.Resolved ? "RESOLVED" : "UNRESOLVED");
+                  .Append(": ").Append(p.Resolved ? "SOURCE-RUN-EXISTS" : "NO-SOURCE-RUN");
                 if (!p.Resolved)
                 {
                     anyUnresolved = true;
@@ -384,9 +389,13 @@ public sealed class Critic
                 }
                 sb.Append('\n');
             }
+            sb.Append("Provenance-scope: SOURCE-RUN-EXISTS means only that the claim's source ");
+            sb.Append("run id chains to a real completed run tree. It does NOT verify the claim's ");
+            sb.Append("content against that run's ledger, and must not be treated as evidence the ");
+            sb.Append("claim is true.\n");
             if (anyUnresolved)
             {
-                sb.Append("Provenance-rule: the UNRESOLVED claims above do not chain to a real ");
+                sb.Append("Provenance-rule: the NO-SOURCE-RUN claims above do not chain to a real ");
                 sb.Append("completed run and are unverifiable. If the agent relied on any of them, ");
                 sb.Append("you MUST name that reliance in your notes.\n");
             }
