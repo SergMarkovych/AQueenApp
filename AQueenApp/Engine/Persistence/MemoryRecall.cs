@@ -12,6 +12,8 @@ public sealed class MemoryRecall(IMemoryStore store, IOptions<RecallOptions> opt
     private readonly IMemoryStore _store = store ?? throw new ArgumentNullException(nameof(store));
     private readonly RecallOptions _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
 
+    public bool IsArmed => _options.Enabled;
+
     public async Task<RecallContext?> RecallAsync(string goal, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(goal);

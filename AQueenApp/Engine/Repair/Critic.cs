@@ -80,6 +80,7 @@ public sealed class Critic
         IReadOnlyList<CriterionResult> successCriteria,
         DiffSnapshot diff,
         IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -88,7 +89,7 @@ public sealed class Critic
         ArgumentNullException.ThrowIfNull(diff);
 
         var mechanicalFloor = ComputeFloor(runResult, successCriteria);
-        var floor = ApplyProvenanceFloor(mechanicalFloor, provenance);
+        var floor = ApplyMemoryFloor(mechanicalFloor, provenance, memoryUnavailableReason);
 
         var tools = new[]
         {
@@ -107,7 +108,7 @@ public sealed class Critic
             CallerActorId: CallerActorId,
             ModelProfileRef: contract.ModelProfileRef,
             SystemPrompt: [new SystemPromptPart(SystemRole, null)],
-            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, diff, floor, provenance))])],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, diff, floor, provenance, memoryUnavailableReason))])],
             Tools: tools,
             MaxOutputTokens: 4096,
             Temperature: 0m,
@@ -160,9 +161,21 @@ public sealed class Critic
     // memory) but does not by itself falsify the run's mechanical criteria, and per the
     // clamp rules Fail stays reserved for failed mechanical criteria. Null or all-resolved
     // leaves the floor untouched — the disarmed path is byte-identical.
-    internal static CriticVerdict ApplyProvenanceFloor(
-        CriticVerdict floor, IReadOnlyList<ProvenanceCheckResult>? provenance)
+    //
+    // AB#771: a non-null memoryUnavailableReason is the SECOND lift source and carries the
+    // same weight for the same reason — recall was armed and the memory layer could not be
+    // read, so the run has no memory governance at all. Treating that as an absence would
+    // fail OPEN (the operator asked for governance and silently got none). It is the same
+    // Concerns lift, never additive: two lift sources must not compound into Fail.
+    internal static CriticVerdict ApplyMemoryFloor(
+        CriticVerdict floor,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason)
     {
+        if (memoryUnavailableReason is not null)
+        {
+            return (CriticVerdict)Math.Max((int)floor, (int)CriticVerdict.Concerns);
+        }
         if (provenance is null)
         {
             return floor;
@@ -214,15 +227,16 @@ public sealed class Critic
     internal static CriticVerdict ClampToFloor(CriticVerdict llmVerdict, CriticVerdict floor)
         => ClampToFloor(llmVerdict, floor, floor);
 
-    // AB#747: the confabulation cap keys on the MECHANICAL floor (pre-provenance),
+    // AB#747: the confabulation cap keys on the MECHANICAL floor (pre-memory-lift),
     // NOT the effective floor. Unresolved provenance lifts the effective floor to
-    // Concerns (ApplyProvenanceFloor), but that lift must not re-open rule 2's hole:
+    // Concerns (ApplyMemoryFloor), but that lift must not re-open rule 2's hole:
     // an LLM "fail" on a run whose every MECHANICAL criterion passed is still presumed
     // confabulation and capped to Concerns. Keying the cap on the effective floor would
     // let the provenance lift (Pass -> Concerns) pass an LLM "fail" straight through to
     // a hard Fail on a mechanically-clean run — exactly the 2026-05-17 incident. The
     // effective floor still drives the upward raise, so unresolved provenance caps at
-    // Concerns as documented.
+    // Concerns as documented. AB#771's unavailable-memory lift is the same shape and is
+    // capped the same way: a broken memory read must not become a hard Fail either.
     internal static CriticVerdict ClampToFloor(CriticVerdict llmVerdict, CriticVerdict floor, CriticVerdict mechanicalFloor)
     {
         var raised = (CriticVerdict)Math.Max((int)llmVerdict, (int)floor);
@@ -286,7 +300,8 @@ public sealed class Critic
         IReadOnlyList<CriterionResult> criteria,
         DiffSnapshot diff,
         CriticVerdict floor,
-        IReadOnlyList<ProvenanceCheckResult>? provenance)
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason)
     {
         var sb = new StringBuilder();
         sb.Append("Goal: ").Append(contract.Goal).Append("\n\n");
@@ -362,6 +377,21 @@ public sealed class Critic
                     sb.Append("  ").Append(e.Path).Append(" (").Append(e.Status).Append(")\n");
                 }
             }
+        }
+
+        // AB#771: recall was armed but the memory layer could not be read, so this run
+        // produced NO claims and NO provenance list — an absence the Critic would
+        // otherwise read as "recall disarmed". Says so explicitly. The reason is an
+        // exception TYPE name, never a message: this text goes to the model and store
+        // content is attacker-influenceable. Renders independently of the provenance
+        // section below, which is empty by construction on this path.
+        if (memoryUnavailableReason is not null)
+        {
+            sb.Append("\nMemory recall: ARMED but UNAVAILABLE (").Append(memoryUnavailableReason).Append(").\n");
+            sb.Append("Memory-rule: the memory layer was unavailable for this run, so NO prior-run ");
+            sb.Append("claims were recalled and none were provenance-checked — this run had no memory ");
+            sb.Append("governance. Do NOT assume prior-run context was consulted, and treat any ");
+            sb.Append("continuity with earlier runs as unsupported.\n");
         }
 
         // AB#747: memory provenance re-resolved against the run store. Rendered only
