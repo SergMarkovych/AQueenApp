@@ -142,9 +142,11 @@ public sealed class Queen
         // Critic sees it — a claim's SourceRunId label could be forged/poisoned, so we
         // verify it chains to a real completed run rather than trusting it. Null when
         // recall is disarmed or empty (absence over fallback — the disarmed path stays
-        // byte-identical). Best-effort/fail-closed like recall above: the resolver never
-        // throws except OperationCanceledException, but the same guard keeps a poisoned
-        // read from failing an otherwise-valid run.
+        // byte-identical). Fail-CLOSED, not fail-open: the resolver never throws except
+        // OperationCanceledException, but if it somehow does, a total failure must raise
+        // the floor exactly like any unresolved claim — so we synthesize an all-unresolved
+        // result rather than null, otherwise a poisoned read that crashes the resolver
+        // would silently skip the check and let the forged provenance through.
         IReadOnlyList<ProvenanceCheckResult>? provenance = null;
         if (recall is { Claims.Count: > 0 })
         {
@@ -155,8 +157,8 @@ public sealed class Queen
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogError(ex,
-                    "Provenance resolution failed for run {RunId}; continuing without provenance.", runId);
-                provenance = null;
+                    "Provenance resolution failed for run {RunId}; treating all recalled claims as unresolved.", runId);
+                provenance = AllUnresolved(recall, "provenance resolution failed: " + ex.GetType().Name);
             }
         }
 
@@ -210,6 +212,20 @@ public sealed class Queen
         }
 
         return outcome;
+    }
+
+    // AB#747: the fail-closed total-failure result. When ResolveAsync itself throws
+    // (not just a per-claim probe error), every recalled claim is treated as unresolved
+    // so the total failure raises the Critic floor to Concerns exactly like a single
+    // unresolved claim would — never fail-open to null. Extracted for direct unit test.
+    internal static IReadOnlyList<ProvenanceCheckResult> AllUnresolved(RecallContext recall, string reason)
+    {
+        var results = new List<ProvenanceCheckResult>(recall.Claims.Count);
+        foreach (var claim in recall.Claims)
+        {
+            results.Add(new ProvenanceCheckResult(claim.EventId, claim.SourceRunId, Resolved: false, reason));
+        }
+        return results;
     }
 
     // AB#46 (extracted from Queen.RunAsync body for direct unit testing):

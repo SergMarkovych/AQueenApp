@@ -87,8 +87,8 @@ public sealed class Critic
         ArgumentNullException.ThrowIfNull(successCriteria);
         ArgumentNullException.ThrowIfNull(diff);
 
-        var floor = ComputeFloor(runResult, successCriteria);
-        floor = ApplyProvenanceFloor(floor, provenance);
+        var mechanicalFloor = ComputeFloor(runResult, successCriteria);
+        var floor = ApplyProvenanceFloor(mechanicalFloor, provenance);
 
         var tools = new[]
         {
@@ -124,7 +124,7 @@ public sealed class Critic
             ? ParseToolInput(toolUse.Input)
             : ParseTextFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
 
-        return (ClampToFloor(rawVerdict, floor), rawNotes);
+        return (ClampToFloor(rawVerdict, floor, mechanicalFloor), rawNotes);
     }
 
     // Layer 1 (deterministic oracle, spec §9 / ADR-003): the mechanical floor.
@@ -209,10 +209,24 @@ public sealed class Critic
     //      Critic runs confabulated a Fail on a Pass floor with hallucinated
     //      reasoning ("step N edited under src/ which violates the tests/-untouched
     //      rule"). Fail must come from the mechanical criteria, not LLM narration.
+    // Ordinary (no-provenance) path: mechanicalFloor == floor, so this 2-arg overload
+    // is unchanged.
     internal static CriticVerdict ClampToFloor(CriticVerdict llmVerdict, CriticVerdict floor)
+        => ClampToFloor(llmVerdict, floor, floor);
+
+    // AB#747: the confabulation cap keys on the MECHANICAL floor (pre-provenance),
+    // NOT the effective floor. Unresolved provenance lifts the effective floor to
+    // Concerns (ApplyProvenanceFloor), but that lift must not re-open rule 2's hole:
+    // an LLM "fail" on a run whose every MECHANICAL criterion passed is still presumed
+    // confabulation and capped to Concerns. Keying the cap on the effective floor would
+    // let the provenance lift (Pass -> Concerns) pass an LLM "fail" straight through to
+    // a hard Fail on a mechanically-clean run — exactly the 2026-05-17 incident. The
+    // effective floor still drives the upward raise, so unresolved provenance caps at
+    // Concerns as documented.
+    internal static CriticVerdict ClampToFloor(CriticVerdict llmVerdict, CriticVerdict floor, CriticVerdict mechanicalFloor)
     {
         var raised = (CriticVerdict)Math.Max((int)llmVerdict, (int)floor);
-        if (floor == CriticVerdict.Pass && raised == CriticVerdict.Fail)
+        if (mechanicalFloor == CriticVerdict.Pass && raised == CriticVerdict.Fail)
         {
             return CriticVerdict.Concerns;
         }

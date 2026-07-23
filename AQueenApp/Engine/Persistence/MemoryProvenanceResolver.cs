@@ -4,16 +4,16 @@ namespace AQueen.App.Engine.Persistence;
 
 // AB#747: deterministic re-resolution of recalled provenance. Ground truth for
 // "chains to a real completed run" is a written outcome in the run tree for the
-// claim's SourceRunId (the file WriteOutcomeAsync writes; probed via RunStore.HasOutcome
-// so the path convention lives in one place). Fail-closed per claim: any IO/exception
-// while checking one claim yields Resolved=false with the exception type in Reason, so a
-// poisoned or unreadable source never propagates as a throw — only OperationCanceledException
-// escapes.
-public sealed class MemoryProvenanceResolver(RunStore runStore) : IMemoryProvenanceResolver
+// claim's SourceRunId (the file WriteOutcomeAsync writes; probed via IRunOutcomeProbe
+// so the outcome.json path convention lives in one place). Fail-closed per claim: any
+// IO/exception while checking one claim yields Resolved=false with the exception type in
+// Reason, so a poisoned or unreadable source never propagates as a throw — only
+// OperationCanceledException escapes.
+public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IMemoryProvenanceResolver
 {
     internal const string NoCompletedRunReason = "no completed run tree for source run id";
 
-    private readonly RunStore _runStore = runStore ?? throw new ArgumentNullException(nameof(runStore));
+    private readonly IRunOutcomeProbe _outcomeProbe = outcomeProbe ?? throw new ArgumentNullException(nameof(outcomeProbe));
 
     public Task<IReadOnlyList<ProvenanceCheckResult>> ResolveAsync(RecallContext recall, CancellationToken ct)
     {
@@ -34,7 +34,7 @@ public sealed class MemoryProvenanceResolver(RunStore runStore) : IMemoryProvena
     {
         try
         {
-            var resolved = _runStore.HasOutcome(claim.SourceRunId);
+            var resolved = _outcomeProbe.HasOutcome(claim.SourceRunId);
             return new ProvenanceCheckResult(
                 claim.EventId,
                 claim.SourceRunId,

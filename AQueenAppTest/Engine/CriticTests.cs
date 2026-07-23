@@ -166,6 +166,32 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ReviewAsync_MechanicalPass_UnresolvedProvenance_LLMSaysFail_CappedToConcerns()
+        {
+            // The refuter's exact scenario: every mechanical criterion Pass (mechanical
+            // floor = Pass), one unresolved provenance claim lifts the EFFECTIVE floor to
+            // Concerns, and the LLM confabulates "fail". The confabulation cap keys on the
+            // MECHANICAL floor, so the LLM "fail" is still capped to Concerns — a forged
+            // provenance label must never let LLM narration hard-Fail a mechanically-clean
+            // run (that would trigger the Healer and write a Fail into memory).
+            var gateway = new FakeModelGateway(_ => BuildToolUseResponse(verdict: "fail", notes: "i distrust the recalled memory"));
+            var critic = new Critic(gateway);
+
+            var (verdict, _) = await critic
+                .ReviewAsync(
+                    MinimalContract(),
+                    MinimalLedger(),
+                    OutcomeResult.Success,
+                    AllPassCriteria(),
+                    NoDiff(),
+                    new[] { Unresolved() },
+                    CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.AreEqual(CriticVerdict.Concerns, verdict);
+        }
+
+        [TestMethod]
         public async Task ReviewAsync_FloorFail_LLMSaysPass_ClampedToFail()
         {
             var gateway = new FakeModelGateway(_ => BuildToolUseResponse(verdict: "pass", notes: "looks fine"));

@@ -4,6 +4,8 @@ using AQueen.Types;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
+using AQueen.Types.Serialization;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -270,6 +272,37 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(OutcomeResult.Success, result);
             Assert.IsNull(handling);
         }
+
+        // AB#747: the fail-closed total-failure path. When ResolveAsync throws, Queen
+        // maps every recalled claim to Resolved=false so the total failure raises the
+        // Critic floor exactly like a single unresolved claim — never fail-open to null.
+        [TestMethod]
+        public void AllUnresolved_MapsEveryClaimToUnresolved_WithReasonAndPreservedIds()
+        {
+            var c1 = ProvenanceClaim();
+            var c2 = ProvenanceClaim();
+            var recall = new RecallContext([c1, c2]);
+
+            var results = Queen.AllUnresolved(recall, "provenance resolution failed: IOException");
+
+            Assert.AreEqual(2, results.Count);
+            Assert.IsTrue(results.All(r => !r.Resolved), "every claim must be unresolved on total failure");
+            Assert.IsTrue(results.All(r => r.Reason == "provenance resolution failed: IOException"));
+            Assert.AreEqual(c1.EventId, results[0].EventId);
+            Assert.AreEqual(c1.SourceRunId, results[0].SourceRunId);
+            Assert.AreEqual(c2.EventId, results[1].EventId);
+        }
+
+        private static RecalledClaim ProvenanceClaim() => new(
+            EventId: Ulid.New(),
+            SourceRunId: Ulid.New(),
+            Kind: MemoryEventKind.Decision,
+            Subject: "goal",
+            Content: JsonSerializer.Deserialize<JsonElement>("{\"v\":1}", AQueenJson.Options),
+            RecordedAt: DateTimeOffset.UtcNow,
+            ConflictsWith: [],
+            SupersededCount: 0,
+            Suspect: true);
 
         private static FailureHandling BuildFailureHandling(StopCondition cond)
         {

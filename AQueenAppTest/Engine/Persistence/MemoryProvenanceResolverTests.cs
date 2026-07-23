@@ -64,7 +64,7 @@ public class MemoryProvenanceResolverTests
         var store = Store();
         var sourceRunId = Ulid.New();
         await store.WriteOutcomeAsync(MinimalOutcome(sourceRunId), CancellationToken.None);
-        var resolver = new MemoryProvenanceResolver(store);
+        var resolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(store));
 
         var results = await resolver.ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
 
@@ -78,7 +78,7 @@ public class MemoryProvenanceResolverTests
     {
         var store = Store();
         // A ULID that never produced a run tree — the poisoned/forged label case.
-        var resolver = new MemoryProvenanceResolver(store);
+        var resolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(store));
 
         var results = await resolver.ResolveAsync(new RecallContext([Claim(Ulid.New())]), CancellationToken.None);
 
@@ -96,7 +96,7 @@ public class MemoryProvenanceResolverTests
         // WriteOutcomeAsync. HasOutcome probes outcome.json specifically, so this is
         // an incomplete run and must not resolve.
         Directory.CreateDirectory(store.RunDirectory(sourceRunId));
-        var resolver = new MemoryProvenanceResolver(store);
+        var resolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(store));
 
         var results = await resolver.ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
 
@@ -112,7 +112,7 @@ public class MemoryProvenanceResolverTests
         var realRunId = Ulid.New();
         var forgedRunId = Ulid.New();
         await store.WriteOutcomeAsync(MinimalOutcome(realRunId), CancellationToken.None);
-        var resolver = new MemoryProvenanceResolver(store);
+        var resolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(store));
 
         var forgedClaim = Claim(forgedRunId);
         var realClaim = Claim(realRunId);
@@ -133,11 +133,51 @@ public class MemoryProvenanceResolverTests
     {
         var store = Store();
         await store.WriteOutcomeAsync(MinimalOutcome(Ulid.New()), CancellationToken.None);
-        var resolver = new MemoryProvenanceResolver(store);
+        var resolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(store));
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
         await Assert.ThrowsExactlyAsync<OperationCanceledException>(
             () => resolver.ResolveAsync(new RecallContext([Claim(Ulid.New())]), cts.Token));
+    }
+
+    [TestMethod]
+    public async Task ResolveAsync_ProbeThrowsOnOneClaim_ThatClaimUnresolvedWithExceptionType_OthersUnaffected()
+    {
+        // The headline fail-closed guarantee as a TESTED property: a probe that throws
+        // while checking claim #2 taints only #2 (Resolved=false, Reason = exception type
+        // name), keeps input order, and leaves #1/#3 intact.
+        var throwOn = Ulid.New();
+        var probe = new ThrowingProbe(throwOn, new IOException("disk gone"));
+        var resolver = new MemoryProvenanceResolver(probe);
+
+        var c1 = Claim(Ulid.New());
+        var c2 = Claim(throwOn);
+        var c3 = Claim(Ulid.New());
+
+        var results = await resolver.ResolveAsync(new RecallContext([c1, c2, c3]), CancellationToken.None);
+
+        Assert.AreEqual(3, results.Count);
+        Assert.AreEqual(c1.EventId, results[0].EventId);
+        Assert.IsTrue(results[0].Resolved);
+        Assert.AreEqual(c2.EventId, results[1].EventId);
+        Assert.IsFalse(results[1].Resolved);
+        Assert.AreEqual(nameof(IOException), results[1].Reason);
+        Assert.AreEqual(c3.EventId, results[2].EventId);
+        Assert.IsTrue(results[2].Resolved);
+    }
+
+    // A probe that throws only for a designated run id (its outcome exists for every
+    // other id), used to exercise the resolver's per-claim fail-closed catch.
+    private sealed class ThrowingProbe(Ulid throwFor, Exception toThrow) : IRunOutcomeProbe
+    {
+        public bool HasOutcome(Ulid runId)
+        {
+            if (runId == throwFor)
+            {
+                throw toThrow;
+            }
+            return true;
+        }
     }
 }
