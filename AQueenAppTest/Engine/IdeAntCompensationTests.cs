@@ -10,6 +10,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -410,6 +411,33 @@ namespace AQueen.Tests.Engine
             var paths = log.Select(e => e.FilePath).ToHashSet();
             Assert.IsTrue(paths.Contains("src/core/A.cs"), "core file must be snapshotted.");
             Assert.IsTrue(paths.Contains("src/util/B.cs"), "util file must be snapshotted.");
+        }
+
+        [TestMethod]
+        public async Task ReadCompensationLog_TolerantOfTornFinalLine_CarryingMalformedUlid()
+        {
+            // A kill mid-append can tear inside an id, leaving a final line that parses as
+            // JSON but holds a malformed ULID. The rollback log must skip it like any other
+            // torn tail instead of failing the whole read.
+            var runId = Ulid.New();
+            var runStore = new RunStore(_runsRoot);
+
+            await runStore.AppendCompensationAsync(
+                new CompensationEntry(runId, 1, "src/A.txt", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(OriginalA)), true, DateTimeOffset.UnixEpoch),
+                CancellationToken.None).ConfigureAwait(false);
+
+            var logPath = Path.Combine(runStore.RunDirectory(runId), "compensation.jsonl");
+            var torn = JsonSerializer.Serialize(
+                new CompensationEntry(runId, 2, "src/B.txt", null, false, DateTimeOffset.UnixEpoch),
+                AQueenJson.Options).Replace(runId.Value, "01HV0M5W2K7Z3PXY7ZB9C0NTRI");
+            await File.AppendAllTextAsync(logPath, torn + "\n", CancellationToken.None).ConfigureAwait(false);
+
+            var log = await runStore.ReadCompensationLogAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            CollectionAssert.AreEqual(
+                new[] { "src/A.txt" },
+                log.Select(e => e.FilePath).ToArray(),
+                "The torn final line's malformed ULID must be skipped, leaving the well-formed snapshot.");
         }
 
         private static string Decode(string? base64)

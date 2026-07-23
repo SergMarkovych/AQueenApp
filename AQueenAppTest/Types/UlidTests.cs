@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
 using AQueen.Types.Serialization;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -94,6 +95,34 @@ namespace AQueen.Tests.Types
 
             Assert.AreEqual(original, roundTripped);
             Assert.AreEqual($"\"{original.Value}\"", json);
+        }
+
+        [TestMethod]
+        [DataRow("\"01HV0M5W2K\"")]                          // too short
+        [DataRow("\"01HV0M5W2K7Z3PXY7ZB9C0NTR1EXTRA\"")]     // too long
+        [DataRow("\"01HV0M5W2K7Z3PXY7ZB9C0NTRI\"")]          // forbidden Crockford char I
+        [DataRow("\"01HV0M5W2K7Z3PXY7ZB9C0NTRL\"")]          // forbidden Crockford char L
+        [DataRow("\"01HV0M5W2K7Z3PXY7ZB9C0NTRO\"")]          // forbidden Crockford char O
+        [DataRow("\"01HV0M5W2K7Z3PXY7ZB9C0NTRU\"")]          // forbidden Crockford char U
+        public void JsonRead_MalformedUlid_ThrowsJsonException_PreservingFormatExceptionCause(string json)
+        {
+            var ex = Assert.ThrowsExactly<JsonException>(
+                () => JsonSerializer.Deserialize<Ulid>(json, AQueenJson.Options));
+
+            Assert.IsInstanceOfType<FormatException>(ex.InnerException);
+        }
+
+        [TestMethod]
+        public void JsonRead_MalformedUlidField_InEnclosingPayload_ThrowsJsonException()
+        {
+            var payload = JsonSerializer
+                .Serialize(new ActivityJournalEntry(Ulid.Parse("01HV0M5W2K7Z3PXY7ZB9C0NTR1"), 1, "model", "{}", DateTimeOffset.UnixEpoch), AQueenJson.Options)
+                .Replace("01HV0M5W2K7Z3PXY7ZB9C0NTR1", "01HV0M5W2K7Z3PXY7ZB9C0NTRI");
+
+            var ex = Assert.ThrowsExactly<JsonException>(
+                () => JsonSerializer.Deserialize<ActivityJournalEntry>(payload, AQueenJson.Options));
+
+            Assert.IsInstanceOfType<FormatException>(ex.InnerException);
         }
 
         [TestMethod]

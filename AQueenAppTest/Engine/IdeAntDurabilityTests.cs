@@ -14,6 +14,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -235,6 +236,32 @@ namespace AQueen.Tests.Engine
                 new[] { (0, "verify"), (1, "model") },
                 entries.Select(e => (e.StepNumber, e.Kind)).ToArray(),
                 "The torn final line must be skipped, leaving the two well-formed entries.");
+        }
+
+        [TestMethod]
+        public async Task ReadJournal_TolerantOfTornFinalLine_CarryingMalformedUlid()
+        {
+            // A tear can land inside an id, leaving a final line that parses as JSON but
+            // holds a malformed ULID. That must be tolerated like any other torn tail.
+            var runId = Ulid.New();
+            var runStore = new RunStore(_runsRoot);
+
+            await runStore.AppendActivityAsync(
+                new ActivityJournalEntry(runId, 0, "verify", "{\"ExitCode\":1,\"TrimmedOutput\":\"x\"}", DateTimeOffset.UnixEpoch),
+                CancellationToken.None).ConfigureAwait(false);
+
+            var journalPath = Path.Combine(runStore.RunDirectory(runId), "journal.jsonl");
+            var torn = JsonSerializer.Serialize(
+                new ActivityJournalEntry(runId, 1, "model", "{\"ok\":true}", DateTimeOffset.UnixEpoch),
+                AQueenJson.Options).Replace(runId.Value, "01HV0M5W2K7Z3PXY7ZB9C0NTRI");
+            await File.AppendAllTextAsync(journalPath, torn + "\n", CancellationToken.None).ConfigureAwait(false);
+
+            var entries = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            CollectionAssert.AreEquivalent(
+                new[] { (0, "verify") },
+                entries.Select(e => (e.StepNumber, e.Kind)).ToArray(),
+                "The torn final line's malformed ULID must be skipped, leaving the well-formed entry.");
         }
 
         [TestMethod]

@@ -105,7 +105,18 @@ public sealed class UlidJsonConverter : JsonConverter<Ulid>
     public override Ulid Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
         var s = reader.GetString() ?? throw new JsonException("ULID cannot be null.");
-        return Ulid.Parse(s);
+        // A System.Text.Json converter signals a parse failure with JsonException; the
+        // JSONL readers' torn-final-line tolerance catches that exact type, so a raw
+        // FormatException escaping here would turn a skippable truncated tail into a
+        // hard read failure (dead memory layer / unresumable run).
+        try
+        {
+            return Ulid.Parse(s);
+        }
+        catch (FormatException ex)
+        {
+            throw new JsonException($"Invalid ULID: '{s}'.", ex);
+        }
     }
 
     public override void Write(Utf8JsonWriter writer, Ulid value, JsonSerializerOptions options)

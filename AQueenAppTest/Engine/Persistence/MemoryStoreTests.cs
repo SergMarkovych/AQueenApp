@@ -99,4 +99,42 @@ public class MemoryStoreTests
         await Assert.ThrowsExactlyAsync<JsonException>(
             async () => await store.ReadAllAsync(CancellationToken.None));
     }
+
+    [TestMethod]
+    public async Task ReadAll_TolerantOfTornFinalLine_CarryingMalformedUlid()
+    {
+        // Arrange — a valid event, then a final line that is well-formed JSON but whose
+        // ULID field is truncated garbage: the shape a kill mid-append can leave when the
+        // tear lands inside an id. The tolerance must apply here too.
+        var store = new MemoryStore(_root);
+        await store.AppendAsync(Event(1), CancellationToken.None);
+        var path = Path.Combine(_root, "store.jsonl");
+        await File.AppendAllTextAsync(path, MalformedUlidLine(Event(9)) + "\n");
+
+        // Act
+        var all = await store.ReadAllAsync(CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(1, all.Count);
+    }
+
+    [TestMethod]
+    public async Task ReadAll_FailsLoud_OnMalformedUlidInMiddleLine()
+    {
+        // Arrange — the same malformed-ULID line in a NON-final position. The distinction
+        // between a skippable tail and mid-file corruption must survive the ULID case.
+        var store = new MemoryStore(_root);
+        Directory.CreateDirectory(_root);
+        var path = Path.Combine(_root, "store.jsonl");
+        var good = JsonSerializer.Serialize(Event(2), AQueenJson.Options);
+        await File.WriteAllTextAsync(path, MalformedUlidLine(Event(9)) + "\n" + good + "\n");
+
+        // Act + Assert
+        await Assert.ThrowsExactlyAsync<JsonException>(
+            async () => await store.ReadAllAsync(CancellationToken.None));
+    }
+
+    private static string MalformedUlidLine(MemoryEvent evt)
+        => JsonSerializer.Serialize(evt, AQueenJson.Options)
+            .Replace(evt.EventId.Value, "01HV0M5W2K7Z3PXY7ZB9C0NTRI");
 }
