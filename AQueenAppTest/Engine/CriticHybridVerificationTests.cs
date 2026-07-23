@@ -25,7 +25,7 @@ namespace AQueen.Tests.Engine
             // Rubric CANNOT upgrade a deterministic fail to pass.
             Assert.AreEqual(
                 CriticVerdict.Fail,
-                Critic.ClampToFloor(CriticVerdict.Pass, CriticVerdict.Fail));
+                Critic.ClampToFloor(CriticVerdict.Pass, CriticVerdict.Fail, CriticVerdict.Fail));
         }
 
         [TestMethod]
@@ -33,7 +33,7 @@ namespace AQueen.Tests.Engine
         {
             Assert.AreEqual(
                 CriticVerdict.Fail,
-                Critic.ClampToFloor(CriticVerdict.Concerns, CriticVerdict.Fail));
+                Critic.ClampToFloor(CriticVerdict.Concerns, CriticVerdict.Fail, CriticVerdict.Fail));
         }
 
         [TestMethod]
@@ -42,7 +42,7 @@ namespace AQueen.Tests.Engine
             // Rubric cannot standalone-promote to Fail; correctness stays L1's.
             Assert.AreEqual(
                 CriticVerdict.Concerns,
-                Critic.ClampToFloor(CriticVerdict.Fail, CriticVerdict.Pass));
+                Critic.ClampToFloor(CriticVerdict.Fail, CriticVerdict.Pass, CriticVerdict.Pass));
         }
 
         [TestMethod]
@@ -50,7 +50,7 @@ namespace AQueen.Tests.Engine
         {
             Assert.AreEqual(
                 CriticVerdict.Concerns,
-                Critic.ClampToFloor(CriticVerdict.Pass, CriticVerdict.Concerns));
+                Critic.ClampToFloor(CriticVerdict.Pass, CriticVerdict.Concerns, CriticVerdict.Concerns));
         }
 
         [TestMethod]
@@ -60,7 +60,7 @@ namespace AQueen.Tests.Engine
         public void ClampToFloor_Agreement_PassesThrough(
             CriticVerdict llm, CriticVerdict floor, CriticVerdict expected)
         {
-            Assert.AreEqual(expected, Critic.ClampToFloor(llm, floor));
+            Assert.AreEqual(expected, Critic.ClampToFloor(llm, floor, floor));
         }
 
         [TestMethod]
@@ -71,7 +71,7 @@ namespace AQueen.Tests.Engine
             // criteria didn't capture.
             Assert.AreEqual(
                 CriticVerdict.Fail,
-                Critic.ClampToFloor(CriticVerdict.Fail, CriticVerdict.Concerns));
+                Critic.ClampToFloor(CriticVerdict.Fail, CriticVerdict.Concerns, CriticVerdict.Concerns));
         }
 
         // --- Layer 1 (ComputeFloor) is deterministic --------------------------
@@ -161,7 +161,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(contract, MinimalLedger(), OutcomeResult.Success, AllFailCriteria(), NoDiff(), null, CancellationToken.None)
+                .ReviewAsync(contract, MinimalLedger(), OutcomeResult.Success, AllFailCriteria(), NoDiff(), null, null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -182,7 +182,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(contract, MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
+                .ReviewAsync(contract, MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), null, null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);

@@ -9,10 +9,12 @@ using AQueen.App.Engine.Runtime;
 using AQueen.Tests.Mocks;
 using AQueen.Types;
 using AQueen.Types.Configurations;
+using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -117,6 +119,253 @@ namespace AQueen.Tests.Engine
             // The gateway was called for each loop step plus the critic review.
             Assert.IsTrue(fakeGateway.CallCount >= 3,
                 $"Expected >= 3 gateway calls (>=2 loop steps + 1 critic); got {fakeGateway.CallCount}.");
+        }
+
+        // AB#771: recall ARMED but the memory layer unreadable. The run must still
+        // complete, but it must NOT read as a clean governed run — the operator asked
+        // for memory governance and got none, so the Critic floor lifts and the review
+        // prompt says so. Widest practical seam: the same real Queen + IdeAnt + fixture
+        // as the happy-path test above, with only the recall component faulted.
+        [TestMethod]
+        public async Task Queen_RunAsync_ArmedRecallFails_LiftsCriticFloorAndTellsTheCritic()
+        {
+            ModelRequest criticRequest = null;
+            var fakeGateway = new FakeModelGateway(req =>
+            {
+                if (string.Equals(req.CallerActorId, "critic", StringComparison.Ordinal))
+                {
+                    criticRequest = req;
+                }
+                return Respond(req);
+            });
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(fakeGateway, runStore, new ThrowingMemoryRecall(isArmed: true));
+
+            var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
+            var outcome = await queen
+                .RunAsync(Ulid.New(), goal, _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Best-effort still holds: a broken memory layer does not fail a valid run.
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result,
+                $"Expected Success; got {outcome.Result}. Critic notes: {outcome.CriticNotes}");
+
+            // The scripted Critic answered "pass"; the verdict is at least Concerns
+            // because the floor lifted — exactly Concerns here, since the mechanical
+            // floor was Pass. Without AB#771 this run reported a clean Pass.
+            Assert.AreEqual(CriticVerdict.Concerns, outcome.CriticVerdict,
+                $"Expected at least Concerns after an armed recall failure; got {outcome.CriticVerdict}.");
+
+            Assert.IsNotNull(criticRequest, "the Critic must still have been consulted");
+            var criticPrompt = ((TextBlock)criticRequest.Messages[0].Content[0]).Text;
+            StringAssert.Contains(criticPrompt, "ARMED but UNAVAILABLE (IOException)");
+            StringAssert.Contains(criticPrompt, "Memory-rule:");
+
+            // No recall context was produced, so nothing was persisted.
+            Assert.IsFalse(File.Exists(Path.Combine(runStore.RunDirectory(outcome.RunId), "recall.json")),
+                "a failed recall must not write recall.json");
+        }
+
+        // AB#771 ablation purity: the DISARMED path must stay byte-identical even if the
+        // recall component blows up. Nothing was armed, so nothing was lost.
+        [TestMethod]
+        public async Task Queen_RunAsync_DisarmedRecallFails_VerdictAndPromptUnaffected()
+        {
+            ModelRequest criticRequest = null;
+            var fakeGateway = new FakeModelGateway(req =>
+            {
+                if (string.Equals(req.CallerActorId, "critic", StringComparison.Ordinal))
+                {
+                    criticRequest = req;
+                }
+                return Respond(req);
+            });
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(fakeGateway, runStore, new ThrowingMemoryRecall(isArmed: false));
+
+            var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
+            var outcome = await queen
+                .RunAsync(Ulid.New(), goal, _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            Assert.AreEqual(CriticVerdict.Pass, outcome.CriticVerdict,
+                "a disarmed recall failure must not move the verdict");
+
+            Assert.IsNotNull(criticRequest);
+            var criticPrompt = ((TextBlock)criticRequest.Messages[0].Content[0]).Text;
+            Assert.IsFalse(criticPrompt.Contains("Memory recall:", StringComparison.Ordinal),
+                "no memory section in the disarmed prompt");
+            Assert.IsFalse(criticPrompt.Contains("Memory provenance", StringComparison.Ordinal),
+                "no provenance section in the disarmed prompt");
+        }
+
+        // AB#771: cancellation is not a degraded-memory signal. An OCE out of the memory
+        // read aborts the run instead of being laundered into a floor lift. Assignable,
+        // not exact: the real read surface (MemoryStore.cs:49 File.ReadAllLinesAsync)
+        // throws the DERIVED TaskCanceledException, which the Queen.cs exception filter
+        // excludes by inheritance — an exact-type assertion would pin a shape production
+        // does not produce.
+        [TestMethod]
+        public async Task Queen_RunAsync_RecallCancelled_PropagatesOperationCanceled()
+        {
+            using var cts = new CancellationTokenSource();
+            var fakeGateway = new FakeModelGateway(Respond);
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(fakeGateway, runStore, new CancellingMemoryRecall(cts));
+
+            var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
+
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                () => queen.RunAsync(Ulid.New(), goal, _fixtureDir, null, cts.Token))
+                .ConfigureAwait(false);
+        }
+
+        // AB#771: the PERSIST leg, previously unpinned. The recall READ succeeds and the
+        // real RunStore write then meets an already-cancelled token, producing the derived
+        // TaskCanceledException (RunStore.cs:58 File.WriteAllTextAsync). It must abort the
+        // run, not become a degraded-memory signal.
+        [TestMethod]
+        public async Task Queen_RunAsync_RecallPersistCancelled_PropagatesDerivedTaskCanceled()
+        {
+            using var cts = new CancellationTokenSource();
+            var fakeGateway = new FakeModelGateway(Respond);
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(fakeGateway, runStore, new OneClaimMemoryRecall(cts), new RecordingAnt());
+
+            var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
+
+            var ex = await Assert.ThrowsAsync<OperationCanceledException>(
+                () => queen.RunAsync(Ulid.New(), goal, _fixtureDir, null, cts.Token))
+                .ConfigureAwait(false);
+
+            Assert.IsInstanceOfType<TaskCanceledException>(ex,
+                "the persist leg surfaces the derived type; the filter must exclude it by inheritance");
+        }
+
+        // AB#771: a successful READ whose PERSIST fails must discard the claims. The
+        // invariant is "the ant used memory => recall.json exists" — keeping the claims
+        // after a failed write would trade a fail-closed illumination loss for a fail-open
+        // corruption of the AB#745 memory-FC attribution join.
+        [TestMethod]
+        public async Task Queen_RunAsync_RecallPersistFails_AntGetsNullAndNoRecallJson()
+        {
+            var fakeGateway = new FakeModelGateway(Respond);
+            var runStore = new RunStore(_runsRoot);
+            var ant = new RecordingAnt();
+            var runId = Ulid.New();
+
+            // RunStore is sealed, so the persist failure is injected through the real
+            // filesystem: a DIRECTORY squatting on recall.json's path makes the write throw.
+            var recallPath = Path.Combine(runStore.RunDirectory(runId), "recall.json");
+            Directory.CreateDirectory(recallPath);
+
+            var queen = BuildQueen(fakeGateway, runStore, new OneClaimMemoryRecall(), ant);
+
+            var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
+            var outcome = await queen
+                .RunAsync(runId, goal, _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsTrue(ant.Invoked, "the run must still reach the ant");
+            Assert.IsNull(ant.SeenRecall,
+                "a failed persist must discard the claims, or the ant uses memory that recall.json does not record");
+            Assert.IsFalse(File.Exists(recallPath), "no recall.json was written");
+            Assert.AreEqual(CriticVerdict.Concerns, outcome.CriticVerdict,
+                "an armed recall that produced no usable context still lifts the floor");
+        }
+
+        private static Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null)
+        {
+            ant ??= new IdeAnt(
+                gateway,
+                new ActionDispatcher(
+                [
+                    new ListFilesHandler(),
+                    new ReadFileHandler(),
+                    new EditFileHandler(),
+                    new RunTestsHandler(),
+                ]),
+                runStore);
+            var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
+            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(gateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
+        }
+
+        // Fault injection, not a behavior mock: a corrupt log or an IO error is the
+        // failure mode under test and no real MemoryStore can be coerced into it
+        // deterministically.
+        private sealed class ThrowingMemoryRecall : IMemoryRecall
+        {
+            public ThrowingMemoryRecall(bool isArmed) => IsArmed = isArmed;
+
+            public bool IsArmed { get; }
+
+            public Task<RecallContext> RecallAsync(string goal, CancellationToken ct)
+                => Task.FromException<RecallContext>(new IOException("memory log is corrupt"));
+        }
+
+        // Models a shutdown landing while the store read is in flight: the cancellation
+        // originates at the memory layer, exactly where the degraded-memory catch sits.
+        private sealed class CancellingMemoryRecall : IMemoryRecall
+        {
+            private readonly CancellationTokenSource _cts;
+
+            public CancellingMemoryRecall(CancellationTokenSource cts) => _cts = cts;
+
+            public bool IsArmed => true;
+
+            public Task<RecallContext> RecallAsync(string goal, CancellationToken ct)
+            {
+                _cts.Cancel();
+                ct.ThrowIfCancellationRequested();
+                return Task.FromResult<RecallContext>(null);
+            }
+        }
+
+        // Read SUCCEEDS with one claim, so the Queen proceeds to the persist leg. The
+        // optional CTS cancels first, which makes the real RunStore write throw.
+        private sealed class OneClaimMemoryRecall : IMemoryRecall
+        {
+            private readonly CancellationTokenSource _cancelBeforeReturn;
+
+            public OneClaimMemoryRecall(CancellationTokenSource cancelBeforeReturn = null)
+                => _cancelBeforeReturn = cancelBeforeReturn;
+
+            public bool IsArmed => true;
+
+            public Task<RecallContext> RecallAsync(string goal, CancellationToken ct)
+            {
+                _cancelBeforeReturn?.Cancel();
+                return Task.FromResult(new RecallContext([Claim()]));
+            }
+
+            private static RecalledClaim Claim() => new(
+                EventId: Ulid.New(),
+                SourceRunId: Ulid.New(),
+                Kind: MemoryEventKind.Decision,
+                Subject: "goal",
+                Content: JsonDocument.Parse("{\"v\":1}").RootElement,
+                RecordedAt: DateTimeOffset.UtcNow,
+                ConflictsWith: [],
+                SupersededCount: 0,
+                Suspect: true);
+        }
+
+        // Captures what the Queen handed the ant. Returns an empty successful result so
+        // the recall wiring is observed without a real loop or a dotnet test subprocess.
+        private sealed class RecordingAnt : IExecutionAnt
+        {
+            public bool Invoked { get; private set; }
+
+            public RecallContext SeenRecall { get; private set; }
+
+            public Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext recall, CancellationToken ct)
+            {
+                Invoked = true;
+                SeenRecall = recall;
+                return Task.FromResult(new AntRunResult(
+                    OutcomeResult.Success, 0, 0, FakeUsage(), [], [], null));
+            }
         }
 
         // Scripted model behavior: read Calculator.cs, then edit it with the

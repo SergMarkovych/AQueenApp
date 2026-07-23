@@ -89,7 +89,26 @@ public sealed class Queen
         // load-bearing, so a read/persist failure must NOT fail an otherwise-valid run
         // (same stance as RunModeDispatcher.RecordMemoryAsync). recall.json is the
         // join point for the AB#745 memory-FC attribution instrument.
+        // AB#771: best-effort must not mean silent. When recall is ARMED and the read
+        // fails, the operator asked for memory governance and did not get it — so the
+        // failure is carried to the Critic as a floor-raising signal instead of being
+        // laundered into "recall disarmed". Only the exception TYPE is carried: the
+        // reason reaches the Critic's model prompt, and ex.Message can quote store
+        // content an attacker influenced. A DISARMED failure stays silent so the
+        // disarmed path remains byte-identical.
+        //
+        // The catch deliberately spans BOTH legs: a successful read whose PERSIST fails
+        // discards the claims too, preserving the invariant "the ant used memory =>
+        // recall.json exists". Keeping the claims after a failed write would trade a
+        // fail-closed illumination loss for a fail-open ATTRIBUTION loss and silently
+        // corrupt the AB#745 memory-FC join. Do not "recover" the claims here.
+        //
+        // IsArmed is read BEFORE the try: IMemoryRecall is public, and an implementation
+        // whose IsArmed throws must not turn a best-effort memory failure into a
+        // run-killing exception that also destroys the original diagnostic.
+        var recallArmed = _recall.IsArmed;
         RecallContext? recall = null;
+        string? memoryUnavailableReason = null;
         try
         {
             recall = await _recall.RecallAsync(goal, ct).ConfigureAwait(false);
@@ -103,6 +122,10 @@ public sealed class Queen
             _logger.LogError(ex,
                 "Governed recall failed for run {RunId}; continuing without recall.", runId);
             recall = null;
+            if (recallArmed)
+            {
+                memoryUnavailableReason = ex.GetType().Name;
+            }
         }
 
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.
@@ -166,9 +189,10 @@ public sealed class Queen
         // has a mechanical floor derived from the (augmented) result + success
         // criteria; the Critic LLM may escalate but cannot lower it. The diff
         // lets it flag collateral edits unrelated to the failing test (AB#315).
-        // Unresolved provenance raises the floor to Concerns (AB#747).
+        // Unresolved provenance raises the floor to Concerns (AB#747); so does an
+        // armed-but-unavailable memory layer (AB#771).
         var (verdict, notes) = await _critic
-            .ReviewAsync(contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot, provenance, ct)
+            .ReviewAsync(contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot, provenance, memoryUnavailableReason, ct)
             .ConfigureAwait(false);
 
         // Phase 2 of ADR-0009: observational semantic grade. Runs only when
