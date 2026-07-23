@@ -40,6 +40,13 @@ public static partial class ServicesExtensions
         // RecallOptions (returns null until Recall:Enabled).
         services.AddSingleton<IMemoryRecall, MemoryRecall>();
 
+        // AB#747: re-resolves a recalled claim's SourceRunId label against the run
+        // store's ground truth (don't trust the label). Deterministic. The resolver
+        // depends on the narrow IRunOutcomeProbe seam (delegates to RunStore.HasOutcome)
+        // so its per-claim fail-closed guarantee is testable.
+        services.AddSingleton<IRunOutcomeProbe, RunStoreOutcomeProbe>();
+        services.AddSingleton<IMemoryProvenanceResolver, MemoryProvenanceResolver>();
+
         // Body capture (debug-only). NullModelBodyCapturer is a no-op;
         // JsonlModelBodyCapturer writes raw bodies to model-bodies.jsonl.
         // Selected via ModelGateway:CaptureBodies.

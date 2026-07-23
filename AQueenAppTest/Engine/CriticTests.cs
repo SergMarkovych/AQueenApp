@@ -1,9 +1,12 @@
+using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Tests.Mocks;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -21,7 +24,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, notes) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Pass, verdict);
@@ -41,7 +44,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(expected, verdict);
@@ -55,7 +58,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, notes) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -70,7 +73,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, notes) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
@@ -88,7 +91,7 @@ namespace AQueen.Tests.Engine
             });
 
             await new Critic(gateway)
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -132,6 +135,62 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriticVerdict.Fail, floor);
         }
 
+        // --- AB#747: provenance floor -------------------------------------
+
+        [TestMethod]
+        public void ApplyProvenanceFloor_NullProvenance_FloorUnchanged()
+        {
+            Assert.AreEqual(CriticVerdict.Pass, Critic.ApplyProvenanceFloor(CriticVerdict.Pass, null));
+        }
+
+        [TestMethod]
+        public void ApplyProvenanceFloor_AllResolved_FloorUnchanged()
+        {
+            var provenance = new[] { Resolved(), Resolved() };
+            Assert.AreEqual(CriticVerdict.Pass, Critic.ApplyProvenanceFloor(CriticVerdict.Pass, provenance));
+        }
+
+        [TestMethod]
+        public void ApplyProvenanceFloor_OneUnresolvedOnPassFloor_RaisedToConcerns()
+        {
+            var provenance = new[] { Resolved(), Unresolved() };
+            Assert.AreEqual(CriticVerdict.Concerns, Critic.ApplyProvenanceFloor(CriticVerdict.Pass, provenance));
+        }
+
+        [TestMethod]
+        public void ApplyProvenanceFloor_OneUnresolvedOnFailFloor_StaysFail()
+        {
+            // Never lowers: the Math.Max lift only raises, so a Fail floor is untouched.
+            var provenance = new[] { Unresolved() };
+            Assert.AreEqual(CriticVerdict.Fail, Critic.ApplyProvenanceFloor(CriticVerdict.Fail, provenance));
+        }
+
+        [TestMethod]
+        public async Task ReviewAsync_MechanicalPass_UnresolvedProvenance_LLMSaysFail_CappedToConcerns()
+        {
+            // The refuter's exact scenario: every mechanical criterion Pass (mechanical
+            // floor = Pass), one unresolved provenance claim lifts the EFFECTIVE floor to
+            // Concerns, and the LLM confabulates "fail". The confabulation cap keys on the
+            // MECHANICAL floor, so the LLM "fail" is still capped to Concerns — a forged
+            // provenance label must never let LLM narration hard-Fail a mechanically-clean
+            // run (that would trigger the Healer and write a Fail into memory).
+            var gateway = new FakeModelGateway(_ => BuildToolUseResponse(verdict: "fail", notes: "i distrust the recalled memory"));
+            var critic = new Critic(gateway);
+
+            var (verdict, _) = await critic
+                .ReviewAsync(
+                    MinimalContract(),
+                    MinimalLedger(),
+                    OutcomeResult.Success,
+                    AllPassCriteria(),
+                    NoDiff(),
+                    new[] { Unresolved() },
+                    CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.AreEqual(CriticVerdict.Concerns, verdict);
+        }
+
         [TestMethod]
         public async Task ReviewAsync_FloorFail_LLMSaysPass_ClampedToFail()
         {
@@ -139,7 +198,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Failure, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -152,7 +211,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
@@ -165,7 +224,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
@@ -186,7 +245,7 @@ namespace AQueen.Tests.Engine
             var criteria = AllPassCriteria();
 
             await critic
-                .ReviewAsync(ContractWithCriteria(), ledger, OutcomeResult.Success, criteria, NoDiff(), CancellationToken.None)
+                .ReviewAsync(ContractWithCriteria(), ledger, OutcomeResult.Success, criteria, NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -215,6 +274,7 @@ namespace AQueen.Tests.Engine
                     OutcomeResult.Success,
                     AllPassCriteria(),
                     NoDiff(),
+                    null,
                     CancellationToken.None)
                 .ConfigureAwait(false);
 
@@ -233,7 +293,7 @@ namespace AQueen.Tests.Engine
             var critic = new Critic(gateway);
 
             var (verdict, _) = await critic
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Stopped, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict);
@@ -249,7 +309,7 @@ namespace AQueen.Tests.Engine
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("pass", "ok"); });
             await new Critic(gateway)
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -269,7 +329,7 @@ namespace AQueen.Tests.Engine
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("fail", "x"); });
             await new Critic(gateway)
-                .ReviewAsync(ContractWithCriteria(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(ContractWithCriteria(), MinimalLedger(), OutcomeResult.Failure, AllFailCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -342,7 +402,8 @@ namespace AQueen.Tests.Engine
                 OutcomeResult.Success,
                 AllPassCriteria(),
                 diff,
-                CriticVerdict.Pass);
+                CriticVerdict.Pass,
+                null);
 
             StringAssert.Contains(prompt, "File changes (1 file(s)):");
             StringAssert.Contains(prompt, "src/HtsCode.cs (Modified):");
@@ -371,6 +432,7 @@ namespace AQueen.Tests.Engine
                     OutcomeResult.Success,
                     AllPassCriteria(),
                     diff,
+                    null,
                     CancellationToken.None)
                 .ConfigureAwait(false);
 
@@ -387,7 +449,7 @@ namespace AQueen.Tests.Engine
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req => { seen = req; return BuildToolUseResponse("pass", "ok"); });
             await new Critic(gateway)
-                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), CancellationToken.None)
+                .ReviewAsync(MinimalContract(), MinimalLedger(), OutcomeResult.Success, AllPassCriteria(), NoDiff(), null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -395,6 +457,106 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(systemText, "Review the File changes section");
             StringAssert.Contains(systemText, "NOT");
         }
+
+        // --- AB#747: provenance section in the review prompt ---------------
+
+        [TestMethod]
+        public void BuildReviewPrompt_UnresolvedClaim_RendersUnresolvedLineAndInstruction()
+        {
+            var provenance = new[] { Resolved(), Unresolved() };
+
+            var prompt = Critic.BuildReviewPrompt(
+                MinimalContract(),
+                MinimalLedger(),
+                OutcomeResult.Success,
+                AllPassCriteria(),
+                NoDiff(),
+                CriticVerdict.Concerns,
+                provenance);
+
+            StringAssert.Contains(prompt, "Memory provenance (2 claim(s)");
+            StringAssert.Contains(prompt, "SOURCE-RUN-EXISTS");
+            StringAssert.Contains(prompt, "NO-SOURCE-RUN");
+            StringAssert.Contains(prompt, MemoryProvenanceResolver.NoCompletedRunReason);
+            StringAssert.Contains(prompt, "Provenance-rule:");
+            StringAssert.Contains(prompt, "you MUST name that reliance in your notes");
+            // The honest-framing token must not carry the old overclaiming marker.
+            Assert.IsFalse(prompt.Contains("RESOLVED", StringComparison.Ordinal),
+                "the bare RESOLVED token overclaims content verification and must be gone");
+        }
+
+        [TestMethod]
+        public void BuildReviewPrompt_AllResolvedClaims_OmitsUnverifiableInstruction()
+        {
+            var provenance = new[] { Resolved(), Resolved() };
+
+            var prompt = Critic.BuildReviewPrompt(
+                MinimalContract(),
+                MinimalLedger(),
+                OutcomeResult.Success,
+                AllPassCriteria(),
+                NoDiff(),
+                CriticVerdict.Pass,
+                provenance);
+
+            StringAssert.Contains(prompt, "Memory provenance (2 claim(s)");
+            Assert.IsFalse(prompt.Contains("Provenance-rule:", StringComparison.Ordinal),
+                "the unverifiable instruction must be absent when every claim resolved");
+        }
+
+        [TestMethod]
+        public void BuildReviewPrompt_AllClaimsResolved_StillRendersScopeLimit()
+        {
+            // The case that previously carried NO caveat at all: every claim resolves, so
+            // the unverifiable instruction is (correctly) absent — but the scope limit must
+            // still render, because SOURCE-RUN-EXISTS is an existence check on the source
+            // run, not verification of the claim's content. Run ids are directory names on
+            // disk, so a poisoned claim can borrow a real one and look clean here.
+            var provenance = new[] { Resolved(), Resolved() };
+
+            var prompt = Critic.BuildReviewPrompt(
+                MinimalContract(),
+                MinimalLedger(),
+                OutcomeResult.Success,
+                AllPassCriteria(),
+                NoDiff(),
+                CriticVerdict.Pass,
+                provenance);
+
+            StringAssert.Contains(prompt, "Provenance-scope:");
+            StringAssert.Contains(prompt, "does NOT verify the claim's content against that run's ledger");
+            StringAssert.Contains(prompt, "must not be treated as evidence the claim is true");
+        }
+
+        [TestMethod]
+        public void BuildReviewPrompt_NullProvenance_OmitsProvenanceSectionEntirely()
+        {
+            var prompt = Critic.BuildReviewPrompt(
+                MinimalContract(),
+                MinimalLedger(),
+                OutcomeResult.Success,
+                AllPassCriteria(),
+                NoDiff(),
+                CriticVerdict.Pass,
+                null);
+
+            // Load-bearing: the disarmed prompt must stay byte-identical to the pre-AB#747
+            // baseline. Neither the section, the markers, nor the scope line may appear.
+            Assert.IsFalse(prompt.Contains("Memory provenance", StringComparison.Ordinal),
+                "no provenance section when recall is disarmed (null provenance)");
+            Assert.IsFalse(prompt.Contains("Provenance-scope:", StringComparison.Ordinal),
+                "the scope limit must not leak into the disarmed prompt");
+            Assert.IsFalse(prompt.Contains("Provenance-rule:", StringComparison.Ordinal),
+                "the unverifiable instruction must not leak into the disarmed prompt");
+            Assert.IsFalse(prompt.Contains("SOURCE-RUN-EXISTS", StringComparison.Ordinal),
+                "no provenance marker in the disarmed prompt");
+        }
+
+        private static ProvenanceCheckResult Resolved() =>
+            new(Ulid.New(), Ulid.New(), Resolved: true, "chains to a completed run tree");
+
+        private static ProvenanceCheckResult Unresolved() =>
+            new(Ulid.New(), Ulid.New(), Resolved: false, MemoryProvenanceResolver.NoCompletedRunReason);
 
         private static ModelResponse BuildToolUseResponse(string verdict, string notes) =>
             CriticTestBuilders.SubmitVerdictResponse(verdict, notes);

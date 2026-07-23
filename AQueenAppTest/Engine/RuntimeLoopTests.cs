@@ -75,7 +75,8 @@ namespace AQueen.Tests.Engine
             var recall = new MemoryRecall(
                 new MemoryStore(Path.Combine(_runsRoot, "memory")),
                 Options.Create(new RecallOptions()));
-            var queen = new Queen(planner, critic, healer, ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, NullLogger<Queen>.Instance);
+            var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
+            var queen = new Queen(planner, critic, healer, ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
             var runId = Ulid.New();

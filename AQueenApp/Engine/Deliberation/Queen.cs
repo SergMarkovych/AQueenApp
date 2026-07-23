@@ -27,11 +27,12 @@ public sealed class Queen
     private readonly IReferenceTestsRunner _referenceTestsRunner;
     private readonly IDomainVerificationRunner _domainVerificationRunner;
     private readonly IMemoryRecall _recall;
+    private readonly IMemoryProvenanceResolver _provenanceResolver;
     private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -43,6 +44,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(referenceTestsRunner);
         ArgumentNullException.ThrowIfNull(domainVerificationRunner);
         ArgumentNullException.ThrowIfNull(recall);
+        ArgumentNullException.ThrowIfNull(provenanceResolver);
         ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
         _critic = critic;
@@ -54,6 +56,7 @@ public sealed class Queen
         _referenceTestsRunner = referenceTestsRunner;
         _domainVerificationRunner = domainVerificationRunner;
         _recall = recall;
+        _provenanceResolver = provenanceResolver;
         _logger = logger;
     }
 
@@ -135,12 +138,37 @@ public sealed class Queen
         var diffSnapshot = _diffSnapshotter.Compute(runId, antResult.Ledger);
         await _runStore.WriteDiffSnapshotAsync(diffSnapshot, ct).ConfigureAwait(false);
 
+        // AB#747: re-resolve recalled provenance against the run store before the
+        // Critic sees it — a claim's SourceRunId label could be forged/poisoned, so we
+        // verify it chains to a real completed run rather than trusting it. Null when
+        // recall is disarmed or empty (absence over fallback — the disarmed path stays
+        // byte-identical). Fail-CLOSED, not fail-open: the resolver never throws except
+        // OperationCanceledException, but if it somehow does, a total failure must raise
+        // the floor exactly like any unresolved claim — so we synthesize an all-unresolved
+        // result rather than null, otherwise a poisoned read that crashes the resolver
+        // would silently skip the check and let the forged provenance through.
+        IReadOnlyList<ProvenanceCheckResult>? provenance = null;
+        if (recall is { Claims.Count: > 0 })
+        {
+            try
+            {
+                provenance = await _provenanceResolver.ResolveAsync(recall, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogError(ex,
+                    "Provenance resolution failed for run {RunId}; treating all recalled claims as unresolved.", runId);
+                provenance = AllUnresolved(recall, "provenance resolution failed: " + ex.GetType().Name);
+            }
+        }
+
         // Repair & learning: the Critic reviews the ledger AND the diff. Verdict
         // has a mechanical floor derived from the (augmented) result + success
         // criteria; the Critic LLM may escalate but cannot lower it. The diff
         // lets it flag collateral edits unrelated to the failing test (AB#315).
+        // Unresolved provenance raises the floor to Concerns (AB#747).
         var (verdict, notes) = await _critic
-            .ReviewAsync(contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot, ct)
+            .ReviewAsync(contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot, provenance, ct)
             .ConfigureAwait(false);
 
         // Phase 2 of ADR-0009: observational semantic grade. Runs only when
@@ -184,6 +212,20 @@ public sealed class Queen
         }
 
         return outcome;
+    }
+
+    // AB#747: the fail-closed total-failure result. When ResolveAsync itself throws
+    // (not just a per-claim probe error), every recalled claim is treated as unresolved
+    // so the total failure raises the Critic floor to Concerns exactly like a single
+    // unresolved claim would — never fail-open to null. Extracted for direct unit test.
+    internal static IReadOnlyList<ProvenanceCheckResult> AllUnresolved(RecallContext recall, string reason)
+    {
+        var results = new List<ProvenanceCheckResult>(recall.Claims.Count);
+        foreach (var claim in recall.Claims)
+        {
+            results.Add(new ProvenanceCheckResult(claim.EventId, claim.SourceRunId, Resolved: false, reason));
+        }
+        return results;
     }
 
     // AB#46 (extracted from Queen.RunAsync body for direct unit testing):

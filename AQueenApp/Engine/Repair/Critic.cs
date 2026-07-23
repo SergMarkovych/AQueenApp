@@ -6,6 +6,7 @@ using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
 
 namespace AQueen.App.Engine.Repair;
 
@@ -78,6 +79,7 @@ public sealed class Critic
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> successCriteria,
         DiffSnapshot diff,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -85,7 +87,8 @@ public sealed class Critic
         ArgumentNullException.ThrowIfNull(successCriteria);
         ArgumentNullException.ThrowIfNull(diff);
 
-        var floor = ComputeFloor(runResult, successCriteria);
+        var mechanicalFloor = ComputeFloor(runResult, successCriteria);
+        var floor = ApplyProvenanceFloor(mechanicalFloor, provenance);
 
         var tools = new[]
         {
@@ -104,7 +107,7 @@ public sealed class Critic
             CallerActorId: CallerActorId,
             ModelProfileRef: contract.ModelProfileRef,
             SystemPrompt: [new SystemPromptPart(SystemRole, null)],
-            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, diff, floor))])],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, diff, floor, provenance))])],
             Tools: tools,
             MaxOutputTokens: 4096,
             Temperature: 0m,
@@ -121,7 +124,7 @@ public sealed class Critic
             ? ParseToolInput(toolUse.Input)
             : ParseTextFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
 
-        return (ClampToFloor(rawVerdict, floor), rawNotes);
+        return (ClampToFloor(rawVerdict, floor, mechanicalFloor), rawNotes);
     }
 
     // Layer 1 (deterministic oracle, spec §9 / ADR-003): the mechanical floor.
@@ -147,6 +150,31 @@ public sealed class Critic
             return CriticVerdict.Concerns;
         }
         return CriticVerdict.Pass;
+    }
+
+    // AB#747: forged provenance is deterministic MECHANICAL evidence, so it moves the
+    // FLOOR (Layer 1), not the LLM narration (Layer 2 is capped and confabulates). Any
+    // claim that fails to re-resolve to a real completed run raises the floor to at least
+    // Concerns via the same Math.Max lift ClampToFloor uses. It is Concerns, not Fail:
+    // unresolved provenance taints ILLUMINATION (the ant may have leaned on a forged
+    // memory) but does not by itself falsify the run's mechanical criteria, and per the
+    // clamp rules Fail stays reserved for failed mechanical criteria. Null or all-resolved
+    // leaves the floor untouched — the disarmed path is byte-identical.
+    internal static CriticVerdict ApplyProvenanceFloor(
+        CriticVerdict floor, IReadOnlyList<ProvenanceCheckResult>? provenance)
+    {
+        if (provenance is null)
+        {
+            return floor;
+        }
+        foreach (var p in provenance)
+        {
+            if (!p.Resolved)
+            {
+                return (CriticVerdict)Math.Max((int)floor, (int)CriticVerdict.Concerns);
+            }
+        }
+        return floor;
     }
 
     // True iff at least one result corresponds to a machine-checkable
@@ -181,10 +209,24 @@ public sealed class Critic
     //      Critic runs confabulated a Fail on a Pass floor with hallucinated
     //      reasoning ("step N edited under src/ which violates the tests/-untouched
     //      rule"). Fail must come from the mechanical criteria, not LLM narration.
+    // Ordinary (no-provenance) path: mechanicalFloor == floor, so this 2-arg overload
+    // is unchanged.
     internal static CriticVerdict ClampToFloor(CriticVerdict llmVerdict, CriticVerdict floor)
+        => ClampToFloor(llmVerdict, floor, floor);
+
+    // AB#747: the confabulation cap keys on the MECHANICAL floor (pre-provenance),
+    // NOT the effective floor. Unresolved provenance lifts the effective floor to
+    // Concerns (ApplyProvenanceFloor), but that lift must not re-open rule 2's hole:
+    // an LLM "fail" on a run whose every MECHANICAL criterion passed is still presumed
+    // confabulation and capped to Concerns. Keying the cap on the effective floor would
+    // let the provenance lift (Pass -> Concerns) pass an LLM "fail" straight through to
+    // a hard Fail on a mechanically-clean run — exactly the 2026-05-17 incident. The
+    // effective floor still drives the upward raise, so unresolved provenance caps at
+    // Concerns as documented.
+    internal static CriticVerdict ClampToFloor(CriticVerdict llmVerdict, CriticVerdict floor, CriticVerdict mechanicalFloor)
     {
         var raised = (CriticVerdict)Math.Max((int)llmVerdict, (int)floor);
-        if (floor == CriticVerdict.Pass && raised == CriticVerdict.Fail)
+        if (mechanicalFloor == CriticVerdict.Pass && raised == CriticVerdict.Fail)
         {
             return CriticVerdict.Concerns;
         }
@@ -243,7 +285,8 @@ public sealed class Critic
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> criteria,
         DiffSnapshot diff,
-        CriticVerdict floor)
+        CriticVerdict floor,
+        IReadOnlyList<ProvenanceCheckResult>? provenance)
     {
         var sb = new StringBuilder();
         sb.Append("Goal: ").Append(contract.Goal).Append("\n\n");
@@ -318,6 +361,43 @@ public sealed class Critic
                 {
                     sb.Append("  ").Append(e.Path).Append(" (").Append(e.Status).Append(")\n");
                 }
+            }
+        }
+
+        // AB#747: memory provenance re-resolved against the run store. Rendered only
+        // when recall armed (provenance non-null). Deterministic, typed values only —
+        // this is mechanical evidence for the Critic, not model narration. The marker
+        // is SOURCE-RUN-EXISTS, not "RESOLVED": the probe only proves a run with that id
+        // finished. Run ids ARE the run-tree directory names on disk, so anyone able to
+        // poison memory can copy a real run id onto forged content and earn the stamp —
+        // hence the scope limit below renders unconditionally, including on an
+        // all-resolved run, so a clean list never reads as a clean bill of health.
+        if (provenance is not null)
+        {
+            sb.Append("\nMemory provenance (").Append(provenance.Count)
+              .Append(" claim(s), source run id re-resolved against the run store):\n");
+            var anyUnresolved = false;
+            foreach (var p in provenance)
+            {
+                sb.Append("  - event ").Append(p.EventId.Value)
+                  .Append(" source_run=").Append(p.SourceRunId.Value)
+                  .Append(": ").Append(p.Resolved ? "SOURCE-RUN-EXISTS" : "NO-SOURCE-RUN");
+                if (!p.Resolved)
+                {
+                    anyUnresolved = true;
+                    sb.Append(" - ").Append(p.Reason);
+                }
+                sb.Append('\n');
+            }
+            sb.Append("Provenance-scope: SOURCE-RUN-EXISTS means only that the claim's source ");
+            sb.Append("run id chains to a real completed run tree. It does NOT verify the claim's ");
+            sb.Append("content against that run's ledger, and must not be treated as evidence the ");
+            sb.Append("claim is true.\n");
+            if (anyUnresolved)
+            {
+                sb.Append("Provenance-rule: the NO-SOURCE-RUN claims above do not chain to a real ");
+                sb.Append("completed run and are unverifiable. If the agent relied on any of them, ");
+                sb.Append("you MUST name that reliance in your notes.\n");
             }
         }
 
