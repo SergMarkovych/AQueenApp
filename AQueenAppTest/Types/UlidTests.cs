@@ -126,6 +126,33 @@ namespace AQueen.Tests.Types
         }
 
         [TestMethod]
+        [DataRow("123")]                                     // number
+        [DataRow("{\"nested\":1}")]                          // object
+        [DataRow("[\"01HV0M5W2K7Z3PXY7ZB9C0NTR1\"]")]        // array
+        public void JsonRead_NonStringUlidToken_InEnclosingPayload_ThrowsJsonException(string idToken)
+        {
+            var payload = JsonSerializer
+                .Serialize(new ActivityJournalEntry(Ulid.Parse("01HV0M5W2K7Z3PXY7ZB9C0NTR1"), 1, "model", "{}", DateTimeOffset.UnixEpoch), AQueenJson.Options)
+                .Replace("\"01HV0M5W2K7Z3PXY7ZB9C0NTR1\"", idToken);
+
+            Assert.ThrowsExactly<JsonException>(
+                () => JsonSerializer.Deserialize<ActivityJournalEntry>(payload, AQueenJson.Options));
+        }
+
+        [TestMethod]
+        public void ConverterRead_NonStringToken_InvokedDirectly_ThrowsJsonException()
+        {
+            // JsonSerializer re-wraps the reader's InvalidOperationException as JsonException
+            // on its own, so only a direct Read call observes the converter's own guard.
+            Assert.ThrowsExactly<JsonException>(() =>
+            {
+                var reader = new Utf8JsonReader("123"u8);
+                reader.Read();
+                _ = new UlidJsonConverter().Read(ref reader, typeof(Ulid), AQueenJson.Options);
+            });
+        }
+
+        [TestMethod]
         public void Empty_IsTwentySixZeroes()
         {
             Assert.AreEqual(new string('0', Ulid.Length), Ulid.Empty.Value);
