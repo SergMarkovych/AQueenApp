@@ -6,6 +6,7 @@ using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
 
 namespace AQueen.App.Engine.Repair;
 
@@ -78,6 +79,7 @@ public sealed class Critic
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> successCriteria,
         DiffSnapshot diff,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -86,6 +88,7 @@ public sealed class Critic
         ArgumentNullException.ThrowIfNull(diff);
 
         var floor = ComputeFloor(runResult, successCriteria);
+        floor = ApplyProvenanceFloor(floor, provenance);
 
         var tools = new[]
         {
@@ -104,7 +107,7 @@ public sealed class Critic
             CallerActorId: CallerActorId,
             ModelProfileRef: contract.ModelProfileRef,
             SystemPrompt: [new SystemPromptPart(SystemRole, null)],
-            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, diff, floor))])],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, diff, floor, provenance))])],
             Tools: tools,
             MaxOutputTokens: 4096,
             Temperature: 0m,
@@ -147,6 +150,31 @@ public sealed class Critic
             return CriticVerdict.Concerns;
         }
         return CriticVerdict.Pass;
+    }
+
+    // AB#747: forged provenance is deterministic MECHANICAL evidence, so it moves the
+    // FLOOR (Layer 1), not the LLM narration (Layer 2 is capped and confabulates). Any
+    // claim that fails to re-resolve to a real completed run raises the floor to at least
+    // Concerns via the same Math.Max lift ClampToFloor uses. It is Concerns, not Fail:
+    // unresolved provenance taints ILLUMINATION (the ant may have leaned on a forged
+    // memory) but does not by itself falsify the run's mechanical criteria, and per the
+    // clamp rules Fail stays reserved for failed mechanical criteria. Null or all-resolved
+    // leaves the floor untouched — the disarmed path is byte-identical.
+    internal static CriticVerdict ApplyProvenanceFloor(
+        CriticVerdict floor, IReadOnlyList<ProvenanceCheckResult>? provenance)
+    {
+        if (provenance is null)
+        {
+            return floor;
+        }
+        foreach (var p in provenance)
+        {
+            if (!p.Resolved)
+            {
+                return (CriticVerdict)Math.Max((int)floor, (int)CriticVerdict.Concerns);
+            }
+        }
+        return floor;
     }
 
     // True iff at least one result corresponds to a machine-checkable
@@ -243,7 +271,8 @@ public sealed class Critic
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> criteria,
         DiffSnapshot diff,
-        CriticVerdict floor)
+        CriticVerdict floor,
+        IReadOnlyList<ProvenanceCheckResult>? provenance)
     {
         var sb = new StringBuilder();
         sb.Append("Goal: ").Append(contract.Goal).Append("\n\n");
@@ -318,6 +347,34 @@ public sealed class Critic
                 {
                     sb.Append("  ").Append(e.Path).Append(" (").Append(e.Status).Append(")\n");
                 }
+            }
+        }
+
+        // AB#747: memory provenance re-resolved against the run store. Rendered only
+        // when recall armed (provenance non-null). Deterministic, typed values only —
+        // this is mechanical evidence for the Critic, not model narration.
+        if (provenance is not null)
+        {
+            sb.Append("\nMemory provenance (").Append(provenance.Count)
+              .Append(" claim(s), re-resolved against the run store):\n");
+            var anyUnresolved = false;
+            foreach (var p in provenance)
+            {
+                sb.Append("  - event ").Append(p.EventId.Value)
+                  .Append(" source_run=").Append(p.SourceRunId.Value)
+                  .Append(": ").Append(p.Resolved ? "RESOLVED" : "UNRESOLVED");
+                if (!p.Resolved)
+                {
+                    anyUnresolved = true;
+                    sb.Append(" - ").Append(p.Reason);
+                }
+                sb.Append('\n');
+            }
+            if (anyUnresolved)
+            {
+                sb.Append("Provenance-rule: the UNRESOLVED claims above do not chain to a real ");
+                sb.Append("completed run and are unverifiable. If the agent relied on any of them, ");
+                sb.Append("you MUST name that reliance in your notes.\n");
             }
         }
 
