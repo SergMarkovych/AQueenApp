@@ -96,6 +96,17 @@ public sealed class Queen
         // reason reaches the Critic's model prompt, and ex.Message can quote store
         // content an attacker influenced. A DISARMED failure stays silent so the
         // disarmed path remains byte-identical.
+        //
+        // The catch deliberately spans BOTH legs: a successful read whose PERSIST fails
+        // discards the claims too, preserving the invariant "the ant used memory =>
+        // recall.json exists". Keeping the claims after a failed write would trade a
+        // fail-closed illumination loss for a fail-open ATTRIBUTION loss and silently
+        // corrupt the AB#745 memory-FC join. Do not "recover" the claims here.
+        //
+        // IsArmed is read BEFORE the try: IMemoryRecall is public, and an implementation
+        // whose IsArmed throws must not turn a best-effort memory failure into a
+        // run-killing exception that also destroys the original diagnostic.
+        var recallArmed = _recall.IsArmed;
         RecallContext? recall = null;
         string? memoryUnavailableReason = null;
         try
@@ -111,7 +122,7 @@ public sealed class Queen
             _logger.LogError(ex,
                 "Governed recall failed for run {RunId}; continuing without recall.", runId);
             recall = null;
-            if (_recall.IsArmed)
+            if (recallArmed)
             {
                 memoryUnavailableReason = ex.GetType().Name;
             }

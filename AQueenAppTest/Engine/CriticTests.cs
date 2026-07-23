@@ -244,6 +244,44 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ReviewAsync_StoppedRun_MemoryUnavailable_LLMSaysFail_IsNotClampedAndPromptHoldsTheLine()
+        {
+            // The escalation path the clamp CANNOT close. On a Stopped run the MECHANICAL
+            // floor is already Concerns (ComputeFloor), so the Pass-floor confabulation cap
+            // never fires and an LLM "fail" passes straight through to a hard Fail — even
+            // though the only new evidence is an infrastructure outage. That pass-through is
+            // deliberate for genuine misbehaviour (see
+            // ReviewAsync_FloorConcerns_LLMEscalatesToFail_PassedThrough), so the mitigation
+            // is the prompt rule, not a wider clamp. This test pins BOTH facts: the residual
+            // behaviour, and the rule that argues the model out of taking it.
+            ModelRequest seen = null;
+            var gateway = new FakeModelGateway(req =>
+            {
+                seen = req;
+                return BuildToolUseResponse(verdict: "fail", notes: "memory was unavailable");
+            });
+
+            var (verdict, _) = await new Critic(gateway)
+                .ReviewAsync(
+                    MinimalContract(),
+                    MinimalLedger(),
+                    OutcomeResult.Stopped,
+                    AllPassCriteria(),
+                    NoDiff(),
+                    null,
+                    "IOException",
+                    CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.AreEqual(CriticVerdict.Fail, verdict,
+                "documented residual: a Concerns mechanical floor permits LLM escalation to Fail");
+
+            Assert.IsNotNull(seen);
+            var userText = ((TextBlock)seen.Messages[0].Content[0]).Text;
+            StringAssert.Contains(userText, "grounds for CONCERNS, not for a Fail verdict");
+        }
+
+        [TestMethod]
         public async Task ReviewAsync_FloorFail_LLMSaysPass_ClampedToFail()
         {
             var gateway = new FakeModelGateway(_ => BuildToolUseResponse(verdict: "pass", notes: "looks fine"));
@@ -456,6 +494,7 @@ namespace AQueen.Tests.Engine
                 AllPassCriteria(),
                 diff,
                 CriticVerdict.Pass,
+                CriticVerdict.Pass,
                 null,
                 null);
 
@@ -527,6 +566,7 @@ namespace AQueen.Tests.Engine
                 AllPassCriteria(),
                 NoDiff(),
                 CriticVerdict.Concerns,
+                CriticVerdict.Pass,
                 provenance,
                 null);
 
@@ -553,6 +593,7 @@ namespace AQueen.Tests.Engine
                 AllPassCriteria(),
                 NoDiff(),
                 CriticVerdict.Pass,
+                CriticVerdict.Pass,
                 provenance,
                 null);
 
@@ -578,6 +619,7 @@ namespace AQueen.Tests.Engine
                 AllPassCriteria(),
                 NoDiff(),
                 CriticVerdict.Pass,
+                CriticVerdict.Pass,
                 provenance,
                 null);
 
@@ -596,6 +638,7 @@ namespace AQueen.Tests.Engine
                 AllPassCriteria(),
                 NoDiff(),
                 CriticVerdict.Pass,
+                CriticVerdict.Pass,
                 null,
                 null);
 
@@ -613,6 +656,11 @@ namespace AQueen.Tests.Engine
                 "no memory-unavailable line in the disarmed prompt");
             Assert.IsFalse(prompt.Contains("Memory-rule:", StringComparison.Ordinal),
                 "the memory-unavailable instruction must not leak into the disarmed prompt");
+            // Nothing lifted, so the floor line keeps its original label and stays a
+            // single line — the recall ablation compares against this exact text.
+            StringAssert.Contains(prompt, "Mechanical floor verdict: Pass  (clamp: any verdict below this is clamped up)");
+            Assert.IsFalse(prompt.Contains("Effective floor verdict:", StringComparison.Ordinal),
+                "no effective-floor line when the floor was never lifted");
         }
 
         // --- AB#771: armed-but-unavailable memory in the review prompt -----
@@ -629,6 +677,7 @@ namespace AQueen.Tests.Engine
                 AllPassCriteria(),
                 NoDiff(),
                 CriticVerdict.Concerns,
+                CriticVerdict.Pass,
                 null,
                 "IOException");
 
@@ -642,6 +691,77 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void BuildReviewPrompt_MemoryUnavailable_CarriesConcernsNotFailQualifier()
+        {
+            // The rule that keeps this paragraph from being pure escalation pressure. Every
+            // other soft-evidence rule in this prompt carries the same qualifier (see the
+            // File-changes rule in SystemRole); without it, a Stopped run — whose mechanical
+            // floor is ALREADY Concerns, so the confabulation cap never fires — can be talked
+            // into a hard Fail caused by an infrastructure outage.
+            var prompt = Critic.BuildReviewPrompt(
+                MinimalContract(),
+                MinimalLedger(),
+                OutcomeResult.Stopped,
+                AllPassCriteria(),
+                NoDiff(),
+                CriticVerdict.Concerns,
+                CriticVerdict.Concerns,
+                null,
+                "IOException");
+
+            StringAssert.Contains(prompt, "grounds for CONCERNS, not for a Fail verdict");
+            StringAssert.Contains(prompt, "Fail stays reserved for mechanically failed criteria");
+            StringAssert.Contains(prompt, "infrastructure outage, not agent misbehaviour");
+        }
+
+        [TestMethod]
+        public void BuildReviewPrompt_LiftedFloor_LabelsEffectiveAndMechanicalSeparately()
+        {
+            // The floor shown was lifted by a memory finding, so calling it "mechanical"
+            // misstates the evidence the model is told to escalate from.
+            var prompt = Critic.BuildReviewPrompt(
+                MinimalContract(),
+                MinimalLedger(),
+                OutcomeResult.Success,
+                AllPassCriteria(),
+                NoDiff(),
+                CriticVerdict.Concerns,
+                CriticVerdict.Pass,
+                null,
+                "IOException");
+
+            StringAssert.Contains(prompt, "Effective floor verdict: Concerns");
+            StringAssert.Contains(prompt, "Mechanical floor verdict: Pass");
+            StringAssert.Contains(prompt, "NOT by a failed criterion");
+        }
+
+        [TestMethod]
+        public void BuildReviewPrompt_MemoryUnavailableWithProvenance_DoesNotClaimNoClaimsRecalled()
+        {
+            // Unreachable from Queen today (a failed read yields no claims), but the floor
+            // function accepts the combination, so the prompt must not self-contradict by
+            // saying "NO prior-run claims were recalled" next to a rendered claim list.
+            var provenance = new[] { Resolved(), Unresolved() };
+
+            var prompt = Critic.BuildReviewPrompt(
+                MinimalContract(),
+                MinimalLedger(),
+                OutcomeResult.Success,
+                AllPassCriteria(),
+                NoDiff(),
+                CriticVerdict.Concerns,
+                CriticVerdict.Pass,
+                provenance,
+                "IOException");
+
+            StringAssert.Contains(prompt, "Memory recall: ARMED but UNAVAILABLE (IOException)");
+            StringAssert.Contains(prompt, "Memory provenance (2 claim(s)");
+            StringAssert.Contains(prompt, "memory governance is degraded and the claims listed below may be incomplete");
+            Assert.IsFalse(prompt.Contains("NO prior-run claims were recalled", StringComparison.Ordinal),
+                "must not claim nothing was recalled while a claim list is rendered");
+        }
+
+        [TestMethod]
         public void BuildReviewPrompt_MemoryHealthyWithProvenance_OmitsUnavailableLine()
         {
             var provenance = new[] { Resolved() };
@@ -652,6 +772,7 @@ namespace AQueen.Tests.Engine
                 OutcomeResult.Success,
                 AllPassCriteria(),
                 NoDiff(),
+                CriticVerdict.Pass,
                 CriticVerdict.Pass,
                 provenance,
                 null);
