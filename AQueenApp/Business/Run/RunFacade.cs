@@ -119,29 +119,48 @@ namespace AQueen.App.Business.Run
 
             var entries = new List<ExecutionLedgerEntry>();
             var lines = await File.ReadAllLinesAsync(ledgerPath).ConfigureAwait(false);
-            foreach (var line in lines)
+            for (var i = 0; i < lines.Length; i++)
             {
+                var line = lines[i];
                 if (string.IsNullOrWhiteSpace(line))
                 {
                     continue;
                 }
 
+                ExecutionLedgerEntry entry;
                 try
                 {
-                    var entry = JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueenJson.Options);
-                    if (entry is not null)
-                    {
-                        entries.Add(entry);
-                    }
+                    entry = JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueenJson.Options);
                 }
-                catch (JsonException)
+                catch (JsonException) when (IsLastContentLine(lines, i))
                 {
                     // Partial-line tolerance per docs/03-execution-truth.md §5.1:
-                    // a crash mid-write leaves a partial last line — skip it.
+                    // a crash mid-write leaves a partial last line — skip it. A parse
+                    // failure on any EARLIER line is genuine mid-file corruption of the
+                    // execution-truth artifact and must fail loud, never be served as a
+                    // 200 with a silent hole.
+                    break;
+                }
+
+                if (entry is not null)
+                {
+                    entries.Add(entry);
                 }
             }
 
             return Result<IReadOnlyList<ExecutionLedgerEntry>>.Ok(entries);
+        }
+
+        private static bool IsLastContentLine(string[] lines, int index)
+        {
+            for (var j = index + 1; j < lines.Length; j++)
+            {
+                if (!string.IsNullOrWhiteSpace(lines[j]))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 }
