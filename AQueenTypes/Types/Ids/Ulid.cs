@@ -122,7 +122,7 @@ public sealed class UlidJsonConverter : JsonConverter<Ulid>
         }
         catch (FormatException ex)
         {
-            throw new JsonException($"Invalid ULID: '{s}'.", ex);
+            throw new JsonException($"Invalid ULID (length {s.Length}).", ex);
         }
     }
 

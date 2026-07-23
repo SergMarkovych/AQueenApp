@@ -1,9 +1,15 @@
+using System.Text.Json;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types;
+using AQueen.Types.Enums;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -127,6 +133,89 @@ namespace AQueen.Tests.Business.Run
 
             Assert.IsTrue(result.IsSuccess);
             Assert.AreEqual(0, result.Value.Count);
+        }
+
+        [TestMethod]
+        public async Task GetLedgerAsync_TolerantOfTornFinalLine_CarryingMalformedUlid()
+        {
+            // Arrange — one valid entry, then a final line that is well-formed JSON with a
+            // malformed ULID: a torn tail, which the ledger reader may skip.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteLedgerAsync(runId, LedgerLine(runId, 1), MalformedUlidLedgerLine(runId, 2)).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetLedgerAsync(runId).ConfigureAwait(false);
+
+            // Assert — the earlier entry survives, the torn tail is dropped.
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(1, result.Value.Count);
+            Assert.AreEqual(1, result.Value[0].StepNumber);
+        }
+
+        [TestMethod]
+        public async Task GetLedgerAsync_FailsLoud_OnMalformedUlidInMiddleLine()
+        {
+            // Arrange — the same malformed line in a NON-final position. ledger.jsonl is the
+            // execution-truth artifact: mid-file corruption must throw, never be served as a
+            // success with a silently missing entry.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteLedgerAsync(runId, MalformedUlidLedgerLine(runId, 1), LedgerLine(runId, 2)).ConfigureAwait(false);
+
+            // Act + Assert
+            await Assert.ThrowsExactlyAsync<JsonException>(
+                async () => await _facade.GetLedgerAsync(runId).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+
+        private async Task<string> StartedRunIdAsync()
+        {
+            var started = await _facade.StartRunAsync(new RunRequestDto
+            {
+                Goal = "make the tests pass",
+                WorkingDir = _workingDir,
+            }).ConfigureAwait(false);
+            return started.Value.RunId;
+        }
+
+        private async Task WriteLedgerAsync(string runId, params string[] lines)
+        {
+            var dir = Path.Combine(_runsRoot, runId);
+            Directory.CreateDirectory(dir);
+            await File.WriteAllTextAsync(
+                Path.Combine(dir, "ledger.jsonl"), string.Join("\n", lines) + "\n").ConfigureAwait(false);
+        }
+
+        private static string LedgerLine(string runId, int stepNumber)
+            => JsonSerializer.Serialize(MinimalLedgerEntry(runId, stepNumber), AQueenJson.Options);
+
+        private static string MalformedUlidLedgerLine(string runId, int stepNumber)
+        {
+            var entry = MinimalLedgerEntry(runId, stepNumber);
+            return JsonSerializer.Serialize(entry, AQueenJson.Options)
+                .Replace(entry.EntryId.Value, "01HV0M5W2K7Z3PXY7ZB9C0NTRI");
+        }
+
+        private static ExecutionLedgerEntry MinimalLedgerEntry(string runId, int stepNumber)
+        {
+            var empty = JsonDocument.Parse("{}").RootElement;
+            var now = DateTimeOffset.UtcNow;
+            return new ExecutionLedgerEntry(
+                EntryId: Ulid.New(),
+                RunId: Ulid.Parse(runId),
+                TaskId: Ulid.New(),
+                ContractId: Ulid.New(),
+                StepNumber: stepNumber,
+                ActorId: "ide-ant",
+                ObservedState: new Observation("v1-ide-observation", empty),
+                Interpretation: new Interpretation("(empty)", []),
+                ChosenAction: new AgentAction(ActionKind.ReadFile, empty),
+                RejectedActions: [],
+                ExpectedResult: new Expectation("none", empty),
+                ActualResult: new ActionResult(ActionResultStatus.Ok, empty, null, 0),
+                VerificationResult: new Verification(VerificationStatus.Partial, "none", []),
+                Confidence: 1.0m,
+                Usage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0.000000")),
+                StartedAt: now,
+                FinishedAt: now);
         }
     }
 }
