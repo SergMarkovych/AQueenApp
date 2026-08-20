@@ -8,14 +8,16 @@ namespace AQueen.App.Engine.ModelGateway;
 
 // IModelGateway composite (AB#755): tries an ordered chain of per-provider
 // gateways. A provider is skipped when its breaker is Open or its budget is
-// exhausted; a provider that throws (retry already exhausted inside it, or a
-// non-transient failure) trips its breaker and the chain fails over to the next
-// provider. The first success is returned and its usage is booked against that
+// exhausted. Two kinds of throw bypass failover and propagate directly: a
+// request-poison client error (400/413/422 — deterministic across every provider)
+// and caller cancellation; neither trips a breaker. Every other throw — transient
+// failures and provider-config errors (401/403/404) alike — trips the throwing
+// provider's breaker and fails over to the next provider, so a healthy backup can
+// serve. The first success is returned and its usage is booked against that
 // provider's budget. When every provider is exhausted it throws
-// AllProvidersUnavailableException carrying the per-provider reasons. Caller
-// cancellation propagates and never trips a breaker. Registered as IModelGateway
-// only when a fallback chain is configured; otherwise the legacy single-provider
-// registration stands and this type is never constructed.
+// AllProvidersUnavailableException carrying the per-provider reasons. Registered as
+// IModelGateway only when a fallback chain is configured; otherwise the legacy
+// single-provider registration stands and this type is never constructed.
 public sealed class FallbackGateway : IModelGateway
 {
     private readonly IReadOnlyList<GatewayProvider> _chain;
@@ -95,13 +97,15 @@ public sealed class FallbackGateway : IModelGateway
                 breaker.AbandonProbe();
                 throw;
             }
-            catch (Exception ex) when (IsNonTransientClientError(ex))
+            catch (Exception ex) when (IsRequestPoison(ex))
             {
-                // Deterministic client error (a 4xx other than 408/429): retrying or
-                // failing over just replays the poison request and would eventually trip
-                // every provider's breaker. Surface it immediately without recording a
-                // breaker failure; abandon any admitted probe (a client error is no
-                // signal about provider health).
+                // Request-poison (400/413/422): the request itself is malformed and would
+                // fail identically on every provider, so failing over just replays the
+                // poison and would eventually trip every breaker. Surface it immediately
+                // without recording a breaker failure; abandon any admitted probe (a
+                // request error is no signal about provider health). Provider-config
+                // errors (401/403/404) are NOT poison: they are provider-specific, so
+                // they fall through to the failover default below.
                 breaker.AbandonProbe();
                 throw;
             }
@@ -122,16 +126,16 @@ public sealed class FallbackGateway : IModelGateway
         throw new AllProvidersUnavailableException(failures);
     }
 
-    // Non-transient client errors are 4xx HTTP failures other than 408 (Request
-    // Timeout) and 429 (Too Many Requests), which are transient. HTTP status is the
-    // only signal reliably carried across the provider boundary (HttpRequestException
-    // .StatusCode); anything without a 4xx status (5xx, timeout, network, or an
-    // unclassified exception) is treated as transient and trips the breaker + fails
-    // over, preserving the conservative default.
-    private static bool IsNonTransientClientError(Exception ex)
+    // Request-poison = a request-shaped client error that is deterministic across every
+    // provider (400 BadRequest, 413 PayloadTooLarge, 422 UnprocessableEntity), so
+    // failing over the same request to a backup is pointless. Everything else — incl.
+    // provider-config errors (401/403/404) that a healthy backup can serve, plus all
+    // 5xx/timeout/network/408/429/unclassified — is NOT poison and keeps the
+    // trip-breaker + failover default. HTTP status is the only signal reliably carried
+    // across the provider boundary (HttpRequestException.StatusCode, same as RetryPolicy).
+    private static bool IsRequestPoison(Exception ex)
         => ex is HttpRequestException { StatusCode: { } status }
-           && (int)status >= 400
-           && (int)status < 500
-           && status != HttpStatusCode.RequestTimeout
-           && status != HttpStatusCode.TooManyRequests;
+           && (status == HttpStatusCode.BadRequest
+               || status == HttpStatusCode.RequestEntityTooLarge
+               || status == HttpStatusCode.UnprocessableEntity);
 }

@@ -28,6 +28,9 @@ namespace AQueen.Types.Configurations
         // duration of an in-flight call, so concurrent calls can't collectively
         // overshoot the cap by more than one estimate. The real cost replaces the
         // estimate when the call completes. Must be positive.
+        // Note: when a call's actual cost exceeds this estimate, the per-provider cap
+        // can be overshot by (actualCost - estimate); set it >= the typical per-call
+        // cost so a single committed call never blows the cap.
         public decimal EstimatedCostPerCallUsd { get; set; } = 0.05m;
     }
 

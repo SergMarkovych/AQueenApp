@@ -70,6 +70,23 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ProviderConfigError401_FailsOverToBackup()
+        {
+            // 401 Unauthorized is provider-specific (e.g. an expired primary key), NOT
+            // request-poison: a healthy backup should serve it. The primary throws 401 on
+            // every call; the chain must trip its breaker and fail over to the backup.
+            var p1 = new StubGateway(_ => throw new HttpRequestException("401", null, HttpStatusCode.Unauthorized));
+            var p2 = new StubGateway(_ => Ok("secondary"));
+            var sut = Build([("primary", p1), ("secondary", p2)], threshold: 1);
+
+            var response = await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual("secondary", response.ModelId, "401 must fail over to a healthy backup");
+            Assert.AreEqual(1, p1.CallCount);
+            Assert.AreEqual(1, p2.CallCount);
+        }
+
+        [TestMethod]
         public async Task CancelDuringHalfOpenProbe_DoesNotBrickBreaker()
         {
             var clock = new TestClock(Start);
