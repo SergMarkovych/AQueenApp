@@ -21,6 +21,8 @@ namespace AQueen.App.BackgroundTasks
     // AB#720: a Governed run records a post-verify MemoryEvent off its Outcome.
     public sealed class RunModeDispatcher(ILogger<RunModeDispatcher> logger) : IRunModeDispatcher
     {
+        private const int MaxRecordedFailedCriteria = 10;
+
         public async Task<Outcome> DispatchAsync(
             RunMode mode,
             Ulid runId,
@@ -76,12 +78,26 @@ namespace AQueen.App.BackgroundTasks
             // minted per-run (Planner) so it can NEVER collide — it would make conflict
             // detection dead code. The writer trims/normalizes the subject.
 
+            // WHY CriticNotes is excluded: it is LLM-authored free text shaped by the run's
+            // own content, so storing it would open an agent -> critic notes -> memory ->
+            // future run's prompt injection channel. Criterion ids and StopCondition are
+            // machine-generated and carry the actionable signal at no injection risk.
+            //
+            // The three original fields stay FIRST and failedCriteria is capped: the recall
+            // renderer truncates content at 500 chars (AB#771), so an unbounded criteria
+            // list would push the useful fields past the cut.
             var content = JsonSerializer.SerializeToElement(
                 new
                 {
                     result = outcome.Result.ToString(),
                     criticVerdict = outcome.CriticVerdict.ToString(),
                     totalSteps = outcome.TotalSteps,
+                    failedCriteria = outcome.SuccessCriteria
+                        .Where(c => c.Status == CriterionStatus.Fail)
+                        .Select(c => c.CriterionId)
+                        .Take(MaxRecordedFailedCriteria)
+                        .ToArray(),
+                    stopCondition = outcome.FailureHandling?.StopCondition.ToString(),
                 },
                 AQueenJson.Options);
 

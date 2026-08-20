@@ -261,6 +261,252 @@ namespace AQueen.Tests.BackgroundTasks
             }
         }
 
+        // AB#772: the recorded content must carry the LESSON, not just the outcome —
+        // which criteria failed and what stopped the run. Both are machine-generated
+        // (ids + a StopCondition enum), so they add signal without adding an
+        // agent-authored-text injection channel.
+        [TestMethod]
+        public async Task RecordMemory_FailedCriteria_RecordsFailingIdsInContractOrder()
+        {
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var writer = new MemoryWriter(store, TimeProvider.System);
+                var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+                var outcome = SuccessOutcome(Ulid.New(), totalSteps: 7) with
+                {
+                    Result = OutcomeResult.Stopped,
+                    CriticVerdict = CriticVerdict.Fail,
+                    SuccessCriteria =
+                    [
+                        new CriterionResult("c-tests-green", CriterionStatus.Fail),
+                        new CriterionResult("c-builds", CriterionStatus.Pass),
+                        new CriterionResult("c-no-todo", CriterionStatus.Fail),
+                    ],
+                    FailureHandling = MinimalFailure(StopCondition.MaxStepsExceeded),
+                };
+
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), "make the suite green", outcome, CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
+                var content = events.Single().Content;
+
+                CollectionAssert.AreEqual(
+                    new[] { "c-tests-green", "c-no-todo" },
+                    FailedCriteria(content),
+                    "Only failing criterion ids are recorded, in contract order (array order is significant to canonicalization).");
+                Assert.AreEqual("Stopped", content.GetProperty("result").GetString());
+                Assert.AreEqual("Fail", content.GetProperty("criticVerdict").GetString());
+                Assert.AreEqual(7, content.GetProperty("totalSteps").GetInt32());
+                Assert.AreEqual("MaxStepsExceeded", content.GetProperty("stopCondition").GetString(),
+                    "The StopCondition names WHY the run stopped — the other half of the lesson.");
+
+                var raw = content.GetRawText();
+                Assert.IsTrue(
+                    raw.IndexOf("failedCriteria", StringComparison.Ordinal) > raw.IndexOf("totalSteps", StringComparison.Ordinal),
+                    "The original three fields must serialize FIRST so they survive the recall renderer's content truncation.");
+
+                Assert.IsFalse(raw.Contains("criticNotes", StringComparison.OrdinalIgnoreCase),
+                    "CriticNotes is deliberately excluded: LLM-authored free text would open an injection channel into future prompts.");
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_SuccessfulRun_RecordsEmptyFailedCriteria()
+        {
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var writer = new MemoryWriter(store, TimeProvider.System);
+                var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+                await dispatcher.RecordMemoryAsync(
+                    writer, Ulid.New(), "add the health endpoint", SuccessOutcome(Ulid.New(), totalSteps: 2), CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
+                var content = events.Single().Content;
+
+                Assert.IsTrue(content.TryGetProperty("failedCriteria", out var failed),
+                    "failedCriteria is always present (an empty array), so a reader never has to distinguish absent from none.");
+                Assert.AreEqual(0, failed.GetArrayLength(), "A run with no failing criteria records none.");
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_NoFailureHandling_OmitsStopCondition()
+        {
+            // Absence over fallback: a run that never failed has no StopCondition, so the
+            // property is omitted entirely rather than emitted as null/"None".
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var writer = new MemoryWriter(store, TimeProvider.System);
+                var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+                var outcome = SuccessOutcome(Ulid.New(), totalSteps: 1);
+                Assert.IsNull(outcome.FailureHandling, "precondition: this outcome carries no FailureHandling");
+
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), "rename the config key", outcome, CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
+                Assert.IsFalse(events.Single().Content.TryGetProperty("stopCondition", out _),
+                    "stopCondition must be absent, not a null or placeholder value.");
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_ManyFailedCriteria_CapsAtTen()
+        {
+            // The recall renderer truncates content; an unbounded criteria list would push
+            // the result/verdict/steps fields past the cut.
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var writer = new MemoryWriter(store, TimeProvider.System);
+                var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+                var outcome = SuccessOutcome(Ulid.New(), totalSteps: 30) with
+                {
+                    Result = OutcomeResult.Failure,
+                    CriticVerdict = CriticVerdict.Fail,
+                    SuccessCriteria = [.. Enumerable.Range(1, 14).Select(i => new CriterionResult($"c-{i:00}", CriterionStatus.Fail))],
+                    FailureHandling = MinimalFailure(StopCondition.VerificationFailed),
+                };
+
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), "migrate the schema", outcome, CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
+                var recorded = FailedCriteria(events.Single().Content);
+
+                Assert.AreEqual(10, recorded.Length, "At most ten failing criterion ids are recorded.");
+                CollectionAssert.AreEqual(
+                    new[] { "c-01", "c-02", "c-03", "c-04", "c-05", "c-06", "c-07", "c-08", "c-09", "c-10" },
+                    recorded,
+                    "The cap keeps the FIRST ten, deterministically.");
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_SameOutcomeTwice_SerializesIdentically()
+        {
+            // Determinism is load-bearing: the writer canonicalizes content to detect
+            // conflicts, so a non-deterministic ordering would manufacture phantom conflicts.
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var writer = new MemoryWriter(store, TimeProvider.System);
+                var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+                var outcome = SuccessOutcome(Ulid.New(), totalSteps: 5) with
+                {
+                    Result = OutcomeResult.Failure,
+                    CriticVerdict = CriticVerdict.Fail,
+                    SuccessCriteria =
+                    [
+                        new CriterionResult("c-beta", CriterionStatus.Fail),
+                        new CriterionResult("c-alpha", CriterionStatus.Fail),
+                    ],
+                    FailureHandling = MinimalFailure(StopCondition.ContractViolated),
+                };
+
+                const string goal = "wire the retry policy";
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), goal, outcome, CancellationToken.None).ConfigureAwait(false);
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), goal, outcome, CancellationToken.None).ConfigureAwait(false);
+
+                var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(2, events.Count);
+                Assert.AreEqual(events[0].Content.GetRawText(), events[1].Content.GetRawText(),
+                    "The same Outcome must serialize byte-identically every time.");
+                Assert.IsTrue(events.All(e => e.ConflictsWith is null),
+                    "Identical content is not a contradiction — a non-deterministic order would show up here as a phantom conflict.");
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_SameGoalDifferentFailedCriteria_SurfacesConflict()
+        {
+            // Proves the writer's canonicalization still discriminates once the content
+            // carries a nested array (it sorts object keys but preserves array order).
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var writer = new MemoryWriter(store, TimeProvider.System);
+                var logger = new CapturingLogger();
+                var dispatcher = new RunModeDispatcher(logger);
+
+                const string goal = "harden the upload handler";
+                var first = FailedOutcome(StopCondition.VerificationFailed, "c-tests-green");
+                var second = FailedOutcome(StopCondition.VerificationFailed, "c-no-secrets");
+
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), goal, first, CancellationToken.None).ConfigureAwait(false);
+                await dispatcher.RecordMemoryAsync(writer, Ulid.New(), goal, second, CancellationToken.None).ConfigureAwait(false);
+
+                var events = await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(2, events.Count);
+                Assert.IsNotNull(events[1].ConflictsWith,
+                    "Two same-goal runs failing on DIFFERENT criteria contradict each other.");
+                Assert.AreEqual(events[0].EventId, events[1].ConflictsWith![0]);
+                Assert.AreEqual(1, logger.Warnings.Count);
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        private static string[] FailedCriteria(JsonElement content) =>
+            [.. content.GetProperty("failedCriteria").EnumerateArray().Select(e => e.GetString()!)];
+
+        private static Outcome FailedOutcome(StopCondition stopCondition, params string[] failedCriterionIds) =>
+            SuccessOutcome(Ulid.New(), totalSteps: 4) with
+            {
+                Result = OutcomeResult.Failure,
+                CriticVerdict = CriticVerdict.Fail,
+                SuccessCriteria = [.. failedCriterionIds.Select(id => new CriterionResult(id, CriterionStatus.Fail))],
+                FailureHandling = MinimalFailure(stopCondition),
+            };
+
+        private static FailureHandling MinimalFailure(StopCondition stopCondition) => new(
+            StopCondition: stopCondition,
+            CapturedObservedState: new Observation("v1-ide-observation", JsonDocument.Parse("{}").RootElement),
+            LastActions: [],
+            VerificationFailure: null,
+            EnvironmentSnapshotRef: string.Empty,
+            LedgerRefs: [],
+            EscalationTarget: "queen",
+            HealerCandidate: false);
+
         private static Outcome SuccessOutcome(Ulid taskId, int totalSteps) => new(
             RunId: Ulid.New(),
             ContractId: Ulid.New(),
