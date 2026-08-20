@@ -63,39 +63,55 @@ public static partial class ServicesExtensions
         }
 
         // Model gateway selection.
-        var provider = configuration["ModelGateway:Provider"] ?? "anthropic";
-        if (string.Equals(provider, "ollama", StringComparison.OrdinalIgnoreCase))
+        // AB#755: when a resilience fallback chain is configured, IModelGateway is
+        // the FallbackGateway composite over the named per-provider gateways. With
+        // an empty chain the legacy single-provider selection below is used
+        // unchanged, so the no-chain path is byte-for-byte the prior behavior.
+        var resilience = new GatewayResilienceOptions();
+        configuration.GetSection(GatewayResilienceOptions.SectionName).Bind(resilience);
+        services.Configure<GatewayResilienceOptions>(
+            configuration.GetSection(GatewayResilienceOptions.SectionName));
+
+        if (resilience.FallbackChain is { Length: > 0 })
         {
-            var baseUrl = configuration["OllamaSettings:BaseUrl"] ?? "http://localhost:11434";
-            services.AddHttpClient(OllamaModelGateway.HttpClientName, client =>
-            {
-                client.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
-                // Local models can take a long time on CPU / small GPUs; the
-                // retry policy still gives up after MaxAttempts.
-                client.Timeout = TimeSpan.FromMinutes(5);
-            });
-            services.AddSingleton<IModelGateway, OllamaModelGateway>();
-        }
-        else if (string.Equals(provider, "llamacpp", StringComparison.OrdinalIgnoreCase))
-        {
-            var baseUrl = configuration["LlamaCppSettings:BaseUrl"] ?? "http://localhost:8080";
-            services.AddHttpClient(LlamaCppModelGateway.HttpClientName, client =>
-            {
-                client.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
-                client.Timeout = TimeSpan.FromMinutes(5);
-            });
-            services.AddSingleton<IModelGateway, LlamaCppModelGateway>();
-        }
-        else if (string.Equals(provider, "claude-cli", StringComparison.OrdinalIgnoreCase))
-        {
-            // Local Claude Code CLI under subscription auth (no API key).
-            // The runner shells claude.exe; settings bind from ClaudeCliSettings.
-            services.AddSingleton<IClaudeCliRunner, ClaudeCliRunner>();
-            services.AddSingleton<IModelGateway, ClaudeCliModelGateway>();
+            AddFallbackGateway(services, configuration, resilience.FallbackChain);
         }
         else
         {
-            services.AddSingleton<IModelGateway, AnthropicModelGateway>();
+            var provider = configuration["ModelGateway:Provider"] ?? "anthropic";
+            if (string.Equals(provider, "ollama", StringComparison.OrdinalIgnoreCase))
+            {
+                var baseUrl = configuration["OllamaSettings:BaseUrl"] ?? "http://localhost:11434";
+                services.AddHttpClient(OllamaModelGateway.HttpClientName, client =>
+                {
+                    client.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
+                    // Local models can take a long time on CPU / small GPUs; the
+                    // retry policy still gives up after MaxAttempts.
+                    client.Timeout = TimeSpan.FromMinutes(5);
+                });
+                services.AddSingleton<IModelGateway, OllamaModelGateway>();
+            }
+            else if (string.Equals(provider, "llamacpp", StringComparison.OrdinalIgnoreCase))
+            {
+                var baseUrl = configuration["LlamaCppSettings:BaseUrl"] ?? "http://localhost:8080";
+                services.AddHttpClient(LlamaCppModelGateway.HttpClientName, client =>
+                {
+                    client.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
+                    client.Timeout = TimeSpan.FromMinutes(5);
+                });
+                services.AddSingleton<IModelGateway, LlamaCppModelGateway>();
+            }
+            else if (string.Equals(provider, "claude-cli", StringComparison.OrdinalIgnoreCase))
+            {
+                // Local Claude Code CLI under subscription auth (no API key).
+                // The runner shells claude.exe; settings bind from ClaudeCliSettings.
+                services.AddSingleton<IClaudeCliRunner, ClaudeCliRunner>();
+                services.AddSingleton<IModelGateway, ClaudeCliModelGateway>();
+            }
+            else
+            {
+                services.AddSingleton<IModelGateway, AnthropicModelGateway>();
+            }
         }
 
         // Claude CLI delegate (AB#545): runs the local claude CLI as a FULL agent to
@@ -167,5 +183,80 @@ public static partial class ServicesExtensions
         services.AddScoped<BaselineContractBuilder>();
         services.AddScoped<BaselineAnt>();
         services.AddScoped<BaselineRunner>();
+    }
+
+    // AB#755: register each named provider as a KEYED IModelGateway and the
+    // non-keyed FallbackGateway composite over them, in chain order. Duplicates
+    // (case-insensitive) are collapsed so a repeated provider name registers once.
+    private static void AddFallbackGateway(
+        IServiceCollection services, IConfiguration configuration, string[] fallbackChain)
+    {
+        var orderedNames = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in fallbackChain)
+        {
+            var name = raw?.Trim();
+            if (string.IsNullOrEmpty(name) || !seen.Add(name))
+            {
+                continue;
+            }
+            orderedNames.Add(name);
+            AddKeyedProviderGateway(services, configuration, name);
+        }
+
+        if (orderedNames.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"{GatewayResilienceOptions.SectionName}:{nameof(GatewayResilienceOptions.FallbackChain)} " +
+                "contained no usable provider names.");
+        }
+
+        var chainNames = orderedNames.ToArray();
+        services.AddSingleton<IModelGateway>(sp => new FallbackGateway(
+            chainNames.Select(name => new GatewayProvider(
+                name, sp.GetRequiredKeyedService<IModelGateway>(name))).ToList(),
+            sp.GetRequiredService<IOptions<GatewayResilienceOptions>>(),
+            sp.GetRequiredService<TimeProvider>()));
+    }
+
+    private static void AddKeyedProviderGateway(
+        IServiceCollection services, IConfiguration configuration, string name)
+    {
+        if (string.Equals(name, "ollama", StringComparison.OrdinalIgnoreCase))
+        {
+            var baseUrl = configuration["OllamaSettings:BaseUrl"] ?? "http://localhost:11434";
+            services.AddHttpClient(OllamaModelGateway.HttpClientName, client =>
+            {
+                client.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
+                client.Timeout = TimeSpan.FromMinutes(5);
+            });
+            services.AddKeyedSingleton<IModelGateway, OllamaModelGateway>(name);
+        }
+        else if (string.Equals(name, "llamacpp", StringComparison.OrdinalIgnoreCase))
+        {
+            var baseUrl = configuration["LlamaCppSettings:BaseUrl"] ?? "http://localhost:8080";
+            services.AddHttpClient(LlamaCppModelGateway.HttpClientName, client =>
+            {
+                client.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
+                client.Timeout = TimeSpan.FromMinutes(5);
+            });
+            services.AddKeyedSingleton<IModelGateway, LlamaCppModelGateway>(name);
+        }
+        else if (string.Equals(name, "claude-cli", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddSingleton<IClaudeCliRunner, ClaudeCliRunner>();
+            services.AddKeyedSingleton<IModelGateway, ClaudeCliModelGateway>(name);
+        }
+        else if (string.Equals(name, "anthropic", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddKeyedSingleton<IModelGateway, AnthropicModelGateway>(name);
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                $"Unknown provider '{name}' in " +
+                $"{GatewayResilienceOptions.SectionName}:{nameof(GatewayResilienceOptions.FallbackChain)}. " +
+                "Valid providers: anthropic, ollama, llamacpp, claude-cli.");
+        }
     }
 }
