@@ -57,11 +57,9 @@ internal sealed class CircuitBreaker
                     return false;
 
                 case CircuitState.HalfOpen:
-                    if (!_probeInFlight)
-                    {
-                        _probeInFlight = true;
-                        return true;
-                    }
+                    // A probe is always in flight while HalfOpen (the Open->HalfOpen
+                    // transition sets it, and every exit path clears it), so no further
+                    // call is admitted until the probe resolves.
                     return false;
 
                 default:
@@ -96,6 +94,27 @@ internal sealed class CircuitBreaker
             if (_consecutiveFailures >= _failureThreshold)
             {
                 Open();
+            }
+        }
+    }
+
+    // Undo an admitted-but-unresolved probe. Called when a HalfOpen probe neither
+    // succeeds nor fails as a provider fault (caller cancellation, or a non-transient
+    // client error that must not be read as a health signal): clear the in-flight
+    // flag and revert HalfOpen -> Open, keeping _openedAt so the original cooldown
+    // window governs the next probe. Without this the breaker would stay HalfOpen
+    // with a phantom in-flight probe and skip the provider for the process lifetime.
+    public void AbandonProbe()
+    {
+        lock (_gate)
+        {
+            if (_probeInFlight)
+            {
+                _probeInFlight = false;
+                if (_state == CircuitState.HalfOpen)
+                {
+                    _state = CircuitState.Open;
+                }
             }
         }
     }

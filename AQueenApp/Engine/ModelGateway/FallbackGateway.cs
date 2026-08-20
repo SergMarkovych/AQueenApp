@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http;
 using AQueen.Types.Configurations;
 using AQueen.Types.Gateway;
 using Microsoft.Extensions.Options;
@@ -48,7 +50,7 @@ public sealed class FallbackGateway : IModelGateway
             _breakers[provider.Name] = new CircuitBreaker(opts.FailureThreshold, cooldown, clock);
         }
 
-        _budgets = new ProviderBudgetLedger(opts.ProviderBudgets);
+        _budgets = new ProviderBudgetLedger(opts.ProviderBudgets, opts.EstimatedCostPerCallUsd);
     }
 
     public async Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
@@ -62,27 +64,45 @@ public sealed class FallbackGateway : IModelGateway
         {
             var breaker = _breakers[provider.Name];
 
-            if (_budgets.IsExhausted(provider.Name))
-            {
-                failures.Add(new ProviderFailure(provider.Name, "budget-exhausted", null));
-                continue;
-            }
-
             if (!breaker.TryAcquire())
             {
                 failures.Add(new ProviderFailure(provider.Name, "circuit-open", null));
                 continue;
             }
 
+            if (!_budgets.TryReserve(provider.Name))
+            {
+                // Reserve failed => no estimate was booked; a probe admitted above must
+                // be abandoned so the breaker isn't left with a phantom in-flight probe.
+                breaker.AbandonProbe();
+                failures.Add(new ProviderFailure(provider.Name, "budget-exhausted", null));
+                continue;
+            }
+
+            var committed = false;
             try
             {
                 var response = await provider.Gateway.CallAsync(request, ct).ConfigureAwait(false);
                 breaker.RecordSuccess();
                 _budgets.Record(provider.Name, response.Usage);
+                committed = true;
                 return response;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                // Caller cancellation is not a provider fault: don't trip the breaker,
+                // but abandon an admitted probe so it isn't bricked half-open forever.
+                breaker.AbandonProbe();
+                throw;
+            }
+            catch (Exception ex) when (IsNonTransientClientError(ex))
+            {
+                // Deterministic client error (a 4xx other than 408/429): retrying or
+                // failing over just replays the poison request and would eventually trip
+                // every provider's breaker. Surface it immediately without recording a
+                // breaker failure; abandon any admitted probe (a client error is no
+                // signal about provider health).
+                breaker.AbandonProbe();
                 throw;
             }
             catch (Exception ex)
@@ -90,8 +110,28 @@ public sealed class FallbackGateway : IModelGateway
                 breaker.RecordFailure();
                 failures.Add(new ProviderFailure(provider.Name, ex.Message, ex.GetType().Name));
             }
+            finally
+            {
+                if (!committed)
+                {
+                    _budgets.ReleaseReservation(provider.Name);
+                }
+            }
         }
 
         throw new AllProvidersUnavailableException(failures);
     }
+
+    // Non-transient client errors are 4xx HTTP failures other than 408 (Request
+    // Timeout) and 429 (Too Many Requests), which are transient. HTTP status is the
+    // only signal reliably carried across the provider boundary (HttpRequestException
+    // .StatusCode); anything without a 4xx status (5xx, timeout, network, or an
+    // unclassified exception) is treated as transient and trips the breaker + fails
+    // over, preserving the conservative default.
+    private static bool IsNonTransientClientError(Exception ex)
+        => ex is HttpRequestException { StatusCode: { } status }
+           && (int)status >= 400
+           && (int)status < 500
+           && status != HttpStatusCode.RequestTimeout
+           && status != HttpStatusCode.TooManyRequests;
 }

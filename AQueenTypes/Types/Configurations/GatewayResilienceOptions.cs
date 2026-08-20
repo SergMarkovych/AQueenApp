@@ -23,6 +23,12 @@ namespace AQueen.Types.Configurations
         // this map (or with null caps) is unlimited. A provider already at or over
         // its cap is skipped and the chain fails over to the next provider.
         public Dictionary<string, ProviderBudget> ProviderBudgets { get; } = new();
+
+        // Conservative USD estimate reserved against a provider's cost cap for the
+        // duration of an in-flight call, so concurrent calls can't collectively
+        // overshoot the cap by more than one estimate. The real cost replaces the
+        // estimate when the call completes. Must be positive.
+        public decimal EstimatedCostPerCallUsd { get; set; } = 0.05m;
     }
 
     public class ProviderBudget
