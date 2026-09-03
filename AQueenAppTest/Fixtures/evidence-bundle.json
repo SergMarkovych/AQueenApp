@@ -1,0 +1,43 @@
+{
+  "schemaVersion": "1.0",
+  "taskId": "task-001",
+  "contractRef": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "producedBy": {
+    "agentId": "ide-ant",
+    "runId": "01HV0M5W2K7Z3PXY7ZB9C0NTR1",
+    "model": "claude-sonnet"
+  },
+  "createdAt": "2026-06-30T12:00:00+00:00",
+  "artifacts": [
+    {
+      "name": "patch.diff",
+      "kind": "diff",
+      "contentRef": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "mediaType": "text/x-diff"
+    },
+    {
+      "name": "Calculator.cs",
+      "kind": "file",
+      "contentRef": "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+    }
+  ],
+  "checkResults": [
+    {
+      "criterionId": "tests-pass",
+      "checkType": "test",
+      "checkRef": "dotnet test",
+      "status": "pass",
+      "exitCode": 0
+    }
+  ],
+  "metrics": {
+    "testsPassed": 12,
+    "coveragePct": 87.5,
+    "cached": true
+  },
+  "claims": [
+    "fixed the operator typo",
+    "did not modify test files"
+  ],
+  "logsRef": "sha256:fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9"
+}

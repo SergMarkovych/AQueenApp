@@ -7,6 +7,7 @@ using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Configurations;
 using Microsoft.Extensions.Options;
 
@@ -24,7 +25,15 @@ public static partial class ServicesExtensions
         services.AddSingleton<ISecretProvider, EnvVarSecretProvider>();
         services.AddSingleton<ModelPricingTable>();
 
-        services.AddSingleton(_ => new RunStore("runs"));
+        // AB#754: the ledger hash-chain signer. Keyed by a secret resolved lazily via
+        // ISecretProvider at first write, so building the DI graph never needs the key;
+        // a run that appends to the ledger fails loud (fail-closed) if it is unset.
+        services.AddSingleton<ILedgerChainSigner, HmacLedgerChainSigner>();
+
+        // AB#754: RunStore is chained in production (signer injected); AB#753: the
+        // content-addressed blob store shares the same runs/ tree.
+        services.AddSingleton(sp => new RunStore("runs", sp.GetRequiredService<ILedgerChainSigner>()));
+        services.AddSingleton<IContentStore>(_ => new FileContentStore("runs"));
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
         services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();
 
@@ -166,6 +175,12 @@ public static partial class ServicesExtensions
         services.Configure<ContractCompilerOptions>(
             configuration.GetSection(ContractCompilerOptions.SectionName));
         services.AddScoped<ContractCompiler>();
+
+        // AB#751 / ADR-0015: governance-controlled acceptance policy (L2 threshold,
+        // sample rate, ensemble aggregation, version). Bound from configuration; the
+        // LLM judge never sees these values. Critic resolves it via IOptions.
+        services.Configure<AcceptancePolicy>(
+            configuration.GetSection(AcceptancePolicy.SectionName));
 
         services.AddScoped<Critic>();
         services.AddScoped<SemanticGrader>();

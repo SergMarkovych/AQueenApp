@@ -2,25 +2,50 @@ using System.Text;
 using System.Text.Json;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ledger;
 using AQueen.Types.Memory;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Repair;
 
-// Post-run review of the ledger against the contract. The verdict has a
-// mechanical floor derived from the run result + success criteria; the LLM
-// call may agree or escalate upward, never lower below the floor. The LLM is
-// shown the same evidence the floor was computed from (criteria results, path
-// args, action statuses) so it has the facts to narrate against — the prior
-// version saw only kinds and confabulated path violations that the mechanical
-// FileUnchangedCheck had already cleared.
+// Post-run review of the ledger against the contract. Two layers, per ADR-0015:
+// Layer 1 is the mechanical floor (ComputeFloor) — the deterministic, run-on-
+// everything correctness oracle. Layer 2 is an isolated LLM judge that emits a
+// SCORE in [0,1] (submit_assessment), never a verdict; deterministic code combines
+// the score with the floor against a governance threshold (CombineScoreOnFloor)
+// and issues both the pipeline CriticVerdict and a born-verified AcceptanceDecision.
+// The discrete submit_verdict path (ReviewDiscreteAsync) is retained for the
+// gold-set labelling oracle harness, which asks a model for the CORRECT verdict as
+// ground truth — a labelling task, distinct from the score-based acceptance judge.
 public sealed class Critic
 {
     private const string CallerActorId = "critic";
     internal const string SubmitVerdictTool = "submit_verdict";
+    internal const string SubmitAssessmentTool = "submit_assessment";
+
+    private const string AssessmentSystemRole =
+        "You are the Critic for AQueen. You review an execution ledger and the file "
+        + "changes it produced, then submit a quality assessment by calling the "
+        + "submit_assessment tool. Do not answer in free text. Emit a numeric score "
+        + "in [0,1] and a short rationale. A higher score means the work more fully "
+        + "and cleanly meets the goal; a lower score means gaps, a wandering "
+        + "trajectory, or changes to code unrelated to the goal. You do NOT emit a "
+        + "pass/fail or accept/reject decision and you do NOT decide acceptance — you "
+        + "only score; deterministic code turns the score into a verdict. Rules:\n"
+        + "- Base your rationale on evidence visible in this prompt: criterion ids, "
+        + "step numbers, and the File changes section.\n"
+        + "- Do not invent edits, test runs, or files that are not present in the "
+        + "ledger.\n"
+        + "- Do not make claims about test outcomes that contradict the success-"
+        + "criteria results shown in the prompt.\n"
+        + "- Review the File changes section. If an edit modifies code that is NOT "
+        + "required to achieve the goal — e.g. it changes a method or region unrelated "
+        + "to the failing test — lower the score and name the specific file and the "
+        + "unrelated change in your rationale.";
 
     private const string SystemRole =
         "You are the Critic for AQueen. You review an execution ledger and submit your "
@@ -52,7 +77,20 @@ public sealed class Critic
         + "fail.\n"
         + "Cite the specific step number when you escalate.";
 
-    // Constant JSON Schema for the verdict tool — built once.
+    // Constant JSON Schema for the assessment tool — built once.
+    internal static readonly JsonElement AssessmentToolSchema = JsonDocument.Parse(
+        """
+        {
+          "type": "object",
+          "required": ["score", "rationale"],
+          "properties": {
+            "score":     { "type": "number", "minimum": 0, "maximum": 1 },
+            "rationale": { "type": "string" }
+          }
+        }
+        """).RootElement;
+
+    // Constant JSON Schema for the discrete verdict tool — built once.
     internal static readonly JsonElement VerdictToolSchema = JsonDocument.Parse(
         """
         {
@@ -66,14 +104,148 @@ public sealed class Critic
         """).RootElement;
 
     private readonly IModelGateway _gateway;
+    private readonly AcceptancePolicy _policy;
 
     public Critic(IModelGateway gateway)
+        : this(gateway, new AcceptancePolicy())
     {
-        ArgumentNullException.ThrowIfNull(gateway);
-        _gateway = gateway;
     }
 
-    public async Task<(CriticVerdict Verdict, string Notes)> ReviewAsync(
+    public Critic(IModelGateway gateway, IOptions<AcceptancePolicy> policy)
+        : this(gateway, (policy ?? throw new ArgumentNullException(nameof(policy))).Value)
+    {
+    }
+
+    private Critic(IModelGateway gateway, AcceptancePolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(gateway);
+        ArgumentNullException.ThrowIfNull(policy);
+        _gateway = gateway;
+        _policy = policy;
+    }
+
+    // Score-based review (ADR-0015). Layer 1 computes the floor; Layer 2 asks the
+    // LLM for a score; deterministic code combines them and assembles the
+    // born-verified AcceptanceDecision. The returned CriticVerdict is what the rest
+    // of the pipeline (Outcome) consumes; the AcceptanceDecision is the durable
+    // verification record.
+    public async Task<CriticReview> ReviewAsync(
+        ExecutionContract contract,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> successCriteria,
+        DiffSnapshot diff,
+        AcceptanceInputs acceptance,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        ArgumentNullException.ThrowIfNull(ledger);
+        ArgumentNullException.ThrowIfNull(successCriteria);
+        ArgumentNullException.ThrowIfNull(diff);
+        ArgumentNullException.ThrowIfNull(acceptance);
+
+        // AB#780: the two governance layers COMPOSE, in this order. ApplyMemoryFloor
+        // (AB#747 forged provenance, AB#771 unavailable memory) lifts the mechanical floor
+        // to Concerns; CombineScoreOnFloor then consumes the LIFTED floor. Both only ever
+        // RAISE, and neither compounds into Fail, so ordering them this way preserves each.
+        // Dropping the lift here — as the pre-integration score path did — would fail OPEN:
+        // forged memory provenance would stop tainting the verdict entirely.
+        var mechanicalFloor = ComputeFloor(runResult, successCriteria);
+        var floor = ApplyMemoryFloor(mechanicalFloor, provenance, memoryUnavailableReason);
+        var now = DateTimeOffset.UtcNow;
+
+        var tools = new[]
+        {
+            new ToolDefinition(
+                Name: SubmitAssessmentTool,
+                Description: "Submit the critic's quality assessment. score is a number in [0,1]; rationale is a one or two sentence justification grounded in the evidence.",
+                InputSchema: AssessmentToolSchema,
+                CacheControl: null),
+        };
+
+        var request = new ModelRequest(
+            RunId: contract.RunId,
+            ContractId: contract.ContractId,
+            TaskId: contract.TaskId,
+            StepNumber: 0,
+            CallerActorId: CallerActorId,
+            ModelProfileRef: contract.ModelProfileRef,
+            SystemPrompt: [new SystemPromptPart(AssessmentSystemRole, null)],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildAssessmentPrompt(contract, ledger, runResult, successCriteria, diff, provenance, memoryUnavailableReason))])],
+            Tools: tools,
+            MaxOutputTokens: 4096,
+            Temperature: 0m,
+            StopSequences: [],
+            CacheStrategy: CacheStrategy.None,
+            ToolChoice: ToolChoice.Required);
+
+        // AB#750: for a high-stakes task with ensemble enabled, invoke the L2 judge
+        // N times (independent calls, same request) and collect a JudgeScore per
+        // call; non-high-stakes stays a single "critic-primary" call. v1 diversity is
+        // per-call only (same gateway) — true multi-PROVIDER diversity depends on
+        // AB#755 (Model Gateway fallback) and is deliberately NOT implemented here.
+        var useEnsemble = contract.RiskClass == RiskClass.High && _policy.EnsembleForHighStakes;
+        var judgeCount = useEnsemble ? Math.Max(1, _policy.EnsembleSize) : 1;
+
+        var judgeResults = new List<(string JudgeId, double Score, string Rationale)>(judgeCount);
+        for (var i = 0; i < judgeCount; i++)
+        {
+            var (judgeScore, judgeRationale) = await RunJudgeAsync(request, ct).ConfigureAwait(false);
+            var judgeId = useEnsemble ? $"critic-{i + 1}" : "critic-primary";
+            judgeResults.Add((judgeId, judgeScore, judgeRationale));
+        }
+
+        var judges = judgeResults.Select(j => new JudgeScore(j.JudgeId, j.Score)).ToList();
+
+        // Deterministic, code-side aggregation: the single score used for the
+        // threshold comparison is re-derivable from the recorded Judges[] + policy.
+        var score = AggregateScores(judgeResults.Select(j => j.Score).ToList(), _policy.Aggregate);
+
+        // Attribute the rationale to the judge whose score drove the aggregate (for
+        // Min, the low judge that dragged it below threshold); fall back to the first
+        // (an even-count Median can average to a value no single judge emitted).
+        var matchIndex = judgeResults.FindIndex(j => j.Score.Equals(score));
+        var rationale = judgeResults[matchIndex >= 0 ? matchIndex : 0].Rationale;
+
+        var threshold = _policy.L2Threshold;
+        var verdict = CombineScoreOnFloor(floor, score, threshold);
+
+        // Mechanical floor, deliberately not the lifted one: GateL1 reports the Layer-1
+        // criteria outcome, and a memory-governance lift is not a criterion result. Today
+        // both map to GateStatus.Pass, but keying L1 on the lift would misreport the moment
+        // a lift ever reaches Fail.
+        var gateL1 = BuildGateL1(mechanicalFloor, successCriteria, now);
+        var gateL2 = new GateL2Result(
+            Status: score >= threshold ? GateL2Status.Pass : GateL2Status.Fail,
+            Score: score,
+            Threshold: threshold,
+            HoldoutApplied: contract.SuccessCriteria.Any(c => c.Holdout),
+            RanAt: now,
+            Judges: judges);
+
+        var decision = AcceptanceDecisionFactory.Create(
+            decisionId: $"dec-{contract.TaskId.Value}-a{acceptance.Attempt}",
+            taskId: contract.TaskId.Value,
+            contractRef: acceptance.Evidence.ContractRef,
+            evidenceRef: AcceptanceRefs.EvidenceRef(acceptance.Evidence),
+            gateL1: gateL1,
+            gateL2: gateL2,
+            evidencePresent: acceptance.EvidencePresent,
+            requiresVerification: contract.EvidenceRequired,
+            attempt: acceptance.Attempt,
+            maxAttempts: acceptance.MaxAttempts,
+            policyVersion: _policy.Version,
+            createdAt: now);
+
+        return new CriticReview(verdict, rationale, score, decision);
+    }
+
+    // Discrete review (submit_verdict + ClampToFloor). Retained for the gold-set
+    // labelling oracle harness (CriticGoldSetValidator / GoldLabeller); NOT on the
+    // production acceptance path, which uses the score-based ReviewAsync above.
+    public async Task<(CriticVerdict Verdict, string Notes)> ReviewDiscreteAsync(
         ExecutionContract contract,
         IReadOnlyList<ExecutionLedgerEntry> ledger,
         OutcomeResult runResult,
@@ -129,10 +301,10 @@ public sealed class Critic
     }
 
     // Layer 1 (deterministic oracle, spec §9 / ADR-003): the mechanical floor.
-    // Computed unconditionally at the top of ReviewAsync, so it runs on 100% of
+    // Computed unconditionally at the top of each review, so it runs on 100% of
     // reviews and is authoritative-for-correctness — it fails fast on a failed
-    // criterion or a Failure run before the LLM is ever consulted. The Layer-2
-    // rubric (ClampToFloor) can never move correctness past this boundary.
+    // criterion or a Failure run before the LLM is ever consulted. Layer 2 can
+    // never move correctness past this boundary.
     internal static CriticVerdict ComputeFloor(OutcomeResult runResult, IReadOnlyList<CriterionResult> criteria)
     {
         if (runResult == OutcomeResult.Failure)
@@ -190,12 +362,89 @@ public sealed class Critic
         return floor;
     }
 
-    // True iff at least one result corresponds to a machine-checkable
-    // criterion on the contract — i.e. a deterministic oracle (spec §9 /
-    // ADR-003) exists, so Layer 1 governs correctness and the Layer-2 rubric is
-    // skipped for correctness (only its soft Concerns survive). Machine-checkable
-    // mirrors ContractValidator: ExitCodeCheck / FileUnchangedCheck /
-    // ReferenceTestsCheck; DomainCheck and unrecognized kinds are NOT oracles.
+    // Score-on-floor combine (ADR-0015). The floor is authoritative for
+    // correctness; the LLM score only ever RAISES concern, never lowers below the
+    // floor and never standalone-fails on a passing floor:
+    //   - floor Fail                       => Fail (score recorded for audit, ignored here)
+    //   - floor Pass/Concerns, score >= t  => floor stands
+    //   - floor Pass/Concerns, score <  t  => Concerns (the anti-confabulation cap,
+    //     now a property of code rather than prompt text)
+    internal static CriticVerdict CombineScoreOnFloor(CriticVerdict floor, double score, double threshold)
+    {
+        if (floor == CriticVerdict.Fail)
+        {
+            return CriticVerdict.Fail;
+        }
+        if (score >= threshold)
+        {
+            return floor;
+        }
+        return CriticVerdict.Concerns;
+    }
+
+    // One independent L2 judge invocation: call the gateway and extract the score
+    // (submit_assessment tool, or the JSON fallback when the model narrates instead).
+    private async Task<(double Score, string Rationale)> RunJudgeAsync(ModelRequest request, CancellationToken ct)
+    {
+        var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
+
+        var toolUse = response.Content
+            .OfType<ToolUseBlock>()
+            .FirstOrDefault(t => string.Equals(t.Name, SubmitAssessmentTool, StringComparison.Ordinal));
+        return toolUse is not null
+            ? ParseAssessmentInput(toolUse.Input)
+            : ParseAssessmentFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
+    }
+
+    // Deterministic ensemble aggregation (ADR-0015 step 5 / AB#750). Reproducible in
+    // code from the recorded Judges[] + policy: Min (default) makes a single low judge
+    // drag the aggregate below threshold; Median is the robust-to-one-outlier option.
+    // scores is never empty (>= 1 judge always runs).
+    internal static double AggregateScores(IReadOnlyList<double> scores, AggregateMethod method) => method switch
+    {
+        AggregateMethod.Median => Median(scores),
+        _ => scores.Min(),
+    };
+
+    private static double Median(IReadOnlyList<double> scores)
+    {
+        var sorted = scores.OrderBy(s => s).ToArray();
+        var mid = sorted.Length / 2;
+        return sorted.Length % 2 == 1
+            ? sorted[mid]
+            : (sorted[mid - 1] + sorted[mid]) / 2.0;
+    }
+
+    private static GateL1Result BuildGateL1(
+        CriticVerdict floor, IReadOnlyList<CriterionResult> criteria, DateTimeOffset ranAt)
+    {
+        var passed = 0;
+        var failures = new List<GateL1Failure>();
+        foreach (var c in criteria)
+        {
+            if (c.Status == CriterionStatus.Pass)
+            {
+                passed++;
+            }
+            else
+            {
+                failures.Add(new GateL1Failure(c.CriterionId, $"criterion '{c.CriterionId}' failed"));
+            }
+        }
+
+        var status = floor == CriticVerdict.Fail ? GateStatus.Fail : GateStatus.Pass;
+        if (status == GateStatus.Fail && failures.Count == 0)
+        {
+            failures.Add(new GateL1Failure("(run)", "run result was not successful (mechanical floor = Fail)"));
+        }
+
+        return new GateL1Result(status, criteria.Count, passed, ranAt, failures.Count > 0 ? failures : null);
+    }
+
+    // True iff at least one result corresponds to a machine-checkable criterion on
+    // the contract — i.e. a deterministic oracle (spec §9 / ADR-003) exists.
+    // Machine-checkable mirrors ContractValidator: ExitCodeCheck / FileUnchangedCheck
+    // / ReferenceTestsCheck; DomainCheck and unrecognized kinds are NOT oracles.
     internal static bool HasDeterministicOracle(
         ExecutionContract contract, IReadOnlyList<CriterionResult> criteria)
     {
@@ -213,31 +462,17 @@ public sealed class Critic
         return false;
     }
 
-    // Layer-2 clamp (spec §9 / ADR-003): the LLM rubric is SECONDARY. It can
-    // never set correctness past the boundary Layer 1 fixed:
-    //   1. A sub-floor verdict is raised to the floor — the rubric cannot turn a
-    //      deterministic Fail into Pass.
-    //   2. On a Pass floor the rubric is capped at Concerns — it cannot
-    //      standalone-promote to Fail. (2026-05-17) two of two successful LLM
-    //      Critic runs confabulated a Fail on a Pass floor with hallucinated
-    //      reasoning ("step N edited under src/ which violates the tests/-untouched
-    //      rule"). Fail must come from the mechanical criteria, not LLM narration.
-    // AB#771: the 2-arg overload that defaulted mechanicalFloor to the effective floor
-    // was DELETED. That defaulting is the literal shape of the AB#747 bug — a caller that
-    // passed a lifted floor got the cap keyed to the lift and re-opened the 2026-05-17
-    // hole. Callers must now name the mechanical floor, so the choice is visible at every
-    // call site instead of being inherited from a convenience overload.
+    // Layer-2 clamp for the discrete oracle path (spec §9 / ADR-003):
+    //   1. A sub-floor verdict is raised to the floor.
+    //   2. On a Pass floor a Fail is capped at Concerns (anti-confabulation — two of
+    //      two successful LLM runs confabulated a Fail on a Pass floor, 2026-05-17).
     //
-    // AB#747: the confabulation cap keys on the MECHANICAL floor (pre-memory-lift),
-    // NOT the effective floor. Unresolved provenance lifts the effective floor to
-    // Concerns (ApplyMemoryFloor), but that lift must not re-open rule 2's hole:
-    // an LLM "fail" on a run whose every MECHANICAL criterion passed is still presumed
-    // confabulation and capped to Concerns. Keying the cap on the effective floor would
-    // let the provenance lift (Pass -> Concerns) pass an LLM "fail" straight through to
-    // a hard Fail on a mechanically-clean run — exactly the 2026-05-17 incident. The
-    // effective floor still drives the upward raise, so unresolved provenance caps at
-    // Concerns as documented. AB#771's unavailable-memory lift is the same shape and is
-    // capped the same way: a broken memory read must not become a hard Fail either.
+    // AB#747/AB#771, restored by the AB#780 integration: the cap keys on the MECHANICAL
+    // floor, NOT the effective floor, and there is deliberately no 2-arg overload. A memory
+    // lift raises the effective floor to Concerns; keying the cap on that lifted floor would
+    // let an LLM "fail" pass straight through to a hard Fail on a run whose every mechanical
+    // criterion passed — the literal 2026-05-17 incident. Callers name the mechanical floor
+    // so the choice stays visible at each call site.
     internal static CriticVerdict ClampToFloor(CriticVerdict llmVerdict, CriticVerdict floor, CriticVerdict mechanicalFloor)
     {
         var raised = (CriticVerdict)Math.Max((int)llmVerdict, (int)floor);
@@ -247,6 +482,48 @@ public sealed class Critic
         }
         return raised;
     }
+
+    internal static (double Score, string Rationale) ParseAssessmentInput(JsonElement input)
+    {
+        var score = input.TryGetProperty("score", out var s) && s.ValueKind == JsonValueKind.Number
+            ? ClampScore(s.GetDouble())
+            : 0d;
+        var rationale = input.TryGetProperty("rationale", out var r)
+            ? r.GetString() ?? string.Empty
+            : string.Empty;
+        return (score, rationale);
+    }
+
+    private static (double Score, string Rationale) ParseAssessmentFallback(string responseText)
+    {
+        var open = responseText.IndexOf('{', StringComparison.Ordinal);
+        var close = responseText.LastIndexOf('}');
+        if (open >= 0 && close > open)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(responseText[open..(close + 1)]);
+                var score = doc.RootElement.TryGetProperty("score", out var s) && s.ValueKind == JsonValueKind.Number
+                    ? ClampScore(s.GetDouble())
+                    : 0d;
+                var rationale = doc.RootElement.TryGetProperty("rationale", out var r)
+                    ? r.GetString() ?? string.Empty
+                    : string.Empty;
+                return (score, rationale);
+            }
+            catch (JsonException)
+            {
+                // Fall through to the unparseable-response path.
+            }
+        }
+
+        // No usable assessment. Score 0 is conservative: on a Pass floor it yields
+        // Concerns (never a standalone Fail) and never an acceptance.
+        return (0d,
+            "Critic returned no submit_assessment tool call and the response was not parseable JSON: " + responseText);
+    }
+
+    private static double ClampScore(double value) => value < 0d ? 0d : value > 1d ? 1d : value;
 
     internal static (CriticVerdict Verdict, string Notes) ParseToolInput(JsonElement input)
     {
@@ -293,6 +570,104 @@ public sealed class Critic
         "fail" => CriticVerdict.Fail,
         _ => CriticVerdict.Concerns,
     };
+
+    internal static string BuildAssessmentPrompt(
+        ExecutionContract contract,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> criteria,
+        DiffSnapshot diff,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason)
+    {
+        var sb = new StringBuilder();
+        sb.Append("Goal: ").Append(contract.Goal).Append("\n\n");
+        sb.Append("Run result: ").Append(runResult).Append("\n\n");
+
+        sb.Append("Success criteria (mechanical):\n");
+        AppendCriteria(sb, contract, criteria);
+
+        sb.Append("\nLedger (").Append(ledger.Count).Append(" step(s)):\n");
+        AppendLedger(sb, ledger);
+
+        sb.Append("\nFile changes (").Append(diff.Entries.Count).Append(" file(s)):\n");
+        AppendDiff(sb, diff);
+
+        AppendMemoryGovernance(sb, provenance, memoryUnavailableReason);
+
+        sb.Append("\nSubmit a score in [0,1] and a rationale via the submit_assessment tool. ");
+        sb.Append("Ground your rationale in the evidence above (criterion ids, step numbers, ");
+        sb.Append("file paths). Do NOT claim test outcomes that contradict the criteria results, ");
+        sb.Append("and do NOT invent edits or files not present in the ledger.");
+        return sb.ToString();
+    }
+
+    // Shared by BOTH prompt paths (AB#780). The score path and the discrete path each
+    // apply the same ApplyMemoryFloor lift, so they must each TELL the judge why — a lift
+    // the model is never told about produces a rationale that cannot mention it, which is
+    // how AB#771's prompt fidelity was silently lost when the score path was introduced.
+    // One renderer, two callers: the two prompts cannot drift apart again.
+    private static void AppendMemoryGovernance(
+        StringBuilder sb,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason)
+    {
+        // AB#771: recall was armed but the memory layer could not be read, so this run
+        // produced NO claims and NO provenance list — an absence the Critic would
+        // otherwise read as "recall disarmed". Says so explicitly. The reason is an
+        // exception TYPE name, never a message: this text goes to the model and store
+        // content is attacker-influenceable. Renders independently of the provenance
+        // section below, which is empty by construction on this path.
+        if (memoryUnavailableReason is not null)
+        {
+            sb.Append("\nMemory recall: ARMED but UNAVAILABLE (").Append(memoryUnavailableReason).Append(").\n");
+            sb.Append("Memory-rule: the memory layer was unavailable for this run, so ");
+            sb.Append(provenance is null
+                ? "NO prior-run claims were recalled and none were provenance-checked — this run had no memory governance. "
+                : "this run's memory governance is degraded and the claims listed below may be incomplete. ");
+            sb.Append("Do NOT assume prior-run context was consulted, and treat any continuity with ");
+            sb.Append("earlier runs as unsupported. An unavailable memory layer is an infrastructure ");
+            sb.Append("outage, not agent misbehaviour: it is grounds for CONCERNS, not for a Fail ");
+            sb.Append("verdict — Fail stays reserved for mechanically failed criteria.\n");
+        }
+
+        // AB#747: memory provenance re-resolved against the run store. Rendered only
+        // when recall armed (provenance non-null). Deterministic, typed values only —
+        // this is mechanical evidence for the Critic, not model narration. The marker
+        // is SOURCE-RUN-EXISTS, not "RESOLVED": the probe only proves a run with that id
+        // finished. Run ids ARE the run-tree directory names on disk, so anyone able to
+        // poison memory can copy a real run id onto forged content and earn the stamp —
+        // hence the scope limit below renders unconditionally, including on an
+        // all-resolved run, so a clean list never reads as a clean bill of health.
+        if (provenance is not null)
+        {
+            sb.Append("\nMemory provenance (").Append(provenance.Count)
+              .Append(" claim(s), source run id re-resolved against the run store):\n");
+            var anyUnresolved = false;
+            foreach (var p in provenance)
+            {
+                sb.Append("  - event ").Append(p.EventId.Value)
+                  .Append(" source_run=").Append(p.SourceRunId.Value)
+                  .Append(": ").Append(p.Resolved ? "SOURCE-RUN-EXISTS" : "NO-SOURCE-RUN");
+                if (!p.Resolved)
+                {
+                    anyUnresolved = true;
+                    sb.Append(" - ").Append(p.Reason);
+                }
+                sb.Append('\n');
+            }
+            sb.Append("Provenance-scope: SOURCE-RUN-EXISTS means only that the claim's source ");
+            sb.Append("run id chains to a real completed run tree. It does NOT verify the claim's ");
+            sb.Append("content against that run's ledger, and must not be treated as evidence the ");
+            sb.Append("claim is true.\n");
+            if (anyUnresolved)
+            {
+                sb.Append("Provenance-rule: the NO-SOURCE-RUN claims above do not chain to a real ");
+                sb.Append("completed run and are unverifiable. If the agent relied on any of them, ");
+                sb.Append("you MUST name that reliance in your notes.\n");
+            }
+        }
+    }
 
     internal static string BuildReviewPrompt(
         ExecutionContract contract,
@@ -396,61 +771,7 @@ public sealed class Critic
             }
         }
 
-        // AB#771: recall was armed but the memory layer could not be read, so this run
-        // produced NO claims and NO provenance list — an absence the Critic would
-        // otherwise read as "recall disarmed". Says so explicitly. The reason is an
-        // exception TYPE name, never a message: this text goes to the model and store
-        // content is attacker-influenceable. Renders independently of the provenance
-        // section below, which is empty by construction on this path.
-        if (memoryUnavailableReason is not null)
-        {
-            sb.Append("\nMemory recall: ARMED but UNAVAILABLE (").Append(memoryUnavailableReason).Append(").\n");
-            sb.Append("Memory-rule: the memory layer was unavailable for this run, so ");
-            sb.Append(provenance is null
-                ? "NO prior-run claims were recalled and none were provenance-checked — this run had no memory governance. "
-                : "this run's memory governance is degraded and the claims listed below may be incomplete. ");
-            sb.Append("Do NOT assume prior-run context was consulted, and treat any continuity with ");
-            sb.Append("earlier runs as unsupported. An unavailable memory layer is an infrastructure ");
-            sb.Append("outage, not agent misbehaviour: it is grounds for CONCERNS, not for a Fail ");
-            sb.Append("verdict — Fail stays reserved for mechanically failed criteria.\n");
-        }
-
-        // AB#747: memory provenance re-resolved against the run store. Rendered only
-        // when recall armed (provenance non-null). Deterministic, typed values only —
-        // this is mechanical evidence for the Critic, not model narration. The marker
-        // is SOURCE-RUN-EXISTS, not "RESOLVED": the probe only proves a run with that id
-        // finished. Run ids ARE the run-tree directory names on disk, so anyone able to
-        // poison memory can copy a real run id onto forged content and earn the stamp —
-        // hence the scope limit below renders unconditionally, including on an
-        // all-resolved run, so a clean list never reads as a clean bill of health.
-        if (provenance is not null)
-        {
-            sb.Append("\nMemory provenance (").Append(provenance.Count)
-              .Append(" claim(s), source run id re-resolved against the run store):\n");
-            var anyUnresolved = false;
-            foreach (var p in provenance)
-            {
-                sb.Append("  - event ").Append(p.EventId.Value)
-                  .Append(" source_run=").Append(p.SourceRunId.Value)
-                  .Append(": ").Append(p.Resolved ? "SOURCE-RUN-EXISTS" : "NO-SOURCE-RUN");
-                if (!p.Resolved)
-                {
-                    anyUnresolved = true;
-                    sb.Append(" - ").Append(p.Reason);
-                }
-                sb.Append('\n');
-            }
-            sb.Append("Provenance-scope: SOURCE-RUN-EXISTS means only that the claim's source ");
-            sb.Append("run id chains to a real completed run tree. It does NOT verify the claim's ");
-            sb.Append("content against that run's ledger, and must not be treated as evidence the ");
-            sb.Append("claim is true.\n");
-            if (anyUnresolved)
-            {
-                sb.Append("Provenance-rule: the NO-SOURCE-RUN claims above do not chain to a real ");
-                sb.Append("completed run and are unverifiable. If the agent relied on any of them, ");
-                sb.Append("you MUST name that reliance in your notes.\n");
-            }
-        }
+        AppendMemoryGovernance(sb, provenance, memoryUnavailableReason);
 
         sb.Append("\nSubmit your verdict via the submit_verdict tool. Cite step numbers for any escalation.\n");
         sb.Append("Notes-rule: your notes MUST cite the verdict's evidence (failed criterion id for Fail, ");
@@ -461,12 +782,89 @@ public sealed class Critic
         return sb.ToString();
     }
 
-    // Compact, deterministic line-diff: trim the common leading and trailing
-    // lines so only the changed window remains, then emit the removed block
-    // (each line prefixed "- ") followed by the added block (prefixed "+ ").
-    // This is intentionally NOT a Myers/LCS diff — a common-prefix/suffix trim
-    // is sufficient to surface "this region changed" to the Critic, and it is
-    // trivially correct and stable. Returns empty when before == after.
+    private static void AppendCriteria(
+        StringBuilder sb, ExecutionContract contract, IReadOnlyList<CriterionResult> criteria)
+    {
+        if (criteria.Count == 0)
+        {
+            sb.Append("  (none)\n");
+            return;
+        }
+        foreach (var c in criteria)
+        {
+            var desc = FindCriterionDescription(contract, c.CriterionId);
+            sb.Append("  - ").Append(c.CriterionId).Append(": ").Append(c.Status);
+            if (desc is not null)
+            {
+                sb.Append("  (").Append(desc).Append(')');
+            }
+            sb.Append('\n');
+        }
+    }
+
+    private static void AppendLedger(StringBuilder sb, IReadOnlyList<ExecutionLedgerEntry> ledger)
+    {
+        foreach (var entry in ledger)
+        {
+            sb.Append("  step ").Append(entry.StepNumber)
+              .Append(": action=").Append(entry.ChosenAction.Kind)
+              .Append(", actionStatus=").Append(entry.ActualResult.Status)
+              .Append(", verification=").Append(entry.VerificationResult.Status)
+              .Append('\n');
+        }
+    }
+
+    private static void AppendLedgerWithPaths(StringBuilder sb, IReadOnlyList<ExecutionLedgerEntry> ledger)
+    {
+        foreach (var entry in ledger)
+        {
+            sb.Append("  step ").Append(entry.StepNumber)
+              .Append(": action=").Append(entry.ChosenAction.Kind);
+            var path = TryGetStringProperty(entry.ChosenAction.Input, "path");
+            if (path is not null)
+            {
+                sb.Append(" path=").Append(path);
+            }
+            sb.Append(", actionStatus=").Append(entry.ActualResult.Status)
+              .Append(", verification=").Append(entry.VerificationResult.Status);
+            if (!string.IsNullOrEmpty(entry.VerificationResult.Details))
+            {
+                sb.Append(" - ").Append(entry.VerificationResult.Details);
+            }
+            sb.Append('\n');
+        }
+    }
+
+    private static void AppendDiff(StringBuilder sb, DiffSnapshot diff)
+    {
+        if (diff.Entries.Count == 0)
+        {
+            sb.Append("  (none)\n");
+            return;
+        }
+        foreach (var e in diff.Entries)
+        {
+            if (e.Status == DiffStatus.Modified)
+            {
+                sb.Append("  ").Append(e.Path).Append(" (Modified):\n");
+                var rendered = RenderLineDiff(e.BeforeContent, e.AfterContent);
+                foreach (var line in rendered.Split('\n'))
+                {
+                    sb.Append("    ").Append(line).Append('\n');
+                }
+            }
+            else
+            {
+                sb.Append("  ").Append(e.Path).Append(" (").Append(e.Status).Append(")\n");
+            }
+        }
+    }
+
+    // Compact, deterministic line-diff: trim the common leading and trailing lines
+    // so only the changed window remains, then emit the removed block (each line
+    // prefixed "- ") followed by the added block (prefixed "+ "). Intentionally not
+    // a Myers/LCS diff — a common-prefix/suffix trim is enough to surface "this
+    // region changed" and is trivially correct and stable. Empty when before == after.
     internal static string RenderLineDiff(string before, string after, int maxLines = 80)
     {
         if (string.Equals(before, after, StringComparison.Ordinal))
@@ -474,12 +872,9 @@ public sealed class Critic
             return string.Empty;
         }
 
-        // Normalize \r\n -> \n so CRLF/LF differences don't masquerade as content
-        // changes and the prefix/suffix trim lines up cleanly.
         var beforeLines = before.Replace("\r\n", "\n").Split('\n');
         var afterLines = after.Replace("\r\n", "\n").Split('\n');
 
-        // Common leading lines.
         var prefix = 0;
         var maxPrefix = Math.Min(beforeLines.Length, afterLines.Length);
         while (prefix < maxPrefix
@@ -488,8 +883,6 @@ public sealed class Critic
             prefix++;
         }
 
-        // Common trailing lines, without overlapping the common prefix on
-        // either side.
         var suffix = 0;
         while (suffix < (beforeLines.Length - prefix)
             && suffix < (afterLines.Length - prefix)
@@ -528,7 +921,6 @@ public sealed class Critic
             return sb.ToString();
         }
 
-        // Drop the trailing newline left by the last appended line.
         return sb.ToString().TrimEnd('\n');
     }
 

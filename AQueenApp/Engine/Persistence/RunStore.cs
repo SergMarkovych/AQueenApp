@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
@@ -28,10 +29,17 @@ public sealed class RunStore
 
     private readonly string _runsRoot;
 
-    public RunStore(string runsRoot)
+    // AB#754: when present, ledger appends are HMAC hash-chained and reads/resume
+    // verify the chain. When null (directly-constructed test instances only), the
+    // ledger is written and read as legacy/unchained — never reachable from the
+    // production DI graph, which always injects the signer.
+    private readonly ILedgerChainSigner? _chainSigner;
+
+    public RunStore(string runsRoot, ILedgerChainSigner? chainSigner = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(runsRoot);
         _runsRoot = runsRoot;
+        _chainSigner = chainSigner;
     }
 
     public string RunDirectory(Ulid runId) => Path.Combine(_runsRoot, runId.Value);
@@ -64,9 +72,125 @@ public sealed class RunStore
         ArgumentNullException.ThrowIfNull(entry);
         var dir = RunDirectory(entry.RunId);
         Directory.CreateDirectory(dir);
-        var line = JsonSerializer.Serialize(LedgerEntryHash.Stamp(entry), AQueenJson.Options) + "\n";
-        await File.AppendAllTextAsync(Path.Combine(dir, "ledger.jsonl"), line, Utf8NoBom, ct)
-            .ConfigureAwait(false);
+        var path = Path.Combine(dir, "ledger.jsonl");
+
+        ExecutionLedgerEntry toWrite;
+        if (_chainSigner is null)
+        {
+            // Legacy/unchained (test-only): stamp the AB#560 content hash, no chain.
+            toWrite = LedgerEntryHash.Stamp(entry);
+        }
+        else
+        {
+            // AB#754: chain onto the previous entry's EntryHmac (genesis for step 1).
+            // The single writer per run appends sequentially, so reading the tail here
+            // is race-free within a run. SignAsync fails loud when no key is configured.
+            var prevHash = LastEntryHmac(await ReadLedgerEntriesRawAsync(path, ct).ConfigureAwait(false))
+                ?? _chainSigner.GenesisSeed;
+            var stamped = LedgerEntryHash.Stamp(entry);
+            var hmac = await _chainSigner.SignAsync(prevHash, CanonicalChainPayload(stamped), ct)
+                .ConfigureAwait(false);
+            toWrite = stamped with { PrevHash = prevHash, EntryHmac = hmac };
+        }
+
+        var line = JsonSerializer.Serialize(toWrite, AQueenJson.Options) + "\n";
+        await File.AppendAllTextAsync(path, line, Utf8NoBom, ct).ConfigureAwait(false);
+    }
+
+    // AB#754: read the full ledger for a run and VERIFY its HMAC hash-chain. A recompute
+    // mismatch or a broken PrevHash link throws LedgerChainVerificationException (tamper).
+    // Legacy null-chain entries are read as unchained (skipped from verification, not
+    // flagged); when no signer is configured the chain cannot be verified and entries are
+    // returned as-is. Tolerates a torn final line the same way the journal reader does.
+    public async Task<IReadOnlyList<ExecutionLedgerEntry>> ReadLedgerAsync(Ulid runId, CancellationToken ct)
+    {
+        var path = Path.Combine(RunDirectory(runId), "ledger.jsonl");
+        var entries = await ReadLedgerEntriesRawAsync(path, ct).ConfigureAwait(false);
+        if (_chainSigner is not null)
+        {
+            await VerifyChainAsync(entries, ct).ConfigureAwait(false);
+        }
+        return entries;
+    }
+
+    private async Task VerifyChainAsync(IReadOnlyList<ExecutionLedgerEntry> entries, CancellationToken ct)
+    {
+        var expectedPrev = _chainSigner!.GenesisSeed;
+        foreach (var entry in entries)
+        {
+            if (entry.EntryHmac is null)
+            {
+                // Legacy/unchained entry: unverifiable, not tampered. Its (null) hmac
+                // becomes the predecessor anchor for the next link's expectation.
+                expectedPrev = entry.PrevHash ?? expectedPrev;
+                continue;
+            }
+
+            if (!string.Equals(entry.PrevHash, expectedPrev, StringComparison.Ordinal))
+            {
+                throw new LedgerChainVerificationException(
+                    $"Ledger chain broken at step {entry.StepNumber} (entry {entry.EntryId.Value}): "
+                    + "PrevHash does not link to the predecessor's EntryHmac.");
+            }
+
+            var recomputed = await _chainSigner.SignAsync(
+                entry.PrevHash ?? _chainSigner.GenesisSeed, CanonicalChainPayload(entry), ct)
+                .ConfigureAwait(false);
+            if (!string.Equals(recomputed, entry.EntryHmac, StringComparison.Ordinal))
+            {
+                throw new LedgerChainVerificationException(
+                    $"Ledger entry tampered at step {entry.StepNumber} (entry {entry.EntryId.Value}): "
+                    + "recomputed EntryHmac does not match the recorded value.");
+            }
+
+            expectedPrev = entry.EntryHmac;
+        }
+    }
+
+    // The HMAC/verification payload is the canonical serialization of the entry with
+    // the two chain fields excluded (ContentHash is retained, binding it into the mac).
+    private static byte[] CanonicalChainPayload(ExecutionLedgerEntry entry)
+        => JsonSerializer.SerializeToUtf8Bytes(
+            entry with { PrevHash = null, EntryHmac = null }, AQueenJson.Options);
+
+    private static string? LastEntryHmac(IReadOnlyList<ExecutionLedgerEntry> entries)
+        => entries.Count > 0 ? entries[^1].EntryHmac : null;
+
+    private static async Task<IReadOnlyList<ExecutionLedgerEntry>> ReadLedgerEntriesRawAsync(
+        string path, CancellationToken ct)
+    {
+        if (!File.Exists(path))
+        {
+            return [];
+        }
+
+        var lines = await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false);
+        var entries = new List<ExecutionLedgerEntry>();
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            ExecutionLedgerEntry? entry;
+            try
+            {
+                entry = JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueenJson.Options);
+            }
+            catch (JsonException) when (IsLastContentLine(lines, i))
+            {
+                // Torn final line from a mid-append kill: skip it (same rule as journal).
+                break;
+            }
+
+            if (entry is not null)
+            {
+                entries.Add(entry);
+            }
+        }
+        return entries;
     }
 
     // Append-only activity journal (replay cursor) — distinct from ledger.jsonl.
@@ -251,6 +375,65 @@ public sealed class RunStore
 
         var markdown = RenderMarkdown(outcome);
         await File.WriteAllTextAsync(Path.Combine(dir, "outcome.md"), markdown, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    // AB#753: contract freeze by content-hash. Reads the persisted, frozen contract.json,
+    // recomputes its canonical content-address (reusing AcceptanceRefs so the hash is
+    // stable/reproducible), and fails closed (ContractFreezeException) when it no longer
+    // matches the contract_ref the acceptance decision will be issued against. This is
+    // the criteria-fixed-before-execution guarantee: the Critic never judges a rewritten
+    // frozen contract as if it were the sealed one.
+    public async Task VerifyContractFreezeAsync(Ulid runId, string expectedContractRef, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(expectedContractRef);
+        var path = Path.Combine(RunDirectory(runId), "contract.json");
+        if (!File.Exists(path))
+        {
+            throw new ContractFreezeException(
+                $"Frozen contract.json is missing for run {runId.Value}; cannot verify the contract freeze.");
+        }
+
+        var json = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
+        var frozen = JsonSerializer.Deserialize<ExecutionContract>(json, AQueenJson.Options)
+            ?? throw new ContractFreezeException(
+                $"Frozen contract.json for run {runId.Value} did not deserialize.");
+
+        var actualRef = AcceptanceRefs.ContractRef(frozen);
+        if (!string.Equals(actualRef, expectedContractRef, StringComparison.Ordinal))
+        {
+            throw new ContractFreezeException(
+                $"Frozen contract for run {runId.Value} was altered: contract.json hashes to '{actualRef}' "
+                + $"but the acceptance decision is bound to '{expectedContractRef}'. Refusing to judge a "
+                + "different contract than the one sealed before execution.");
+        }
+    }
+
+    // AB#751/754: the born-verified AcceptanceDecision — a verification record under the
+    // run tree. runId is explicit (the decision carries no RunId field). When a chain
+    // signer is configured, the decision is emitted as a chained verification record:
+    // ledgerEventRef = HMAC(key, ledgerHeadHmac || canonicalJson(decision without
+    // ledgerEventRef)), anchoring the acceptance to the ledger's tamper-evident head.
+    // Legacy (no signer): ledgerEventRef stays null.
+    public async Task WriteAcceptanceAsync(AcceptanceDecision decision, Ulid runId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+
+        var sealed_ = decision;
+        if (_chainSigner is not null)
+        {
+            var ledgerHead = LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct)
+                .ConfigureAwait(false)) ?? _chainSigner.GenesisSeed;
+            var payload = JsonSerializer.SerializeToUtf8Bytes(
+                decision with { LedgerEventRef = null }, AQueenJson.Options);
+            var eventRef = await _chainSigner.SignAsync(ledgerHead, payload, ct).ConfigureAwait(false);
+            sealed_ = decision with { LedgerEventRef = eventRef };
+        }
+
+        var json = JsonSerializer.Serialize(sealed_, AQueenJson.Indented);
+        await File.WriteAllTextAsync(Path.Combine(dir, "acceptance.json"), json, Utf8NoBom, ct)
             .ConfigureAwait(false);
     }
 

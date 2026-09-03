@@ -39,4 +39,13 @@ public sealed record ExecutionContract(
     CheckpointPolicy? CheckpointPolicy = null,
     HumanGatePolicy? HumanGatePolicy = null,
     IReadOnlyList<ActionKind>? IdempotencyRequiredFor = null,
-    ProgressGuard? ProgressGuard = null);
+    ProgressGuard? ProgressGuard = null)
+{
+    // AB#749 single redaction seam: the criteria the PRODUCER may see — the
+    // falsifiable targets it works toward. Holdout criteria are withheld here so
+    // the producer cannot reward-hack a target it never sees; the Critic still
+    // evaluates the full SuccessCriteria set. Filter lives ONLY here — every
+    // producer-facing boundary calls this rather than re-implementing the filter.
+    public IReadOnlyList<SuccessCriterion> ProducerVisibleCriteria()
+        => SuccessCriteria.Where(c => !c.Holdout).ToList();
+}

@@ -4,6 +4,7 @@ using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
 using AQueen.Types.Configurations;
 using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -58,6 +59,26 @@ namespace AQueen.App.BackgroundTasks
                 if (!IsResumable(record))
                 {
                     continue;
+                }
+
+                // AB#754: re-verify the ledger's HMAC hash-chain before re-driving a
+                // resumed run. A tamper (mismatch) means the durable execution truth was
+                // altered while the host was down — flag it and DO NOT resume, rather than
+                // continue a run on top of a corrupted ledger. Torn-final-line and legacy
+                // null-chain ledgers verify clean (handled in RunStore).
+                if (Ulid.TryParse(record.RunId, out var verifyRunId))
+                {
+                    try
+                    {
+                        await runStore.ReadLedgerAsync(verifyRunId, ct).ConfigureAwait(false);
+                    }
+                    catch (LedgerChainVerificationException ex)
+                    {
+                        logger.LogError(ex,
+                            "Ledger chain verification failed for run {RunId}; refusing to resume a tampered run.",
+                            record.RunId);
+                        continue;
+                    }
                 }
 
                 // AB#729: RunChannelMap is in-memory and lost on restart, so a resumed

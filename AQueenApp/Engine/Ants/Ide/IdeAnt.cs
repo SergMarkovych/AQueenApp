@@ -1043,6 +1043,22 @@ public sealed class IdeAnt : IExecutionAnt
         var sb = new StringBuilder();
         sb.Append("Contract goal: ").Append(contract.Goal).Append("\n\n");
 
+        // AB#749: render only the PRODUCER-VISIBLE criteria (the redaction seam is
+        // ExecutionContract.ProducerVisibleCriteria — holdout criteria are withheld
+        // so the producer cannot reward-hack a target it never sees; the Critic still
+        // grades the full set). These are the falsifiable targets the producer works
+        // toward; the validator guarantees at least one is machine-checkable.
+        var visibleCriteria = contract.ProducerVisibleCriteria();
+        if (visibleCriteria.Count > 0)
+        {
+            sb.Append("Success criteria (targets):\n");
+            foreach (var criterion in visibleCriteria)
+            {
+                sb.Append("- ").Append(criterion.Id).Append(": ").Append(criterion.Description).Append('\n');
+            }
+            sb.Append('\n');
+        }
+
         sb.Append("Allowed tools and their bounds:\n");
         foreach (var action in contract.AllowedActions)
         {

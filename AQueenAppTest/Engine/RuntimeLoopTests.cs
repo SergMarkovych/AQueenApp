@@ -78,7 +78,7 @@ namespace AQueen.Tests.Engine
                 new MemoryStore(Path.Combine(_runsRoot, "memory")),
                 Options.Create(new RecallOptions()));
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
-            var queen = new Queen(planner, critic, healer, ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
+            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
             var runId = Ulid.New();
@@ -112,6 +112,33 @@ namespace AQueen.Tests.Engine
 
             // Critic ran and rendered a verdict.
             Assert.AreEqual(CriticVerdict.Pass, outcome.CriticVerdict);
+
+            // AB#751: the born-verified AcceptanceDecision was persisted and is
+            // re-derivable — an 'accepted' verdict with a passing L1, a passing L2
+            // over the recorded score/threshold, evidence present, and consistent
+            // next_action; refs match the content-address pattern.
+            var acceptancePath = Path.Combine(runDir, "acceptance.json");
+            Assert.IsTrue(File.Exists(acceptancePath), "acceptance.json missing");
+            var decision = JsonSerializer.Deserialize<AQueen.Types.Acceptance.AcceptanceDecision>(
+                await File.ReadAllTextAsync(acceptancePath).ConfigureAwait(false),
+                AQueen.Types.Serialization.AQueenJson.Options);
+            Assert.IsNotNull(decision);
+            Assert.AreEqual(AQueen.Types.Acceptance.AcceptanceVerdict.Accepted, decision.Verdict);
+            Assert.AreEqual(AQueen.Types.Acceptance.NextAction.EmitCompleted, decision.NextAction);
+            Assert.AreEqual(AQueen.Types.Acceptance.GateStatus.Pass, decision.GateL1.Status);
+            Assert.IsTrue(decision.FalseCompletionGuard.EvidencePresent);
+            Assert.IsNotNull(decision.GateL2);
+            Assert.AreEqual(AQueen.Types.Acceptance.GateL2Status.Pass, decision.GateL2.Status);
+            Assert.IsTrue(decision.GateL2.Score >= decision.GateL2.Threshold);
+            Assert.IsNull(decision.LedgerEventRef);
+            StringAssert.Matches(decision.ContractRef,
+                new System.Text.RegularExpressions.Regex("^sha256:[a-f0-9]{64}$"));
+            StringAssert.Matches(decision.EvidenceRef,
+                new System.Text.RegularExpressions.Regex("^sha256:[a-f0-9]{64}$"));
+
+            // Born-verified re-derivation: the recorded decision passes the validator.
+            Assert.AreEqual(0,
+                AQueen.Types.Acceptance.AcceptanceDecisionValidator.Validate(decision).Count);
 
             // No failure handling on a successful run.
             Assert.IsNull(outcome.FailureHandling);
@@ -275,7 +302,10 @@ namespace AQueen.Tests.Engine
                 "an armed recall that produced no usable context still lifts the floor");
         }
 
-        private static Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null)
+        // Instance, not static: it now needs _runsRoot for the content store. All five
+        // callers are instance test methods, so this is a smaller change than threading
+        // the path through every call site.
+        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null)
         {
             ant ??= new IdeAnt(
                 gateway,
@@ -288,7 +318,7 @@ namespace AQueen.Tests.Engine
                 ]),
                 runStore);
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
-            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(gateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
+            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(gateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
         }
 
         // Fault injection, not a behavior mock: a corrupt log or an IO error is the
@@ -375,13 +405,15 @@ namespace AQueen.Tests.Engine
         {
             if (string.Equals(request.CallerActorId, "critic", StringComparison.Ordinal))
             {
-                var verdictInput = new JsonObject
+                // ADR-0015: the Critic's L2 judge emits a SCORE, not a verdict. A
+                // high score on a Pass floor leaves the combined verdict at Pass.
+                var assessmentInput = new JsonObject
                 {
-                    ["verdict"] = "pass",
-                    ["notes"] = "Operator typo fixed; tests green.",
+                    ["score"] = 0.95,
+                    ["rationale"] = "Operator typo fixed; tests green; tests/ untouched.",
                 };
-                return ToolUseResponse("call-verdict", "submit_verdict", verdictInput,
-                    "Goal met; tests pass; tests/ untouched.");
+                return ToolUseResponse("call-assessment", "submit_assessment", assessmentInput,
+                    "Goal met; work cleanly matches the goal.");
             }
 
             var priorToolCalls = request.Messages

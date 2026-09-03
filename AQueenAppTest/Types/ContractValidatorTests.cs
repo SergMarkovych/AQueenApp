@@ -101,6 +101,44 @@ public class ContractValidatorTests
     }
 
     [TestMethod]
+    public void AllMachineCheckableCriteriaHoldout_NoProducerVisibleTarget_FlagsViolation()
+    {
+        // AB#749: the only machine-checkable criterion is holdout, and the sole
+        // producer-visible criterion is a domainCheck (not machine-checkable). The
+        // producer has nothing falsifiable to target -> violation.
+        var contract = MinimalContract(@"C:\sandbox\working", successCriteria:
+        [
+            new SuccessCriterion("visible-domain", "domain judgement",
+                new DomainCheck("d", "r", JsonDocument.Parse("{}").RootElement)),
+            new SuccessCriterion("holdout-tests", "hidden tests pass",
+                new ExitCodeCheck("dotnet test", 0), Holdout: true),
+        ]);
+
+        var violations = ContractValidator.Validate(contract);
+
+        Assert.AreEqual(1, violations.Count, string.Join("; ", violations));
+        StringAssert.Contains(violations[0], "PRODUCER-VISIBLE");
+    }
+
+    [TestMethod]
+    public void VisibleMachineCheckable_PlusHoldout_NoViolation()
+    {
+        // A visible machine-checkable criterion satisfies the producer-target rule;
+        // an additional holdout criterion is allowed alongside it.
+        var contract = MinimalContract(@"C:\sandbox\working", successCriteria:
+        [
+            new SuccessCriterion("visible-tests", "tests pass",
+                new ExitCodeCheck("dotnet test", 0)),
+            new SuccessCriterion("holdout-guard", "hidden guard",
+                new ExitCodeCheck("dotnet test --filter Hidden", 0), Holdout: true),
+        ]);
+
+        var violations = ContractValidator.Validate(contract);
+
+        Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
+    }
+
+    [TestMethod]
     public void IsPathInside_ExactMatch_True()
     {
         Assert.IsTrue(ContractValidator.IsPathInside(@"C:\sandbox\working", @"C:\sandbox\working"));

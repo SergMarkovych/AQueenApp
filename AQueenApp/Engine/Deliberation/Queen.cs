@@ -1,12 +1,15 @@
+using System.Text;
 using System.Text.Json;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
 using AQueen.Types.Memory;
 using Microsoft.Extensions.Logging;
 
@@ -17,11 +20,18 @@ namespace AQueen.App.Engine.Deliberation;
 // and surfaces the final Outcome to the caller (the HTTP RunFacade in Phase D).
 public sealed class Queen
 {
+    // v1 single-pass acceptance: there is no multi-attempt acceptance loop yet, so
+    // every review is attempt 1 of a ceiling that leaves 'rejected' as 'rejected'
+    // (not review_queue). The retry loop that makes these load-bearing is AB#749/750.
+    private const int AcceptanceAttempt = 1;
+    private const int AcceptanceMaxAttempts = 4;
+
     private readonly Planner _planner;
     private readonly Critic _critic;
     private readonly Healer _healer;
     private readonly IExecutionAnt _ant;
     private readonly RunStore _runStore;
+    private readonly IContentStore _contentStore;
     private readonly IDiffSnapshotter _diffSnapshotter;
     private readonly SemanticGrader _semanticGrader;
     private readonly IReferenceTestsRunner _referenceTestsRunner;
@@ -32,13 +42,14 @@ public sealed class Queen
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
         ArgumentNullException.ThrowIfNull(healer);
         ArgumentNullException.ThrowIfNull(ant);
         ArgumentNullException.ThrowIfNull(runStore);
+        ArgumentNullException.ThrowIfNull(contentStore);
         ArgumentNullException.ThrowIfNull(diffSnapshotter);
         ArgumentNullException.ThrowIfNull(semanticGrader);
         ArgumentNullException.ThrowIfNull(referenceTestsRunner);
@@ -51,6 +62,7 @@ public sealed class Queen
         _healer = healer;
         _ant = ant;
         _runStore = runStore;
+        _contentStore = contentStore;
         _diffSnapshotter = diffSnapshotter;
         _semanticGrader = semanticGrader;
         _referenceTestsRunner = referenceTestsRunner;
@@ -185,15 +197,41 @@ public sealed class Queen
             }
         }
 
-        // Repair & learning: the Critic reviews the ledger AND the diff. Verdict
-        // has a mechanical floor derived from the (augmented) result + success
-        // criteria; the Critic LLM may escalate but cannot lower it. The diff
-        // lets it flag collateral edits unrelated to the failing test (AB#315).
-        // Unresolved provenance raises the floor to Concerns (AB#747); so does an
-        // armed-but-unavailable memory layer (AB#771).
-        var (verdict, notes) = await _critic
-            .ReviewAsync(contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot, provenance, memoryUnavailableReason, ct)
+        // AB#751: assemble the Evidence Bundle from the run's real artifacts (the
+        // diff the run produced) BEFORE the Critic, so the born-verified
+        // AcceptanceDecision references it by content-hash. evidencePresent tracks
+        // whether MATERIAL work (a diff) exists — a report-only bundle is not
+        // evidence and cannot reach 'accepted'.
+        var acceptanceCreatedAt = DateTimeOffset.UtcNow;
+        var (evidence, evidencePresent) = BuildEvidenceBundle(
+            runId, contract, diffSnapshot, antResult.Ledger, acceptanceCreatedAt);
+
+        // AB#753: persist every artifact/log payload the bundle references by
+        // content-hash into the content store, so each content_ref resolves to its
+        // exact bytes. Derived from the same byte sources BuildEvidenceBundle hashes.
+        await PersistEvidencePayloadsAsync(
+            _contentStore, runId, diffSnapshot, antResult.Ledger, ct).ConfigureAwait(false);
+
+        // AB#753: contract freeze — verify the persisted contract.json still hashes to
+        // the contract_ref the decision will carry, BEFORE the Critic judges. A tampered
+        // frozen contract throws (fail-closed) rather than being judged as the sealed one.
+        await _runStore.VerifyContractFreezeAsync(runId, evidence.ContractRef, ct).ConfigureAwait(false);
+
+        // Repair & learning: the Critic reviews the ledger AND the diff. Layer 1 is the
+        // mechanical floor derived from the (augmented) result + success criteria, LIFTED
+        // by memory governance — unresolved provenance (AB#747) or an armed-but-unavailable
+        // memory layer (AB#771) each raise it to Concerns. Layer 2 is an LLM score combined
+        // deterministically against the governance threshold (ADR-0015) on top of that
+        // lifted floor (AB#780). The diff lets it flag collateral edits unrelated to the
+        // failing test (AB#315). The review also yields the born-verified AcceptanceDecision.
+        var review = await _critic
+            .ReviewAsync(
+                contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot,
+                new AcceptanceInputs(evidence, evidencePresent, AcceptanceAttempt, AcceptanceMaxAttempts),
+                provenance, memoryUnavailableReason, ct)
             .ConfigureAwait(false);
+        var verdict = review.Verdict;
+        var notes = review.Notes;
 
         // Phase 2 of ADR-0009: observational semantic grade. Runs only when
         // there's a diff to grade and the mechanical floor is Success — we
@@ -230,6 +268,10 @@ public sealed class Queen
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 
+        // AB#751: persist the acceptance verification record. ledgerEventRef stays
+        // null until AB#754 hash-chains it into the durable ledger.
+        await _runStore.WriteAcceptanceAsync(review.Decision, runId, ct).ConfigureAwait(false);
+
         if (finalFailureHandling is { } failure)
         {
             await _healer.HandleAsync(failure, contract, ct).ConfigureAwait(false);
@@ -250,6 +292,89 @@ public sealed class Queen
             results.Add(new ProvenanceCheckResult(claim.EventId, claim.SourceRunId, Resolved: false, reason));
         }
         return results;
+    }
+
+    // AB#46 (extracted from Queen.RunAsync body for direct unit testing):
+    // Two-direction reconciliation between the Ant's in-loop result and
+    // the ReferenceTestsRunner's augmented criteria. Pure function; no
+    // side effects, no dependencies.
+    internal static (EvidenceBundle Bundle, bool EvidencePresent) BuildEvidenceBundle(
+        Ulid runId,
+        ExecutionContract contract,
+        DiffSnapshot diff,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        DateTimeOffset createdAt)
+    {
+        var (artifacts, evidencePresent, _, logsRef) = AssembleEvidencePayloads(runId, diff, ledger);
+
+        var bundle = new EvidenceBundle(
+            TaskId: contract.TaskId.Value,
+            ContractRef: AcceptanceRefs.ContractRef(contract),
+            ProducedBy: new Producer(AgentId: "ide-ant", RunId: runId.Value, Model: contract.ModelProfileRef),
+            CreatedAt: createdAt,
+            Artifacts: artifacts.Select(a => a.Item).ToList(),
+            LogsRef: logsRef);
+
+        return (bundle, evidencePresent);
+    }
+
+    // AB#753: PUT every payload the Evidence Bundle references by content-hash into the
+    // content store. Derived from the SAME byte sources AssembleEvidencePayloads hashes,
+    // so the stored blobs' addresses match the bundle's content_refs exactly and every
+    // ref resolves. Called AFTER BuildEvidenceBundle so the two agree by construction.
+    internal static async Task PersistEvidencePayloadsAsync(
+        IContentStore store,
+        Ulid runId,
+        DiffSnapshot diff,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        CancellationToken ct)
+    {
+        var (artifacts, _, logsPayload, _) = AssembleEvidencePayloads(runId, diff, ledger);
+        foreach (var (_, payload) in artifacts)
+        {
+            await store.PutAsync(runId, payload, ct).ConfigureAwait(false);
+        }
+        await store.PutAsync(runId, logsPayload, ct).ConfigureAwait(false);
+    }
+
+    // Single source of truth for the bundle's artifacts + logs and their raw payload
+    // bytes: a Diff artifact per changed path (after-content), or a single Report
+    // artifact (the runId) when there is no material change, plus the serialized ledger
+    // as the logs payload. The content_ref of each item equals AcceptanceRefs.ContentRef
+    // over its payload, so building the bundle and persisting the payloads never diverge.
+    private static (List<(ArtifactItem Item, byte[] Payload)> Artifacts, bool EvidencePresent, byte[] LogsPayload, string LogsRef)
+        AssembleEvidencePayloads(Ulid runId, DiffSnapshot diff, IReadOnlyList<ExecutionLedgerEntry> ledger)
+    {
+        var artifacts = new List<(ArtifactItem Item, byte[] Payload)>();
+        foreach (var e in diff.Entries)
+        {
+            var payload = Encoding.UTF8.GetBytes(e.AfterContent);
+            artifacts.Add((
+                new ArtifactItem(
+                    Name: e.Path,
+                    Kind: ArtifactKind.Diff,
+                    ContentRef: AcceptanceRefs.ContentRef(payload),
+                    MediaType: "text/x-diff"),
+                payload));
+        }
+
+        var evidencePresent = artifacts.Count > 0;
+        if (!evidencePresent)
+        {
+            var payload = Encoding.UTF8.GetBytes(runId.Value);
+            artifacts.Add((
+                new ArtifactItem(
+                    Name: "no-file-changes",
+                    Kind: ArtifactKind.Report,
+                    ContentRef: AcceptanceRefs.ContentRef(payload),
+                    MediaType: "text/plain"),
+                payload));
+        }
+
+        var logsPayload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(ledger, AQueenJson.Options));
+        var logsRef = AcceptanceRefs.ContentRef(logsPayload);
+
+        return (artifacts, evidencePresent, logsPayload, logsRef);
     }
 
     // AB#46 (extracted from Queen.RunAsync body for direct unit testing):

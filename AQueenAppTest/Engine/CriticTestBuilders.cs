@@ -33,6 +33,27 @@ namespace AQueen.Tests.Engine
                 TotalDurationMs: 1);
         }
 
+        public static ModelResponse SubmitAssessmentResponse(double score, string rationale)
+        {
+            var input = new JsonObject { ["score"] = score, ["rationale"] = rationale };
+            return new ModelResponse(
+                CallId: Ulid.New(),
+                ModelId: "fake-model",
+                Content:
+                [
+                    new TextBlock("assessing run"),
+                    new ToolUseBlock(
+                        ToolCallId: "call-1",
+                        Name: "submit_assessment",
+                        Input: JsonSerializer.SerializeToElement(input)),
+                ],
+                StopReason: StopReason.ToolUse,
+                Usage: ZeroUsage(),
+                Attempt: 1,
+                DurationMs: 1,
+                TotalDurationMs: 1);
+        }
+
         public static ModelResponse TextResponse(string text)
         {
             return new ModelResponse(
@@ -114,6 +135,35 @@ namespace AQueen.Tests.Engine
                     StartedAt: now,
                     FinishedAt: now),
             ];
+        }
+
+        public static AQueen.Types.Acceptance.EvidenceBundle EvidenceBundleFor(
+            ExecutionContract contract, bool withDiffArtifact = true)
+        {
+            var artifacts = new List<AQueen.Types.Acceptance.ArtifactItem>();
+            if (withDiffArtifact)
+            {
+                artifacts.Add(new AQueen.Types.Acceptance.ArtifactItem(
+                    "patch.diff",
+                    AQueen.Types.Acceptance.ArtifactKind.Diff,
+                    AQueen.Types.Acceptance.AcceptanceRefs.ContentRef("int F() { return x + y; }"),
+                    "text/x-diff"));
+            }
+            else
+            {
+                artifacts.Add(new AQueen.Types.Acceptance.ArtifactItem(
+                    "no-file-changes",
+                    AQueen.Types.Acceptance.ArtifactKind.Report,
+                    AQueen.Types.Acceptance.AcceptanceRefs.ContentRef("none"),
+                    "text/plain"));
+            }
+
+            return new AQueen.Types.Acceptance.EvidenceBundle(
+                TaskId: contract.TaskId.Value,
+                ContractRef: AQueen.Types.Acceptance.AcceptanceRefs.ContractRef(contract),
+                ProducedBy: new AQueen.Types.Acceptance.Producer("ide-ant", contract.RunId.Value, "fake-model"),
+                CreatedAt: DateTimeOffset.UtcNow,
+                Artifacts: artifacts);
         }
 
         public static IReadOnlyList<CriterionResult> AllPassCriteria() =>
