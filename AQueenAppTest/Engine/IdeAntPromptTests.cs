@@ -49,6 +49,44 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void BuildContractContext_RendersProducerVisibleCriteria_ButRedactsHoldout()
+        {
+            // AB#749 leakage guard: the producer prompt must show the non-holdout
+            // criterion (id + description) as a target, and must PROVABLY exclude the
+            // holdout criterion's id AND description. The Critic still evaluates the
+            // full set (covered by CriticHoldoutTests).
+            var baseContract = ContractFactory.IdeContract(workingDir: ".");
+            var contract = baseContract with
+            {
+                SuccessCriteria =
+                [
+                    new AQueen.Types.Contracts.SuccessCriterion(
+                        "visible-tests-pass", "dotnet test exits zero",
+                        new AQueen.Types.Contracts.ExitCodeCheck("dotnet test", 0)),
+                    new AQueen.Types.Contracts.SuccessCriterion(
+                        "holdout-secret-guard", "hidden anti reward-hack invariant",
+                        new AQueen.Types.Contracts.ExitCodeCheck("dotnet test --filter Hidden", 0),
+                        Holdout: true),
+                ],
+            };
+
+            var text = IdeAnt.BuildContractContext(contract);
+
+            // The visible criterion is present, id and description.
+            StringAssert.Contains(text, "visible-tests-pass");
+            StringAssert.Contains(text, "dotnet test exits zero");
+
+            // The holdout criterion is provably absent — neither its id nor its
+            // description leaks into the producer's prompt.
+            Assert.IsFalse(text.Contains("holdout-secret-guard", StringComparison.Ordinal),
+                "holdout criterion id leaked into the producer prompt");
+            Assert.IsFalse(text.Contains("hidden anti reward-hack invariant", StringComparison.Ordinal),
+                "holdout criterion description leaked into the producer prompt");
+            Assert.IsFalse(text.Contains("--filter Hidden", StringComparison.Ordinal),
+                "holdout check command leaked into the producer prompt");
+        }
+
+        [TestMethod]
         public async Task RunAsync_FirstStep_SendsContractContextInSystemPrompt()
         {
             ModelRequest captured = null;

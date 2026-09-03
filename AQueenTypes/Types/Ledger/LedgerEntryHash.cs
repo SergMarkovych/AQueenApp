@@ -12,7 +12,11 @@ public static class LedgerEntryHash
     public static string Compute(ExecutionLedgerEntry entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(entry with { ContentHash = null }, AQueenJson.Options);
+        // AB#754: exclude the two hash-chain fields as well, so a stamped ContentHash
+        // is stable whether or not the entry is later chained (Stamp runs before the
+        // chain is applied, and a chained entry must still Verify against this digest).
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(
+            entry with { ContentHash = null, PrevHash = null, EntryHmac = null }, AQueenJson.Options);
         return Convert.ToHexString(SHA256.HashData(bytes));
     }
 
