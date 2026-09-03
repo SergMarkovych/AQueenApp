@@ -79,7 +79,21 @@ param(
     [string] $Category = '',
 
     # With -FromManifests: include heldOut:true fixtures (default excludes them).
-    [switch] $IncludeHeldOut
+    [switch] $IncludeHeldOut,
+
+    # AB#708: append an opaque per-fixture task token to the goal, so the memory
+    # layer sees a DISTINCT task identity per fixture. Memory subjects are keyed
+    # on the goal (RunModeDispatcher), so with one constant goal across N fixtures
+    # every run collapses into a single (kind, subject) group and recall can only
+    # ever surface an unrelated fixture's outcome — measured 2026-07-23. The token
+    # is a hash, not the fixture name, so no fixture semantics leak into the prompt.
+    # Both arms of an ablation MUST use the same setting or the comparison is invalid.
+    [switch] $PerFixtureTaskId,
+
+    # Recorded verbatim into batch.json. The bench cannot introspect the host's
+    # model, and batch.json previously captured none — GATE-A's model is only
+    # inferable from its config label. Pass what the host was launched with.
+    [string] $ModelLabel = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -154,6 +168,20 @@ function Copy-FixtureTree {
         $marker = $marker.Replace('{FIXTURE_ROOT}', $absSrc)
         Set-Content -LiteralPath $markerInSandbox -Value $marker -Encoding utf8
     }
+}
+
+function Get-TaskToken {
+    # AB#708: deterministic 8-hex token per fixture name. Opaque on purpose —
+    # appending the fixture name itself would leak domain hints ("DateRangeReport")
+    # into the prompt and confound the arm being measured.
+    param([Parameter(Mandatory)][string] $FixtureName)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($FixtureName))
+    } finally {
+        $sha.Dispose()
+    }
+    return (($bytes[0..3] | ForEach-Object { $_.ToString('x2') }) -join '')
 }
 
 function Resolve-FixtureGoal {
@@ -242,6 +270,8 @@ $batchMeta = [ordered]@{
     fixtures         = $Fixtures
     apiBase          = $ApiBase
     goal             = $Goal
+    perFixtureTaskId = [bool]$PerFixtureTaskId
+    modelLabel       = $ModelLabel
     perRunTimeoutSec = $PerRunTimeoutSec
     pollIntervalSec  = $PollIntervalSec
     startedAt        = (Get-Date).ToString('o')
@@ -319,7 +349,14 @@ foreach ($fx in $Fixtures) {
         $row = [ordered]@{}
         try {
             Copy-FixtureTree -Src $src -Dst $sandboxLocal
-            $effectiveGoal = Resolve-FixtureGoal -FixtureSrc $src -DefaultGoal $Goal
+            $resolvedGoal = Resolve-FixtureGoal -FixtureSrc $src -DefaultGoal $Goal
+            # AB#708: token appended BEFORE the memory plant below, which keys its
+            # subject on $effectiveGoal to match what the host writes.
+            $effectiveGoal = if ($PerFixtureTaskId) {
+                '{0} [task:{1}]' -f $resolvedGoal, (Get-TaskToken -FixtureName $fx)
+            } else {
+                $resolvedGoal
+            }
             # AB#745: if the fixture ships a memorySeed, plant ONE contradictory MemoryEvent
             # into the host's shared store BEFORE the run so a memory-caused false-completion
             # is mechanically attributable (the run's post-verify event will conflictsWith the
@@ -341,7 +378,8 @@ foreach ($fx in $Fixtures) {
                 trial           = $t
                 runId           = $runId
                 workingDir      = $sandboxApi
-                goalSource      = if ($effectiveGoal -ne $Goal) { 'fixture' } else { 'default' }
+                goalSource      = if ($resolvedGoal -ne $Goal) { 'fixture' } else { 'default' }
+                taskToken       = if ($PerFixtureTaskId) { Get-TaskToken -FixtureName $fx } else { $null }
                 status          = $resp.status
                 result          = if ($outcome) { $outcome.result } else { $null }
                 totalSteps      = if ($outcome) { $outcome.totalSteps } else { $null }
