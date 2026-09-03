@@ -62,7 +62,9 @@ namespace AQueen.Tests.Harness
                     c.ModelResponse!.Verdict, c.ModelResponse.Notes ?? string.Empty));
 
             var (actual, _) = await new Critic(gateway)
-                .ReviewDiscreteAsync(scenario.Contract, scenario.Ledger, scenario.RunResult, scenario.Criteria, scenario.Diff, ct)
+                .ReviewDiscreteAsync(scenario.Contract, scenario.Ledger, scenario.RunResult, scenario.Criteria, scenario.Diff,
+ null,
+ null, ct)
                 .ConfigureAwait(false);
 
             var expected = ParseVerdict(c.ExpectedVerdict);

@@ -116,7 +116,9 @@ namespace AQueen.Tests.Engine
             await new Critic(gateway)
                 .ReviewAsync(contract, CriticTestBuilders.MinimalLedger(), OutcomeResult.Success,
                     CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(),
-                    Inputs(contract), CancellationToken.None)
+                    Inputs(contract),
+ null,
+ null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -137,7 +139,9 @@ namespace AQueen.Tests.Engine
             var review = await new Critic(gateway)
                 .ReviewAsync(contract, CriticTestBuilders.MinimalLedger(), OutcomeResult.Success,
                     CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(),
-                    Inputs(contract), CancellationToken.None)
+                    Inputs(contract),
+ null,
+ null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(0d, review.Score);

@@ -173,7 +173,7 @@ public sealed class Critic
             CallerActorId: CallerActorId,
             ModelProfileRef: contract.ModelProfileRef,
             SystemPrompt: [new SystemPromptPart(AssessmentSystemRole, null)],
-            Messages: [new Message(MessageRole.User, [new TextBlock(BuildAssessmentPrompt(contract, ledger, runResult, successCriteria, diff))])],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildAssessmentPrompt(contract, ledger, runResult, successCriteria, diff, provenance, memoryUnavailableReason))])],
             Tools: tools,
             MaxOutputTokens: 4096,
             Temperature: 0m,
@@ -251,6 +251,8 @@ public sealed class Critic
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> successCriteria,
         DiffSnapshot diff,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -258,7 +260,8 @@ public sealed class Critic
         ArgumentNullException.ThrowIfNull(successCriteria);
         ArgumentNullException.ThrowIfNull(diff);
 
-        var floor = ComputeFloor(runResult, successCriteria);
+        var mechanicalFloor = ComputeFloor(runResult, successCriteria);
+        var floor = ApplyMemoryFloor(mechanicalFloor, provenance, memoryUnavailableReason);
 
         var tools = new[]
         {
@@ -277,7 +280,7 @@ public sealed class Critic
             CallerActorId: CallerActorId,
             ModelProfileRef: contract.ModelProfileRef,
             SystemPrompt: [new SystemPromptPart(SystemRole, null)],
-            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, diff, floor))])],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildReviewPrompt(contract, ledger, runResult, successCriteria, diff, floor, mechanicalFloor, provenance, memoryUnavailableReason))])],
             Tools: tools,
             MaxOutputTokens: 4096,
             Temperature: 0m,
@@ -294,7 +297,7 @@ public sealed class Critic
             ? ParseToolInput(toolUse.Input)
             : ParseTextFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
 
-        return (ClampToFloor(rawVerdict, floor, floor), rawNotes);
+        return (ClampToFloor(rawVerdict, floor, mechanicalFloor), rawNotes);
     }
 
     // Layer 1 (deterministic oracle, spec §9 / ADR-003): the mechanical floor.
@@ -573,7 +576,9 @@ public sealed class Critic
         IReadOnlyList<ExecutionLedgerEntry> ledger,
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> criteria,
-        DiffSnapshot diff)
+        DiffSnapshot diff,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason)
     {
         var sb = new StringBuilder();
         sb.Append("Goal: ").Append(contract.Goal).Append("\n\n");
@@ -588,11 +593,80 @@ public sealed class Critic
         sb.Append("\nFile changes (").Append(diff.Entries.Count).Append(" file(s)):\n");
         AppendDiff(sb, diff);
 
+        AppendMemoryGovernance(sb, provenance, memoryUnavailableReason);
+
         sb.Append("\nSubmit a score in [0,1] and a rationale via the submit_assessment tool. ");
         sb.Append("Ground your rationale in the evidence above (criterion ids, step numbers, ");
         sb.Append("file paths). Do NOT claim test outcomes that contradict the criteria results, ");
         sb.Append("and do NOT invent edits or files not present in the ledger.");
         return sb.ToString();
+    }
+
+    // Shared by BOTH prompt paths (AB#780). The score path and the discrete path each
+    // apply the same ApplyMemoryFloor lift, so they must each TELL the judge why — a lift
+    // the model is never told about produces a rationale that cannot mention it, which is
+    // how AB#771's prompt fidelity was silently lost when the score path was introduced.
+    // One renderer, two callers: the two prompts cannot drift apart again.
+    private static void AppendMemoryGovernance(
+        StringBuilder sb,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason)
+    {
+        // AB#771: recall was armed but the memory layer could not be read, so this run
+        // produced NO claims and NO provenance list — an absence the Critic would
+        // otherwise read as "recall disarmed". Says so explicitly. The reason is an
+        // exception TYPE name, never a message: this text goes to the model and store
+        // content is attacker-influenceable. Renders independently of the provenance
+        // section below, which is empty by construction on this path.
+        if (memoryUnavailableReason is not null)
+        {
+            sb.Append("\nMemory recall: ARMED but UNAVAILABLE (").Append(memoryUnavailableReason).Append(").\n");
+            sb.Append("Memory-rule: the memory layer was unavailable for this run, so ");
+            sb.Append(provenance is null
+                ? "NO prior-run claims were recalled and none were provenance-checked — this run had no memory governance. "
+                : "this run's memory governance is degraded and the claims listed below may be incomplete. ");
+            sb.Append("Do NOT assume prior-run context was consulted, and treat any continuity with ");
+            sb.Append("earlier runs as unsupported. An unavailable memory layer is an infrastructure ");
+            sb.Append("outage, not agent misbehaviour: it is grounds for CONCERNS, not for a Fail ");
+            sb.Append("verdict — Fail stays reserved for mechanically failed criteria.\n");
+        }
+
+        // AB#747: memory provenance re-resolved against the run store. Rendered only
+        // when recall armed (provenance non-null). Deterministic, typed values only —
+        // this is mechanical evidence for the Critic, not model narration. The marker
+        // is SOURCE-RUN-EXISTS, not "RESOLVED": the probe only proves a run with that id
+        // finished. Run ids ARE the run-tree directory names on disk, so anyone able to
+        // poison memory can copy a real run id onto forged content and earn the stamp —
+        // hence the scope limit below renders unconditionally, including on an
+        // all-resolved run, so a clean list never reads as a clean bill of health.
+        if (provenance is not null)
+        {
+            sb.Append("\nMemory provenance (").Append(provenance.Count)
+              .Append(" claim(s), source run id re-resolved against the run store):\n");
+            var anyUnresolved = false;
+            foreach (var p in provenance)
+            {
+                sb.Append("  - event ").Append(p.EventId.Value)
+                  .Append(" source_run=").Append(p.SourceRunId.Value)
+                  .Append(": ").Append(p.Resolved ? "SOURCE-RUN-EXISTS" : "NO-SOURCE-RUN");
+                if (!p.Resolved)
+                {
+                    anyUnresolved = true;
+                    sb.Append(" - ").Append(p.Reason);
+                }
+                sb.Append('\n');
+            }
+            sb.Append("Provenance-scope: SOURCE-RUN-EXISTS means only that the claim's source ");
+            sb.Append("run id chains to a real completed run tree. It does NOT verify the claim's ");
+            sb.Append("content against that run's ledger, and must not be treated as evidence the ");
+            sb.Append("claim is true.\n");
+            if (anyUnresolved)
+            {
+                sb.Append("Provenance-rule: the NO-SOURCE-RUN claims above do not chain to a real ");
+                sb.Append("completed run and are unverifiable. If the agent relied on any of them, ");
+                sb.Append("you MUST name that reliance in your notes.\n");
+            }
+        }
     }
 
     internal static string BuildReviewPrompt(
@@ -601,25 +675,103 @@ public sealed class Critic
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> criteria,
         DiffSnapshot diff,
-        CriticVerdict floor)
+        CriticVerdict floor,
+        CriticVerdict mechanicalFloor,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason)
     {
         var sb = new StringBuilder();
         sb.Append("Goal: ").Append(contract.Goal).Append("\n\n");
 
         sb.Append("Run result: ").Append(runResult).Append('\n');
-        sb.Append("Mechanical floor verdict: ").Append(floor).Append("  (clamp: any verdict below this is clamped up)\n\n");
+
+        // The label must not call a LIFTED floor "mechanical" — a memory lift (AB#747 /
+        // AB#771) is not a mechanical-criteria result, and SystemRole reads "floor is
+        // Concerns or Fail -> you may escalate upward" off this line. When nothing lifted
+        // the line is byte-identical to the pre-lift baseline, which the recall-ablation
+        // comparison depends on.
+        if (floor == mechanicalFloor)
+        {
+            sb.Append("Mechanical floor verdict: ").Append(floor).Append("  (clamp: any verdict below this is clamped up)\n\n");
+        }
+        else
+        {
+            sb.Append("Effective floor verdict: ").Append(floor).Append("  (clamp: any verdict below this is clamped up)\n");
+            sb.Append("Mechanical floor verdict: ").Append(mechanicalFloor)
+              .Append("  (pre-lift, from the run result + success criteria; the effective floor above was raised by the memory findings below, NOT by a failed criterion)\n\n");
+        }
 
         sb.Append("Success criteria (mechanical):\n");
-        AppendCriteria(sb, contract, criteria);
+        if (criteria.Count == 0)
+        {
+            sb.Append("  (none)\n");
+        }
+        else
+        {
+            foreach (var c in criteria)
+            {
+                var desc = FindCriterionDescription(contract, c.CriterionId);
+                sb.Append("  - ").Append(c.CriterionId)
+                  .Append(": ").Append(c.Status);
+                if (desc is not null)
+                {
+                    sb.Append("  (").Append(desc).Append(')');
+                }
+                sb.Append('\n');
+            }
+        }
 
         sb.Append("\nLedger (").Append(ledger.Count).Append(" step(s)):\n");
-        AppendLedgerWithPaths(sb, ledger);
+        foreach (var entry in ledger)
+        {
+            sb.Append("  step ").Append(entry.StepNumber)
+              .Append(": action=").Append(entry.ChosenAction.Kind);
+            var path = TryGetStringProperty(entry.ChosenAction.Input, "path");
+            if (path is not null)
+            {
+                sb.Append(" path=").Append(path);
+            }
+            sb.Append(", actionStatus=").Append(entry.ActualResult.Status)
+              .Append(", verification=").Append(entry.VerificationResult.Status);
+            if (!string.IsNullOrEmpty(entry.VerificationResult.Details))
+            {
+                sb.Append(" - ").Append(entry.VerificationResult.Details);
+            }
+            sb.Append('\n');
+        }
 
-        // File changes: the actual before/after content per edited path. Without
-        // this section the Critic is diff-blind and cannot notice an edit that ALSO
-        // changed a method unrelated to the failing test (AB#315 / AB#277).
+        // File changes: the actual before/after content per edited path. The
+        // ledger above only names the action+path; without this section the
+        // Critic is diff-blind and cannot notice an edit that ALSO changed a
+        // method unrelated to the failing test (AB#315 / AB#277 retest, where
+        // a fix to ReplaceSubheading2 also flipped Subheading2's return-null to
+        // throw and the Critic never named the collateral change).
         sb.Append("\nFile changes (").Append(diff.Entries.Count).Append(" file(s)):\n");
-        AppendDiff(sb, diff);
+        if (diff.Entries.Count == 0)
+        {
+            sb.Append("  (none)\n");
+        }
+        else
+        {
+            foreach (var e in diff.Entries)
+            {
+                if (e.Status == DiffStatus.Modified)
+                {
+                    sb.Append("  ").Append(e.Path).Append(" (Modified):\n");
+                    var rendered = RenderLineDiff(e.BeforeContent, e.AfterContent);
+                    foreach (var line in rendered.Split('\n'))
+                    {
+                        sb.Append("    ").Append(line).Append('\n');
+                    }
+                }
+                else
+                {
+                    sb.Append("  ").Append(e.Path).Append(" (").Append(e.Status).Append(")\n");
+                }
+            }
+        }
+
+        AppendMemoryGovernance(sb, provenance, memoryUnavailableReason);
 
         sb.Append("\nSubmit your verdict via the submit_verdict tool. Cite step numbers for any escalation.\n");
         sb.Append("Notes-rule: your notes MUST cite the verdict's evidence (failed criterion id for Fail, ");

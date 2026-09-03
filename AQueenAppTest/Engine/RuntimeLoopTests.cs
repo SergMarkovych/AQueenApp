@@ -302,7 +302,10 @@ namespace AQueen.Tests.Engine
                 "an armed recall that produced no usable context still lifts the floor");
         }
 
-        private static Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null)
+        // Instance, not static: it now needs _runsRoot for the content store. All five
+        // callers are instance test methods, so this is a smaller change than threading
+        // the path through every call site.
+        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null)
         {
             ant ??= new IdeAnt(
                 gateway,
@@ -315,7 +318,7 @@ namespace AQueen.Tests.Engine
                 ]),
                 runStore);
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
-            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new LedgerDiffSnapshotter(), new SemanticGrader(gateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
+            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(gateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
         }
 
         // Fault injection, not a behavior mock: a corrupt log or an IO error is the

@@ -40,7 +40,9 @@ namespace AQueen.Tests.Engine
             var review = await new Critic(gateway)
                 .ReviewAsync(contract, CriticTestBuilders.MinimalLedger(), OutcomeResult.Success,
                     CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(),
-                    Inputs(contract), CancellationToken.None)
+                    Inputs(contract),
+ null,
+ null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsTrue(review.Decision.GateL2!.HoldoutApplied);
@@ -55,7 +57,9 @@ namespace AQueen.Tests.Engine
             var review = await new Critic(gateway)
                 .ReviewAsync(contract, CriticTestBuilders.MinimalLedger(), OutcomeResult.Success,
                     CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(),
-                    Inputs(contract), CancellationToken.None)
+                    Inputs(contract),
+ null,
+ null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsFalse(review.Decision.GateL2!.HoldoutApplied);
@@ -79,7 +83,9 @@ namespace AQueen.Tests.Engine
             var review = await new Critic(gateway)
                 .ReviewAsync(contract, CriticTestBuilders.MinimalLedger(), OutcomeResult.Success,
                     fullResults, CriticTestBuilders.NoDiff(),
-                    Inputs(contract), CancellationToken.None)
+                    Inputs(contract),
+ null,
+ null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, review.Verdict);
