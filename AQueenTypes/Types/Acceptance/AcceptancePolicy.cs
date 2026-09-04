@@ -24,5 +24,15 @@ public sealed record AcceptancePolicy
 
     public AggregateMethod Aggregate { get; set; } = AggregateMethod.Min;
 
+    // AB#783: how many machine-checkable criteria to withhold from the producer per
+    // run (HoldoutSelector). 0 = disabled, which is the DEFAULT and the pre-AB#783
+    // behaviour: no criterion is withheld and AB#749's anti reward-hacking property is
+    // not in effect. Left off deliberately - AcceptancePolicy is changed only through
+    // the Human Gate, and switching this on changes what every producer prompt contains,
+    // so it is a governance decision rather than a code default. The setting is not
+    // silent either way: GateL2.HoldoutApplied records per run whether anything was
+    // actually withheld, so an inert policy is visible in the acceptance record.
+    public int HoldoutCount { get; set; }
+
     public string Version { get; set; } = "acc-policy-1.0";
 }
