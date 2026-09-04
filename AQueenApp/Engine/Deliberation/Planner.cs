@@ -1,9 +1,11 @@
 using System.Text.Json;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Time;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Deliberation;
 
@@ -28,6 +30,12 @@ public sealed class Planner
     private readonly TimeProvider _clock;
     private readonly Dictionary<string, IDomainPack> _packsByDomainId;
 
+    // AB#783: optional so every existing `new Planner(...)` call site keeps working and
+    // keeps the pre-AB#783 behaviour (no criterion withheld). Null and a policy with
+    // HoldoutCount=0 are the same thing by design - there is no third state where
+    // rotation is half-on.
+    private readonly AcceptancePolicy? _acceptancePolicy;
+
     public Planner()
         : this(TimeProvider.System)
     {
@@ -42,9 +50,17 @@ public sealed class Planner
     // IDomainPack. The other ctors default to no packs so domain-agnostic
     // tests and call sites keep working.
     public Planner(TimeProvider clock, IEnumerable<IDomainPack> packs)
+        : this(clock, packs, null)
+    {
+    }
+
+    // DI resolves this greediest ctor: TimeProvider + every registered IDomainPack +
+    // the acceptance policy that decides how many criteria are withheld per run.
+    public Planner(TimeProvider clock, IEnumerable<IDomainPack> packs, IOptions<AcceptancePolicy>? acceptancePolicy)
     {
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(packs);
+        _acceptancePolicy = acceptancePolicy?.Value;
         _clock = clock;
         _packsByDomainId = new Dictionary<string, IDomainPack>(StringComparer.Ordinal);
         foreach (var pack in packs)
@@ -141,6 +157,15 @@ public sealed class Planner
 
             successCriteria = withDomain;
         }
+
+        // AB#783: rotate the withheld subset for THIS run. Seeded on the run id, so the
+        // selection is deterministic (a replay of the same run rebuilds the same contract)
+        // while differing across runs, which is what stops a fixed holdout set decaying
+        // through repetition. Applied AFTER the domain block so domain rules are in scope
+        // for the eligibility check -- they are not machine-checkable, so none are ever
+        // chosen, but the count they contribute must be visible to the selector.
+        successCriteria = HoldoutSelector.Apply(
+            successCriteria, runId.Value, _acceptancePolicy?.HoldoutCount ?? 0);
 
         var createdAt = _clock.GetUtcNow();
         var fixtureMarker = TryReadFixtureMarker(workingDir);
