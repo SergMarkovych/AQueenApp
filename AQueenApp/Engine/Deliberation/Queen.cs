@@ -268,8 +268,11 @@ public sealed class Queen
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 
-        // AB#751: persist the acceptance verification record. ledgerEventRef stays
-        // null until AB#754 hash-chains it into the durable ledger.
+        // AB#751: persist the acceptance verification record. AB#754 seals it into the
+        // hash chain on write - RunStore signs it over the current ledger head and
+        // populates LedgerEventRef, so the decision is tamper-evident alongside the
+        // entries it judged (RunStore.cs SignAsync; covered by
+        // LedgerChainTests.AcceptanceDecision_LedgerEventRef_IsPopulated_AndChainsToLedgerHead).
         await _runStore.WriteAcceptanceAsync(review.Decision, runId, ct).ConfigureAwait(false);
 
         if (finalFailureHandling is { } failure)
