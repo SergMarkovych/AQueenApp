@@ -60,35 +60,45 @@ public static class HoldoutSelector
             return criteria;
         }
 
-        // Eligible = machine-checkable and not already withheld.
-        var eligible = criteria.Where(c => IsMachineCheckable(c) && !c.Holdout).ToList();
+        // Eligible = machine-checkable and not already withheld. Carries the ORIGINAL
+        // INDEX: selection must be positional, not by Id. Nothing guarantees criterion
+        // ids are unique (ContractValidator has no such rule, and ContractCompiler accepts
+        // LLM-proposed criteria), and marking by Id withheld every criterion sharing a
+        // chosen id -- more than holdoutCount, and with exactly two duplicates it left the
+        // producer no visible machine-checkable criterion at all, i.e. the very contract
+        // the guard below exists to avoid emitting.
+        var eligible = criteria
+            .Select((Criterion, Index) => (Criterion, Index))
+            .Where(x => IsMachineCheckable(x.Criterion) && !x.Criterion.Holdout)
+            .ToList();
 
         // ContractValidator blocks execution when every machine-checkable criterion is
         // holdout (the producer would have nothing falsifiable to work toward). Leave at
         // least one visible rather than generating a contract the validator will reject:
         // a selector that can produce an invalid contract is a selector that fails at
-        // runtime instead of at its own boundary.
-        var visibleMachineCheckable = criteria.Count(c => IsMachineCheckable(c) && !c.Holdout);
-        var maxSelectable = Math.Max(0, visibleMachineCheckable - 1);
-        var take = Math.Min(wanted, Math.Min(eligible.Count, maxSelectable));
+        // runtime instead of at its own boundary. Every eligible criterion is by
+        // definition a currently-visible machine-checkable one, so the cap is simply
+        // one fewer than the eligible count.
+        var take = Math.Min(wanted, Math.Max(0, eligible.Count - 1));
         if (take == 0)
         {
             return criteria;
         }
 
-        // Rank by HMAC-free digest over (seed || criterionId). Stable for a given seed,
-        // and reshuffles wholesale when the seed changes, which is what makes it rotation
-        // rather than a permutation of a fixed preference order. Ties broken by Id so the
-        // result is total-ordered even on a digest collision.
+        // Rank by digest over (seed || criterionId). Stable for a given seed, and
+        // reshuffles wholesale when the seed changes, which is what makes it rotation
+        // rather than a permutation of a fixed preference order. Ties break on the
+        // original index, so the order is total even when two criteria share an id (their
+        // digests are then equal) or on a digest collision.
         var chosen = eligible
-            .OrderBy(c => Rank(seed, c.Id), StringComparer.Ordinal)
-            .ThenBy(c => c.Id, StringComparer.Ordinal)
+            .OrderBy(x => Rank(seed, x.Criterion.Id), StringComparer.Ordinal)
+            .ThenBy(x => x.Index)
             .Take(take)
-            .Select(c => c.Id)
-            .ToHashSet(StringComparer.Ordinal);
+            .Select(x => x.Index)
+            .ToHashSet();
 
         return criteria
-            .Select(c => chosen.Contains(c.Id) ? c with { Holdout = true } : c)
+            .Select((c, i) => chosen.Contains(i) ? c with { Holdout = true } : c)
             .ToList();
     }
 

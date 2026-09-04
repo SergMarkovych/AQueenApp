@@ -49,14 +49,24 @@ namespace AQueen.Tests.Types
         {
             // Rotation is the whole point. If every run withheld the same criterion the
             // set would decay through repetition while every other test still passed.
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (var i = 0; i < 25; i++)
+            // Asserts COVERAGE, not merely "more than one outcome". An implementation that
+            // alternated between two fixed criteria would satisfy seen.Count > 1 while three
+            // quarters of the set were never withheld -- still a decaying holdout set, just a
+            // slower one. Every eligible criterion must be reachable.
+            var everHeld = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < 100; i++)
             {
-                var held = HeldIds(HoldoutSelector.Apply(FourMachineCriteria(), $"run-{i}", 1));
-                seen.Add(string.Join(",", held));
+                foreach (var id in HeldIds(HoldoutSelector.Apply(FourMachineCriteria(), $"run-{i}", 1)))
+                {
+                    everHeld.Add(id);
+                }
             }
 
-            Assert.IsTrue(seen.Count > 1, $"selection never varied across 25 seeds: {string.Join(" | ", seen)}");
+            var allIds = FourMachineCriteria().Select(c => c.Id).ToList();
+            CollectionAssert.AreEquivalent(
+                allIds,
+                everHeld.ToList(),
+                $"not every criterion was reachable across 100 seeds; reached: {string.Join(",", everHeld.OrderBy(x => x))}");
         }
 
         [TestMethod]
@@ -162,6 +172,58 @@ namespace AQueen.Tests.Types
             var visible = contract.ProducerVisibleCriteria().First();
 
             Assert.AreEqual(0, HoldoutLeakageAudit.FindLeaks(contract, visible.Description).Count);
+        }
+
+        [TestMethod]
+        public void DuplicateCriterionIds_DoNotOverWithhold()
+        {
+            // Critic finding (refuter pass on PR #148). Selection counts criteria but the
+            // mark-up step matched on Id, so two criteria sharing an Id were BOTH withheld
+            // while only one was counted -- withholding more than holdoutCount and, with
+            // exactly two, leaving zero producer-visible machine-checkable criteria. That is
+            // precisely the contract ContractValidator blocks, i.e. the invariant this class
+            // claims to enforce at its own boundary.
+            //
+            // Duplicate ids are reachable: nothing validates uniqueness (ContractValidator
+            // has no such rule) and ContractCompiler accepts LLM-proposed criteria.
+            IReadOnlyList<SuccessCriterion> duplicated =
+            [
+                new("tests-pass", "first", new ExitCodeCheck("dotnet test --filter A", 0)),
+                new("tests-pass", "second, same id", new ExitCodeCheck("dotnet test --filter B", 0)),
+            ];
+
+            var result = HoldoutSelector.Apply(duplicated, "run-dup", holdoutCount: 1);
+
+            Assert.AreEqual(1, result.Count(c => c.Holdout), "withheld more criteria than holdoutCount");
+            Assert.IsTrue(
+                result.Any(c => !c.Holdout && c.Check is ExitCodeCheck),
+                "no producer-visible machine-checkable criterion left - ContractValidator would block this contract");
+        }
+
+        [TestMethod]
+        public void Audit_ReportsCriteriaItCannotCheck()
+        {
+            // Critic finding: a holdout criterion whose id, description and command are all
+            // too short to match on is invisible to FindLeaks, which then reports clean --
+            // a blind spot that reads exactly like a clean result. Coverage must be stated.
+            IReadOnlyList<SuccessCriterion> shortIds =
+            [
+                new("a", "b", new ExitCodeCheck("go", 0), Holdout: true),
+                Machine("tests-pass"),
+            ];
+            var contract = ContractWith(shortIds);
+
+            CollectionAssert.Contains(HoldoutLeakageAudit.FindUnauditable(contract).ToList(), "a");
+            Assert.AreEqual(0, HoldoutLeakageAudit.FindLeaks(contract, "a b go").Count,
+                "sanity: FindLeaks genuinely cannot see this one, which is why FindUnauditable must");
+        }
+
+        [TestMethod]
+        public void Audit_AuditableCriteria_AreNotReportedUnauditable()
+        {
+            var contract = ContractWith(HoldoutSelector.Apply(FourMachineCriteria(), "run-cov", 1));
+
+            Assert.AreEqual(0, HoldoutLeakageAudit.FindUnauditable(contract).Count);
         }
 
         private static List<string> HeldIds(IReadOnlyList<SuccessCriterion> criteria) =>

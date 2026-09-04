@@ -52,6 +52,21 @@ public static class HoldoutLeakageAudit
         return leaks;
     }
 
+    // Holdout criteria this audit CANNOT check: every identifying string is too short to
+    // match on without generating noise, so FindLeaks will report clean for them whether or
+    // not they leaked. Without this, a blind spot is indistinguishable from a clean result --
+    // the exact failure the planted-leak negative control exists to rule out, reappearing for
+    // a subset of criteria. A batch report must state coverage, not just findings.
+    public static IReadOnlyList<string> FindUnauditable(ExecutionContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+
+        return contract.SuccessCriteria
+            .Where(c => c.Holdout && !IdentifyingText(c).Any())
+            .Select(c => c.Id)
+            .ToList();
+    }
+
     // The strings that would identify a withheld criterion to the producer. The Id and
     // Description are the obvious ones; the check's command matters more in practice --
     // "dotnet test --filter Hidden" names the target directly even when the criterion id
