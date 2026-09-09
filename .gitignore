@@ -72,3 +72,8 @@ results/
 ## them; ignoring guards against `git add .` capturing one mid-flight.
 .pr-body.json
 .merge*.json
+
+# AB#784: the governed memory store is runtime state, reset between bench arms by
+# run-gateb-phase1.ps1. Tracking it would make every run dirty the tree and would
+# let one arm's memory leak into a diff.
+AQueenApp/memory/
