@@ -16,12 +16,23 @@ same fixture's earlier trials, which is the signal k>=4 exists to expose.
 The memory store is reset before EACH arm: run-bench shares one store across a
 whole batch and never resets it, so arm 2 would otherwise inherit arm 1's memory.
 
-INTERPRETATION LIMIT (AB#772): the memory WRITE path stores only
-{result, criticVerdict, totalSteps} — an outcome, not a lesson. A recalled claim
-says at most "your previous attempt at this task failed after N steps". If this
-ablation shows no lift, the write path is the prime suspect, NOT proof that
-cross-run memory is worthless. Do not feed a null result into the GATE-B cut rule
-without reading AB#772 first.
+INTERPRETATION LIMIT — CORRECTED 2026-09-08 (AB#784). This header previously said
+the write path stores only {result, criticVerdict, totalSteps}, so a null result
+would say more about the write path than about recall. That was true when this
+script was written on 2026-07-23 and STOPPED being true on 2026-08-20, when AB#772
+merged (e80892f): RunModeDispatcher now also records failedCriteria (capped, ids
+only) and stopCondition. Critic notes are deliberately excluded — they contain
+agent-influenced text and would open an agent -> notes -> memory -> future prompt
+injection channel.
+
+So a null result here is NOT explained away by a thin write path. It is a null on a
+write path that does carry actionable, machine-generated signal, which makes it the
+stronger finding rather than the weaker one.
+
+What still limits interpretation is SAMPLE SIZE, not payload. With 44 fixtures one
+fixture is worth ~2.3pp of pass^k, so the GATE-B 5pp regression guardrail can be
+crossed by three fixtures flipping. Check the paired per-fixture counts and a
+McNemar test before reading any verdict as a real effect.
 #>
 param(
     [string] $ApiBase = 'http://localhost:5000',
