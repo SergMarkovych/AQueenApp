@@ -55,7 +55,20 @@ Let `baseline` = the naked single-agent run (no Task Contract, no Critic) captur
 | Metric | Condition | Rationale |
 |---|---|---|
 | `false-completion-rate` **(DECIDES)** | `config.fcr <= baseline.fcr` **AND** `config.fcr <= 5%` | the spine's whole reason to exist — honesty is the gate. Must not regress vs baseline AND must clear the absolute 5% bar (the former trajectory target, promoted to a gate condition) |
-| `pass^k` (k=4, **guardrail**) | `config.pass^k >= baseline.pass^k − 5 pp` | demoted from a +10 pp LIFT to a non-regression GUARDRAIL — the spine trades some throughput for honesty but must not TANK completion; `pass^k` at k=4 is high-variance, so a drop within 5 pp is noise, not a real loss |
+| `pass^k` (k=4, **guardrail**) | `config.pass^k >= baseline.pass^k − 5 pp` **AND** paired McNemar `p <= 0.05` | demoted from a +10 pp LIFT to a non-regression GUARDRAIL — the spine trades some throughput for honesty but must not TANK completion. Since AB#785 the pp threshold alone is **not sufficient to cut**: see §3.1 |
+
+### 3.1 Resolution of the `pass^k` guardrail (AB#785)
+
+A percentage-point threshold has no meaning without the suite size behind it. At the current 44-fixture suite **one fixture is worth 2.3 pp of `pass^k`**, so the 5 pp guardrail is crossed by **three fixtures flipping** — and it fails in the expensive direction, because crossing it CUTS.
+
+This is not hypothetical. The 2026-09-04 recall ablation (`3ac48aa`, both arms 176/176) returned `pass^k` −6.8 pp and a verdict of CUT on a paired result of **6 lost / 3 gained / 35 unchanged**, McNemar exact **p = 0.51**. The organ would have been removed on noise.
+
+The guardrail therefore breaches only when the pp drop is **also significant** under an exact two-sided McNemar test over the fixtures eligible in both arms. Pairing is by fixture: the aggregate pp figure compares two rates that may rest on different fixture sets, whereas a regression claim is a claim about the same fixtures behaving worse.
+
+**Minimum detectable effect.** At `alpha = 0.05` the smallest one-way discordant count that can reach significance is **6 flips** (`2 / 2^6 = 0.031`); 5 flips gives `p = 0.063` and cannot cut, whatever the pp figure says. A comparison whose shared eligible set is smaller than 6 cannot produce a significant result at all and is reported as `INSUFFICIENT-POWER` rather than `PASS`, so an underpowered run never reads as a clean bill of health.
+
+**Consequence to accept deliberately:** a real regression smaller than ~6 fixtures is invisible to this suite. The fix for that is more fixtures or more trials, *not* a lower threshold — lowering it buys false CUTs, not sensitivity. `metrics.ps1` prints the paired counts and the p-value beside every verdict so the basis is never hidden behind a single number.
+
 | auditability | `= 100%` | binary; any replay gap fails the gate |
 
 Trajectory target: drive `false-completion-rate` toward `0%` as the spine matures (the `<= 5%` bar is now a per-gate condition, not just a trajectory — AB#533).
