@@ -1,6 +1,6 @@
 # ADR 0015 — AQueenApp reframed after Tariff Hawk's death: research artifact, not internal-capability-on-a-deadline
 
-- Status: **Accepted** — supersedes [ADR-0012](0012-commercial-frame-internal-capability.md).
+- Status: **Superseded by [ADR-0016](0016-one-system-three-modules.md)** (2026-09-25) — the option-D-vs-option-B fork below was answered on **2026-07-06**: one system, three modules (M1 engine / M2 knowledge / M3 talent app), the bet re-pointed at M3. The **2026-09-30 review trigger is retired — nothing is owed on that date.** The protected asset (honesty-primary eval spine), the kill criteria, and the O2 tripwire all carry forward into ADR-0016 unchanged. Body below preserved as the historical record. _Original status:_ **Accepted** — supersedes [ADR-0012](0012-commercial-frame-internal-capability.md).
 - Date: 2026-06-30
 - Deciders: Serg (via a `/ceo-senior` strategic-decision pass)
 - Relates to: [ADR-0012](0012-commercial-frame-internal-capability.md) (the frame this replaces), [ADR-0011](0011-tariffhawk-as-domain-consumer.md) (the domain-pack API whose consumer is now gone), memory `project_tariffhawk_vertical_bet` (the kill), `project_aqueenapp_runtime`

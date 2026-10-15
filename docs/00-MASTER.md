@@ -116,9 +116,12 @@ canon, not in code.
 | [0009](adr/0009-semantic-quality-grading.md) | Accepted | Semantic quality grading of outcomes (SemanticGrader) alongside mechanical success. |
 | [0010](adr/0010-ambiguous-goal-fixtures.md) | Accepted | Ambiguous-goal fixtures; contract widens the edit-bound for exploratory goals. |
 | [0011](adr/0011-tariffhawk-as-domain-consumer.md) | Accepted | Tariff Hawk as the first `IDomainPack` consumer; runtime stays domain-agnostic. |
-| [0012](adr/0012-commercial-frame-internal-capability.md) | Proposed | Commercial frame: internal-capability (O1) leaning; gated on an unattended time-saving run. |
+| [0012](adr/0012-commercial-frame-internal-capability.md) | Superseded by 0015 | Commercial frame: internal-capability (O1) leaning; gated on an unattended time-saving run. Gate retired 2026-06-30, never met. |
 | [0013](adr/0013-claude-cli-as-fourth-provider.md) | Accepted | Claude CLI as a fourth provider for capability escalation on hard steps. |
 | [0014](adr/0014-ratify-hand-rolled-durable-substrate.md) | Accepted | Keep the hand-rolled durable-execution substrate; supersede spec ADR-002 ("adopt an engine"); tripwire-gated. |
+| [0015-a](adr/0015-reframe-after-tariffhawk-death.md) | Superseded by 0016 | Reframe after Tariff Hawk's death: research artifact, O2 tripwire; AB#509/W27 promotion gate retired. |
+| [0015-b](adr/0015-l2-judge-emits-score-not-verdict.md) | Accepted | L2 judge emits a score, not a verdict (score-on-floor hybrid). Number collides with 0015-a; renumbering is AB#765. |
+| [0016](adr/0016-one-system-three-modules.md) | Accepted | AQueen is ONE system of THREE modules (M1 engine / M2 knowledge / M3 talent app); commercial frame answered per-module; gate ladder 0/A/B/C/T replaces the promotion treadmill. |
 
 ## 6. Build phases
 
