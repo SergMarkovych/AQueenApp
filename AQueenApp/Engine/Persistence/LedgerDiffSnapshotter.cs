@@ -12,24 +12,33 @@ namespace AQueen.App.Engine.Persistence;
 // IDiffSnapshotter implementation that derives a DiffSnapshot from the
 // successful file mutations in an ExecutionLedger. Successive writes to the
 // same path collapse to one DiffEntry whose BeforeContent is the FIRST
-// before-image seen and AfterContent the LAST after-image seen.
+// before-image seen and AfterContent the LAST after-image seen. Paths are
+// grouped by a normalized key (separators, "." segments, and case on Windows)
+// so aliases of one file share state; DiffEntry.Path keeps the first spelling.
 //
 // edit_file carries whole-file content in its input. replace_in_file carries
 // only a snippet, so it is replayed (with the handler's own find/replace) on
 // top of the last content known to be on disk for that path: a complete
 // read_file output, an edit_file write, or an earlier replayed replace. A
 // replace with no known base, or whose replay disagrees with what the handler
-// reported writing, is skipped and invalidates the base until a new one appears
-// — a missing entry is preferred over a fabricated one.
+// reported writing, is skipped and invalidates the base until a new one appears.
+// A skipped replace still changed the file, so it also marks the path stale:
+// an entry still stale at the end is dropped rather than reporting an
+// AfterContent that is no longer what is on disk — a missing entry is preferred
+// over a fabricated one.
 public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
 {
+    private static readonly StringComparer PathKeyComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
     public DiffSnapshot Compute(Ulid runId, IReadOnlyList<ExecutionLedgerEntry> ledger)
     {
         ArgumentNullException.ThrowIfNull(ledger);
 
-        var perPath = new Dictionary<string, (string FirstOld, string LastNew)>(StringComparer.Ordinal);
+        var perPath = new Dictionary<string, (string Path, string FirstOld, string LastNew)>(PathKeyComparer);
         var order = new List<string>();
-        var knownContent = new Dictionary<string, string>(StringComparer.Ordinal);
+        var knownContent = new Dictionary<string, string>(PathKeyComparer);
+        var stale = new HashSet<string>(PathKeyComparer);
 
         foreach (var entry in ledger)
         {
@@ -39,42 +48,47 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
             var output = entry.ActualResult.Output;
             var path = TryGetString(input, "path");
             if (path is null) { continue; }
+            var key = NormalizePathKey(path);
 
             switch (entry.ChosenAction.Kind)
             {
                 case ActionKind.ReadFile:
-                    SetKnown(knownContent, path, CompleteReadContent(input, output));
+                    SetKnown(knownContent, key, CompleteReadContent(input, output));
                     break;
 
                 case ActionKind.EditFile:
                     {
                         var oldContent = TryGetString(input, "oldContent") ?? string.Empty;
                         var newContent = TryGetString(input, "newContent") ?? string.Empty;
-                        Record(perPath, order, path, oldContent, newContent);
-                        SetKnown(knownContent, path, WrittenEditContent(knownContent, path, oldContent, newContent, output));
+                        Record(perPath, order, stale, key, path, oldContent, newContent);
+                        SetKnown(knownContent, key, WrittenEditContent(knownContent, key, oldContent, newContent, output));
                         break;
                     }
 
                 case ActionKind.ReplaceInFile:
                     {
-                        if (!knownContent.TryGetValue(path, out var before)) { break; }
-                        var after = ReplayReplace(before, input, output);
+                        var after = knownContent.TryGetValue(key, out var before)
+                            ? ReplayReplace(before, input, output)
+                            : null;
                         if (after is null)
                         {
-                            knownContent.Remove(path);
+                            knownContent.Remove(key);
+                            stale.Add(key);
                             break;
                         }
-                        Record(perPath, order, path, before, after);
-                        knownContent[path] = after;
+                        Record(perPath, order, stale, key, path, before, after);
+                        knownContent[key] = after;
                         break;
                     }
             }
         }
 
         var entries = new List<DiffEntry>(order.Count);
-        foreach (var path in order)
+        foreach (var key in order)
         {
-            var (firstOld, lastNew) = perPath[path];
+            if (stale.Contains(key)) { continue; }
+
+            var (path, firstOld, lastNew) = perPath[key];
             var status = ClassifyStatus(firstOld, lastNew);
             entries.Add(new DiffEntry(
                 Path: path,
@@ -88,33 +102,54 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
         return new DiffSnapshot(runId, entries, Truncated: false);
     }
 
+    // A successful write (edit_file's whole-file content or a verified replay)
+    // re-establishes the after-image, so it clears the stale mark.
     private static void Record(
-        Dictionary<string, (string FirstOld, string LastNew)> perPath,
+        Dictionary<string, (string Path, string FirstOld, string LastNew)> perPath,
         List<string> order,
+        HashSet<string> stale,
+        string key,
         string path,
         string before,
         string after)
     {
-        if (perPath.TryGetValue(path, out var existing))
+        stale.Remove(key);
+        if (perPath.TryGetValue(key, out var existing))
         {
-            perPath[path] = (existing.FirstOld, after);
+            perPath[key] = (existing.Path, existing.FirstOld, after);
         }
         else
         {
-            perPath[path] = (before, after);
-            order.Add(path);
+            perPath[key] = (path, before, after);
+            order.Add(key);
         }
     }
 
-    private static void SetKnown(Dictionary<string, string> knownContent, string path, string? content)
+    // Only lexical aliases are folded; ".." never reaches here because the
+    // dispatcher rejects traversal before a handler runs.
+    private static string NormalizePathKey(string path)
+    {
+        var segments = path.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var kept = new List<string>(segments.Length);
+        foreach (var segment in segments)
+        {
+            if (!string.Equals(segment, ".", StringComparison.Ordinal))
+            {
+                kept.Add(segment);
+            }
+        }
+        return string.Join('/', kept);
+    }
+
+    private static void SetKnown(Dictionary<string, string> knownContent, string key, string? content)
     {
         if (content is null)
         {
-            knownContent.Remove(path);
+            knownContent.Remove(key);
         }
         else
         {
-            knownContent[path] = content;
+            knownContent[key] = content;
         }
     }
 
@@ -141,13 +176,13 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
     // confirms the result.
     private static string? WrittenEditContent(
         Dictionary<string, string> knownContent,
-        string path,
+        string key,
         string oldContent,
         string newContent,
         JsonElement output)
     {
         var formatSource = oldContent;
-        if (knownContent.TryGetValue(path, out var known)
+        if (knownContent.TryGetValue(key, out var known)
             && string.Equals(FileEditing.Canonicalize(known), FileEditing.Canonicalize(oldContent), StringComparison.Ordinal))
         {
             formatSource = known;

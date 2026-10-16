@@ -365,17 +365,133 @@ public class LedgerDiffSnapshotterTests
     }
 
     [TestMethod]
-    public void Compute_ReadAndReplacePathSpelledDifferently_AreDistinctKeys()
+    [DataRow("./src/a.cs")]
+    [DataRow("src\\a.cs")]
+    [DataRow("src//a.cs")]
+    [DataRow("src/./a.cs")]
+    public void Compute_ReadAndReplacePathSpelledDifferently_ResolveToOnePath(string readPath)
     {
         var ledger = new[]
         {
-            FullReadEntry("./src/a.cs", "a = 1;\n"),
+            FullReadEntry(readPath, "a = 1;\n"),
             ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", "a = 10;\n"),
         };
 
         var snapshot = _sut.Compute(_runId, ledger);
 
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("src/a.cs", snapshot.Entries[0].Path);
+        Assert.AreEqual("a = 1;\n", snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual("a = 10;\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_ReplaceThroughAlias_AdvancesSharedBase()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\nb = 2;\n"),
+            ReplaceEntry("src//a.cs", "b = 2;", "b = 3;", "a = 1;\nb = 3;\n"),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 4;", "a = 4;\nb = 3;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("src//a.cs", snapshot.Entries[0].Path, "DiffEntry.Path keeps the first written spelling.");
+        Assert.AreEqual("a = 1;\nb = 2;\n", snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual("a = 4;\nb = 3;\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_PathCaseVariant_FoldsOnlyOnWindows()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("SRC/A.cs", "a = 1;\n"),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", "a = 10;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(OperatingSystem.IsWindows() ? 1 : 0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
+    public void Compute_SkippedReplaceAfterRecordedEntry_DropsStaleEntry()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\n"),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 2;", "a = 2;\n"),
+            RangedReadEntry("src/a.cs", "a = 2;\n"),
+            ReplaceEntry("src/a.cs", "a = 2;", "a = 3;", "a = 3;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
         Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
+    public void Compute_StaleEntryThenFullReadAndReplace_RestoresEntryWithFinalContent()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\n"),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 2;", "a = 2;\n"),
+            RangedReadEntry("src/a.cs", "a = 2;\n"),
+            ReplaceEntry("src/a.cs", "a = 2;", "a = 3;", "a = 3;\n"),
+            FullReadEntry("src/a.cs", "a = 3;\n"),
+            ReplaceEntry("src/a.cs", "a = 3;", "a = 4;", "a = 4;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("a = 1;\n", snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual("a = 4;\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_StaleEntryThenEdit_RestoresEntryWithEditContent()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\n"),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 2;", "a = 2;\n"),
+            RangedReadEntry("src/a.cs", "a = 2;\n"),
+            ReplaceEntry("src/a.cs", "a = 2;", "a = 3;", "a = 3;\n"),
+            EditLedgerEntry("src/a.cs", "a = 3;\n", "a = 5;\n", ok: true, bytesWritten: 7),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("a = 1;\n", snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual("a = 5;\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_SkippedReplaceThroughAlias_MarksCanonicalEntryStale()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\n"),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 2;", "a = 2;\n"),
+            RangedReadEntry("src/a.cs", "a = 2;\n"),
+            ReplaceEntry("src\\a.cs", "a = 2;", "a = 3;", "a = 3;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    private ExecutionLedgerEntry RangedReadEntry(string path, string content)
+    {
+        var input = JsonSerializer.SerializeToElement(new { path, limit = 200 });
+        return BuildEntry(ActionKind.ReadFile, input, ok: true, ReadOutput(path, content, content.Length, truncated: null));
     }
 
     private ExecutionLedgerEntry FullReadEntry(string path, string content)
