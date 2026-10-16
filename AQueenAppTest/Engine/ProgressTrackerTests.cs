@@ -173,6 +173,103 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(4, tracker.MaxStreak);
         }
 
+        [TestMethod]
+        public void EditFile_SameContentTwice_IsNonAdvancing_DifferentContentAdvances()
+        {
+            var tracker = new ProgressTracker();
+            var fixedBody = ProgressTracker.DescribeWriteEffect(ActionKind.EditFile, EditInput("x + y"));
+            var otherBody = ProgressTracker.DescribeWriteEffect(ActionKind.EditFile, EditInput("x * y"));
+
+            tracker.Observe(ActionKind.EditFile, "src/Calculator.cs", ActionResultStatus.Ok, fixedBody);
+            tracker.Observe(ActionKind.EditFile, "./src/Calculator.cs", ActionResultStatus.Ok, fixedBody);
+            Assert.AreEqual(1, tracker.CurrentStreak, "Re-writing content already written this run is not a new artifact.");
+
+            tracker.Observe(ActionKind.EditFile, "src/Calculator.cs", ActionResultStatus.Ok, otherBody);
+            Assert.AreEqual(0, tracker.CurrentStreak, "New content is a new artifact.");
+        }
+
+        [TestMethod]
+        public void ReplaceInFile_EditRevertOscillation_IsNonAdvancingAfterFirstCycle()
+        {
+            var tracker = new ProgressTracker();
+            var forward = ProgressTracker.DescribeWriteEffect(ActionKind.ReplaceInFile, ReplaceInput("x - y", "x * y"));
+            var back = ProgressTracker.DescribeWriteEffect(ActionKind.ReplaceInFile, ReplaceInput("x * y", "x - y"));
+
+            for (var cycle = 0; cycle < 3; cycle++)
+            {
+                tracker.Observe(ActionKind.ReplaceInFile, "src/Calculator.cs", ActionResultStatus.Ok, forward);
+                tracker.Observe(ActionKind.ReplaceInFile, "src/Calculator.cs", ActionResultStatus.Ok, back);
+            }
+
+            Assert.AreNotEqual(forward, back, "Swapping old/new must give a different fingerprint.");
+            Assert.AreEqual(4, tracker.CurrentStreak, "Only the first forward and back writes are new.");
+        }
+
+        [TestMethod]
+        public void SameWriteToDifferentPath_Advances()
+        {
+            var tracker = new ProgressTracker();
+            var body = ProgressTracker.DescribeWriteEffect(ActionKind.EditFile, EditInput("x + y"));
+
+            tracker.Observe(ActionKind.EditFile, "src/A.cs", ActionResultStatus.Ok, body);
+            tracker.Observe(ActionKind.EditFile, "src/B.cs", ActionResultStatus.Ok, body);
+
+            Assert.AreEqual(0, tracker.MaxStreak);
+        }
+
+        [TestMethod]
+        public void ObserveNonAdvancing_GrowsTheStreak_AndAWriteResetsIt()
+        {
+            var tracker = new ProgressTracker();
+
+            tracker.ObserveNonAdvancing();
+            tracker.ObserveNonAdvancing();
+            tracker.Observe(ActionKind.EditFile, "src/A.cs", ActionResultStatus.Ok, "content");
+
+            Assert.AreEqual(0, tracker.CurrentStreak);
+            Assert.AreEqual(2, tracker.MaxStreak);
+        }
+
+        [TestMethod]
+        public void MeasuredMaxStreak_IsNullOnlyWhenMarkedUnmeasured()
+        {
+            var measured = new ProgressTracker();
+            var unmeasured = new ProgressTracker();
+            unmeasured.MarkUnmeasured();
+
+            Assert.AreEqual(0, measured.MeasuredMaxStreak);
+            Assert.IsNull(unmeasured.MeasuredMaxStreak);
+        }
+
+        [TestMethod]
+        public void EffectFingerprint_DispatchesByKind()
+        {
+            var output = RunTestsOutput(1, "Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5");
+
+            Assert.AreEqual("exit=1;failed=1;passed=4;skipped=0;total=5",
+                ProgressTracker.EffectFingerprint(ActionKind.RunTests, JsonDocument.Parse("{}").RootElement, output));
+            Assert.AreEqual(
+                ProgressTracker.DescribeWriteEffect(ActionKind.EditFile, EditInput("x + y")),
+                ProgressTracker.EffectFingerprint(ActionKind.EditFile, EditInput("x + y"), JsonDocument.Parse("{}").RootElement));
+            Assert.IsNull(ProgressTracker.EffectFingerprint(ActionKind.ReadFile, EditInput("x + y"), output));
+        }
+
+        private static JsonElement EditInput(string newContent)
+            => JsonSerializer.SerializeToElement(new JsonObject
+            {
+                ["path"] = "src/Calculator.cs",
+                ["oldContent"] = "x - y",
+                ["newContent"] = newContent,
+            });
+
+        private static JsonElement ReplaceInput(string oldString, string newString)
+            => JsonSerializer.SerializeToElement(new JsonObject
+            {
+                ["path"] = "src/Calculator.cs",
+                ["oldString"] = oldString,
+                ["newString"] = newString,
+            });
+
         private static JsonElement RunTestsOutput(int exitCode, string stdout)
             => JsonSerializer.SerializeToElement(new JsonObject
             {

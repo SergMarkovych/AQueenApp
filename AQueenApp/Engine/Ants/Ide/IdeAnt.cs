@@ -480,7 +480,7 @@ public sealed class IdeAnt : IExecutionAnt
     {
         var progress = new ProgressTracker();
         var result = await RunStepsAsync(contract, recall, progress, ct).ConfigureAwait(false);
-        return result with { MaxNonAdvancingStreak = progress.MaxStreak };
+        return result with { MaxNonAdvancingStreak = progress.MeasuredMaxStreak };
     }
 
     private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, ProgressTracker progress, CancellationToken ct)
@@ -544,6 +544,7 @@ public sealed class IdeAnt : IExecutionAnt
         {
             await _compensator.RollbackAsync(contract.RunId, workingDir, CancellationToken.None).ConfigureAwait(false);
             await _runStore.MarkCompensationCompleteAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
+            progress.MarkUnmeasured();
             var recoveredStop = Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, 0, lastTestExitCode, testBaseline);
             return recoveredStop with { CompensationApplied = true };
         }
@@ -653,6 +654,8 @@ public sealed class IdeAnt : IExecutionAnt
                     return Success(ledger, criteria, usage, runStart, step - 1);
                 }
 
+                progress.ObserveNonAdvancing();
+
                 if (consecutiveNoToolUseNudges < MaxConsecutiveNoToolUseNudges)
                 {
                     consecutiveNoToolUseNudges++;
@@ -689,6 +692,7 @@ public sealed class IdeAnt : IExecutionAnt
                     response.Usage, stepStart);
                 ledger.Add(invalidEntry);
                 await _runStore.AppendLedgerEntryAsync(invalidEntry, ct).ConfigureAwait(false);
+                progress.ObserveNonAdvancing();
 
                 if (consecutiveInvalidToolNudges < MaxConsecutiveInvalidToolNudges)
                 {
@@ -1019,6 +1023,15 @@ public sealed class IdeAnt : IExecutionAnt
                 return Success(ledger, allCriteria, usage, runStart, step);
             }
 
+            // Shadow mode: fed only from the journaled action and result, so a resume
+            // rebuilds the same streak; never consulted for a stop. Placed before the
+            // stall checks so the step that trips Stuck is counted too.
+            progress.Observe(
+                action.Kind,
+                ExtractFilePath(action.Input),
+                actionResult.Status,
+                ProgressTracker.EffectFingerprint(action.Kind, action.Input, actionResult.Output));
+
             // AB#532 stall detector: track the per-step action signature (kind +
             // canonical input). The same signature repeating across K consecutive
             // steps means the run is looping uselessly — safe-pause as Stuck. A
@@ -1056,14 +1069,6 @@ public sealed class IdeAnt : IExecutionAnt
                     return Stop(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
                 }
             }
-
-            // Shadow mode: fed only from the journaled action and result, so a resume
-            // rebuilds the same streak; never consulted for a stop.
-            progress.Observe(
-                action.Kind,
-                ExtractFilePath(action.Input),
-                actionResult.Status,
-                action.Kind == ActionKind.RunTests ? ProgressTracker.DescribeTestOutcome(actionResult.Output) : null);
 
             // Next observation for the following step.
             observation = BuildObservation(
