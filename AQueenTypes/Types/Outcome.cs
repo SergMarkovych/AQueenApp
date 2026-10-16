@@ -26,4 +26,8 @@ public sealed record Outcome(
     bool Escalated = false,
     // AB#570: durable audit of the escalation delegation (cost/turns/diff). Non-null
     // whenever escalation was attempted; null for a normal pure-spine run.
-    EscalationInfo? Escalation = null);
+    EscalationInfo? Escalation = null,
+    // Longest run of consecutive non-advancing steps (spec 08 §2), measured but never
+    // enforced. Null (omitted from JSON) for runs that did not track it, including every
+    // outcome.json written before the field existed.
+    int? MaxNonAdvancingStreak = null);

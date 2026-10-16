@@ -473,7 +473,17 @@ public sealed class IdeAnt : IExecutionAnt
             + "Edit only source files needed to make the failing test pass. Do not modify the tests. "
             + "When you are done, run the test command and confirm it passes.";
 
+    // Every exit of the step loop (each Stop and Success) returns through here, so the
+    // shadow-mode progress measurement lands on all of them without threading the
+    // tracker into each result builder.
     private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, RecallContext? recall, CancellationToken ct)
+    {
+        var progress = new ProgressTracker();
+        var result = await RunStepsAsync(contract, recall, progress, ct).ConfigureAwait(false);
+        return result with { MaxNonAdvancingStreak = progress.MaxStreak };
+    }
+
+    private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, ProgressTracker progress, CancellationToken ct)
     {
         var workingDir = contract.Environment.WorkingDir;
         var runStart = _clock.GetUtcNow();
@@ -1047,6 +1057,14 @@ public sealed class IdeAnt : IExecutionAnt
                 }
             }
 
+            // Shadow mode: fed only from the journaled action and result, so a resume
+            // rebuilds the same streak; never consulted for a stop.
+            progress.Observe(
+                action.Kind,
+                ExtractFilePath(action.Input),
+                actionResult.Status,
+                action.Kind == ActionKind.RunTests ? ProgressTracker.DescribeTestOutcome(actionResult.Output) : null);
+
             // Next observation for the following step.
             observation = BuildObservation(
                 lastTestExitCode,
@@ -1328,8 +1346,8 @@ public sealed class IdeAnt : IExecutionAnt
         return new CompensationEntry(runId, step, relativePath, Convert.ToBase64String(priorBytes), true, recordedAt);
     }
 
-    // The mutating handlers (edit_file, replace_in_file) both carry the target
-    // file under the "path" property. Returns null when absent/malformed.
+    // Every path-targeting action (edit_file, replace_in_file, read_file, list_files)
+    // carries its target under the "path" property. Returns null when absent/malformed.
     private static string? ExtractFilePath(JsonElement input)
     {
         if (input.ValueKind == JsonValueKind.Object

@@ -304,6 +304,57 @@ namespace AQueen.Tests.Engine
                 "Gate-1 spend must count against CostBudget — its cost alone tips this tiny budget over.");
         }
 
+        [TestMethod]
+        public async Task NonAdvancingRereads_ThenFix_StillSucceeds_AndRecordsStreak()
+        {
+            // Shadow-mode proof: five consecutive non-advancing steps exceed the
+            // contract's noProgressLimit, yet the run is not stopped — it converges on
+            // the step-8 fix exactly as it did before the tracker existed.
+            var runStore = new RunStore(_runsRoot);
+            var contract = ConvergingContract(_workingDir, Ulid.New());
+            var gateway = new RereadThenFixGateway();
+            var ant = BuildAnt(gateway, runStore);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(contract.ProgressGuard!.NoProgressLimit < 5,
+                "The scenario must exceed the contract limit to prove the limit is not enforced.");
+            Assert.AreEqual(OutcomeResult.Success, result.Result);
+            Assert.IsNull(result.FailureHandling);
+            Assert.AreEqual(8, result.TotalSteps);
+            Assert.AreEqual(5, result.MaxNonAdvancingStreak);
+        }
+
+        [TestMethod]
+        public async Task NonAdvancingStreak_Resumed_MatchesUninterruptedRun()
+        {
+            // Pass 1 is killed at step 6's model call, mid-streak (3 non-advancing steps
+            // so far). Pass 2 replays steps 1-5 from the journal; the tracker must be
+            // rebuilt from the replayed results so the final streak equals a fresh run's.
+            var runId = Ulid.New();
+            var contract = ConvergingContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            var pass1 = new RereadThenFixGateway(killOnStep: 6);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => BuildAnt(pass1, runStore).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            var pass2 = new RereadThenFixGateway();
+            var resumed = await BuildAnt(pass2, runStore).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            await File.WriteAllTextAsync(_sourcePath, OriginalSource).ConfigureAwait(false);
+            var freshContract = ConvergingContract(_workingDir, Ulid.New());
+            var freshStore = new RunStore(Path.Combine(_runsRoot, "fresh"));
+            var fresh = await BuildAnt(new RereadThenFixGateway(), freshStore)
+                .RunAsync(freshContract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(3, pass2.LiveMainCallCount, "Steps 1-5 replay; only steps 6-8 are live.");
+            Assert.AreEqual(OutcomeResult.Success, resumed.Result);
+            Assert.AreEqual(OutcomeResult.Success, fresh.Result);
+            Assert.AreEqual(5, fresh.MaxNonAdvancingStreak);
+            Assert.AreEqual(fresh.MaxNonAdvancingStreak, resumed.MaxNonAdvancingStreak);
+        }
+
         private IdeAnt BuildAnt(IModelGateway gateway, RunStore runStore)
         {
             var dispatcher = new ActionDispatcher(
@@ -398,6 +449,70 @@ namespace AQueen.Tests.Engine
         }
 
         private static string ExitZeroCommand => "dotnet --version";
+
+        // Converges only once src/Calculator.cs carries the fix: the probe is both the
+        // test command and the sole success criterion.
+        private static ExecutionContract ConvergingContract(string workingDir, Ulid runId)
+        {
+            var baseContract = new AQueen.App.Engine.Deliberation.Planner().Plan(
+                "make the failing test pass", workingDir, runId);
+            return baseContract with
+            {
+                Environment = baseContract.Environment with { TestCommand = FixedMarkerProbe },
+                SuccessCriteria =
+                [
+                    new SuccessCriterion("tests-pass", "probe exits 0", new ExitCodeCheck(FixedMarkerProbe, 0)),
+                ],
+                FailureConditions = [],
+                MaxSteps = 12,
+            };
+        }
+
+        private static string FixedMarkerProbe =>
+            OperatingSystem.IsWindows()
+                ? "cmd /c findstr /c:\"x + y\" src\\Calculator.cs"
+                : "grep -q \"x + y\" src/Calculator.cs";
+
+        // list src, read the source (both new), then five re-lists/re-reads that
+        // alternate so the identical-action tripwire never fires, then the fix.
+        private sealed class RereadThenFixGateway : IModelGateway
+        {
+            private readonly int? _killOnStep;
+
+            public RereadThenFixGateway(int? killOnStep = null) => _killOnStep = killOnStep;
+
+            public int LiveMainCallCount { get; private set; }
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                if (IsGate1(request))
+                {
+                    return Task.FromResult(ToolUseResponse(
+                        "call-gate",
+                        "gate_verdict",
+                        new JsonObject { ["verdict"] = "proceed", ["reason"] = "fine" }));
+                }
+
+                if (_killOnStep is { } kill && request.StepNumber == kill)
+                {
+                    throw new InvalidOperationException("simulated process kill mid-run");
+                }
+
+                LiveMainCallCount++;
+                return Task.FromResult(request.StepNumber switch
+                {
+                    8 => ToolUseResponse("call-replace", "replace_in_file", new JsonObject
+                    {
+                        ["path"] = "src/Calculator.cs",
+                        ["oldString"] = "x - y",
+                        ["newString"] = "x + y",
+                    }),
+                    2 or 4 or 6 => ToolUseResponse("call-read", "read_file", new JsonObject { ["path"] = "src/Calculator.cs" }),
+                    _ => ToolUseResponse("call-list", "list_files", new JsonObject { ["path"] = "src" }),
+                });
+            }
+        }
 
         private const string OriginalSource =
             "namespace SampleProject;\n\npublic static class Calculator\n{\n    public static int Add(int x, int y) => x - y;\n}\n";

@@ -26,4 +26,7 @@ public sealed record AntRunResult(
     // AB#529: true when saga compensation rolled the working dir back to its
     // before-images because a failure condition triggered. Default false keeps
     // every non-compensating result byte-identical.
-    bool CompensationApplied = false);
+    bool CompensationApplied = false,
+    // Longest run of consecutive non-advancing steps (ProgressTracker), recorded in
+    // shadow mode. Null for ants that do not track progress.
+    int? MaxNonAdvancingStreak = null);
