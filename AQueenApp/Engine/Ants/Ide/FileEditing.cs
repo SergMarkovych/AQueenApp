@@ -193,4 +193,52 @@ internal static class FileEditing
         LineEndingConvention.Cr => "\r",
         _ => "\n",
     };
+
+    // The content a handler writes: `content` re-shaped to `original`'s single
+    // line-ending convention and trailing-newline presence.
+    internal static string ReapplyFormatting(string original, string content)
+    {
+        var convention = DetectLineEndingConvention(original);
+        var body = ApplyLineEndingConvention(StripTrailingNewlines(content), convention);
+        return HasTrailingNewline(original) ? body + LineEnding(convention) : body;
+    }
+
+    internal readonly record struct ReplaceOutcome(int MatchCount, string? Content);
+
+    // replace_in_file's find/replace, pure so the diff snapshotter can replay a
+    // ledger's replaces with the handler's exact semantics. Matches in LF-space;
+    // Content is the file as written (original formatting re-applied) and is only
+    // set when MatchCount is exactly 1.
+    internal static ReplaceOutcome ReplaceExactlyOnce(string current, string oldString, string newString)
+    {
+        var currentLf = NormalizeLineEndings(current);
+        var oldLf = NormalizeLineEndings(oldString);
+        var newLf = NormalizeLineEndings(newString);
+
+        var count = CountOccurrences(currentLf, oldLf);
+        if (count != 1)
+        {
+            return new ReplaceOutcome(count, null);
+        }
+
+        var index = currentLf.IndexOf(oldLf, StringComparison.Ordinal);
+        var replacedLf = string.Concat(currentLf.AsSpan(0, index), newLf, currentLf.AsSpan(index + oldLf.Length));
+        return new ReplaceOutcome(1, ReapplyFormatting(current, replacedLf));
+    }
+
+    private static int CountOccurrences(string haystack, string needle)
+    {
+        if (needle.Length == 0) { return 0; }
+
+        var count = 0;
+        var from = 0;
+        while (true)
+        {
+            var i = haystack.IndexOf(needle, from, StringComparison.Ordinal);
+            if (i < 0) { break; }
+            count++;
+            from = i + needle.Length;
+        }
+        return count;
+    }
 }

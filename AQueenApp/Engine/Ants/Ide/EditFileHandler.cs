@@ -74,10 +74,7 @@ public sealed class EditFileHandler : IActionHandler
 
         // Preserve the file's original line-ending convention and trailing-newline
         // presence on write.
-        var convention = FileEditing.DetectLineEndingConvention(current);
-        var hadTrailingNewline = FileEditing.HasTrailingNewline(current);
-        var body = FileEditing.ApplyLineEndingConvention(FileEditing.StripTrailingNewlines(newContent), convention);
-        var contentToWrite = hadTrailingNewline ? body + FileEditing.LineEnding(convention) : body;
+        var contentToWrite = FileEditing.ReapplyFormatting(current, newContent);
 
         var dir = Path.GetDirectoryName(fullPath)!;
         var tmp = Path.Combine(dir, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");

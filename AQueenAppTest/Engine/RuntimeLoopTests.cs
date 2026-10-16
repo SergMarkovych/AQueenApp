@@ -148,6 +148,67 @@ namespace AQueen.Tests.Engine
                 $"Expected >= 3 gateway calls (>=2 loop steps + 1 critic); got {fakeGateway.CallCount}.");
         }
 
+        // A run that mutates only via replace_in_file must still produce a diff, so the
+        // Critic sees the change and semantic grading is reached.
+        [TestMethod]
+        public async Task Queen_RunAsync_ReplaceInFileOnlyRun_ReachesCriticDiffAndSemanticGrade()
+        {
+            ModelRequest criticRequest = null;
+            var graderCalls = 0;
+            var fakeGateway = new FakeModelGateway(req =>
+            {
+                if (string.Equals(req.CallerActorId, "critic", StringComparison.Ordinal))
+                {
+                    criticRequest = req;
+                }
+                if (string.Equals(req.CallerActorId, "semantic-grader", StringComparison.Ordinal))
+                {
+                    graderCalls++;
+                    var gradeInput = new JsonObject { ["grade"] = "pass", ["notes"] = "Operator fixed in src/Calculator.cs." };
+                    return ToolUseResponse("call-grade", "submit_grade", gradeInput, "Grading the diff.");
+                }
+                return RespondWithReplace(req);
+            });
+            var runStore = new RunStore(_runsRoot);
+            var ant = new IdeAnt(
+                fakeGateway,
+                new ActionDispatcher(
+                [
+                    new ListFilesHandler(),
+                    new ReadFileHandler(),
+                    new EditFileHandler(),
+                    new ReplaceInFileHandler(),
+                    new RunTestsHandler(),
+                ]),
+                runStore);
+            var recall = new MemoryRecall(
+                new MemoryStore(Path.Combine(_runsRoot, "memory")),
+                Options.Create(new RecallOptions()));
+            var queen = BuildQueen(fakeGateway, runStore, recall, ant);
+
+            var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
+            var outcome = await queen
+                .RunAsync(Ulid.New(), goal, _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result,
+                $"Expected Success; got {outcome.Result}. Critic notes: {outcome.CriticNotes}");
+            var patched = await File.ReadAllTextAsync(_calculatorPath).ConfigureAwait(false);
+
+            var diffJson = await File.ReadAllTextAsync(
+                Path.Combine(runStore.RunDirectory(outcome.RunId), "diff.json")).ConfigureAwait(false);
+            var diff = JsonSerializer.Deserialize<DiffSnapshot>(diffJson, AQueen.Types.Serialization.AQueenJson.Options);
+            Assert.AreEqual(1, diff.Entries.Count);
+            Assert.AreEqual("src/Calculator.cs", diff.Entries[0].Path);
+            Assert.AreEqual(_originalCalculator, diff.Entries[0].BeforeContent);
+            Assert.AreEqual(patched, diff.Entries[0].AfterContent);
+
+            var criticPrompt = ((TextBlock)criticRequest.Messages[0].Content[0]).Text;
+            StringAssert.Contains(criticPrompt, "File changes (1 file(s)):");
+            Assert.AreEqual(1, graderCalls);
+            Assert.AreEqual(SemanticGrade.Pass, outcome.SemanticGrade);
+        }
+
         // AB#771: recall ARMED but the memory layer unreadable. The run must still
         // complete, but it must NOT read as a clean governed run — the operator asked
         // for memory governance and got none, so the Critic floor lifts and the review
@@ -451,6 +512,41 @@ namespace AQueen.Tests.Engine
             }
 
             // Tests should be green now — stop with no tool call.
+            return TextResponse("Tests pass. Done.");
+        }
+
+        // Same script as Respond, but the fix lands through replace_in_file instead of
+        // edit_file.
+        private static ModelResponse RespondWithReplace(ModelRequest request)
+        {
+            if (string.Equals(request.CallerActorId, "critic", StringComparison.Ordinal))
+            {
+                return Respond(request);
+            }
+
+            var priorToolCalls = request.Messages
+                .Where(m => m.Role == MessageRole.Assistant)
+                .SelectMany(m => m.Content)
+                .OfType<ToolUseBlock>()
+                .Count();
+
+            if (priorToolCalls == 0)
+            {
+                var input = new JsonObject { ["path"] = "src/Calculator.cs" };
+                return ToolUseResponse("call-read", "read_file", input, "Reading Calculator.cs to find the bug.");
+            }
+
+            if (priorToolCalls == 1)
+            {
+                var input = new JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = "=> x - y;",
+                    ["newString"] = "=> x + y;",
+                };
+                return ToolUseResponse("call-replace", "replace_in_file", input, "Fixing the operator typo.");
+            }
+
             return TextResponse("Tests pass. Done.");
         }
 
