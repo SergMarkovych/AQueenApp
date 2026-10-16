@@ -85,6 +85,101 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task InterleavedRepeatedFailure_TripsStuck_OnThirdFailureOfSameSignature()
+        {
+            // failing replace_in_file(X) -> run_tests -> read_file, repeated. The
+            // signature changes every step so the consecutive streak never builds;
+            // the repeated-failure count must trip Stuck on the 3rd failure of X.
+            var runStore = new RunStore(_runsRoot);
+            var contract = StallContract(_workingDir, Ulid.New(), maxSteps: 12);
+            var gateway = new InterleavedCycleGateway(InterleavedReplace.FailingSameArgs);
+            var ant = BuildAnt(gateway, runStore);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            var failedReplaces = result.Ledger.Count(e =>
+                e.ChosenAction.Kind == ActionKind.ReplaceInFile && e.ActualResult.Status == ActionResultStatus.Error);
+
+            Assert.AreEqual(OutcomeResult.Stopped, result.Result);
+            Assert.AreEqual(StopCondition.Stuck, result.FailureHandling!.StopCondition);
+            Assert.AreEqual(7, result.TotalSteps, "Failures land on steps 1, 4, 7 — the 3rd one (step 7) trips.");
+            Assert.AreEqual(3, failedReplaces);
+            Assert.AreEqual(
+                "stall detected: action 'ReplaceInFile' failed 3 times with identical input",
+                StallReason(result));
+        }
+
+        [TestMethod]
+        public async Task InterleavedFailingReplace_DifferentArgsEachTime_DoesNotTripStuck()
+        {
+            // Same interleaving, but each failing replace carries a different
+            // oldString — distinct signatures, so no signature reaches 3 failures.
+            // run_tests and read_file repeat 3x with identical input but succeed.
+            var runStore = new RunStore(_runsRoot);
+            var contract = StallContract(_workingDir, Ulid.New(), maxSteps: 9);
+            var gateway = new InterleavedCycleGateway(InterleavedReplace.FailingDistinctArgs);
+            var ant = BuildAnt(gateway, runStore);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            var failedReplaces = result.Ledger.Count(e =>
+                e.ChosenAction.Kind == ActionKind.ReplaceInFile && e.ActualResult.Status == ActionResultStatus.Error);
+
+            Assert.AreEqual(StopCondition.MaxStepsExceeded, result.FailureHandling!.StopCondition,
+                "Distinct failing actions must never trip the repeated-failure rule.");
+            Assert.AreEqual(9, result.TotalSteps);
+            Assert.AreEqual(3, failedReplaces);
+        }
+
+        [TestMethod]
+        public async Task InterleavedSuccessfulReplace_SameArgs_DoesNotTripStuck()
+        {
+            // replace(A->B) -> replace(B->A) -> run_tests, repeated: every signature
+            // recurs 3x with identical input, but every action succeeds. Successful
+            // repeats are progress-neutral, not failures, so Stuck must not fire.
+            var runStore = new RunStore(_runsRoot);
+            var contract = StallContract(_workingDir, Ulid.New(), maxSteps: 9);
+            var gateway = new InterleavedCycleGateway(InterleavedReplace.SucceedingToggle);
+            var ant = BuildAnt(gateway, runStore);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            var okReplaces = result.Ledger.Count(e =>
+                e.ChosenAction.Kind == ActionKind.ReplaceInFile && e.ActualResult.Status == ActionResultStatus.Ok);
+
+            Assert.AreEqual(StopCondition.MaxStepsExceeded, result.FailureHandling!.StopCondition,
+                "Successful identical repeats must never trip the repeated-failure rule.");
+            Assert.AreEqual(9, result.TotalSteps);
+            Assert.AreEqual(6, okReplaces);
+        }
+
+        [TestMethod]
+        public async Task InterleavedRepeatedFailure_Resumed_TripsStuckOnFirstLiveFailure()
+        {
+            // Pass 1 records two failures of X (steps 1, 4) and is killed at step 7's
+            // model call. Pass 2 replays steps 1-6 from the journal; the failure counts
+            // must be rebuilt so the FIRST live failure (step 7) is the 3rd and trips
+            // Stuck — same outcome as the uninterrupted run.
+            var runId = Ulid.New();
+            var contract = StallContract(_workingDir, runId, maxSteps: 12);
+            var runStore = new RunStore(_runsRoot);
+
+            var pass1 = new InterleavedCycleGateway(InterleavedReplace.FailingSameArgs, killOnStep: 7);
+            var ant1 = BuildAnt(pass1, runStore);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ant1.RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            var pass2 = new InterleavedCycleGateway(InterleavedReplace.FailingSameArgs);
+            var ant2 = BuildAnt(pass2, runStore);
+            var result = await ant2.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(1, pass2.LiveMainCallCount,
+                "Steps 1-6 must replay from the journal; only step 7 is a live model call.");
+            Assert.AreEqual(StopCondition.Stuck, result.FailureHandling!.StopCondition);
+            Assert.AreEqual(7, result.TotalSteps);
+            Assert.AreEqual(
+                "stall detected: action 'ReplaceInFile' failed 3 times with identical input",
+                StallReason(result));
+        }
+
+        [TestMethod]
         public async Task Gate1Flag_RecordsVerdictOnLedger_AndInjectsCorrectiveNudge()
         {
             // Gate-1 fires at step 3 (cadence N = 3) and returns "flag". Assert the
@@ -216,9 +311,77 @@ namespace AQueen.Tests.Engine
                 new ListFilesHandler(),
                 new ReadFileHandler(),
                 new EditFileHandler(),
+                new ReplaceInFileHandler(),
                 new RunTestsHandler(),
             ]);
             return new IdeAnt(gateway, dispatcher, runStore);
+        }
+
+        private static string StallReason(AQueen.App.Engine.Ants.AntRunResult result)
+            => result.FailureHandling!.CapturedObservedState.Payload.GetProperty("lastTestOutput").GetString();
+
+        private enum InterleavedReplace
+        {
+            FailingSameArgs,
+            FailingDistinctArgs,
+            SucceedingToggle,
+        }
+
+        // A 3-step cycle. Failing modes: replace_in_file -> run_tests -> read_file.
+        // SucceedingToggle: replace(A->B) -> replace(B->A) -> run_tests, so the same-args
+        // replace succeeds every cycle. Gate-1 calls always proceed at zero cost so the
+        // cost budget never ends the longer runs before MaxSteps.
+        private sealed class InterleavedCycleGateway : IModelGateway
+        {
+            private readonly InterleavedReplace _mode;
+            private readonly int? _killOnStep;
+
+            public InterleavedCycleGateway(InterleavedReplace mode, int? killOnStep = null)
+            {
+                _mode = mode;
+                _killOnStep = killOnStep;
+            }
+
+            public int LiveMainCallCount { get; private set; }
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                if (IsGate1(request))
+                {
+                    return Task.FromResult(ToolUseResponse(
+                        "call-gate",
+                        "gate_verdict",
+                        new JsonObject { ["verdict"] = "proceed", ["reason"] = "fine" },
+                        ZeroUsage()));
+                }
+
+                if (_killOnStep is { } kill && request.StepNumber == kill)
+                {
+                    throw new InvalidOperationException("simulated process kill mid-run");
+                }
+
+                LiveMainCallCount++;
+                var step = request.StepNumber;
+                return Task.FromResult(((step - 1) % 3, _mode) switch
+                {
+                    (0, InterleavedReplace.FailingSameArgs) => Replace("missing snippet", "x + y"),
+                    (0, InterleavedReplace.FailingDistinctArgs) => Replace($"missing snippet {step}", "x + y"),
+                    (0, InterleavedReplace.SucceedingToggle) => Replace("x - y", "x + y"),
+                    (1, InterleavedReplace.SucceedingToggle) => Replace("x + y", "x - y"),
+                    (1, _) => ToolUseResponse("call-tests", "run_tests", new JsonObject()),
+                    (_, InterleavedReplace.SucceedingToggle) => ToolUseResponse("call-tests", "run_tests", new JsonObject()),
+                    _ => ToolUseResponse("call-read", "read_file", new JsonObject { ["path"] = "src/Calculator.cs" }),
+                });
+            }
+
+            private static ModelResponse Replace(string oldString, string newString)
+                => ToolUseResponse("call-replace", "replace_in_file", new JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = oldString,
+                    ["newString"] = newString,
+                });
         }
 
         private static ExecutionContract StallContract(string workingDir, Ulid runId, int maxSteps)

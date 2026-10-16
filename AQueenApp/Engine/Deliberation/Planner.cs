@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AQueen.App.Engine.Runtime;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
@@ -181,13 +182,6 @@ public sealed class Planner
                     new FileUnchangedCheck("tests/**")),
             ];
 
-        ForbiddenAction[] forbiddenActions = isAmbiguousGoal
-            ? []
-            :
-            [
-                new ForbiddenAction("edit_file forbidden under tests/**", ForbiddenEditTestsPattern()),
-            ];
-
         // For ambiguous-goal contracts, the agent may edit tests/ in
         // addition to src/, so the edit_file bound widens to **/*.
         ActionDescriptor[] allowedActions =
@@ -212,6 +206,10 @@ public sealed class Planner
             // sees it as an available tool and it passes the allowed-action gate.
             new ActionDescriptor(ActionKind.AskOwner, AskOwnerSchema(), [], ToolClassFor(ActionKind.AskOwner)),
         ];
+
+        ForbiddenAction[] forbiddenActions = isAmbiguousGoal
+            ? []
+            : [.. allowedActions.Where(IsPathTargetingWriteTool).Select(a => ForbiddenUnderTests(a.Kind))];
 
         return new ExecutionContract(
             ContractId: Ulid.New(),
@@ -269,6 +267,21 @@ public sealed class Planner
         ActionKind.ReadFile or ActionKind.ListFiles or ActionKind.RunTests => ToolClass.Read,
         _ => ToolClass.Write,
     };
+
+    // ask_owner falls into ToolClass.Write by default but carries no path, so a
+    // path-glob forbidden rule for it could never match and would only add noise
+    // to the model-facing contract.
+    private static bool IsPathTargetingWriteTool(ActionDescriptor descriptor)
+        => descriptor.ToolClass == ToolClass.Write
+            && descriptor.Bounded.Any(b => b is PathGlobBound);
+
+    private static ForbiddenAction ForbiddenUnderTests(ActionKind kind)
+    {
+        var wireName = ActionDispatcher.ActionKindWireName(kind);
+        return new ForbiddenAction(
+            $"{wireName} forbidden under tests/**",
+            Parse($$"""{"kind":"{{wireName}}","pathGlob":"tests/**"}"""));
+    }
 
     // ADR-0010 phase 3: fixtures opt into the ambiguous-goal contract shape
     // by dropping an aqueen-fixture.json marker into the fixture root.
@@ -389,9 +402,6 @@ public sealed class Planner
 
     private static JsonElement AskOwnerSchema() => Parse(
         """{"type":"object","required":["question"],"properties":{"question":{"type":"string"}}}""");
-
-    private static JsonElement ForbiddenEditTestsPattern() => Parse(
-        """{"kind":"edit_file","pathGlob":"tests/**"}""");
 
     private static JsonElement ObservationSchema() => Parse(
         """{"type":"object","properties":{"lastTestExitCode":{"type":"integer"},"lastTestOutput":{"type":"string"},"modifiedFiles":{"type":"array","items":{"type":"string"}},"currentStep":{"type":"integer"}}}""");

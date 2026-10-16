@@ -178,7 +178,7 @@ public sealed class ActionDispatcher : IActionDispatcher
         return false;
     }
 
-    private static string ActionKindWireName(ActionKind kind) => kind switch
+    internal static string ActionKindWireName(ActionKind kind) => kind switch
     {
         ActionKind.ListFiles      => "list_files",
         ActionKind.ReadFile       => "read_file",
