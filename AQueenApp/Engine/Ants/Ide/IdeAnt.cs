@@ -55,6 +55,10 @@ public sealed class IdeAnt : IExecutionAnt
     // journaling needed.
     private const int MaxConsecutiveRepeatedActions = 3;
 
+    // Spec 08 section 2: the identical-action tripwire fires regardless of the
+    // contract's no_progress_limit, which governs non-advancing steps instead.
+    private const int MaxRepeatedFailedActions = 3;
+
     // AB#532 Gate-1 inline critic cadence: every N steps run a cheap, fast model
     // check ("on-track? last action well-formed?") yielding a forced structured
     // verdict. The model call is journaled (kind "gate1") so a resume replays the
@@ -547,9 +551,6 @@ public sealed class IdeAnt : IExecutionAnt
         // never builds a streak. Only Error results count, so legitimate re-reads
         // and re-runs never trip it. Rebuilt on resume the same way as the streak.
         var failedActionCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-        var repeatedFailureLimit = contract.ProgressGuard is { NoProgressLimit: >= 1 } progressGuard
-            ? progressGuard.NoProgressLimit
-            : MaxConsecutiveRepeatedActions;
 
         // AB#528: the timeout budget measures LIVE work time (wall time actually
         // spent executing steps across the original + any resumed passes), NOT
@@ -1036,7 +1037,7 @@ public sealed class IdeAnt : IExecutionAnt
             {
                 var failureCount = failedActionCounts.GetValueOrDefault(actionSignature) + 1;
                 failedActionCounts[actionSignature] = failureCount;
-                if (failureCount >= repeatedFailureLimit)
+                if (failureCount >= MaxRepeatedFailedActions)
                 {
                     observation = BuildObservation(
                         lastTestExitCode,

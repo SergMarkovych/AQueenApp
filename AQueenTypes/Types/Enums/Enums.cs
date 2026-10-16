@@ -164,7 +164,8 @@ public enum StopCondition
     AwaitingInputTimedOut,
 
     // AB#532: the stall detector saw the SAME action signature (kind + canonical
-    // input) repeat across K consecutive steps — the run is looping uselessly.
+    // input) repeat across K consecutive steps, or the same failing action recur
+    // K times within the run even when interleaved — the run is looping uselessly.
     // Safe-pause (maps to OutcomeResult.Stopped), not a failure. Re-planning will
     // not break a deterministic loop, so the Stop assembly marks it not a Healer
     // candidate and escalates to the queen.
