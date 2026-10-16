@@ -160,6 +160,35 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ReplaceInFile_UnderTests_RejectedByForbiddenPattern_AfterBoundLoosened()
+        {
+            // Mirrors the edit_file case: with the bound loosened to "**" (as fixture
+            // runs do via ComputeEditableGlob), only the forbidden gate stands between
+            // replace_in_file and tests/**.
+            var baseContract = ContractFactory.IdeContract(_workingDir);
+            var loosened = baseContract with
+            {
+                AllowedActions =
+                [
+                    .. baseContract.AllowedActions.Select(a => a.Kind == ActionKind.ReplaceInFile
+                        ? a with { Bounded = [new PathGlobBound("**")] }
+                        : a),
+                ],
+            };
+
+            var action = new AgentAction(ActionKind.ReplaceInFile,
+                Json("""{"path":"tests/y.txt","oldString":"should not be touched","newString":"hi"}"""));
+
+            var ex = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => _sut.DispatchAsync(action, loosened, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual("forbidden-action", ex.Rule);
+            StringAssert.Contains(ex.Message, "replace_in_file forbidden under tests/**");
+            var untouched = await File.ReadAllTextAsync(Path.Combine(_workingDir, "tests", "y.txt")).ConfigureAwait(false);
+            Assert.AreEqual("should not be touched", untouched);
+        }
+
+        [TestMethod]
         public async Task EditFile_UnderTests_RejectedByBoundBeforeForbidden_PerSpecOrder()
         {
             // With the standard contract (edit_file bounded to src/**), an edit

@@ -55,6 +55,10 @@ public sealed class IdeAnt : IExecutionAnt
     // journaling needed.
     private const int MaxConsecutiveRepeatedActions = 3;
 
+    // Spec 08 section 2: the identical-action tripwire fires regardless of the
+    // contract's no_progress_limit, which governs non-advancing steps instead.
+    private const int MaxRepeatedFailedActions = 3;
+
     // AB#532 Gate-1 inline critic cadence: every N steps run a cheap, fast model
     // check ("on-track? last action well-formed?") yielding a forced structured
     // verdict. The model call is journaled (kind "gate1") so a resume replays the
@@ -542,6 +546,12 @@ public sealed class IdeAnt : IExecutionAnt
         string? lastActionSignature = null;
         var consecutiveRepeatedActions = 0;
 
+        // Non-consecutive companion to the streak above: a failing action
+        // interleaved with other steps (fail X -> run_tests -> read -> fail X ...)
+        // never builds a streak. Only Error results count, so legitimate re-reads
+        // and re-runs never trip it. Rebuilt on resume the same way as the streak.
+        var failedActionCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+
         // AB#528: the timeout budget measures LIVE work time (wall time actually
         // spent executing steps across the original + any resumed passes), NOT
         // wall-clock since createdAt. A run killed and resumed minutes later must
@@ -1021,6 +1031,20 @@ public sealed class IdeAnt : IExecutionAnt
                     $"stall detected: action '{action.Kind}' repeated {consecutiveRepeatedActions} consecutive steps",
                     currentStep: step);
                 return Stop(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+            }
+
+            if (actionResult.Status == ActionResultStatus.Error)
+            {
+                var failureCount = failedActionCounts.GetValueOrDefault(actionSignature) + 1;
+                failedActionCounts[actionSignature] = failureCount;
+                if (failureCount >= MaxRepeatedFailedActions)
+                {
+                    observation = BuildObservation(
+                        lastTestExitCode,
+                        $"stall detected: action '{action.Kind}' failed {failureCount} times with identical input",
+                        currentStep: step);
+                    return Stop(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                }
             }
 
             // Next observation for the following step.
