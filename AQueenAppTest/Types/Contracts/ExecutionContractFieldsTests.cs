@@ -81,6 +81,31 @@ public class ExecutionContractFieldsTests
     }
 
     [TestMethod]
+    public void Validate_RiskClassBlocked_FlagsViolation()
+    {
+        var contract = MinimalContract() with { RiskClass = RiskClass.Blocked };
+
+        var violations = ContractValidator.Validate(contract);
+
+        Assert.AreEqual(1, violations.Count, string.Join("; ", violations));
+        StringAssert.Contains(violations[0], "riskClass is 'blocked'");
+        StringAssert.Contains(violations[0], "execution blocked");
+    }
+
+    [TestMethod]
+    [DataRow(RiskClass.Low)]
+    [DataRow(RiskClass.Medium)]
+    [DataRow(RiskClass.High)]
+    public void Validate_NonBlockedRiskClass_NoViolation(RiskClass riskClass)
+    {
+        var contract = MinimalContract() with { RiskClass = riskClass };
+
+        var violations = ContractValidator.Validate(contract);
+
+        Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
+    }
+
+    [TestMethod]
     public void OldContractJson_MissingNewFields_HydratesToSafeDefaults_AndValidates()
     {
         var json = JsonSerializer.Serialize(MinimalContract(), AQueenJson.Options);
