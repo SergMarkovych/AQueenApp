@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AQueen.App.Engine.Persistence;
 using AQueen.Types;
 using AQueen.Types.Enums;
@@ -139,6 +141,285 @@ public class LedgerDiffSnapshotterTests
             snapshot.Entries.Select(e => e.Path).ToArray());
     }
 
+    [TestMethod]
+    public void Compute_ReadThenReplace_ProducesOneEntryWithExactContent()
+    {
+        const string original = "int x = 1;\nint y = 2;\n";
+        const string expected = "int x = 99;\nint y = 2;\n";
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", original),
+            ReplaceEntry("src/a.cs", "int x = 1;", "int x = 99;", expected),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        var e = snapshot.Entries[0];
+        Assert.AreEqual("src/a.cs", e.Path);
+        Assert.AreEqual(DiffStatus.Modified, e.Status);
+        Assert.AreEqual(original, e.BeforeContent);
+        Assert.AreEqual(expected, e.AfterContent);
+        Assert.AreEqual(HashOf(original), e.BeforeHash);
+        Assert.AreEqual(HashOf(expected), e.AfterHash);
+    }
+
+    [TestMethod]
+    public void Compute_ReadThenTwoReplaces_CollapsesToFinalContent()
+    {
+        const string original = "a = 1;\nb = 2;\n";
+        const string afterFirst = "a = 10;\nb = 2;\n";
+        const string afterSecond = "a = 10;\nb = 20;\n";
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", original),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", afterFirst),
+            ReplaceEntry("src/a.cs", "b = 2;", "b = 20;", afterSecond),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual(original, snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual(afterSecond, snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_ReplaceWithoutPriorRead_IsSkipped()
+    {
+        var ledger = new[]
+        {
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", "a = 10;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
+    public void Compute_PartialReadWithRangeInput_IsNotABase()
+    {
+        const string content = "a = 1;\n";
+        var input = JsonSerializer.SerializeToElement(new { path = "src/a.cs", limit = 1 });
+        var ledger = new[]
+        {
+            BuildEntry(ActionKind.ReadFile, input, ok: true, ReadOutput("src/a.cs", content, content.Length, truncated: null)),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", "a = 10;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
+    [DataRow(true, 7)]
+    [DataRow(false, 99)]
+    public void Compute_TruncatedOrLengthMismatchedRead_IsNotABase(bool truncated, int bytesRead)
+    {
+        const string content = "a = 1;\n";
+        var input = JsonSerializer.SerializeToElement(new { path = "src/a.cs" });
+        var ledger = new[]
+        {
+            BuildEntry(ActionKind.ReadFile, input, ok: true, ReadOutput("src/a.cs", content, bytesRead, truncated)),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", "a = 10;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
+    public void Compute_PartialReadAfterValidBase_InvalidatesIt()
+    {
+        const string content = "a = 1;\n";
+        var rangedInput = JsonSerializer.SerializeToElement(new { path = "src/a.cs", offset = 0 });
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", content),
+            BuildEntry(ActionKind.ReadFile, rangedInput, ok: true, ReadOutput("src/a.cs", content, content.Length, truncated: null)),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", "a = 10;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
+    public void Compute_CrlfFile_ReplayReappliesCrlf()
+    {
+        const string original = "line1\r\nline2\r\nline3\r\n";
+        const string expected = "line1\r\nchanged\r\nline3\r\n";
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", original),
+            ReplaceEntry("src/a.cs", "line1\nline2", "line1\nchanged", expected),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual(original, snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual(expected, snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_EditThenReplace_CollapsesToOriginalAndFinal()
+    {
+        var ledger = new[]
+        {
+            EditLedgerEntry("src/a.cs", "v1\n", "v2\n", ok: true, bytesWritten: 3),
+            ReplaceEntry("src/a.cs", "v2", "v3", "v3\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("v1\n", snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual("v3\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_ReplaceThenEdit_CollapsesToReadBaseAndEditContent()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "v1\n"),
+            ReplaceEntry("src/a.cs", "v1", "v2", "v2\n"),
+            EditLedgerEntry("src/a.cs", "v2\n", "v3\n", ok: true, bytesWritten: 3),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("v1\n", snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual("v3\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_FailedReplace_IsNotIncluded()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\n"),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", "a = 10;\n", ok: false),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
+    public void Compute_ReplaceWithLegacyEmptyOutput_IsSkippedWithoutThrowing()
+    {
+        var replaceInput = JsonSerializer.SerializeToElement(new { path = "src/a.cs", oldString = "a = 1;", newString = "a = 10;" });
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\n"),
+            BuildEntry(ActionKind.ReplaceInFile, replaceInput, ok: true),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
+    public void Compute_ReplayDisagreesWithBytesWritten_SkipsUntilNextFullRead()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\n"),
+            // Disk had changed outside the ledger, so the handler's byte count disagrees with the replay.
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", "a = 10; // external\n"),
+            // Would replay cleanly on the stale base, but that base was invalidated above.
+            ReplaceEntry("src/a.cs", "a = 10;", "a = 11;", "a = 11;\n"),
+            FullReadEntry("src/a.cs", "a = 10; // external\n"),
+            ReplaceEntry("src/a.cs", "a = 10;", "a = 12;", "a = 12; // external\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("a = 10; // external\n", snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual("a = 12; // external\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_ReplayMatchCountNotOne_SkipsAndInvalidatesBase()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "x\nx\n"),
+            ReplaceEntry("src/a.cs", "x", "y", "y\nx\n"),
+            ReplaceEntry("src/a.cs", "x\nx", "z\nz", "z\nz\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
+    public void Compute_ReadAndReplacePathSpelledDifferently_AreDistinctKeys()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("./src/a.cs", "a = 1;\n"),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 10;", "a = 10;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    private ExecutionLedgerEntry FullReadEntry(string path, string content)
+    {
+        var input = JsonSerializer.SerializeToElement(new { path });
+        return BuildEntry(ActionKind.ReadFile, input, ok: true, ReadOutput(path, content, content.Length, truncated: null));
+    }
+
+    private static JsonElement ReadOutput(string path, string content, int bytesRead, bool? truncated)
+    {
+        var output = new JsonObject
+        {
+            ["path"] = path,
+            ["bytesRead"] = bytesRead,
+            ["content"] = content,
+        };
+        if (truncated is { } t)
+        {
+            output["truncated"] = t;
+        }
+        return JsonSerializer.SerializeToElement(output);
+    }
+
+    // bytesWritten mirrors what the handler reports for the content it actually
+    // wrote — the signal the snapshotter uses to detect a replay that diverged.
+    private ExecutionLedgerEntry ReplaceEntry(string path, string oldString, string newString, string writtenContent, bool ok = true)
+    {
+        var input = JsonSerializer.SerializeToElement(new { path, oldString, newString });
+        var output = JsonSerializer.SerializeToElement(new
+        {
+            path,
+            occurrencesReplaced = 1,
+            bytesWritten = Encoding.UTF8.GetByteCount(writtenContent),
+        });
+        return BuildEntry(ActionKind.ReplaceInFile, input, ok, output);
+    }
+
+    private ExecutionLedgerEntry EditLedgerEntry(string path, string oldContent, string newContent, bool ok, int bytesWritten)
+    {
+        var input = JsonSerializer.SerializeToElement(new { path, oldContent, newContent });
+        var output = JsonSerializer.SerializeToElement(new { path, bytesWritten, patchApplied = true });
+        return BuildEntry(ActionKind.EditFile, input, ok, output);
+    }
+
     private ExecutionLedgerEntry EditLedgerEntry(string path, string oldContent, string newContent, bool ok = true)
     {
         var input = JsonDocument.Parse(JsonSerializer.Serialize(new
@@ -162,7 +443,7 @@ public class LedgerDiffSnapshotterTests
         return BuildEntry(ActionKind.ListFiles, input, ok: true);
     }
 
-    private ExecutionLedgerEntry BuildEntry(ActionKind kind, JsonElement input, bool ok)
+    private ExecutionLedgerEntry BuildEntry(ActionKind kind, JsonElement input, bool ok, JsonElement? output = null)
     {
         var empty = JsonDocument.Parse("{}").RootElement;
         var now = DateTimeOffset.UtcNow;
@@ -178,7 +459,7 @@ public class LedgerDiffSnapshotterTests
             ChosenAction: new AgentAction(kind, input),
             RejectedActions: [],
             ExpectedResult: new Expectation("none", empty),
-            ActualResult: new ActionResult(ok ? ActionResultStatus.Ok : ActionResultStatus.Error, empty, null, 0),
+            ActualResult: new ActionResult(ok ? ActionResultStatus.Ok : ActionResultStatus.Error, output ?? empty, null, 0),
             VerificationResult: new Verification(VerificationStatus.Partial, "none", []),
             Confidence: 1.0m,
             Usage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0.000000")),

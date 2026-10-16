@@ -63,12 +63,8 @@ public sealed class ReplaceInFileHandler : IActionHandler
                 Error: "replace is a no-op: oldString equals newString.");
         }
 
-        // Match in LF-space so the model's line-ending drift never causes a false miss.
-        var currentLf = FileEditing.NormalizeLineEndings(current);
-        var oldLf = FileEditing.NormalizeLineEndings(oldString);
-        var newLf = FileEditing.NormalizeLineEndings(newString);
-
-        var count = CountOccurrences(currentLf, oldLf);
+        var replace = FileEditing.ReplaceExactlyOnce(current, oldString, newString);
+        var count = replace.MatchCount;
         if (count == 0)
         {
             return new HandlerResult(
@@ -84,17 +80,7 @@ public sealed class ReplaceInFileHandler : IActionHandler
                 Error: $"oldString matches {count} times — include more surrounding context so it is unique.");
         }
 
-        var index = currentLf.IndexOf(oldLf, StringComparison.Ordinal);
-        var replacedLf = string.Concat(currentLf.AsSpan(0, index), newLf, currentLf.AsSpan(index + oldLf.Length));
-
-        // Re-apply the file's original line-ending convention and trailing-newline
-        // presence on write.
-        var convention = FileEditing.DetectLineEndingConvention(current);
-        var hadTrailingNewline = FileEditing.HasTrailingNewline(current);
-        var body = FileEditing.ApplyLineEndingConvention(FileEditing.StripTrailingNewlines(replacedLf), convention);
-        var contentToWrite = hadTrailingNewline ? body + FileEditing.LineEnding(convention) : body;
-
-        var bytes = Encoding.UTF8.GetBytes(contentToWrite);
+        var bytes = Encoding.UTF8.GetBytes(replace.Content);
 
         // No-op-by-result guard: oldString != newString can still produce a file
         // byte-identical to disk (e.g. the replacement re-emits the same bytes after
@@ -124,21 +110,5 @@ public sealed class ReplaceInFileHandler : IActionHandler
             Ok: true,
             Output: JsonSerializer.SerializeToElement(output),
             Error: null);
-    }
-
-    private static int CountOccurrences(string haystack, string needle)
-    {
-        if (needle.Length == 0) { return 0; }
-
-        var count = 0;
-        var from = 0;
-        while (true)
-        {
-            var i = haystack.IndexOf(needle, from, StringComparison.Ordinal);
-            if (i < 0) { break; }
-            count++;
-            from = i + needle.Length;
-        }
-        return count;
     }
 }

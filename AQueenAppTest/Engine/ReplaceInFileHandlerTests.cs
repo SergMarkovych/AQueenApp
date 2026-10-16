@@ -250,5 +250,26 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(res.Error, "no-op");
             Assert.AreEqual("a\nb\n", await File.ReadAllTextAsync(file)); // untouched
         }
+
+        // The diff snapshotter replays replace_in_file through FileEditing.ReplaceExactlyOnce,
+        // so the pure function must reproduce exactly what the handler wrote and reported.
+        [TestMethod]
+        public async Task ReplaceExactlyOnce_MatchesHandlerWrittenContentAndBytes()
+        {
+            const string original = "first\r\nsecond\r\nthird\r\n";
+            var file = Path.Combine(_root, "src", "parity.cs");
+            await File.WriteAllTextAsync(file, original);
+
+            var replayed = FileEditing.ReplaceExactlyOnce(original, "first\nsecond", "first\nchanged");
+            var res = await Replace("src/parity.cs", "first\nsecond", "first\nchanged");
+
+            Assert.IsTrue(res.Ok, res.Error);
+            Assert.AreEqual(1, replayed.MatchCount);
+            Assert.AreEqual("first\r\nchanged\r\nthird\r\n", replayed.Content);
+            Assert.AreEqual(replayed.Content, await File.ReadAllTextAsync(file));
+            Assert.AreEqual(
+                System.Text.Encoding.UTF8.GetByteCount(replayed.Content),
+                res.Output.GetProperty("bytesWritten").GetInt32());
+        }
     }
 }
