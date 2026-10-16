@@ -1,3 +1,5 @@
+using AQueen.Types.Enums;
+
 namespace AQueen.Types.Contracts;
 
 // Load-time invariants on ExecutionContract that go beyond what the JSON
@@ -76,6 +78,11 @@ public static class ContractValidator
         if (contract.ProgressGuard is { } guard && guard.NoProgressLimit < 1)
         {
             violations.Add($"progressGuard.noProgressLimit must be >= 1 (was {guard.NoProgressLimit})");
+        }
+
+        if (contract.RiskClass == RiskClass.Blocked)
+        {
+            violations.Add("riskClass is 'blocked' — a blocked-risk contract must not execute, execution blocked");
         }
 
         if (string.IsNullOrWhiteSpace(contract.SchemaVersion))

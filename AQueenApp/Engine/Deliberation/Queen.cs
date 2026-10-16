@@ -264,7 +264,8 @@ public sealed class Queen
             SemanticGrade: semanticGrade,
             SemanticGradeNotes: semanticGradeNotes,
             Escalated: antResult.Escalated,
-            Escalation: antResult.Escalation);
+            Escalation: antResult.Escalation,
+            MaxNonAdvancingStreak: antResult.MaxNonAdvancingStreak);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 

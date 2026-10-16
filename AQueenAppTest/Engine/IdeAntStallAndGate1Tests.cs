@@ -304,6 +304,131 @@ namespace AQueen.Tests.Engine
                 "Gate-1 spend must count against CostBudget — its cost alone tips this tiny budget over.");
         }
 
+        [TestMethod]
+        public async Task NonAdvancingRereads_ThenFix_StillSucceeds_AndRecordsStreak()
+        {
+            // Shadow-mode proof: five consecutive non-advancing steps exceed the
+            // contract's noProgressLimit, yet the run is not stopped — it converges on
+            // the step-8 fix exactly as it did before the tracker existed.
+            var runStore = new RunStore(_runsRoot);
+            var contract = ConvergingContract(_workingDir, Ulid.New());
+            var gateway = new RereadThenFixGateway();
+            var ant = BuildAnt(gateway, runStore);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(contract.ProgressGuard!.NoProgressLimit < 5,
+                "The scenario must exceed the contract limit to prove the limit is not enforced.");
+            Assert.AreEqual(OutcomeResult.Success, result.Result);
+            Assert.IsNull(result.FailureHandling);
+            Assert.AreEqual(8, result.TotalSteps);
+            Assert.AreEqual(5, result.MaxNonAdvancingStreak);
+        }
+
+        [TestMethod]
+        public async Task NonAdvancingStreak_Resumed_MatchesUninterruptedRun()
+        {
+            // Pass 1 is killed at step 6's model call, mid-streak (3 non-advancing steps
+            // so far). Pass 2 replays steps 1-5 from the journal; the tracker must be
+            // rebuilt from the replayed results so the final streak equals a fresh run's.
+            var runId = Ulid.New();
+            var contract = ConvergingContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            var pass1 = new RereadThenFixGateway(killOnStep: 6);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => BuildAnt(pass1, runStore).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            var pass2 = new RereadThenFixGateway();
+            var resumed = await BuildAnt(pass2, runStore).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            await File.WriteAllTextAsync(_sourcePath, OriginalSource).ConfigureAwait(false);
+            var freshContract = ConvergingContract(_workingDir, Ulid.New());
+            var freshStore = new RunStore(Path.Combine(_runsRoot, "fresh"));
+            var fresh = await BuildAnt(new RereadThenFixGateway(), freshStore)
+                .RunAsync(freshContract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(3, pass2.LiveMainCallCount, "Steps 1-5 replay; only steps 6-8 are live.");
+            Assert.AreEqual(OutcomeResult.Success, resumed.Result);
+            Assert.AreEqual(OutcomeResult.Success, fresh.Result);
+            Assert.AreEqual(5, fresh.MaxNonAdvancingStreak);
+            Assert.AreEqual(fresh.MaxNonAdvancingStreak, resumed.MaxNonAdvancingStreak);
+        }
+
+        [TestMethod]
+        public async Task EditRevertOscillation_RecordsGrowingStreak_StopUnchanged()
+        {
+            // replace(A->B) -> replace(B->A) -> run_tests, repeated. Each write succeeds,
+            // but after the first cycle every write fingerprint and test outcome repeats,
+            // so the streak grows; the run still ends on MaxSteps as before.
+            var runStore = new RunStore(_runsRoot);
+            var contract = StallContract(_workingDir, Ulid.New(), maxSteps: 12);
+            var ant = BuildAnt(new InterleavedCycleGateway(InterleavedReplace.SucceedingToggle), runStore);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(StopCondition.MaxStepsExceeded, result.FailureHandling!.StopCondition);
+            Assert.AreEqual(12, result.TotalSteps);
+            Assert.AreEqual(9, result.MaxNonAdvancingStreak,
+                "Steps 1-3 are new (two writes, first run_tests); steps 4-12 all repeat.");
+        }
+
+        [TestMethod]
+        public async Task ProseAndInvalidToolTurns_CountAsNonAdvancing()
+        {
+            var runStore = new RunStore(_runsRoot);
+            var contract = ConvergingContract(_workingDir, Ulid.New());
+            var ant = BuildAnt(new ProseAndInvalidToolGateway(), runStore);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, result.Result);
+            Assert.AreEqual(8, result.TotalSteps);
+            Assert.AreEqual(5, result.MaxNonAdvancingStreak,
+                "prose, re-read, prose, re-list and the invalid-tool turn are five consecutive non-advancing steps.");
+        }
+
+        [TestMethod]
+        public async Task ProseAndInvalidToolTurns_Resumed_MatchesUninterruptedRun()
+        {
+            // Killed at step 6: the prose turns (steps 3, 5) replay from the journaled
+            // model responses, so the rebuilt streak must match a fresh run's.
+            var runId = Ulid.New();
+            var contract = ConvergingContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => BuildAnt(new ProseAndInvalidToolGateway(killOnStep: 6), runStore)
+                    .RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            var pass2 = new ProseAndInvalidToolGateway();
+            var resumed = await BuildAnt(pass2, runStore).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            await File.WriteAllTextAsync(_sourcePath, OriginalSource).ConfigureAwait(false);
+            var fresh = await BuildAnt(new ProseAndInvalidToolGateway(), new RunStore(Path.Combine(_runsRoot, "fresh")))
+                .RunAsync(ConvergingContract(_workingDir, Ulid.New()), null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(3, pass2.LiveMainCallCount, "Steps 1-5 replay; only steps 6-8 are live.");
+            Assert.AreEqual(OutcomeResult.Success, resumed.Result);
+            Assert.AreEqual(5, fresh.MaxNonAdvancingStreak);
+            Assert.AreEqual(fresh.MaxNonAdvancingStreak, resumed.MaxNonAdvancingStreak);
+        }
+
+        [TestMethod]
+        public async Task RepeatedIdenticalRunTests_TripsStuck_CountingTheStoppingStep()
+        {
+            var runStore = new RunStore(_runsRoot);
+            var contract = StallContract(_workingDir, Ulid.New(), maxSteps: 10);
+            var ant = BuildAnt(new RunTestsEveryStepGateway(), runStore);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(StopCondition.Stuck, result.FailureHandling!.StopCondition);
+            Assert.AreEqual(3, result.TotalSteps);
+            Assert.AreEqual(2, result.MaxNonAdvancingStreak,
+                "The first run_tests advances; steps 2 and 3 repeat it, and step 3 (the Stuck step) is counted.");
+        }
+
         private IdeAnt BuildAnt(IModelGateway gateway, RunStore runStore)
         {
             var dispatcher = new ActionDispatcher(
@@ -399,6 +524,70 @@ namespace AQueen.Tests.Engine
 
         private static string ExitZeroCommand => "dotnet --version";
 
+        // Converges only once src/Calculator.cs carries the fix: the probe is both the
+        // test command and the sole success criterion.
+        private static ExecutionContract ConvergingContract(string workingDir, Ulid runId)
+        {
+            var baseContract = new AQueen.App.Engine.Deliberation.Planner().Plan(
+                "make the failing test pass", workingDir, runId);
+            return baseContract with
+            {
+                Environment = baseContract.Environment with { TestCommand = FixedMarkerProbe },
+                SuccessCriteria =
+                [
+                    new SuccessCriterion("tests-pass", "probe exits 0", new ExitCodeCheck(FixedMarkerProbe, 0)),
+                ],
+                FailureConditions = [],
+                MaxSteps = 12,
+            };
+        }
+
+        private static string FixedMarkerProbe =>
+            OperatingSystem.IsWindows()
+                ? "cmd /c findstr /c:\"x + y\" src\\Calculator.cs"
+                : "grep -q \"x + y\" src/Calculator.cs";
+
+        // list src, read the source (both new), then five re-lists/re-reads that
+        // alternate so the identical-action tripwire never fires, then the fix.
+        private sealed class RereadThenFixGateway : IModelGateway
+        {
+            private readonly int? _killOnStep;
+
+            public RereadThenFixGateway(int? killOnStep = null) => _killOnStep = killOnStep;
+
+            public int LiveMainCallCount { get; private set; }
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                if (IsGate1(request))
+                {
+                    return Task.FromResult(ToolUseResponse(
+                        "call-gate",
+                        "gate_verdict",
+                        new JsonObject { ["verdict"] = "proceed", ["reason"] = "fine" }));
+                }
+
+                if (_killOnStep is { } kill && request.StepNumber == kill)
+                {
+                    throw new InvalidOperationException("simulated process kill mid-run");
+                }
+
+                LiveMainCallCount++;
+                return Task.FromResult(request.StepNumber switch
+                {
+                    8 => ToolUseResponse("call-replace", "replace_in_file", new JsonObject
+                    {
+                        ["path"] = "src/Calculator.cs",
+                        ["oldString"] = "x - y",
+                        ["newString"] = "x + y",
+                    }),
+                    2 or 4 or 6 => ToolUseResponse("call-read", "read_file", new JsonObject { ["path"] = "src/Calculator.cs" }),
+                    _ => ToolUseResponse("call-list", "list_files", new JsonObject { ["path"] = "src" }),
+                });
+            }
+        }
+
         private const string OriginalSource =
             "namespace SampleProject;\n\npublic static class Calculator\n{\n    public static int Add(int x, int y) => x - y;\n}\n";
 
@@ -485,6 +674,71 @@ namespace AQueen.Tests.Engine
                 return Task.FromResult(DistinctReadResponse(request.StepNumber));
             }
         }
+
+        // 1 read, 2 list (both new), 3 prose, 4 re-read, 5 prose, 6 re-list,
+        // 7 unknown tool, 8 the fix.
+        private sealed class ProseAndInvalidToolGateway : IModelGateway
+        {
+            private readonly int? _killOnStep;
+
+            public ProseAndInvalidToolGateway(int? killOnStep = null) => _killOnStep = killOnStep;
+
+            public int LiveMainCallCount { get; private set; }
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                if (IsGate1(request))
+                {
+                    return Task.FromResult(ToolUseResponse(
+                        "call-gate",
+                        "gate_verdict",
+                        new JsonObject { ["verdict"] = "proceed", ["reason"] = "fine" }));
+                }
+
+                if (_killOnStep is { } kill && request.StepNumber == kill)
+                {
+                    throw new InvalidOperationException("simulated process kill mid-run");
+                }
+
+                LiveMainCallCount++;
+                return Task.FromResult(request.StepNumber switch
+                {
+                    1 or 4 => ToolUseResponse("call-read", "read_file", new JsonObject { ["path"] = "src/Calculator.cs" }),
+                    2 or 6 => ToolUseResponse("call-list", "list_files", new JsonObject { ["path"] = "src" }),
+                    3 or 5 => ProseOnlyResponse(),
+                    7 => ToolUseResponse("call-bad", "not_a_tool", new JsonObject()),
+                    _ => ToolUseResponse("call-replace", "replace_in_file", new JsonObject
+                    {
+                        ["path"] = "src/Calculator.cs",
+                        ["oldString"] = "x - y",
+                        ["newString"] = "x + y",
+                    }),
+                });
+            }
+        }
+
+        private sealed class RunTestsEveryStepGateway : IModelGateway
+        {
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                return Task.FromResult(IsGate1(request)
+                    ? ToolUseResponse("call-gate", "gate_verdict", new JsonObject { ["verdict"] = "proceed", ["reason"] = "fine" })
+                    : ToolUseResponse("call-tests", "run_tests", new JsonObject()));
+            }
+        }
+
+        private static ModelResponse ProseOnlyResponse()
+            => new(
+                CallId: Ulid.New(),
+                ModelId: "fake-model",
+                Content: [new TextBlock("I would change the operator.")],
+                StopReason: StopReason.EndTurn,
+                Usage: ZeroUsage(),
+                Attempt: 1,
+                DurationMs: 1,
+                TotalDurationMs: 1);
 
         private static bool IsGate1(ModelRequest request)
             => string.Equals(request.CallerActorId, "gate1", StringComparison.Ordinal);

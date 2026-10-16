@@ -241,6 +241,26 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task CompensationRecoveryResume_LeavesNonAdvancingStreakUnmeasured()
+        {
+            // The recovery branch returns before any step replays, so it cannot know the
+            // streak the original pass saw: it must report "not measured" (null), not 0.
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+
+            var pass1 = await BuildAnt(new EditABThenTriggerGateway(), runStore)
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            var resumed = await BuildAnt(new EditABThenTriggerGateway(), runStore)
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(pass1.CompensationApplied);
+            Assert.IsNotNull(pass1.MaxNonAdvancingStreak, "A run that executed its steps is measured.");
+            Assert.IsTrue(resumed.CompensationApplied, "The resume must take the compensation-recovery branch.");
+            Assert.IsNull(resumed.MaxNonAdvancingStreak);
+        }
+
+        [TestMethod]
         public async Task CompensatedRun_Journal_HoldsTokenNotBeforeImageBytes()
         {
             // AB#575 sub-item 2: the before-image bytes must live ONLY in
