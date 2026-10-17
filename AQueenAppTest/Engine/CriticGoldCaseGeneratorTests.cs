@@ -57,11 +57,12 @@ namespace AQueen.Tests.Engine
             }
         }
 
-        // Emits the committed synthetic gold set to its repo path. Deterministic
-        // (no RNG) so re-running is idempotent; the file is the artifact the
-        // Python kappa/Wilson layer (parallel agent) consumes.
+        // The committed synthetic gold set (consumed by the Python kappa/Wilson
+        // layer) must match the generator. Read-only by default so a test run
+        // never dirties the tree; set AQUEEN_REGEN_GOLD_SETS=1 to rewrite it.
+        // Line endings are normalized because autocrlf checks the file out as CRLF.
         [TestMethod]
-        public void Generate_WritesCommittedSyntheticGoldSet()
+        public void Generate_MatchesCommittedSyntheticGoldSet()
         {
             var cases = CriticGoldCaseGenerator.Generate();
             var jsonl = CriticGoldCaseGenerator.ToJsonl(cases);
@@ -69,7 +70,15 @@ namespace AQueen.Tests.Engine
             var goldSetsDir = Path.GetDirectoryName(
                 CriticGoldSetValidator.ResolveGoldSetPath("tools/bench/gold-sets/critic-gold-v1.jsonl"))!;
             var target = Path.Combine(goldSetsDir, "critic-gold-synthetic-v1.jsonl");
-            File.WriteAllText(target, jsonl);
+
+            if (Environment.GetEnvironmentVariable("AQUEEN_REGEN_GOLD_SETS") == "1")
+            {
+                File.WriteAllText(target, jsonl);
+            }
+
+            var committed = File.ReadAllText(target).ReplaceLineEndings("\n");
+            Assert.AreEqual(jsonl, committed,
+                $"{target} is stale; regenerate with AQUEEN_REGEN_GOLD_SETS=1 dotnet test --filter {nameof(Generate_MatchesCommittedSyntheticGoldSet)}");
 
             var loaded = CriticGoldSetValidator.LoadGoldSet(target);
             Assert.AreEqual(cases.Count, loaded.Count);
