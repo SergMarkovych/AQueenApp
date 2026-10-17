@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AQueen.App.Engine.ModelGateway;
@@ -211,6 +212,9 @@ public sealed class Critic
 
         var threshold = _policy.L2Threshold;
         var verdict = CombineScoreOnFloor(floor, score, threshold);
+        var notes = ComposeNotes(
+            verdict, score, threshold, rationale, mechanicalFloor, floor,
+            runResult, successCriteria, provenance, memoryUnavailableReason);
 
         // Mechanical floor, deliberately not the lifted one: GateL1 reports the Layer-1
         // criteria outcome, and a memory-governance lift is not a criterion result. Today
@@ -239,7 +243,7 @@ public sealed class Critic
             policyVersion: _policy.Version,
             createdAt: now);
 
-        return new CriticReview(verdict, rationale, score, decision);
+        return new CriticReview(verdict, notes, score, decision);
     }
 
     // Discrete review (submit_verdict + ClampToFloor). Retained for the gold-set
@@ -381,6 +385,75 @@ public sealed class Critic
         }
         return CriticVerdict.Concerns;
     }
+
+    // AB#793: the judge only scores, so its rationale explains the verdict only when the
+    // score DECIDED it. The judge-alone verdict is CombineScoreOnFloor on a Pass floor
+    // (score >= t => Pass, else Concerns); the combine only ever raises, so the final
+    // verdict is never below it. Strictly ABOVE it means the floor decided — a failed
+    // criterion, a Failure/Stopped run, or a memory lift — and the raw rationale (which can
+    // read "tests pass" on a run whose tests failed) would tell the operator, outcome.md
+    // and the completion notice the wrong story. Those notes lead with a
+    // deterministic, evidence-cited attribution and keep the rationale labelled
+    // non-decisive. When the score decided, the notes are the raw rationale, unchanged.
+    internal static string ComposeNotes(
+        CriticVerdict verdict,
+        double score,
+        double threshold,
+        string rationale,
+        CriticVerdict mechanicalFloor,
+        CriticVerdict floor,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> criteria,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason)
+    {
+        if (verdict <= CombineScoreOnFloor(CriticVerdict.Pass, score, threshold))
+        {
+            return rationale;
+        }
+
+        var reasons = new List<string>();
+        if (floor == mechanicalFloor)
+        {
+            foreach (var c in criteria)
+            {
+                if (c.Status == CriterionStatus.Fail)
+                {
+                    reasons.Add($"criterion '{c.CriterionId}' failed");
+                }
+            }
+            reasons.Add($"run {runResult}");
+        }
+        else
+        {
+            // The lift raised the floor, so the mechanical criteria are not the reason.
+            // Only typed values are cited: memoryUnavailableReason is an exception TYPE name.
+            if (memoryUnavailableReason is not null)
+            {
+                reasons.Add($"memory recall armed but unavailable ({memoryUnavailableReason})");
+            }
+            var unresolved = provenance?.Count(p => !p.Resolved) ?? 0;
+            if (unresolved > 0)
+            {
+                reasons.Add($"{unresolved.ToString(CultureInfo.InvariantCulture)} recalled memory claim(s) with no source run");
+            }
+        }
+
+        var sb = new StringBuilder();
+        sb.Append("Floor: ").Append(VerdictLabel(verdict))
+          .Append(" - ").AppendJoin("; ", reasons)
+          .Append(". Judge (score ").Append(score.ToString("0.00", CultureInfo.InvariantCulture))
+          .Append(", not decisive): ")
+          .Append(rationale.Length > 0 ? rationale : "(no rationale)");
+        return sb.ToString();
+    }
+
+    private static string VerdictLabel(CriticVerdict verdict) => verdict switch
+    {
+        CriticVerdict.Pass => "pass",
+        CriticVerdict.Concerns => "concerns",
+        _ => "fail",
+    };
 
     // One independent L2 judge invocation: call the gateway and extract the score
     // (submit_assessment tool, or the JSON fallback when the model narrates instead).
