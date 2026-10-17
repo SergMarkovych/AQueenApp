@@ -169,7 +169,7 @@ namespace AQueen.Tests.Types
             // Only withheld criteria can leak; a visible one appearing in the prompt is
             // the system working, and flagging it would make the audit noise.
             var contract = ContractWith(HoldoutSelector.Apply(FourMachineCriteria(), "run-vis", 1));
-            var visible = contract.ProducerVisibleCriteria().First();
+            var visible = contract.ProducerVisibleCriteria()[0];
 
             Assert.AreEqual(0, HoldoutLeakageAudit.FindLeaks(contract, visible.Description).Count);
         }
