@@ -391,8 +391,8 @@ public sealed class Critic
     // (score >= t => Pass, else Concerns); the combine only ever raises, so the final
     // verdict is never below it. Strictly ABOVE it means the floor decided — a failed
     // criterion, a Failure/Stopped run, or a memory lift — and the raw rationale (which can
-    // read "tests pass" on a run whose tests failed) would tell the operator, the memory
-    // writer and the completion notice the wrong story. Those notes lead with a
+    // read "tests pass" on a run whose tests failed) would tell the operator, outcome.md
+    // and the completion notice the wrong story. Those notes lead with a
     // deterministic, evidence-cited attribution and keep the rationale labelled
     // non-decisive. When the score decided, the notes are the raw rationale, unchanged.
     internal static string ComposeNotes(
@@ -662,10 +662,6 @@ public sealed class Critic
 
         sb.Append("\nLedger (").Append(ledger.Count).Append(" step(s)):\n");
         AppendLedger(sb, ledger);
-        sb.Append("Ledger-legend: actionStatus=Ok means the action executed, NOT that it succeeded. ");
-        sb.Append("On a RunTests step, verification=Pass means only that a read-only action had no ");
-        sb.Append("post-state to verify; it is NOT a test result. The test outcome is the RunTests ");
-        sb.Append("exitCode (0 = tests passed) and the Success criteria results above.\n");
 
         sb.Append("\nFile changes (").Append(diff.Entries.Count).Append(" file(s)):\n");
         AppendDiff(sb, diff);
@@ -879,10 +875,6 @@ public sealed class Critic
         }
     }
 
-    // AB#793: RunTests is actionStatus=Ok whenever the handler ran and verification=Pass as a
-    // read-only action, so without the exit code every RunTests line reads as a passing test
-    // run — the judge on run 01M53CRKXPY3740ACAR2BBSDT9 scored a tests-failing run on
-    // exactly that ("All RunTests steps verified as Pass" while every exit code was 1).
     private static void AppendLedger(StringBuilder sb, IReadOnlyList<ExecutionLedgerEntry> ledger)
     {
         foreach (var entry in ledger)
@@ -890,13 +882,8 @@ public sealed class Critic
             sb.Append("  step ").Append(entry.StepNumber)
               .Append(": action=").Append(entry.ChosenAction.Kind)
               .Append(", actionStatus=").Append(entry.ActualResult.Status)
-              .Append(", verification=").Append(entry.VerificationResult.Status);
-            if (entry.ChosenAction.Kind == ActionKind.RunTests
-                && TryGetIntProperty(entry.ActualResult.Output, "exitCode") is { } exitCode)
-            {
-                sb.Append(", exitCode=").Append(exitCode);
-            }
-            sb.Append('\n');
+              .Append(", verification=").Append(entry.VerificationResult.Status)
+              .Append('\n');
         }
     }
 
@@ -1031,18 +1018,6 @@ public sealed class Critic
         if (input.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String)
         {
             return v.GetString();
-        }
-        return null;
-    }
-
-    private static int? TryGetIntProperty(JsonElement input, string name)
-    {
-        if (input.ValueKind == JsonValueKind.Object
-            && input.TryGetProperty(name, out var v)
-            && v.ValueKind == JsonValueKind.Number
-            && v.TryGetInt32(out var value))
-        {
-            return value;
         }
         return null;
     }

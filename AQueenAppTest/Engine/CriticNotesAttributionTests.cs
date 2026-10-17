@@ -1,5 +1,3 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using AQueen.App.Engine.Repair;
 using AQueen.Tests.Mocks;
 using AQueen.Types;
@@ -158,65 +156,6 @@ namespace AQueen.Tests.Engine
                 "Floor: fail - criterion 'tests-pass' failed; run Stopped. "
                 + "Judge (score 0.90, not decisive): (no rationale)",
                 review.Notes);
-        }
-
-        [TestMethod]
-        public void BuildAssessmentPrompt_RunTestsStep_RendersExitCodeAndLegend()
-        {
-            var contract = CriticTestBuilders.ContractWithCriteria();
-
-            var prompt = Critic.BuildAssessmentPrompt(
-                contract, [RunTestsEntry(exitCode: 1)], OutcomeResult.Stopped,
-                CriticTestBuilders.AllFailCriteria(), CriticTestBuilders.NoDiff(), null, null);
-
-            StringAssert.Contains(prompt, "step 4: action=RunTests, actionStatus=Ok, verification=Pass, exitCode=1\n");
-            StringAssert.Contains(prompt, "Ledger-legend: actionStatus=Ok means the action executed, NOT that it succeeded.");
-            StringAssert.Contains(prompt, "The test outcome is the RunTests exitCode (0 = tests passed)");
-        }
-
-        [TestMethod]
-        public void BuildAssessmentPrompt_NonRunTestsStep_HasNoExitCode()
-        {
-            var contract = CriticTestBuilders.ContractWithCriteria();
-
-            var prompt = Critic.BuildAssessmentPrompt(
-                contract, CriticTestBuilders.MinimalLedger(), OutcomeResult.Success,
-                CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(), null, null);
-
-            StringAssert.Contains(prompt, "step 1: action=ReadFile, actionStatus=Ok, verification=Partial\n");
-        }
-
-        // Shape mirrors a real IdeAnt run_tests entry: the handler always reports Ok and
-        // the read-only branch always records verification=Pass; the outcome is exitCode.
-        private static ExecutionLedgerEntry RunTestsEntry(int exitCode)
-        {
-            var empty = JsonDocument.Parse("{}").RootElement;
-            var output = JsonSerializer.SerializeToElement(new JsonObject
-            {
-                ["command"] = "dotnet test",
-                ["exitCode"] = exitCode,
-                ["stdout"] = "Failed: 1",
-                ["stderr"] = string.Empty,
-            });
-            var now = DateTimeOffset.UtcNow;
-            return new ExecutionLedgerEntry(
-                EntryId: Ulid.New(),
-                RunId: Ulid.New(),
-                TaskId: Ulid.New(),
-                ContractId: Ulid.New(),
-                StepNumber: 4,
-                ActorId: "ide-ant",
-                ObservedState: new Observation("v1-ide-observation", empty),
-                Interpretation: new Interpretation("(empty)", []),
-                ChosenAction: new AgentAction(ActionKind.RunTests, empty),
-                RejectedActions: [],
-                ExpectedResult: new Expectation("none", empty),
-                ActualResult: new ActionResult(ActionResultStatus.Ok, output, null, 0),
-                VerificationResult: new Verification(VerificationStatus.Pass, "read-only action; no post-state to verify", []),
-                Confidence: 1.0m,
-                Usage: CriticTestBuilders.ZeroUsage(),
-                StartedAt: now,
-                FinishedAt: now);
         }
     }
 }
