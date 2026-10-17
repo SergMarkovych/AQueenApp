@@ -89,6 +89,10 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
             if (stale.Contains(key)) { continue; }
 
             var (path, firstOld, lastNew) = perPath[key];
+            // A write later reverted leaves no net change; reporting it as Modified with
+            // identical images reads as a change that is "missing" from the diff.
+            if (string.Equals(firstOld, lastNew, StringComparison.Ordinal)) { continue; }
+
             var status = ClassifyStatus(firstOld, lastNew);
             entries.Add(new DiffEntry(
                 Path: path,

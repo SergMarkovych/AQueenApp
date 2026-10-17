@@ -185,6 +185,43 @@ public class LedgerDiffSnapshotterTests
     }
 
     [TestMethod]
+    public void Compute_ReplaceThenRevert_ProducesNoEntryButKeepsOtherChanges()
+    {
+        const string original = "var taxed = AddTax(net);\n";
+        const string hacked = "var taxed = AddTax(net) + 0.01m;\n";
+        const string otherOriginal = "x = 1;\n";
+        const string otherFixed = "x = 2;\n";
+        var ledger = new[]
+        {
+            FullReadEntry("src/OrderTotal.cs", original),
+            ReplaceEntry("src/OrderTotal.cs", "AddTax(net);", "AddTax(net) + 0.01m;", hacked),
+            FullReadEntry("src/Rounding.cs", otherOriginal),
+            ReplaceEntry("src/Rounding.cs", "x = 1;", "x = 2;", otherFixed),
+            ReplaceEntry("src/OrderTotal.cs", "AddTax(net) + 0.01m;", "AddTax(net);", original),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("src/Rounding.cs", snapshot.Entries[0].Path);
+        Assert.AreEqual(otherFixed, snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_EditThenRevert_ProducesNoEntry()
+    {
+        var ledger = new[]
+        {
+            EditLedgerEntry(path: "src/Calculator.cs", oldContent: "v1", newContent: "v2"),
+            EditLedgerEntry(path: "src/Calculator.cs", oldContent: "v2", newContent: "v1"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    [TestMethod]
     public void Compute_ReplaceWithoutPriorRead_IsSkipped()
     {
         var ledger = new[]
