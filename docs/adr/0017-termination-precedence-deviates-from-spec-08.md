@@ -161,7 +161,9 @@ Re-open this ADR when either of these happens:
   then whether to exclude the resource caps from `IsTerminalReverifyEligible`.
 
 Either way, also decide then whether a re-verify promotion should be marked on
-`Outcome`, as `Escalated` is, so the bench can segregate it.
+`Outcome`, as `Escalated` is, so the bench can segregate it. The budget-cap
+decision, the missing promotion tests and the outcome marker are tracked in
+AB#794.
 
 ## Reversal
 
