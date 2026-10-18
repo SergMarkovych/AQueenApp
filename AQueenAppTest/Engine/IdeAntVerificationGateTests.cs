@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AQueen.App.BackgroundTasks;
+using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.ModelGateway;
@@ -136,34 +138,67 @@ namespace AQueen.Tests.Engine
         }
 
         // Spec 08 §3 / §7: a resource cap ends the run as a budget stop and stays
-        // visible. The fix is on disk and the real test now passes, but the cap must
-        // not be promoted to Success.
+        // visible. A timed-out owner question is a resumable safe-pause. In both cases
+        // the fix is on disk and the real test now passes, but the stop must not be
+        // promoted to Success.
         [TestMethod]
         [DataRow(StopCondition.TimeoutExceeded)]
         [DataRow(StopCondition.TokenBudgetExceeded)]
         [DataRow(StopCondition.CostBudgetExceeded)]
-        public async Task RunAsync_ResourceCapButWorkingDirPasses_DoesNotPromote(StopCondition cap)
+        [DataRow(StopCondition.AwaitingInputTimedOut)]
+        public async Task RunAsync_NonPromotableStopButWorkingDirPasses_DoesNotPromote(StopCondition stop)
         {
             await File.WriteAllTextAsync(_sourcePath, OriginalSource).ConfigureAwait(false);
-            var contract = CapContract(cap);
-            // Step 1 applies the fix at zero spend; step 2 spends 15 tokens / 1 USD.
-            // A 1 ms-per-read clock makes the timeout trip deterministically at step 2.
-            var ant = new IdeAnt(
-                new FakeModelGateway(EditFixThenSpend),
-                BuildDispatcher(),
-                new RunStore(_runsRoot),
-                new TickingClock());
+            var (contract, ant) = NonPromotableScenario(stop);
 
             var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(FixedSource, await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false),
                 "Precondition: the fix is on disk, so the real test would pass on re-verify.");
             Assert.AreEqual(OutcomeResult.Stopped, result.Result,
-                "A resource cap must end as a budget stop, never be promoted to Success.");
-            Assert.IsNotNull(result.FailureHandling, "An un-promoted cap keeps its FailureHandling.");
-            Assert.AreEqual(cap, result.FailureHandling.StopCondition);
+                "A resource cap or safe-pause must stay a stop, never be promoted to Success.");
+            Assert.IsNotNull(result.FailureHandling, "An un-promoted stop keeps its FailureHandling.");
+            Assert.AreEqual(stop, result.FailureHandling.StopCondition);
             Assert.IsNull(result.PromotedFrom, "A run that was not promoted carries no PromotedFrom.");
             Assert.IsFalse(result.Escalated);
+        }
+
+        // The whole eligibility set in one place. IdeAnt never emits ModelError itself,
+        // so its exclusion is only reachable through the predicate.
+        [TestMethod]
+        [DataRow(StopCondition.VerificationFailed, true)]
+        [DataRow(StopCondition.Stuck, true)]
+        [DataRow(StopCondition.MaxStepsExceeded, true)]
+        [DataRow(StopCondition.TimeoutExceeded, false)]
+        [DataRow(StopCondition.TokenBudgetExceeded, false)]
+        [DataRow(StopCondition.CostBudgetExceeded, false)]
+        [DataRow(StopCondition.AwaitingInputTimedOut, false)]
+        [DataRow(StopCondition.ModelError, false)]
+        [DataRow(StopCondition.ContractViolated, false)]
+        public void IsTerminalReverifyEligible_PinsThePromotableSet(StopCondition stop, bool expected)
+        {
+            var walled = new AntRunResult(
+                OutcomeResult.Stopped, 1, 0, ZeroUsage(), [], [], StopFailureHandling(stop));
+
+            var eligible = IdeAnt.IsTerminalReverifyEligible(walled);
+
+            Assert.AreEqual(expected, eligible, $"{stop} eligibility for terminal re-verify");
+        }
+
+        [TestMethod]
+        public void IsTerminalReverifyEligible_EveryStopConditionIsPinned()
+        {
+            var pinned = typeof(IdeAntVerificationGateTests)
+                .GetMethod(nameof(IsTerminalReverifyEligible_PinsThePromotableSet))!
+                .GetCustomAttributes(typeof(DataRowAttribute), inherit: false)
+                .Cast<DataRowAttribute>()
+                .Select(row => (StopCondition)row.Data[0]!)
+                .ToHashSet();
+
+            var unpinned = Enum.GetValues<StopCondition>().Where(c => !pinned.Contains(c)).ToList();
+
+            Assert.AreEqual(0, unpinned.Count,
+                "A new StopCondition must get an explicit eligibility row: " + string.Join(", ", unpinned));
         }
 
         [TestMethod]
@@ -355,6 +390,50 @@ namespace AQueen.Tests.Engine
             return ToolUseResponse("call-edit", "edit_file", input, "Whole-file operator fix.", usage);
         }
 
+        // Step 1 applies the fix at zero cost. Caps: step 2 spends 15 tokens / 1 USD and a
+        // 1 ms-per-read clock trips the timeout at step 2. Safe-pause: step 2 asks the
+        // owner and the awaiter times out.
+        private (ExecutionContract Contract, IdeAnt Ant) NonPromotableScenario(StopCondition stop)
+        {
+            if (stop == StopCondition.AwaitingInputTimedOut)
+            {
+                var askContract = ProbeContract() with { VerificationRules = [], FailureConditions = [] };
+                var askAnt = new IdeAnt(
+                    new FakeModelGateway(EditFixThenAsk),
+                    BuildDispatcher(),
+                    new RunStore(_runsRoot),
+                    TimeProvider.System,
+                    new FakeApprovalGate(ApprovalDecision.Allow("test")),
+                    new ApprovalOptions(),
+                    new TimingOutInputAwaiter(),
+                    TimeSpan.FromSeconds(1));
+                return (askContract, askAnt);
+            }
+
+            var capAnt = new IdeAnt(
+                new FakeModelGateway(EditFixThenSpend),
+                BuildDispatcher(),
+                new RunStore(_runsRoot),
+                new TickingClock());
+            return (CapContract(stop), capAnt);
+        }
+
+        private static ModelResponse EditFixThenAsk(ModelRequest request)
+            => PriorToolCalls(request) == 0
+                ? EditFixResponse(ZeroUsage())
+                : ToolUseResponse("call-ask", "ask_owner", new JsonObject { ["question"] = "Ship it?" }, "Checking with the owner.");
+
+        private static FailureHandling StopFailureHandling(StopCondition stop)
+            => new(
+                StopCondition: stop,
+                CapturedObservedState: new Observation("v1-ide-observation", JsonDocument.Parse("{}").RootElement),
+                LastActions: [],
+                VerificationFailure: null,
+                EnvironmentSnapshotRef: string.Empty,
+                LedgerRefs: [],
+                EscalationTarget: "queen",
+                HealerCandidate: false);
+
         // Only the targeted cap is tight; the other two are out of reach so each
         // DataRow stops on exactly the condition under test.
         private ExecutionContract CapContract(StopCondition cap)
@@ -467,6 +546,17 @@ namespace AQueen.Tests.Engine
                 _now += TimeSpan.FromMilliseconds(1);
                 return snapshot;
             }
+        }
+
+        // The owner never answers: drives the AwaitingInputTimedOut safe-pause.
+        private sealed class TimingOutInputAwaiter : IRunInputAwaiter
+        {
+            public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+                => Task.FromException<string>(new TimeoutException("no answer"));
+
+            public bool TryResolve(string runId, string answer) => false;
+
+            public bool TryResolveSingle(string answer) => false;
         }
 
         // Deterministic approval gate double — returns a scripted decision, counts

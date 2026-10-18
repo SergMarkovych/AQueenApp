@@ -20,6 +20,7 @@ namespace AQueen.Tests.Engine
         [DataRow("TimeoutExceeded")]
         [DataRow("tokenBudgetExceeded")]
         [DataRow("CostBudgetExceeded")]
+        [DataRow(" TimeoutExceeded ")]
         public void AddConfigurations_ResourceCapInWalledConditions_Throws(string cap)
         {
             var configuration = Config(("EscalationSettings:WalledConditions:0", "Stuck"), ("EscalationSettings:WalledConditions:1", cap));
@@ -31,15 +32,51 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(ex.Message, "resource cap");
         }
 
+        // The binder parses enums like Enum.Parse, so a cap's number binds to the cap.
         [TestMethod]
-        public void AddConfigurations_UnknownWalledCondition_Throws()
+        [DataRow((int)StopCondition.TimeoutExceeded)]
+        [DataRow((int)StopCondition.TokenBudgetExceeded)]
+        [DataRow((int)StopCondition.CostBudgetExceeded)]
+        public void AddConfigurations_NumericResourceCapInWalledConditions_Throws(int capValue)
         {
-            var configuration = Config(("EscalationSettings:WalledConditions:0", "stalled"));
+            var raw = capValue.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var configuration = Config(("EscalationSettings:WalledConditions:0", raw));
 
             var ex = Assert.ThrowsExactly<System.InvalidOperationException>(
                 () => new ServiceCollection().AddConfigurations(configuration));
 
-            StringAssert.Contains(ex.Message, "'stalled'");
+            StringAssert.Contains(ex.Message, $"'{raw}'");
+            StringAssert.Contains(ex.Message, "resource cap");
+        }
+
+        // A comma list ORs the members: two escalatable names can add up to a cap.
+        [TestMethod]
+        public void AddConfigurations_CombinedNamesThatOrToACap_Throws()
+        {
+            const string raw = "ContractViolated, MaxStepsExceeded";
+            var combined = (StopCondition)((int)StopCondition.ContractViolated | (int)StopCondition.MaxStepsExceeded);
+            var configuration = Config(("EscalationSettings:WalledConditions:0", raw));
+
+            var ex = Assert.ThrowsExactly<System.InvalidOperationException>(
+                () => new ServiceCollection().AddConfigurations(configuration));
+
+            Assert.AreEqual(StopCondition.TimeoutExceeded, combined, "Precondition: the two members OR to a cap.");
+            StringAssert.Contains(ex.Message, $"'{raw}'");
+            StringAssert.Contains(ex.Message, "resource cap");
+        }
+
+        [TestMethod]
+        [DataRow("stalled")]
+        [DataRow("99")]
+        public void AddConfigurations_UnknownWalledCondition_Throws(string raw)
+        {
+            var configuration = Config(("EscalationSettings:WalledConditions:0", raw));
+
+            var ex = Assert.ThrowsExactly<System.InvalidOperationException>(
+                () => new ServiceCollection().AddConfigurations(configuration));
+
+            StringAssert.Contains(ex.Message, $"'{raw}'");
+            StringAssert.Contains(ex.Message, "is not a StopCondition");
         }
 
         [TestMethod]

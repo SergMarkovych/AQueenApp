@@ -86,6 +86,23 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(result.SuccessCriteria.All(c => c.Status == CriterionStatus.Pass));
         }
 
+        // An escalated rescue is marked by Escalated, not PromotedFrom: PromotedFrom is
+        // reserved for ground-truth re-verify promotions so the bench can tell them apart.
+        [TestMethod]
+        public async Task EscalationEnabled_Walled_DelegateFixesIt_IsEscalatedNotPromoted()
+        {
+            var contract = PassingContract(_workingDir, Ulid.New(), maxSteps: 10);
+            var gateway = new SameActionGateway();
+            var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath);
+            var ant = BuildAnt(gateway, new RunStore(_runsRoot), fakeDelegate, enabled: true);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, result.Result, "Precondition: the delegate rescued the run.");
+            Assert.IsTrue(result.Escalated);
+            Assert.IsNull(result.PromotedFrom, "An escalated Success is not a re-verify promotion.");
+        }
+
         [TestMethod]
         public async Task EscalationEnabled_Walled_DelegateFails_ReturnsOriginalWalledResult()
         {

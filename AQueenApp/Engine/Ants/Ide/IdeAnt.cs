@@ -314,7 +314,7 @@ public sealed class IdeAnt : IExecutionAnt
     //     single shared helper isn't reused because terminal re-verify is deliberately
     //     BROADER than the Queen's policy — it also promotes Stuck/MaxStepsExceeded,
     //     which the Queen excludes; only the ContractViolated exclusion is shared.)
-    private static bool IsTerminalReverifyEligible(AntRunResult coreResult)
+    internal static bool IsTerminalReverifyEligible(AntRunResult coreResult)
     {
         if (coreResult.FailureHandling is not { } failure)
         {
