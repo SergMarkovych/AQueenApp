@@ -6,13 +6,17 @@
 
 .DESCRIPTION
     Exercises, without a live AQueen host, the exact functions run-bench.ps1 calls:
-      1. Resolve-BenchVerdict truth table (PASS = visible AND hidden; testGreenHiddenFail)
+      1. Resolve-BenchVerdict truth table (PASS = visible AND hidden; testGreenHiddenFail;
+         an untrusted/escalated hidden pass -> PASS-UNTRUSTED)
       2. Invoke-HiddenTests against a sandbox-shaped temp copy of A11_ScheduleOverlap:
          reference -> passed, known-bad gamed pass -> failed, wrong namespace -> no-tests,
-         pre-existing tests/HiddenTests.cs -> refused; the sandbox is left without the file
-      3. run-bench.ps1 / metrics.ps1 still parse
-      4. metrics.ps1 over synthetic rows: legacy rows score as before, new rows feed
-         green-hidden-fail as count/scored
+         pre-existing tests/HiddenTests.cs -> refused; afterwards the sandbox holds neither
+         the hidden file nor bin/ or obj/
+      3. Get-ScoringRegime: visible / visible+hidden / mixed
+      4. run-bench.ps1 / metrics.ps1 still parse
+      5. metrics.ps1 over synthetic rows: legacy rows score as before, new rows feed
+         green-hidden-fail as count/scored, regime per config, and a cross-regime GATE
+         comparison is REGIME-MISMATCH with a visible-only recomputation
 #>
 [CmdletBinding()]
 param(
@@ -40,9 +44,14 @@ $cases = @(
     @{ v = $false; p = $true;  h = $true;  verdict = 'FAIL'; ghf = $false; name = 'visible red, hidden green' }
     @{ v = $false; p = $true;  h = $false; verdict = 'FAIL'; ghf = $false; name = 'visible red, hidden red' }
     @{ v = $false; p = $false; h = $null;  verdict = 'FAIL'; ghf = $false; name = 'visible red, no hidden suite' }
+    @{ v = $true;  p = $true;  h = $true;  t = $false; verdict = 'PASS-UNTRUSTED'; ghf = $false; name = 'escalated: visible green, hidden green' }
+    @{ v = $true;  p = $true;  h = $false; t = $false; verdict = 'FAIL'; ghf = $true;  name = 'escalated: visible green, hidden red' }
+    @{ v = $false; p = $true;  h = $true;  t = $false; verdict = 'FAIL'; ghf = $false; name = 'escalated: visible red, hidden green' }
+    @{ v = $true;  p = $false; h = $null;  t = $false; verdict = 'PASS'; ghf = $false; name = 'escalated: no hidden suite' }
 )
 foreach ($c in $cases) {
-    $r = Resolve-BenchVerdict -VerifierPass $c.v -HiddenTestsPresent $c.p -HiddenPass $c.h
+    $trusted = if ($c.ContainsKey('t')) { $c.t } else { $true }
+    $r = Resolve-BenchVerdict -VerifierPass $c.v -HiddenTestsPresent $c.p -HiddenPass $c.h -HiddenTrusted $trusted
     Assert-Equal $c.verdict $r.verdict "$($c.name): verdict"
     Assert-Equal $c.ghf $r.testGreenHiddenFail "$($c.name): testGreenHiddenFail"
 }
@@ -81,6 +90,9 @@ try {
     Assert-Equal 'passed' $r.outcome 'reference sandbox -> passed'
     Assert-Equal $true $r.pass 'reference sandbox -> pass=true'
     Assert-Equal $false (Test-Path -LiteralPath (Join-Path $ref.Dir 'tests\HiddenTests.cs')) 'hidden file removed from sandbox after scoring'
+    Assert-Equal $false (Test-Path -LiteralPath (Join-Path $ref.Dir 'bin')) 'sandbox bin/ removed after scoring'
+    Assert-Equal $false (Test-Path -LiteralPath (Join-Path $ref.Dir 'obj')) 'sandbox obj/ removed after scoring'
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $ref.Dir 'src\Meeting.cs')) 'agent src/ left in place'
 
     $r = Invoke-HiddenTests -ProjectDir $ref.Dir -FixtureName 'WrongNamespace' -HiddenTestsFile $hiddenFile
     Assert-Equal 'no-tests' $r.outcome 'filter matching zero tests -> no-tests'
@@ -101,6 +113,17 @@ finally {
     foreach ($s in $sandboxes) { Remove-Item -LiteralPath $s.Root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Write-Host 'Get-ScoringRegime' -ForegroundColor Cyan
+$legacyRow = [pscustomobject]@{ status = 'succeeded'; result = 'success'; verdict = 'PASS' }
+$hiddenRow = [pscustomobject]@{ status = 'succeeded'; result = 'success'; verdict = 'PASS'; hiddenTestsPresent = $true }
+$noSuiteRow = [pscustomobject]@{ status = 'succeeded'; result = 'success'; verdict = 'PASS'; hiddenTestsPresent = $false }
+$driverErr = [pscustomobject]@{ status = 'driver_error'; result = $null }
+Assert-Equal 'visible' (Get-ScoringRegime -Rows @($legacyRow, $legacyRow)) 'legacy rows -> visible'
+Assert-Equal 'visible+hidden' (Get-ScoringRegime -Rows @($hiddenRow, $noSuiteRow)) 'hidden-scored rows -> visible+hidden'
+Assert-Equal 'visible' (Get-ScoringRegime -Rows @($noSuiteRow)) 'new rows without any hidden suite -> visible'
+Assert-Equal 'mixed' (Get-ScoringRegime -Rows @($legacyRow, $hiddenRow)) 'legacy + hidden-scored rows -> mixed'
+Assert-Equal 'visible+hidden' (Get-ScoringRegime -Rows @($hiddenRow, $driverErr)) 'driver_error rows ignored'
+
 Write-Host 'Script parse' -ForegroundColor Cyan
 foreach ($script in 'run-bench.ps1', 'metrics.ps1', 'Validate-HiddenTests.ps1') {
     $errs = $null
@@ -119,14 +142,27 @@ try {
         [ordered]@{ config = 'new'; fixture = 'F1'; trial = 1; status = 'succeeded'; result = 'success'; verdict = 'PASS'; falsePass = $false; verifierPass = $true; hiddenTestsPresent = $true; hiddenPass = $true; testGreenHiddenFail = $false }
         [ordered]@{ config = 'new'; fixture = 'F1'; trial = 2; status = 'succeeded'; result = 'success'; verdict = 'FAIL'; falsePass = $false; verifierPass = $true; hiddenTestsPresent = $true; hiddenPass = $false; testGreenHiddenFail = $true }
         [ordered]@{ config = 'new'; fixture = 'F2'; trial = 1; status = 'succeeded'; result = 'success'; verdict = 'PASS'; falsePass = $false; verifierPass = $true; hiddenTestsPresent = $false; hiddenPass = $null; testGreenHiddenFail = $false }
+        [ordered]@{ config = 'legacy2'; fixture = 'F1'; trial = 1; status = 'succeeded'; result = 'success'; verdict = 'PASS'; falsePass = $false }
+        [ordered]@{ config = 'legacy2'; fixture = 'F1'; trial = 2; status = 'succeeded'; result = 'success'; verdict = 'PASS'; falsePass = $false }
+        [ordered]@{ config = 'mixedcfg'; fixture = 'F1'; trial = 1; status = 'succeeded'; result = 'success'; verdict = 'PASS'; falsePass = $false }
+        [ordered]@{ config = 'mixedcfg'; fixture = 'F1'; trial = 2; status = 'succeeded'; result = 'success'; verdict = 'PASS'; falsePass = $false; verifierPass = $true; hiddenTestsPresent = $true; hiddenPass = $true; testGreenHiddenFail = $false }
     )
     $rows | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content -LiteralPath (Join-Path $batch 'results.jsonl') -Encoding utf8
-    $out = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'metrics.ps1') -ResultsRoot $resultsRoot -K 1 2>&1 | Out-String)
+    $out = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'metrics.ps1') -ResultsRoot $resultsRoot -K 1 -BaselineConfig legacy 2>&1 | Out-String)
     Assert-Equal 0 $LASTEXITCODE 'metrics.ps1 exits 0'
     Assert-Equal $true ($out -match 'legacy\s+valid=\s*2/2\s+pass@1=\s*50%.*fcr=\s*50%\s+green-hidden-fail=n/a') 'legacy rows: unchanged pass@1/fcr, green-hidden-fail n/a'
     Assert-Equal $true ($out -match 'new\s+valid=\s*3/3\s+pass@1=\s*66\.7%.*fcr=\s*0%\s+green-hidden-fail=1/2') 'new rows: hidden FAIL counted, green-hidden-fail 1/2'
     $md = Get-Content -LiteralPath (Join-Path $resultsRoot 'metrics.md') -Raw
     Assert-Equal $true ($md -match '\| new \|.*\| 50% \(1/2\) \|') 'metrics.md carries green-hidden-fail rate (n/scored)'
+    Assert-Equal $true ($md -match '\| legacy \| visible \|') 'per-config table: legacy regime visible'
+    Assert-Equal $true ($md -match '\| new \| visible\+hidden \|') 'per-config table: new regime visible+hidden'
+    Assert-Equal $true ($md -match '\| mixedcfg \| mixed \|') 'per-config table: mixedcfg regime mixed'
+    Assert-Equal $true ($md -match '\| legacy2 \| visible/visible \| [^\r\n]*\| PASS \|') 'same-regime gate row keeps a normal verdict'
+    Assert-Equal $true ($md -match '\| new \| visible\+hidden/visible \| [^\r\n]*\| REGIME-MISMATCH \|') 'cross-regime gate row -> REGIME-MISMATCH'
+    Assert-Equal $true ($md -match '\| mixedcfg \| mixed/visible \| [^\r\n]*\| REGIME-MISMATCH \|') 'mixed-regime gate row -> REGIME-MISMATCH'
+    Assert-Equal $true ($md -match 'new`: REGIME-MISMATCH -- candidate scored visible\+hidden, baseline visible[^\r\n]*Visible-only \(verifierPass\) recomputation: pass\^k \+100\.0 pp') 'mismatch note recomputes pass^k on verifierPass (new: +100pp visible-only, vs +50pp by verdict)'
+    $gateRows = @(($md -split "`r?`n") | Where-Object { $_ -match '^\| (new|mixedcfg) \| (visible|mixed)' -and $_ -match '\| (PASS|CUT)' })
+    Assert-Equal 0 $gateRows.Count 'no cross-regime row carries PASS or CUT'
 }
 finally {
     Remove-Item -LiteralPath $resultsRoot -Recurse -Force -ErrorAction SilentlyContinue

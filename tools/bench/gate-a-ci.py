@@ -28,6 +28,17 @@ def load(path):
         if r.get('falsePass'): fp += 1
     return fx, fp, valid
 
+# AB#799: verdicts are only comparable within one scoring regime (visible vs visible+hidden).
+def regime(path):
+    rows = [json.loads(l) for l in open(path) if l.strip()]
+    rows = [r for r in rows if r.get('status') != 'driver_error']
+    hid = any(r.get('hiddenTestsPresent') for r in rows); leg = any('hiddenTestsPresent' not in r for r in rows)
+    return 'mixed' if hid and leg else 'visible+hidden' if hid else 'visible'
+
+regimes = {name: regime(p) for name, p in BATCHES.items()}
+if len(set(regimes.values())) != 1 or 'mixed' in regimes.values():
+    raise SystemExit(f'REGIME-MISMATCH: batches scored under different regimes {regimes}; verdicts are not comparable')
+
 data = {name: load(p) for name, p in BATCHES.items()}
 
 print("=== false-completion-rate (falsePass / valid runs) ===")

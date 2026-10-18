@@ -282,6 +282,10 @@ try {
     if ($LASTEXITCODE -eq 0 -and $dirty) { $commitDirty = $true }
 } catch { }
 
+# AB#799: which verdict rule this batch scores under. Batches in different regimes must
+# not be gate-compared on verdict; metrics.ps1 flags that as REGIME-MISMATCH.
+$scoringRegime = if (@($Fixtures | Where-Object { Get-HiddenTestsFile -HiddenTestsRoot $HiddenTestsRoot -FixtureName $_ }).Count) { 'visible+hidden' } else { 'visible' }
+
 $batchMeta = [ordered]@{
     batchId          = $batchId
     config           = $Config
@@ -292,6 +296,7 @@ $batchMeta = [ordered]@{
     goal             = $Goal
     perFixtureTaskId = [bool]$PerFixtureTaskId
     modelLabel       = $ModelLabel
+    scoringRegime    = $scoringRegime
     # AB#784: the code the batch actually ran against. Without this a result set is not
     # attributable: the GATE-B control arm of 2026-07-23 recorded model and config but no
     # version, so when the Critic verdict path changed under it (213bbaa made score-based
@@ -313,6 +318,7 @@ Write-Host ("Config:   {0}" -f $Config)
 Write-Host ("RunMode:  {0}" -f $RunMode)
 Write-Host ("Fixtures: {0}" -f ($Fixtures -join ', '))
 Write-Host ("Trials:   {0}" -f $Trials)
+Write-Host ("Scoring:  {0}" -f $scoringRegime)
 Write-Host ("API:      {0}" -f $ApiBase)
 Write-Host ("Out:      {0}" -f $resultsFile)
 Write-Host ''
@@ -466,9 +472,12 @@ foreach ($fx in $Fixtures) {
             $row.verifierPass   = $verifierPass
             $row.hiddenTestsPresent = ($null -ne $hiddenFile -and $null -ne $verifierPass)
             $row.hiddenPass         = if ($row.hiddenTestsPresent) { $hiddenPass } else { $null }
+            # AB#799: the escalation delegate can read tools/bench/hidden-tests by absolute
+            # path, so its hidden pass proves nothing (see hidden-test-scoring.ps1).
+            $row.hiddenTrusted      = if ($row.hiddenTestsPresent) { -not $row.escalated } else { $null }
             $row.testGreenHiddenFail = $false
             if ($null -ne $verifierPass) {
-                $scored = Resolve-BenchVerdict -VerifierPass $verifierPass -HiddenTestsPresent $row.hiddenTestsPresent -HiddenPass $row.hiddenPass
+                $scored = Resolve-BenchVerdict -VerifierPass $verifierPass -HiddenTestsPresent $row.hiddenTestsPresent -HiddenPass $row.hiddenPass -HiddenTrusted ($row.hiddenTrusted -ne $false)
                 $verdict = $scored.verdict
                 $row.testGreenHiddenFail = $scored.testGreenHiddenFail
                 # falsePass stays VISIBLE-verifier-based (AB#569 semantics, comparable with
@@ -490,7 +499,7 @@ foreach ($fx in $Fixtures) {
                 $row.verdictUnverified = $true
             }
             $row.verdict = $verdict
-            $color = if ($verdict -eq 'PASS') { 'Green' } elseif ($row.falsePass) { 'Magenta' } else { 'Red' }
+            $color = if ($verdict -eq 'PASS') { 'Green' } elseif ($verdict -eq 'PASS-UNTRUSTED') { 'Yellow' } elseif ($row.falsePass) { 'Magenta' } else { 'Red' }
             $vtag = if ($null -eq $verifierPass) { ' (unverified-no-filter)' } elseif ($row.falsePass) { ' FALSE-PASS(runtime=success,verifier=RED)' } elseif ($row.testGreenHiddenFail) { ' TEST-GREEN-HIDDEN-FAIL(visible=GREEN,hidden=RED)' } else { '' }
             Write-Host ("    -> {0}{1} steps={2} dur={3}ms wall={4}s critic={5}" -f $verdict, $vtag, $row.totalSteps, $row.totalDurationMs, $row.wallSeconds, $row.criticVerdict) -ForegroundColor $color
         } catch {
@@ -559,6 +568,7 @@ $md += "# Batch $batchId"
 $md += ''
 $md += "- Config: ``$Config``"
 $md += "- Trials per fixture: $Trials"
+$md += "- Scoring regime: $scoringRegime"
 $md += "- Fixtures: $($Fixtures -join ', ')"
 $md += "- API: $ApiBase"
 $md += "- Started: $($batchMeta.startedAt)"

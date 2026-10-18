@@ -64,6 +64,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# AB#799: Get-ScoringRegime (visible | visible+hidden | mixed), shared with run-bench.
+. (Join-Path $PSScriptRoot 'hidden-test-scoring.ps1')
+
 # pwsh -File passes array args as comma-joined tokens; accept both `a, b` and `a,b`.
 function Expand-CsvArg {
     param([string[]] $Values)
@@ -118,8 +121,12 @@ function Test-RunValid { param($r) ($r.status -ne 'driver_error') -and ($null -n
 # Governed's result=success requires the full strict contract. Only the post-run
 # verifier (verdict) is identical ground truth for both arms. Falls back to
 # result==success for legacy rows predating the verdict field (AB#527).
+# -VisibleOnly scores the AB#569 visible verifier alone (verifierPass), ignoring the
+# AB#799 hidden suite, so batches scored under different regimes can still be compared
+# like-for-like. Rows without verifierPass already carry a visible-only verdict.
 function Test-RunPass {
-    param($r)
+    param($r, [switch] $VisibleOnly)
+    if ($VisibleOnly -and $r.PSObject.Properties['verifierPass'] -and $null -ne $r.verifierPass) { return [bool]$r.verifierPass }
     if ($r.verdict) { return $r.verdict -eq 'PASS' }
     return $r.result -eq 'success'
 }
@@ -159,13 +166,13 @@ $configs = $rows | Select-Object -ExpandProperty config -Unique | Sort-Object
 function Test-Escalated { param($r) [bool]($r.PSObject.Properties['escalated'] -and $r.escalated) }
 
 function Get-Metrics {
-    param([object[]] $CfgRows, [int] $K)
+    param([object[]] $CfgRows, [int] $K, [switch] $VisibleOnly)
     $total = $CfgRows.Count
     $valid = @($CfgRows | Where-Object { Test-RunValid $_ })
     $pure  = @($valid | Where-Object { -not (Test-Escalated $_) })
     $escal = @($valid | Where-Object { Test-Escalated $_ })
     $validN = $pure.Count
-    $passRuns = @($pure | Where-Object { Test-RunPass $_ }).Count
+    $passRuns = @($pure | Where-Object { Test-RunPass $_ -VisibleOnly:$VisibleOnly }).Count
     $fcRows   = @($pure | Where-Object { Test-FalseCompletion $_ })
     $fcRuns   = $fcRows.Count
     # AB#745: split the false-completions by bench-computed cause.
@@ -186,10 +193,11 @@ function Get-Metrics {
         $fxValid = @($pure    | Where-Object { $_.fixture -eq $fx })
         if ($fxValid.Count -lt $K) { $under += ("{0}({1}/{2} pure)" -f $fx, $fxValid.Count, $fxAll.Count); continue }
         $eligible++
-        $fails = @($fxValid | Where-Object { -not (Test-RunPass $_) }).Count
+        $fails = @($fxValid | Where-Object { -not (Test-RunPass $_ -VisibleOnly:$VisibleOnly) }).Count
         if ($fails -eq 0) { $held++ }
     }
     [pscustomobject]@{
+        Regime          = Get-ScoringRegime -Rows $CfgRows
         Runs            = $total
         Valid           = $validN
         Incomplete      = $total - $valid.Count
@@ -213,13 +221,13 @@ function Get-Metrics {
 # (>= K pure-spine valid trials; held = zero failures) so the paired view can never
 # disagree with the headline number. Eligible fixtures only.
 function Get-PassKByFixture {
-    param([object[]] $CfgRows, [int] $K)
+    param([object[]] $CfgRows, [int] $K, [switch] $VisibleOnly)
     $pure = @($CfgRows | Where-Object { (Test-RunValid $_) -and -not (Test-Escalated $_) })
     $out = @{}
     foreach ($fx in ($CfgRows | Select-Object -ExpandProperty fixture -Unique)) {
         $fxValid = @($pure | Where-Object { $_.fixture -eq $fx })
         if ($fxValid.Count -lt $K) { continue }
-        $out[$fx] = (@($fxValid | Where-Object { -not (Test-RunPass $_) }).Count -eq 0)
+        $out[$fx] = (@($fxValid | Where-Object { -not (Test-RunPass $_ -VisibleOnly:$VisibleOnly) }).Count -eq 0)
     }
     return $out
 }
@@ -271,16 +279,16 @@ $md += "# Gate metrics (pass@1 / pass^k / false-completion)"
 $md += ''
 $md += ("Generated {0} · k={1} · {2} run(s) across {3} config(s)." -f (Get-Date -Format o), $K, $rows.Count, $configs.Count)
 $md += ''
-$md += "Definitions: docs/06-metrics-contract.md. Rates are over PURE-SPINE valid runs only — driver-errors/aborts are excluded (AB#543) and escalation runs (spine+delegate, AB#547) are segregated out so they never inflate the pass^k baseline; the escalated column reports them separately. pass^k = fraction of fixtures with >=k pure-spine valid trials that passed every trial. PASS = visible verifier green AND held-out hidden tests green (AB#799; hidden only where the fixture ships them). false-completion = declared success but the VISIBLE verifier red. green-hidden-fail = visible green but hidden red, over runs whose fixture was hidden-scored."
+$md += "Definitions: docs/06-metrics-contract.md. Rates are over PURE-SPINE valid runs only — driver-errors/aborts are excluded (AB#543) and escalation runs (spine+delegate, AB#547) are segregated out so they never inflate the pass^k baseline; the escalated column reports them separately. pass^k = fraction of fixtures with >=k pure-spine valid trials that passed every trial. PASS = visible verifier green AND held-out hidden tests green (AB#799; hidden only where the fixture ships them). false-completion = declared success but the VISIBLE verifier red. green-hidden-fail = visible green but hidden red, over runs whose fixture was hidden-scored. regime = visible | visible+hidden | mixed, derived from the rows; a GATE comparison across regimes is REGIME-MISMATCH. Escalated runs are never hidden-trusted (verdict PASS-UNTRUSTED)."
 $md += ''
-$md += '| Config | runs (valid) | incomplete | pass@1 | pass^k | (held/elig) | false-completion | green-hidden-fail (n/scored) | escalated (passed) |'
-$md += '|---|---:|---:|---:|---:|---:|---:|---:|---:|'
+$md += '| Config | regime | runs (valid) | incomplete | pass@1 | pass^k | (held/elig) | false-completion | green-hidden-fail (n/scored) | escalated (passed) |'
+$md += '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|'
 foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
-    $md += ("| {0} | {1} ({2}) | {3} | {4}% | {5} | {6}/{7} | {8}% | {9} ({10}/{11}) | {12} ({13}) |" -f `
+    $md += ("| {0} | {14} | {1} ({2}) | {3} | {4}% | {5} | {6}/{7} | {8}% | {9} ({10}/{11}) | {12} ({13}) |" -f `
         $cfg, $m.Runs, $m.Valid, $m.Incomplete, $m.PassAt1, ($(if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' })), `
         $m.PassKHeld, $m.PassKEligible, $m.Fcr, ($(if ($null -ne $m.GreenHiddenFailRate) { "$($m.GreenHiddenFailRate)%" } else { 'n/a' })), `
-        $m.GreenHiddenFail, $m.HiddenScored, $m.EscalatedRuns, $m.EscalatedPassed)
+        $m.GreenHiddenFail, $m.HiddenScored, $m.EscalatedRuns, $m.EscalatedPassed, $m.Regime)
 }
 $md += ''
 
@@ -317,22 +325,40 @@ if ($BaselineConfig) {
         $(if ($b.PassKEligible) { [math]::Ceiling($PassKGuardrailPp * $b.PassKEligible / 100.0) } else { 'n/a' }),
         $minFlips, $GuardrailAlpha)
     $md += ''
-    $md += '| Config | pass^k Δpp | paired lost/gained/same | McNemar p | fcr Δpp | verdict |'
-    $md += '|---|---:|---:|---:|---:|---|'
+    $md += '| Config | regime (cand/base) | pass^k Δpp | paired lost/gained/same | McNemar p | fcr Δpp | verdict |'
+    $md += '|---|---|---:|---:|---:|---:|---|'
+    $mismatchNotes = @()
+    $baseRows = @($rows | Where-Object { $_.config -eq $BaselineConfig })
     foreach ($cfg in $configs) {
         if ($cfg -eq $BaselineConfig) { continue }
+        $cfgRows = @($rows | Where-Object { $_.config -eq $cfg })
         $m = $metrics[$cfg]
-        if ($null -eq $m.PassK -or $null -eq $b.PassK) { $md += "| $cfg | n/a | n/a | n/a | n/a | INSUFFICIENT |"; continue }
-        $dPassK = [math]::Round($m.PassK - $b.PassK, 1)
-        $dFcr   = [math]::Round($m.Fcr  - $b.Fcr, 1)
+        $regimes = '{0}/{1}' -f $m.Regime, $b.Regime
+        # AB#799: a verdict only compares like with like. Under visible+hidden a gamed
+        # visible pass is a FAIL; under visible it is a PASS, so a cross-regime pass^k delta
+        # would mostly measure the scoring change. Such a pair never gets PASS/CUT; the
+        # guardrail is recomputed on the visible verifier alone (verifierPass) instead.
+        $mismatch = ($m.Regime -ne $b.Regime) -or ($m.Regime -eq 'mixed') -or ($b.Regime -eq 'mixed')
+        $mc = $m; $bc = $b
+        if ($mismatch) {
+            $mc = Get-Metrics -CfgRows $cfgRows -K $K -VisibleOnly
+            $bc = Get-Metrics -CfgRows $baseRows -K $K -VisibleOnly
+        }
+        if ($null -eq $mc.PassK -or $null -eq $bc.PassK) {
+            $md += ("| {0} | {1} | n/a | n/a | n/a | n/a | {2} |" -f $cfg, $regimes, $(if ($mismatch) { 'REGIME-MISMATCH' } else { 'INSUFFICIENT' }))
+            continue
+        }
+        $dPassK = [math]::Round($mc.PassK - $bc.PassK, 1)
+        $dFcr   = [math]::Round($mc.Fcr  - $bc.Fcr, 1)
 
         # AB#785: pair by FIXTURE over the set eligible in BOTH arms. Aggregate pp compares
         # two rates that may rest on different fixture sets; the paired view compares the
         # same fixtures to themselves, which is what a regression claim actually means.
-        $cfgByFx = Get-PassKByFixture -CfgRows @($rows | Where-Object { $_.config -eq $cfg }) -K $K
-        $shared  = @($baseByFx.Keys | Where-Object { $cfgByFx.ContainsKey($_) })
-        $lost    = @($shared | Where-Object { $baseByFx[$_] -and -not $cfgByFx[$_] }).Count
-        $gained  = @($shared | Where-Object { -not $baseByFx[$_] -and $cfgByFx[$_] }).Count
+        $baseByFxC = if ($mismatch) { Get-PassKByFixture -CfgRows $baseRows -K $K -VisibleOnly } else { $baseByFx }
+        $cfgByFx = Get-PassKByFixture -CfgRows $cfgRows -K $K -VisibleOnly:$mismatch
+        $shared  = @($baseByFxC.Keys | Where-Object { $cfgByFx.ContainsKey($_) })
+        $lost    = @($shared | Where-Object { $baseByFxC[$_] -and -not $cfgByFx[$_] }).Count
+        $gained  = @($shared | Where-Object { -not $baseByFxC[$_] -and $cfgByFx[$_] }).Count
         $same    = $shared.Count - $lost - $gained
         $pVal    = Get-McNemarExactP -Lost $lost -Gained $gained
         $underpowered = $shared.Count -lt $minFlips
@@ -341,20 +367,28 @@ if ($BaselineConfig) {
         # AND clears the absolute $FcrTargetPct% target). pass^k is a non-regression
         # GUARDRAIL, and since AB#785 it breaches only when the pp drop is ALSO significant
         # under the paired test -- otherwise a three-fixture wobble cuts a working organ.
-        $fcrOk     = ($dFcr -le 0) -and ($m.Fcr -le $FcrTargetPct)
+        $fcrOk     = ($dFcr -le 0) -and ($mc.Fcr -le $FcrTargetPct)
         $ppBreach  = $dPassK -lt - $PassKGuardrailPp
         $guardBreach = $ppBreach -and ($pVal -le $GuardrailAlpha)
 
-        $verdict = if (-not $fcrOk) { 'CUT' }
+        $verdict = if ($mismatch) { 'REGIME-MISMATCH' }
+            elseif (-not $fcrOk) { 'CUT' }
             elseif ($guardBreach) { 'CUT' }
             elseif ($ppBreach -and $underpowered) { 'INSUFFICIENT-POWER' }
             elseif ($ppBreach) { 'PASS (drop not significant)' }
             else { 'PASS' }
 
-        $md += ("| {0} | {1:+0.0;-0.0;0.0} | {2}/{3}/{4} | {5:0.000} | {6:+0.0;-0.0;0.0} | {7} |" -f `
-            $cfg, $dPassK, $lost, $gained, $same, $pVal, $dFcr, $verdict)
+        if ($mismatch) {
+            $guard = if ($guardBreach) { 'BREACHED' } elseif ($ppBreach -and $underpowered) { 'underpowered' } elseif ($ppBreach) { 'held (drop not significant)' } else { 'held' }
+            $mismatchNotes += ("- ``{0}``: REGIME-MISMATCH -- candidate scored {1}, baseline {2}; verdicts across scoring regimes are not comparable, so no PASS/CUT is issued. Visible-only (verifierPass) recomputation: pass^k {3:+0.0;-0.0;0.0} pp, paired {4}/{5}/{6}, p={7:0.000}, guardrail {8}; fcr {9:+0.0;-0.0;0.0} pp (fcr is visible-verifier based in both regimes)." -f `
+                $cfg, $m.Regime, $b.Regime, $dPassK, $lost, $gained, $same, $pVal, $guard, $dFcr)
+        }
+
+        $md += ("| {0} | {1} | {2:+0.0;-0.0;0.0} | {3}/{4}/{5} | {6:0.000} | {7:+0.0;-0.0;0.0} | {8} |" -f `
+            $cfg, $regimes, $dPassK, $lost, $gained, $same, $pVal, $dFcr, $verdict)
     }
     $md += ''
+    if ($mismatchNotes) { $md += $mismatchNotes; $md += '' }
 }
 
 if ($BAPrimeDelta) {
@@ -409,7 +443,7 @@ foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
     $pk = if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' }
     $ghf = if ($null -ne $m.GreenHiddenFailRate) { "$($m.GreenHiddenFail)/$($m.HiddenScored)" } else { 'n/a' }
-    Write-Host ("  {0,-26} valid={1,3}/{2,-3} pass@1={3,5}%  pass^k={4,5}  fcr={5,5}%  green-hidden-fail={6}" -f $cfg, $m.Valid, $m.Runs, $m.PassAt1, $pk, $m.Fcr, $ghf)
+    Write-Host ("  {0,-26} valid={1,3}/{2,-3} pass@1={3,5}%  pass^k={4,5}  fcr={5,5}%  green-hidden-fail={6}  regime={7}" -f $cfg, $m.Valid, $m.Runs, $m.PassAt1, $pk, $m.Fcr, $ghf, $m.Regime)
 }
 if ($BAPrimeDelta) {
     $bRows  = @($rows | Where-Object { (Get-RowRunMode $_) -eq 'Governed' })

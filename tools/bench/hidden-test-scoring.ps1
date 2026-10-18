@@ -6,7 +6,13 @@
 # tools/bench/hidden-tests/<Fixture>/HiddenTests.cs that checks the same behaviour on
 # general inputs. It lives outside tests/Fixtures so Copy-FixtureTree can never put it
 # in a sandbox; it is copied into the sandbox's tests/ dir only AFTER the run ends, run
-# under the filter below, and removed again so the sandbox is left as the agent left it.
+# under the filter below, then removed together with the sandbox's bin/ and obj/ so no
+# compiled copy of the hidden suite persists beside other sandboxes. The agent's src/ and
+# tests/ are untouched; its build output is not.
+#
+# Held out from the pure-spine agent only: its file tools are bounded to workingDir. The
+# escalation delegate (claude-cli, full Bash) can read any absolute path, so a hidden pass
+# on an escalated run is not evidence (hiddenTrusted=false; see Resolve-BenchVerdict).
 #
 # Dot-sourced by run-bench.ps1 and Validate-HiddenTests.ps1 so the bench and the
 # validator exercise the same scoring path.
@@ -56,6 +62,9 @@ function Invoke-HiddenTests {
     }
     finally {
         Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        foreach ($buildDir in 'bin', 'obj') {
+            Remove-Item -LiteralPath (Join-Path $ProjectDir $buildDir) -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     if ($out -match 'No test matches the given testcase filter') {
         return [pscustomobject]@{ pass = $false; outcome = 'no-tests'; error = 'hidden-test filter matched ZERO tests (namespace must be <Fixture>.HiddenTests)' }
@@ -70,14 +79,34 @@ function Invoke-HiddenTests {
 function Resolve-BenchVerdict {
     # PASS = visible verifier green AND (no hidden tests OR hidden tests green).
     # testGreenHiddenFail isolates the runs the visible filter alone would have passed.
+    # An UNTRUSTED hidden pass (the run could read the hidden suite) is not evidence:
+    # such a run is PASS-UNTRUSTED, never a silent PASS. An untrusted hidden FAIL still
+    # counts -- reading the tests cannot make correct code fail them.
     param(
         [Parameter(Mandatory)][bool] $VerifierPass,
         [Parameter(Mandatory)][bool] $HiddenTestsPresent,
-        [AllowNull()] $HiddenPass
+        [AllowNull()] $HiddenPass,
+        [bool] $HiddenTrusted = $true
     )
     $hiddenOk = (-not $HiddenTestsPresent) -or ($HiddenPass -eq $true)
+    $verdict = if (-not ($VerifierPass -and $hiddenOk)) { 'FAIL' }
+        elseif ($HiddenTestsPresent -and -not $HiddenTrusted) { 'PASS-UNTRUSTED' }
+        else { 'PASS' }
     [pscustomobject]@{
-        verdict             = $(if ($VerifierPass -and $hiddenOk) { 'PASS' } else { 'FAIL' })
+        verdict             = $verdict
         testGreenHiddenFail = ($VerifierPass -and $HiddenTestsPresent -and ($HiddenPass -ne $true))
     }
+}
+
+function Get-ScoringRegime {
+    # 'visible+hidden' when any valid row was hidden-scored, 'visible' when none was,
+    # 'mixed' when hidden-scored rows sit beside pre-AB#799 rows (no hiddenTestsPresent
+    # field). Rows that never produced an outcome carry no scoring fields and are ignored.
+    param([object[]] $Rows)
+    $scored = @($Rows | Where-Object { $_ -and $_.status -ne 'driver_error' -and $null -ne $_.result })
+    $hidden = @($scored | Where-Object { $_.PSObject.Properties['hiddenTestsPresent'] -and $_.hiddenTestsPresent }).Count
+    $legacy = @($scored | Where-Object { -not $_.PSObject.Properties['hiddenTestsPresent'] }).Count
+    if ($hidden -and $legacy) { return 'mixed' }
+    if ($hidden) { return 'visible+hidden' }
+    return 'visible'
 }
