@@ -181,6 +181,8 @@ public static partial class ServicesExtensions
         // LLM judge never sees these values. Critic resolves it via IOptions.
         services.Configure<AcceptancePolicy>(
             configuration.GetSection(AcceptancePolicy.SectionName));
+        services.Configure<ContractBudgetOptions>(
+            configuration.GetSection(ContractBudgetOptions.SectionName));
 
         services.AddScoped<Critic>();
         services.AddScoped<SemanticGrader>();
