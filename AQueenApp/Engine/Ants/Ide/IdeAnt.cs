@@ -296,8 +296,12 @@ public sealed class IdeAnt : IExecutionAnt
     }
 
     // Terminal re-verify applies to NON-success outcomes where the loop genuinely
-    // tried and stopped on its own criteria (stall / max-steps / verification-failed
-    // / resource caps). Three StopConditions are excluded:
+    // tried and stopped on its own criteria (stall / max-steps / verification-failed).
+    // Six StopConditions are excluded:
+    //   - TimeoutExceeded / TokenBudgetExceeded / CostBudgetExceeded: resource caps.
+    //     Spec 08 §3 ranks budget exhaustion above done and §7 requires such a run to
+    //     end aborted_budget; a cap is a resource stop that must stay visible, and
+    //     promoting it would report Success while hiding the overrun (ADR-0017).
     //   - AwaitingInputTimedOut: a safe-pause (resumable — the run is parked for an
     //     owner answer, not finished); promoting it would discard a pending resume.
     //   - ModelError: the run did not complete a real attempt; promoting would mask it.
@@ -317,7 +321,10 @@ public sealed class IdeAnt : IExecutionAnt
             return false;
         }
         return failure.StopCondition is not (
-            StopCondition.AwaitingInputTimedOut
+            StopCondition.TimeoutExceeded
+            or StopCondition.TokenBudgetExceeded
+            or StopCondition.CostBudgetExceeded
+            or StopCondition.AwaitingInputTimedOut
             or StopCondition.ModelError
             or StopCondition.ContractViolated);
     }
@@ -371,6 +378,7 @@ public sealed class IdeAnt : IExecutionAnt
             Result = OutcomeResult.Success,
             SuccessCriteria = criteria,
             FailureHandling = null,
+            PromotedFrom = walledResult.FailureHandling?.StopCondition,
         };
     }
 

@@ -6,7 +6,7 @@
 - Deviates from (external): AQueen v8.0 spec 08 — Termination & Progress
   Semantics v1.0, **§3 "Stop conditions and budgets"**
   (`D:/ideas/AQueen_ALL_v8.0/AQueen_complete/01_spec/08_Spec_Termination_Progress.md`)
-- Tracking: AB#791
+- Tracking: AB#791; updated by AB#794 (2026-10-18)
 - Relates: AB#532 (stall detector, `e29850d`), AB#725 Part B (terminal re-verify,
   `f170cba`), AB#777 (interleaved repeat-failure tripwire, `3777c83`), AB#767
   (shadow-mode no-progress measurement, `7c2f2b6`)
@@ -49,11 +49,12 @@ success criterion passes (`TryTerminalReverifyAsync`, `IdeAnt.cs:336-375`;
 `AllPass` gate at `:364`). It runs before, and short-circuits, the claude-cli
 escalation (`:281-295`). It is eligible for every stop condition **except**
 `AwaitingInputTimedOut`, `ModelError` and `ContractViolated`
-(`IsTerminalReverifyEligible`, `IdeAnt.cs:313-323`). That means `Stuck`,
-`MaxStepsExceeded` and `VerificationFailed` can be promoted to `Success`, and so
-can the resource caps `TimeoutExceeded`, `TokenBudgetExceeded` and
-`CostBudgetExceeded`. The comment at `IdeAnt.cs:300` lists "resource caps" as
-eligible on purpose. Reference-test contracts are skipped
+(`IsTerminalReverifyEligible`, `IdeAnt.cs:313-323`). That meant `Stuck`,
+`MaxStepsExceeded` and `VerificationFailed` could be promoted to `Success`, and so
+could the resource caps `TimeoutExceeded`, `TokenBudgetExceeded` and
+`CostBudgetExceeded`. The comment at `IdeAnt.cs:300` listed "resource caps" as
+eligible on purpose. AB#794 has since excluded the resource caps; see the update
+at the end of this ADR. Reference-test contracts are skipped
 (`IdeAnt.cs:341-345`); the Queen's post-Ant promotion handles those and only
 promotes `VerificationFailed` (`Queen.cs:458-459`).
 
@@ -99,7 +100,8 @@ ground-truth re-verify can promote a walled run to `Success`.
    re-verify, so a human or policy refusal cannot become `Success`
    (`IdeAnt.cs:304-312`; regression test
    `IdeAntVerificationGateTests.cs:162`).
-5. **Budget-cap promotion is recorded, not endorsed.** Re-verify eligibility for
+5. **Budget-cap promotion was recorded, not endorsed. Superseded by the AB#794
+   update: the resource caps are no longer promotable.** Re-verify eligibility for
    `TimeoutExceeded` / `TokenBudgetExceeded` / `CostBudgetExceeded` follows from
    AB#725's exclusion-list design. It is the furthest departure from spec 08 §3
    and §7, which require `aborted_budget`. The defence is narrow: the cap was
@@ -116,7 +118,8 @@ ground-truth re-verify can promote a walled run to `Success`.
   `tests/**` unchanged.
 - (+) The spec 08 §1 invariant still holds: `Success` is only ever issued by
   deterministic criteria evaluation, never by the agent's self-report.
-- (−) **A run can be reported `Success` after hitting a stop condition.**
+- (−) **A run can be reported `Success` after hitting a stop condition.** (The
+  missing marker is addressed by the AB#794 update: `Outcome.PromotedFrom`.)
   Promotion sets `Result = Success` and `FailureHandling = null`
   (`IdeAnt.cs:369-374`), so `outcome.json` loses the original `StopCondition`.
   Unlike the claude-cli path (`Escalated = true`, `IdeAnt.cs:459`), no field marks
@@ -136,13 +139,15 @@ ground-truth re-verify can promote a walled run to `Success`.
 - (−) Spec 08 §7's precedence fixture ("budget and done fire in the same step →
   `aborted_budget`") would fail at the `RunAsync` boundary whenever the disk
   already passes and the in-loop exit code was stale. In the loop, the budget
-  stop still wins.
+  stop still wins. (Since AB#794 the timeout, token and cost caps also win at the
+  `RunAsync` boundary; the step cap does not, see the update.)
 - (−) Test coverage of promotion is narrow. The promotion test
   (`IdeAntVerificationGateTests.cs:81`) reaches the re-verify through the
   no-tool-call `VerificationFailed` path. Promotion from `Stuck`,
   `MaxStepsExceeded` and the budget caps is implied by the eligibility rule but
   has no direct test. Non-promotion is tested for a failing working dir
   (`:102`), a tampered `tests/**` file (`:121`) and an approval denial (`:162`).
+  (AB#794 added the `Stuck`, `MaxStepsExceeded` and resource-cap tests.)
 - (−) A knowing spec deviation. Until spec 08 is annotated to point here, a
   reader of the spec will judge the runtime non-conforming.
 
@@ -155,10 +160,8 @@ Re-open this ADR when either of these happens:
   then competes with done, and the order between budget, stall and done has to
   be decided across all three paths together, including whether a
   `progress.stalled` run is re-verify eligible.
-- **Budget-cap promotion is challenged.** For example, a bench or GATE-A row
-  where a `TimeoutExceeded` / `TokenBudgetExceeded` / `CostBudgetExceeded` run
-  was reported `Success`, or a spec 08 §7 conformance fixture is written. Decide
-  then whether to exclude the resource caps from `IsTerminalReverifyEligible`.
+- ~~**Budget-cap promotion is challenged.**~~ Resolved by AB#794 (2026-10-18):
+  the resource caps are excluded from `IsTerminalReverifyEligible`.
 
 Either way, also decide then whether a re-verify promotion should be marked on
 `Outcome`, as `Escalated` is, so the bench can segregate it. The budget-cap
@@ -172,3 +175,41 @@ Low cost, local to `IdeAnt`. To conform to spec 08 §3: move the converged retur
 that should not be promoted from `IsTerminalReverifyEligible` (or drop the
 terminal re-verify). The cost is the recall AB#725 recovered: correct runs walled
 by a stale exit code or a same-step tripwire go back to non-success.
+
+## Update 2026-10-18 (AB#794)
+
+**Resource caps are not promotable.** `IsTerminalReverifyEligible`
+(`IdeAnt.cs:317-331`) now also excludes `TimeoutExceeded`,
+`TokenBudgetExceeded` and `CostBudgetExceeded`. A run that stops on one of them
+ends `Stopped` with its `FailureHandling` intact, even when the working dir
+already passes the real test. Why: spec 08 §3 ranks budget exhaustion above
+done, and §3 and §7 require such a run to end `aborted_budget`. A cap is a
+resource stop that has to stay visible. Promoting it reports `Success` and hides
+the overrun; Decision 5's defence (the extra cost is one test-command run) did not
+address that. The claude-cli escalation already never fires on a cap
+(`DefaultWalledConditions`, `IdeAnt.cs:153-159`); unchanged.
+
+Still promotable: `VerificationFailed`, `Stuck` and `MaxStepsExceeded`. Decisions
+2 and 3 stand for them. Spec 08 §3 lists steps among the budgets ("steps, tokens,
+cost, wall time"), so promoting `MaxStepsExceeded` remains a deviation. It is
+kept because the step cap is the loop running out of turns, not a resource
+overrun the re-verify would hide.
+
+**Promotion is now marked on `Outcome`.** `Outcome.PromotedFrom`
+(`AQueenTypes/Types/Outcome.cs:38`, a `StopCondition?`) holds the stop condition a
+run ended on before a ground-truth re-verify promoted it to `Success`. It is set
+by the terminal re-verify (`AntRunResult.PromotedFrom`, `IdeAnt.cs:381`) and by
+the Queen's reference-test promotion (`Queen.ResolvePromotedFrom`,
+`Queen.cs:467`, mapped at `:269`). It is null for an unpromoted run, a normal
+success, an escalated success (marked by `Escalated`) and any final non-success.
+Like `MaxNonAdvancingStreak`, a null value is omitted from `outcome.json`, so
+unpromoted outcomes are byte-identical and older files hydrate to null. The
+bench does not read it yet: `tools/bench/` still segregates only `escalated`
+runs from pass^k.
+
+Tests: `IdeAntVerificationGateTests` covers non-promotion for each cap, and
+promotion with `PromotedFrom` for `VerificationFailed`, `Stuck` and
+`MaxStepsExceeded`, plus a null marker on in-loop convergence.
+`QueenSynthesizeFailureTests` covers `ResolvePromotedFrom`, and
+`OutcomePromotedFromFieldTests` covers the JSON shape. Line references above this
+section are as of 2026-10-17.
