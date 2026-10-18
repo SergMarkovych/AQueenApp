@@ -76,6 +76,7 @@ public sealed class ClaudeCliModelGateway : IModelGateway
 
         var requestHash = HashJson(request);
         var totalStart = _clock.GetUtcNow();
+        var correctToolUse = false;
 
         for (var attempt = 1; attempt <= RetryPolicy.MaxAttempts; attempt++)
         {
@@ -84,7 +85,7 @@ public sealed class ClaudeCliModelGateway : IModelGateway
 
             try
             {
-                var (systemPrompt, userPrompt) = BuildPrompt(request);
+                var (systemPrompt, userPrompt) = BuildPrompt(request, correctToolUse);
                 var envelopeJson = await _runner.RunAsync(systemPrompt, userPrompt, ct).ConfigureAwait(false);
 
                 // Capture both channels so the audited request body matches what the
@@ -142,6 +143,9 @@ public sealed class ClaudeCliModelGateway : IModelGateway
                     errorClass: ex.GetType().Name,
                     requestHash: requestHash,
                     responseHash: null), ct).ConfigureAwait(false);
+                // Sticky: once the model has reached for a tool on this call, every later
+                // retry keeps the notice, even if an unrelated timeout came in between.
+                correctToolUse |= ex is ClaudeCliMaxTurnsException;
                 await Task.Delay(RetryPolicy.ComputeBackoff(attempt, _jitter), ct).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -169,7 +173,7 @@ public sealed class ClaudeCliModelGateway : IModelGateway
     // User via stdin. The CLI has no structured tool surface, so the catalogue and
     // an exacting output contract are baked into the system text; TryParseInlineToolCall
     // then recovers the structured call from the reply. See ADR-0013.
-    internal static (string System, string User) BuildPrompt(ModelRequest request)
+    internal static (string System, string User) BuildPrompt(ModelRequest request, bool correctToolUse = false)
     {
         // System channel: persona + tool catalogue + the JSON output contract.
         var sys = new StringBuilder();
@@ -229,8 +233,19 @@ public sealed class ClaudeCliModelGateway : IModelGateway
             }
         }
 
+        if (correctToolUse)
+        {
+            user.Append(ToolUseCorrectiveNotice);
+        }
+
         return (sys.ToString(), user.ToString());
     }
+
+    // A model that emitted tool_use for a conversation tends to repeat it on an
+    // identical retry, so the retry after error_max_turns says so explicitly.
+    internal const string ToolUseCorrectiveNotice =
+        "\n# Notice\nYour previous reply attempted a tool call. Tools are unavailable. "
+        + "Reply with ONLY the single JSON object, as plain text.\n";
 
     private static void RenderUserBlocks(StringBuilder sb, IReadOnlyList<ContentBlock> blocks)
     {

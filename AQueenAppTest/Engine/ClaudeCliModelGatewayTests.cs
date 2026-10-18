@@ -264,6 +264,100 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual("success", auditor.Rows[1].Outcome);
         }
 
+        [TestMethod]
+        public async Task TimeoutThenSuccess_RetryPromptHasNoCorrectiveNotice()
+        {
+            var runner = new FakeClaudeCliRunner(RunTestsSuccessEnvelope)
+                .EnqueueThrow(new TimeoutException("claude CLI did not complete within 120s."))
+                .EnqueueSuccess(RunTestsSuccessEnvelope);
+            var sut = Build(runner, new CollectingAuditor());
+
+            await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(2, runner.UserPrompts.Count);
+            Assert.IsFalse(runner.UserPrompts[1].Contains(ClaudeCliModelGateway.ToolUseCorrectiveNotice, StringComparison.Ordinal),
+                "a timeout retry must resend the prompt unchanged — no tool-use corrective notice.");
+            Assert.AreEqual(runner.UserPrompts[0], runner.UserPrompts[1]);
+        }
+
+        [TestMethod]
+        public async Task MaxTurnsThenTimeoutThenSuccess_NoticeStaysOnLaterRetries()
+        {
+            var runner = new FakeClaudeCliRunner(RunTestsSuccessEnvelope)
+                .EnqueueThrow(new ClaudeCliMaxTurnsException("error_max_turns"))
+                .EnqueueThrow(new TimeoutException("claude CLI did not complete within 120s."))
+                .EnqueueSuccess(RunTestsSuccessEnvelope);
+            var sut = Build(runner, new CollectingAuditor());
+
+            await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(3, runner.UserPrompts.Count);
+            Assert.IsFalse(runner.UserPrompts[0].Contains(ClaudeCliModelGateway.ToolUseCorrectiveNotice, StringComparison.Ordinal));
+            Assert.IsTrue(runner.UserPrompts[1].Contains(ClaudeCliModelGateway.ToolUseCorrectiveNotice, StringComparison.Ordinal));
+            Assert.IsTrue(runner.UserPrompts[2].Contains(ClaudeCliModelGateway.ToolUseCorrectiveNotice, StringComparison.Ordinal),
+                "a timeout after a max-turns failure must not drop the corrective notice.");
+        }
+
+        private const string RunTestsSuccessEnvelope = """
+            {"type":"result","subtype":"success","is_error":false,"num_turns":1,
+             "result":"{\"name\":\"run_tests\",\"arguments\":{}}",
+             "stop_reason":"end_turn",
+             "usage":{"input_tokens":10,"output_tokens":5},
+             "total_cost_usd":0.001}
+            """;
+
+        [TestMethod]
+        public async Task MaxTurnsThenSuccess_RetryPromptCarriesCorrectiveNotice()
+        {
+            var runner = new FakeClaudeCliRunner(RunTestsSuccessEnvelope)
+                .EnqueueThrow(new ClaudeCliMaxTurnsException("error_max_turns"))
+                .EnqueueSuccess(RunTestsSuccessEnvelope);
+            var auditor = new CollectingAuditor();
+            var sut = Build(runner, auditor);
+
+            var response = await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual("run_tests", response.Content.OfType<ToolUseBlock>().Single().Name);
+            Assert.AreEqual(2, response.Attempt);
+            Assert.AreEqual(2, runner.UserPrompts.Count);
+            Assert.IsFalse(runner.UserPrompts[0].Contains(ClaudeCliModelGateway.ToolUseCorrectiveNotice, StringComparison.Ordinal),
+                "the first attempt must not carry the corrective notice.");
+            Assert.AreEqual(runner.UserPrompts[0] + ClaudeCliModelGateway.ToolUseCorrectiveNotice, runner.UserPrompts[1],
+                "the retry prompt must be the original prompt plus the notice, otherwise byte-identical.");
+            Assert.AreEqual(runner.SystemPrompts[0], runner.SystemPrompts[1],
+                "the notice goes on the user channel; the system prompt must be unchanged.");
+
+            Assert.AreEqual("retried", auditor.Rows[0].Outcome);
+            Assert.AreEqual(nameof(ClaudeCliMaxTurnsException), auditor.Rows[0].ErrorClass);
+            Assert.AreEqual("success", auditor.Rows[1].Outcome);
+            Assert.AreEqual(auditor.Rows[0].RequestHash, auditor.Rows[1].RequestHash,
+                "requestHash identifies the logical call and must hash the original request on every attempt.");
+        }
+
+        [TestMethod]
+        public async Task MaxTurnsThreeTimes_ThrowsAfterThreeAttempts_EachRetryCarriesNotice()
+        {
+            var runner = new FakeClaudeCliRunner(RunTestsSuccessEnvelope)
+                .EnqueueThrow(new ClaudeCliMaxTurnsException("error_max_turns"))
+                .EnqueueThrow(new ClaudeCliMaxTurnsException("error_max_turns"))
+                .EnqueueThrow(new ClaudeCliMaxTurnsException("error_max_turns"));
+            var auditor = new CollectingAuditor();
+            var sut = Build(runner, auditor);
+
+            await Assert.ThrowsExactlyAsync<ClaudeCliMaxTurnsException>(
+                () => sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(RetryPolicy.MaxAttempts, runner.CallCount);
+            Assert.IsFalse(runner.UserPrompts[0].Contains(ClaudeCliModelGateway.ToolUseCorrectiveNotice, StringComparison.Ordinal));
+            Assert.AreEqual(runner.UserPrompts[0] + ClaudeCliModelGateway.ToolUseCorrectiveNotice, runner.UserPrompts[1]);
+            Assert.AreEqual(runner.UserPrompts[0] + ClaudeCliModelGateway.ToolUseCorrectiveNotice, runner.UserPrompts[2]);
+
+            CollectionAssert.AreEqual(
+                new[] { "retried", "retried", "failed" },
+                auditor.Rows.Select(r => r.Outcome).ToArray());
+            Assert.AreEqual(1, auditor.Rows.Select(r => r.RequestHash).Distinct().Count());
+        }
+
         // Programmable IClaudeCliRunner. By default returns the same canned
         // envelope for every invocation; tests can instead enqueue an ordered
         // script of outcomes (success envelope or scripted throw) that the
@@ -284,6 +378,10 @@ namespace AQueen.Tests.Engine
 
             public string? LastUserPrompt { get; private set; }
 
+            public List<string> SystemPrompts { get; } = [];
+
+            public List<string> UserPrompts { get; } = [];
+
             public FakeClaudeCliRunner EnqueueSuccess(string envelope)
             {
                 _scripted.Enqueue(() => envelope);
@@ -301,6 +399,8 @@ namespace AQueen.Tests.Engine
                 CallCount++;
                 LastSystemPrompt = systemPrompt;
                 LastUserPrompt = userPrompt;
+                SystemPrompts.Add(systemPrompt);
+                UserPrompts.Add(userPrompt);
                 if (_scripted.TryDequeue(out var step))
                 {
                     return Task.FromResult(step());
