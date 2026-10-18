@@ -163,6 +163,20 @@ try {
     Assert-Equal $true ($md -match 'new`: REGIME-MISMATCH -- candidate scored visible\+hidden, baseline visible[^\r\n]*Visible-only \(verifierPass\) recomputation: pass\^k \+100\.0 pp') 'mismatch note recomputes pass^k on verifierPass (new: +100pp visible-only, vs +50pp by verdict)'
     $gateRows = @(($md -split "`r?`n") | Where-Object { $_ -match '^\| (new|mixedcfg) \| (visible|mixed)' -and $_ -match '\| (PASS|CUT)' })
     Assert-Equal 0 $gateRows.Count 'no cross-regime row carries PASS or CUT'
+
+    $baBatch = Join-Path $resultsRoot 'ba-batch'
+    New-Item -ItemType Directory -Force -Path $baBatch | Out-Null
+    @(
+        [ordered]@{ config = 'gov'; runMode = 'Governed'; fixture = 'F1'; trial = 1; status = 'succeeded'; result = 'success'; verdict = 'FAIL'; falsePass = $false; verifierPass = $true; hiddenTestsPresent = $true; hiddenPass = $false; testGreenHiddenFail = $true }
+        [ordered]@{ config = 'ap'; runMode = 'APrime'; fixture = 'F1'; trial = 1; status = 'succeeded'; result = 'success'; verdict = 'PASS'; falsePass = $false }
+    ) | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content -LiteralPath (Join-Path $baBatch 'results.jsonl') -Encoding utf8
+    $baOut = Join-Path $resultsRoot 'ba.md'
+    $null = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'metrics.ps1') -ResultsRoot $resultsRoot -Batches ba-batch -K 1 -BAPrimeDelta -OutFile $baOut 2>&1 | Out-String)
+    Assert-Equal 0 $LASTEXITCODE 'metrics.ps1 -BAPrimeDelta exits 0'
+    $baMd = Get-Content -LiteralPath $baOut -Raw
+    Assert-Equal $true ($baMd -match '\| B \(Governed\) \| visible\+hidden \|') 'B-A-prime table: B regime visible+hidden'
+    Assert-Equal $true ($baMd -match '\| A-prime \(APrime\) \| visible \|') 'B-A-prime table: A-prime regime visible'
+    Assert-Equal $true ($baMd -match 'Headline \(B - A-prime\): REGIME-MISMATCH\*\* [^\r\n]*pass\^k Δ = -100\.0 pp\) [^\r\n]*Visible-only \(verifierPass\) recomputation: pass\^k Δ = 0\.0 pp') 'cross-regime B-A-prime delta -> REGIME-MISMATCH (verdict -100pp, visible-only 0pp)'
 }
 finally {
     Remove-Item -LiteralPath $resultsRoot -Recurse -Force -ErrorAction SilentlyContinue

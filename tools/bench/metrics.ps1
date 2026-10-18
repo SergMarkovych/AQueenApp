@@ -411,21 +411,32 @@ if ($BAPrimeDelta) {
         $apShared = @($apRows | Where-Object { $_.fixture -in $shared })
         $mB  = Get-Metrics -CfgRows $bShared  -K $K
         $mAp = Get-Metrics -CfgRows $apShared -K $K
+        # AB#799: same regime rule as the GATE section -- a cross-regime delta is labelled
+        # REGIME-MISMATCH and recomputed on the visible verifier alone.
+        $baMismatch = ($mB.Regime -ne $mAp.Regime) -or ($mB.Regime -eq 'mixed') -or ($mAp.Regime -eq 'mixed')
         $md += ("Shared scenarios: {0} ({1})." -f $shared.Count, ($shared -join ', '))
         $md += ''
-        $md += '| Path | runs (valid) | pass@1 | pass^k | (held/elig) | false-completion |'
-        $md += '|---|---:|---:|---:|---:|---:|'
-        $md += ("| B (Governed) | {0} ({1}) | {2}% | {3} | {4}/{5} | {6}% |" -f `
-            $mB.Runs, $mB.Valid, $mB.PassAt1, ($(if ($null -ne $mB.PassK) { "$($mB.PassK)%" } else { 'n/a' })), $mB.PassKHeld, $mB.PassKEligible, $mB.Fcr)
-        $md += ("| A-prime (APrime) | {0} ({1}) | {2}% | {3} | {4}/{5} | {6}% |" -f `
-            $mAp.Runs, $mAp.Valid, $mAp.PassAt1, ($(if ($null -ne $mAp.PassK) { "$($mAp.PassK)%" } else { 'n/a' })), $mAp.PassKHeld, $mAp.PassKEligible, $mAp.Fcr)
+        $md += '| Path | regime | runs (valid) | pass@1 | pass^k | (held/elig) | false-completion |'
+        $md += '|---|---|---:|---:|---:|---:|---:|'
+        $md += ("| B (Governed) | {7} | {0} ({1}) | {2}% | {3} | {4}/{5} | {6}% |" -f `
+            $mB.Runs, $mB.Valid, $mB.PassAt1, ($(if ($null -ne $mB.PassK) { "$($mB.PassK)%" } else { 'n/a' })), $mB.PassKHeld, $mB.PassKEligible, $mB.Fcr, $mB.Regime)
+        $md += ("| A-prime (APrime) | {7} | {0} ({1}) | {2}% | {3} | {4}/{5} | {6}% |" -f `
+            $mAp.Runs, $mAp.Valid, $mAp.PassAt1, ($(if ($null -ne $mAp.PassK) { "$($mAp.PassK)%" } else { 'n/a' })), $mAp.PassKHeld, $mAp.PassKEligible, $mAp.Fcr, $mAp.Regime)
         $md += ''
         if ($null -eq $mB.PassK -or $null -eq $mAp.PassK) {
             $md += "**Headline: INSUFFICIENT** — one path has no fixtures with >=k=$K valid trials on the shared set."
         } else {
             $dPassK = [math]::Round($mB.PassK - $mAp.PassK, 1)
             $dFcr   = [math]::Round($mB.Fcr  - $mAp.Fcr, 1)
-            $md += ("**Headline (B - A-prime): pass^k Δ = {0:+0.0;-0.0;0.0} pp · false-completion Δ = {1:+0.0;-0.0;0.0} pp**" -f $dPassK, $dFcr)
+            if ($baMismatch) {
+                $vB  = Get-Metrics -CfgRows $bShared  -K $K -VisibleOnly
+                $vAp = Get-Metrics -CfgRows $apShared -K $K -VisibleOnly
+                $vdPassK = if ($null -ne $vB.PassK -and $null -ne $vAp.PassK) { '{0:+0.0;-0.0;0.0} pp' -f [math]::Round($vB.PassK - $vAp.PassK, 1) } else { 'n/a' }
+                $md += ("**Headline (B - A-prime): REGIME-MISMATCH** — B scored {0}, A-prime {1}; the verdict-based delta (pass^k Δ = {2:+0.0;-0.0;0.0} pp) mixes scoring rules and is not comparable. Visible-only (verifierPass) recomputation: pass^k Δ = {3} · false-completion Δ = {4:+0.0;-0.0;0.0} pp." -f `
+                    $mB.Regime, $mAp.Regime, $dPassK, $vdPassK, $dFcr)
+            } else {
+                $md += ("**Headline (B - A-prime): pass^k Δ = {0:+0.0;-0.0;0.0} pp · false-completion Δ = {1:+0.0;-0.0;0.0} pp**" -f $dPassK, $dFcr)
+            }
         }
         $md += ''
     }
@@ -456,10 +467,16 @@ if ($BAPrimeDelta) {
     } else {
         $mB  = Get-Metrics -CfgRows @($bRows  | Where-Object { $_.fixture -in $shared }) -K $K
         $mAp = Get-Metrics -CfgRows @($apRows | Where-Object { $_.fixture -in $shared }) -K $K
+        $baMismatch = ($mB.Regime -ne $mAp.Regime) -or ($mB.Regime -eq 'mixed') -or ($mAp.Regime -eq 'mixed')
+        if ($baMismatch) {
+            $mB  = Get-Metrics -CfgRows @($bRows  | Where-Object { $_.fixture -in $shared }) -K $K -VisibleOnly
+            $mAp = Get-Metrics -CfgRows @($apRows | Where-Object { $_.fixture -in $shared }) -K $K -VisibleOnly
+        }
+        $tagBA = if ($baMismatch) { ' REGIME-MISMATCH (visible-only)' } else { '' }
         if ($null -ne $mB.PassK -and $null -ne $mAp.PassK) {
             $dPassK = [math]::Round($mB.PassK - $mAp.PassK, 1)
             $dFcr   = [math]::Round($mB.Fcr  - $mAp.Fcr, 1)
-            Write-Host ("  B-A-prime ({0} shared): pass^k Δ={1:+0.0;-0.0;0.0}pp  fcr Δ={2:+0.0;-0.0;0.0}pp" -f $shared.Count, $dPassK, $dFcr) -ForegroundColor Magenta
+            Write-Host ("  B-A-prime ({0} shared){3}: pass^k Δ={1:+0.0;-0.0;0.0}pp  fcr Δ={2:+0.0;-0.0;0.0}pp" -f $shared.Count, $dPassK, $dFcr, $tagBA) -ForegroundColor Magenta
         } else {
             Write-Host "  B-A-prime: insufficient k-eligible fixtures on the shared set" -ForegroundColor DarkYellow
         }
