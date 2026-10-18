@@ -29,4 +29,7 @@ public sealed record AntRunResult(
     bool CompensationApplied = false,
     // Longest run of consecutive non-advancing steps (ProgressTracker), recorded in
     // shadow mode. Null for ants that do not track progress.
-    int? MaxNonAdvancingStreak = null);
+    int? MaxNonAdvancingStreak = null,
+    // The StopCondition the loop ended on when the terminal re-verify promoted the run
+    // to Success. Null when the run was not promoted.
+    StopCondition? PromotedFrom = null);

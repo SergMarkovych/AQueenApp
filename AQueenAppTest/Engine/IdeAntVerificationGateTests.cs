@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AQueen.App.BackgroundTasks;
+using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.ModelGateway;
@@ -13,6 +15,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Time;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -94,6 +97,122 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(result.FailureHandling, "A promoted Success carries no FailureHandling.");
             Assert.IsTrue(result.SuccessCriteria.All(c => c.Status == CriterionStatus.Pass));
             Assert.IsFalse(result.Escalated, "Terminal re-verify is not the claude-cli escalation.");
+            Assert.AreEqual(StopCondition.VerificationFailed, result.PromotedFrom,
+                "A promoted run records the stop condition it was promoted from.");
+        }
+
+        // The stall and max-steps stops are promotable: the loop ran its course, the
+        // disk already passes, and the marker records which stop was overridden.
+        [TestMethod]
+        public async Task RunAsync_MaxStepsExceededButWorkingDirPasses_PromotesAndRecordsPromotedFrom()
+        {
+            await File.WriteAllTextAsync(_sourcePath, OriginalSource).ConfigureAwait(false);
+            var contract = ProbeContract() with { VerificationRules = [], FailureConditions = [], MaxSteps = 1 };
+            var ant = BuildAnt(new FakeModelGateway(EditFixThenStop));
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, result.Result,
+                "A max-steps stop whose working dir passes the real test must be promoted.");
+            Assert.AreEqual(StopCondition.MaxStepsExceeded, result.PromotedFrom);
+            Assert.IsNull(result.FailureHandling, "A promoted Success carries no FailureHandling.");
+            Assert.AreEqual(1, result.TotalSteps, "The loop stopped at the step cap, not on its own convergence.");
+        }
+
+        [TestMethod]
+        public async Task RunAsync_StuckButWorkingDirPasses_PromotesAndRecordsPromotedFrom()
+        {
+            await File.WriteAllTextAsync(_sourcePath, OriginalSource).ConfigureAwait(false);
+            var contract = ProbeContract() with { VerificationRules = [], FailureConditions = [] };
+            // The same edit_file call every step: the first applies the fix, the repeats
+            // trip the identical-action stall detector at step 3.
+            var ant = BuildAnt(new FakeModelGateway(_ => EditFixResponse(ZeroUsage())));
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, result.Result,
+                "A Stuck stop whose working dir passes the real test must be promoted.");
+            Assert.AreEqual(StopCondition.Stuck, result.PromotedFrom);
+            Assert.IsNull(result.FailureHandling, "A promoted Success carries no FailureHandling.");
+            Assert.AreEqual(3, result.TotalSteps, "The stall detector stopped the run at the third identical action.");
+        }
+
+        // Spec 08 §3 / §7: a resource cap ends the run as a budget stop and stays
+        // visible. A timed-out owner question is a resumable safe-pause. In both cases
+        // the fix is on disk and the real test now passes, but the stop must not be
+        // promoted to Success.
+        [TestMethod]
+        [DataRow(StopCondition.TimeoutExceeded)]
+        [DataRow(StopCondition.TokenBudgetExceeded)]
+        [DataRow(StopCondition.CostBudgetExceeded)]
+        [DataRow(StopCondition.AwaitingInputTimedOut)]
+        public async Task RunAsync_NonPromotableStopButWorkingDirPasses_DoesNotPromote(StopCondition stop)
+        {
+            await File.WriteAllTextAsync(_sourcePath, OriginalSource).ConfigureAwait(false);
+            var (contract, ant) = NonPromotableScenario(stop);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(FixedSource, await File.ReadAllTextAsync(_sourcePath).ConfigureAwait(false),
+                "Precondition: the fix is on disk, so the real test would pass on re-verify.");
+            Assert.AreEqual(OutcomeResult.Stopped, result.Result,
+                "A resource cap or safe-pause must stay a stop, never be promoted to Success.");
+            Assert.IsNotNull(result.FailureHandling, "An un-promoted stop keeps its FailureHandling.");
+            Assert.AreEqual(stop, result.FailureHandling.StopCondition);
+            Assert.IsNull(result.PromotedFrom, "A run that was not promoted carries no PromotedFrom.");
+            Assert.IsFalse(result.Escalated);
+        }
+
+        // The whole eligibility set in one place. IdeAnt never emits ModelError itself,
+        // so its exclusion is only reachable through the predicate.
+        [TestMethod]
+        [DataRow(StopCondition.VerificationFailed, true)]
+        [DataRow(StopCondition.Stuck, true)]
+        [DataRow(StopCondition.MaxStepsExceeded, true)]
+        [DataRow(StopCondition.TimeoutExceeded, false)]
+        [DataRow(StopCondition.TokenBudgetExceeded, false)]
+        [DataRow(StopCondition.CostBudgetExceeded, false)]
+        [DataRow(StopCondition.AwaitingInputTimedOut, false)]
+        [DataRow(StopCondition.ModelError, false)]
+        [DataRow(StopCondition.ContractViolated, false)]
+        public void IsTerminalReverifyEligible_PinsThePromotableSet(StopCondition stop, bool expected)
+        {
+            var walled = new AntRunResult(
+                OutcomeResult.Stopped, 1, 0, ZeroUsage(), [], [], StopFailureHandling(stop));
+
+            var eligible = IdeAnt.IsTerminalReverifyEligible(walled);
+
+            Assert.AreEqual(expected, eligible, $"{stop} eligibility for terminal re-verify");
+        }
+
+        [TestMethod]
+        public void IsTerminalReverifyEligible_EveryStopConditionIsPinned()
+        {
+            var pinned = typeof(IdeAntVerificationGateTests)
+                .GetMethod(nameof(IsTerminalReverifyEligible_PinsThePromotableSet))!
+                .GetCustomAttributes(typeof(DataRowAttribute), inherit: false)
+                .Cast<DataRowAttribute>()
+                .Select(row => (StopCondition)row.Data[0]!)
+                .ToHashSet();
+
+            var unpinned = Enum.GetValues<StopCondition>().Where(c => !pinned.Contains(c)).ToList();
+
+            Assert.AreEqual(0, unpinned.Count,
+                "A new StopCondition must get an explicit eligibility row: " + string.Join(", ", unpinned));
+        }
+
+        [TestMethod]
+        public async Task RunAsync_InLoopConvergence_HasNoPromotedFrom()
+        {
+            await File.WriteAllTextAsync(_sourcePath, OriginalSource).ConfigureAwait(false);
+            var contract = ProbeContract() with { FailureConditions = [] };
+            var ant = BuildAnt(new FakeModelGateway(ReplaceThenStop));
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, result.Result);
+            Assert.AreEqual(1, result.TotalSteps, "Converged in-loop, not via the terminal re-verify.");
+            Assert.IsNull(result.PromotedFrom, "A normal success was not promoted.");
         }
 
         // No-false-completion preserved: the working dir does NOT pass the real test,
@@ -252,6 +371,90 @@ namespace AQueen.Tests.Engine
             return TextResponse("Done.");
         }
 
+        private static ModelResponse EditFixThenSpend(ModelRequest request)
+            => PriorToolCalls(request) == 0
+                ? EditFixResponse(ZeroUsage())
+                : TextResponse("Done.", new ModelUsage(
+                    InputTokens: 10, OutputTokens: 5,
+                    CacheReadTokens: 0, CacheCreationTokens: 0,
+                    Cost: new Money("USD", "1.000000")));
+
+        private static ModelResponse EditFixResponse(ModelUsage usage)
+        {
+            var input = new JsonObject
+            {
+                ["path"] = "src/Calculator.cs",
+                ["oldContent"] = OriginalSource,
+                ["newContent"] = FixedSource,
+            };
+            return ToolUseResponse("call-edit", "edit_file", input, "Whole-file operator fix.", usage);
+        }
+
+        // Step 1 applies the fix at zero cost. Caps: step 2 spends 15 tokens / 1 USD and a
+        // 1 ms-per-read clock trips the timeout at step 2. Safe-pause: step 2 asks the
+        // owner and the awaiter times out.
+        private (ExecutionContract Contract, IdeAnt Ant) NonPromotableScenario(StopCondition stop)
+        {
+            if (stop == StopCondition.AwaitingInputTimedOut)
+            {
+                var askContract = ProbeContract() with { VerificationRules = [], FailureConditions = [] };
+                var askAnt = new IdeAnt(
+                    new FakeModelGateway(EditFixThenAsk),
+                    BuildDispatcher(),
+                    new RunStore(_runsRoot),
+                    TimeProvider.System,
+                    new FakeApprovalGate(ApprovalDecision.Allow("test")),
+                    new ApprovalOptions(),
+                    new TimingOutInputAwaiter(),
+                    TimeSpan.FromSeconds(1));
+                return (askContract, askAnt);
+            }
+
+            var capAnt = new IdeAnt(
+                new FakeModelGateway(EditFixThenSpend),
+                BuildDispatcher(),
+                new RunStore(_runsRoot),
+                new TickingClock());
+            return (CapContract(stop), capAnt);
+        }
+
+        private static ModelResponse EditFixThenAsk(ModelRequest request)
+            => PriorToolCalls(request) == 0
+                ? EditFixResponse(ZeroUsage())
+                : ToolUseResponse("call-ask", "ask_owner", new JsonObject { ["question"] = "Ship it?" }, "Checking with the owner.");
+
+        private static FailureHandling StopFailureHandling(StopCondition stop)
+            => new(
+                StopCondition: stop,
+                CapturedObservedState: new Observation("v1-ide-observation", JsonDocument.Parse("{}").RootElement),
+                LastActions: [],
+                VerificationFailure: null,
+                EnvironmentSnapshotRef: string.Empty,
+                LedgerRefs: [],
+                EscalationTarget: "queen",
+                HealerCandidate: false);
+
+        // Only the targeted cap is tight; the other two are out of reach so each
+        // DataRow stops on exactly the condition under test.
+        private ExecutionContract CapContract(StopCondition cap)
+        {
+            var contract = ProbeContract() with
+            {
+                VerificationRules = [],
+                FailureConditions = [],
+                Timeout = new Duration(TimeSpan.FromHours(1)),
+                TokenBudget = 1_000_000,
+                CostBudget = new Money("USD", "100.000000"),
+            };
+            return cap switch
+            {
+                StopCondition.TimeoutExceeded => contract with { Timeout = new Duration(TimeSpan.FromMilliseconds(1)) },
+                StopCondition.TokenBudgetExceeded => contract with { TokenBudget = 5 },
+                StopCondition.CostBudgetExceeded => contract with { CostBudget = new Money("USD", "0.500000") },
+                _ => throw new ArgumentOutOfRangeException(nameof(cap), cap, "Not a resource cap."),
+            };
+        }
+
         private static int PriorToolCalls(ModelRequest request)
             => request.Messages
                 .Where(m => m.Role == MessageRole.Assistant)
@@ -272,6 +475,9 @@ namespace AQueen.Tests.Engine
             "namespace SampleProject;\n\npublic static class Calculator\n{\n    public static int Add(int x, int y) => x + y;\n}\n";
 
         private static ModelResponse ToolUseResponse(string toolCallId, string toolName, JsonObject input, string thought)
+            => ToolUseResponse(toolCallId, toolName, input, thought, ZeroUsage());
+
+        private static ModelResponse ToolUseResponse(string toolCallId, string toolName, JsonObject input, string thought, ModelUsage usage)
             => new(
                 CallId: Ulid.New(),
                 ModelId: "fake-model",
@@ -281,18 +487,21 @@ namespace AQueen.Tests.Engine
                     new ToolUseBlock(toolCallId, toolName, JsonSerializer.SerializeToElement(input)),
                 ],
                 StopReason: StopReason.ToolUse,
-                Usage: ZeroUsage(),
+                Usage: usage,
                 Attempt: 1,
                 DurationMs: 1,
                 TotalDurationMs: 1);
 
         private static ModelResponse TextResponse(string text)
+            => TextResponse(text, ZeroUsage());
+
+        private static ModelResponse TextResponse(string text, ModelUsage usage)
             => new(
                 CallId: Ulid.New(),
                 ModelId: "fake-model",
                 Content: [new TextBlock(text)],
                 StopReason: StopReason.EndTurn,
-                Usage: ZeroUsage(),
+                Usage: usage,
                 Attempt: 1,
                 DurationMs: 1,
                 TotalDurationMs: 1);
@@ -323,6 +532,31 @@ namespace AQueen.Tests.Engine
                 }
                 return Task.FromResult(TextResponse("Done."));
             }
+        }
+
+        // Each read advances 1 ms, so consecutive steps record strictly increasing live
+        // elapsed time without depending on wall-clock speed.
+        private sealed class TickingClock : TimeProvider
+        {
+            private DateTimeOffset _now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+            public override DateTimeOffset GetUtcNow()
+            {
+                var snapshot = _now;
+                _now += TimeSpan.FromMilliseconds(1);
+                return snapshot;
+            }
+        }
+
+        // The owner never answers: drives the AwaitingInputTimedOut safe-pause.
+        private sealed class TimingOutInputAwaiter : IRunInputAwaiter
+        {
+            public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+                => Task.FromException<string>(new TimeoutException("no answer"));
+
+            public bool TryResolve(string runId, string answer) => false;
+
+            public bool TryResolveSingle(string answer) => false;
         }
 
         // Deterministic approval gate double — returns a scripted decision, counts

@@ -30,4 +30,9 @@ public sealed record Outcome(
     // Longest run of consecutive non-advancing steps (spec 08 §2), measured but never
     // enforced. Null (omitted from JSON) for runs that did not track it, including every
     // outcome.json written before the field existed.
-    int? MaxNonAdvancingStreak = null);
+    int? MaxNonAdvancingStreak = null,
+    // The StopCondition a non-success run ended on before a ground-truth re-verify
+    // promoted it to Success (IdeAnt terminal re-verify, or the Queen's reference-test
+    // promotion). Null (omitted from JSON) when the run was not promoted, including
+    // every outcome.json written before the field existed.
+    StopCondition? PromotedFrom = null);

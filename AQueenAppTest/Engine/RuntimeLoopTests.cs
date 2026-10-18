@@ -363,6 +363,83 @@ namespace AQueen.Tests.Engine
                 "an armed recall that produced no usable context still lifts the floor");
         }
 
+        // AB#794: the Queen copies the promotion marker onto the persisted Outcome, both
+        // when the Ant's terminal re-verify promoted the run and when the Queen's own
+        // reference-test reconciliation promotes a VerificationFailed Ant result.
+        [TestMethod]
+        public async Task Queen_RunAsync_AntPromotedRun_PersistsPromotedFrom()
+        {
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 3, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null,
+                PromotedFrom: StopCondition.Stuck));
+
+            var (outcome, json) = await RunScriptedQueenAsync(ant).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            Assert.AreEqual(StopCondition.Stuck, outcome.PromotedFrom);
+            Assert.AreEqual("stuck", json["promotedFrom"]?.GetValue<string>(), "outcome.json must carry the marker");
+        }
+
+        [TestMethod]
+        public async Task Queen_RunAsync_QueenPromotedRun_PersistsPromotedFrom()
+        {
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Failure, 3, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [],
+                VerificationFailedHandling()));
+
+            var (outcome, json) = await RunScriptedQueenAsync(ant).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, "Precondition: the Queen promoted the Failure.");
+            Assert.IsNull(outcome.FailureHandling);
+            Assert.AreEqual(StopCondition.VerificationFailed, outcome.PromotedFrom);
+            Assert.AreEqual("verificationFailed", json["promotedFrom"]?.GetValue<string>(), "outcome.json must carry the marker");
+        }
+
+        [TestMethod]
+        public async Task Queen_RunAsync_PlainSuccess_PersistsNoPromotedFrom()
+        {
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+
+            var (outcome, json) = await RunScriptedQueenAsync(ant).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            Assert.IsNull(outcome.PromotedFrom);
+            Assert.IsFalse(json.ContainsKey("promotedFrom"), "an unpromoted outcome.json omits the field");
+        }
+
+        private async Task<(Outcome Outcome, JsonObject Json)> RunScriptedQueenAsync(IExecutionAnt ant)
+        {
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false), ant);
+            var runId = Ulid.New();
+
+            var outcome = await queen
+                .RunAsync(runId, $"Make all tests in {_fixtureDir} pass without modifying test files.", _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            var json = JsonNode.Parse(
+                await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "outcome.json")).ConfigureAwait(false))!.AsObject();
+            return (outcome, json);
+        }
+
+        private static FailureHandling VerificationFailedHandling() => new(
+            StopCondition: StopCondition.VerificationFailed,
+            CapturedObservedState: new Observation("v1-ide-observation", JsonDocument.Parse("{}").RootElement),
+            LastActions: [],
+            VerificationFailure: null,
+            EnvironmentSnapshotRef: string.Empty,
+            LedgerRefs: [],
+            EscalationTarget: "queen",
+            HealerCandidate: true);
+
+        // Returns a fixed result so the Queen's Outcome mapping is observed without a loop.
+        private sealed class ScriptedAnt(AntRunResult result) : IExecutionAnt
+        {
+            public Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext recall, CancellationToken ct)
+                => Task.FromResult(result);
+        }
+
         // Instance, not static: it now needs _runsRoot for the content store. All five
         // callers are instance test methods, so this is a smaller change than threading
         // the path through every call site.

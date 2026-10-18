@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Deliberation;
 using AQueen.Types;
 using AQueen.Types.Enums;
@@ -273,6 +274,57 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(handling);
         }
 
+        // A Failure the Queen promotes to Success records the Ant's original stop.
+        [TestMethod]
+        public void ResolvePromotedFrom_QueenPromotesFailure_ReturnsAntStopCondition()
+        {
+            var fh = BuildFailureHandling(StopCondition.VerificationFailed);
+            var augmented = new List<CriterionResult>
+            {
+                new CriterionResult("ref-tests-pass", CriterionStatus.Pass),
+            };
+            var ant = BuildAntResult(OutcomeResult.Failure, fh, promotedFrom: null);
+            var (finalResult, _) = Queen.ApplyReferenceTestPatching(ant.Result, ant.FailureHandling, augmented, []);
+
+            var promotedFrom = Queen.ResolvePromotedFrom(ant, finalResult);
+
+            Assert.AreEqual(OutcomeResult.Success, finalResult, "Precondition: the Queen promoted the run.");
+            Assert.AreEqual(StopCondition.VerificationFailed, promotedFrom);
+        }
+
+        [TestMethod]
+        public void ResolvePromotedFrom_AntReverifyPromotion_CarriesAntMarker()
+        {
+            var ant = BuildAntResult(OutcomeResult.Success, failureHandling: null, promotedFrom: StopCondition.Stuck);
+
+            var promotedFrom = Queen.ResolvePromotedFrom(ant, OutcomeResult.Success);
+
+            Assert.AreEqual(StopCondition.Stuck, promotedFrom);
+        }
+
+        [TestMethod]
+        public void ResolvePromotedFrom_NormalSuccess_IsNull()
+        {
+            var ant = BuildAntResult(OutcomeResult.Success, failureHandling: null, promotedFrom: null);
+
+            Assert.IsNull(Queen.ResolvePromotedFrom(ant, OutcomeResult.Success));
+        }
+
+        // A non-success final outcome was not promoted, whatever the Ant reported:
+        // an un-promoted Failure, or a promoted Ant Success the reference tests demoted.
+        [TestMethod]
+        public void ResolvePromotedFrom_FinalNonSuccess_IsNull()
+        {
+            var failed = BuildAntResult(OutcomeResult.Failure, BuildFailureHandling(StopCondition.VerificationFailed), promotedFrom: null);
+            var demoted = BuildAntResult(OutcomeResult.Success, failureHandling: null, promotedFrom: StopCondition.MaxStepsExceeded);
+
+            var fromFailed = Queen.ResolvePromotedFrom(failed, OutcomeResult.Failure);
+            var fromDemoted = Queen.ResolvePromotedFrom(demoted, OutcomeResult.Failure);
+
+            Assert.IsNull(fromFailed);
+            Assert.IsNull(fromDemoted);
+        }
+
         // AB#747: the fail-closed total-failure path. When ResolveAsync throws, Queen
         // maps every recalled claim to Resolved=false so the total failure raises the
         // Critic floor exactly like a single unresolved claim — never fail-open to null.
@@ -303,6 +355,18 @@ namespace AQueen.Tests.Engine
             ConflictsWith: [],
             SupersededCount: 0,
             Suspect: true);
+
+        private static AntRunResult BuildAntResult(
+            OutcomeResult result, FailureHandling? failureHandling, StopCondition? promotedFrom)
+            => new(
+                Result: result,
+                TotalSteps: 1,
+                TotalDurationMs: 0,
+                TotalUsage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0")),
+                SuccessCriteria: [],
+                Ledger: [],
+                FailureHandling: failureHandling,
+                PromotedFrom: promotedFrom);
 
         private static FailureHandling BuildFailureHandling(StopCondition cond)
         {

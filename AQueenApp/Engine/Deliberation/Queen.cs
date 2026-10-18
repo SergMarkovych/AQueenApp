@@ -265,7 +265,8 @@ public sealed class Queen
             SemanticGradeNotes: semanticGradeNotes,
             Escalated: antResult.Escalated,
             Escalation: antResult.Escalation,
-            MaxNonAdvancingStreak: antResult.MaxNonAdvancingStreak);
+            MaxNonAdvancingStreak: antResult.MaxNonAdvancingStreak,
+            PromotedFrom: ResolvePromotedFrom(antResult, finalResult));
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 
@@ -457,6 +458,25 @@ public sealed class Queen
     // corresponds to the criteria-evaluation path.
     internal static bool IsPromotableStopCondition(FailureHandling? failureHandling)
         => failureHandling is { StopCondition: StopCondition.VerificationFailed };
+
+    // Which StopCondition a Success outcome was promoted from, or null when it was not
+    // promoted. A non-success Ant result that ends Success here was promoted by
+    // ApplyReferenceTestPatching, so its own FailureHandling names the original stop;
+    // an Ant Success carries the Ant's own terminal re-verify marker. A final non-success
+    // (including a Direction-1 demotion of a promoted Ant Success) is never "promoted".
+    internal static StopCondition? ResolvePromotedFrom(AntRunResult antResult, OutcomeResult finalResult)
+    {
+        ArgumentNullException.ThrowIfNull(antResult);
+        if (finalResult != OutcomeResult.Success)
+        {
+            return null;
+        }
+        if (antResult.Result == OutcomeResult.Success)
+        {
+            return antResult.PromotedFrom;
+        }
+        return antResult.FailureHandling?.StopCondition;
+    }
 
     // Synthesize a FailureHandling for the reference-test failure path.
     // Extracted as a static helper so AB#35's behavior can be unit-tested
