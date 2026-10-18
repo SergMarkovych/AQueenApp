@@ -32,4 +32,8 @@ public sealed record AntRunResult(
     int? MaxNonAdvancingStreak = null,
     // The StopCondition the loop ended on when the terminal re-verify promoted the run
     // to Success. Null when the run was not promoted.
-    StopCondition? PromotedFrom = null);
+    StopCondition? PromotedFrom = null,
+    // Spec 08 §4 claim-then-stall signal: whether the model's last turn before a
+    // non-success stop was a completion claim (a well-formed turn with no tool call).
+    // Null when the run succeeded.
+    bool? ClaimedDoneBeforeStop = null);

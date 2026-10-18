@@ -379,6 +379,7 @@ public sealed class IdeAnt : IExecutionAnt
             SuccessCriteria = criteria,
             FailureHandling = null,
             PromotedFrom = walledResult.FailureHandling?.StopCondition,
+            ClaimedDoneBeforeStop = null,
         };
     }
 
@@ -466,6 +467,7 @@ public sealed class IdeAnt : IExecutionAnt
             FailureHandling = null,
             Escalated = true,
             Escalation = escalationInfo,
+            ClaimedDoneBeforeStop = null,
         };
     }
 
@@ -482,16 +484,21 @@ public sealed class IdeAnt : IExecutionAnt
             + "When you are done, run the test command and confirm it passes.";
 
     // Every exit of the step loop (each Stop and Success) returns through here, so the
-    // shadow-mode progress measurement lands on all of them without threading the
-    // tracker into each result builder.
+    // shadow-mode progress measurement and the claim-then-stall signal land on all of
+    // them without threading the trackers into each result builder.
     private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, RecallContext? recall, CancellationToken ct)
     {
         var progress = new ProgressTracker();
-        var result = await RunStepsAsync(contract, recall, progress, ct).ConfigureAwait(false);
-        return result with { MaxNonAdvancingStreak = progress.MeasuredMaxStreak };
+        var claim = new CompletionClaimTracker();
+        var result = await RunStepsAsync(contract, recall, progress, claim, ct).ConfigureAwait(false);
+        return result with
+        {
+            MaxNonAdvancingStreak = progress.MeasuredMaxStreak,
+            ClaimedDoneBeforeStop = result.Result == OutcomeResult.Success ? null : claim.LastTurnClaimedDone,
+        };
     }
 
-    private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, ProgressTracker progress, CancellationToken ct)
+    private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, ProgressTracker progress, CompletionClaimTracker claim, CancellationToken ct)
     {
         var workingDir = contract.Environment.WorkingDir;
         var runStart = _clock.GetUtcNow();
@@ -630,6 +637,11 @@ public sealed class IdeAnt : IExecutionAnt
                 .RunActivityAsync(step, "model", token => _gateway.CallAsync(request, token), ct)
                 .ConfigureAwait(false);
             usage.Add(response.Usage);
+
+            // Classified on receipt, before the budget checks, so a stop on the turn that
+            // crossed a budget reflects that turn. The response is journaled, so a resume
+            // replays it here and rebuilds the same value.
+            claim.Observe(response);
 
             if (usage.TotalTokens > contract.TokenBudget)
             {
@@ -1773,6 +1785,24 @@ public sealed class IdeAnt : IExecutionAnt
                 .ConfigureAwait(false);
             return (value, false);
         }
+    }
+
+    // A completion claim is a well-formed turn that ends without a tool call: the model
+    // stopped of its own accord (end_turn / stop_sequence) and asked for nothing more.
+    // A truncated (max_tokens) or errored turn, or a tool_use turn whose call did not
+    // survive parsing, is malformed rather than a claim.
+    internal static bool IsCompletionClaim(ModelResponse response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        return response.StopReason is StopReason.EndTurn or StopReason.StopSequence
+            && !response.Content.OfType<ToolUseBlock>().Any();
+    }
+
+    private sealed class CompletionClaimTracker
+    {
+        public bool LastTurnClaimedDone { get; private set; }
+
+        public void Observe(ModelResponse response) => LastTurnClaimedDone = IsCompletionClaim(response);
     }
 
     // Accumulates per-call usage into run totals.

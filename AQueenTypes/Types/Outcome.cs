@@ -35,4 +35,9 @@ public sealed record Outcome(
     // promoted it to Success (IdeAnt terminal re-verify, or the Queen's reference-test
     // promotion). Null (omitted from JSON) when the run was not promoted, including
     // every outcome.json written before the field existed.
-    StopCondition? PromotedFrom = null);
+    StopCondition? PromotedFrom = null,
+    // Spec 08 §4 claim-then-stall: for a non-success run, whether the agent's last turn
+    // before the stop claimed completion (no tool call). Reported as its own metric and
+    // never folded into false-completion. Null (omitted from JSON) for a successful run
+    // and for every outcome.json written before the field existed.
+    bool? ClaimedDoneBeforeStop = null);

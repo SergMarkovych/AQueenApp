@@ -266,7 +266,8 @@ public sealed class Queen
             Escalated: antResult.Escalated,
             Escalation: antResult.Escalation,
             MaxNonAdvancingStreak: antResult.MaxNonAdvancingStreak,
-            PromotedFrom: ResolvePromotedFrom(antResult, finalResult));
+            PromotedFrom: ResolvePromotedFrom(antResult, finalResult),
+            ClaimedDoneBeforeStop: ResolveClaimedDoneBeforeStop(antResult, finalResult));
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 
@@ -476,6 +477,15 @@ public sealed class Queen
             return antResult.PromotedFrom;
         }
         return antResult.FailureHandling?.StopCondition;
+    }
+
+    // The claim-then-stall signal belongs to non-success outcomes only: a run the Queen
+    // promoted to Success drops it. A demoted Ant Success stays null — that run did not
+    // stop, it was graded down, and the Ant recorded no claim for it.
+    internal static bool? ResolveClaimedDoneBeforeStop(AntRunResult antResult, OutcomeResult finalResult)
+    {
+        ArgumentNullException.ThrowIfNull(antResult);
+        return finalResult == OutcomeResult.Success ? null : antResult.ClaimedDoneBeforeStop;
     }
 
     // Synthesize a FailureHandling for the reference-test failure path.

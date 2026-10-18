@@ -478,6 +478,10 @@ public sealed class RunStore
         {
             sb.Append("- **Promoted from:** ").Append(promotedFrom).Append('\n');
         }
+        if (outcome.ClaimedDoneBeforeStop is { } claimedDone)
+        {
+            sb.Append("- **Claimed done before stop:** ").Append(claimedDone ? "yes" : "no").Append('\n');
+        }
         // AB#570: surface the escalation audit (cost/turns/diff) in the human-readable
         // outcome too, not just outcome.json. Read from outcome.json fields, so the .md
         // stays regeneratable. Only present when escalation was attempted.

@@ -408,6 +408,41 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(json.ContainsKey("promotedFrom"), "an unpromoted outcome.json omits the field");
         }
 
+        [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task Queen_RunAsync_StoppedRun_PersistsClaimedDoneBeforeStop(bool claimed)
+        {
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Stopped, 3, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Fail)], [],
+                StopHandling(StopCondition.MaxStepsExceeded),
+                ClaimedDoneBeforeStop: claimed));
+
+            var (outcome, json) = await RunScriptedQueenAsync(ant).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Stopped, outcome.Result);
+            Assert.AreEqual(claimed, outcome.ClaimedDoneBeforeStop);
+            Assert.AreEqual(claimed, json["claimedDoneBeforeStop"]?.GetValue<bool>(), "outcome.json must carry the signal, false included");
+        }
+
+        [TestMethod]
+        public async Task Queen_RunAsync_QueenPromotedRun_DropsClaimedDoneBeforeStop()
+        {
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Failure, 3, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [],
+                VerificationFailedHandling(),
+                ClaimedDoneBeforeStop: true));
+
+            var (outcome, json) = await RunScriptedQueenAsync(ant).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, "Precondition: the Queen promoted the Failure.");
+            Assert.IsNull(outcome.ClaimedDoneBeforeStop);
+            Assert.IsFalse(json.ContainsKey("claimedDoneBeforeStop"), "a successful outcome.json omits the field");
+        }
+
+        private static FailureHandling StopHandling(StopCondition stopCondition)
+            => VerificationFailedHandling() with { StopCondition = stopCondition };
+
         private async Task<(Outcome Outcome, JsonObject Json)> RunScriptedQueenAsync(IExecutionAnt ant)
         {
             var runStore = new RunStore(_runsRoot);

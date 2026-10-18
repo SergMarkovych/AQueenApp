@@ -104,6 +104,20 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task EscalationEnabled_Walled_DelegateFixesIt_CarriesNoClaimSignal()
+        {
+            var contract = PassingContract(_workingDir, Ulid.New(), maxSteps: 10);
+            var gateway = new SameActionGateway();
+            var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath);
+            var ant = BuildAnt(gateway, new RunStore(_runsRoot), fakeDelegate, enabled: true);
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(OutcomeResult.Success, result.Result, "Precondition: the delegate rescued the run.");
+            Assert.IsNull(result.ClaimedDoneBeforeStop, "The signal belongs to non-success outcomes only.");
+        }
+
+        [TestMethod]
         public async Task EscalationEnabled_Walled_DelegateFails_ReturnsOriginalWalledResult()
         {
             // The delegate runs but reports failure. The walled result must be
