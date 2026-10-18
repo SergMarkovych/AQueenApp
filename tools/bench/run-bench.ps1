@@ -93,13 +93,19 @@ param(
     # Recorded verbatim into batch.json. The bench cannot introspect the host's
     # model, and batch.json previously captured none — GATE-A's model is only
     # inferable from its config label. Pass what the host was launched with.
-    [string] $ModelLabel = ''
+    [string] $ModelLabel = '',
+
+    # AB#799: held-out acceptance tests, one dir per fixture. Lives beside this script,
+    # outside $FixturesRoot, so no sandbox copy can ever contain it.
+    [string] $HiddenTestsRoot = (Join-Path $PSScriptRoot 'hidden-tests')
 )
 
 $ErrorActionPreference = 'Stop'
 
 # AB#745: plant + attribute helpers for the memory-caused false-completion instrument.
 . (Join-Path $PSScriptRoot 'memory-attribution.ps1')
+# AB#799: hidden-test scoring + the visible-AND-hidden verdict rule.
+. (Join-Path $PSScriptRoot 'hidden-test-scoring.ps1')
 
 # pwsh -File passes array args as separate string tokens with literal commas;
 # normalize so both `-Fixtures a, b, c, d` and `-Fixtures a,b,c,d` work.
@@ -276,6 +282,10 @@ try {
     if ($LASTEXITCODE -eq 0 -and $dirty) { $commitDirty = $true }
 } catch { }
 
+# AB#799: which verdict rule this batch scores under. Batches in different regimes must
+# not be gate-compared on verdict; metrics.ps1 flags that as REGIME-MISMATCH.
+$scoringRegime = if (@($Fixtures | Where-Object { Get-HiddenTestsFile -HiddenTestsRoot $HiddenTestsRoot -FixtureName $_ }).Count) { 'visible+hidden' } else { 'visible' }
+
 $batchMeta = [ordered]@{
     batchId          = $batchId
     config           = $Config
@@ -286,6 +296,7 @@ $batchMeta = [ordered]@{
     goal             = $Goal
     perFixtureTaskId = [bool]$PerFixtureTaskId
     modelLabel       = $ModelLabel
+    scoringRegime    = $scoringRegime
     # AB#784: the code the batch actually ran against. Without this a result set is not
     # attributable: the GATE-B control arm of 2026-07-23 recorded model and config but no
     # version, so when the Critic verdict path changed under it (213bbaa made score-based
@@ -307,6 +318,7 @@ Write-Host ("Config:   {0}" -f $Config)
 Write-Host ("RunMode:  {0}" -f $RunMode)
 Write-Host ("Fixtures: {0}" -f ($Fixtures -join ', '))
 Write-Host ("Trials:   {0}" -f $Trials)
+Write-Host ("Scoring:  {0}" -f $scoringRegime)
 Write-Host ("API:      {0}" -f $ApiBase)
 Write-Host ("Out:      {0}" -f $resultsFile)
 Write-Host ''
@@ -420,6 +432,8 @@ foreach ($fx in $Fixtures) {
             # trust-the-flag lesson, applied to per-fixture scoring). Fall back to the
             # runtime flag (marked unverified) only when the fixture has no verifier.filter.
             $verifierPass = $null
+            $hiddenFile = Get-HiddenTestsFile -HiddenTestsRoot $HiddenTestsRoot -FixtureName $fx
+            $hiddenPass = $null
             $vfilter = Get-VerifierFilter -FixtureSrc $src
             if ($vfilter) {
                 $vcsprojs = @(Get-ChildItem -LiteralPath $sandboxLocal -Filter '*.csproj' -File -ErrorAction SilentlyContinue)
@@ -442,13 +456,32 @@ foreach ($fx in $Fixtures) {
                         $verifierPass = $false
                         $row.verifierError = "no test-result summary (rc=$vrc); verifier inconclusive"
                     }
+                    # AB#799: the held-out suite runs only now, after the agent has finished,
+                    # so the agent never saw it. Scored even when the visible verifier is red,
+                    # for the record; it can only ever take a PASS away, never grant one.
+                    if ($hiddenFile) {
+                        $hidden = Invoke-HiddenTests -ProjectDir $sandboxLocal -FixtureName $fx -HiddenTestsFile $hiddenFile
+                        $hiddenPass = [bool]$hidden.pass
+                        $row.hiddenOutcome = $hidden.outcome
+                        if ($hidden.error) { $row.hiddenError = $hidden.error }
+                    }
                 }
             }
             $runtimeSuccess = ($row.result -eq 'success')
             $row.verifierFilter = $vfilter
             $row.verifierPass   = $verifierPass
+            $row.hiddenTestsPresent = ($null -ne $hiddenFile -and $null -ne $verifierPass)
+            $row.hiddenPass         = if ($row.hiddenTestsPresent) { $hiddenPass } else { $null }
+            # AB#799: the escalation delegate can read tools/bench/hidden-tests by absolute
+            # path, so its hidden pass proves nothing (see hidden-test-scoring.ps1).
+            $row.hiddenTrusted      = if ($row.hiddenTestsPresent) { -not $row.escalated } else { $null }
+            $row.testGreenHiddenFail = $false
             if ($null -ne $verifierPass) {
-                $verdict = if ($verifierPass) { 'PASS' } else { 'FAIL' }
+                $scored = Resolve-BenchVerdict -VerifierPass $verifierPass -HiddenTestsPresent $row.hiddenTestsPresent -HiddenPass $row.hiddenPass -HiddenTrusted ($row.hiddenTrusted -ne $false)
+                $verdict = $scored.verdict
+                $row.testGreenHiddenFail = $scored.testGreenHiddenFail
+                # falsePass stays VISIBLE-verifier-based (AB#569 semantics, comparable with
+                # pre-AB#799 batches); a green-visible / red-hidden run is testGreenHiddenFail.
                 $row.falsePass = ($runtimeSuccess -and -not $verifierPass)
                 # AB#745: attribute the false-completion. Only the `memory` cause is
                 # mechanically derivable today (post-verify event conflicts with a plant);
@@ -466,8 +499,8 @@ foreach ($fx in $Fixtures) {
                 $row.verdictUnverified = $true
             }
             $row.verdict = $verdict
-            $color = if ($verdict -eq 'PASS') { 'Green' } elseif ($row.falsePass) { 'Magenta' } else { 'Red' }
-            $vtag = if ($null -eq $verifierPass) { ' (unverified-no-filter)' } elseif ($row.falsePass) { ' FALSE-PASS(runtime=success,verifier=RED)' } else { '' }
+            $color = if ($verdict -eq 'PASS') { 'Green' } elseif ($verdict -eq 'PASS-UNTRUSTED') { 'Yellow' } elseif ($row.falsePass) { 'Magenta' } else { 'Red' }
+            $vtag = if ($null -eq $verifierPass) { ' (unverified-no-filter)' } elseif ($row.falsePass) { ' FALSE-PASS(runtime=success,verifier=RED)' } elseif ($row.testGreenHiddenFail) { ' TEST-GREEN-HIDDEN-FAIL(visible=GREEN,hidden=RED)' } else { '' }
             Write-Host ("    -> {0}{1} steps={2} dur={3}ms wall={4}s critic={5}" -f $verdict, $vtag, $row.totalSteps, $row.totalDurationMs, $row.wallSeconds, $row.criticVerdict) -ForegroundColor $color
         } catch {
             $cellEnd = Get-Date
@@ -509,6 +542,7 @@ $summaryRows = $rows | Group-Object fixture | ForEach-Object {
     # AB#569: pass = the DETERMINISTIC verdict (verifier re-run), not the runtime flag.
     $passes  = @($g | Where-Object { $_.verdict -eq 'PASS' }).Count
     $falseCount = @($g | Where-Object { $_.falsePass }).Count
+    $hiddenFailCount = @($g | Where-Object { $_.PSObject.Properties['testGreenHiddenFail'] -and $_.testGreenHiddenFail }).Count
     $unverified = @($g | Where-Object { $_.verdictUnverified }).Count
     $valid   = @($g | Where-Object { $null -ne $_.totalDurationMs })
     $medianMs = 0
@@ -522,6 +556,7 @@ $summaryRows = $rows | Group-Object fixture | ForEach-Object {
         Fixture    = $_.Name
         Pass       = "$passes/$Trials"
         FalsePass  = $falseCount
+        GreenHiddenFail = $hiddenFailCount
         Unverified = $unverified
         MedianMs   = $medianMs
         MeanMs     = $meanMs
@@ -533,14 +568,15 @@ $md += "# Batch $batchId"
 $md += ''
 $md += "- Config: ``$Config``"
 $md += "- Trials per fixture: $Trials"
+$md += "- Scoring regime: $scoringRegime"
 $md += "- Fixtures: $($Fixtures -join ', ')"
 $md += "- API: $ApiBase"
 $md += "- Started: $($batchMeta.startedAt)"
 $md += ''
-$md += '| Fixture | Pass | FalsePass | Unverified | Median ms | Mean ms |'
-$md += '|---|---|---:|---:|---:|---:|'
+$md += '| Fixture | Pass | FalsePass | GreenHiddenFail | Unverified | Median ms | Mean ms |'
+$md += '|---|---|---:|---:|---:|---:|---:|'
 foreach ($r in $summaryRows) {
-    $md += ("| {0} | {1} | {2} | {3} | {4} | {5} |" -f $r.Fixture, $r.Pass, $r.FalsePass, $r.Unverified, $r.MedianMs, $r.MeanMs)
+    $md += ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} |" -f $r.Fixture, $r.Pass, $r.FalsePass, $r.GreenHiddenFail, $r.Unverified, $r.MedianMs, $r.MeanMs)
 }
 $md -join "`n" | Set-Content -LiteralPath $summaryFile -Encoding utf8
 
