@@ -1,10 +1,12 @@
 using System.Text.Json;
 using AQueen.App.Engine.Deliberation;
 using AQueen.Types;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Time;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Baseline;
 
@@ -24,14 +26,15 @@ public sealed class BaselineContractBuilder
 {
     // Budget / bound defaults mirror Planner's v1 defaults so A-prime gets the
     // same resource envelope a governed run gets — the baseline must not be
-    // handicapped by smaller budgets.
+    // handicapped by smaller budgets. Cost and timeout come from the same
+    // ContractBudgets options the Planner reads.
     private const int DefaultMaxSteps = 30;
     private const int DefaultTokenBudget = 200_000;
-    private const string DefaultCostBudgetUsd = "1.00";
     private const string DefaultModelProfileRef = "claude-sonnet-4-6";
-    private static readonly Duration DefaultTimeout = new(TimeSpan.FromMinutes(5));
 
     private readonly TimeProvider _clock;
+    private readonly Duration _timeout;
+    private readonly string _costBudgetUsd;
 
     public BaselineContractBuilder()
         : this(TimeProvider.System)
@@ -39,9 +42,22 @@ public sealed class BaselineContractBuilder
     }
 
     public BaselineContractBuilder(TimeProvider clock)
+        : this(clock, null)
+    {
+    }
+
+    public BaselineContractBuilder(TimeProvider clock, IOptions<ContractBudgetOptions>? budgets)
     {
         ArgumentNullException.ThrowIfNull(clock);
+        var budget = budgets?.Value ?? new ContractBudgetOptions();
+        var budgetError = ContractBudgetOptions.Validate(budget);
+        if (budgetError is not null)
+        {
+            throw new ArgumentOutOfRangeException(nameof(budgets), budgetError);
+        }
         _clock = clock;
+        _timeout = new Duration(budget.Timeout);
+        _costBudgetUsd = budget.FormatCostBudgetUsd();
     }
 
     public ExecutionContract Build(string goal, string workingDir, Ulid runId)
@@ -90,9 +106,9 @@ public sealed class BaselineContractBuilder
             ForbiddenActions: [],
             ObservationSchema: ObservationSchema(),
             MaxSteps: DefaultMaxSteps,
-            Timeout: DefaultTimeout,
+            Timeout: _timeout,
             TokenBudget: DefaultTokenBudget,
-            CostBudget: new Money("USD", DefaultCostBudgetUsd),
+            CostBudget: new Money("USD", _costBudgetUsd),
             AutonomyLevel: AutonomyLevel.Bounded,
             // The marker that downstream audit/metrics use to tell an A-prime run
             // apart from a governed (v1-default) run.
@@ -101,7 +117,7 @@ public sealed class BaselineContractBuilder
             ModelProfileRef: DefaultModelProfileRef,
             CreatedAt: createdAt,
             SealedAt: createdAt,
-            ExpiresAt: createdAt + DefaultTimeout.Value,
+            ExpiresAt: createdAt + _timeout.Value,
             Domain: null,
             RiskClass: RiskClass.Low,
             EvidenceRequired: false,

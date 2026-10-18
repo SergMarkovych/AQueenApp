@@ -181,6 +181,14 @@ public static partial class ServicesExtensions
         // LLM judge never sees these values. Critic resolves it via IOptions.
         services.Configure<AcceptancePolicy>(
             configuration.GetSection(AcceptancePolicy.SectionName));
+        // Budgets are safety caps: a bad value must stop the host at boot, not fail
+        // each run later when the Planner is first resolved.
+        services.AddOptions<ContractBudgetOptions>()
+            .Bind(configuration.GetSection(ContractBudgetOptions.SectionName))
+            .Validate(
+                options => ContractBudgetOptions.Validate(options) is null,
+                $"{ContractBudgetOptions.SectionName}: CostBudgetUsd and TimeoutMinutes must be positive.")
+            .ValidateOnStart();
 
         services.AddScoped<Critic>();
         services.AddScoped<SemanticGrader>();

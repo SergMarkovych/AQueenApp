@@ -2,6 +2,7 @@ using System.Text.Json;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
@@ -24,9 +25,7 @@ public sealed class Planner
     // v1 budget / bound defaults — see the v0-plan defaults section.
     private const int DefaultMaxSteps = 30;
     private const int DefaultTokenBudget = 200_000;
-    private const string DefaultCostBudgetUsd = "1.00";
     private const string DefaultModelProfileRef = "claude-sonnet-4-6";
-    private static readonly Duration DefaultTimeout = new(TimeSpan.FromMinutes(5));
 
     private readonly TimeProvider _clock;
     private readonly Dictionary<string, IDomainPack> _packsByDomainId;
@@ -36,6 +35,9 @@ public sealed class Planner
     // HoldoutCount=0 are the same thing by design - there is no third state where
     // rotation is half-on.
     private readonly AcceptancePolicy? _acceptancePolicy;
+
+    private readonly Duration _timeout;
+    private readonly string _costBudgetUsd;
 
     public Planner()
         : this(TimeProvider.System)
@@ -55,12 +57,31 @@ public sealed class Planner
     {
     }
 
-    // DI resolves this greediest ctor: TimeProvider + every registered IDomainPack +
-    // the acceptance policy that decides how many criteria are withheld per run.
     public Planner(TimeProvider clock, IEnumerable<IDomainPack> packs, IOptions<AcceptancePolicy>? acceptancePolicy)
+        : this(clock, packs, acceptancePolicy, null)
+    {
+    }
+
+    // DI resolves this greediest ctor: TimeProvider + every registered IDomainPack +
+    // the acceptance policy that decides how many criteria are withheld per run +
+    // the per-run budget defaults. A non-positive budget fails construction rather
+    // than sealing contracts that stop on step one or never stop on cost.
+    public Planner(
+        TimeProvider clock,
+        IEnumerable<IDomainPack> packs,
+        IOptions<AcceptancePolicy>? acceptancePolicy,
+        IOptions<ContractBudgetOptions>? budgets)
     {
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(packs);
+        var budget = budgets?.Value ?? new ContractBudgetOptions();
+        var budgetError = ContractBudgetOptions.Validate(budget);
+        if (budgetError is not null)
+        {
+            throw new ArgumentOutOfRangeException(nameof(budgets), budgetError);
+        }
+        _timeout = new Duration(budget.Timeout);
+        _costBudgetUsd = budget.FormatCostBudgetUsd();
         _acceptancePolicy = acceptancePolicy?.Value;
         _clock = clock;
         _packsByDomainId = new Dictionary<string, IDomainPack>(StringComparer.Ordinal);
@@ -241,16 +262,16 @@ public sealed class Planner
             ForbiddenActions: forbiddenActions,
             ObservationSchema: ObservationSchema(),
             MaxSteps: DefaultMaxSteps,
-            Timeout: DefaultTimeout,
+            Timeout: _timeout,
             TokenBudget: DefaultTokenBudget,
-            CostBudget: new Money("USD", DefaultCostBudgetUsd),
+            CostBudget: new Money("USD", _costBudgetUsd),
             AutonomyLevel: AutonomyLevel.Bounded,
             RuntimePolicyRef: "v1-default",
             TracePolicyRef: "v1-default",
             ModelProfileRef: DefaultModelProfileRef,
             CreatedAt: createdAt,
             SealedAt: createdAt,
-            ExpiresAt: createdAt + DefaultTimeout.Value,
+            ExpiresAt: createdAt + _timeout.Value,
             Domain: domain,
             RiskClass: RiskClass.Medium,
             EvidenceRequired: true,
