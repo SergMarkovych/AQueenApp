@@ -49,6 +49,16 @@ stages:
               projects: '$(solution)'
               arguments: '--configuration $(buildConfiguration) --no-restore'
 
+          # AB#796: Directory.Build.props enables AnalysisMode=All only for Debug, so a
+          # Debug-only analyzer error (e.g. CA1826) is invisible to the Release build and
+          # breaks every local F5 build. Build-only: tests and the artifact stay Release.
+          - task: DotNetCoreCLI@2
+            displayName: 'Build (Debug analyzers)'
+            inputs:
+              command: 'build'
+              projects: '$(solution)'
+              arguments: '--configuration Debug --no-restore'
+
           - task: DotNetCoreCLI@2
             displayName: 'Test'
             inputs:
