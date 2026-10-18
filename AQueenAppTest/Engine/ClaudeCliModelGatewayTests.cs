@@ -280,6 +280,24 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(runner.UserPrompts[0], runner.UserPrompts[1]);
         }
 
+        [TestMethod]
+        public async Task MaxTurnsThenTimeoutThenSuccess_NoticeStaysOnLaterRetries()
+        {
+            var runner = new FakeClaudeCliRunner(RunTestsSuccessEnvelope)
+                .EnqueueThrow(new ClaudeCliMaxTurnsException("error_max_turns"))
+                .EnqueueThrow(new TimeoutException("claude CLI did not complete within 120s."))
+                .EnqueueSuccess(RunTestsSuccessEnvelope);
+            var sut = Build(runner, new CollectingAuditor());
+
+            await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(3, runner.UserPrompts.Count);
+            Assert.IsFalse(runner.UserPrompts[0].Contains(ClaudeCliModelGateway.ToolUseCorrectiveNotice, StringComparison.Ordinal));
+            Assert.IsTrue(runner.UserPrompts[1].Contains(ClaudeCliModelGateway.ToolUseCorrectiveNotice, StringComparison.Ordinal));
+            Assert.IsTrue(runner.UserPrompts[2].Contains(ClaudeCliModelGateway.ToolUseCorrectiveNotice, StringComparison.Ordinal),
+                "a timeout after a max-turns failure must not drop the corrective notice.");
+        }
+
         private const string RunTestsSuccessEnvelope = """
             {"type":"result","subtype":"success","is_error":false,"num_turns":1,
              "result":"{\"name\":\"run_tests\",\"arguments\":{}}",

@@ -143,7 +143,9 @@ public sealed class ClaudeCliModelGateway : IModelGateway
                     errorClass: ex.GetType().Name,
                     requestHash: requestHash,
                     responseHash: null), ct).ConfigureAwait(false);
-                correctToolUse = ex is ClaudeCliMaxTurnsException;
+                // Sticky: once the model has reached for a tool on this call, every later
+                // retry keeps the notice, even if an unrelated timeout came in between.
+                correctToolUse |= ex is ClaudeCliMaxTurnsException;
                 await Task.Delay(RetryPolicy.ComputeBackoff(attempt, _jitter), ct).ConfigureAwait(false);
             }
             catch (Exception ex)
