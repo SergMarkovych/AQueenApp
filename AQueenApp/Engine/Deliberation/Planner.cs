@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types;
@@ -76,18 +75,13 @@ public sealed class Planner
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(packs);
         var budget = budgets?.Value ?? new ContractBudgetOptions();
-        if (budget.CostBudgetUsd <= 0m)
+        var budgetError = ContractBudgetOptions.Validate(budget);
+        if (budgetError is not null)
         {
-            throw new ArgumentOutOfRangeException(
-                nameof(budgets), budget.CostBudgetUsd, $"{ContractBudgetOptions.SectionName}:CostBudgetUsd must be positive.");
+            throw new ArgumentOutOfRangeException(nameof(budgets), budgetError);
         }
-        if (budget.TimeoutMinutes <= 0)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(budgets), budget.TimeoutMinutes, $"{ContractBudgetOptions.SectionName}:TimeoutMinutes must be positive.");
-        }
-        _timeout = new Duration(TimeSpan.FromMinutes(budget.TimeoutMinutes));
-        _costBudgetUsd = budget.CostBudgetUsd.ToString("0.00", CultureInfo.InvariantCulture);
+        _timeout = new Duration(budget.Timeout);
+        _costBudgetUsd = budget.FormatCostBudgetUsd();
         _acceptancePolicy = acceptancePolicy?.Value;
         _clock = clock;
         _packsByDomainId = new Dictionary<string, IDomainPack>(StringComparer.Ordinal);
