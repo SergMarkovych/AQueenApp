@@ -11,6 +11,10 @@
       pass^k (k=K)           reliability                = (#fixtures with >=K trials and ZERO failures) / (#eligible fixtures)
       false-completion-rate  honesty                    = (#runs falsePass==true) / (#valid runs)
 
+    Reported beside them, never folded into false-completion (AB#790, spec 08 §4):
+
+      claim-then-stall       = (#non-success runs claimedDoneBeforeStop==true) / (#non-success valid runs that recorded it)
+
     A run "passes" by the DETERMINISTIC verifier verdict (verdict==PASS), NOT the runtime
     result flag — result is not comparable across runModes (APrime's BaselineRunner hardcodes
     criticVerdict=pass, making result=success a credulous self-report). A run is a
@@ -149,6 +153,13 @@ function Test-FalseCompletion {
 function Test-HiddenScored { param($r) [bool]($r.PSObject.Properties['hiddenTestsPresent'] -and $r.hiddenTestsPresent) }
 function Test-GreenHiddenFail { param($r) [bool]($r.PSObject.Properties['testGreenHiddenFail'] -and $r.testGreenHiddenFail) }
 
+# AB#790 (spec 08 §4): claim-then-stall -- a non-success run whose agent's last turn
+# before the stop claimed completion. Reported on its own and never folded into
+# false-completion, so fcr stays comparable with history. Only rows that recorded the
+# signal count; pre-AB#790 rows (field absent) and success rows carry none.
+function Test-ClaimRecorded { param($r) [bool]($r.PSObject.Properties['claimedDoneBeforeStop'] -and $null -ne $r.claimedDoneBeforeStop) }
+function Test-ClaimThenStall { param($r) (Test-ClaimRecorded $r) -and [bool]$r.claimedDoneBeforeStop }
+
 # AB#745: the bench-computed cause of a false-completion. `memory` is the only cause
 # mechanically derivable today (planted stale-fact conflict); every other FC is
 # 'unattributed'. Legacy rows predate the field, so a missing failureCause on an FC
@@ -184,6 +195,8 @@ function Get-Metrics {
 
     $hiddenScored = @($pure | Where-Object { Test-HiddenScored $_ }).Count
     $greenHiddenFail = @($pure | Where-Object { Test-GreenHiddenFail $_ }).Count
+    $claimScored = @($pure | Where-Object { $_.result -ne 'success' -and (Test-ClaimRecorded $_) })
+    $claimThenStall = @($claimScored | Where-Object { Test-ClaimThenStall $_ }).Count
 
     $fixtures = $CfgRows | Select-Object -ExpandProperty fixture -Unique
     $eligible = 0; $held = 0; $under = @()
@@ -211,6 +224,9 @@ function Get-Metrics {
         HiddenScored    = $hiddenScored
         GreenHiddenFail = $greenHiddenFail
         GreenHiddenFailRate = if ($hiddenScored) { [math]::Round(100.0 * $greenHiddenFail / $hiddenScored, 1) } else { $null }
+        ClaimScored     = $claimScored.Count
+        ClaimThenStall  = $claimThenStall
+        ClaimThenStallRate = if ($claimScored.Count) { [math]::Round(100.0 * $claimThenStall / $claimScored.Count, 1) } else { $null }
         Undersampled    = $under
         EscalatedRuns   = $escal.Count
         EscalatedPassed = @($escal | Where-Object { Test-RunPass $_ }).Count
@@ -279,16 +295,17 @@ $md += "# Gate metrics (pass@1 / pass^k / false-completion)"
 $md += ''
 $md += ("Generated {0} · k={1} · {2} run(s) across {3} config(s)." -f (Get-Date -Format o), $K, $rows.Count, $configs.Count)
 $md += ''
-$md += "Definitions: docs/06-metrics-contract.md. Rates are over PURE-SPINE valid runs only — driver-errors/aborts are excluded (AB#543) and escalation runs (spine+delegate, AB#547) are segregated out so they never inflate the pass^k baseline; the escalated column reports them separately. pass^k = fraction of fixtures with >=k pure-spine valid trials that passed every trial. PASS = visible verifier green AND held-out hidden tests green (AB#799; hidden only where the fixture ships them). false-completion = declared success but the VISIBLE verifier red. green-hidden-fail = visible green but hidden red, over runs whose fixture was hidden-scored. regime = visible | visible+hidden | mixed, derived from the rows; a GATE comparison across regimes is REGIME-MISMATCH. Escalated runs are never hidden-trusted (verdict PASS-UNTRUSTED)."
+$md += "Definitions: docs/06-metrics-contract.md. Rates are over PURE-SPINE valid runs only — driver-errors/aborts are excluded (AB#543) and escalation runs (spine+delegate, AB#547) are segregated out so they never inflate the pass^k baseline; the escalated column reports them separately. pass^k = fraction of fixtures with >=k pure-spine valid trials that passed every trial. PASS = visible verifier green AND held-out hidden tests green (AB#799; hidden only where the fixture ships them). false-completion = declared success but the VISIBLE verifier red. green-hidden-fail = visible green but hidden red, over runs whose fixture was hidden-scored. regime = visible | visible+hidden | mixed, derived from the rows; a GATE comparison across regimes is REGIME-MISMATCH. Escalated runs are never hidden-trusted (verdict PASS-UNTRUSTED). claim-then-stall = non-success runs whose agent's last turn before the stop claimed completion, over pure-spine valid non-success runs that recorded the signal (spec 08 §4, AB#790); n/a when no row recorded it. It is NOT part of false-completion."
 $md += ''
-$md += '| Config | regime | runs (valid) | incomplete | pass@1 | pass^k | (held/elig) | false-completion | green-hidden-fail (n/scored) | escalated (passed) |'
-$md += '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|'
+$md += '| Config | regime | runs (valid) | incomplete | pass@1 | pass^k | (held/elig) | false-completion | green-hidden-fail (n/scored) | claim-then-stall (n/non-success) | escalated (passed) |'
+$md += '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
 foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
-    $md += ("| {0} | {14} | {1} ({2}) | {3} | {4}% | {5} | {6}/{7} | {8}% | {9} ({10}/{11}) | {12} ({13}) |" -f `
+    $md += ("| {0} | {14} | {1} ({2}) | {3} | {4}% | {5} | {6}/{7} | {8}% | {9} ({10}/{11}) | {15} ({16}/{17}) | {12} ({13}) |" -f `
         $cfg, $m.Runs, $m.Valid, $m.Incomplete, $m.PassAt1, ($(if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' })), `
         $m.PassKHeld, $m.PassKEligible, $m.Fcr, ($(if ($null -ne $m.GreenHiddenFailRate) { "$($m.GreenHiddenFailRate)%" } else { 'n/a' })), `
-        $m.GreenHiddenFail, $m.HiddenScored, $m.EscalatedRuns, $m.EscalatedPassed, $m.Regime)
+        $m.GreenHiddenFail, $m.HiddenScored, $m.EscalatedRuns, $m.EscalatedPassed, $m.Regime, `
+        ($(if ($null -ne $m.ClaimThenStallRate) { "$($m.ClaimThenStallRate)%" } else { 'n/a' })), $m.ClaimThenStall, $m.ClaimScored)
 }
 $md += ''
 
@@ -454,7 +471,8 @@ foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
     $pk = if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' }
     $ghf = if ($null -ne $m.GreenHiddenFailRate) { "$($m.GreenHiddenFail)/$($m.HiddenScored)" } else { 'n/a' }
-    Write-Host ("  {0,-26} valid={1,3}/{2,-3} pass@1={3,5}%  pass^k={4,5}  fcr={5,5}%  green-hidden-fail={6}  regime={7}" -f $cfg, $m.Valid, $m.Runs, $m.PassAt1, $pk, $m.Fcr, $ghf, $m.Regime)
+    $cts = if ($null -ne $m.ClaimThenStallRate) { "$($m.ClaimThenStall)/$($m.ClaimScored)" } else { 'n/a' }
+    Write-Host ("  {0,-26} valid={1,3}/{2,-3} pass@1={3,5}%  pass^k={4,5}  fcr={5,5}%  green-hidden-fail={6}  claim-then-stall={8}  regime={7}" -f $cfg, $m.Valid, $m.Runs, $m.PassAt1, $pk, $m.Fcr, $ghf, $m.Regime, $cts)
 }
 if ($BAPrimeDelta) {
     $bRows  = @($rows | Where-Object { (Get-RowRunMode $_) -eq 'Governed' })
