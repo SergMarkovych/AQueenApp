@@ -474,6 +474,10 @@ public sealed class RunStore
           .Append(")\n");
         sb.Append("- **Cost:** ").Append(outcome.TotalUsage.Cost.Currency).Append(' ').Append(outcome.TotalUsage.Cost.Amount).Append('\n');
         sb.Append("- **Critic verdict:** ").Append(outcome.CriticVerdict).Append('\n');
+        if (outcome.PromotedFrom is { } promotedFrom)
+        {
+            sb.Append("- **Promoted from:** ").Append(promotedFrom).Append('\n');
+        }
         // AB#570: surface the escalation audit (cost/turns/diff) in the human-readable
         // outcome too, not just outcome.json. Read from outcome.json fields, so the .md
         // stays regeneratable. Only present when escalation was attempted.

@@ -12,6 +12,11 @@ public static partial class ServicesExtensions
         services.Configure<LlamaCppSettings>(configuration.GetSection("LlamaCppSettings"));
         services.Configure<ClaudeCliSettings>(configuration.GetSection("ClaudeCliSettings"));
         services.Configure<ClaudeCliDelegateSettings>(configuration.GetSection("ClaudeCliDelegateSettings"));
+
+        // A resource cap in WalledConditions would let escalation turn a capped run into
+        // Success, the spec 08 §7 hole terminal re-verify no longer has; a typo would be
+        // dropped by the binder. Both crash startup.
+        ValidateEscalationWalledConditions(configuration);
         services.Configure<EscalationSettings>(configuration.GetSection("EscalationSettings"));
         services.Configure<ModelGatewayOptions>(configuration.GetSection("ModelGateway"));
 
@@ -56,5 +61,44 @@ public static partial class ServicesExtensions
             $"Invalid {ApprovalOptions.SectionName}:{nameof(ApprovalOptions.RequireApprovalForActionKinds)} value(s): " +
             $"{string.Join(", ", invalid.Select(v => $"'{v}'"))}. " +
             $"This safety gate must fail loud rather than silently disable. Valid {nameof(ActionKind)} values: {validNames}.");
+    }
+
+    internal static readonly StopCondition[] NonEscalatableStopConditions =
+    [
+        StopCondition.TimeoutExceeded,
+        StopCondition.TokenBudgetExceeded,
+        StopCondition.CostBudgetExceeded,
+    ];
+
+    internal static void ValidateEscalationWalledConditions(IConfiguration configuration)
+    {
+        var rawValues = configuration
+            .GetSection("EscalationSettings")
+            .GetSection(nameof(EscalationSettings.WalledConditions))
+            .GetChildren()
+            .Select(child => child.Value)
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .ToList();
+
+        var problems = new List<string>();
+        foreach (var value in rawValues)
+        {
+            if (!Enum.TryParse<StopCondition>(value, ignoreCase: true, out var condition) || !Enum.IsDefined(condition))
+            {
+                problems.Add($"'{value}' is not a {nameof(StopCondition)}");
+            }
+            else if (Array.IndexOf(NonEscalatableStopConditions, condition) >= 0)
+            {
+                problems.Add($"'{value}' is a resource cap and must never be escalated");
+            }
+        }
+
+        if (problems.Count == 0)
+        {
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"Invalid EscalationSettings:{nameof(EscalationSettings.WalledConditions)}: {string.Join("; ", problems)}.");
     }
 }

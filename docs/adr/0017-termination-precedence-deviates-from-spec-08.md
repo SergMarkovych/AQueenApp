@@ -186,8 +186,11 @@ already passes the real test. Why: spec 08 §3 ranks budget exhaustion above
 done, and §3 and §7 require such a run to end `aborted_budget`. A cap is a
 resource stop that has to stay visible. Promoting it reports `Success` and hides
 the overrun; Decision 5's defence (the extra cost is one test-command run) did not
-address that. The claude-cli escalation already never fires on a cap
-(`DefaultWalledConditions`, `IdeAnt.cs:153-159`); unchanged.
+address that. The claude-cli escalation does not fire on a cap with the default
+list (`DefaultWalledConditions`, `IdeAnt.cs:153-159`), and startup now rejects an
+`EscalationSettings:WalledConditions` that names one
+(`ServicesExtensions.ValidateEscalationWalledConditions`), which closes the
+configured route to the same promotion.
 
 Still promotable: `VerificationFailed`, `Stuck` and `MaxStepsExceeded`. Decisions
 2 and 3 stand for them. Spec 08 §3 lists steps among the budgets ("steps, tokens,

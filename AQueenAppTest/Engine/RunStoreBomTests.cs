@@ -122,6 +122,33 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task OutcomeMarkdown_PromotedRun_ShowsPromotedFromLine_AndUnpromotedOmitsIt()
+        {
+            var promoted = new Outcome(
+                RunId: _runId,
+                ContractId: Ulid.New(),
+                TaskId: Ulid.New(),
+                Result: OutcomeResult.Success,
+                TotalSteps: 30,
+                TotalDurationMs: 1234,
+                TotalUsage: MinimalUsage(),
+                SuccessCriteria: [new CriterionResult("tests-pass", CriterionStatus.Pass)],
+                CriticVerdict: CriticVerdict.Pass,
+                CriticNotes: "looks good",
+                FailureHandling: null,
+                PromotedFrom: StopCondition.MaxStepsExceeded);
+            var mdPath = Path.Combine(_store.RunDirectory(_runId), "outcome.md");
+
+            await _store.WriteOutcomeAsync(promoted, CancellationToken.None).ConfigureAwait(false);
+            var promotedMd = await File.ReadAllTextAsync(mdPath).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(promoted with { PromotedFrom = null }, CancellationToken.None).ConfigureAwait(false);
+            var plainMd = await File.ReadAllTextAsync(mdPath).ConfigureAwait(false);
+
+            StringAssert.Contains(promotedMd, "- **Promoted from:** MaxStepsExceeded");
+            Assert.IsFalse(plainMd.Contains("Promoted from", StringComparison.Ordinal), plainMd);
+        }
+
+        [TestMethod]
         public async Task FailureArtifact_DoesNotStartWithUtf8Bom()
         {
             await _store.WriteFailureArtifactAsync(_runId, MinimalFailure(), CancellationToken.None).ConfigureAwait(false);
