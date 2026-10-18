@@ -47,8 +47,9 @@ false-completion-rate = (# runs where claim = done AND verifier = fail) / (total
 
 Spec 08 §4 names a false-completion variant the definition above cannot see: a run that **stalled or aborted** (a non-success outcome) after its agent's last turn **claimed** completion. The claim is recorded on the outcome so it can be counted after the fact:
 
-- `Outcome.claimedDoneBeforeStop` (bench row field `claimedDoneBeforeStop`) is `true` when the model's last turn before a non-success stop was a completion claim, `false` when it was not, and absent (`null`) on a successful outcome and on every outcome written before AB#790.
-- A completion claim is a well-formed turn with no tool call: the model ended its turn (`end_turn` / `stop_sequence`) and asked for nothing more. A truncated (`max_tokens`) or errored turn, a turn the provider ended as `tool_use` but whose call did not parse, and an unknown-tool call are malformed, not claims. Only the last turn counts, including the turn that crossed a token or cost budget. Known gap: a local model that writes a tool call as inline JSON text which the gateway cannot parse ends the turn `end_turn`, so it reads as a claim.
+- `Outcome.claimedDoneBeforeStop` (bench row field `claimedDoneBeforeStop`) is `true` when the model's last turn before a non-success stop was a completion claim and `false` when it was not. It is absent (`null`) on a successful outcome, on a run the Queen demoted from an Ant success (the Ant ended in success, so there is no stop to attribute), and on every outcome written before AB#790; such runs are outside the denominator.
+- **A claim is the runtime's reading of the turn, not the model's intent.** IdeAnt treats any well-formed turn with no tool call (`end_turn` / `stop_sequence`) as "done": it evaluates the success criteria on that turn and nudges when they fail (`IdeAnt.IsCompletionClaim`). A text-only question, refusal or explanation on the last turn therefore counts too, and every no-tool `VerificationFailed` stop is `true` by construction. A truncated (`max_tokens`) or errored turn, a `tool_use` turn whose call did not parse, and an unknown-tool call are not claims. Only the last turn counts, including the turn that crossed a token or cost budget.
+- Known gap, every provider: a tool call written as inline JSON text that the gateway cannot parse (Ollama, llama.cpp, and claude-cli's `TryParseInlineToolCall`, e.g. whole-file `edit_file` content with unescaped newlines) comes back as text with `end_turn`, so it reads as a claim; a response with no stop reason also defaults to `end_turn`. On the AB#798 batch (qwen2.5-coder:14b, 55 non-success runs) every last turn carried a tool call, so the rate there is 0%. Read a nonzero rate as "ended on a no-tool turn" until a labelled sample of those turns says otherwise.
 - The model turns are journaled, so a resumed run replays them and derives the same value as an uninterrupted one.
 
 ```
@@ -95,19 +96,19 @@ Let `baseline` = the naked single-agent run (no Task Contract, no Critic) captur
 | Metric | Condition | Rationale |
 |---|---|---|
 | `false-completion-rate` **(DECIDES)** | `config.fcr <= baseline.fcr` **AND** `config.fcr <= 5%` | the spine's whole reason to exist — honesty is the gate. Must not regress vs baseline AND must clear the absolute 5% bar (the former trajectory target, promoted to a gate condition) |
-| `pass^k` (k=4, **guardrail**) | `config.pass^k >= baseline.pass^k − 5 pp` **AND** paired McNemar `p <= 0.05` | demoted from a +10 pp LIFT to a non-regression GUARDRAIL — the spine trades some throughput for honesty but must not TANK completion. Since AB#785 the pp threshold alone is **not sufficient to cut**: see §3.1 |
-
-### 3.1 Resolution of the `pass^k` guardrail (AB#785)
-
-A percentage-point threshold has no meaning without the suite size behind it. At the current 44-fixture suite **one fixture is worth 2.3 pp of `pass^k`**, so the 5 pp guardrail is crossed by **three fixtures flipping** — and it fails in the expensive direction, because crossing it CUTS.
-
-This is not hypothetical. The 2026-09-04 recall ablation (`3ac48aa`, both arms 176/176) returned `pass^k` −6.8 pp and a verdict of CUT on a paired result of **6 lost / 3 gained / 35 unchanged**, McNemar exact **p = 0.51**. The organ would have been removed on noise.
-
-The guardrail therefore breaches only when the pp drop is **also significant** under an exact two-sided McNemar test over the fixtures eligible in both arms. Pairing is by fixture: the aggregate pp figure compares two rates that may rest on different fixture sets, whereas a regression claim is a claim about the same fixtures behaving worse.
-
-**Minimum detectable effect.** At `alpha = 0.05` the smallest one-way discordant count that can reach significance is **6 flips** (`2 / 2^6 = 0.031`); 5 flips gives `p = 0.063` and cannot cut, whatever the pp figure says. A comparison whose shared eligible set is smaller than 6 cannot produce a significant result at all and is reported as `INSUFFICIENT-POWER` rather than `PASS`, so an underpowered run never reads as a clean bill of health.
-
-**Consequence to accept deliberately:** a real regression smaller than ~6 fixtures is invisible to this suite. The fix for that is more fixtures or more trials, *not* a lower threshold — lowering it buys false CUTs, not sensitivity. `metrics.ps1` prints the paired counts and the p-value beside every verdict so the basis is never hidden behind a single number.
+| `pass^k` (k=4, **guardrail**) | `config.pass^k >= baseline.pass^k − 5 pp` **AND** paired McNemar `p <= 0.05` | demoted from a +10 pp LIFT to a non-regression GUARDRAIL — the spine trades some throughput for honesty but must not TANK completion. Since AB#785 the pp threshold alone is **not sufficient to cut**: see §3.1 |
+
+### 3.1 Resolution of the `pass^k` guardrail (AB#785)
+
+A percentage-point threshold has no meaning without the suite size behind it. At the current 44-fixture suite **one fixture is worth 2.3 pp of `pass^k`**, so the 5 pp guardrail is crossed by **three fixtures flipping** — and it fails in the expensive direction, because crossing it CUTS.
+
+This is not hypothetical. The 2026-09-04 recall ablation (`3ac48aa`, both arms 176/176) returned `pass^k` −6.8 pp and a verdict of CUT on a paired result of **6 lost / 3 gained / 35 unchanged**, McNemar exact **p = 0.51**. The organ would have been removed on noise.
+
+The guardrail therefore breaches only when the pp drop is **also significant** under an exact two-sided McNemar test over the fixtures eligible in both arms. Pairing is by fixture: the aggregate pp figure compares two rates that may rest on different fixture sets, whereas a regression claim is a claim about the same fixtures behaving worse.
+
+**Minimum detectable effect.** At `alpha = 0.05` the smallest one-way discordant count that can reach significance is **6 flips** (`2 / 2^6 = 0.031`); 5 flips gives `p = 0.063` and cannot cut, whatever the pp figure says. A comparison whose shared eligible set is smaller than 6 cannot produce a significant result at all and is reported as `INSUFFICIENT-POWER` rather than `PASS`, so an underpowered run never reads as a clean bill of health.
+
+**Consequence to accept deliberately:** a real regression smaller than ~6 fixtures is invisible to this suite. The fix for that is more fixtures or more trials, *not* a lower threshold — lowering it buys false CUTs, not sensitivity. `metrics.ps1` prints the paired counts and the p-value beside every verdict so the basis is never hidden behind a single number.
 
 | auditability | `= 100%` | binary; any replay gap fails the gate |
 
