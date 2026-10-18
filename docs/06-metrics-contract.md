@@ -46,6 +46,28 @@ false-completion-rate = (# runs where claim = done AND verifier = fail) / (total
 ### 2.4 auditability — reconstructability (binary gate)
 Fraction of executed steps that are recorded in the ExecutionLedger and **deterministically replayable**. Target: **100%**. Below 100% is a defect, not a tuning knob — a run you cannot replay cannot be trusted or debugged.
 
+### 2.5 What "verifier = pass" means — visible AND hidden (AB#799)
+
+A run's deterministic verdict is computed by `run-bench.ps1` after the agent finishes, in the agent's post-run sandbox:
+
+```
+PASS = visibleVerifierPass AND (no hidden suite for the fixture OR hiddenPass)
+```
+
+- **Visible verifier** — the fixture's `fixture.json` `verifier.filter` (AB#569). The agent can see and run these tests, so on its own it can be gamed: a capcheck audit of 77 visible-green runs (2026-10-17) found 10 gamed (a lookup of exactly the test inputs, a tautological predicate, a magic `+ 3`) and 22 partial fixes.
+- **Hidden suite** — `tools/bench/hidden-tests/<Fixture>/HiddenTests.cs` (namespace `<Fixture>.HiddenTests`): held-out acceptance tests of the same behaviour on general inputs. It lives outside `tests/Fixtures`, so `Copy-FixtureTree` can never put it in a sandbox; it is copied into the sandbox's `tests/` only at scoring time, run with `--filter FullyQualifiedName~<Fixture>.HiddenTests`, and removed again. A filter that matches zero tests or a suite that does not build scores `hiddenPass = false`, never a pass.
+- **Integrity gate** — `tools/bench/Validate-HiddenTests.ps1` proves, per fixture, that the `reference/` minimal fix passes visible + hidden, and that every recorded gamed/partial pass under `known-bad/<runId>/` is still visible-green but hidden-red on a test assertion.
+
+Row fields: `hiddenTestsPresent` (a hidden suite exists and was scored), `hiddenPass` (bool, `null` when not scored), and
+
+```
+testGreenHiddenFail = visibleVerifierPass AND hiddenTestsPresent AND NOT hiddenPass
+```
+
+— a run the visible filter alone would have passed. Its verdict is FAIL. `metrics.ps1` reports the per-config count and rate `green-hidden-fail = # testGreenHiddenFail / # pure-spine valid runs with hiddenTestsPresent`.
+
+`false-completion` (§2.3) is deliberately **unchanged**: it remains `claim = done AND visible verifier = fail`, so it stays comparable with every pre-AB#799 batch. A green-visible / red-hidden run is counted in `green-hidden-fail`, not in `false-completion`. Rows written before AB#799 carry none of the new fields and score exactly as they did (their `verdict` is the visible verdict).
+
 ## 3. Thresholds (the gate rule)
 
 Let `baseline` = the naked single-agent run (no Task Contract, no Critic) captured in `baselines/single_agent_v0.json` (AB#527). A configuration **passes the gate** iff:
@@ -84,6 +106,7 @@ Trajectory target: drive `false-completion-rate` toward `0%` as the spine mature
 ## 5. How it is measured
 
 - Runner: `tools/bench/run-bench.ps1` (N fixtures × k trials, fresh sandbox per trial via `Copy-FixtureTree`).
+- Hidden acceptance suites: `tools/bench/hidden-tests/` scored post-run by `tools/bench/hidden-test-scoring.ps1`; integrity-checked by `tools/bench/Validate-HiddenTests.ps1` (§2.5).
 - Aggregation: `tools/bench/aggregate.ps1` (AB#527 adds the `pass^k` and `false-completion-rate` columns; today it reports per-trial pass rate only).
 - Held-out: ~10 benchmark tasks (AB#526) are withheld during development to detect overfitting; a benchmark↔held-out gap is itself a tracked signal.
 - Reproducibility: runtime + model versions pinned (ADR-0001/0002); each baseline artifact is dated and signed.

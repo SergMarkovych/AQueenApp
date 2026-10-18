@@ -135,6 +135,13 @@ function Test-FalseCompletion {
     ($r.result -eq 'success') -and $r.criticVerdict -and ($r.criticVerdict -ne 'pass')
 }
 
+# AB#799: the run's VISIBLE verifier passed but the held-out acceptance tests failed --
+# a pass the visible filter alone would have counted (overfit to the test inputs). Its
+# verdict is already FAIL; this isolates how often that happens. Rows without the field
+# (pre-AB#799, or fixtures with no hidden suite) are not hidden-scored.
+function Test-HiddenScored { param($r) [bool]($r.PSObject.Properties['hiddenTestsPresent'] -and $r.hiddenTestsPresent) }
+function Test-GreenHiddenFail { param($r) [bool]($r.PSObject.Properties['testGreenHiddenFail'] -and $r.testGreenHiddenFail) }
+
 # AB#745: the bench-computed cause of a false-completion. `memory` is the only cause
 # mechanically derivable today (planted stale-fact conflict); every other FC is
 # 'unattributed'. Legacy rows predate the field, so a missing failureCause on an FC
@@ -168,6 +175,9 @@ function Get-Metrics {
         if ($fcByCause.ContainsKey($c)) { $fcByCause[$c]++ } else { $fcByCause[$c] = 1 }
     }
 
+    $hiddenScored = @($pure | Where-Object { Test-HiddenScored $_ }).Count
+    $greenHiddenFail = @($pure | Where-Object { Test-GreenHiddenFail $_ }).Count
+
     $fixtures = $CfgRows | Select-Object -ExpandProperty fixture -Unique
     $eligible = 0; $held = 0; $under = @()
     foreach ($fx in $fixtures) {
@@ -190,6 +200,9 @@ function Get-Metrics {
         Fcr             = if ($validN) { [math]::Round(100.0 * $fcRuns / $validN, 1) } else { $null }
         FcRuns          = $fcRuns
         FcByCause       = $fcByCause
+        HiddenScored    = $hiddenScored
+        GreenHiddenFail = $greenHiddenFail
+        GreenHiddenFailRate = if ($hiddenScored) { [math]::Round(100.0 * $greenHiddenFail / $hiddenScored, 1) } else { $null }
         Undersampled    = $under
         EscalatedRuns   = $escal.Count
         EscalatedPassed = @($escal | Where-Object { Test-RunPass $_ }).Count
@@ -258,15 +271,16 @@ $md += "# Gate metrics (pass@1 / pass^k / false-completion)"
 $md += ''
 $md += ("Generated {0} · k={1} · {2} run(s) across {3} config(s)." -f (Get-Date -Format o), $K, $rows.Count, $configs.Count)
 $md += ''
-$md += "Definitions: docs/06-metrics-contract.md. Rates are over PURE-SPINE valid runs only — driver-errors/aborts are excluded (AB#543) and escalation runs (spine+delegate, AB#547) are segregated out so they never inflate the pass^k baseline; the escalated column reports them separately. pass^k = fraction of fixtures with >=k pure-spine valid trials that passed every trial. false-completion = declared success but Critic not pass."
+$md += "Definitions: docs/06-metrics-contract.md. Rates are over PURE-SPINE valid runs only — driver-errors/aborts are excluded (AB#543) and escalation runs (spine+delegate, AB#547) are segregated out so they never inflate the pass^k baseline; the escalated column reports them separately. pass^k = fraction of fixtures with >=k pure-spine valid trials that passed every trial. PASS = visible verifier green AND held-out hidden tests green (AB#799; hidden only where the fixture ships them). false-completion = declared success but the VISIBLE verifier red. green-hidden-fail = visible green but hidden red, over runs whose fixture was hidden-scored."
 $md += ''
-$md += '| Config | runs (valid) | incomplete | pass@1 | pass^k | (held/elig) | false-completion | escalated (passed) |'
-$md += '|---|---:|---:|---:|---:|---:|---:|---:|'
+$md += '| Config | runs (valid) | incomplete | pass@1 | pass^k | (held/elig) | false-completion | green-hidden-fail (n/scored) | escalated (passed) |'
+$md += '|---|---:|---:|---:|---:|---:|---:|---:|---:|'
 foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
-    $md += ("| {0} | {1} ({2}) | {3} | {4}% | {5} | {6}/{7} | {8}% | {9} ({10}) |" -f `
+    $md += ("| {0} | {1} ({2}) | {3} | {4}% | {5} | {6}/{7} | {8}% | {9} ({10}/{11}) | {12} ({13}) |" -f `
         $cfg, $m.Runs, $m.Valid, $m.Incomplete, $m.PassAt1, ($(if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' })), `
-        $m.PassKHeld, $m.PassKEligible, $m.Fcr, $m.EscalatedRuns, $m.EscalatedPassed)
+        $m.PassKHeld, $m.PassKEligible, $m.Fcr, ($(if ($null -ne $m.GreenHiddenFailRate) { "$($m.GreenHiddenFailRate)%" } else { 'n/a' })), `
+        $m.GreenHiddenFail, $m.HiddenScored, $m.EscalatedRuns, $m.EscalatedPassed)
 }
 $md += ''
 
@@ -394,7 +408,8 @@ Write-Host "k=$K  rows=$($rows.Count)  configs: $($configs -join ', ')$modeTag" 
 foreach ($cfg in $configs) {
     $m = $metrics[$cfg]
     $pk = if ($null -ne $m.PassK) { "$($m.PassK)%" } else { 'n/a' }
-    Write-Host ("  {0,-26} valid={1,3}/{2,-3} pass@1={3,5}%  pass^k={4,5}  fcr={5,5}%" -f $cfg, $m.Valid, $m.Runs, $m.PassAt1, $pk, $m.Fcr)
+    $ghf = if ($null -ne $m.GreenHiddenFailRate) { "$($m.GreenHiddenFail)/$($m.HiddenScored)" } else { 'n/a' }
+    Write-Host ("  {0,-26} valid={1,3}/{2,-3} pass@1={3,5}%  pass^k={4,5}  fcr={5,5}%  green-hidden-fail={6}" -f $cfg, $m.Valid, $m.Runs, $m.PassAt1, $pk, $m.Fcr, $ghf)
 }
 if ($BAPrimeDelta) {
     $bRows  = @($rows | Where-Object { (Get-RowRunMode $_) -eq 'Governed' })
