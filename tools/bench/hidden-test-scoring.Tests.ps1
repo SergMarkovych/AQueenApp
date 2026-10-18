@@ -17,6 +17,8 @@
       5. metrics.ps1 over synthetic rows: legacy rows score as before, new rows feed
          green-hidden-fail as count/scored, regime per config, and a cross-regime GATE
          comparison is REGIME-MISMATCH with a visible-only recomputation
+      6. metrics.ps1 claim-then-stall (AB#790): counted over non-success valid rows that
+         recorded claimedDoneBeforeStop, n/a for rows without it, fcr unchanged
 #>
 [CmdletBinding()]
 param(
@@ -177,6 +179,35 @@ try {
     Assert-Equal $true ($baMd -match '\| B \(Governed\) \| visible\+hidden \|') 'B-A-prime table: B regime visible+hidden'
     Assert-Equal $true ($baMd -match '\| A-prime \(APrime\) \| visible \|') 'B-A-prime table: A-prime regime visible'
     Assert-Equal $true ($baMd -match 'Headline \(B - A-prime\): REGIME-MISMATCH\*\* [^\r\n]*pass\^k Δ = -100\.0 pp\) [^\r\n]*Visible-only \(verifierPass\) recomputation: pass\^k Δ = 0\.0 pp') 'cross-regime B-A-prime delta -> REGIME-MISMATCH (verdict -100pp, visible-only 0pp)'
+
+    # AB#790: claim-then-stall counts non-success valid rows that recorded the signal,
+    # is n/a for rows without it, and leaves false-completion untouched.
+    $ctsBatch = Join-Path $resultsRoot 'claim-batch'
+    New-Item -ItemType Directory -Force -Path $ctsBatch | Out-Null
+    $ctsRows = @(
+        [ordered]@{ fixture = 'F1'; trial = 1; status = 'succeeded'; result = 'success'; verdict = 'PASS'; falsePass = $false }
+        [ordered]@{ fixture = 'F1'; trial = 2; status = 'succeeded'; result = 'stopped'; verdict = 'FAIL'; falsePass = $false; claimedDoneBeforeStop = $true }
+        [ordered]@{ fixture = 'F2'; trial = 1; status = 'succeeded'; result = 'failure'; verdict = 'FAIL'; falsePass = $false; claimedDoneBeforeStop = $false }
+        [ordered]@{ fixture = 'F2'; trial = 2; status = 'succeeded'; result = 'stopped'; verdict = 'FAIL'; falsePass = $false; claimedDoneBeforeStop = $true }
+        [ordered]@{ fixture = 'F3'; trial = 1; status = 'succeeded'; result = 'success'; verdict = 'FAIL'; falsePass = $true; claimedDoneBeforeStop = $true }
+        [ordered]@{ fixture = 'F3'; trial = 2; status = 'driver_error'; result = $null; claimedDoneBeforeStop = $true }
+    )
+    $ctsLines = foreach ($r in $ctsRows) {
+        $withField = [ordered]@{ config = 'cts' } + $r
+        $legacy = [ordered]@{ config = 'ctslegacy' } + $r
+        $legacy.Remove('claimedDoneBeforeStop')
+        ($withField | ConvertTo-Json -Compress)
+        ($legacy | ConvertTo-Json -Compress)
+    }
+    $ctsLines | Set-Content -LiteralPath (Join-Path $ctsBatch 'results.jsonl') -Encoding utf8
+    $ctsMdPath = Join-Path $resultsRoot 'cts.md'
+    $ctsOut = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'metrics.ps1') -ResultsRoot $resultsRoot -Batches claim-batch -K 1 -OutFile $ctsMdPath 2>&1 | Out-String)
+    Assert-Equal 0 $LASTEXITCODE 'metrics.ps1 over claim-then-stall rows exits 0'
+    Assert-Equal $true ($ctsOut -match 'cts\s+valid=\s*5/6\s+[^\r\n]*fcr=\s*20%\s+green-hidden-fail=n/a\s+claim-then-stall=2/3\s') 'claim-then-stall 2/3: success + driver_error rows excluded'
+    Assert-Equal $true ($ctsOut -match 'ctslegacy\s+valid=\s*5/6\s+[^\r\n]*fcr=\s*20%\s+green-hidden-fail=n/a\s+claim-then-stall=n/a\s') 'rows without the field -> n/a, fcr identical'
+    $ctsMd = Get-Content -LiteralPath $ctsMdPath -Raw
+    Assert-Equal $true ($ctsMd -match '\| cts \| visible \|(?: [^|]+ \|){6} n/a \(0/0\) \| 66\.7% \(2/3\) \|') 'metrics.md carries the claim-then-stall column (rate, n/non-success)'
+    Assert-Equal $true ($ctsMd -match '\| ctslegacy \| visible \|(?: [^|]+ \|){6} n/a \(0/0\) \| n/a \(0/0\) \|') 'metrics.md: legacy rows -> claim-then-stall n/a'
 }
 finally {
     Remove-Item -LiteralPath $resultsRoot -Recurse -Force -ErrorAction SilentlyContinue

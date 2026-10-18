@@ -149,6 +149,36 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task OutcomeMarkdown_ShowsClaimedDoneLine_OnlyWhenTheSignalIsRecorded()
+        {
+            var stopped = new Outcome(
+                RunId: _runId,
+                ContractId: Ulid.New(),
+                TaskId: Ulid.New(),
+                Result: OutcomeResult.Stopped,
+                TotalSteps: 30,
+                TotalDurationMs: 1234,
+                TotalUsage: MinimalUsage(),
+                SuccessCriteria: [new CriterionResult("tests-pass", CriterionStatus.Fail)],
+                CriticVerdict: CriticVerdict.Fail,
+                CriticNotes: "stopped",
+                FailureHandling: null,
+                ClaimedDoneBeforeStop: true);
+            var mdPath = Path.Combine(_store.RunDirectory(_runId), "outcome.md");
+
+            await _store.WriteOutcomeAsync(stopped, CancellationToken.None).ConfigureAwait(false);
+            var claimedMd = await File.ReadAllTextAsync(mdPath).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(stopped with { ClaimedDoneBeforeStop = false }, CancellationToken.None).ConfigureAwait(false);
+            var unclaimedMd = await File.ReadAllTextAsync(mdPath).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(stopped with { ClaimedDoneBeforeStop = null }, CancellationToken.None).ConfigureAwait(false);
+            var absentMd = await File.ReadAllTextAsync(mdPath).ConfigureAwait(false);
+
+            StringAssert.Contains(claimedMd, "- **Claimed done before stop:** yes");
+            StringAssert.Contains(unclaimedMd, "- **Claimed done before stop:** no");
+            Assert.IsFalse(absentMd.Contains("Claimed done before stop", StringComparison.Ordinal), absentMd);
+        }
+
+        [TestMethod]
         public async Task FailureArtifact_DoesNotStartWithUtf8Bom()
         {
             await _store.WriteFailureArtifactAsync(_runId, MinimalFailure(), CancellationToken.None).ConfigureAwait(false);

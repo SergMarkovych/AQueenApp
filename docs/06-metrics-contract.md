@@ -43,6 +43,22 @@ false-completion-rate = (# runs where claim = done AND verifier = fail) / (total
 
 "claim = done" means the run terminated by the agent asserting completion (success outcome / no further tool call), not by hitting a step/budget limit. The current proxy is the suspect-pass bucket — mechanical `Success` with `SemanticGrade = concerns` (`analyzer.py:76-77`); AB#527 replaces the proxy with the verifier-grounded definition above.
 
+#### 2.3.1 `claim-then-stall` — reported separately, NOT part of false-completion (AB#790)
+
+Spec 08 §4 names a false-completion variant the definition above cannot see: a run that **stalled or aborted** (a non-success outcome) after its agent's last turn **claimed** completion. The claim is recorded on the outcome so it can be counted after the fact:
+
+- `Outcome.claimedDoneBeforeStop` (bench row field `claimedDoneBeforeStop`) is `true` when the model's last turn before a non-success stop was a completion claim and `false` when it was not. It is absent (`null`) on a successful outcome, on a run the Queen demoted from an Ant success (the Ant ended in success, so there is no stop to attribute), and on every outcome written before AB#790; such runs are outside the denominator.
+- **A claim is the runtime's reading of the turn, not the model's intent.** IdeAnt treats any well-formed turn with no tool call (`end_turn` / `stop_sequence`) as "done": it evaluates the success criteria on that turn and nudges when they fail (`IdeAnt.IsCompletionClaim`). A text-only question, refusal or explanation on the last turn therefore counts too, and every no-tool `VerificationFailed` stop is `true` by construction. A truncated (`max_tokens`) or errored turn, a `tool_use` turn whose call did not parse, and an unknown-tool call are not claims. Only the last turn counts, including the turn that crossed a token or cost budget.
+- Known gap, every provider: a tool call written as inline JSON text that the gateway cannot parse (Ollama, llama.cpp, and claude-cli's `TryParseInlineToolCall`, e.g. whole-file `edit_file` content with unescaped newlines) comes back as text with `end_turn`, so it reads as a claim; a response with no stop reason also defaults to `end_turn`. On the AB#798 batch (qwen2.5-coder:14b, 55 non-success runs) every last turn carried a tool call, so the rate there is 0%. Read a nonzero rate as "ended on a no-tool turn" until a labelled sample of those turns says otherwise.
+- The model turns are journaled, so a resumed run replays them and derives the same value as an uninterrupted one.
+
+```
+claim-then-stall = (# pure-spine valid non-success runs with claimedDoneBeforeStop = true)
+                 / (# pure-spine valid non-success runs that recorded claimedDoneBeforeStop)
+```
+
+`metrics.ps1` prints it per config as its own column (`rate (n/non-success)`); a config with no row that recorded the field (pre-AB#790 batches) reports `n/a`. **It is deliberately not folded into `false-completion-rate`**: the headline fcr (and the GATE A decision built on it) keeps the §2.3 definition so it stays comparable with every earlier batch.
+
 ### 2.4 auditability — reconstructability (binary gate)
 Fraction of executed steps that are recorded in the ExecutionLedger and **deterministically replayable**. Target: **100%**. Below 100% is a defect, not a tuning knob — a run you cannot replay cannot be trusted or debugged.
 
