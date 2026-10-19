@@ -19,6 +19,7 @@ namespace AQueen.App.Business.Run
         RunStore runStore,
         IRunCancellationRegistry cancellation,
         IRunInputAwaiter inputAwaiter,
+        IWorkingDirPolicy workingDirPolicy,
         ILogger<RunFacade> logger) : IRunFacade
     {
         // Default payload for a domain selected without an explicit payload —
@@ -35,7 +36,17 @@ namespace AQueen.App.Business.Run
                 return Result<RunAcceptedMessage>.Fail("ERRRUN001", "goal and workingDir are required.");
             }
 
-            if (!Directory.Exists(request.WorkingDir))
+            // AB#809: the allowed-roots verdict comes first, so an outside path is refused
+            // as outside whether or not it exists (no existence probe for it).
+            var verdict = workingDirPolicy.Evaluate(request.WorkingDir);
+            if (verdict == WorkingDirVerdict.OutsideRoots)
+            {
+                logger.LogWarning("Run start rejected: workingDir {WorkingDir} is outside the allowed roots.", LogText.Escape(request.WorkingDir));
+                return Result<RunAcceptedMessage>.Fail(
+                    RunErrorCodes.WorkingDirNotAllowed, workingDirPolicy.OutsideRootsMessage(request.WorkingDir));
+            }
+
+            if (verdict == WorkingDirVerdict.NotFound)
             {
                 return Result<RunAcceptedMessage>.Fail(
                     "ERRRUN002", $"workingDir does not exist: {request.WorkingDir}");

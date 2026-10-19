@@ -111,7 +111,7 @@ namespace AQueen.Tests.BackgroundTasks
             IRunModeDispatcher dispatcher,
             ILogger<RunExecutionService> logger,
             ManualResetEventSlim gate)
-            : RunExecutionService(queue, scopeFactory, runIndex, cancellation, dispatcher, logger)
+            : RunExecutionService(queue, scopeFactory, runIndex, cancellation, dispatcher, AQueen.Tests.Business.Run.StubWorkingDirPolicy.Unconfigured, logger)
         {
             private int _driveCount;
 

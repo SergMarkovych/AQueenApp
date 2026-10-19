@@ -1,5 +1,6 @@
 using AQueen.App.Business.Run;
 using AQueen.Dto;
+using AQueen.Messages;
 using AQueen.Types.Configurations;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -19,7 +20,7 @@ namespace AQueen.App.BackgroundTasks
     {
         private readonly InboxConsumerOptions _options = options.Value;
 
-        public async Task<string> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
+        public async Task<Result<string>> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(goal);
 
@@ -42,11 +43,11 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogWarning(
                     "Inbox Goal could not start a run: {Code} {Message}",
                     result.Error.Code, result.Error.Message);
-                return null;
+                return Result<string>.Fail(result.Error.Code, result.Error.Message);
             }
 
             logger.LogInformation("Inbox Goal started run {RunId}.", result.Value.RunId);
-            return result.Value.RunId;
+            return Result<string>.Ok(result.Value.RunId);
         }
     }
 }

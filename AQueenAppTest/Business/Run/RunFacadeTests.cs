@@ -6,11 +6,13 @@ using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
 using AQueen.Types;
+using AQueen.Types.Configurations;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Serialization;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Business.Run
@@ -38,7 +40,8 @@ namespace AQueen.Tests.Business.Run
             _cancellation = new RunCancellationRegistry(_index);
             _inputAwaiter = new StubRunInputAwaiter();
             _facade = new RunFacade(
-                _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, NullLogger<RunFacade>.Instance);
+                _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, StubWorkingDirPolicy.Unconfigured,
+                NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]
@@ -97,6 +100,86 @@ namespace AQueen.Tests.Business.Run
             Assert.IsFalse(result.IsSuccess);
             Assert.AreEqual("ERRRUN002", result.Error.Code);
         }
+
+        [TestMethod]
+        public async Task StartRunAsync_WorkingDirOutsideAllowedRoots_FailsWithoutRegisteringOrEnqueuing()
+        {
+            // Retrieve — a facade whose working-dir policy rejects every directory.
+            var facade = new RunFacade(
+                _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, new StubWorkingDirPolicy(WorkingDirVerdict.OutsideRoots),
+                NullLogger<RunFacade>.Instance);
+
+            // Capture
+            var result = await facade.StartRunAsync(new RunRequestDto
+            {
+                Goal = "make the tests pass",
+                WorkingDir = _workingDir,
+            }).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.WorkingDirNotAllowed, result.Error.Code);
+            StringAssert.Contains(result.Error.Message, "workingDir is outside the allowed roots");
+            Assert.AreEqual(0, _index.GetAll().Count, "a rejected run must not be registered");
+
+            string dequeued = null;
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+            try
+            {
+                await foreach (var id in _queue.DequeueAllAsync(cts.Token).ConfigureAwait(false))
+                {
+                    dequeued = id;
+                    break;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            Assert.IsNull(dequeued, "a rejected run must not be enqueued");
+        }
+
+        [TestMethod]
+        public async Task StartRunAsync_GuardOn_MissingDirOutsideRoots_FailsAsOutsideNotAsMissing()
+        {
+            // Retrieve — the guard admits only _workingDir; the requested dir is outside AND absent.
+            var facade = FacadeWithRoots(_workingDir);
+            var outsideMissing = Path.Combine(Path.GetTempPath(), $"aqueen-outside-{Guid.NewGuid():N}");
+
+            // Capture
+            var result = await facade.StartRunAsync(new RunRequestDto
+            {
+                Goal = "make the tests pass",
+                WorkingDir = outsideMissing,
+            }).ConfigureAwait(false);
+
+            // Assert — no existence oracle for paths outside the roots.
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.WorkingDirNotAllowed, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task StartRunAsync_GuardOn_MissingDirInsideRoot_FailsAsMissing()
+        {
+            // Retrieve
+            var facade = FacadeWithRoots(_workingDir);
+
+            // Capture
+            var result = await facade.StartRunAsync(new RunRequestDto
+            {
+                Goal = "make the tests pass",
+                WorkingDir = Path.Combine(_workingDir, "not-created"),
+            }).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual("ERRRUN002", result.Error.Code);
+        }
+
+        private RunFacade FacadeWithRoots(params string[] roots)
+            => new(
+                _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter,
+                new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] })),
+                NullLogger<RunFacade>.Instance);
 
         [TestMethod]
         public async Task StartRunAsync_UndefinedRunMode_FailsAndRegistersNothing()
