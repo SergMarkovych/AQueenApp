@@ -66,6 +66,52 @@ namespace AQueen.Tests.BackgroundTasks
             StringAssert.Contains(notifier.Completed[0].Verdict, "outside the allowed roots");
         }
 
+        // A Cancel that landed while the refused run was still queued left a tombstone
+        // (the index reported it Running); the refusal must not strand it.
+        [TestMethod]
+        public async Task RefusedRun_CancelledWhileQueued_LeavesNoTombstone_AndEndsFailed()
+        {
+            // Retrieve
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var runId = index.Register("goal", _outsideDir).RunId;
+            index.MarkRunning(runId);
+            var registry = new RunCancellationRegistry(index);
+            registry.Cancel(runId);
+            var service = Build(index, new CountingDispatcher(), new RecordingNotifier(), registry, _allowedRoot);
+
+            // Capture
+            await service.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            var laterToken = registry.Register(runId, CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, index.Get(runId).Status);
+            Assert.IsFalse(laterToken.IsCancellationRequested, "the refusal must not leave a stale cancel tombstone");
+        }
+
+        // AB#810 order: the refusal persists Failed BEFORE it Unregisters, so a Cancel that
+        // lands right after the Unregister sees a terminal run and leaves no tombstone.
+        // With Unregister first, that Cancel would see Running and strand one.
+        [TestMethod]
+        public async Task RefusedRun_CancelLandingRightAfterUnregister_LeavesNoTombstone()
+        {
+            // Retrieve
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var runId = index.Register("goal", _outsideDir).RunId;
+            index.MarkRunning(runId);
+            var registry = new RunCancellationRegistry(index);
+            var racing = new CancelAfterUnregisterRegistry(registry);
+            var service = Build(index, new CountingDispatcher(), new RecordingNotifier(), racing, _allowedRoot);
+
+            // Capture
+            await service.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            var laterToken = registry.Register(runId, CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(1, racing.RacedCancels, "the race must actually have been exercised");
+            Assert.AreEqual(RunStatus.Failed, index.Get(runId).Status);
+            Assert.IsFalse(laterToken.IsCancellationRequested, "a Cancel racing the refusal must not leave a stale tombstone");
+        }
+
         [TestMethod]
         public async Task RunInsideAllowedRoot_IsDispatched()
         {
@@ -112,6 +158,24 @@ namespace AQueen.Tests.BackgroundTasks
             {
                 Calls++;
                 throw new NotSupportedException("dispatched");
+            }
+        }
+
+        // Delegates to the real registry and fires a Cancel immediately after every
+        // Unregister: a deterministic stand-in for /control stop landing in that window.
+        private sealed class CancelAfterUnregisterRegistry(IRunCancellationRegistry inner) : IRunCancellationRegistry
+        {
+            public int RacedCancels { get; private set; }
+
+            public CancellationToken Register(string runId, CancellationToken hostToken) => inner.Register(runId, hostToken);
+
+            public void Cancel(string runId) => inner.Cancel(runId);
+
+            public void Unregister(string runId)
+            {
+                inner.Unregister(runId);
+                RacedCancels++;
+                inner.Cancel(runId);
             }
         }
 
