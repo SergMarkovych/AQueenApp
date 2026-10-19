@@ -149,4 +149,8 @@ on 32 of the 108 held-out runs. The public-rename cap is not applied reliably
 (C07 scored 0.55 in the replay and 0.90 in the production-path smoke). Partial
 fixes that need the task's specification, such as a conversion constant that is
 slightly wrong, stay invisible, because the goal text carries no specification.
-Change the rule text only by re-running the replay.
+The replay showed changed files from the diff's post-run content, and the
+shipped code reads them from disk. Both are the same final files for every
+replayed run, but no replayed run had a diff that dropped an edited path, so
+that case is unmeasured. Change the rule text only by re-running the replay;
+each replay row now records `systemPromptSha256`.
