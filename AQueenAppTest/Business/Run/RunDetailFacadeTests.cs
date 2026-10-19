@@ -759,6 +759,25 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        public async Task GetProgressAsync_NullHistoryMark_IsSkipped()
+        {
+            // Arrange - a hand-edited or torn document can carry "history":[null];
+            // the projection drops the hole instead of throwing.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "progress.json",
+                $"{{\"runId\":\"{runId}\",\"phase\":\"acting\",\"phaseStartedAt\":\"2026-10-19T04:45:02+00:00\","
+                + "\"history\":[null,{\"phase\":\"acting\",\"startedAt\":\"2026-10-19T04:45:02+00:00\"}]}")
+                .ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetProgressAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.IsSuccess ? string.Empty : result.Error.Message);
+            CollectionAssert.AreEqual(new[] { RunPhase.Acting }, result.Value.History.Select(m => m.Phase).ToArray());
+        }
+
+        [TestMethod]
         public async Task GetProgressAsync_UnknownRun_FailsNotFound()
         {
             // Act

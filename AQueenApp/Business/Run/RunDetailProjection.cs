@@ -73,6 +73,7 @@ namespace AQueen.App.Business.Run
             Phase = progress.Phase,
             PhaseStartedAt = progress.PhaseStartedAt,
             History = (progress.History ?? [])
+                .Where(m => m is not null)
                 .Select(m => new RunPhaseMarkMessage { Phase = m.Phase, StartedAt = m.StartedAt })
                 .ToList(),
         };

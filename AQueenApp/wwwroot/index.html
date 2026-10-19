@@ -4,154 +4,252 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>AQueen runs</title>
+  <title>AQueen</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="app.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <a class="skip-link" href="#detail">Skip to run detail</a>
-  <header class="bar">
-    <h1>AQueen <span class="bar-sub">run dashboard</span></h1>
-    <span class="muted">No auth — keep this host bound to localhost.</span>
-  </header>
+  <a class="skip-link" href="#main">Skip to content</a>
 
-  <main id="app-shell" class="layout">
-    <section id="runs-pane" class="panel runs-pane" aria-labelledby="runs-title">
-      <div class="pane-head">
-        <h2 id="runs-title">Runs</h2>
-        <button type="button" id="new-run-button" aria-expanded="false" aria-controls="start-panel">New run</button>
+  <div id="app-shell" class="shell">
+    <header class="topbar">
+      <button type="button" id="drawer-button" class="btn btn-ghost topbar-menu"
+              aria-controls="sidebar" aria-expanded="false">Tasks</button>
+      <span id="topbar-title" class="topbar-title">Now</span>
+    </header>
+
+    <aside id="sidebar" class="sidebar" aria-label="Projects and tasks">
+      <div class="brand">
+        <a class="brand-name" href="#">AQueen</a>
+        <p id="system-model" class="system-model" hidden></p>
       </div>
 
-      <div id="start-panel" class="start-panel" hidden>
-        <h3 id="start-title">Start a run</h3>
-        <form id="start-form" aria-labelledby="start-title" novalidate>
-          <label for="goal">Goal</label>
-          <textarea id="goal" name="goal" rows="4" maxlength="2000" required
-                    placeholder="Make the failing tests pass"></textarea>
+      <nav class="project-nav" aria-label="Projects">
+        <ul id="project-list" class="project-list"></ul>
+        <button type="button" id="new-project-button" class="btn btn-link project-new" hidden>+ New project</button>
+      </nav>
 
-          <label for="working-dir">Working directory</label>
-          <input id="working-dir" name="workingDir" maxlength="1000" required
-                 list="recent-dirs" autocomplete="off" spellcheck="false"
-                 placeholder="D:\Git\my-project">
-          <datalist id="recent-dirs"></datalist>
+      <section class="task-nav" aria-labelledby="tasks-heading">
+        <div class="task-nav-head">
+          <h2 id="tasks-heading" class="task-nav-title">Tasks</h2>
+          <button type="button" id="new-task-button" class="btn btn-primary btn-small">+ New task</button>
+        </div>
+        <p id="list-error" class="inline-error" hidden></p>
+        <p id="list-loading" class="quiet">Loading tasks…</p>
 
-          <div class="row">
-            <div>
-              <label for="run-mode">Run mode</label>
-              <select id="run-mode" name="runMode">
-                <option value="governed" selected>Governed</option>
-                <option value="a_prime">A-prime (ungoverned baseline)</option>
-              </select>
-            </div>
-            <div>
-              <label for="channel-id">Telegram channel <span class="muted">(optional)</span></label>
-              <input id="channel-id" name="channelId" autocomplete="off" spellcheck="false" placeholder="approvals">
-            </div>
-          </div>
-          <p class="hint muted">With a Comms channel id, the run gets its own Telegram topic with
-            progress, the agent's questions and the completion notice.</p>
+        <div id="active-group" class="task-group" hidden>
+          <h3 id="active-label" class="task-group-label">Active</h3>
+          <ul id="active-list" class="task-list" aria-labelledby="active-label"></ul>
+        </div>
+        <div id="recent-group" class="task-group" hidden>
+          <h3 id="recent-label" class="task-group-label">Recent</h3>
+          <ul id="recent-list" class="task-list" aria-labelledby="recent-label"></ul>
+          <button type="button" id="more-button" class="btn btn-link task-more" hidden>Show more</button>
+        </div>
+        <p id="list-empty" class="quiet" hidden></p>
+      </section>
+    </aside>
+    <div id="scrim" class="scrim" hidden></div>
 
-          <div class="form-actions">
-            <button type="submit" id="start-button">Start run</button>
-            <button type="button" id="start-cancel" class="secondary">Close</button>
-          </div>
-          <p id="start-error" class="error" role="alert" hidden></p>
-        </form>
-      </div>
-
-      <p id="list-error" class="error" role="alert" hidden></p>
-      <ul id="run-list" class="run-list" aria-label="Runs, newest first">
-        <li class="muted empty-row">Loading runs…</li>
-      </ul>
-    </section>
-
-    <section id="detail" class="panel detail" aria-labelledby="detail-title" tabindex="-1">
-      <div id="detail-empty" class="empty-state">
-        <h2 id="detail-empty-title">No run selected</h2>
-        <p class="muted">Pick a run on the left, or start a new one.</p>
-      </div>
-
-      <div id="detail-body" hidden>
-        <header class="run-header">
-          <div class="run-header-main">
-            <p class="eyebrow mono" id="detail-run-id"></p>
-            <h2 id="detail-title" class="run-title"></h2>
-            <div class="run-meta">
-              <span id="detail-status" aria-live="polite" aria-atomic="true"></span>
-              <span id="detail-mode"></span>
-              <span id="detail-times" class="muted"></span>
-            </div>
-            <p id="detail-workdir" class="mono muted"></p>
-          </div>
-          <button type="button" id="cancel-button" class="danger" hidden>Cancel run</button>
+    <main id="main" class="main" tabindex="-1">
+      <p id="route-error" class="inline-error route-error" hidden></p>
+      <!-- Home: who is doing what, across every project (or one project when scoped). -->
+      <section id="now-view" class="now" aria-labelledby="now-title">
+        <header class="view-head">
+          <p id="now-eyebrow" class="view-eyebrow" hidden></p>
+          <h1 id="now-title" class="view-title">Now</h1>
+          <p id="now-sub" class="view-sub"></p>
+          <p id="project-meta" class="project-meta" hidden></p>
         </header>
-        <p id="detail-error" class="error" role="alert" hidden></p>
-        <p id="run-error" class="run-error pre" hidden></p>
 
-        <section id="question-panel" class="question" aria-labelledby="question-title" hidden>
-          <h3 id="question-title">The agent is waiting for your answer</h3>
-          <p id="question-text" class="pre question-text"></p>
-          <form id="answer-form">
-            <label for="answer">Your answer</label>
-            <textarea id="answer" rows="3" required></textarea>
-            <button type="submit" id="answer-button">Send answer</button>
-            <p id="answer-error" class="error" role="alert" hidden></p>
-          </form>
-        </section>
-
-        <section class="block" aria-labelledby="pipeline-title">
-          <h3 id="pipeline-title">Pipeline</h3>
-          <ol id="pipeline" class="pipeline"></ol>
-          <p id="pipeline-note" class="muted" hidden></p>
-        </section>
-
-        <section class="block" aria-labelledby="agents-title">
-          <div class="block-head">
-            <h3 id="agents-title">Agents</h3>
-            <span id="agents-totals" class="muted"></span>
-          </div>
-          <div id="agents" class="agents"></div>
-        </section>
-
-        <div class="split">
-          <section class="block" aria-labelledby="tasks-title">
-            <div class="block-head">
-              <h3 id="tasks-title">Tasks</h3>
-              <span id="tasks-count" class="muted"></span>
-            </div>
-            <ul id="tasks" class="tasks"></ul>
-          </section>
-
-          <section class="block" aria-labelledby="budgets-title">
-            <h3 id="budgets-title">Budgets</h3>
-            <div id="budgets" class="budgets"></div>
-          </section>
+        <ul id="now-cards" class="now-cards"></ul>
+        <div id="now-empty" class="now-empty" hidden>
+          <p id="now-empty-text" class="quiet"></p>
+          <button type="button" id="now-new-task" class="btn btn-secondary btn-small">+ New task</button>
         </div>
 
-        <section id="verdict-section" class="block" aria-labelledby="verdict-title" hidden>
-          <h3 id="verdict-title">Verdict</h3>
-          <div id="verdict" class="verdict"></div>
+        <section id="finished-section" class="finished" aria-labelledby="finished-title" hidden>
+          <h2 id="finished-title" class="section-title">Recently finished</h2>
+          <ul id="finished-list" class="finished-list"></ul>
         </section>
+      </section>
 
-        <section class="block" aria-labelledby="timeline-title">
-          <div class="block-head">
-            <h3 id="timeline-title">Timeline</h3>
-            <span id="timeline-count" class="muted"></span>
-          </div>
-          <ol id="timeline" class="timeline" reversed></ol>
-          <p id="timeline-empty" class="muted"></p>
-        </section>
+      <!-- One task. -->
+      <section id="detail" class="detail" aria-labelledby="detail-title" tabindex="-1" hidden>
+        <nav class="crumbs" aria-label="Breadcrumb"><ol id="crumbs" class="crumbs-list"></ol></nav>
+        <p id="detail-error" class="inline-error" hidden></p>
 
-        <section class="block" aria-labelledby="changes-title">
-          <div class="block-head">
-            <h3 id="changes-title">Changes</h3>
-            <span id="changes-count" class="muted"></span>
+        <div id="detail-body" hidden>
+          <header class="summary">
+            <div class="summary-head">
+              <div id="detail-status" class="summary-status"></div>
+              <div class="summary-actions">
+                <button type="button" id="cancel-button" class="btn btn-secondary btn-small" hidden>Cancel task</button>
+                <span id="cancel-confirm" class="cancel-confirm" hidden>
+                  <span class="cancel-confirm-text">Stop this task?</span>
+                  <button type="button" id="cancel-yes" class="btn btn-danger btn-small">Stop task</button>
+                  <button type="button" id="cancel-no" class="btn btn-ghost btn-small">Keep running</button>
+                </span>
+                <button type="button" id="copy-id" class="btn btn-ghost btn-small">Copy ID</button>
+              </div>
+            </div>
+            <h1 id="detail-title" class="summary-title"></h1>
+            <p id="detail-activity" class="summary-activity"></p>
+            <ul id="detail-facts" class="summary-facts"></ul>
+            <p id="run-problem" class="problem" hidden></p>
+          </header>
+
+          <ol id="pipeline" class="pipeline" aria-label="Progress"></ol>
+
+          <section id="question-panel" class="question" aria-labelledby="question-title" hidden>
+            <h2 id="question-title" class="question-title">The agent is asking you</h2>
+            <p id="question-text" class="question-text"></p>
+            <form id="answer-form" class="question-form" novalidate>
+              <label for="answer" class="sr-only">Your answer</label>
+              <textarea id="answer" name="answer" rows="3" maxlength="4000" required></textarea>
+              <div class="form-actions">
+                <button type="submit" id="answer-button" class="btn btn-primary">Send answer</button>
+              </div>
+              <p id="answer-error" class="form-error" hidden></p>
+            </form>
+          </section>
+
+          <div id="tablist" class="tabs" role="tablist" aria-label="Task details">
+            <button type="button" role="tab" id="tab-overview" class="tab" data-tab="overview"
+                    aria-controls="panel-overview" aria-selected="true">Overview</button>
+            <button type="button" role="tab" id="tab-steps" class="tab" data-tab="steps"
+                    aria-controls="panel-steps" aria-selected="false" tabindex="-1">Steps<span id="steps-count" class="tab-count"></span></button>
+            <button type="button" role="tab" id="tab-changes" class="tab" data-tab="changes"
+                    aria-controls="panel-changes" aria-selected="false" tabindex="-1">Changes<span id="changes-count" class="tab-count"></span></button>
+            <button type="button" role="tab" id="tab-verdict" class="tab" data-tab="verdict"
+                    aria-controls="panel-verdict" aria-selected="false" tabindex="-1">Verdict</button>
           </div>
-          <div id="changes" class="changes"></div>
-        </section>
+
+          <div id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+            <section class="block" aria-labelledby="agents-title">
+              <div class="block-head">
+                <h2 id="agents-title" class="block-title">Agents</h2>
+                <span id="agents-totals" class="block-aside"></span>
+              </div>
+              <ul id="agents" class="agent-list"></ul>
+              <p id="agents-empty" class="quiet" hidden></p>
+            </section>
+            <section class="block" aria-labelledby="checks-title">
+              <div class="block-head">
+                <h2 id="checks-title" class="block-title">Checks</h2>
+                <span id="checks-count" class="block-aside"></span>
+              </div>
+              <ul id="checks" class="check-list"></ul>
+              <p id="checks-empty" class="quiet" hidden></p>
+            </section>
+            <p id="limits" class="limits"></p>
+          </div>
+
+          <div id="panel-steps" class="tab-panel" role="tabpanel" aria-labelledby="tab-steps" tabindex="0" hidden>
+            <p id="steps-empty" class="quiet" hidden></p>
+            <ol id="timeline" class="step-list" reversed></ol>
+          </div>
+
+          <div id="panel-changes" class="tab-panel" role="tabpanel" aria-labelledby="tab-changes" tabindex="0" hidden>
+            <p id="changes-empty" class="quiet" hidden></p>
+            <p id="changes-truncated" class="notice" hidden>Some changes were left out: the snapshot hit its size limit.</p>
+            <div id="changes" class="diff-files"></div>
+          </div>
+
+          <div id="panel-verdict" class="tab-panel" role="tabpanel" aria-labelledby="tab-verdict" tabindex="0" hidden>
+            <div id="verdict" class="verdict"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="announcer" class="sr-only" aria-live="polite"></div>
+
+  <dialog id="task-dialog" class="dialog" aria-labelledby="task-dialog-title">
+    <form id="start-form" class="dialog-form" novalidate>
+      <h2 id="task-dialog-title" class="dialog-title">New task</h2>
+
+      <div id="project-field" class="field" hidden>
+        <label for="task-project">Project</label>
+        <select id="task-project" name="projectId"></select>
+        <p id="task-project-hint" class="hint"></p>
       </div>
-    </section>
-  </main>
+
+      <div id="folder-field" class="field">
+        <label for="working-dir">Working folder</label>
+        <input id="working-dir" name="workingDir" maxlength="1000" list="recent-dirs"
+               autocomplete="off" spellcheck="false" placeholder="D:\Git\my-project">
+        <datalist id="recent-dirs"></datalist>
+      </div>
+
+      <div class="field">
+        <label for="goal">Goal</label>
+        <textarea id="goal" name="goal" rows="5" maxlength="2000" required
+                  placeholder="Make the failing tests pass"></textarea>
+        <p class="hint">Describe the result you want; the agents work out the steps.</p>
+      </div>
+
+      <details class="advanced">
+        <summary>Advanced</summary>
+        <div class="field">
+          <label for="run-mode">Mode</label>
+          <select id="run-mode" name="runMode">
+            <option value="" id="run-mode-default">Project default</option>
+            <option value="governed">Governed</option>
+            <option value="a_prime">Baseline (ungoverned)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="channel-id">Telegram channel <span class="optional">(optional)</span></label>
+          <input id="channel-id" name="channelId" autocomplete="off" spellcheck="false">
+          <p id="channel-hint" class="hint">The task gets its own Telegram topic with progress, questions and the result.</p>
+        </div>
+      </details>
+
+      <p id="start-error" class="form-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="start-cancel" class="btn btn-secondary">Cancel</button>
+        <button type="submit" id="start-button" class="btn btn-primary">Start task</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="project-dialog" class="dialog" aria-labelledby="project-dialog-title">
+    <form id="project-form" class="dialog-form" novalidate>
+      <h2 id="project-dialog-title" class="dialog-title">New project</h2>
+
+      <div class="field">
+        <label for="project-name">Name</label>
+        <input id="project-name" name="name" maxlength="200" required autocomplete="off"
+               aria-describedby="project-name-error">
+        <p id="project-name-error" class="field-error" hidden></p>
+      </div>
+      <div class="field">
+        <label for="project-folder">Folder</label>
+        <input id="project-folder" name="workingDir" maxlength="1000" required autocomplete="off"
+               spellcheck="false" placeholder="D:\Git\my-project" aria-describedby="project-folder-error">
+        <p id="project-folder-error" class="field-error" hidden></p>
+      </div>
+      <div class="field">
+        <label for="project-channel">Telegram channel <span class="optional">(optional)</span></label>
+        <input id="project-channel" name="channelId" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="project-mode">Default mode</label>
+        <select id="project-mode" name="defaultRunMode">
+          <option value="governed" selected>Governed</option>
+          <option value="a_prime">Baseline (ungoverned)</option>
+        </select>
+      </div>
+
+      <p id="project-error" class="form-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="project-cancel" class="btn btn-secondary">Cancel</button>
+        <button type="submit" id="project-button" class="btn btn-primary">Create project</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

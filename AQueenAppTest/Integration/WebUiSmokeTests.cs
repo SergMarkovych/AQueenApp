@@ -59,11 +59,14 @@ namespace AQueen.Tests.Integration
             // Act
             var body = await _client.GetStringAsync(new Uri("/", UriKind.Relative));
 
-            // Assert — AB#814: every container app.js renders into is in the shell.
+            // Assert — AB#814: every container app.js renders into is in the shell
+            // (Projects nav, task list, Now view, task detail with tabs, both dialogs).
             foreach (var id in new[]
             {
-                "run-list", "new-run-button", "start-form", "detail", "pipeline", "agents",
-                "tasks", "budgets", "verdict", "timeline", "changes", "question-panel", "answer-form",
+                "project-list", "new-project-button", "project-form", "active-list", "recent-list",
+                "new-task-button", "start-form", "task-project", "working-dir", "now-view", "now-cards",
+                "finished-list", "detail", "pipeline", "tablist", "agents", "checks", "timeline", "changes",
+                "verdict", "question-panel", "answer-form", "cancel-button", "announcer",
             })
             {
                 StringAssert.Contains(body, $"id=\"{id}\"", $"index.html is missing #{id}");
@@ -95,6 +98,10 @@ namespace AQueen.Tests.Integration
             Assert.IsFalse(script.Contains("innerHTML", StringComparison.Ordinal), "app.js must not use innerHTML");
             Assert.IsFalse(script.Contains("insertAdjacentHTML", StringComparison.Ordinal), "app.js must not use insertAdjacentHTML");
             Assert.IsFalse(script.Contains("outerHTML", StringComparison.Ordinal), "app.js must not use outerHTML");
+            Assert.IsFalse(script.Contains("document.write", StringComparison.Ordinal), "app.js must not use document.write");
+            Assert.IsFalse(script.Contains("DOMParser", StringComparison.Ordinal), "app.js must not use DOMParser");
+            Assert.IsFalse(script.Contains("srcdoc", StringComparison.Ordinal), "app.js must not use srcdoc");
+            Assert.IsFalse(script.Contains("createContextualFragment", StringComparison.Ordinal), "app.js must not use createContextualFragment");
         }
 
         [TestMethod]
