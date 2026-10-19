@@ -40,6 +40,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AQueenApp\AQueenApp.csproj" />
+    <ProjectReference Include="..\AQueenHelper\AQueenHelper.csproj" />
     <ProjectReference Include="..\AQueenTypes\AQueenTypes.csproj" />
   </ItemGroup>
 

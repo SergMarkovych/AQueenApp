@@ -213,13 +213,12 @@ function Resolve-FixtureGoal {
     return $DefaultGoal
 }
 
-# AB#555: map the PowerShell-friendly enum NAME (-RunMode) to the camelCase wire
-# value the API actually binds on POST /api/runs (Governed=>governed, APrime=>aPrime).
-# The RunMode enum carries a [SnakeCaseLowerEnumConverter] attribute, but the global
-# JsonStringEnumConverter(CamelCase) in Startup.cs wins for the request DTO, so the
-# live contract is camelCase — verified against the running host ("a_prime" => HTTP 400,
-# "aPrime"/"governed" => HTTP 202).
-$script:RunModeWire = @{ Governed = 'governed'; APrime = 'aPrime' }
+# AB#555: map the PowerShell-friendly enum NAME (-RunMode) to the snake_case wire
+# value POST /api/runs binds (Governed=>governed, APrime=>a_prime). AB#808: the RunMode
+# enum's [SnakeCaseLowerEnumConverter] attribute is the one wire contract — the global
+# camelCase enum converter that used to override it in Startup.cs is gone, so "a_prime"
+# is what the API, its responses, and the typed Helper agree on.
+$script:RunModeWire = @{ Governed = 'governed'; APrime = 'a_prime' }
 
 function Start-AqueenRun {
     param(
