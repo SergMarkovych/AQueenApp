@@ -30,6 +30,10 @@ namespace AQueen.Helper
 
         Task<RunDiffMessage> GetDiffAsync(string runId, CancellationToken ct = default);
 
+        // AB#814: the run's pipeline stage. Null on 204 (no stage recorded yet);
+        // throws HttpRequestException on 404 (unknown run).
+        Task<RunProgressMessage> GetProgressAsync(string runId, CancellationToken ct = default);
+
         // Requests cancellation of a Pending/Running run (202). Throws
         // HttpRequestException on 404 (unknown run) / 409 (already terminal).
         Task<RunAcceptedMessage> CancelRunAsync(string runId, CancellationToken ct = default);

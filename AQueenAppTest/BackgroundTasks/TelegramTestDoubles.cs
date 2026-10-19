@@ -147,5 +147,8 @@ namespace AQueen.Tests.BackgroundTasks
 
         public Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default)
             => throw new NotSupportedException("Telegram paths never read run detail.");
+
+        public Task<Result<RunProgressMessage>> GetProgressAsync(string runId, CancellationToken ct = default)
+            => throw new NotSupportedException("Telegram paths never read run detail.");
     }
 }

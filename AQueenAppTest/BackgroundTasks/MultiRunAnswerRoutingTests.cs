@@ -265,6 +265,9 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default)
                 => throw new NotSupportedException("Unused in the answer path.");
+
+            public Task<Result<RunProgressMessage>> GetProgressAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("Unused in the answer path.");
         }
 
         private sealed class UnusedCompletionNotifier : IRunCompletionNotifier

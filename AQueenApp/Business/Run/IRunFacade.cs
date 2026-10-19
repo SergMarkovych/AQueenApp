@@ -37,6 +37,10 @@ namespace AQueen.App.Business.Run
 
         Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default);
 
+        // AB#814: the pipeline stage the run is in (progress.json). NotFound for an
+        // unknown run; NotAvailable until the run records its first stage.
+        Task<Result<RunProgressMessage>> GetProgressAsync(string runId, CancellationToken ct = default);
+
         // AB#805: requests cancellation of a Pending/Running run through the shared
         // per-run cancellation registry. Fails NotFound for an unknown run and
         // Conflict once the run is terminal; success means "requested", not "stopped".

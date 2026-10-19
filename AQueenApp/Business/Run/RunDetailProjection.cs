@@ -67,6 +67,16 @@ namespace AQueen.App.Business.Run
                 : null,
         };
 
+        public static RunProgressMessage ToProgressMessage(RunProgress progress) => new()
+        {
+            RunId = progress.RunId,
+            Phase = progress.Phase,
+            PhaseStartedAt = progress.PhaseStartedAt,
+            History = (progress.History ?? [])
+                .Select(m => new RunPhaseMarkMessage { Phase = m.Phase, StartedAt = m.StartedAt })
+                .ToList(),
+        };
+
         public static RunDiffMessage ToDiffMessage(DiffSnapshot snapshot) => new()
         {
             Truncated = snapshot.Truncated,

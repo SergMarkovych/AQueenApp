@@ -84,6 +84,9 @@ namespace AQueen.Helper
         public Task<RunDiffMessage> GetDiffAsync(string runId, CancellationToken ct = default)
             => GetOptionalAsync<RunDiffMessage>(runId, "diff", ct);
 
+        public Task<RunProgressMessage> GetProgressAsync(string runId, CancellationToken ct = default)
+            => GetOptionalAsync<RunProgressMessage>(runId, "progress", ct);
+
         public async Task<RunAcceptedMessage> CancelRunAsync(string runId, CancellationToken ct = default)
         {
             using var response = await httpClient

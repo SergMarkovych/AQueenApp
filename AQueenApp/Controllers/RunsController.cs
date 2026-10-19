@@ -116,6 +116,15 @@ namespace AQueen.App.Controllers
             return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
         }
 
+        // GET /api/runs/{runId}/progress — the pipeline stage the run is in (AB#814).
+        // 200, 204 no stage recorded yet, 404 unknown run.
+        [HttpGet("{runId}/progress")]
+        public async Task<IActionResult> GetProgress(string runId, CancellationToken ct)
+        {
+            var result = await runFacade.GetProgressAsync(runId, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
         // POST /api/runs/{runId}/cancel — request cancellation of a Pending/Running
         // run. 202 (requested; poll for Stopped), 404 unknown run, 409 already terminal.
         [HttpPost("{runId}/cancel")]
