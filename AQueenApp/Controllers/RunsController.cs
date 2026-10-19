@@ -1,3 +1,4 @@
+using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
 using AQueen.Dto;
 using Microsoft.AspNetCore.Mvc;
@@ -8,7 +9,7 @@ namespace AQueen.App.Controllers
     //       ServiceExtensions.cs, then add [Authorize] here.
     [ApiController]
     [Route("api/[controller]")]
-    public class RunsController(IRunFacade runFacade) : ControllerBase
+    public class RunsController(IRunFacade runFacade, IRunChannelBinder channelBinder) : ControllerBase
     {
         // POST /api/runs — register a run and return 202 + the run id.
         // Execution happens off-thread; poll GET /api/runs/{runId} for status.
@@ -19,6 +20,15 @@ namespace AQueen.App.Controllers
             if (!result.IsSuccess)
             {
                 return BadRequest(result.Error);
+            }
+
+            // AB#806: a run started with a ChannelId reports to that Telegram channel
+            // (topic, progress, completion) exactly like a /goal run. Not tied to the
+            // request: a client disconnect must not leave the run half-bound.
+            if (!string.IsNullOrWhiteSpace(request.ChannelId))
+            {
+                await channelBinder.BindAsync(result.Value.RunId, request.Goal, request.ChannelId, CancellationToken.None)
+                    .ConfigureAwait(false);
             }
 
             return AcceptedAtAction(

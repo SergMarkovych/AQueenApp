@@ -42,6 +42,21 @@ namespace AQueen.Types.Configurations
         // to respond without leaving a run blocked indefinitely. Seconds.
         public int AnswerTimeoutSeconds { get; set; } = 3600;
 
+        // AB#806: how often RunProgressReporter checks each Telegram-bound run and posts
+        // a step ping into its topic when the ledger advanced. 0 disables the pings;
+        // a negative value is rejected at startup (see Validate). Seconds.
+        public int ProgressIntervalSeconds { get; set; } = 60;
+
+        // AB#806: null when the options are usable, otherwise why not. Bound with
+        // ValidateOnStart so a bad value stops the host at boot.
+        public static string Validate(InboxConsumerOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+            return options.ProgressIntervalSeconds < 0
+                ? $"{SectionName}:{nameof(ProgressIntervalSeconds)} must be >= 0 (0 disables progress pings); got {options.ProgressIntervalSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture)}."
+                : null;
+        }
+
         // AB#728: resolve the working dir for a run started from a message on
         // `channelId`. Returns the channel's mapped project dir when present and
         // non-blank, else DefaultWorkingDir. An empty/unknown channel always falls

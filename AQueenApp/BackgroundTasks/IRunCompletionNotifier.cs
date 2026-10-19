@@ -24,5 +24,11 @@ namespace AQueen.App.BackgroundTasks
         // status (e.g. Succeeded / Failed / Stopped); `verdict` is an optional short
         // critic/error note appended to the message when present.
         Task NotifyCompletedAsync(string aqueenRunId, string status, string verdict, CancellationToken ct);
+
+        // AB#806: snapshot of the owner-bound runs registered and not yet reported
+        // terminal — the "active Telegram-bound runs" that /control falls back to and
+        // RunProgressReporter pings. Default empty so a notifier that does not track
+        // owner runs reports none.
+        IReadOnlyCollection<string> GetRegisteredRunIds() => [];
     }
 }

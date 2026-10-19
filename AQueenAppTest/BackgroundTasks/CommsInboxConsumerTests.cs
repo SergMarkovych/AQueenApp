@@ -566,6 +566,7 @@ namespace AQueen.Tests.BackgroundTasks
             InboxConsumerOptions options = null,
             ILogger<CommsInboxConsumer> logger = null)
         {
+            var consumerOptions = Options.Create(options ?? new InboxConsumerOptions { Enabled = true, ChannelId = "owner" });
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
             services.AddScoped(_ => starter);
@@ -575,11 +576,15 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton<IRunTopicMap>(topicMap ?? new RunTopicMap());
             services.AddSingleton(cancellation ?? new RunCancellationRegistry());
             services.AddSingleton<IRunChannelMap>(channelMap ?? new RunChannelMap());
+            // AB#806: the goal path binds through the shared binder (real, same scope).
+            services.AddSingleton(consumerOptions);
+            services.AddLogging();
+            services.AddScoped<IRunChannelBinder, RunChannelBinder>();
             var provider = services.BuildServiceProvider();
 
             return new CommsInboxConsumer(
                 provider.GetRequiredService<IServiceScopeFactory>(),
-                Options.Create(options ?? new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
+                consumerOptions,
                 logger ?? NullLogger<CommsInboxConsumer>.Instance);
         }
 

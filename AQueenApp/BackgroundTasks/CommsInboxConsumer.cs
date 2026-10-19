@@ -25,16 +25,16 @@ namespace AQueen.App.BackgroundTasks
     // never capturing them as captive dependencies.
     //
     // Built vs deferred (the scope-down boundary for AB#365):
-    //   Goal     -> starts a run via the engine seam. SHIPPED.
+    //   Goal     -> starts a run via the engine seam, then binds it to the channel
+    //               through IRunChannelBinder (shared with POST /api/runs, AB#806).
     //   Control  -> stop | status. SHIPPED (status replies via NotifyAsync).
     //               pause | resume map to stop | status today (the engine has no
-    //               suspend seam yet).
+    //               suspend seam yet). AB#806: the target run is resolved like an
+    //               /answer (topic thread -> explicit id -> single active run); an
+    //               ambiguous control lists the active runs and does nothing.
     //   Answer   -> SHIPPED (AB#438). Resolves the run parked on
     //               IRunInputAwaiter.AwaitAnswerAsync. No-op when nothing is
-    //               awaiting that run key. The engine-side TRIGGER (a decision
-    //               point that calls AwaitAnswerAsync) is the remaining wiring —
-    //               see IRunInputAwaiter; today the only human-in-the-loop point is
-    //               the yes/no CommsApprovalGate, not a free-text question.
+    //               awaiting that run key.
     //
     // stop semantics (AB#502): a stop control cancels the run's executor-side token
     // via the shared IRunCancellationRegistry (keyed by the AQueen run id), so the
@@ -49,8 +49,8 @@ namespace AQueen.App.BackgroundTasks
     {
         private readonly InboxConsumerOptions _options = options.Value;
 
-        // Maps the owner's correlation key (msg.RunId from Telegram) to the run's
-        // consumer-side state. ConcurrentDictionary so a future multi-reader poll
+        // Maps the owner's /goal-time correlation key (msg.RunId from Telegram) to the
+        // run's consumer-side state. ConcurrentDictionary so a future multi-reader poll
         // loop stays safe; today the loop is single-threaded.
         private readonly ConcurrentDictionary<string, RunHandle> _runs = new();
 
@@ -174,7 +174,7 @@ namespace AQueen.App.BackgroundTasks
             if (aqueenRunId is null)
             {
                 cts.Dispose();
-                await NotifyOwnerAsync(services, $"Could not start a run for: {Truncate(message.Text)}", Severity.Warning, channelId, ct)
+                await NotifyOwnerAsync(services, $"Could not start a run for: {RunText.Truncate(message.Text)}", Severity.Warning, channelId, null, ct)
                     .ConfigureAwait(false);
                 return;
             }
@@ -183,68 +183,14 @@ namespace AQueen.App.BackgroundTasks
             // Key by the owner's correlation id so later Control/Answer messages
             // for the same conversation find this run.
             _runs[message.RunId] = handle;
-
-            // AB#729: bind this run to its channel so every later OUTBOUND call (status,
-            // completion, topic close, question, approval) routes back to the channel the
-            // owner spoke on — not a single global ChannelId. Keyed by the AQueen run id,
-            // the same key the topic map / awaiter / notifier use.
-            services.GetRequiredService<IRunChannelMap>().Set(aqueenRunId, channelId);
             logger.LogInformation("Started AQueen run {AQueenRunId} for inbox run key {RunKey} on channel '{ChannelId}' (dir {WorkingDir}).",
                 aqueenRunId, message.RunId, channelId, workingDir);
 
-            // AB#453: create a per-run Telegram forum topic so a concurrent /answer can
-            // be routed to THIS run by its thread id (TryResolveSingle can't when 2+
-            // runs are awaiting). Keyed by the AQueen run id — the same id the awaiter's
-            // _pending uses (IdeAnt parks on contract.RunId.ToString()) so the inbound
-            // thread->run->awaiter chain lines up. Best-effort: a topic-create failure
-            // logs and continues — the run still works via the single-awaiter fallback.
-            await CreateRunTopicAsync(services, aqueenRunId, message.Text, channelId, ct).ConfigureAwait(false);
-
-            // AB#455: register the run for owner-feedback so RunExecutionService
-            // reports its terminal outcome back, and ACK now so a goal that never
-            // triggers an AskOwner question doesn't leave the owner in silence.
-            services.GetRequiredService<IRunCompletionNotifier>().Register(aqueenRunId, message.Text);
-            await NotifyOwnerAsync(
-                    services,
-                    $"Started run {ShortId(aqueenRunId)} on: {TruncateGoal(message.Text)}",
-                    Severity.Info, channelId, ct)
+            // AB#806: channel map + per-run topic + completion registration + start ack,
+            // in the one place POST /api/runs (with a ChannelId) also binds through.
+            await services.GetRequiredService<IRunChannelBinder>()
+                .BindAsync(aqueenRunId, message.Text, channelId, ct)
                 .ConfigureAwait(false);
-        }
-
-        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-            Justification = "A topic-create failure must not break the run: it degrades to "
-                + "the single-awaiter fallback. The failure is logged and the run continues.")]
-        private async Task CreateRunTopicAsync(IServiceProvider services, string aqueenRunId, string goal, string channelId, CancellationToken ct)
-        {
-            try
-            {
-                var comms = services.GetRequiredService<ICommsClient>();
-                var topicMap = services.GetRequiredService<IRunTopicMap>();
-                // AB#728: create the topic in the run's own channel (null/empty => the
-                // Comms default channel, i.e. unchanged single-channel behavior).
-                var result = await comms.CreateTopicAsync(aqueenRunId, TopicName(aqueenRunId, goal), channelId, ct).ConfigureAwait(false);
-
-                if (result.IsSuccess)
-                {
-                    topicMap.Set(aqueenRunId, result.Value);
-                    logger.LogInformation("Created Telegram topic {ThreadId} for run {RunId}.", result.Value, aqueenRunId);
-                }
-                else
-                {
-                    logger.LogWarning(
-                        "Could not create a Telegram topic for run {RunId} ({Code} {Message}); "
-                        + "answers will fall back to single-awaiter routing.",
-                        aqueenRunId, result.Error?.Code, result.Error?.Message);
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Topic creation threw for run {RunId}; continuing without a topic.", aqueenRunId);
-            }
         }
 
         private async Task HandleControlAsync(IServiceProvider services, InboundMessage message, CancellationToken ct)
@@ -252,114 +198,195 @@ namespace AQueen.App.BackgroundTasks
             var command = (message.Text ?? string.Empty).Trim().ToLowerInvariant();
 
             // AB#729: reply on the channel the control arrived on, not a global ChannelId.
+            // AB#806: and inside the topic it was sent from, so the reply sits with the run.
             var channelId = message.ChannelId;
+            var threadId = message.MessageThreadId;
 
-            switch (command)
+            var isStop = command is "stop" or "pause";
+            if (!isStop && command is not ("status" or "resume"))
             {
-                case "stop":
-                case "pause":
-                    await StopRunAsync(services, message.RunId, command, channelId, ct).ConfigureAwait(false);
-                    break;
-                case "status":
-                case "resume":
-                    await ReportStatusAsync(services, message.RunId, channelId, ct).ConfigureAwait(false);
-                    break;
-                default:
-                    logger.LogWarning("Unknown control command '{Command}' for run {RunId}; ignoring.",
-                        command, message.RunId);
-                    await NotifyOwnerAsync(services, $"Unknown command '{command}'. Try: stop, status.", Severity.Info, channelId, ct)
-                        .ConfigureAwait(false);
-                    break;
-            }
-        }
-
-        private async Task StopRunAsync(IServiceProvider services, string runKey, string command, string channelId, CancellationToken ct)
-        {
-            if (_runs.TryRemove(runKey, out var handle))
-            {
-                // AB#502: cancel the executor's per-run token via the shared registry so
-                // the in-flight run actually stops. The consumer-side CTS (which only
-                // ever reached IInboxRunStarter, never the executor) is cancelled +
-                // disposed too, keeping the existing start-path token contract intact.
-                services.GetRequiredService<IRunCancellationRegistry>().Cancel(handle.AQueenRunId);
-                handle.Cancellation.Cancel();
-                handle.Cancellation.Dispose();
-                logger.LogInformation("Control '{Command}' cancelled run {AQueenRunId} (key {RunKey}).",
-                    command, handle.AQueenRunId, runKey);
-                await NotifyOwnerAsync(services, $"Run {handle.AQueenRunId} stopped.", Severity.Info, channelId, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                logger.LogWarning("Control '{Command}' for unknown run key {RunKey}; nothing to stop.", command, runKey);
-                await NotifyOwnerAsync(services, "No active run to stop.", Severity.Info, channelId, ct).ConfigureAwait(false);
-            }
-        }
-
-        private async Task ReportStatusAsync(IServiceProvider services, string runKey, string channelId, CancellationToken ct)
-        {
-            if (!_runs.TryGetValue(runKey, out var handle))
-            {
-                await NotifyOwnerAsync(services, "No active run for that conversation.", Severity.Info, channelId, ct).ConfigureAwait(false);
+                logger.LogWarning("Unknown control command '{Command}' for run {RunId}; ignoring.",
+                    command, message.RunId);
+                await NotifyOwnerAsync(services, $"Unknown command '{command}'. Try: stop, status.", Severity.Info, channelId, threadId, ct)
+                    .ConfigureAwait(false);
                 return;
             }
 
+            var activeRunIds = services.GetRequiredService<IRunCompletionNotifier>().GetRegisteredRunIds();
+            var target = ResolveControlTarget(services, message, activeRunIds);
+            if (!target.IsResolved)
+            {
+                await ReplyNoControlTargetAsync(services, command, isStop, activeRunIds, channelId, threadId, ct).ConfigureAwait(false);
+                return;
+            }
+
+            logger.LogInformation("Control '{Command}' (run key {RunKey}) targets run {AQueenRunId} via {Tier}.",
+                command, message.RunId, target.RunId, target.Tier);
+
+            if (isStop)
+            {
+                await StopRunAsync(services, target.RunId, command, channelId, threadId, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await ReportStatusAsync(services, target.RunId, channelId, threadId, ct).ConfigureAwait(false);
+            }
+        }
+
+        // AB#806: Comms stamps an in-topic control with RunId = the thread id and an
+        // out-of-topic one with a fresh GUID — neither is the /goal-time key — so a
+        // lookup by message.RunId alone missed the run. Resolve the same way /answer
+        // does: topic thread -> run; else an explicit id (the /goal-time correlation,
+        // or the inbound RunId being an AQueen run id itself); else the single active
+        // Telegram-bound run. A run is a valid target when it is Telegram-bound and
+        // live (registered for completion or owning a topic) or was /goal-started here.
+        private InboundRunResolution ResolveControlTarget(
+            IServiceProvider services, InboundMessage message, IReadOnlyCollection<string> activeRunIds)
+        {
+            var topicMap = services.GetRequiredService<IRunTopicMap>();
+            var active = new HashSet<string>(activeRunIds, StringComparer.Ordinal);
+
+            var explicitIds = new List<string>(2);
+            if (_runs.TryGetValue(message.RunId ?? string.Empty, out var goalHandle))
+            {
+                explicitIds.Add(goalHandle.AQueenRunId);
+            }
+
+            explicitIds.Add(message.RunId);
+
+            return InboundRunResolver.Resolve(
+                message,
+                topicMap,
+                explicitIds,
+                runId => active.Contains(runId) || topicMap.GetThreadId(runId) is not null || IsGoalStarted(runId),
+                (out string runId) =>
+                {
+                    runId = active.Count == 1 ? active.First() : null;
+                    return runId is not null;
+                });
+        }
+
+        private bool IsGoalStarted(string aqueenRunId)
+            => _runs.Values.Any(h => string.Equals(h.AQueenRunId, aqueenRunId, StringComparison.Ordinal));
+
+        private async Task ReplyNoControlTargetAsync(
+            IServiceProvider services,
+            string command,
+            bool isStop,
+            IReadOnlyCollection<string> activeRunIds,
+            string channelId,
+            int? threadId,
+            CancellationToken ct)
+        {
+            if (activeRunIds.Count == 0)
+            {
+                logger.LogWarning("Control '{Command}' matched no run and no run is active; nothing to do.", command);
+                await NotifyOwnerAsync(services, isStop ? "No active run to stop." : "No active run.", Severity.Info, channelId, threadId, ct)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            // Ambiguous: several runs are active and nothing pinned one. Do nothing to any
+            // run; list them so the owner can resend the control inside the right topic.
             var runFacade = services.GetRequiredService<IRunFacade>();
-            var lookup = await runFacade.GetRunAsync(handle.AQueenRunId).ConfigureAwait(false);
+            var lines = new List<string>(activeRunIds.Count);
+            foreach (var runId in activeRunIds)
+            {
+                var lookup = await runFacade.GetRunAsync(runId).ConfigureAwait(false);
+                var goal = lookup.IsSuccess && !string.IsNullOrWhiteSpace(lookup.Value.Goal)
+                    ? $": {RunText.TruncateGoal(lookup.Value.Goal)}"
+                    : string.Empty;
+                lines.Add($"- {RunText.ShortId(runId)}{goal}");
+            }
+
+            logger.LogWarning("Control '{Command}' is ambiguous across {Count} active runs; nothing done.", command, activeRunIds.Count);
+            var text = $"{activeRunIds.Count} runs are active; nothing was {(isStop ? "stopped" : "reported")}. "
+                + $"Send /control {command} inside the run's topic.\n{string.Join('\n', lines)}";
+            await NotifyOwnerAsync(services, text, Severity.Info, channelId, threadId, ct).ConfigureAwait(false);
+        }
+
+        private async Task StopRunAsync(IServiceProvider services, string aqueenRunId, string command, string channelId, int? threadId, CancellationToken ct)
+        {
+            // AB#502: cancel the executor's per-run token via the shared registry so the
+            // in-flight run actually stops. A /goal-started run's consumer-side CTS (which
+            // only ever reached IInboxRunStarter, never the executor) is cancelled +
+            // disposed too, keeping the existing start-path token contract intact.
+            services.GetRequiredService<IRunCancellationRegistry>().Cancel(aqueenRunId);
+            foreach (var entry in _runs)
+            {
+                if (string.Equals(entry.Value.AQueenRunId, aqueenRunId, StringComparison.Ordinal)
+                    && _runs.TryRemove(entry.Key, out var handle))
+                {
+                    handle.Cancellation.Cancel();
+                    handle.Cancellation.Dispose();
+                }
+            }
+
+            logger.LogInformation("Control '{Command}' cancelled run {AQueenRunId}.", command, aqueenRunId);
+            await NotifyOwnerAsync(services, $"Run {aqueenRunId} stopped.", Severity.Info, channelId, threadId, ct).ConfigureAwait(false);
+        }
+
+        private async Task ReportStatusAsync(IServiceProvider services, string aqueenRunId, string channelId, int? threadId, CancellationToken ct)
+        {
+            var runFacade = services.GetRequiredService<IRunFacade>();
+            var lookup = await runFacade.GetRunAsync(aqueenRunId).ConfigureAwait(false);
             var status = lookup.IsSuccess ? lookup.Value.Status.ToString() : "Unknown";
             var goal = lookup.IsSuccess && !string.IsNullOrWhiteSpace(lookup.Value.Goal)
-                ? $" on: {TruncateGoal(lookup.Value.Goal)}"
+                ? $" on: {RunText.TruncateGoal(lookup.Value.Goal)}"
                 : string.Empty;
-            await NotifyOwnerAsync(services, $"Run {handle.AQueenRunId}: {status}{goal}.", Severity.Info, channelId, ct)
+            await NotifyOwnerAsync(services, $"Run {aqueenRunId}: {status}{goal}.", Severity.Info, channelId, threadId, ct)
                 .ConfigureAwait(false);
         }
 
         private void HandleAnswer(IServiceProvider services, InboundMessage message)
         {
-            // AB#453: resume the run parked on IRunInputAwaiter.AwaitAnswerAsync via a
-            // three-tier resolve, most-specific first.
+            // AB#453: resume the run parked on IRunInputAwaiter.AwaitAnswerAsync via the
+            // shared three-tier resolve (AB#806 InboundRunResolver), most-specific first:
+            // topic thread (pins the run even when several are awaiting — the multi-run
+            // keystone), then a direct RunId match (back-compat / non-topic correlation),
+            // then the AB#451 single-awaiter fallback (exactly one awaiting, else no-op).
             var awaiter = services.GetRequiredService<IRunInputAwaiter>();
             var topicMap = services.GetRequiredService<IRunTopicMap>();
 
-            // Tier 1 (topic): the /answer arrived inside a run's forum topic, so its
-            // thread id pins the exact run even when several runs are awaiting input.
-            // This is the keystone that fixes multi-run routing.
-            if (message.MessageThreadId is int threadId
-                && topicMap.GetRunId(threadId) is string mappedRunId
-                && awaiter.TryResolve(mappedRunId, message.Text))
-            {
-                logger.LogInformation(
-                    "Answer for run key {RunKey} resolved run {MappedRunId} via topic thread {ThreadId} (tier 1).",
-                    message.RunId, mappedRunId, threadId);
-                return;
-            }
+            var resolution = InboundRunResolver.Resolve(
+                message,
+                topicMap,
+                [message.RunId],
+                runId => awaiter.TryResolve(runId, message.Text),
+                (out string runId) =>
+                {
+                    // TryResolveSingle is one atomic count-check-and-resolve; it does not
+                    // expose which run it resumed.
+                    runId = null;
+                    return awaiter.TryResolveSingle(message.Text);
+                });
 
-            // Tier 2 (direct): the inbound RunId itself matches an awaiting run's key
-            // (back-compat / non-topic correlation).
-            if (awaiter.TryResolve(message.RunId, message.Text))
+            switch (resolution.Tier)
             {
-                logger.LogInformation("Answer resolved the await for run key {RunKey} via RunId match (tier 2).", message.RunId);
-                return;
+                case InboundRunTier.Topic:
+                    logger.LogInformation(
+                        "Answer for run key {RunKey} resolved run {MappedRunId} via topic thread {ThreadId} (tier 1).",
+                        message.RunId, resolution.RunId, message.MessageThreadId);
+                    break;
+                case InboundRunTier.Explicit:
+                    logger.LogInformation("Answer resolved the await for run key {RunKey} via RunId match (tier 2).", message.RunId);
+                    break;
+                case InboundRunTier.Single:
+                    logger.LogInformation(
+                        "Answer for run key {RunKey} resolved the lone awaiting run via single-awaiter fallback (tier 3).",
+                        message.RunId);
+                    break;
+                default:
+                    logger.LogWarning(
+                        "Answer for run key {RunKey} matched no awaiting run (no topic, no RunId match, not exactly one awaiter); ignoring: {Text}",
+                        message.RunId, RunText.Truncate(message.Text));
+                    break;
             }
-
-            // Tier 3 (fallback): AB#451 single-awaiter case — when the answer can't be
-            // correlated by topic or RunId, resolve the lone awaiting run if (and only
-            // if) exactly one is awaiting. Zero or multiple awaiting -> no-op.
-            if (awaiter.TryResolveSingle(message.Text))
-            {
-                logger.LogInformation(
-                    "Answer for run key {RunKey} resolved the lone awaiting run via single-awaiter fallback (tier 3).",
-                    message.RunId);
-                return;
-            }
-
-            logger.LogWarning(
-                "Answer for run key {RunKey} matched no awaiting run (no topic, no RunId match, not exactly one awaiter); ignoring: {Text}",
-                message.RunId, Truncate(message.Text));
         }
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A status reply that fails to reach the owner must not crash the loop.")]
-        private async Task NotifyOwnerAsync(IServiceProvider services, string text, Severity severity, string channelId, CancellationToken ct)
+        private async Task NotifyOwnerAsync(IServiceProvider services, string text, Severity severity, string channelId, int? threadId, CancellationToken ct)
         {
             try
             {
@@ -369,7 +396,7 @@ namespace AQueen.App.BackgroundTasks
                 // channel deployment), so existing behavior is unchanged.
                 var replyChannelId = string.IsNullOrEmpty(channelId) ? _options.ChannelId : channelId;
                 await comms.NotifyAsync(
-                    new NotifyMessage { Text = text, ChannelId = replyChannelId, Severity = severity },
+                    new NotifyMessage { Text = text, ChannelId = replyChannelId, Severity = severity, MessageThreadId = threadId },
                     ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -393,26 +420,6 @@ namespace AQueen.App.BackgroundTasks
             {
                 // Shutting down; let the loop's while-condition exit.
             }
-        }
-
-        private static string Truncate(string text)
-            => string.IsNullOrEmpty(text) || text.Length <= 120 ? text : text[..120] + "...";
-
-        // The ack echoes a short slice of the goal so the owner sees what AQueen
-        // picked up; ~80 chars keeps the Telegram line readable on a phone.
-        private static string TruncateGoal(string text)
-            => string.IsNullOrEmpty(text) || text.Length <= 80 ? text : text[..80] + "...";
-
-        // First 8 chars identify a run in a chat message; the full Ulid is noise.
-        private static string ShortId(string runId)
-            => string.IsNullOrEmpty(runId) || runId.Length <= 8 ? runId : runId[..8];
-
-        // Telegram forum topic name: short run id + a goal slice so the owner can tell
-        // concurrent runs apart in the topic list.
-        private static string TopicName(string aqueenRunId, string goal)
-        {
-            var label = ShortId(aqueenRunId);
-            return string.IsNullOrWhiteSpace(goal) ? $"Run {label}" : $"Run {label}: {TruncateGoal(goal)}";
         }
 
         // Consumer-side state for one inbox-driven run.
