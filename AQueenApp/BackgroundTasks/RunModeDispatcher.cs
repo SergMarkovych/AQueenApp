@@ -19,6 +19,10 @@ namespace AQueen.App.BackgroundTasks
     // as Governed.
     //
     // AB#720: a Governed run records a post-verify MemoryEvent off its Outcome.
+    //
+    // AB#812: the dispatcher owns the two phases that sit outside the orchestrators —
+    // Memory (governed only) and Finished (once the run's outcome is final). The
+    // recorder is resolved from the same per-run scope the orchestrator records into.
     public sealed class RunModeDispatcher(ILogger<RunModeDispatcher> logger) : IRunModeDispatcher
     {
         private const int MaxRecordedFailedCriteria = 10;
@@ -44,14 +48,21 @@ namespace AQueen.App.BackgroundTasks
                     // WHY governed-only: A-prime is the baseline boundary and must not
                     // write learned memory (its results must stay uncontaminated by the
                     // governed path's accumulated knowledge).
+                    var phaseRecorder = scope.GetRequiredService<IRunPhaseRecorder>();
+                    phaseRecorder.Enter(runId, RunPhase.Memory);
                     await RecordMemoryAsync(scope.GetRequiredService<IMemoryWriter>(), runId, goal, outcome, ct)
                         .ConfigureAwait(false);
+                    phaseRecorder.Enter(runId, RunPhase.Finished);
                     return outcome;
                 }
 
                 case RunMode.APrime:
-                    return await scope.GetRequiredService<BaselineRunner>()
+                {
+                    var outcome = await scope.GetRequiredService<BaselineRunner>()
                         .RunAsync(runId, goal, workingDir, ct).ConfigureAwait(false);
+                    scope.GetRequiredService<IRunPhaseRecorder>().Enter(runId, RunPhase.Finished);
+                    return outcome;
+                }
 
                 default:
                     throw new NotSupportedException(

@@ -81,6 +81,25 @@ public enum RunMode
     APrime,
 }
 
+// AB#812: the pipeline stage a run is in, recorded to runs/<runId>/progress.json as
+// each stage starts. Governed runs walk the Queen's stages; A-prime runs only
+// Planning / Acting / Diff. Finished is entered once the run's outcome is final.
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<RunPhase>))]
+public enum RunPhase
+{
+    Planning,
+    Recall,
+    Acting,
+    ReferenceTests,
+    DomainChecks,
+    Diff,
+    Critic,
+    Grading,
+    Healing,
+    Memory,
+    Finished,
+}
+
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<EnvironmentKind>))]
 public enum EnvironmentKind
 {

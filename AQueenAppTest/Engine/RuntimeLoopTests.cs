@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
@@ -15,6 +16,7 @@ using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Memory;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -78,7 +80,7 @@ namespace AQueen.Tests.Engine
                 new MemoryStore(Path.Combine(_runsRoot, "memory")),
                 Options.Create(new RecallOptions()));
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
-            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
+            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance), NullLogger<Queen>.Instance);
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
             var runId = Ulid.New();
@@ -476,6 +478,118 @@ namespace AQueen.Tests.Engine
             StringAssert.EndsWith(criticRequest.SystemPrompt[0].Text, Critic.TestGamingRules);
         }
 
+        // AB#812: a governed run records each stage it actually runs, in order, to
+        // progress.json. Disarmed recall, no diff and a clean Success skip Recall,
+        // Grading and Healing.
+        [TestMethod]
+        public async Task Queen_RunAsync_PlainSuccess_RecordsGovernedPhasesInOrder()
+        {
+            // Retrieve
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+
+            // Capture
+            var phases = await RunAndReadPhasesAsync(ant, new ThrowingMemoryRecall(isArmed: false)).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.ReferenceTests, RunPhase.DomainChecks, RunPhase.Diff, RunPhase.Critic },
+                phases);
+        }
+
+        [TestMethod]
+        public async Task Queen_RunAsync_FailedRun_RecordsHealingAfterCritic()
+        {
+            // Retrieve
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Stopped, 3, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Fail)], [],
+                StopHandling(StopCondition.MaxStepsExceeded)));
+
+            // Capture
+            var phases = await RunAndReadPhasesAsync(ant, new ThrowingMemoryRecall(isArmed: false)).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.ReferenceTests, RunPhase.DomainChecks, RunPhase.Diff, RunPhase.Critic, RunPhase.Healing },
+                phases);
+        }
+
+        [TestMethod]
+        public async Task Queen_RunAsync_ArmedRecallAndDiff_RecordsRecallAndGrading()
+        {
+            // Retrieve — armed recall (its failure is best-effort) and a one-file diff on
+            // a Success run, so both optional stages run.
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+
+            // Capture
+            var phases = await RunAndReadPhasesAsync(
+                ant, new ThrowingMemoryRecall(isArmed: true), new OneFileDiffSnapshotter()).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Recall, RunPhase.Acting, RunPhase.ReferenceTests, RunPhase.DomainChecks, RunPhase.Diff, RunPhase.Critic, RunPhase.Grading },
+                phases);
+        }
+
+        // The dispatcher owns the two stages outside the Queen: Memory (governed only)
+        // then Finished, recorded into the same per-scope history the Queen wrote.
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_RecordsMemoryThenFinishedAfterQueenStages()
+        {
+            // Retrieve
+            var runStore = new RunStore(_runsRoot);
+            var phaseRecorder = new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+            var services = new ServiceCollection();
+            services.AddSingleton(BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false), ant, phaseRecorder: phaseRecorder));
+            services.AddSingleton<IRunPhaseRecorder>(phaseRecorder);
+            services.AddSingleton<IMemoryWriter>(new MemoryWriter(
+                new MemoryStore(Path.Combine(_runsRoot, "memory")), TimeProvider.System));
+            using var provider = services.BuildServiceProvider();
+            var runId = Ulid.New();
+
+            // Capture
+            await new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance)
+                .DispatchAsync(
+                    RunMode.Governed, runId, $"Make all tests in {_fixtureDir} pass without modifying test files.",
+                    _fixtureDir, null, provider, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            var progress = runStore.TryReadProgress(runId);
+            Assert.IsNotNull(progress);
+            Assert.AreEqual(RunPhase.Finished, progress.Phase);
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.ReferenceTests, RunPhase.DomainChecks, RunPhase.Diff, RunPhase.Critic, RunPhase.Memory, RunPhase.Finished },
+                progress.History.Select(m => m.Phase).ToArray());
+        }
+
+        private async Task<RunPhase[]> RunAndReadPhasesAsync(IExecutionAnt ant, IMemoryRecall recall, IDiffSnapshotter diffSnapshotter = null)
+        {
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(new FakeModelGateway(Respond), runStore, recall, ant, diffSnapshotter: diffSnapshotter);
+            var runId = Ulid.New();
+
+            await queen
+                .RunAsync(runId, $"Make all tests in {_fixtureDir} pass without modifying test files.", _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            var progress = runStore.TryReadProgress(runId);
+            Assert.IsNotNull(progress, "progress.json must exist after a governed run.");
+            return [.. progress.History.Select(m => m.Phase)];
+        }
+
+        // A fixed one-file diff so the Queen's semantic-grading branch is reached without
+        // a real edit loop.
+        private sealed class OneFileDiffSnapshotter : IDiffSnapshotter
+        {
+            public DiffSnapshot Compute(Ulid runId, IReadOnlyList<ExecutionLedgerEntry> ledger)
+                => new(runId, [new DiffEntry("src/Calculator.cs", DiffStatus.Modified, "before", "after", "x - y", "x + y")], Truncated: false);
+        }
+
         private static void CopyDirectory(string source, string destination)
         {
             foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
@@ -545,7 +659,7 @@ namespace AQueen.Tests.Engine
         // Instance, not static: it now needs _runsRoot for the content store. All five
         // callers are instance test methods, so this is a smaller change than threading
         // the path through every call site.
-        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null)
+        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null, IDiffSnapshotter diffSnapshotter = null, IRunPhaseRecorder phaseRecorder = null)
         {
             ant ??= new IdeAnt(
                 gateway,
@@ -558,7 +672,8 @@ namespace AQueen.Tests.Engine
                 ]),
                 runStore);
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
-            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
+            phaseRecorder ??= new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
+            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), diffSnapshotter ?? new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, phaseRecorder, NullLogger<Queen>.Instance);
         }
 
         // Fault injection, not a behavior mock: a corrupt log or an IO error is the

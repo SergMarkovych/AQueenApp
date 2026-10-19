@@ -447,6 +447,34 @@ public sealed class RunStore
             .ConfigureAwait(false);
     }
 
+    // AB#812: the run's current pipeline stage. Rewritten on every stage entry while
+    // the run is live and read concurrently by the HTTP layer, so the write goes to a
+    // .tmp sibling and is then moved over progress.json — a reader sees the previous
+    // or the next document, never a torn one.
+    public void WriteProgress(RunProgress progress)
+    {
+        ArgumentNullException.ThrowIfNull(progress);
+        ArgumentException.ThrowIfNullOrEmpty(progress.RunId);
+        var dir = Path.Combine(_runsRoot, progress.RunId);
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "progress.json");
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(progress, AQueenJson.Options), Utf8NoBom);
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    // Null when the run has recorded no stage yet (or never existed).
+    public RunProgress? TryReadProgress(Ulid runId)
+    {
+        var path = Path.Combine(RunDirectory(runId), "progress.json");
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        return JsonSerializer.Deserialize<RunProgress>(File.ReadAllText(path), AQueenJson.Options);
+    }
+
     public async Task WriteFailureArtifactAsync(Ulid runId, FailureHandling failure, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(failure);

@@ -11,6 +11,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine.Baseline
@@ -147,12 +148,32 @@ namespace AQueen.Tests.Engine.Baseline
             Assert.AreEqual(0, contract.ForbiddenActions.Count);
         }
 
+        // AB#812: A-prime records only its own three stages — none of the governed
+        // Queen's Recall / ReferenceTests / DomainChecks / Critic / Grading / Healing.
+        [TestMethod]
+        public async Task RunAsync_RecordsOnlyPlanningActingDiffPhases()
+        {
+            // Retrieve
+            var runner = BuildRunner(new FakeModelGateway(ReadThenDone));
+            var runId = Ulid.New();
+
+            // Capture
+            await runner.RunAsync(runId, "fix the calculator", _workingDir, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var progress = new RunStore(_runsRoot).TryReadProgress(runId);
+            Assert.IsNotNull(progress, "progress.json must exist after an A-prime run.");
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.Diff },
+                progress.History.Select(m => m.Phase).ToArray());
+        }
+
         private BaselineRunner BuildRunner(FakeModelGateway gateway)
         {
             var ant = new BaselineAnt(gateway, BuildDispatcher());
             var runStore = new RunStore(_runsRoot);
             var diffSnapshotter = new LedgerDiffSnapshotter();
-            return new BaselineRunner(new BaselineContractBuilder(), ant, runStore, diffSnapshotter);
+            return new BaselineRunner(new BaselineContractBuilder(), ant, runStore, diffSnapshotter, new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance));
         }
 
         private static ActionDispatcher BuildDispatcher()

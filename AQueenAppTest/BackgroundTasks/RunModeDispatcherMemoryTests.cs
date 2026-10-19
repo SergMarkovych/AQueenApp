@@ -72,7 +72,10 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddSingleton<IMemoryStore>(store);
                 services.AddSingleton<IMemoryWriter>(sp =>
                     new MemoryWriter(sp.GetRequiredService<IMemoryStore>(), TimeProvider.System));
-                services.AddSingleton(BuildBaselineRunner(runsRoot));
+                var phaseRecorder = new RunPhaseRecorder(
+                    new RunStore(runsRoot), TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
+                services.AddSingleton<IRunPhaseRecorder>(phaseRecorder);
+                services.AddSingleton(BuildBaselineRunner(runsRoot, phaseRecorder));
                 using var provider = services.BuildServiceProvider();
 
                 var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
@@ -89,6 +92,41 @@ namespace AQueen.Tests.BackgroundTasks
             finally
             {
                 Cleanup(memoryRoot);
+                Cleanup(runsRoot);
+            }
+        }
+
+        // AB#812: A-prime never enters Memory (it writes no learned memory) but is
+        // marked Finished once its outcome is final.
+        [TestMethod]
+        public async Task Dispatch_APrime_RecordsFinishedWithoutMemoryPhase()
+        {
+            var runsRoot = NewTempDir();
+            try
+            {
+                // Retrieve
+                var runStore = new RunStore(runsRoot);
+                var phaseRecorder = new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
+                var services = new ServiceCollection();
+                services.AddSingleton<IRunPhaseRecorder>(phaseRecorder);
+                services.AddSingleton(BuildBaselineRunner(runsRoot, phaseRecorder));
+                using var provider = services.BuildServiceProvider();
+                var runId = Ulid.New();
+
+                // Capture
+                await new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance).DispatchAsync(
+                    RunMode.APrime, runId, "goal", runsRoot,
+                    domain: null!, scope: provider, ct: CancellationToken.None).ConfigureAwait(false);
+
+                // Assert
+                var progress = runStore.TryReadProgress(runId);
+                Assert.IsNotNull(progress);
+                CollectionAssert.AreEqual(
+                    new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.Diff, RunPhase.Finished },
+                    progress.History.Select(m => m.Phase).ToArray());
+            }
+            finally
+            {
                 Cleanup(runsRoot);
             }
         }
@@ -522,7 +560,7 @@ namespace AQueen.Tests.BackgroundTasks
 
         // Real BaselineRunner with a stub gateway that returns a tool-free response,
         // so the baseline ant declares completion on step 1 (Success) without HTTP.
-        private static BaselineRunner BuildBaselineRunner(string runsRoot)
+        private static BaselineRunner BuildBaselineRunner(string runsRoot, IRunPhaseRecorder phaseRecorder)
         {
             var gateway = new FakeModelGateway(_ => new ModelResponse(
                 CallId: Ulid.New(),
@@ -539,7 +577,8 @@ namespace AQueen.Tests.BackgroundTasks
                 new BaselineContractBuilder(),
                 ant,
                 new RunStore(runsRoot),
-                new LedgerDiffSnapshotter());
+                new LedgerDiffSnapshotter(),
+                phaseRecorder);
         }
 
         private static ModelUsage ZeroUsage() => new(
