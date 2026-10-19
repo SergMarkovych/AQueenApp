@@ -114,6 +114,19 @@ function Stop-Tree {
     }
 }
 
+# PowerShell turns $null into '' for a .NET string argument, and
+# SetEnvironmentVariable(name, '') leaves an EMPTY variable behind; a $null value must
+# really remove it (an empty RunWorkspace root would fail startup validation).
+function Set-ProcessEnv {
+    param([string]$Name, [AllowNull()][string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) {
+        Remove-Item -LiteralPath "env:$Name" -ErrorAction SilentlyContinue
+    }
+    else {
+        [Environment]::SetEnvironmentVariable($Name, $Value, 'Process')
+    }
+}
+
 # Reads Comms:ApiKey without ever writing it out. StrictMode-safe property walk.
 function Get-CommsApiKey {
     if (-not (Test-Path -LiteralPath $commsSettings -PathType Leaf)) {
@@ -175,8 +188,10 @@ $aqueenEnv = [ordered]@{
     'AQUEEN_LEDGER_HMAC_KEY'           = $hmacKey
     'ModelGateway__Provider'           = $Provider
 }
-# Indexed array binding; unset any inherited index beyond ours so a stale root never leaks in.
-foreach ($inherited in @(Get-ChildItem -Path 'env:RunWorkspace__AllowedWorkingRoots__*' -ErrorAction SilentlyContinue)) {
+# Indexed array binding. Every inherited env var that could add a root (any index, the
+# DOTNET_/ASPNETCORE_ prefixes, the colon form) is unset for the child start, so the
+# environment carries exactly these roots. appsettings*.json entries still apply.
+foreach ($inherited in @(Get-ChildItem -Path 'env:' | Where-Object { $_.Name -match '^(DOTNET_|ASPNETCORE_)?RunWorkspace(__|:)AllowedWorkingRoots' })) {
     $aqueenEnv[$inherited.Name] = $null
 }
 for ($i = 0; $i -lt $AllowedWorkingRoots.Count; $i++) {
@@ -228,7 +243,7 @@ try {
     }
     try {
         foreach ($name in $aqueenEnv.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $aqueenEnv[$name], 'Process')
+            Set-ProcessEnv -Name $name -Value $aqueenEnv[$name]
         }
         Write-Host "Starting AQueen on $AQueenUrl (provider $Provider, channel '$ChannelId', working dir $DefaultWorkingDir, allowed roots $($AllowedWorkingRoots -join '; '))" -ForegroundColor Cyan
         $aqueenProcess = Start-Process -FilePath 'dotnet' `
@@ -238,7 +253,7 @@ try {
     }
     finally {
         foreach ($name in $aqueenEnv.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $previousEnv[$name], 'Process')
+            Set-ProcessEnv -Name $name -Value $previousEnv[$name]
         }
         $commsApiKey = $null
         $hmacKey = $null

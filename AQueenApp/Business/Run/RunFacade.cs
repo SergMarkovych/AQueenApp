@@ -41,7 +41,7 @@ namespace AQueen.App.Business.Run
             var verdict = workingDirPolicy.Evaluate(request.WorkingDir);
             if (verdict == WorkingDirVerdict.OutsideRoots)
             {
-                logger.LogWarning("Run start rejected: workingDir {WorkingDir} is outside the allowed roots.", request.WorkingDir);
+                logger.LogWarning("Run start rejected: workingDir {WorkingDir} is outside the allowed roots.", LogText.Escape(request.WorkingDir));
                 return Result<RunAcceptedMessage>.Fail(
                     RunErrorCodes.WorkingDirNotAllowed, workingDirPolicy.OutsideRootsMessage(request.WorkingDir));
             }

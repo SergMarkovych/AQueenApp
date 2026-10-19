@@ -91,7 +91,7 @@ namespace AQueen.App.BackgroundTasks
             if (workingDirPolicy.Evaluate(record.WorkingDir) == WorkingDirVerdict.OutsideRoots)
             {
                 var reason = workingDirPolicy.OutsideRootsMessage(record.WorkingDir);
-                logger.LogWarning("Run {RunId} not driven: {Reason}", runId, reason);
+                logger.LogWarning("Run {RunId} not driven: {Reason}", runId, LogText.Escape(reason));
                 runIndex.Fail(runId, reason);
                 cancellation.Unregister(runId);
                 await NotifyOwnerOfFailureAsync(runId, reason, stoppingToken).ConfigureAwait(false);
