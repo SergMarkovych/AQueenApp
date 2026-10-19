@@ -51,7 +51,7 @@ namespace AQueen.Tests.Engine
                     Inputs(contract),
                     null,
                     null,
-                    CancellationToken.None)
+                    visibleTests: null, CancellationToken.None)
                 .ConfigureAwait(false);
         }
 
@@ -157,7 +157,7 @@ namespace AQueen.Tests.Engine
                     Inputs(lowRiskContract),
                     null,
                     null,
-                    CancellationToken.None)
+                    visibleTests: null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(1, gateway.CallCount);

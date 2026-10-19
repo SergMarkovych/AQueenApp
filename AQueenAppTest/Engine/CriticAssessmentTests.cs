@@ -38,7 +38,7 @@ namespace AQueen.Tests.Engine
                     Inputs(contract, evidencePresent),
                     null,
                     null,
-                    CancellationToken.None)
+                    visibleTests: null, CancellationToken.None)
                 .ConfigureAwait(false);
         }
 
@@ -118,7 +118,7 @@ namespace AQueen.Tests.Engine
                     CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(),
                     Inputs(contract),
  null,
- null, CancellationToken.None)
+ null, visibleTests: null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsNotNull(seen);
@@ -141,7 +141,7 @@ namespace AQueen.Tests.Engine
                     CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(),
                     Inputs(contract),
  null,
- null, CancellationToken.None)
+ null, visibleTests: null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(0d, review.Score);
