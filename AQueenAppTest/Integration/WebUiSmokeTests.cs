@@ -54,6 +54,50 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task GetRoot_ServesTheDashboardSections()
+        {
+            // Act
+            var body = await _client.GetStringAsync(new Uri("/", UriKind.Relative));
+
+            // Assert — AB#814: every container app.js renders into is in the shell.
+            foreach (var id in new[]
+            {
+                "run-list", "new-run-button", "start-form", "detail", "pipeline", "agents",
+                "tasks", "budgets", "verdict", "timeline", "changes", "question-panel", "answer-form",
+            })
+            {
+                StringAssert.Contains(body, $"id=\"{id}\"", $"index.html is missing #{id}");
+            }
+        }
+
+        [TestMethod]
+        [DataRow("/app.js", "javascript")]
+        [DataRow("/app.css", "text/css")]
+        public async Task GetStaticAsset_IsServedWithItsContentType(string path, string mediaTypeFragment)
+        {
+            // Act
+            var response = await _client.GetAsync(new Uri(path, UriKind.Relative));
+            var body = await response.Content.ReadAsStringAsync();
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            StringAssert.Contains(response.Content.Headers.ContentType?.MediaType ?? string.Empty, mediaTypeFragment);
+            Assert.IsTrue(body.Length > 0, $"{path} is empty");
+        }
+
+        [TestMethod]
+        public async Task GetAppJs_NeverRendersThroughInnerHtml()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert — the UI's XSS discipline: server text only via textContent / DOM APIs.
+            Assert.IsFalse(script.Contains("innerHTML", StringComparison.Ordinal), "app.js must not use innerHTML");
+            Assert.IsFalse(script.Contains("insertAdjacentHTML", StringComparison.Ordinal), "app.js must not use insertAdjacentHTML");
+            Assert.IsFalse(script.Contains("outerHTML", StringComparison.Ordinal), "app.js must not use outerHTML");
+        }
+
+        [TestMethod]
         public async Task GetHealth_StillServed()
         {
             // Act

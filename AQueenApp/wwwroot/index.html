@@ -4,84 +4,153 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>AQueen</title>
+  <title>AQueen runs</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="app.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#detail">Skip to run detail</a>
   <header class="bar">
-    <h1>AQueen</h1>
+    <h1>AQueen <span class="bar-sub">run dashboard</span></h1>
     <span class="muted">No auth — keep this host bound to localhost.</span>
   </header>
 
   <main id="app-shell" class="layout">
-    <section class="panel" aria-labelledby="start-title">
-      <h2 id="start-title">Start a run</h2>
-      <form id="start-form" novalidate>
-        <label for="goal">Goal</label>
-        <textarea id="goal" name="goal" rows="4" maxlength="2000" required
-                  placeholder="Make the failing tests pass"></textarea>
-
-        <label for="working-dir">Working directory</label>
-        <input id="working-dir" name="workingDir" maxlength="1000" required
-               list="recent-dirs" autocomplete="off" spellcheck="false"
-               placeholder="D:\Git\my-project">
-        <datalist id="recent-dirs"></datalist>
-
-        <div class="row">
-          <div>
-            <label for="run-mode">Run mode</label>
-            <select id="run-mode" name="runMode">
-              <option value="governed" selected>Governed</option>
-              <option value="a_prime">A-prime (ungoverned baseline)</option>
-            </select>
-          </div>
-          <div>
-            <label for="channel-id">Telegram channel <span class="muted">(optional)</span></label>
-            <input id="channel-id" name="channelId" autocomplete="off" spellcheck="false" placeholder="approvals">
-          </div>
-        </div>
-        <p class="hint muted">With a Comms channel id, the run gets its own Telegram topic with
-          progress, the agent's questions and the completion notice.</p>
-
-        <button type="submit" id="start-button">Start run</button>
-        <p id="start-error" class="error" role="alert" hidden></p>
-      </form>
-
-      <h2>Runs</h2>
-      <p id="list-error" class="error" role="alert" hidden></p>
-      <ul id="run-list" class="run-list" aria-live="polite"></ul>
-    </section>
-
-    <section id="detail" class="panel" aria-labelledby="detail-title" hidden>
-      <div class="detail-head">
-        <h2 id="detail-title">Run</h2>
-        <button type="button" id="cancel-button" class="danger" hidden>Cancel run</button>
+    <section id="runs-pane" class="panel runs-pane" aria-labelledby="runs-title">
+      <div class="pane-head">
+        <h2 id="runs-title">Runs</h2>
+        <button type="button" id="new-run-button" aria-expanded="false" aria-controls="start-panel">New run</button>
       </div>
-      <p id="detail-error" class="error" role="alert" hidden></p>
-      <dl id="detail-summary" class="summary"></dl>
 
-      <div id="question-panel" class="question" hidden>
-        <h3>Awaiting your input</h3>
-        <p id="question-text" class="pre"></p>
-        <form id="answer-form">
-          <label for="answer">Answer</label>
-          <textarea id="answer" rows="3" required></textarea>
-          <button type="submit" id="answer-button">Send answer</button>
-          <p id="answer-error" class="error" role="alert" hidden></p>
+      <div id="start-panel" class="start-panel" hidden>
+        <h3 id="start-title">Start a run</h3>
+        <form id="start-form" aria-labelledby="start-title" novalidate>
+          <label for="goal">Goal</label>
+          <textarea id="goal" name="goal" rows="4" maxlength="2000" required
+                    placeholder="Make the failing tests pass"></textarea>
+
+          <label for="working-dir">Working directory</label>
+          <input id="working-dir" name="workingDir" maxlength="1000" required
+                 list="recent-dirs" autocomplete="off" spellcheck="false"
+                 placeholder="D:\Git\my-project">
+          <datalist id="recent-dirs"></datalist>
+
+          <div class="row">
+            <div>
+              <label for="run-mode">Run mode</label>
+              <select id="run-mode" name="runMode">
+                <option value="governed" selected>Governed</option>
+                <option value="a_prime">A-prime (ungoverned baseline)</option>
+              </select>
+            </div>
+            <div>
+              <label for="channel-id">Telegram channel <span class="muted">(optional)</span></label>
+              <input id="channel-id" name="channelId" autocomplete="off" spellcheck="false" placeholder="approvals">
+            </div>
+          </div>
+          <p class="hint muted">With a Comms channel id, the run gets its own Telegram topic with
+            progress, the agent's questions and the completion notice.</p>
+
+          <div class="form-actions">
+            <button type="submit" id="start-button">Start run</button>
+            <button type="button" id="start-cancel" class="secondary">Close</button>
+          </div>
+          <p id="start-error" class="error" role="alert" hidden></p>
         </form>
       </div>
 
-      <h3>Steps</h3>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>#</th><th>Action</th><th>Path</th><th>Action status</th><th>Verification</th></tr>
-          </thead>
-          <tbody id="steps"></tbody>
-        </table>
+      <p id="list-error" class="error" role="alert" hidden></p>
+      <ul id="run-list" class="run-list" aria-label="Runs, newest first">
+        <li class="muted empty-row">Loading runs…</li>
+      </ul>
+    </section>
+
+    <section id="detail" class="panel detail" aria-labelledby="detail-title" tabindex="-1">
+      <div id="detail-empty" class="empty-state">
+        <h2 id="detail-empty-title">No run selected</h2>
+        <p class="muted">Pick a run on the left, or start a new one.</p>
       </div>
-      <p id="no-steps" class="muted">No steps recorded yet.</p>
+
+      <div id="detail-body" hidden>
+        <header class="run-header">
+          <div class="run-header-main">
+            <p class="eyebrow mono" id="detail-run-id"></p>
+            <h2 id="detail-title" class="run-title"></h2>
+            <div class="run-meta">
+              <span id="detail-status" aria-live="polite" aria-atomic="true"></span>
+              <span id="detail-mode"></span>
+              <span id="detail-times" class="muted"></span>
+            </div>
+            <p id="detail-workdir" class="mono muted"></p>
+          </div>
+          <button type="button" id="cancel-button" class="danger" hidden>Cancel run</button>
+        </header>
+        <p id="detail-error" class="error" role="alert" hidden></p>
+        <p id="run-error" class="run-error pre" hidden></p>
+
+        <section id="question-panel" class="question" aria-labelledby="question-title" hidden>
+          <h3 id="question-title">The agent is waiting for your answer</h3>
+          <p id="question-text" class="pre question-text"></p>
+          <form id="answer-form">
+            <label for="answer">Your answer</label>
+            <textarea id="answer" rows="3" required></textarea>
+            <button type="submit" id="answer-button">Send answer</button>
+            <p id="answer-error" class="error" role="alert" hidden></p>
+          </form>
+        </section>
+
+        <section class="block" aria-labelledby="pipeline-title">
+          <h3 id="pipeline-title">Pipeline</h3>
+          <ol id="pipeline" class="pipeline"></ol>
+          <p id="pipeline-note" class="muted" hidden></p>
+        </section>
+
+        <section class="block" aria-labelledby="agents-title">
+          <div class="block-head">
+            <h3 id="agents-title">Agents</h3>
+            <span id="agents-totals" class="muted"></span>
+          </div>
+          <div id="agents" class="agents"></div>
+        </section>
+
+        <div class="split">
+          <section class="block" aria-labelledby="tasks-title">
+            <div class="block-head">
+              <h3 id="tasks-title">Tasks</h3>
+              <span id="tasks-count" class="muted"></span>
+            </div>
+            <ul id="tasks" class="tasks"></ul>
+          </section>
+
+          <section class="block" aria-labelledby="budgets-title">
+            <h3 id="budgets-title">Budgets</h3>
+            <div id="budgets" class="budgets"></div>
+          </section>
+        </div>
+
+        <section id="verdict-section" class="block" aria-labelledby="verdict-title" hidden>
+          <h3 id="verdict-title">Verdict</h3>
+          <div id="verdict" class="verdict"></div>
+        </section>
+
+        <section class="block" aria-labelledby="timeline-title">
+          <div class="block-head">
+            <h3 id="timeline-title">Timeline</h3>
+            <span id="timeline-count" class="muted"></span>
+          </div>
+          <ol id="timeline" class="timeline" reversed></ol>
+          <p id="timeline-empty" class="muted"></p>
+        </section>
+
+        <section class="block" aria-labelledby="changes-title">
+          <div class="block-head">
+            <h3 id="changes-title">Changes</h3>
+            <span id="changes-count" class="muted"></span>
+          </div>
+          <div id="changes" class="changes"></div>
+        </section>
+      </div>
     </section>
   </main>
 </body>
