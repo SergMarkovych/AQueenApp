@@ -114,7 +114,7 @@ namespace AQueen.Tests.Business.Run
 
             // Assert
             Assert.IsFalse(result.IsSuccess);
-            Assert.AreEqual("ERRRUN004", result.Error.Code);
+            Assert.AreEqual(RunErrorCodes.UnknownRunMode, result.Error.Code);
             Assert.AreEqual("runMode is not a known mode: 99", result.Error.Message);
             Assert.AreEqual(0, _index.GetAll().Count, "A rejected run must not be registered.");
         }

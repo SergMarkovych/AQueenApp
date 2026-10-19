@@ -45,7 +45,7 @@ namespace AQueen.App.Business.Run
             // would register a run that only fails later at dispatch. Reject it up front.
             if (request.RunMode is { } runMode && !Enum.IsDefined(runMode))
             {
-                return Result<RunAcceptedMessage>.Fail("ERRRUN004", $"runMode is not a known mode: {runMode}");
+                return Result<RunAcceptedMessage>.Fail(RunErrorCodes.UnknownRunMode, $"runMode is not a known mode: {runMode}");
             }
 
             DomainContext domain = null;
