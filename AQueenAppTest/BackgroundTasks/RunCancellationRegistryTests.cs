@@ -1,7 +1,11 @@
 using System.Collections.Concurrent;
-using System.Globalization;
 using System.Linq;
 using AQueen.App.BackgroundTasks;
+using AQueen.App.Data.Runs;
+using AQueen.Messages;
+using AQueen.Types;
+using AQueen.Types.Contracts;
+using Microsoft.Data.Sqlite;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.BackgroundTasks
@@ -11,11 +15,12 @@ namespace AQueen.Tests.BackgroundTasks
     [TestClass]
     public class RunCancellationRegistryTests
     {
+        private readonly InMemoryRunIndex _index = new(TimeProvider.System);
         [TestMethod]
         public void Register_ReturnsToken_ThatCancelsOnCancel()
         {
             // Retrieve
-            var registry = new RunCancellationRegistry();
+            var registry = new RunCancellationRegistry(_index);
             var token = registry.Register("run-1", CancellationToken.None);
 
             // Capture
@@ -29,7 +34,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void Cancel_UnknownRun_IsNoOp()
         {
             // Retrieve
-            var registry = new RunCancellationRegistry();
+            var registry = new RunCancellationRegistry(_index);
             var token = registry.Register("run-1", CancellationToken.None);
 
             // Capture — cancelling a different id must not touch run-1.
@@ -43,11 +48,12 @@ namespace AQueen.Tests.BackgroundTasks
         public void Cancel_BeforeRegister_RegisterReturnsAlreadyCancelledToken()
         {
             // Retrieve — the run is still queued: nothing registered under its id yet.
-            var registry = new RunCancellationRegistry();
+            var registry = new RunCancellationRegistry(_index);
+            var queued = QueuedRunId();
 
             // Capture — the cancel lands first (tombstone), then the executor registers.
-            registry.Cancel("run-queued");
-            var token = registry.Register("run-queued", CancellationToken.None);
+            registry.Cancel(queued);
+            var token = registry.Register(queued, CancellationToken.None);
 
             // Assert — the queued run cannot escape the cancel.
             Assert.IsTrue(token.IsCancellationRequested,
@@ -58,13 +64,14 @@ namespace AQueen.Tests.BackgroundTasks
         public void CancelBeforeRegister_TombstoneIsConsumed_ByTheFirstRegister()
         {
             // Retrieve
-            var registry = new RunCancellationRegistry();
-            registry.Cancel("run-queued");
-            registry.Register("run-queued", CancellationToken.None);
-            registry.Unregister("run-queued");
+            var registry = new RunCancellationRegistry(_index);
+            var queued = QueuedRunId();
+            registry.Cancel(queued);
+            registry.Register(queued, CancellationToken.None);
+            registry.Unregister(queued);
 
             // Capture — a later legitimate re-register of the same id.
-            var second = registry.Register("run-queued", CancellationToken.None);
+            var second = registry.Register(queued, CancellationToken.None);
 
             // Assert — the tombstone fired once and is gone; it does not poison later runs.
             Assert.IsFalse(second.IsCancellationRequested, "A consumed tombstone must not cancel a later registration.");
@@ -74,12 +81,13 @@ namespace AQueen.Tests.BackgroundTasks
         public void Unregister_DropsAPendingTombstone()
         {
             // Retrieve
-            var registry = new RunCancellationRegistry();
-            registry.Cancel("run-queued");
+            var registry = new RunCancellationRegistry(_index);
+            var queued = QueuedRunId();
+            registry.Cancel(queued);
 
             // Capture — the run is torn down without ever registering, then re-registers.
-            registry.Unregister("run-queued");
-            var token = registry.Register("run-queued", CancellationToken.None);
+            registry.Unregister(queued);
+            var token = registry.Register(queued, CancellationToken.None);
 
             // Assert
             Assert.IsFalse(token.IsCancellationRequested, "Unregister must drop the pending tombstone.");
@@ -89,7 +97,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void RegisteredToken_CancelsWhenHostTokenCancels()
         {
             // Retrieve — the per-run token is linked to the host token.
-            var registry = new RunCancellationRegistry();
+            var registry = new RunCancellationRegistry(_index);
             using var host = new CancellationTokenSource();
             var token = registry.Register("run-1", host.Token);
 
@@ -104,7 +112,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void Unregister_RemovesRun_SoLaterCancelIsNoOp()
         {
             // Retrieve
-            var registry = new RunCancellationRegistry();
+            var registry = new RunCancellationRegistry(_index);
             var token = registry.Register("run-1", CancellationToken.None);
 
             // Capture — the run finished and unregistered; a late stop must not throw.
@@ -119,7 +127,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void Unregister_Twice_IsSafe()
         {
             // Retrieve
-            var registry = new RunCancellationRegistry();
+            var registry = new RunCancellationRegistry(_index);
             registry.Register("run-1", CancellationToken.None);
 
             // Capture — a double unregister (e.g. finally + a defensive caller) must not throw.
@@ -135,7 +143,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void ReRegister_SameId_RepointsToNewToken()
         {
             // Retrieve — a re-queued run registers again under the same id.
-            var registry = new RunCancellationRegistry();
+            var registry = new RunCancellationRegistry(_index);
             var first = registry.Register("run-1", CancellationToken.None);
             var second = registry.Register("run-1", CancellationToken.None);
 
@@ -148,37 +156,253 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
-        public async Task Cancel_RacingUnregister_NeverThrows()
+        public async Task Cancel_RacingTerminalThenUnregister_NeverThrows_AndLeavesNoTombstone()
         {
             // The live race the ObjectDisposedException guard exists for: a /control stop
-            // (Cancel) and the run's finally (Unregister -> Dispose) hit the same id at the
-            // same instant. Without the guard, Cancel can hit a just-disposed CTS and throw.
-            var registry = new RunCancellationRegistry();
+            // (Cancel) and the run's finish (terminal write, then the finally's Unregister ->
+            // Dispose) hit the same live run at the same instant. Without the guard, Cancel
+            // can hit a just-disposed CTS and throw; without the AB#810 re-read, a Cancel
+            // landing after Unregister can strand a tombstone that cancels a later resume.
+            var registry = new RunCancellationRegistry(_index);
             var failures = new ConcurrentBag<Exception>();
+            var orphaned = new List<string>();
 
             for (var i = 0; i < 2000; i++)
             {
-                var id = "run-" + i.ToString(CultureInfo.InvariantCulture);
+                var id = QueuedRunId();
+                _index.MarkRunning(id);
                 registry.Register(id, CancellationToken.None);
+                var stop = i % 2 == 0;
 
                 var cancel = Task.Run(() =>
                 {
                     try { registry.Cancel(id); }
                     catch (Exception ex) { failures.Add(ex); }
                 });
-                var unregister = Task.Run(() =>
+                var finish = Task.Run(() =>
                 {
-                    try { registry.Unregister(id); }
+                    try
+                    {
+                        if (stop)
+                        {
+                            _index.MarkStopped(id, RunInterruption.StoppedReason);
+                        }
+                        else
+                        {
+                            _index.Fail(id, "boom");
+                        }
+
+                        registry.Unregister(id);
+                    }
                     catch (Exception ex) { failures.Add(ex); }
                 });
-                await Task.WhenAll(cancel, unregister).ConfigureAwait(false);
+                await Task.WhenAll(cancel, finish).ConfigureAwait(false);
+
+                if (registry.Register(id, CancellationToken.None).IsCancellationRequested)
+                {
+                    orphaned.Add(id);
+                }
+
+                registry.Unregister(id);
             }
 
             Assert.AreEqual(
                 0,
                 failures.Count,
-                "Cancel racing Unregister must never throw: "
+                "Cancel racing the run's finish must never throw: "
                     + string.Join("; ", failures.Select(e => e.GetType().Name)));
+            Assert.AreEqual(
+                0,
+                orphaned.Count,
+                "A cancel racing the run's finish must never strand a tombstone: "
+                    + string.Join(", ", orphaned.Take(5)));
+        }
+
+        [TestMethod]
+        public void Cancel_RunningRunNotYetRegistered_RegisterReturnsAlreadyCancelledToken()
+        {
+            // Retrieve — the executor marks the run Running before it registers its token.
+            var registry = new RunCancellationRegistry(_index);
+            var runId = QueuedRunId();
+            _index.MarkRunning(runId);
+
+            // Capture — the cancel lands in that window, then the executor registers.
+            registry.Cancel(runId);
+            var token = registry.Register(runId, CancellationToken.None);
+
+            // Assert
+            Assert.IsTrue(token.IsCancellationRequested,
+                "A cancel for a Running run that has not registered yet must still be tombstoned.");
+        }
+
+        [TestMethod]
+        [DataRow(RunStatus.Succeeded)]
+        [DataRow(RunStatus.Failed)]
+        [DataRow(RunStatus.Stopped)]
+        public void Cancel_TerminalRun_LeavesNoTombstone(RunStatus terminal)
+        {
+            // Retrieve — the run finished and Unregistered before the late cancel arrived.
+            var registry = new RunCancellationRegistry(_index);
+            var runId = QueuedRunId();
+            registry.Register(runId, CancellationToken.None);
+            _index.Get(runId).Status = terminal;
+            registry.Unregister(runId);
+
+            // Capture — the late cancel, then a later registration under the same id (a resume).
+            registry.Cancel(runId);
+            var token = registry.Register(runId, CancellationToken.None);
+
+            // Assert
+            Assert.IsFalse(token.IsCancellationRequested,
+                "A cancel for a terminal run must not leave a tombstone that poisons a later registration.");
+        }
+
+        [TestMethod]
+        public void Cancel_InterruptedRunQueuedForResume_RegisterReturnsAlreadyCancelledToken()
+        {
+            // Retrieve — a run interrupted by host shutdown, re-queued by the resumption scan.
+            var registry = new RunCancellationRegistry(_index);
+            var runId = QueuedRunId();
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+
+            // Capture — the owner stops it before the resumed drive registers.
+            registry.Cancel(runId);
+            var token = registry.Register(runId, CancellationToken.None);
+
+            // Assert
+            Assert.IsTrue(token.IsCancellationRequested,
+                "A stop for an interrupted run awaiting resume must reach its resumed drive.");
+        }
+
+        [TestMethod]
+        public void Cancel_UnknownRun_LeavesNoTombstone()
+        {
+            // Retrieve — no index record under this id.
+            var registry = new RunCancellationRegistry(_index);
+
+            // Capture
+            registry.Cancel("run-absent");
+            var token = registry.Register("run-absent", CancellationToken.None);
+
+            // Assert
+            Assert.IsFalse(token.IsCancellationRequested, "A cancel for an unknown run must not leave a tombstone.");
+        }
+
+        [TestMethod]
+        public void Cancel_RunTurnsTerminalAfterTombstoneAdded_DropsTheTombstone()
+        {
+            // Retrieve — live on the first read, terminal on the re-read: the run finished
+            // (and Unregistered) between the liveness check and the tombstone landing.
+            var index = new SequencedStatusIndex(RunStatus.Running, RunStatus.Succeeded);
+            var registry = new RunCancellationRegistry(index);
+
+            // Capture
+            registry.Cancel("run-racing");
+            var token = registry.Register("run-racing", CancellationToken.None);
+
+            // Assert
+            Assert.IsFalse(token.IsCancellationRequested,
+                "A tombstone added for a run that turned terminal must be dropped by the cancel itself.");
+        }
+
+        [TestMethod]
+        public void Cancel_RunStillLiveOnReRead_KeepsTheTombstone()
+        {
+            // Retrieve — live on both reads: the run's own Register/Unregister owns the tombstone.
+            var index = new SequencedStatusIndex(RunStatus.Pending, RunStatus.Running);
+            var registry = new RunCancellationRegistry(index);
+
+            // Capture
+            registry.Cancel("run-racing");
+            var token = registry.Register("run-racing", CancellationToken.None);
+
+            // Assert
+            Assert.IsTrue(token.IsCancellationRequested, "A tombstone for a still-live run must survive the re-read.");
+        }
+
+        [TestMethod]
+        public void Cancel_TombstoneIsInPlace_BeforeTheStatusReRead()
+        {
+            // Retrieve — at the moment of the second status read, a Register stands in for the
+            // run's own drive and snapshots whether the tombstone has already landed.
+            var index = new SequencedStatusIndex(RunStatus.Running, RunStatus.Succeeded);
+            var registry = new RunCancellationRegistry(index);
+            bool? tombstonedAtReRead = null;
+            index.OnRead = read =>
+            {
+                if (read == 2)
+                {
+                    tombstonedAtReRead = registry.Register("run-racing", CancellationToken.None).IsCancellationRequested;
+                }
+            };
+
+            // Capture
+            registry.Cancel("run-racing");
+
+            // Assert — the re-read must come AFTER the add; read before it, a run finishing in
+            // between would Unregister ahead of the add and nothing would ever drop the tombstone.
+            Assert.IsTrue(tombstonedAtReRead, "The tombstone must already be in place when the status is re-read.");
+        }
+
+        [TestMethod]
+        public void Cancel_IndexReadFails_DoesNotThrow_AndKeepsTheCancel()
+        {
+            // Retrieve — the store faults on every read (e.g. SQLite busy).
+            var index = new SequencedStatusIndex(RunStatus.Pending) { ThrowOnRead = true };
+            var registry = new RunCancellationRegistry(index);
+
+            // Capture
+            registry.Cancel("run-unreadable");
+            var token = registry.Register("run-unreadable", CancellationToken.None);
+
+            // Assert — a store fault must not surface from Cancel, and the owner's cancel survives.
+            Assert.IsTrue(token.IsCancellationRequested, "An unreadable index must keep the tombstone, not drop the cancel.");
+        }
+
+        private string QueuedRunId() => _index.Register("goal", Path.GetTempPath()).RunId;
+
+        // IRunIndex whose Get reports the given statuses in order (the last one repeats),
+        // to place a run's terminal transition between the registry's two reads. OnRead
+        // fires with the 1-based read number before the status is returned.
+        private sealed class SequencedStatusIndex(params RunStatus[] statuses) : IRunIndex
+        {
+            private int _reads;
+
+            public Action<int> OnRead { get; set; }
+
+            public bool ThrowOnRead { get; set; }
+
+            public RunRecord Get(string runId)
+            {
+                var read = ++_reads;
+                OnRead?.Invoke(read);
+                if (ThrowOnRead)
+                {
+                    throw new SqliteException("database is locked", 5);
+                }
+
+                return new RunRecord
+                {
+                    RunId = runId,
+                    Goal = "goal",
+                    WorkingDir = "wd",
+                    CreatedAt = DateTimeOffset.UnixEpoch,
+                    Status = statuses[Math.Min(read, statuses.Length) - 1],
+                };
+            }
+
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
+                => throw new NotSupportedException();
+
+            public IReadOnlyList<RunRecord> GetAll() => throw new NotSupportedException();
+
+            public void MarkRunning(string runId) => throw new NotSupportedException();
+
+            public void Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+
+            public void Fail(string runId, string error) => throw new NotSupportedException();
+
+            public void MarkStopped(string runId, string reason) => throw new NotSupportedException();
         }
     }
 }

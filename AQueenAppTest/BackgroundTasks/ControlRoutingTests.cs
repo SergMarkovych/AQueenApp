@@ -182,7 +182,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             public RunChannelMap ChannelMap { get; } = new();
 
-            public RunCancellationRegistry Registry { get; } = new();
+            public RunCancellationRegistry Registry { get; } = new(new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System));
 
             public TelegramStubRunFacade Facade { get; } = new();
 
