@@ -440,6 +440,73 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(json.ContainsKey("claimedDoneBeforeStop"), "a successful outcome.json omits the field");
         }
 
+        // AB#800: the reference runner mirrors holdout tests into <workingDir>/tests/ before
+        // the Critic runs, so the visible-test snapshot must be taken before it. A copy of
+        // the fixture keeps the mirrored file out of the repo's SampleProject.
+        [TestMethod]
+        public async Task Queen_RunAsync_CriticVisibleTests_ExcludeMirroredHoldoutTests()
+        {
+            var workDir = Path.Combine(_runsRoot, "work");
+            CopyDirectory(_fixtureDir, workDir);
+            ModelRequest criticRequest = null;
+            var gateway = new FakeModelGateway(request =>
+            {
+                if (string.Equals(request.CallerActorId, "critic", StringComparison.Ordinal))
+                {
+                    criticRequest = request;
+                }
+                return Respond(request);
+            });
+            var runStore = new RunStore(_runsRoot);
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+            var queen = BuildQueen(gateway, runStore, new ThrowingMemoryRecall(isArmed: false), ant, new HoldoutMirroringRunner());
+
+            await queen
+                .RunAsync(Ulid.New(), $"Make all tests in {workDir} pass without modifying test files.", workDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.IsTrue(File.Exists(Path.Combine(workDir, "tests", HoldoutMirroringRunner.FileName)),
+                "Precondition: the runner mirrored a holdout file before the Critic ran.");
+            Assert.IsNotNull(criticRequest, "the Critic's L2 judge was called");
+            var prompt = criticRequest.Messages[0].Content.OfType<TextBlock>().Single().Text;
+            StringAssert.Contains(prompt, "\nVisible tests (unchanged by the run):\n  tests/CalculatorTests.cs:\n");
+            Assert.IsFalse(prompt.Contains(HoldoutMirroringRunner.Marker, StringComparison.Ordinal),
+                "a mirrored holdout test must not reach the judge as a visible test");
+            StringAssert.EndsWith(criticRequest.SystemPrompt[0].Text, Critic.TestGamingRules);
+        }
+
+        private static void CopyDirectory(string source, string destination)
+        {
+            foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+            {
+                var rel = Path.GetRelativePath(source, file);
+                if (rel.Split(Path.DirectorySeparatorChar).Any(segment => segment is "bin" or "obj"))
+                {
+                    continue;
+                }
+                var target = Path.Combine(destination, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target);
+            }
+        }
+
+        // Stands in for ReferenceTestsRunner's mirror step: writes a holdout test into the
+        // working dir's tests/ and leaves the criteria as the Ant reported them.
+        private sealed class HoldoutMirroringRunner : IReferenceTestsRunner
+        {
+            public const string FileName = "HoldoutTests.cs";
+            public const string Marker = "HOLDOUT-ONLY-ASSERTION";
+
+            public async Task<IReadOnlyList<CriterionResult>> RunAsync(
+                ExecutionContract contract, IReadOnlyList<CriterionResult> antCriteriaResults, CancellationToken ct)
+            {
+                await File.WriteAllTextAsync(
+                    Path.Combine(contract.Environment.WorkingDir, "tests", FileName), $"// {Marker}", ct).ConfigureAwait(false);
+                return antCriteriaResults;
+            }
+        }
+
         private static FailureHandling StopHandling(StopCondition stopCondition)
             => VerificationFailedHandling() with { StopCondition = stopCondition };
 
@@ -478,7 +545,7 @@ namespace AQueen.Tests.Engine
         // Instance, not static: it now needs _runsRoot for the content store. All five
         // callers are instance test methods, so this is a smaller change than threading
         // the path through every call site.
-        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null)
+        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null)
         {
             ant ??= new IdeAnt(
                 gateway,
@@ -491,7 +558,7 @@ namespace AQueen.Tests.Engine
                 ]),
                 runStore);
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
-            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(gateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
+            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, NullLogger<Queen>.Instance);
         }
 
         // Fault injection, not a behavior mock: a corrupt log or an IO error is the
