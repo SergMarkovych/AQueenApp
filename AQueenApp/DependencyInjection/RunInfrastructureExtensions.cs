@@ -1,4 +1,5 @@
 using AQueen.App.BackgroundTasks;
+using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
 
 namespace AQueen.App.DependencyInjection;
@@ -71,5 +72,10 @@ public static partial class ServicesExtensions
         // singletons that must share one table. Always-on so the executor can register
         // regardless of whether the inbox is wired.
         services.AddSingleton<IRunCancellationRegistry, RunCancellationRegistry>();
+
+        // AB#809: the run working-dir allowlist RunFacade checks on every run start
+        // (HTTP, web UI, Telegram /goal). Singleton: immutable roots from options, no
+        // per-request state.
+        services.AddSingleton<IWorkingDirPolicy, WorkingDirPolicy>();
     }
 }

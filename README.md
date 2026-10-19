@@ -61,6 +61,15 @@ Each run writes a tree to `runs/<runId>/`: `contract.json`, append-only
 3. `POST /api/runs` with a goal and the absolute path to a target project; poll
    `GET /api/runs/{runId}`.
 
+Runs edit files in their working dir, so confine them: set
+`RunWorkspace:AllowedWorkingRoots` (e.g. env `RunWorkspace__AllowedWorkingRoots__0=D:\Git\SomeRepo`)
+and a run whose working dir is not one of those roots or inside one is refused with
+`400` / `ERRRUN004` (a symlink or junction leading outside a root counts as outside).
+Every root must be an absolute path to an existing directory or the host fails at
+startup. Unset, the guard is off and a startup warning says runs may target any existing
+directory. `scripts/run-local.ps1` always sets it (`-AllowedWorkingRoots`, default the
+`-DefaultWorkingDir`).
+
 The repo ships `tests/Fixtures/SampleProject` — a standalone project with one
 deliberately buggy method — as the v1 demo target.
 

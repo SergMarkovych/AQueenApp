@@ -10,6 +10,9 @@ namespace AQueen.App.Business.Run
 
         public const string AnswerRequired = "ERRRUN003";
 
+        // AB#809: workingDir exists but is outside RunWorkspace:AllowedWorkingRoots.
+        public const string WorkingDirNotAllowed = "ERRRUN004";
+
         public const string UnknownRunMode = "ERRRUN005";
     }
 }

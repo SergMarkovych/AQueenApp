@@ -35,6 +35,16 @@ public static partial class ServicesExtensions
         // Governed cross-run memory recall (AB#746). Default-OFF; the recall read
         // path returns null until Recall:Enabled is true (see MemoryRecall).
         services.Configure<RecallOptions>(configuration.GetSection(RecallOptions.SectionName));
+
+        // AB#809: the run working-dir allowlist is a safety boundary, so a relative or
+        // missing root must stop the host at boot rather than silently admit or reject
+        // runs. Empty/absent leaves the guard off (WorkingDirPolicy).
+        services.AddOptions<RunWorkspaceOptions>()
+            .Bind(configuration.GetSection(RunWorkspaceOptions.SectionName))
+            .Validate(
+                options => RunWorkspaceOptions.Validate(options) is null,
+                $"{RunWorkspaceOptions.SectionName}:{nameof(RunWorkspaceOptions.AllowedWorkingRoots)}: every entry must be an absolute path to an existing directory.")
+            .ValidateOnStart();
     }
 
     internal static void ValidateApprovalActionKinds(IConfiguration configuration)

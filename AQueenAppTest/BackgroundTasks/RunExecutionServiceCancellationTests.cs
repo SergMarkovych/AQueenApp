@@ -109,6 +109,7 @@ namespace AQueen.Tests.BackgroundTasks
                 new AQueen.App.Engine.Persistence.RunStore(Path.GetTempPath()),
                 registry,
                 new AQueen.Tests.Business.Run.StubRunInputAwaiter(),
+                AQueen.Tests.Business.Run.StubWorkingDirPolicy.AllowAll,
                 NullLogger<AQueen.App.Business.Run.RunFacade>.Instance);
             var cancel = await facade.CancelAsync(runId).ConfigureAwait(false);
 

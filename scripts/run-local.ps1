@@ -22,6 +22,12 @@
     Repo the runs work in (InboxConsumer:DefaultWorkingDir). Required unless the
     InboxConsumer__DefaultWorkingDir env var is already set.
 
+.PARAMETER AllowedWorkingRoots
+    Directories runs may work in (RunWorkspace:AllowedWorkingRoots, AB#809): a run's
+    working dir must be one of them or inside one, from the web UI, the API and
+    Telegram alike. Each must be an existing directory. Default: the DefaultWorkingDir
+    alone. Always set, so the guard is on for every run started through this script.
+
 .PARAMETER ChannelId
     Comms channel AQueen replies on (InboxConsumer:ChannelId). Default 'approvals'.
 
@@ -34,10 +40,15 @@
 
 .EXAMPLE
     ./scripts/run-local.ps1 -DefaultWorkingDir D:/Git/SomeRepo -Provider ollama
+
+.EXAMPLE
+    ./scripts/run-local.ps1 -DefaultWorkingDir D:/Git/SomeRepo -AllowedWorkingRoots D:/Git/SomeRepo, D:/Git/OtherRepo
 #>
 [CmdletBinding()]
 param(
     [string]$DefaultWorkingDir = $env:InboxConsumer__DefaultWorkingDir,
+
+    [string[]]$AllowedWorkingRoots,
 
     [string]$ChannelId = 'approvals',
 
@@ -124,6 +135,17 @@ if ([string]::IsNullOrWhiteSpace($DefaultWorkingDir)) {
 if (-not (Test-Path -LiteralPath $DefaultWorkingDir -PathType Container)) {
     throw "DefaultWorkingDir does not exist: $DefaultWorkingDir"
 }
+if ($null -eq $AllowedWorkingRoots -or $AllowedWorkingRoots.Count -eq 0) {
+    $AllowedWorkingRoots = @($DefaultWorkingDir)
+}
+foreach ($root in $AllowedWorkingRoots) {
+    if ([string]::IsNullOrWhiteSpace($root) -or -not [System.IO.Path]::IsPathFullyQualified($root)) {
+        throw "AllowedWorkingRoots entry is not an absolute path: '$root'"
+    }
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+        throw "AllowedWorkingRoots entry does not exist: $root"
+    }
+}
 if (-not (Test-Path -LiteralPath $commsScript -PathType Leaf)) {
     throw "Comms launcher not found: $commsScript"
 }
@@ -152,6 +174,13 @@ $aqueenEnv = [ordered]@{
     'CommsClient__ApiKey'              = $commsApiKey
     'AQUEEN_LEDGER_HMAC_KEY'           = $hmacKey
     'ModelGateway__Provider'           = $Provider
+}
+# Indexed array binding; unset any inherited index beyond ours so a stale root never leaks in.
+foreach ($inherited in @(Get-ChildItem -Path 'env:RunWorkspace__AllowedWorkingRoots__*' -ErrorAction SilentlyContinue)) {
+    $aqueenEnv[$inherited.Name] = $null
+}
+for ($i = 0; $i -lt $AllowedWorkingRoots.Count; $i++) {
+    $aqueenEnv["RunWorkspace__AllowedWorkingRoots__$i"] = $AllowedWorkingRoots[$i]
 }
 if ($Provider -eq 'claude-cli') {
     $aqueenEnv['ClaudeCliSettings__Model'] = 'sonnet'
@@ -201,7 +230,7 @@ try {
         foreach ($name in $aqueenEnv.Keys) {
             [Environment]::SetEnvironmentVariable($name, $aqueenEnv[$name], 'Process')
         }
-        Write-Host "Starting AQueen on $AQueenUrl (provider $Provider, channel '$ChannelId', working dir $DefaultWorkingDir)" -ForegroundColor Cyan
+        Write-Host "Starting AQueen on $AQueenUrl (provider $Provider, channel '$ChannelId', working dir $DefaultWorkingDir, allowed roots $($AllowedWorkingRoots -join '; '))" -ForegroundColor Cyan
         $aqueenProcess = Start-Process -FilePath 'dotnet' `
             -ArgumentList @('run', '--project', "`"$aqueenProject`"", '-c', 'Debug', '--no-build', '--no-launch-profile', '--urls', $AQueenUrl) `
             -WorkingDirectory $aqueenProjectDir -NoNewWindow -PassThru

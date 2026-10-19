@@ -1,3 +1,4 @@
+using AQueen.App.Business.Run;
 using AQueen.App.Data;
 using AQueen.Types.Configurations;
 using Microsoft.EntityFrameworkCore;
@@ -28,6 +29,27 @@ namespace AQueenApp
                 else
                 {
                     logger.LogInformation("Approval gate: gated action kinds = {GatedActionKinds}.", string.Join(", ", gatedKinds));
+                }
+
+                // AB#809: the run working-dir allowlist. Off is a back-compat default, so
+                // say so loudly; on, flag an inbox default that /goal runs would be denied.
+                var workingDirPolicy = scope.ServiceProvider.GetRequiredService<IWorkingDirPolicy>();
+                if (!workingDirPolicy.IsEnforced)
+                {
+                    logger.LogWarning(
+                        "Run working-dir guard is OFF: {Section}:{Setting} is not configured, so runs may target any existing directory.",
+                        RunWorkspaceOptions.SectionName, nameof(RunWorkspaceOptions.AllowedWorkingRoots));
+                }
+                else
+                {
+                    logger.LogInformation("Run working-dir guard: allowed roots = {AllowedRoots}.", string.Join("; ", workingDirPolicy.AllowedRoots));
+                    var defaultWorkingDir = scope.ServiceProvider.GetRequiredService<IOptions<InboxConsumerOptions>>().Value.DefaultWorkingDir;
+                    if (!string.IsNullOrWhiteSpace(defaultWorkingDir) && !workingDirPolicy.IsAllowed(defaultWorkingDir))
+                    {
+                        logger.LogWarning(
+                            "{Setting} {DefaultWorkingDir} is outside the allowed roots; Telegram /goal runs that fall back to it will be rejected.",
+                            $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.DefaultWorkingDir)}", defaultWorkingDir);
+                    }
                 }
             }
 

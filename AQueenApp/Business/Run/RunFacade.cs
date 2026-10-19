@@ -19,6 +19,7 @@ namespace AQueen.App.Business.Run
         RunStore runStore,
         IRunCancellationRegistry cancellation,
         IRunInputAwaiter inputAwaiter,
+        IWorkingDirPolicy workingDirPolicy,
         ILogger<RunFacade> logger) : IRunFacade
     {
         // Default payload for a domain selected without an explicit payload —
@@ -39,6 +40,14 @@ namespace AQueen.App.Business.Run
             {
                 return Result<RunAcceptedMessage>.Fail(
                     "ERRRUN002", $"workingDir does not exist: {request.WorkingDir}");
+            }
+
+            if (!workingDirPolicy.IsAllowed(request.WorkingDir))
+            {
+                logger.LogWarning("Run start rejected: workingDir {WorkingDir} is outside the allowed roots.", request.WorkingDir);
+                return Result<RunAcceptedMessage>.Fail(
+                    RunErrorCodes.WorkingDirNotAllowed,
+                    $"workingDir is outside the allowed roots: {request.WorkingDir} (allowed: {string.Join("; ", workingDirPolicy.AllowedRoots)})");
             }
 
             // AB#808: the enum converter also binds integers, so an out-of-range number

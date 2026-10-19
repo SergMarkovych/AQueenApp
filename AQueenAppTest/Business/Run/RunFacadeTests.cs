@@ -38,7 +38,8 @@ namespace AQueen.Tests.Business.Run
             _cancellation = new RunCancellationRegistry(_index);
             _inputAwaiter = new StubRunInputAwaiter();
             _facade = new RunFacade(
-                _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, NullLogger<RunFacade>.Instance);
+                _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, StubWorkingDirPolicy.AllowAll,
+                NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]
@@ -96,6 +97,43 @@ namespace AQueen.Tests.Business.Run
 
             Assert.IsFalse(result.IsSuccess);
             Assert.AreEqual("ERRRUN002", result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task StartRunAsync_WorkingDirOutsideAllowedRoots_FailsWithoutRegisteringOrEnqueuing()
+        {
+            // Retrieve — a facade whose working-dir policy rejects every directory.
+            var facade = new RunFacade(
+                _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, new StubWorkingDirPolicy(allowed: false),
+                NullLogger<RunFacade>.Instance);
+
+            // Capture
+            var result = await facade.StartRunAsync(new RunRequestDto
+            {
+                Goal = "make the tests pass",
+                WorkingDir = _workingDir,
+            }).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.WorkingDirNotAllowed, result.Error.Code);
+            StringAssert.Contains(result.Error.Message, "workingDir is outside the allowed roots");
+            Assert.AreEqual(0, _index.GetAll().Count, "a rejected run must not be registered");
+
+            string dequeued = null;
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+            try
+            {
+                await foreach (var id in _queue.DequeueAllAsync(cts.Token).ConfigureAwait(false))
+                {
+                    dequeued = id;
+                    break;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            Assert.IsNull(dequeued, "a rejected run must not be enqueued");
         }
 
         [TestMethod]
