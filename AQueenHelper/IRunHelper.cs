@@ -16,6 +16,16 @@ namespace AQueen.Helper
 
         Task<IReadOnlyList<ExecutionLedgerEntry>> GetLedgerAsync(string runId, CancellationToken ct = default);
 
+        // AB#813 run detail. The single-document reads return null on 204 (artifact
+        // not written yet); all four throw HttpRequestException on 404 (unknown run).
+        Task<RunContractMessage> GetContractAsync(string runId, CancellationToken ct = default);
+
+        Task<RunAcceptanceMessage> GetAcceptanceAsync(string runId, CancellationToken ct = default);
+
+        Task<RunAgentsMessage> GetAgentsAsync(string runId, CancellationToken ct = default);
+
+        Task<RunDiffMessage> GetDiffAsync(string runId, CancellationToken ct = default);
+
         // Requests cancellation of a Pending/Running run (202). Throws
         // HttpRequestException on 404 (unknown run) / 409 (already terminal).
         Task<RunAcceptedMessage> CancelRunAsync(string runId, CancellationToken ct = default);

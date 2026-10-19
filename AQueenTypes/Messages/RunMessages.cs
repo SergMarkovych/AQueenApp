@@ -44,6 +44,10 @@ namespace AQueen.Messages
 
         public DateTimeOffset CreatedAt { get; set; }
 
+        // AB#813: when the run reached a terminal state (Succeeded / Failed /
+        // Stopped). Null while Pending / Running.
+        public DateTimeOffset? CompletedAt { get; set; }
+
         // Set when the run finished (Succeeded / Failed / Stopped via the engine).
         public Outcome Outcome { get; set; }
 

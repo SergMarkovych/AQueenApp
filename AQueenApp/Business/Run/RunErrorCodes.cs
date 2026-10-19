@@ -14,5 +14,9 @@ namespace AQueen.App.Business.Run
         public const string WorkingDirNotAllowed = "ERRRUN004";
 
         public const string UnknownRunMode = "ERRRUN005";
+
+        // AB#813: the run exists but the requested artifact is not written yet
+        // (or never is for its mode) — surfaces as 204 No Content.
+        public const string NotAvailable = "ERRRUN204";
     }
 }

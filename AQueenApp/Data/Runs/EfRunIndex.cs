@@ -152,6 +152,7 @@ namespace AQueen.App.Data.Runs
                 Status = entity.Status,
                 Outcome = outcome,
                 Error = entity.Error,
+                CompletedAt = entity.CompletedAt,
                 Domain = domain,
                 Mode = entity.Mode ?? RunMode.Governed,
             };

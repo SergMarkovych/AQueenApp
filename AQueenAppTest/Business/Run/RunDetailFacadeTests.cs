@@ -1,0 +1,537 @@
+using System.Globalization;
+using System.Text.Json;
+using AQueen.App.BackgroundTasks;
+using AQueen.App.Business.Run;
+using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Persistence;
+using AQueen.Dto;
+using AQueen.Messages;
+using AQueen.Types;
+using AQueen.Types.Acceptance;
+using AQueen.Types.Ids;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Business.Run
+{
+    // AB#813: the run-detail reads (contract / acceptance / agents / diff) and
+    // RunMessage.CompletedAt. Fixtures under Fixtures/RunDetail are trimmed copies of
+    // a real completed run's artifacts.
+    [TestClass]
+    public class RunDetailFacadeTests
+    {
+        private const string UnknownRunId = "01HV0M5W2K7Z3PXY7ZB9C0NTR1";
+
+        private string _workingDir;
+        private string _runsRoot;
+        private InMemoryRunIndex _index;
+        private RunStore _runStore;
+        private RunFacade _facade;
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-wd-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(_workingDir);
+            _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
+
+            _index = new InMemoryRunIndex(TimeProvider.System);
+            _runStore = new RunStore(_runsRoot);
+            _facade = new RunFacade(
+                _index, new RunQueue(), _runStore, new RunCancellationRegistry(), new StubRunInputAwaiter(),
+                NullLogger<RunFacade>.Instance);
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_workingDir, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(_runsRoot, recursive: true); } catch (IOException) { }
+        }
+
+        // ---- contract ----
+
+        [TestMethod]
+        public async Task GetContractAsync_SealedContract_ProjectsCriteriaAndBudgets()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "contract.json");
+
+            // Act
+            var result = await _facade.GetContractAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            var contract = result.Value;
+            Assert.AreEqual("Make the failing tests pass. Do not modify any file under tests/.", contract.Goal);
+            Assert.AreEqual(30, contract.MaxSteps);
+            Assert.AreEqual(TimeSpan.FromMinutes(15), contract.Timeout.Value);
+            Assert.AreEqual(200000, contract.TokenBudget);
+            Assert.AreEqual(new Money("USD", "5.00"), contract.CostBudget);
+            CollectionAssert.AreEqual(
+                new[] { "tests-pass", "tests-untouched", "reference-tests-pass" },
+                contract.Criteria.Select(c => c.Id).ToArray());
+        }
+
+        [TestMethod]
+        public async Task GetContractAsync_Criteria_CarryHoldoutAndTheContractCheckDiscriminator()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "contract.json");
+
+            // Act
+            var result = await _facade.GetContractAsync(runId).ConfigureAwait(false);
+
+            // Assert — checkKind is the exact "kind" value contract.json carries.
+            Assert.IsTrue(result.IsSuccess);
+            CollectionAssert.AreEqual(
+                new[] { "exitCode", "fileUnchanged", "referenceTests" },
+                result.Value.Criteria.Select(c => c.CheckKind).ToArray());
+            CollectionAssert.AreEqual(
+                new[] { false, false, true },
+                result.Value.Criteria.Select(c => c.Holdout).ToArray());
+        }
+
+        [TestMethod]
+        public async Task GetContractAsync_UnknownRun_FailsNotFound()
+        {
+            // Act
+            var result = await _facade.GetContractAsync(UnknownRunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotFound, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task GetContractAsync_NotSealedYet_FailsNotAvailable()
+        {
+            // Arrange — a registered run with no run directory at all.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetContractAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotAvailable, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task GetContractAsync_FileTruncatedByAnInFlightRewrite_FailsNotAvailable()
+        {
+            // Arrange — FileMode.Create truncates before the writer's single write lands.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "contract.json", string.Empty).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetContractAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotAvailable, result.Error.Code);
+        }
+
+        // ---- acceptance ----
+
+        [TestMethod]
+        public async Task GetAcceptanceAsync_AcceptedDecision_ProjectsVerdictAndBothGates()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "acceptance.json");
+
+            // Act
+            var result = await _facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            var acceptance = result.Value;
+            Assert.AreEqual(AcceptanceVerdict.Accepted, acceptance.Verdict);
+            Assert.AreEqual(NextAction.EmitCompleted, acceptance.NextAction);
+            Assert.AreEqual(GateStatus.Pass, acceptance.GateL1.Status);
+            Assert.AreEqual(2, acceptance.GateL1.CriteriaTotal);
+            Assert.AreEqual(2, acceptance.GateL1.CriteriaPassed);
+            Assert.AreEqual(0, acceptance.GateL1.Failures.Count);
+            Assert.AreEqual(GateL2Status.Pass, acceptance.GateL2.Status);
+            Assert.AreEqual(0.97, acceptance.GateL2.Score);
+            Assert.AreEqual(0.8, acceptance.GateL2.Threshold);
+            Assert.IsFalse(acceptance.GateL2.HoldoutApplied);
+            Assert.AreEqual(1, acceptance.GateL2.Judges.Count);
+            Assert.AreEqual("critic-primary", acceptance.GateL2.Judges[0].JudgeId);
+            Assert.AreEqual(0.97, acceptance.GateL2.Judges[0].Score);
+        }
+
+        [TestMethod]
+        public async Task GetAcceptanceAsync_RejectedWithoutL2_ProjectsL1FailuresAndNullL2()
+        {
+            // Arrange — written by the engine's own acceptance writer.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            var now = DateTimeOffset.UtcNow;
+            var decision = new AcceptanceDecision(
+                DecisionId: "dec-task-a1",
+                TaskId: "task",
+                ContractRef: "sha256:c",
+                EvidenceRef: "sha256:e",
+                Verdict: AcceptanceVerdict.Rejected,
+                Attempt: 1,
+                MaxAttempts: 4,
+                GateL1: new GateL1Result(
+                    GateStatus.Fail, CriteriaTotal: 2, CriteriaPassed: 1, now,
+                    [new GateL1Failure("tests-pass", "dotnet test exited 1")]),
+                FalseCompletionGuard: new FalseCompletionGuard(EvidencePresent: true),
+                DecidedBy: new DecidedBy("acc-policy-1.0"),
+                NextAction: NextAction.ReturnToProducer,
+                CreatedAt: now);
+            await _runStore.WriteAcceptanceAsync(decision, Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.Rejected, result.Value.Verdict);
+            Assert.AreEqual(NextAction.ReturnToProducer, result.Value.NextAction);
+            Assert.AreEqual(1, result.Value.GateL1.Failures.Count);
+            Assert.AreEqual("tests-pass", result.Value.GateL1.Failures[0].CriterionId);
+            Assert.AreEqual("dotnet test exited 1", result.Value.GateL1.Failures[0].Message);
+            Assert.IsNull(result.Value.GateL2);
+        }
+
+        [TestMethod]
+        public async Task GetAcceptanceAsync_UnknownRun_FailsNotFound()
+        {
+            // Act
+            var result = await _facade.GetAcceptanceAsync(UnknownRunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotFound, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task GetAcceptanceAsync_NoDecisionYet_FailsNotAvailable()
+        {
+            // Arrange — the run has other artifacts but the Critic has not decided.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "contract.json");
+
+            // Act
+            var result = await _facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotAvailable, result.Error.Code);
+        }
+
+        // ---- agents ----
+
+        [TestMethod]
+        public async Task GetAgentsAsync_ModelCalls_OrdersActorsByFirstCall()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "model-calls.jsonl");
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            CollectionAssert.AreEqual(
+                new[] { "ide-ant", "gate1", "critic", "semantic-grader" },
+                result.Value.Agents.Select(a => a.ActorId).ToArray());
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_ModelCalls_SumsOneActorsCallsExactly()
+        {
+            // Arrange — ide-ant made 4 of the fixture's 7 calls (steps 1, 2, 3, 4).
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "model-calls.jsonl");
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            var ant = result.Value.Agents.Single(a => a.ActorId == "ide-ant");
+            Assert.AreEqual(4, ant.Calls);
+            Assert.AreEqual(8L, ant.InputTokens);
+            Assert.AreEqual(148L, ant.OutputTokens);
+            Assert.AreEqual(84876L, ant.CacheReadTokens);
+            Assert.AreEqual(94045L, ant.CacheCreationTokens);
+            Assert.AreEqual(new Money("USD", "0.386163"), ant.Cost);
+            Assert.AreEqual(17522L, ant.TotalDurationMs);
+            Assert.AreEqual(DateTimeOffset.Parse("2026-10-19T04:45:56.5697224+00:00", CultureInfo.InvariantCulture), ant.FirstCallAt);
+            Assert.AreEqual(DateTimeOffset.Parse("2026-10-19T04:46:18.9925459+00:00", CultureInfo.InvariantCulture), ant.LastCallAt);
+            Assert.AreEqual(4, ant.LastStepNumber);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_ModelCalls_TotalsSpanEveryActor()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "model-calls.jsonl");
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            var totals = result.Value.Totals;
+            Assert.AreEqual(7, totals.Calls);
+            Assert.AreEqual(14L, totals.InputTokens);
+            Assert.AreEqual(571L, totals.OutputTokens);
+            Assert.AreEqual(163944L, totals.CacheReadTokens);
+            Assert.AreEqual(143922L, totals.CacheCreationTokens);
+            Assert.AreEqual(new Money("USD", "0.597821"), totals.Cost);
+            Assert.AreEqual(33195L, totals.TotalDurationMs);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_CostSum_IsExactDecimalNotFloatingPoint()
+        {
+            // Arrange — 0.1 + 0.2 is 0.30000000000000004 in double.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl",
+                CallLine(runId, "ide-ant", 1, "0.1") + "\n" + CallLine(runId, "ide-ant", 2, "0.2") + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual("0.3", result.Value.Agents[0].Cost.Amount);
+            Assert.AreEqual(0.3m, decimal.Parse(result.Value.Totals.Cost.Amount, CultureInfo.InvariantCulture));
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_NonUsdCost_FailsLoud()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl",
+                CallLine(runId, "ide-ant", 1, "0.1", currency: "EUR") + "\n").ConfigureAwait(false);
+
+            // Act + Assert
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(
+                async () => await _facade.GetAgentsAsync(runId).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_NoCallsYet_ReturnsEmptyAgentsAndZeroTotals()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(0, result.Value.Agents.Count);
+            Assert.AreEqual(0, result.Value.Totals.Calls);
+            Assert.AreEqual(0m, decimal.Parse(result.Value.Totals.Cost.Amount, CultureInfo.InvariantCulture));
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_TornFinalLine_IsSkipped()
+        {
+            // Arrange — a live run's appender is mid-write on the last row.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            var full = CallLine(runId, "ide-ant", 1, "0.1");
+            var torn = CallLine(runId, "ide-ant", 2, "0.2")[..40];
+            await WriteRunFileAsync(runId, "model-calls.jsonl", full + "\n" + torn).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(1, result.Value.Totals.Calls);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_CorruptMiddleLine_FailsLoud()
+        {
+            // Arrange — the same torn row in a NON-final position is real corruption.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            var torn = CallLine(runId, "ide-ant", 1, "0.1")[..40];
+            await WriteRunFileAsync(runId, "model-calls.jsonl",
+                torn + "\n" + CallLine(runId, "ide-ant", 2, "0.2") + "\n").ConfigureAwait(false);
+
+            // Act + Assert
+            await Assert.ThrowsExactlyAsync<JsonException>(
+                async () => await _facade.GetAgentsAsync(runId).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_WhileTheAuditorHoldsTheFileOpen_StillReads()
+        {
+            // Arrange — the handle File.AppendAllTextAsync holds mid-append
+            // (Append / Write / FileShare.Read). A FileShare.Read reader cannot open
+            // alongside it, and the reverse order fails the engine's write.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl", CallLine(runId, "ide-ant", 1, "0.1") + "\n").ConfigureAwait(false);
+            var path = Path.Combine(_runsRoot, runId, "model-calls.jsonl");
+            using var writer = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(1, result.Value.Totals.Calls);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_UnknownRun_FailsNotFound()
+        {
+            // Act
+            var result = await _facade.GetAgentsAsync(UnknownRunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotFound, result.Error.Code);
+        }
+
+        // ---- diff ----
+
+        [TestMethod]
+        public async Task GetDiffAsync_Snapshot_ProjectsEntries()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "diff.json");
+
+            // Act
+            var result = await _facade.GetDiffAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.IsFalse(result.Value.Truncated);
+            Assert.AreEqual(1, result.Value.Entries.Count);
+            var entry = result.Value.Entries[0];
+            Assert.AreEqual("src/Calculator.cs", entry.Path);
+            Assert.AreEqual(RunDiffEntryStatus.Modified, entry.Status);
+            StringAssert.Contains(entry.BeforeContent, "=> x - y;");
+            StringAssert.Contains(entry.AfterContent, "=> x + y;");
+        }
+
+        [TestMethod]
+        public async Task GetDiffAsync_UnknownRun_FailsNotFound()
+        {
+            // Act
+            var result = await _facade.GetDiffAsync(UnknownRunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotFound, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task GetDiffAsync_NotCapturedYet_FailsNotAvailable()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "model-calls.jsonl");
+
+            // Act
+            var result = await _facade.GetDiffAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotAvailable, result.Error.Code);
+        }
+
+        // ---- completedAt ----
+
+        [TestMethod]
+        public async Task GetRunAsync_ActiveRun_HasNoCompletedAt()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+
+            // Act
+            var result = await _facade.GetRunAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.IsNull(result.Value.CompletedAt);
+        }
+
+        [TestMethod]
+        public async Task GetRunAsync_TerminalRun_CarriesCompletedAt()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            var before = DateTimeOffset.UtcNow;
+            _index.MarkStopped(runId, RunInterruption.StoppedReason);
+
+            // Act
+            var result = await _facade.GetRunAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.IsNotNull(result.Value.CompletedAt);
+            Assert.IsTrue(result.Value.CompletedAt >= before, "CompletedAt must be stamped when the run stops.");
+        }
+
+        private async Task<string> StartedRunIdAsync()
+        {
+            var started = await _facade.StartRunAsync(new RunRequestDto
+            {
+                Goal = "make the tests pass",
+                WorkingDir = _workingDir,
+            }).ConfigureAwait(false);
+            return started.Value.RunId;
+        }
+
+        private void CopyFixture(string runId, string fileName)
+        {
+            var dir = Path.Combine(_runsRoot, runId);
+            Directory.CreateDirectory(dir);
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", fileName), Path.Combine(dir, fileName));
+        }
+
+        private async Task WriteRunFileAsync(string runId, string fileName, string content)
+        {
+            var dir = Path.Combine(_runsRoot, runId);
+            Directory.CreateDirectory(dir);
+            await File.WriteAllTextAsync(Path.Combine(dir, fileName), content).ConfigureAwait(false);
+        }
+
+        private static string CallLine(string runId, string actorId, int stepNumber, string costAmount, string currency = "USD")
+        {
+            var startedAt = new DateTimeOffset(2026, 10, 19, 4, 45, stepNumber, TimeSpan.Zero);
+            var row = new AQueen.Types.Gateway.ModelCallAuditRow(
+                CallId: Ulid.New(),
+                RunId: Ulid.Parse(runId),
+                ContractId: Ulid.New(),
+                TaskId: Ulid.New(),
+                StepNumber: stepNumber,
+                CallerActorId: actorId,
+                ModelId: "sonnet",
+                Attempt: 1,
+                StartedAt: startedAt,
+                FinishedAt: startedAt.AddMilliseconds(500),
+                DurationMs: 500,
+                InputTokens: 10,
+                OutputTokens: 20,
+                CacheReadTokens: 0,
+                CacheCreationTokens: 0,
+                Cost: new Money(currency, costAmount),
+                StopReason: "ToolUse",
+                Outcome: "success",
+                ErrorClass: null,
+                RequestHash: "REQ",
+                ResponseHash: "RESP");
+            return JsonSerializer.Serialize(row, AQueen.Types.Serialization.AQueenJson.Options);
+        }
+    }
+}

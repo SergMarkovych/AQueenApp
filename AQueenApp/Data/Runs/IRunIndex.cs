@@ -36,6 +36,9 @@ namespace AQueen.App.Data.Runs
 
         public string Error { get; set; }
 
+        // AB#813: when the run reached a terminal state; null while Pending / Running.
+        public DateTimeOffset? CompletedAt { get; set; }
+
         // ADR-0011: the domain selected for this run, threaded to the Planner.
         // Null for domain-agnostic runs.
         public DomainContext Domain { get; init; }

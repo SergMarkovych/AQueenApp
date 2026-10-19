@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using AQueen.Dto;
 using AQueen.Messages;
@@ -48,6 +49,22 @@ namespace AQueen.Helper
                 .ConfigureAwait(false);
         }
 
+        public Task<RunContractMessage> GetContractAsync(string runId, CancellationToken ct = default)
+            => GetOptionalAsync<RunContractMessage>(runId, "contract", ct);
+
+        public Task<RunAcceptanceMessage> GetAcceptanceAsync(string runId, CancellationToken ct = default)
+            => GetOptionalAsync<RunAcceptanceMessage>(runId, "acceptance", ct);
+
+        public async Task<RunAgentsMessage> GetAgentsAsync(string runId, CancellationToken ct = default)
+        {
+            return await httpClient
+                .GetFromJsonAsync<RunAgentsMessage>($"api/runs/{Uri.EscapeDataString(runId)}/agents", ct)
+                .ConfigureAwait(false);
+        }
+
+        public Task<RunDiffMessage> GetDiffAsync(string runId, CancellationToken ct = default)
+            => GetOptionalAsync<RunDiffMessage>(runId, "diff", ct);
+
         public async Task<RunAcceptedMessage> CancelRunAsync(string runId, CancellationToken ct = default)
         {
             using var response = await httpClient
@@ -66,6 +83,24 @@ namespace AQueen.Helper
                     $"api/runs/{Uri.EscapeDataString(runId)}/answer", new RunAnswerDto { Answer = answer }, ct)
                 .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
+        }
+
+        // 204 means the run exists but the artifact is not written yet — null, not an error.
+        private async Task<T> GetOptionalAsync<T>(string runId, string artifact, CancellationToken ct)
+            where T : class
+        {
+            using var response = await httpClient
+                .GetAsync(new Uri($"api/runs/{Uri.EscapeDataString(runId)}/{artifact}", UriKind.Relative), ct)
+                .ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NoContent)
+            {
+                return null;
+            }
+
+            response.EnsureSuccessStatusCode();
+            return await response.Content
+                .ReadFromJsonAsync<T>(ct)
+                .ConfigureAwait(false);
         }
     }
 }

@@ -4,11 +4,13 @@ using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
-using AQueen.Types.Serialization;
 using Microsoft.Extensions.Logging;
 
 namespace AQueen.App.Business.Run
@@ -164,45 +166,84 @@ namespace AQueen.App.Business.Run
                     RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
+            // No ledger yet (run still Pending, or it stopped before any step) reads as [].
             var ledgerPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "ledger.jsonl");
-            if (!File.Exists(ledgerPath))
-            {
-                // No ledger yet (run still Pending, or it stopped before any step).
-                return Result<IReadOnlyList<ExecutionLedgerEntry>>.Ok([]);
-            }
-
-            var entries = new List<ExecutionLedgerEntry>();
-            var lines = await File.ReadAllLinesAsync(ledgerPath).ConfigureAwait(false);
-            for (var i = 0; i < lines.Length; i++)
-            {
-                var line = lines[i];
-                if (string.IsNullOrWhiteSpace(line))
-                {
-                    continue;
-                }
-
-                ExecutionLedgerEntry entry;
-                try
-                {
-                    entry = JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueenJson.Options);
-                }
-                catch (JsonException) when (IsLastContentLine(lines, i))
-                {
-                    // Partial-line tolerance per docs/03-execution-truth.md §5.1:
-                    // a crash mid-write leaves a partial last line — skip it. A parse
-                    // failure on any EARLIER line is genuine mid-file corruption of the
-                    // execution-truth artifact and must fail loud, never be served as a
-                    // 200 with a silent hole.
-                    break;
-                }
-
-                if (entry is not null)
-                {
-                    entries.Add(entry);
-                }
-            }
+            var entries = await RunArtifactReader.ReadJsonLinesAsync<ExecutionLedgerEntry>(ledgerPath, CancellationToken.None)
+                .ConfigureAwait(false);
 
             return Result<IReadOnlyList<ExecutionLedgerEntry>>.Ok(entries);
+        }
+
+        public async Task<Result<RunContractMessage>> GetContractAsync(string runId, CancellationToken ct = default)
+        {
+            var record = runIndex.Get(runId);
+            if (record is null)
+            {
+                return Result<RunContractMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
+            }
+
+            var contractPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "contract.json");
+            var contract = await RunArtifactReader.ReadJsonAsync<ExecutionContract>(contractPath, ct).ConfigureAwait(false);
+            if (contract is null)
+            {
+                return Result<RunContractMessage>.Fail(
+                    RunErrorCodes.NotAvailable, $"run {runId} has no sealed contract yet.");
+            }
+
+            return Result<RunContractMessage>.Ok(RunDetailProjection.ToContractMessage(contract));
+        }
+
+        public async Task<Result<RunAcceptanceMessage>> GetAcceptanceAsync(string runId, CancellationToken ct = default)
+        {
+            var record = runIndex.Get(runId);
+            if (record is null)
+            {
+                return Result<RunAcceptanceMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
+            }
+
+            // Absent until the Critic decides — and never written for an APrime run.
+            var acceptancePath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "acceptance.json");
+            var decision = await RunArtifactReader.ReadJsonAsync<AcceptanceDecision>(acceptancePath, ct).ConfigureAwait(false);
+            if (decision is null)
+            {
+                return Result<RunAcceptanceMessage>.Fail(
+                    RunErrorCodes.NotAvailable, $"run {runId} has no acceptance decision.");
+            }
+
+            return Result<RunAcceptanceMessage>.Ok(RunDetailProjection.ToAcceptanceMessage(decision));
+        }
+
+        public async Task<Result<RunAgentsMessage>> GetAgentsAsync(string runId, CancellationToken ct = default)
+        {
+            var record = runIndex.Get(runId);
+            if (record is null)
+            {
+                return Result<RunAgentsMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
+            }
+
+            // Appended live by JsonlAuditor; no file yet reads as no calls.
+            var callsPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "model-calls.jsonl");
+            var calls = await RunArtifactReader.ReadJsonLinesAsync<ModelCallAuditRow>(callsPath, ct).ConfigureAwait(false);
+
+            return Result<RunAgentsMessage>.Ok(RunDetailProjection.ToAgentsMessage(calls));
+        }
+
+        public async Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default)
+        {
+            var record = runIndex.Get(runId);
+            if (record is null)
+            {
+                return Result<RunDiffMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
+            }
+
+            var diffPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "diff.json");
+            var snapshot = await RunArtifactReader.ReadJsonAsync<DiffSnapshot>(diffPath, ct).ConfigureAwait(false);
+            if (snapshot is null)
+            {
+                return Result<RunDiffMessage>.Fail(RunErrorCodes.NotAvailable, $"run {runId} has no diff yet.");
+            }
+
+            return Result<RunDiffMessage>.Ok(RunDetailProjection.ToDiffMessage(snapshot));
         }
 
         private RunMessage ToMessage(RunRecord record)
@@ -216,22 +257,11 @@ namespace AQueen.App.Business.Run
                 WorkingDir = record.WorkingDir,
                 Mode = record.Mode,
                 CreatedAt = record.CreatedAt,
+                CompletedAt = record.CompletedAt,
                 Outcome = record.Outcome,
                 Error = record.Error,
                 PendingQuestion = pendingQuestion,
             };
-        }
-
-        private static bool IsLastContentLine(string[] lines, int index)
-        {
-            for (var j = index + 1; j < lines.Length; j++)
-            {
-                if (!string.IsNullOrWhiteSpace(lines[j]))
-                {
-                    return false;
-                }
-            }
-            return true;
         }
     }
 }
