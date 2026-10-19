@@ -39,7 +39,7 @@ namespace AQueen.Tests.Business.Run
             _runStore = new RunStore(_runsRoot);
             _facade = new RunFacade(
                 _index, new RunQueue(), _runStore, new RunCancellationRegistry(_index), new StubRunInputAwaiter(),
-                NullLogger<RunFacade>.Instance);
+                StubWorkingDirPolicy.Unconfigured, NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]
