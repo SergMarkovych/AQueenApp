@@ -37,6 +37,11 @@ public static partial class ServicesExtensions
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
         services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();
 
+        // AB#812: per-run stage progress (progress.json). Scoped like Queen and
+        // BaselineRunner so the orchestrator and the dispatcher share one instance —
+        // and one in-memory phase history — per run scope.
+        services.AddScoped<IRunPhaseRecorder, RunPhaseRecorder>();
+
         // AB#562: durable single-writer memory layer. Standalone this PR — not yet
         // wired into the run loop. MemoryStore is the append-only sink; MemoryWriter
         // is the only write path and owns conflict surfacing.

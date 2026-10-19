@@ -38,11 +38,12 @@ public sealed class Queen
     private readonly IDomainVerificationRunner _domainVerificationRunner;
     private readonly IMemoryRecall _recall;
     private readonly IMemoryProvenanceResolver _provenanceResolver;
+    private readonly IRunPhaseRecorder _phaseRecorder;
     private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -56,6 +57,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(domainVerificationRunner);
         ArgumentNullException.ThrowIfNull(recall);
         ArgumentNullException.ThrowIfNull(provenanceResolver);
+        ArgumentNullException.ThrowIfNull(phaseRecorder);
         ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
         _critic = critic;
@@ -69,6 +71,7 @@ public sealed class Queen
         _domainVerificationRunner = domainVerificationRunner;
         _recall = recall;
         _provenanceResolver = provenanceResolver;
+        _phaseRecorder = phaseRecorder;
         _logger = logger;
     }
 
@@ -94,6 +97,11 @@ public sealed class Queen
             throw new ContractValidationException(violations);
         }
 
+        // AB#812: each stage records itself as it starts (best-effort, never fails the
+        // run); only stages that actually run are entered. Planning is entered AFTER the
+        // gate above (Plan + Validate are synchronous) so a rejected contract still
+        // leaves no run tree.
+        _phaseRecorder.Enter(runId, RunPhase.Planning);
         await _runStore.WriteContractAsync(contract, ct).ConfigureAwait(false);
 
         // AB#746: governed cross-run recall. Null when disarmed (default-OFF) — the
@@ -121,6 +129,10 @@ public sealed class Queen
         var recallArmed = _recall.IsArmed;
         RecallContext? recall = null;
         string? memoryUnavailableReason = null;
+        if (recallArmed)
+        {
+            _phaseRecorder.Enter(runId, RunPhase.Recall);
+        }
         try
         {
             recall = await _recall.RecallAsync(goal, ct).ConfigureAwait(false);
@@ -141,6 +153,7 @@ public sealed class Queen
         }
 
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.
+        _phaseRecorder.Enter(runId, RunPhase.Acting);
         var antResult = await _ant.RunAsync(contract, recall, ct).ConfigureAwait(false);
 
         // AB#800: snapshot the visible tests and changed files for the Critic NOW — the
@@ -151,6 +164,7 @@ public sealed class Queen
         // criteria, materialize the hidden test set into workingDir/tests/
         // and run them. No-op for contracts without reference tests.
         // Runs BEFORE the Critic so the Critic sees the truth-grade results.
+        _phaseRecorder.Enter(runId, RunPhase.ReferenceTests);
         var augmentedCriteria = await _referenceTestsRunner
             .RunAsync(contract, antResult.SuccessCriteria, ct)
             .ConfigureAwait(false);
@@ -159,6 +173,7 @@ public sealed class Queen
         // evaluators (by DomainId) so domain verdicts flow into the same
         // patching + Critic + Outcome path. No-op for contracts without
         // DomainChecks.
+        _phaseRecorder.Enter(runId, RunPhase.DomainChecks);
         augmentedCriteria = await _domainVerificationRunner
             .RunAsync(contract, augmentedCriteria, antResult.Ledger, ct)
             .ConfigureAwait(false);
@@ -174,6 +189,7 @@ public sealed class Queen
         // even when the run failed. Computed ONCE here, BEFORE the Critic so
         // the Critic can see the actual file changes (AB#315) and so the
         // semantic grader below reuses the same snapshot.
+        _phaseRecorder.Enter(runId, RunPhase.Diff);
         var diffSnapshot = _diffSnapshotter.Compute(runId, antResult.Ledger);
         await _runStore.WriteDiffSnapshotAsync(diffSnapshot, ct).ConfigureAwait(false);
 
@@ -228,6 +244,7 @@ public sealed class Queen
         // deterministically against the governance threshold (ADR-0015) on top of that
         // lifted floor (AB#780). The diff lets it flag collateral edits unrelated to the
         // failing test (AB#315). The review also yields the born-verified AcceptanceDecision.
+        _phaseRecorder.Enter(runId, RunPhase.Critic);
         var review = await _critic
             .ReviewAsync(
                 contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot,
@@ -245,6 +262,7 @@ public sealed class Queen
         string? semanticGradeNotes = null;
         if (diffSnapshot.Entries.Count > 0 && finalResult == OutcomeResult.Success)
         {
+            _phaseRecorder.Enter(runId, RunPhase.Grading);
             var graded = await _semanticGrader.GradeAsync(contract, diffSnapshot, ct).ConfigureAwait(false);
             if (graded is { } g)
             {
@@ -284,6 +302,7 @@ public sealed class Queen
 
         if (finalFailureHandling is { } failure)
         {
+            _phaseRecorder.Enter(runId, RunPhase.Healing);
             await _healer.HandleAsync(failure, contract, ct).ConfigureAwait(false);
         }
 
