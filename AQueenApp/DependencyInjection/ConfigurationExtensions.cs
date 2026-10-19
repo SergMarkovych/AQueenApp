@@ -38,13 +38,32 @@ public static partial class ServicesExtensions
 
         // AB#809: the run working-dir allowlist is a safety boundary, so a relative or
         // missing root must stop the host at boot rather than silently admit or reject
-        // runs. Empty/absent leaves the guard off (WorkingDirPolicy).
+        // runs. Empty/absent leaves the guard off (WorkingDirPolicy). A wrong-shaped
+        // section (a scalar instead of an indexed list, or a misspelled key) would bind
+        // to an empty list and silently turn the guard off, so both crash startup too.
+        ValidateRunWorkspaceShape(configuration);
         services.AddOptions<RunWorkspaceOptions>()
-            .Bind(configuration.GetSection(RunWorkspaceOptions.SectionName))
+            .Bind(configuration.GetSection(RunWorkspaceOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
             .Validate(
                 options => RunWorkspaceOptions.Validate(options) is null,
                 $"{RunWorkspaceOptions.SectionName}:{nameof(RunWorkspaceOptions.AllowedWorkingRoots)}: every entry must be an absolute path to an existing directory.")
             .ValidateOnStart();
+    }
+
+    internal static void ValidateRunWorkspaceShape(IConfiguration configuration)
+    {
+        var roots = configuration
+            .GetSection(RunWorkspaceOptions.SectionName)
+            .GetSection(nameof(RunWorkspaceOptions.AllowedWorkingRoots));
+        if (string.IsNullOrEmpty(roots.Value))
+        {
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"Invalid {RunWorkspaceOptions.SectionName}:{nameof(RunWorkspaceOptions.AllowedWorkingRoots)}: got a single value '{roots.Value}', " +
+            $"but it must be a list (env vars {RunWorkspaceOptions.SectionName}__{nameof(RunWorkspaceOptions.AllowedWorkingRoots)}__0, __1, ...). " +
+            "This safety guard must fail loud rather than silently disable.");
     }
 
     internal static void ValidateApprovalActionKinds(IConfiguration configuration)

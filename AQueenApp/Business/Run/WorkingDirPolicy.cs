@@ -14,6 +14,9 @@ namespace AQueen.App.Business.Run
     {
         private const int MaxLinkHops = 40;
 
+        // Matches the platform default. A case-sensitive directory on Windows
+        // (fsutil setCaseSensitiveInfo) is still compared case-insensitively, so two
+        // names differing only in case there are treated as the same path.
         private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
@@ -24,16 +27,21 @@ namespace AQueen.App.Business.Run
 
         public IReadOnlyList<string> AllowedRoots => _roots;
 
-        public bool IsAllowed(string workingDir)
-        {
-            if (!IsEnforced)
-            {
-                return true;
-            }
+        public bool IsAllowed(string workingDir) => Evaluate(workingDir) == WorkingDirVerdict.Allowed;
 
+        // Enforced: containment is decided (lexically, then on the real path) BEFORE
+        // the existence probe, so an outside path is OutsideRoots whether it exists or
+        // not. Not enforced: any existing directory.
+        public WorkingDirVerdict Evaluate(string workingDir)
+        {
             if (string.IsNullOrWhiteSpace(workingDir))
             {
-                return false;
+                return IsEnforced ? WorkingDirVerdict.OutsideRoots : WorkingDirVerdict.NotFound;
+            }
+
+            if (!IsEnforced)
+            {
+                return Directory.Exists(workingDir) ? WorkingDirVerdict.Allowed : WorkingDirVerdict.NotFound;
             }
 
             string fullPath;
@@ -43,18 +51,18 @@ namespace AQueen.App.Business.Run
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                return false;
+                return WorkingDirVerdict.OutsideRoots;
             }
 
             if (!_roots.Any(root => IsSameOrUnder(fullPath, root)))
             {
-                return false;
+                return WorkingDirVerdict.OutsideRoots;
             }
 
             var realPath = ResolveRealPath(fullPath);
             if (realPath is null)
             {
-                return false;
+                return WorkingDirVerdict.OutsideRoots;
             }
 
             foreach (var root in _roots)
@@ -62,11 +70,11 @@ namespace AQueen.App.Business.Run
                 var realRoot = ResolveRealPath(root);
                 if (realRoot is not null && IsSameOrUnder(realPath, realRoot))
                 {
-                    return true;
+                    return Directory.Exists(realPath) ? WorkingDirVerdict.Allowed : WorkingDirVerdict.NotFound;
                 }
             }
 
-            return false;
+            return WorkingDirVerdict.OutsideRoots;
         }
 
         private static string Normalize(string path)

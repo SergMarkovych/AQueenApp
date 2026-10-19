@@ -64,9 +64,12 @@ Each run writes a tree to `runs/<runId>/`: `contract.json`, append-only
 Runs edit files in their working dir, so confine them: set
 `RunWorkspace:AllowedWorkingRoots` (e.g. env `RunWorkspace__AllowedWorkingRoots__0=D:\Git\SomeRepo`)
 and a run whose working dir is not one of those roots or inside one is refused with
-`400` / `ERRRUN004` (a symlink or junction leading outside a root counts as outside).
-Every root must be an absolute path to an existing directory or the host fails at
-startup. Unset, the guard is off and a startup warning says runs may target any existing
+`400` / `ERRRUN004`. If the working dir itself is, or sits under, a symlink or junction
+that leads outside every root, it counts as outside. Links *inside* the working dir are not
+covered yet: the agent's read/list handlers don't resolve them (tracked separately).
+The same check runs again before a resumed run is re-driven. Every root must be an
+absolute path to an existing directory, and the setting must be a list (`__0`, `__1`, ...;
+a single value or a misspelled key is rejected), or the host fails at startup. Unset, the guard is off and a startup warning says runs may target any existing
 directory. `scripts/run-local.ps1` always sets it (`-AllowedWorkingRoots`, default the
 `-DefaultWorkingDir`).
 

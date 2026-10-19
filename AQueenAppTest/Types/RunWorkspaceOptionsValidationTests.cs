@@ -92,5 +92,52 @@ namespace AQueen.Tests.Types
             // Assert
             StringAssert.Contains(thrown.Message, "AllowedWorkingRoots");
         }
+
+        // A scalar (RunWorkspace__AllowedWorkingRoots=D:\Git, or "a;b") would bind to an
+        // empty list and silently turn the guard OFF; it must crash startup instead.
+        [TestMethod]
+        [DataRow(@"C:\")]
+        [DataRow(@"C:\;D:\")]
+        public void AddConfigurations_ScalarRoots_FailsStartup(string scalar)
+        {
+            // Retrieve
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["RunWorkspace:AllowedWorkingRoots"] = scalar,
+                })
+                .Build();
+            var services = new ServiceCollection();
+
+            // Capture
+            var thrown = Assert.ThrowsExactly<InvalidOperationException>(() => services.AddConfigurations(configuration));
+
+            // Assert
+            StringAssert.Contains(thrown.Message, "RunWorkspace:AllowedWorkingRoots");
+            StringAssert.Contains(thrown.Message, "must be a list");
+        }
+
+        // A misspelled key (AllowedWorkingRoot, no s) would also leave the guard OFF.
+        [TestMethod]
+        public void AddConfigurations_MisspelledRootsKey_FailsOptionsBinding()
+        {
+            // Retrieve
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["RunWorkspace:AllowedWorkingRoot:0"] = Path.GetTempPath(),
+                })
+                .Build();
+            var services = new ServiceCollection();
+            services.AddConfigurations(configuration);
+            using var provider = services.BuildServiceProvider();
+
+            // Capture
+            var thrown = Assert.ThrowsExactly<InvalidOperationException>(
+                () => provider.GetRequiredService<IOptions<RunWorkspaceOptions>>().Value);
+
+            // Assert
+            StringAssert.Contains(thrown.Message, "AllowedWorkingRoot");
+        }
     }
 }

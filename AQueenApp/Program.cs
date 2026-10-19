@@ -44,22 +44,18 @@ namespace AQueenApp
                 {
                     logger.LogInformation("Run working-dir guard: allowed roots = {AllowedRoots}.", string.Join("; ", workingDirPolicy.AllowedRoots));
                     var inboxOptions = scope.ServiceProvider.GetRequiredService<IOptions<InboxConsumerOptions>>().Value;
-                    var defaultWorkingDir = inboxOptions.DefaultWorkingDir;
-                    if (!string.IsNullOrWhiteSpace(defaultWorkingDir) && !workingDirPolicy.IsAllowed(defaultWorkingDir))
-                    {
-                        logger.LogWarning(
-                            "{Setting} {DefaultWorkingDir} is outside the allowed roots; Telegram /goal runs that fall back to it will be rejected.",
-                            $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.DefaultWorkingDir)}", defaultWorkingDir);
-                    }
-
+                    WarnIfUnusableRunDir(
+                        workingDirPolicy, logger,
+                        $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.DefaultWorkingDir)}",
+                        inboxOptions.DefaultWorkingDir,
+                        "Telegram /goal runs that fall back to it will be rejected");
                     foreach (var (projectChannel, projectWorkingDir) in inboxOptions.ProjectChannels)
                     {
-                        if (!string.IsNullOrWhiteSpace(projectWorkingDir) && !workingDirPolicy.IsAllowed(projectWorkingDir))
-                        {
-                            logger.LogWarning(
-                                "{Setting} {ProjectWorkingDir} is outside the allowed roots; Telegram /goal runs on that channel will be rejected.",
-                                $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.ProjectChannels)}:{projectChannel}", projectWorkingDir);
-                        }
+                        WarnIfUnusableRunDir(
+                            workingDirPolicy, logger,
+                            $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.ProjectChannels)}:{projectChannel}",
+                            projectWorkingDir,
+                            "Telegram /goal runs on that channel will be rejected");
                     }
                 }
             }
@@ -82,6 +78,27 @@ namespace AQueenApp
             }
 
             host.Run();
+        }
+
+        // AB#809: a configured inbox run dir the guard would refuse is only a warning —
+        // the inbox may be disabled — but it is named so the operator can fix it.
+        private static void WarnIfUnusableRunDir(
+            IWorkingDirPolicy policy, ILogger logger, string setting, string workingDir, string consequence)
+        {
+            if (string.IsNullOrWhiteSpace(workingDir))
+            {
+                return;
+            }
+
+            var verdict = policy.Evaluate(workingDir);
+            if (verdict == WorkingDirVerdict.OutsideRoots)
+            {
+                logger.LogWarning("{Setting} {WorkingDir} is outside the allowed roots; {Consequence}.", setting, workingDir, consequence);
+            }
+            else if (verdict == WorkingDirVerdict.NotFound)
+            {
+                logger.LogWarning("{Setting} {WorkingDir} does not exist; {Consequence}.", setting, workingDir, consequence);
+            }
         }
 
         public static IHostBuilder CreateHostBuilder(string[] args) =>

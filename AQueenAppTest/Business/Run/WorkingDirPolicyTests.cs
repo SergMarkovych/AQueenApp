@@ -149,6 +149,47 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        public void Evaluate_MissingDirInsideRoot_IsNotFound()
+        {
+            // Retrieve
+            var policy = PolicyFor(_root);
+            var missing = Path.Combine(_root, "not-created");
+
+            // Capture
+            var verdict = policy.Evaluate(missing);
+
+            // Assert — inside but absent: not allowed, and reported as missing.
+            Assert.AreEqual(WorkingDirVerdict.NotFound, verdict);
+            Assert.IsFalse(policy.IsAllowed(missing));
+        }
+
+        [TestMethod]
+        public void Evaluate_MissingDirOutsideRoots_IsOutsideRoots()
+        {
+            // Retrieve
+            var policy = PolicyFor(_root);
+
+            // Capture
+            var verdict = policy.Evaluate(Path.Combine(_outside, "not-created"));
+
+            // Assert — containment is decided before existence, so no existence oracle.
+            Assert.AreEqual(WorkingDirVerdict.OutsideRoots, verdict);
+        }
+
+        [TestMethod]
+        public void Evaluate_NoRootsConfigured_MissingDir_IsNotFound()
+        {
+            // Retrieve
+            var policy = new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions()));
+
+            // Capture
+            var verdict = policy.Evaluate(Path.Combine(_outside, "not-created"));
+
+            // Assert
+            Assert.AreEqual(WorkingDirVerdict.NotFound, verdict);
+        }
+
+        [TestMethod]
         public void IsAllowed_NoRootsConfigured_AllowsAnyDirectory()
         {
             // Retrieve

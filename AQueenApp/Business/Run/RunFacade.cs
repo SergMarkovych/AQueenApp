@@ -36,18 +36,20 @@ namespace AQueen.App.Business.Run
                 return Result<RunAcceptedMessage>.Fail("ERRRUN001", "goal and workingDir are required.");
             }
 
-            if (!Directory.Exists(request.WorkingDir))
-            {
-                return Result<RunAcceptedMessage>.Fail(
-                    "ERRRUN002", $"workingDir does not exist: {request.WorkingDir}");
-            }
-
-            if (!workingDirPolicy.IsAllowed(request.WorkingDir))
+            // AB#809: the allowed-roots verdict comes first, so an outside path is refused
+            // as outside whether or not it exists (no existence probe for it).
+            var verdict = workingDirPolicy.Evaluate(request.WorkingDir);
+            if (verdict == WorkingDirVerdict.OutsideRoots)
             {
                 logger.LogWarning("Run start rejected: workingDir {WorkingDir} is outside the allowed roots.", request.WorkingDir);
                 return Result<RunAcceptedMessage>.Fail(
-                    RunErrorCodes.WorkingDirNotAllowed,
-                    $"workingDir is outside the allowed roots: {request.WorkingDir} (allowed: {string.Join("; ", workingDirPolicy.AllowedRoots)})");
+                    RunErrorCodes.WorkingDirNotAllowed, workingDirPolicy.OutsideRootsMessage(request.WorkingDir));
+            }
+
+            if (verdict == WorkingDirVerdict.NotFound)
+            {
+                return Result<RunAcceptedMessage>.Fail(
+                    "ERRRUN002", $"workingDir does not exist: {request.WorkingDir}");
             }
 
             // AB#808: the enum converter also binds integers, so an out-of-range number

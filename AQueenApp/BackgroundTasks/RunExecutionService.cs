@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
@@ -20,6 +21,7 @@ namespace AQueen.App.BackgroundTasks
         IRunIndex runIndex,
         IRunCancellationRegistry cancellation,
         IRunModeDispatcher dispatcher,
+        IWorkingDirPolicy workingDirPolicy,
         ILogger<RunExecutionService> logger) : BackgroundService
     {
         // AB#577: in-process re-drive guard. The resumption scan and a normal
@@ -79,6 +81,23 @@ namespace AQueen.App.BackgroundTasks
                 + "the failure is recorded against the run and the loop continues.")]
         internal virtual async Task DriveRunAsync(string runId, RunRecord record, CancellationToken stoppingToken)
         {
+            // AB#809: re-check the allowed roots before every drive. A run resumed after a
+            // restart (RunResumptionService) never passes RunFacade again, and the roots
+            // may have changed since it was registered. Refused before MarkRunning and
+            // before a cancellation token is registered. Failed is persisted BEFORE
+            // Unregister (the AB#810 order), so a cancel-while-queued tombstone is dropped
+            // and a late Cancel sees the terminal status. A missing dir is left to the
+            // dispatch, as before.
+            if (workingDirPolicy.Evaluate(record.WorkingDir) == WorkingDirVerdict.OutsideRoots)
+            {
+                var reason = workingDirPolicy.OutsideRootsMessage(record.WorkingDir);
+                logger.LogWarning("Run {RunId} not driven: {Reason}", runId, reason);
+                runIndex.Fail(runId, reason);
+                cancellation.Unregister(runId);
+                await NotifyOwnerOfFailureAsync(runId, reason, stoppingToken).ConfigureAwait(false);
+                return;
+            }
+
             runIndex.MarkRunning(runId);
 
             // AB#502: register a per-run token linked to the host token so /control

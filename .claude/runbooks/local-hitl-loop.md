@@ -71,7 +71,7 @@ Sections 2-3 in one step. Prereqs: Comms' `appsettings.Development.json` filled 
 ./scripts/run-local.ps1 -DefaultWorkingDir D:/Git/SomeRepo -Provider ollama   # qwen2.5-coder:14b
 ```
 
-Runs may only work inside `-AllowedWorkingRoots` (`RunWorkspace:AllowedWorkingRoots`, AB#809; default: just `-DefaultWorkingDir`). A `/goal`, UI or API run whose working dir is outside every root is refused (`ERRRUN004`, HTTP 400); a symlink/junction under a root that points outside it counts as outside. To allow more repos: `./scripts/run-local.ps1 -DefaultWorkingDir D:/Git/SomeRepo -AllowedWorkingRoots D:/Git/SomeRepo, D:/Git/OtherRepo`.
+Runs may only work inside `-AllowedWorkingRoots` (`RunWorkspace:AllowedWorkingRoots`, AB#809; default: just `-DefaultWorkingDir`). A `/goal`, UI or API run whose working dir is outside every root is refused (`ERRRUN004`, HTTP 400); a working dir that is (or sits under) a symlink/junction leading outside every root counts as outside (links inside the working dir are not covered yet, tracked separately); resumed runs are re-checked before they are re-driven. To allow more repos: `./scripts/run-local.ps1 -DefaultWorkingDir D:/Git/SomeRepo -AllowedWorkingRoots D:/Git/SomeRepo, D:/Git/OtherRepo`.
 
 It starts Comms via its own `run-local.ps1` on 5113 (or reuses a healthy one; logs go to `%TEMP%/aqueen-run-local/`), builds and starts AQueen on `http://localhost:5000` with the inbox consumer on (`-ChannelId`, default `approvals`), waits for both `/health`, and prints the commands. The Comms admin key is read from Comms' `appsettings.Development.json` (`Comms:ApiKey`) and is never printed. Ctrl+C stops AQueen and the Comms it started.
 

@@ -92,6 +92,7 @@ namespace AQueen.Tests.BackgroundTasks
                 index,
                 new RunCancellationRegistry(index),
                 dispatcher,
+                AQueen.Tests.Business.Run.StubWorkingDirPolicy.Unconfigured,
                 NullLogger<RunExecutionService>.Instance);
         }
 
