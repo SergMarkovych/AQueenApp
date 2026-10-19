@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using AQueen.App.Data.Runs;
 using AQueen.Messages;
 
@@ -116,7 +117,18 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
+        // An unreadable index counts as live: keeping a tombstone preserves the owner's
+        // cancel (the pre-AB#810 behaviour) and Cancel never throws on a store fault.
         private bool IsLive(string runId)
-            => runIndex.Get(runId)?.Status is RunStatus.Pending or RunStatus.Running;
+        {
+            try
+            {
+                return runIndex.Get(runId)?.Status is RunStatus.Pending or RunStatus.Running;
+            }
+            catch (DbException)
+            {
+                return true;
+            }
+        }
     }
 }

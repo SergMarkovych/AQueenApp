@@ -5,6 +5,7 @@ using AQueen.App.Data.Runs;
 using AQueen.Messages;
 using AQueen.Types;
 using AQueen.Types.Contracts;
+using Microsoft.Data.Sqlite;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.BackgroundTasks
@@ -326,6 +327,21 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsTrue(tombstonedAtReRead, "The tombstone must already be in place when the status is re-read.");
         }
 
+        [TestMethod]
+        public void Cancel_IndexReadFails_DoesNotThrow_AndKeepsTheCancel()
+        {
+            // Retrieve — the store faults on every read (e.g. SQLite busy).
+            var index = new SequencedStatusIndex(RunStatus.Pending) { ThrowOnRead = true };
+            var registry = new RunCancellationRegistry(index);
+
+            // Capture
+            registry.Cancel("run-unreadable");
+            var token = registry.Register("run-unreadable", CancellationToken.None);
+
+            // Assert — a store fault must not surface from Cancel, and the owner's cancel survives.
+            Assert.IsTrue(token.IsCancellationRequested, "An unreadable index must keep the tombstone, not drop the cancel.");
+        }
+
         private string QueuedRunId() => _index.Register("goal", Path.GetTempPath()).RunId;
 
         // IRunIndex whose Get reports the given statuses in order (the last one repeats),
@@ -337,10 +353,17 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Action<int> OnRead { get; set; }
 
+            public bool ThrowOnRead { get; set; }
+
             public RunRecord Get(string runId)
             {
                 var read = ++_reads;
                 OnRead?.Invoke(read);
+                if (ThrowOnRead)
+                {
+                    throw new SqliteException("database is locked", 5);
+                }
+
                 return new RunRecord
                 {
                     RunId = runId,
