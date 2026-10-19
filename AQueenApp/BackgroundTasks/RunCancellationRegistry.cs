@@ -119,11 +119,14 @@ namespace AQueen.App.BackgroundTasks
 
         // An unreadable index counts as live: keeping a tombstone preserves the owner's
         // cancel (the pre-AB#810 behaviour) and Cancel never throws on a store fault.
+        // A Stopped/"Interrupted" run is live too: RunResumptionService re-queues it.
         private bool IsLive(string runId)
         {
             try
             {
-                return runIndex.Get(runId)?.Status is RunStatus.Pending or RunStatus.Running;
+                var record = runIndex.Get(runId);
+                return record?.Status is RunStatus.Pending or RunStatus.Running
+                    || (record?.Status == RunStatus.Stopped && record.Error == RunInterruption.InterruptedReason);
             }
             catch (DbException)
             {

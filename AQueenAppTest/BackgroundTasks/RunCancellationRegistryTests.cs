@@ -258,6 +258,23 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public void Cancel_InterruptedRunQueuedForResume_RegisterReturnsAlreadyCancelledToken()
+        {
+            // Retrieve — a run interrupted by host shutdown, re-queued by the resumption scan.
+            var registry = new RunCancellationRegistry(_index);
+            var runId = QueuedRunId();
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+
+            // Capture — the owner stops it before the resumed drive registers.
+            registry.Cancel(runId);
+            var token = registry.Register(runId, CancellationToken.None);
+
+            // Assert
+            Assert.IsTrue(token.IsCancellationRequested,
+                "A stop for an interrupted run awaiting resume must reach its resumed drive.");
+        }
+
+        [TestMethod]
         public void Cancel_UnknownRun_LeavesNoTombstone()
         {
             // Retrieve — no index record under this id.
