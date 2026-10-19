@@ -1,10 +1,14 @@
 using System.Net;
 using System.Text.Json;
+using AQueen.App.Business.SystemModel;
+using AQueen.App.DependencyInjection;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.Tests.Mocks;
 using AQueen.Types.Configurations;
 using AQueen.Types.Gateway;
 using AQueen.Types.Serialization;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -123,6 +127,89 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual("api.anthropic.com", failed.Host);
         }
 
+        // A malformed BaseUrl (e.g. no scheme) throws UriFormatException from the DI
+        // configure delegate inside CreateClient; the attempt must still be audited.
+        [TestMethod]
+        public async Task Ollama_ClientCannotBeCreated_AuditsOneFailedRowWithNullHost()
+        {
+            // Arrange
+            var auditor = new CollectingAuditor();
+            var sut = new OllamaModelGateway(
+                new ThrowingHttpClientFactory(),
+                new OllamaSettings { BaseUrl = "192.168.1.5:11434", Model = "qwen3:8b" },
+                auditor,
+                new NullModelBodyCapturer(),
+                TimeProvider.System,
+                new Random(Seed: 42));
+
+            // Act
+            await Assert.ThrowsExactlyAsync<UriFormatException>(
+                () => sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            var row = auditor.Rows.Single();
+            Assert.AreEqual("failed", row.Outcome);
+            Assert.AreEqual(nameof(UriFormatException), row.ErrorClass);
+            Assert.AreEqual("ollama", row.Provider);
+            Assert.IsNull(row.Host);
+        }
+
+        [TestMethod]
+        public async Task LlamaCpp_ClientCannotBeCreated_AuditsOneFailedRowWithNullHost()
+        {
+            // Arrange
+            var auditor = new CollectingAuditor();
+            var sut = new LlamaCppModelGateway(
+                new ThrowingHttpClientFactory(),
+                new LlamaCppSettings { BaseUrl = "192.168.1.5:8080", ModelLabel = "llamacpp" },
+                auditor,
+                new NullModelBodyCapturer(),
+                TimeProvider.System,
+                new Random(Seed: 42));
+
+            // Act
+            await Assert.ThrowsExactlyAsync<UriFormatException>(
+                () => sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            var row = auditor.Rows.Single();
+            Assert.AreEqual("failed", row.Outcome);
+            Assert.AreEqual(nameof(UriFormatException), row.ErrorClass);
+            Assert.AreEqual("llamacpp", row.Provider);
+            Assert.IsNull(row.Host);
+        }
+
+        // The single-provider DI selection and GET /api/system/model must agree on a
+        // padded ModelGateway:Provider value — the endpoint must not report a provider
+        // the container did not build.
+        [TestMethod]
+        [DataRow(" ollama ", typeof(OllamaModelGateway))]
+        [DataRow(" llamacpp", typeof(LlamaCppModelGateway))]
+        [DataRow("claude-cli ", typeof(ClaudeCliModelGateway))]
+        [DataRow(" anthropic ", typeof(AnthropicModelGateway))]
+        public void PaddedProviderName_DiAndSystemModelPickTheSameProvider(string configured, Type expectedGateway)
+        {
+            // Arrange
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string> { ["ModelGateway:Provider"] = configured })
+                .Build();
+            var services = new ServiceCollection();
+            services.AddSingleton<IConfiguration>(configuration);
+            services.AddLogging();
+            services.AddConfigurations(configuration);
+            services.AddApplicationServices();
+            services.AddAgentEngine(configuration);
+            using var provider = services.BuildServiceProvider();
+
+            // Act
+            var gateway = provider.GetRequiredService<IModelGateway>();
+            var reported = ActivatorUtilities.CreateInstance<SystemFacade>(provider).GetModel().Value.Provider;
+
+            // Assert
+            Assert.AreEqual(expectedGateway, gateway.GetType());
+            Assert.AreEqual(configured.Trim(), reported);
+        }
+
         [TestMethod]
         public void PreAB822Row_DeserializesWithNullProviderAndHost()
         {
@@ -195,6 +282,12 @@ namespace AQueen.Tests.Engine
         {
             public HttpClient CreateClient(string name)
                 => new(new StubHandler(status, body), disposeHandler: true) { BaseAddress = new Uri(baseAddress) };
+        }
+
+        private sealed class ThrowingHttpClientFactory : IHttpClientFactory
+        {
+            public HttpClient CreateClient(string name)
+                => throw new UriFormatException("Invalid URI: The format of the URI could not be determined.");
         }
 
         private sealed class StubHandler(HttpStatusCode status, string body) : HttpMessageHandler

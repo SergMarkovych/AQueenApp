@@ -81,11 +81,12 @@ public sealed class OllamaModelGateway : IModelGateway
         {
             var attemptStart = _clock.GetUtcNow();
             var callId = Ulid.New();
-            using var client = _httpFactory.CreateClient(HttpClientName);
-            var host = ModelProviders.HostOf(client.BaseAddress);
+            string? host = null;
 
             try
             {
+                using var client = _httpFactory.CreateClient(HttpClientName);
+                host = ModelProviders.HostOf(client.BaseAddress);
                 var ollamaRequest = BuildOllamaRequest(request);
                 var requestJson = JsonSerializer.Serialize(ollamaRequest, OllamaJson);
                 using var requestContent = new StringContent(requestJson, Encoding.UTF8, "application/json");
