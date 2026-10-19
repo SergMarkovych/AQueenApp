@@ -1,6 +1,5 @@
 using AQueen.App.DependencyInjection;
 using AQueen.App.Middleware;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace AQueenApp
@@ -26,11 +25,13 @@ namespace AQueenApp
 
             services.AddApplicationInsightsTelemetry();
 
+            // AB#808: no global enum converter. Every API enum carries a type-level
+            // [JsonConverter] that is its one wire format (the same one AQueenJson and
+            // the typed Helper use); a global converter here would override it.
             services.AddControllers()
                 .AddJsonOptions(options =>
                 {
                     options.JsonSerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
-                    options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
                     options.JsonSerializerOptions.ReferenceHandler = ReferenceHandler.IgnoreCycles;
                 });
 

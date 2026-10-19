@@ -9,5 +9,7 @@ namespace AQueen.App.Business.Run
         public const string Conflict = "ERRRUN409";
 
         public const string AnswerRequired = "ERRRUN003";
+
+        public const string UnknownRunMode = "ERRRUN005";
     }
 }

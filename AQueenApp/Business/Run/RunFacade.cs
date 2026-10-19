@@ -41,6 +41,13 @@ namespace AQueen.App.Business.Run
                     "ERRRUN002", $"workingDir does not exist: {request.WorkingDir}");
             }
 
+            // AB#808: the enum converter also binds integers, so an out-of-range number
+            // would register a run that only fails later at dispatch. Reject it up front.
+            if (request.RunMode is { } runMode && !Enum.IsDefined(runMode))
+            {
+                return Result<RunAcceptedMessage>.Fail(RunErrorCodes.UnknownRunMode, $"runMode is not a known mode: {runMode}");
+            }
+
             DomainContext domain = null;
             if (!string.IsNullOrWhiteSpace(request.DomainId))
             {
