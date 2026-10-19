@@ -300,6 +300,12 @@ namespace AQueen.Tests.Engine
             public bool TryResolve(string runId, string answer) => false;
 
             public bool TryResolveSingle(string answer) => false;
+
+            public bool TryGetPendingQuestion(string runId, out string question)
+            {
+                question = null;
+                return false;
+            }
         }
 
         // Throws on await (timeout/cancel) to drive the safe-pause path.
@@ -311,6 +317,12 @@ namespace AQueen.Tests.Engine
             public bool TryResolve(string runId, string answer) => false;
 
             public bool TryResolveSingle(string answer) => false;
+
+            public bool TryGetPendingQuestion(string runId, out string question)
+            {
+                question = null;
+                return false;
+            }
         }
     }
 }

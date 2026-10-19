@@ -70,6 +70,24 @@ namespace AQueen.Tests.BackgroundTasks
                 "Sequential presentations must each drive once (claim released in finally).");
         }
 
+        [TestMethod]
+        public async Task RunStoppedWhileQueued_IsNotDriven()
+        {
+            // Arrange — cancelled via the API while still Pending (AB#805).
+            using var gate = new ManualResetEventSlim(true);
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var record = index.Register("g", "w");
+            index.MarkStopped(record.RunId, "Cancelled before start");
+            var service = BuildGated(index, gate);
+
+            // Act
+            await service.ExecuteRunAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, service.DriveCount, "A run already Stopped when dequeued must not be driven.");
+            Assert.AreEqual(RunStatus.Stopped, index.Get(record.RunId).Status);
+        }
+
         private static GatedExecutionService BuildGated(IRunIndex index, ManualResetEventSlim gate)
         {
             var provider = new ServiceCollection().BuildServiceProvider();

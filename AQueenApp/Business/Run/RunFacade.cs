@@ -17,6 +17,8 @@ namespace AQueen.App.Business.Run
         IRunIndex runIndex,
         RunQueue runQueue,
         RunStore runStore,
+        IRunCancellationRegistry cancellation,
+        IRunInputAwaiter inputAwaiter,
         ILogger<RunFacade> logger) : IRunFacade
     {
         // Default payload for a domain selected without an explicit payload —
@@ -63,20 +65,10 @@ namespace AQueen.App.Business.Run
             var record = runIndex.Get(runId);
             if (record is null)
             {
-                return Task.FromResult(Result<RunMessage>.Fail("ERRRUN404", $"run not found: {runId}"));
+                return Task.FromResult(Result<RunMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
             }
 
-            return Task.FromResult(Result<RunMessage>.Ok(new RunMessage
-            {
-                RunId = record.RunId,
-                Status = record.Status,
-                Goal = record.Goal,
-                WorkingDir = record.WorkingDir,
-                Mode = record.Mode,
-                CreatedAt = record.CreatedAt,
-                Outcome = record.Outcome,
-                Error = record.Error,
-            }));
+            return Task.FromResult(Result<RunMessage>.Ok(ToMessage(record)));
         }
 
         public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync()
@@ -85,20 +77,69 @@ namespace AQueen.App.Business.Run
             var messages = new List<RunMessage>(records.Count);
             foreach (var record in records)
             {
-                messages.Add(new RunMessage
-                {
-                    RunId = record.RunId,
-                    Status = record.Status,
-                    Goal = record.Goal,
-                    WorkingDir = record.WorkingDir,
-                    Mode = record.Mode,
-                    CreatedAt = record.CreatedAt,
-                    Outcome = record.Outcome,
-                    Error = record.Error,
-                });
+                messages.Add(ToMessage(record));
             }
 
             return Task.FromResult(Result<IReadOnlyList<RunMessage>>.Ok(messages));
+        }
+
+        public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
+        {
+            var record = runIndex.Get(runId);
+            if (record is null)
+            {
+                return Task.FromResult(Result<RunAcceptedMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
+            }
+
+            if (record.Status is not (RunStatus.Pending or RunStatus.Running))
+            {
+                return Task.FromResult(Result<RunAcceptedMessage>.Fail(
+                    RunErrorCodes.Conflict, $"run {runId} is {record.Status} and cannot be cancelled."));
+            }
+
+            // Same seam as the owner's /control stop: the executor observes the
+            // cancelled per-run token and records the run as Stopped. Accepted, not
+            // completed — the caller polls GET /api/runs/{runId} for the final status.
+            cancellation.Cancel(runId);
+
+            // A Pending run has no registered token yet (the executor registers one only
+            // when it starts the drive), so the Cancel above is a no-op for it. Record it
+            // Stopped now; the executor skips a dequeued run that is already terminal.
+            if (record.Status == RunStatus.Pending)
+            {
+                runIndex.MarkStopped(runId, "Cancelled before start");
+            }
+            logger.LogInformation("Run {RunId} cancellation requested via the HTTP API.", runId);
+
+            return Task.FromResult(Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
+            {
+                RunId = record.RunId,
+                Status = runIndex.Get(runId)?.Status ?? record.Status,
+            }));
+        }
+
+        public Task<Result> AnswerAsync(string runId, string answer)
+        {
+            if (runIndex.Get(runId) is null)
+            {
+                return Task.FromResult(Result.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
+            }
+
+            if (string.IsNullOrWhiteSpace(answer))
+            {
+                return Task.FromResult(Result.Fail(RunErrorCodes.AnswerRequired, "answer is required."));
+            }
+
+            // TryResolve is false when nothing is parked for the run, or the question
+            // was already answered / timed out / cancelled — all the same conflict.
+            if (!inputAwaiter.TryResolve(runId, answer))
+            {
+                return Task.FromResult(Result.Fail(
+                    RunErrorCodes.Conflict, $"run {runId} has no pending question to answer."));
+            }
+
+            logger.LogInformation("Run {RunId} resumed with an answer via the HTTP API.", runId);
+            return Task.FromResult(Result.Ok());
         }
 
         public async Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
@@ -107,7 +148,7 @@ namespace AQueen.App.Business.Run
             if (record is null)
             {
                 return Result<IReadOnlyList<ExecutionLedgerEntry>>.Fail(
-                    "ERRRUN404", $"run not found: {runId}");
+                    RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
             var ledgerPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "ledger.jsonl");
@@ -149,6 +190,23 @@ namespace AQueen.App.Business.Run
             }
 
             return Result<IReadOnlyList<ExecutionLedgerEntry>>.Ok(entries);
+        }
+
+        private RunMessage ToMessage(RunRecord record)
+        {
+            inputAwaiter.TryGetPendingQuestion(record.RunId, out var pendingQuestion);
+            return new RunMessage
+            {
+                RunId = record.RunId,
+                Status = record.Status,
+                Goal = record.Goal,
+                WorkingDir = record.WorkingDir,
+                Mode = record.Mode,
+                CreatedAt = record.CreatedAt,
+                Outcome = record.Outcome,
+                Error = record.Error,
+                PendingQuestion = pendingQuestion,
+            };
         }
 
         private static bool IsLastContentLine(string[] lines, int index)

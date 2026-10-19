@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Data.Runs;
+using AQueen.Messages;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -49,6 +50,15 @@ namespace AQueen.App.BackgroundTasks
             if (record is null)
             {
                 logger.LogWarning("Dequeued run {RunId} has no index record; skipping.", runId);
+                return;
+            }
+
+            // AB#805: a run cancelled while still queued is already Stopped in the index.
+            // Pending (normal dequeue) and Running (resumption re-drive) are the only
+            // statuses that may be driven.
+            if (record.Status is not (RunStatus.Pending or RunStatus.Running))
+            {
+                logger.LogInformation("Dequeued run {RunId} is already {Status}; skipping.", runId, record.Status);
                 return;
             }
 

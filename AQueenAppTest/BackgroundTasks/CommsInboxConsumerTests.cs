@@ -765,6 +765,12 @@ namespace AQueen.Tests.BackgroundTasks
                 SingleResolved.Add(answer);
                 return true;
             }
+
+            public bool TryGetPendingQuestion(string runId, out string question)
+            {
+                question = null;
+                return false;
+            }
         }
 
         // Records every Register so the goal-start -> completion-notice wiring is
@@ -809,6 +815,12 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
                 => Task.FromResult(Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>.Ok([]));
+
+            public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
+                => throw new NotSupportedException("The consumer cancels via IRunCancellationRegistry, not the facade.");
+
+            public Task<Result> AnswerAsync(string runId, string answer)
+                => throw new NotSupportedException("The consumer answers via IRunInputAwaiter, not the facade.");
         }
     }
 }

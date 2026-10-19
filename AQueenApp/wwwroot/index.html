@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AQueen</title>
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <h1>AQueen</h1>
+    <span class="muted">No auth — keep this host bound to localhost.</span>
+  </header>
+
+  <main id="app-shell" class="layout">
+    <section class="panel" aria-labelledby="start-title">
+      <h2 id="start-title">Start a run</h2>
+      <form id="start-form" novalidate>
+        <label for="goal">Goal</label>
+        <textarea id="goal" name="goal" rows="4" maxlength="2000" required
+                  placeholder="Make the failing tests pass"></textarea>
+
+        <label for="working-dir">Working directory</label>
+        <input id="working-dir" name="workingDir" maxlength="1000" required
+               list="recent-dirs" autocomplete="off" spellcheck="false"
+               placeholder="D:\Git\my-project">
+        <datalist id="recent-dirs"></datalist>
+
+        <div class="row">
+          <div>
+            <label for="run-mode">Run mode</label>
+            <select id="run-mode" name="runMode">
+              <option value="governed" selected>Governed</option>
+              <option value="aPrime">A-prime (ungoverned baseline)</option>
+            </select>
+          </div>
+          <div>
+            <label for="channel-id">Comms channel id <span class="muted">(optional)</span></label>
+            <input id="channel-id" name="channelId" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <p class="hint muted">The channel id is recorded on the run (used when a run is resumed).
+          Completion notices currently go out only for runs started from Telegram.</p>
+
+        <button type="submit" id="start-button">Start run</button>
+        <p id="start-error" class="error" role="alert" hidden></p>
+      </form>
+
+      <h2>Runs</h2>
+      <p id="list-error" class="error" role="alert" hidden></p>
+      <ul id="run-list" class="run-list" aria-live="polite"></ul>
+    </section>
+
+    <section id="detail" class="panel" aria-labelledby="detail-title" hidden>
+      <div class="detail-head">
+        <h2 id="detail-title">Run</h2>
+        <button type="button" id="cancel-button" class="danger" hidden>Cancel run</button>
+      </div>
+      <p id="detail-error" class="error" role="alert" hidden></p>
+      <dl id="detail-summary" class="summary"></dl>
+
+      <div id="question-panel" class="question" hidden>
+        <h3>Awaiting your input</h3>
+        <p id="question-text" class="pre"></p>
+        <form id="answer-form">
+          <label for="answer">Answer</label>
+          <textarea id="answer" rows="3" required></textarea>
+          <button type="submit" id="answer-button">Send answer</button>
+          <p id="answer-error" class="error" role="alert" hidden></p>
+        </form>
+      </div>
+
+      <h3>Steps</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>#</th><th>Action</th><th>Path</th><th>Action status</th><th>Verification</th></tr>
+          </thead>
+          <tbody id="steps"></tbody>
+        </table>
+      </div>
+      <p id="no-steps" class="muted">No steps recorded yet.</p>
+    </section>
+  </main>
+</body>
+</html>

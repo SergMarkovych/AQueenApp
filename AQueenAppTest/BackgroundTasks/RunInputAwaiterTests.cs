@@ -287,6 +287,99 @@ namespace AQueen.Tests.BackgroundTasks
                 => throw new NotSupportedException();
         }
 
+        [TestMethod]
+        public async Task TryGetPendingQuestion_WhileParked_ReturnsTheQuestion()
+        {
+            // Retrieve — AB#805: the web UI reads what a parked run is waiting on.
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+
+            // Capture
+            var awaiting = awaiter.AwaitAnswerAsync("run-q", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            await WaitUntilAsync(() => comms.Notifications.Count == 1).ConfigureAwait(false);
+            var found = awaiter.TryGetPendingQuestion("run-q", out var question);
+            awaiter.TryResolve("run-q", "staging");
+            await awaiting.ConfigureAwait(false);
+
+            // Assert — the exact question text is exposed while the run is parked.
+            Assert.IsTrue(found, "A parked run must report its pending question.");
+            Assert.AreEqual("Which env?", question);
+        }
+
+        [TestMethod]
+        public async Task TryGetPendingQuestion_AfterResolve_IsCleared()
+        {
+            // Retrieve
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+
+            // Capture — read immediately after TryResolve (before the awaiter's finally
+            // has necessarily released the slot) and again once the await completed.
+            var awaiting = awaiter.AwaitAnswerAsync("run-r", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            await WaitUntilAsync(() => comms.Notifications.Count == 1).ConfigureAwait(false);
+            awaiter.TryResolve("run-r", "staging");
+            var foundRightAfterResolve = awaiter.TryGetPendingQuestion("run-r", out var questionRightAfterResolve);
+            await awaiting.ConfigureAwait(false);
+            var foundAfterAwait = awaiter.TryGetPendingQuestion("run-r", out var questionAfterAwait);
+
+            // Assert — an answered question is never reported as still pending.
+            Assert.IsFalse(foundRightAfterResolve, "An answered question must not stay pending.");
+            Assert.IsNull(questionRightAfterResolve);
+            Assert.IsFalse(foundAfterAwait, "The slot must be released once the await completes.");
+            Assert.IsNull(questionAfterAwait);
+        }
+
+        [TestMethod]
+        public async Task TryGetPendingQuestion_AfterTimeout_IsCleared()
+        {
+            // Retrieve
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<TimeoutException>(
+                () => awaiter.AwaitAnswerAsync("run-t", "Anything?", TimeSpan.FromMilliseconds(50), CancellationToken.None))
+                .ConfigureAwait(false);
+            var found = awaiter.TryGetPendingQuestion("run-t", out var question);
+
+            // Assert — a timed-out question is gone, never left dangling for the UI.
+            Assert.IsFalse(found, "A timed-out question must be cleared.");
+            Assert.IsNull(question);
+        }
+
+        [TestMethod]
+        public async Task TryGetPendingQuestion_AfterCancellation_IsCleared()
+        {
+            // Retrieve
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+            using var cts = new CancellationTokenSource();
+
+            // Capture
+            var awaiting = awaiter.AwaitAnswerAsync("run-c", "Anything?", TimeSpan.FromMinutes(5), cts.Token);
+            await WaitUntilAsync(() => comms.Notifications.Count == 1).ConfigureAwait(false);
+            await cts.CancelAsync().ConfigureAwait(false);
+#pragma warning disable VSTHRD003 // deliberately awaiting the AwaitAnswerAsync started above
+            await Assert.ThrowsAsync<OperationCanceledException>(() => awaiting).ConfigureAwait(false);
+#pragma warning restore VSTHRD003
+            var found = awaiter.TryGetPendingQuestion("run-c", out var question);
+
+            // Assert
+            Assert.IsFalse(found, "A cancelled await must clear its question.");
+            Assert.IsNull(question);
+        }
+
+        [TestMethod]
+        public void TryGetPendingQuestion_UnknownRunId_ReturnsFalse()
+        {
+            // Retrieve
+            var awaiter = Build(new FakeCommsClient());
+
+            // Capture + Assert
+            Assert.IsFalse(awaiter.TryGetPendingQuestion("never-awaited", out var question));
+            Assert.IsNull(question);
+        }
+
         // Real ServiceScopeFactory so the awaiter's per-send scope-resolve of the
         // scoped ICommsClient is exercised, not bypassed.
         private static IRunInputAwaiter Build(ICommsClient comms, IRunTopicMap topicMap = null, IRunChannelMap channelMap = null)
