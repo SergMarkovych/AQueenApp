@@ -43,6 +43,8 @@ namespace AQueen.App.BackgroundTasks
             _ownerRuns[aqueenRunId] = goal ?? string.Empty;
         }
 
+        public IReadOnlyCollection<string> GetRegisteredRunIds() => [.. _ownerRuns.Keys];
+
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A completion notify that fails to reach the owner must not "
                 + "crash the run executor's drain loop; the failure is logged.")]

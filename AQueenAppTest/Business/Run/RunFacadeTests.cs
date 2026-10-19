@@ -22,6 +22,8 @@ namespace AQueen.Tests.Business.Run
         private string _runsRoot;
         private RunQueue _queue;
         private InMemoryRunIndex _index;
+        private RunCancellationRegistry _cancellation;
+        private StubRunInputAwaiter _inputAwaiter;
         private RunFacade _facade;
 
         [TestInitialize]
@@ -33,7 +35,10 @@ namespace AQueen.Tests.Business.Run
 
             _queue = new RunQueue();
             _index = new InMemoryRunIndex(TimeProvider.System);
-            _facade = new RunFacade(_index, _queue, new RunStore(_runsRoot), NullLogger<RunFacade>.Instance);
+            _cancellation = new RunCancellationRegistry();
+            _inputAwaiter = new StubRunInputAwaiter();
+            _facade = new RunFacade(
+                _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]
@@ -164,6 +169,172 @@ namespace AQueen.Tests.Business.Run
             // Act + Assert
             await Assert.ThrowsExactlyAsync<JsonException>(
                 async () => await _facade.GetLedgerAsync(runId).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+
+        [TestMethod]
+        public async Task CancelAsync_UnknownRunId_FailsNotFound()
+        {
+            // Arrange
+            const string unknownRunId = "01HV0M5W2K7Z3PXY7ZB9C0NTR1";
+
+            // Act
+            var result = await _facade.CancelAsync(unknownRunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotFound, result.Error.Code);
+        }
+
+        [TestMethod]
+        [DataRow(RunStatus.Succeeded)]
+        [DataRow(RunStatus.Failed)]
+        [DataRow(RunStatus.Stopped)]
+        public async Task CancelAsync_TerminalRun_FailsConflict_AndCancelsNothing(RunStatus terminal)
+        {
+            // Arrange — a terminal run whose (stale) registry entry would show a cancel.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _index.Get(runId).Status = terminal;
+            var token = _cancellation.Register(runId, CancellationToken.None);
+
+            // Act
+            var result = await _facade.CancelAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.Conflict, result.Error.Code);
+            Assert.IsFalse(token.IsCancellationRequested, "A terminal run must not be cancelled.");
+        }
+
+        [TestMethod]
+        public async Task CancelAsync_RunningRun_CancelsItsRegisteredToken()
+        {
+            // Arrange — the executor has marked the run Running and registered its token.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+            var token = _cancellation.Register(runId, CancellationToken.None);
+
+            // Act
+            var result = await _facade.CancelAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(runId, result.Value.RunId);
+            Assert.AreEqual(RunStatus.Running, result.Value.Status);
+            Assert.IsTrue(token.IsCancellationRequested, "The run's per-run token must be cancelled.");
+        }
+
+        [TestMethod]
+        public async Task CancelAsync_PendingRun_IsAccepted()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.CancelAsync(runId).ConfigureAwait(false);
+
+            // Assert — accepted as "cancel requested": the executor, not the facade,
+            // records the Stopped outcome when it dequeues the run.
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(RunStatus.Pending, result.Value.Status, "the response reports the run's current status");
+            Assert.AreEqual(RunStatus.Pending, _index.Get(runId).Status, "the facade must not mark the run Stopped itself");
+            Assert.IsTrue(_cancellation.Register(runId, CancellationToken.None).IsCancellationRequested,
+                "the cancel must be tombstoned so the executor's later Register sees it");
+        }
+
+        [TestMethod]
+        public async Task AnswerAsync_UnknownRunId_FailsNotFound()
+        {
+            // Arrange
+            const string unknownRunId = "01HV0M5W2K7Z3PXY7ZB9C0NTR1";
+
+            // Act
+            var result = await _facade.AnswerAsync(unknownRunId, "staging").ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotFound, result.Error.Code);
+        }
+
+        [TestMethod]
+        [DataRow(null)]
+        [DataRow("")]
+        [DataRow("   ")]
+        public async Task AnswerAsync_BlankAnswer_FailsAnswerRequired_AndResolvesNothing(string answer)
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _inputAwaiter.Park(runId, "Which environment?");
+
+            // Act
+            var result = await _facade.AnswerAsync(runId, answer).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.AnswerRequired, result.Error.Code);
+            Assert.AreEqual(0, _inputAwaiter.Resolved.Count, "A blank answer must never resume the run.");
+        }
+
+        [TestMethod]
+        public async Task AnswerAsync_NoPendingQuestion_FailsConflict()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.AnswerAsync(runId, "staging").ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.Conflict, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task AnswerAsync_PendingQuestion_ResolvesTheRunWithTheAnswer()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _inputAwaiter.Park(runId, "Which environment?");
+
+            // Act
+            var result = await _facade.AnswerAsync(runId, "staging").ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(1, _inputAwaiter.Resolved.Count);
+            Assert.AreEqual((runId, "staging"), _inputAwaiter.Resolved[0]);
+        }
+
+        [TestMethod]
+        public async Task GetRunAsync_ParkedRun_SurfacesThePendingQuestion()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+            _inputAwaiter.Park(runId, "Which environment?");
+
+            // Act
+            var result = await _facade.GetRunAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual("Which environment?", result.Value.PendingQuestion);
+        }
+
+        [TestMethod]
+        public async Task GetRunsAsync_SurfacesPendingQuestionOnlyOnTheParkedRun()
+        {
+            // Arrange
+            var parked = await StartedRunIdAsync().ConfigureAwait(false);
+            var other = await StartedRunIdAsync().ConfigureAwait(false);
+            _inputAwaiter.Park(parked, "Which environment?");
+
+            // Act
+            var result = await _facade.GetRunsAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual("Which environment?", result.Value.Single(r => r.RunId == parked).PendingQuestion);
+            Assert.IsNull(result.Value.Single(r => r.RunId == other).PendingQuestion);
         }
 
         private async Task<string> StartedRunIdAsync()

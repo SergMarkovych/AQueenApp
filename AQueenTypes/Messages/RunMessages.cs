@@ -49,5 +49,12 @@ namespace AQueen.Messages
 
         // Set when the background execution itself threw before producing an Outcome.
         public string Error { get; set; }
+
+        // AB#805: the question a Running run is parked on, awaiting the owner's
+        // free-text answer (POST /api/runs/{runId}/answer). A Running run with a
+        // PendingQuestion is "awaiting input" — deliberately not a RunStatus value,
+        // since RunStatus is persisted. Null (and omitted from the wire) otherwise.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string PendingQuestion { get; set; }
     }
 }

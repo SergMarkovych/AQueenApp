@@ -1,4 +1,5 @@
 using AQueen.App.DependencyInjection;
+using AQueen.App.Middleware;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -67,7 +68,16 @@ namespace AQueenApp
 
         public void Configure(IApplicationBuilder app, IWebHostEnvironment env)
         {
-            const string healthPath = "/health";
+            // AB#805: the web UI (wwwroot/index.html + app.js) is served same-origin
+            // ahead of routing, so "/" resolves to index.html and the static files
+            // short-circuit before MVC. No CORS: the UI only calls its own origin.
+            // The UI has no auth (v1) — keep the host bound to localhost.
+            app.UseDefaultFiles();
+            app.UseStaticFiles();
+
+            // AB#805/#806: refuse cross-site state-changing /api requests (Sec-Fetch-Site)
+            // before they reach routing / controllers. Header-less clients pass.
+            app.UseCrossSiteApiRequestGuard();
 
             app.UseRouting();
             app.UseAuthorization();
@@ -75,18 +85,7 @@ namespace AQueenApp
             app.UseEndpoints(endpoints =>
             {
                 endpoints.MapControllers();
-                endpoints.MapHealthChecks(healthPath);
-            });
-
-            app.Use(async (context, next) =>
-            {
-                if (context.Request.Path.Value == "/")
-                {
-                    context.Response.Redirect(healthPath);
-                    return;
-                }
-
-                await next();
+                endpoints.MapHealthChecks("/health");
             });
         }
     }

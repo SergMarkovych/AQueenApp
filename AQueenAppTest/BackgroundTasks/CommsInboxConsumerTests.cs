@@ -250,7 +250,7 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(starter.LastReturnedRunId, comms.CreatedTopics[0].RunId,
                 "The topic must be keyed by the AQueen run id the awaiter parks on.");
             Assert.AreEqual(777, topicMap.GetThreadId(starter.LastReturnedRunId));
-            Assert.AreEqual(starter.LastReturnedRunId, topicMap.GetRunId(777));
+            Assert.AreEqual(starter.LastReturnedRunId, topicMap.GetRunId("owner", 777));
         }
 
         // AB#453: a topic-create failure must not break the run — it degrades to the
@@ -289,8 +289,8 @@ namespace AQueen.Tests.BackgroundTasks
             var starter = new RecordingRunStarter();
             var awaiter = new RecordingInputAwaiter();
             var topicMap = new RunTopicMap();
-            topicMap.Set("AQUEEN-RUN-ALPHA", 111);
-            topicMap.Set("AQUEEN-RUN-BETA", 222);
+            topicMap.Set("AQUEEN-RUN-ALPHA", "owner", 111);
+            topicMap.Set("AQUEEN-RUN-BETA", "owner", 222);
             var comms = new FakeCommsClient(
                 Poll(NextCursor: "c1", AnswerInTopic("owner-conv", "beta's answer", messageThreadId: 222)),
                 Poll(NextCursor: "c1"));
@@ -566,6 +566,7 @@ namespace AQueen.Tests.BackgroundTasks
             InboxConsumerOptions options = null,
             ILogger<CommsInboxConsumer> logger = null)
         {
+            var consumerOptions = Options.Create(options ?? new InboxConsumerOptions { Enabled = true, ChannelId = "owner" });
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
             services.AddScoped(_ => starter);
@@ -575,11 +576,16 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton<IRunTopicMap>(topicMap ?? new RunTopicMap());
             services.AddSingleton(cancellation ?? new RunCancellationRegistry());
             services.AddSingleton<IRunChannelMap>(channelMap ?? new RunChannelMap());
+            // AB#806: the goal path binds through the shared binder (real, same scope).
+            services.AddSingleton(consumerOptions);
+            services.AddLogging();
+            services.AddSingleton<AQueen.App.Data.Runs.IRunIndex>(new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System));
+            services.AddScoped<IRunChannelBinder, RunChannelBinder>();
             var provider = services.BuildServiceProvider();
 
             return new CommsInboxConsumer(
                 provider.GetRequiredService<IServiceScopeFactory>(),
-                Options.Create(options ?? new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
+                consumerOptions,
                 logger ?? NullLogger<CommsInboxConsumer>.Instance);
         }
 
@@ -760,6 +766,12 @@ namespace AQueen.Tests.BackgroundTasks
                 SingleResolved.Add(answer);
                 return true;
             }
+
+            public bool TryGetPendingQuestion(string runId, out string question)
+            {
+                question = null;
+                return false;
+            }
         }
 
         // Records every Register so the goal-start -> completion-notice wiring is
@@ -804,6 +816,12 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
                 => Task.FromResult(Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>.Ok([]));
+
+            public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
+                => throw new NotSupportedException("The consumer cancels via IRunCancellationRegistry, not the facade.");
+
+            public Task<Result> AnswerAsync(string runId, string answer)
+                => throw new NotSupportedException("The consumer answers via IRunInputAwaiter, not the facade.");
         }
     }
 }

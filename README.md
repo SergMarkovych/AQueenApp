@@ -24,7 +24,17 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `POST /api/runs` | Submit `{ goal, workingDir }` → `202 Accepted` + `{ runId, status }`. |
 | `GET /api/runs/{runId}` | Run status; the full `Outcome` once terminal. |
 | `GET /api/runs/{runId}/ledger` | The run's ExecutionLedger entries. |
+| `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running run → `202`; `404` unknown, `409` already terminal. |
+| `POST /api/runs/{runId}/answer` | `{ answer }` for a run awaiting input (`pendingQuestion` set) → `200`; `400` blank, `404` unknown, `409` no pending question. |
 | `GET /health` | Liveness. |
+| `GET /` | The web UI (`AQueenApp/wwwroot`, static — no Node build): start runs, watch status + steps, answer questions, cancel. |
+
+Answering a run's question in the web UI requires Comms to be reachable: the question
+is delivered to the owner through Comms first, and a run whose question cannot be
+delivered safe-pauses instead of waiting for an answer.
+
+> **The web UI and the run API have no authentication (v1).** Anyone who can reach
+> the port can start, cancel, and answer runs. Keep the host bound to localhost.
 
 Each run writes a tree to `runs/<runId>/`: `contract.json`, append-only
 `ledger.jsonl`, `outcome.json` + `outcome.md`, `model-calls.jsonl`, `artifacts/`.

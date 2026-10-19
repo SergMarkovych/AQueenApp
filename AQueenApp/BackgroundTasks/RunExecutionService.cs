@@ -88,6 +88,12 @@ namespace AQueen.App.BackgroundTasks
 
             try
             {
+                // AB#805/#806: a cancel that landed while the run was still queued left a
+                // tombstone, so Register returned an already-cancelled token. Never
+                // dispatch such a run: throwing here routes it through the same
+                // cancellation catch a mid-drive cancel takes (Stopped + owner cleanup).
+                runToken.ThrowIfCancellationRequested();
+
                 using var scope = scopeFactory.CreateScope();
 
                 // AB#555: branch on the persisted RunMode. Governed -> Queen,

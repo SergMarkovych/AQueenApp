@@ -28,7 +28,9 @@ namespace AQueen.Tests.Business.Run
 
             _queue = new RunQueue();
             _index = new InMemoryRunIndex(TimeProvider.System);
-            _facade = new RunFacade(_index, _queue, new RunStore(_runsRoot), NullLogger<RunFacade>.Instance);
+            _facade = new RunFacade(
+                _index, _queue, new RunStore(_runsRoot), new RunCancellationRegistry(), new StubRunInputAwaiter(),
+                NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]

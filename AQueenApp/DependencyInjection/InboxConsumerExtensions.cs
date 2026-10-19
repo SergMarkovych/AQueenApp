@@ -22,9 +22,22 @@ public static partial class ServicesExtensions
             return;
         }
 
+        // AB#806: a negative progress interval must stop the host at boot rather than
+        // silently disable (or spin) the progress reporter. Added to the same options
+        // pipeline ConfigurationExtensions binds.
+        services.AddOptions<InboxConsumerOptions>()
+            .Validate(
+                options => InboxConsumerOptions.Validate(options) is null,
+                $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.ProgressIntervalSeconds)} must be >= 0 (0 disables progress pings).")
+            .ValidateOnStart();
+
         // The run-start seam. Registered through the interface so the consumer is
         // testable with a fake and the engine stays untouched.
         services.AddScoped<IInboxRunStarter, RunFacadeInboxRunStarter>();
         services.AddHostedService<CommsInboxConsumer>();
+
+        // AB#806: step pings into each Telegram-bound run's topic. Self-guards on
+        // ProgressIntervalSeconds (0 = off).
+        services.AddHostedService<RunProgressReporter>();
     }
 }

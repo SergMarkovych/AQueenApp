@@ -59,6 +59,12 @@ public static partial class ServicesExtensions
         // resolve regardless of the inbox flag; it no-ops for unregistered (HTTP) runs.
         services.AddSingleton<IRunCompletionNotifier, OwnerRunCompletionNotifier>();
 
+        // AB#806: the shared "bind a run to its owner channel" step (channel map, run
+        // topic, completion registration, start ack) used by a Telegram /goal and by
+        // POST /api/runs carrying a ChannelId. Scoped: it takes the scoped ICommsClient.
+        // Always-on so the HTTP path can bind regardless of the inbox flag.
+        services.AddScoped<IRunChannelBinder, RunChannelBinder>();
+
         // Per-run cancellation registry (AB#502). Singleton for the same reason as
         // IRunInputAwaiter: the executor registers a run's linked token on start and
         // the inbox consumer cancels it by run id on /control stop — both hosted-service

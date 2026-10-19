@@ -101,7 +101,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Retrieve — a run with a known topic thread.
             var comms = new FakeCommsClient();
             var topicMap = new RunTopicMap();
-            topicMap.Set("01ABCDEF2222GGGG", 5150);
+            topicMap.Set("01ABCDEF2222GGGG", "owner", 5150);
             var notifier = Build(comms, topicMap);
             notifier.Register("01ABCDEF2222GGGG", "do work");
 
@@ -113,7 +113,7 @@ namespace AQueen.Tests.BackgroundTasks
             // mapping are gone.
             CollectionAssert.AreEqual(new[] { 5150 }, comms.ClosedThreadIds);
             Assert.IsNull(topicMap.GetThreadId("01ABCDEF2222GGGG"), "Forward mapping must be cleared.");
-            Assert.IsNull(topicMap.GetRunId(5150), "Reverse mapping must be cleared.");
+            Assert.IsNull(topicMap.GetRunId("owner", 5150), "Reverse mapping must be cleared.");
         }
 
         // AB#729: a run bound to a channel reports its completion AND closes its topic on
@@ -125,7 +125,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Retrieve — a run with a topic AND a channel binding.
             var comms = new FakeCommsClient();
             var topicMap = new RunTopicMap();
-            topicMap.Set("01ABCDEF2222GGGG", 9001);
+            topicMap.Set("01ABCDEF2222GGGG", "comms", 9001);
             var channelMap = new RunChannelMap();
             channelMap.Set("01ABCDEF2222GGGG", "comms");
             var notifier = Build(comms, topicMap, channelMap);

@@ -29,7 +29,11 @@ namespace AQueen.App.BackgroundTasks
     {
         private readonly InboxConsumerOptions _options = options.Value;
 
-        private readonly ConcurrentDictionary<string, TaskCompletionSource<string>> _pending = new();
+        // AB#805: the question rides alongside its TCS so the web UI can show what a
+        // parked run is waiting on (TryGetPendingQuestion). Same slot, same lifetime:
+        // added and removed together under the gate, so the question can never
+        // outlive its awaiter.
+        private readonly ConcurrentDictionary<string, PendingAnswer> _pending = new();
 
         // Guards the count-sensitive single-awaiter fallback (AB#451). The "exactly
         // one awaiting" decision in TryResolveSingle is a read-then-act that a bare
@@ -50,7 +54,7 @@ namespace AQueen.App.BackgroundTasks
             // gate so TryResolveSingle never sees a half-applied count.
             lock (_gate)
             {
-                if (!_pending.TryAdd(runId, tcs))
+                if (!_pending.TryAdd(runId, new PendingAnswer(tcs, question)))
                 {
                     throw new InvalidOperationException($"Run {runId} already has a pending answer await.");
                 }
@@ -64,6 +68,14 @@ namespace AQueen.App.BackgroundTasks
                 // an undelivered question is pure dead time that stalls the whole queue.
                 if (!await SendQuestionAsync(runId, question, ct).ConfigureAwait(false))
                 {
+                    // AB#805: the slot is parked (and visible to the web UI) while the send
+                    // is in flight, so the question may already have been answered through
+                    // the UI. A real answer wins over the delivery failure.
+                    if (tcs.Task.IsCompletedSuccessfully)
+                    {
+                        return await tcs.Task.ConfigureAwait(false);
+                    }
+
                     throw new TimeoutException(
                         $"Question for run {runId} could not be delivered (Comms unreachable); "
                         + "safe-pausing immediately (no guessed answer).");
@@ -99,7 +111,7 @@ namespace AQueen.App.BackgroundTasks
 
         public bool TryResolve(string runId, string answer)
         {
-            if (string.IsNullOrWhiteSpace(runId) || !_pending.TryGetValue(runId, out var tcs))
+            if (string.IsNullOrWhiteSpace(runId) || !_pending.TryGetValue(runId, out var pending))
             {
                 // Unknown run id, or no awaiter parked: no-op.
                 return false;
@@ -107,7 +119,24 @@ namespace AQueen.App.BackgroundTasks
 
             // TrySetResult is false if the TCS was already completed (a duplicate
             // /answer racing the timeout) — treat that as "nothing resolved".
-            return tcs.TrySetResult(answer);
+            return pending.Completion.TrySetResult(answer);
+        }
+
+        public bool TryGetPendingQuestion(string runId, out string question)
+        {
+            // A completed TCS is resolved-but-not-yet-released (its awaiter's finally
+            // has not run): report it as no longer pending so a second answer can't
+            // be offered for a question that was already answered.
+            if (!string.IsNullOrWhiteSpace(runId)
+                && _pending.TryGetValue(runId, out var pending)
+                && !pending.Completion.Task.IsCompleted)
+            {
+                question = pending.Question;
+                return true;
+            }
+
+            question = null;
+            return false;
         }
 
         public bool TryResolveSingle(string answer)
@@ -126,8 +155,8 @@ namespace AQueen.App.BackgroundTasks
 
                 // Single() is safe under the gate: Count == 1 and no concurrent
                 // add/remove can run while we hold it.
-                var tcs = _pending.Values.Single();
-                return tcs.TrySetResult(answer);
+                var pending = _pending.Values.Single();
+                return pending.Completion.TrySetResult(answer);
             }
         }
 
@@ -188,5 +217,7 @@ namespace AQueen.App.BackgroundTasks
                 return false;
             }
         }
+
+        private sealed record PendingAnswer(TaskCompletionSource<string> Completion, string Question);
     }
 }

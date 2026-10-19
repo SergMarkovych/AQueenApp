@@ -62,6 +62,31 @@ For auth the hook sends `X-Comms-Api-Key`, preferring the `COMMS_API_KEY` env va
 - **AQueen path:** run a goal that forces an `ask_owner`; AQueen posts to Comms → Telegram, blocks until you answer. (Deeper smoke: `ab453-multirun-answer-smoke.md`.)
 - **Claude path:** with the hook armed, issue a gated command; confirm the Telegram prompt arrives and your Confirm/Deny decides the tool call.
 
+## 6. Telegram v1: one-command bring-up (AB#806)
+
+Sections 2-3 in one step. Prereqs: Comms' `appsettings.Development.json` filled in (section 2) and the `AQUEEN_LEDGER_HMAC_KEY` **User** env var set (runs fail closed without it).
+
+```powershell
+./scripts/run-local.ps1 -DefaultWorkingDir D:/Git/SomeRepo                    # claude-cli (sonnet, $5 / 15 min budget)
+./scripts/run-local.ps1 -DefaultWorkingDir D:/Git/SomeRepo -Provider ollama   # qwen2.5-coder:14b
+```
+
+It starts Comms via its own `run-local.ps1` on 5113 (or reuses a healthy one; logs go to `%TEMP%/aqueen-run-local/`), builds and starts AQueen on `http://localhost:5000` with the inbox consumer on (`-ChannelId`, default `approvals`), waits for both `/health`, and prints the commands. The Comms admin key is read from Comms' `appsettings.Development.json` (`Comms:ApiKey`) and is never printed. Ctrl+C stops AQueen and the Comms it started.
+
+In the Telegram chat for that channel:
+
+| Send | Where | You get back |
+|---|---|---|
+| `/goal <what to do>` | main chat | `Started run <id8> on: <goal>` plus a new forum topic `Run <id8>: <goal>` |
+| (nothing) | run topic | a ping per `InboxConsumer:ProgressIntervalSeconds` (default 60, 0 = off) only when the run took a new step: `step 12: replace_in_file src/X.cs - verification Fail` |
+| `/answer <text>` | run topic | resumes the run waiting on that question (outside a topic: only when exactly one run is waiting) |
+| `/control status` | run topic | `Run <id>: Running on: <goal>.` |
+| `/control stop` | run topic | `Run <id> stopped.`, then the completion notice |
+| `/control status\|stop` | main chat | applies to the single active run; with 2+ active runs nothing happens and you get the list of runs, so resend inside the right topic |
+| (nothing) | main chat | `Run <id8> finished: <status> - <verdict>` when the run ends; its topic is closed |
+
+Runs started from the UI/API report to Telegram the same way when `POST /api/runs` carries `"channelId": "approvals"`; without a `channelId` they stay silent as before.
+
 ## Notes
 
 - Port is **5113 everywhere** — if you see `5080`/`5001` in any config, it predates AB#549/AB#550; fix it to 5113.

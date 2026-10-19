@@ -1,0 +1,13 @@
+namespace AQueen.App.Business.Run
+{
+    // Result error codes the run facade returns where the controller must pick a
+    // distinct HTTP status (AB#805). Codes without a mapping here surface as 400.
+    public static class RunErrorCodes
+    {
+        public const string NotFound = "ERRRUN404";
+
+        public const string Conflict = "ERRRUN409";
+
+        public const string AnswerRequired = "ERRRUN003";
+    }
+}

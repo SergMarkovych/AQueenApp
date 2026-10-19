@@ -1,0 +1,128 @@
+using System.Net;
+using AQueen.App.Data;
+using AQueen.App.Data.Runs;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Integration
+{
+    // AB#805: the web UI is served same-origin from wwwroot, and the new run
+    // control endpoints are wired through the real HTTP stack. Same host setup as
+    // RunsEndpointSqliteSmokeTests: production DI graph, throwaway SQLite file.
+    [TestClass]
+    public class WebUiSmokeTests
+    {
+        private const string UnknownRunId = "01HV0M5W2K7Z3PXY7ZB9C0NTR1";
+
+        private string _dbPath;
+        private WebApplicationFactory<AQueenApp.Program> _factory;
+        private HttpClient _client;
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _dbPath = Path.Combine(Path.GetTempPath(), $"aqueen-ui-smoke-{Guid.NewGuid():N}.db");
+
+            _factory = new WebApplicationFactory<AQueenApp.Program>()
+                .WithWebHostBuilder(b =>
+                    b.UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}"));
+
+            var dbFactory = _factory.Services.GetRequiredService<IDbContextFactory<AQueenContext>>();
+            using (var context = dbFactory.CreateDbContext())
+            {
+                context.Database.Migrate();
+            }
+
+            _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        }
+
+        [TestMethod]
+        public async Task GetRoot_ServesTheHtmlAppShell()
+        {
+            // Act
+            var response = await _client.GetAsync(new Uri("/", UriKind.Relative));
+            var body = await response.Content.ReadAsStringAsync();
+
+            // Assert — the UI itself, not the old redirect to /health.
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("text/html", response.Content.Headers.ContentType?.MediaType);
+            StringAssert.Contains(body, "id=\"app-shell\"");
+            StringAssert.Contains(body, "app.js");
+        }
+
+        [TestMethod]
+        public async Task GetHealth_StillServed()
+        {
+            // Act
+            var response = await _client.GetAsync(new Uri("/health", UriKind.Relative));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        [TestMethod]
+        public async Task PostAnswer_UnknownRun_Returns404()
+        {
+            // Arrange
+            using var content = JsonBody("{\"answer\":\"staging\"}");
+
+            // Act
+            var response = await _client.PostAsync(
+                new Uri($"/api/runs/{UnknownRunId}/answer", UriKind.Relative), content);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        }
+
+        [TestMethod]
+        public async Task PostCancel_UnknownRun_Returns404()
+        {
+            // Act
+            var response = await _client.PostAsync(new Uri($"/api/runs/{UnknownRunId}/cancel", UriKind.Relative), null);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        }
+
+        [TestMethod]
+        public async Task GetRun_NotAwaitingInput_OmitsPendingQuestion()
+        {
+            // Arrange — seed a run directly; nothing is parked on the awaiter for it.
+            var runId = _factory.Services.GetRequiredService<IRunIndex>().Register("ui goal", "wd").RunId;
+
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}", UriKind.Relative));
+            var body = await response.Content.ReadAsStringAsync();
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.IsFalse(body.Contains("pendingQuestion", StringComparison.OrdinalIgnoreCase), body);
+        }
+
+        private static StringContent JsonBody(string json)
+            => new(json, System.Text.Encoding.UTF8, "application/json");
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            _client?.Dispose();
+            _factory?.Dispose();
+
+            SqliteConnection.ClearAllPools();
+            try
+            {
+                if (_dbPath is not null && File.Exists(_dbPath))
+                {
+                    File.Delete(_dbPath);
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup; a leaked temp db file is harmless.
+            }
+        }
+    }
+}

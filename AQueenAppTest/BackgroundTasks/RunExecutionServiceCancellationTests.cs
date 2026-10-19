@@ -92,7 +92,45 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("Stopped", index.StoppedWith, "The run must still be marked Stopped even if cleanup throws.");
         }
 
+        [TestMethod]
+        public async Task PendingRunCancelledViaFacade_ThenDequeued_IsNeverDispatched_AndEndsStopped()
+        {
+            // Retrieve — a queued run, cancelled through the HTTP facade before the
+            // executor registered it (AB#805/#806 tombstone), sharing one registry.
+            var notifier = new RecordingNotifier();
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var registry = new RunCancellationRegistry();
+            var dispatcher = new CountingDispatcher();
+            var service = Build(notifier, index, registry, dispatcher);
+            var runId = index.Register("g", Path.GetTempPath()).RunId;
+            var facade = new AQueen.App.Business.Run.RunFacade(
+                index,
+                new RunQueue(),
+                new AQueen.App.Engine.Persistence.RunStore(Path.GetTempPath()),
+                registry,
+                new AQueen.Tests.Business.Run.StubRunInputAwaiter(),
+                NullLogger<AQueen.App.Business.Run.RunFacade>.Instance);
+            var cancel = await facade.CancelAsync(runId).ConfigureAwait(false);
+
+            // Capture — the executor dequeues it.
+            await service.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — never dispatched, recorded Stopped with the owner-stop reason (not
+            // "Interrupted", which would make it resumable), and the owner cleanup ran.
+            Assert.IsTrue(cancel.IsSuccess);
+            Assert.AreEqual(0, dispatcher.Calls, "A run cancelled while queued must never be dispatched.");
+            var record = index.Get(runId);
+            Assert.AreEqual(RunStatus.Stopped, record.Status);
+            Assert.AreEqual(RunInterruption.StoppedReason, record.Error);
+            Assert.AreEqual(1, notifier.Completed.Count, "The completion/topic cleanup must run exactly once.");
+            Assert.AreEqual(RunInterruption.StoppedReason, notifier.Completed[0].Status);
+        }
+
         private static RunExecutionService Build(IRunCompletionNotifier notifier, IRunIndex index)
+            => Build(notifier, index, new RunCancellationRegistry(), new ThrowingDispatcher());
+
+        private static RunExecutionService Build(
+            IRunCompletionNotifier notifier, IRunIndex index, IRunCancellationRegistry registry, IRunModeDispatcher dispatcher)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => notifier);
@@ -102,8 +140,8 @@ namespace AQueen.Tests.BackgroundTasks
                 new RunQueue(),
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 index,
-                new RunCancellationRegistry(),
-                new ThrowingDispatcher(),
+                registry,
+                dispatcher,
                 NullLogger<RunExecutionService>.Instance);
         }
 
@@ -115,6 +153,20 @@ namespace AQueen.Tests.BackgroundTasks
                 AQueen.Types.Enums.RunMode mode, AQueen.Types.Ids.Ulid runId, string goal, string workingDir,
                 DomainContext domain, IServiceProvider scope, CancellationToken ct)
                 => throw new NotSupportedException("Dispatch must not run on the cancellation path.");
+        }
+
+        // Counts dispatches; a pre-cancelled run must never reach it.
+        private sealed class CountingDispatcher : IRunModeDispatcher
+        {
+            public int Calls { get; private set; }
+
+            public Task<Outcome> DispatchAsync(
+                AQueen.Types.Enums.RunMode mode, AQueen.Types.Ids.Ulid runId, string goal, string workingDir,
+                DomainContext domain, IServiceProvider scope, CancellationToken ct)
+            {
+                Calls++;
+                throw new NotSupportedException("Dispatch must not run for a run cancelled while queued.");
+            }
         }
 
         // Records NotifyCompleted calls + the token handed to cleanup; can throw to

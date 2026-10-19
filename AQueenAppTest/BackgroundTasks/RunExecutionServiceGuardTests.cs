@@ -70,6 +70,24 @@ namespace AQueen.Tests.BackgroundTasks
                 "Sequential presentations must each drive once (claim released in finally).");
         }
 
+        [TestMethod]
+        public async Task InterruptedRun_ReEnqueuedForResume_IsDriven()
+        {
+            // Retrieve — a run stopped by host shutdown: RunResumptionService.IsResumable
+            // re-enqueues exactly this signature, so the executor must drive it again.
+            using var gate = new ManualResetEventSlim(true);
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var record = index.Register("g", "w");
+            index.MarkStopped(record.RunId, RunInterruption.InterruptedReason);
+            var service = BuildGated(index, gate);
+
+            // Capture
+            await service.ExecuteRunAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, service.DriveCount, "A Stopped/Interrupted run re-enqueued for resume must be driven.");
+        }
+
         private static GatedExecutionService BuildGated(IRunIndex index, ManualResetEventSlim gate)
         {
             var provider = new ServiceCollection().BuildServiceProvider();
