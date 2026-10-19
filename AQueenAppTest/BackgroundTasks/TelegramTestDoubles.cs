@@ -112,6 +112,12 @@ namespace AQueen.Tests.BackgroundTasks
         public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync()
             => Task.FromResult(Result<IReadOnlyList<RunMessage>>.Ok([]));
 
+        public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
+            => throw new NotSupportedException("Telegram paths cancel via IRunCancellationRegistry, not the facade.");
+
+        public Task<Result> AnswerAsync(string runId, string answer)
+            => throw new NotSupportedException("Telegram paths answer via IRunInputAwaiter, not the facade.");
+
         public Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
         {
             LedgerReads++;

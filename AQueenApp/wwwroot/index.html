@@ -37,12 +37,12 @@
             </select>
           </div>
           <div>
-            <label for="channel-id">Comms channel id <span class="muted">(optional)</span></label>
-            <input id="channel-id" name="channelId" autocomplete="off" spellcheck="false">
+            <label for="channel-id">Telegram channel <span class="muted">(optional)</span></label>
+            <input id="channel-id" name="channelId" autocomplete="off" spellcheck="false" placeholder="approvals">
           </div>
         </div>
-        <p class="hint muted">The channel id is recorded on the run (used when a run is resumed).
-          Completion notices currently go out only for runs started from Telegram.</p>
+        <p class="hint muted">With a Comms channel id, the run gets its own Telegram topic with
+          progress, the agent's questions and the completion notice.</p>
 
         <button type="submit" id="start-button">Start run</button>
         <p id="start-error" class="error" role="alert" hidden></p>
