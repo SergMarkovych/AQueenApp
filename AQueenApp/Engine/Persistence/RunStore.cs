@@ -448,9 +448,14 @@ public sealed class RunStore
     }
 
     // AB#812: the run's current pipeline stage. Rewritten on every stage entry while
-    // the run is live and read concurrently by the HTTP layer, so the write goes to a
-    // .tmp sibling and is then moved over progress.json — a reader sees the previous
-    // or the next document, never a torn one.
+    // the run is live and read concurrently by the HTTP layer, so the document is
+    // written to a .tmp sibling and then swapped in whole — never written in place.
+    // An existing file is swapped with File.Replace, not File.Move(overwrite): on
+    // Windows, Move fails while any reader holds the file open, whereas Replace
+    // succeeds against a reader that opened with FileShare.Delete (as TryReadProgress
+    // does). A reader that opened WITHOUT FileShare.Delete still makes the swap throw;
+    // the stray .tmp is then removed and the caller (RunPhaseRecorder) logs and moves
+    // on, its next write carrying the full history.
     public void WriteProgress(RunProgress progress)
     {
         ArgumentNullException.ThrowIfNull(progress);
@@ -459,11 +464,30 @@ public sealed class RunStore
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, "progress.json");
         var tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(progress, AQueenJson.Options), Utf8NoBom);
-        File.Move(tmp, path, overwrite: true);
+        try
+        {
+            File.WriteAllText(tmp, JsonSerializer.Serialize(progress, AQueenJson.Options), Utf8NoBom);
+            if (File.Exists(path))
+            {
+                File.Replace(tmp, path, destinationBackupFileName: null);
+            }
+            else
+            {
+                File.Move(tmp, path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            DeleteBestEffort(tmp);
+            throw;
+        }
     }
 
-    // Null when the run has recorded no stage yet (or never existed).
+    // Null when the run has recorded no stage yet, never existed, or the document
+    // cannot be read right now (locked, or unparseable) — progress is illumination,
+    // so a reader degrades to "no progress" rather than failing. Opened with
+    // FileShare.ReadWrite | FileShare.Delete so a concurrent WriteProgress swap
+    // is never blocked by this reader.
     public RunProgress? TryReadProgress(Ulid runId)
     {
         var path = Path.Combine(RunDirectory(runId), "progress.json");
@@ -472,7 +496,33 @@ public sealed class RunStore
             return null;
         }
 
-        return JsonSerializer.Deserialize<RunProgress>(File.ReadAllText(path), AQueenJson.Options);
+        try
+        {
+            using var stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return JsonSerializer.Deserialize<RunProgress>(stream, AQueenJson.Options);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    // True once anything has been written into the run's tree. A run rejected at the
+    // validate_before_execute gate (or one that threw while planning) has none, which
+    // RunPhaseRecorder.EnterIfRunStarted relies on to keep that promise.
+    public bool RunDirectoryExists(Ulid runId) => Directory.Exists(RunDirectory(runId));
+
+    private static void DeleteBestEffort(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort: a leftover .tmp is overwritten by the next write.
+        }
     }
 
     public async Task WriteFailureArtifactAsync(Ulid runId, FailureHandling failure, CancellationToken ct)

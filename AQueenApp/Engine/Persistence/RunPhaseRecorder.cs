@@ -15,7 +15,9 @@ namespace AQueen.App.Engine.Persistence;
 // the stages it actually re-walks.
 //
 // Best-effort: an IO failure is logged and swallowed — progress is illumination for
-// the UI, never something a run may fail on.
+// the UI, never something a run may fail on. A write the platform refuses (e.g. a
+// reader holding progress.json without FileShare.Delete — see RunStore.WriteProgress)
+// drops that one document, not the phase: the next entry rewrites the whole history.
 public sealed class RunPhaseRecorder(
     RunStore runStore,
     TimeProvider clock,
@@ -43,6 +45,14 @@ public sealed class RunPhaseRecorder(
         {
             logger.LogWarning(ex,
                 "Recording phase {Phase} for run {RunId} failed; the run is unaffected.", phase, runId);
+        }
+    }
+
+    public void EnterIfRunStarted(Ulid runId, RunPhase phase)
+    {
+        if (runStore.RunDirectoryExists(runId))
+        {
+            Enter(runId, phase);
         }
     }
 }

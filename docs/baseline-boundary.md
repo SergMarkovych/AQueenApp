@@ -40,7 +40,7 @@ ground truth says wrong).
 | Independent hybrid verification gate | no Critic / ReferenceTests / DomainVerification / VerificationRules / Gate-1 / stall detector | The "self-report only" cell. Nothing can block or fail the output; correctness is judged by the external oracle, never by A-prime. |
 | Evidence-requirement enforcement | none | No evidence gate. |
 | Human gate on risky/irreversible | `ask_owner` dropped; approval gate never wired | No HITL. |
-| Durable memory WRITE (post-verify) | none | A-prime persists contract/diff/outcome for AUDIT only — no learned-memory write that could feed future runs. |
+| Durable memory WRITE (post-verify) | none | A-prime persists contract/diff/outcome for AUDIT only, plus `progress.json` (AB#812: observational stage progress; nothing in-path reads it) — no learned-memory write that could feed future runs. |
 | Replay bundle / idempotency | no journal/replay | A-prime is not resumable; no idempotency bundle. |
 | ForbiddenActions enforcement | `ForbiddenActions` empty | `ActionDispatcher` step 4 is a no-op — actions B forbids (e.g. editing `tests/**`) are allowed under A-prime. |
 | FailureConditions (in-loop trip) | `FailureConditions` empty | No in-loop failure trip. |
@@ -52,7 +52,9 @@ ground truth says wrong).
 ## Audit (kept, but NOT governance)
 
 `BaselineRunner` writes `contract.json`, `diff.json`, `outcome.json`/`outcome.md` for
-auditability only — no Critic consumes the diff, no gate consumes the outcome.
+auditability only — no Critic consumes the diff, no gate consumes the outcome. It also
+writes `progress.json` (AB#812): observational stage progress (Planning / Acting / Diff,
+then the dispatcher's terminal mark) for the UI; nothing in-path reads it.
 `Outcome.CriticVerdict` is the inert `Pass` (the shared `Outcome` type makes it non-nullable);
 its notes record "no Critic review performed". A-prime contracts carry
 `RuntimePolicyRef = "a-prime-baseline"` to distinguish them from governed `v1-default` runs

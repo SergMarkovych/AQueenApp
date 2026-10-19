@@ -9,4 +9,9 @@ namespace AQueen.App.Engine.Persistence;
 public interface IRunPhaseRecorder
 {
     void Enter(Ulid runId, RunPhase phase);
+
+    // Records the phase only when the run already has a run tree. Used for the
+    // terminal Stopped / Failed marks on a thrown run, so a contract rejected before
+    // anything was persisted still leaves no run tree behind.
+    void EnterIfRunStarted(Ulid runId, RunPhase phase);
 }

@@ -6,7 +6,12 @@ namespace AQueen.Types;
 // History is every stage entered so far, in order, so a reader can draw completed /
 // active / pending lanes with per-stage durations.
 //
-// Stored at runs/<runId>/progress.json, rewritten atomically on each stage entry.
+// A governed run's Planning mark is taken after the contract is planned and
+// validated (both synchronous), so a rejected contract leaves no run tree. Its
+// StartedAt therefore trails the true start of planning by the few milliseconds
+// Plan + Validate take.
+//
+// Stored at runs/<runId>/progress.json, replaced whole on each stage entry.
 public sealed record RunProgress(
     string RunId,
     RunPhase Phase,

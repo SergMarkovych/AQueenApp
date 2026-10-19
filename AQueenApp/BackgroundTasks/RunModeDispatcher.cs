@@ -20,9 +20,12 @@ namespace AQueen.App.BackgroundTasks
     //
     // AB#720: a Governed run records a post-verify MemoryEvent off its Outcome.
     //
-    // AB#812: the dispatcher owns the two phases that sit outside the orchestrators —
-    // Memory (governed only) and Finished (once the run's outcome is final). The
-    // recorder is resolved from the same per-run scope the orchestrator records into.
+    // AB#812: the dispatcher owns the phases that sit outside the orchestrators —
+    // Memory (governed only), Finished (an outcome was produced), and the terminal
+    // marks for a run that throws instead: Stopped on cancellation, Failed on anything
+    // else. The exception always propagates unchanged; recording a terminal mark can
+    // never replace it. The recorder is resolved from the same per-run scope the
+    // orchestrator records into.
     public sealed class RunModeDispatcher(ILogger<RunModeDispatcher> logger) : IRunModeDispatcher
     {
         private const int MaxRecordedFailedCriteria = 10;
@@ -42,31 +45,76 @@ namespace AQueen.App.BackgroundTasks
             {
                 case RunMode.Governed:
                 {
-                    var outcome = await scope.GetRequiredService<Queen>()
-                        .RunAsync(runId, goal, workingDir, domain, ct).ConfigureAwait(false);
-
-                    // WHY governed-only: A-prime is the baseline boundary and must not
-                    // write learned memory (its results must stay uncontaminated by the
-                    // governed path's accumulated knowledge).
                     var phaseRecorder = scope.GetRequiredService<IRunPhaseRecorder>();
-                    phaseRecorder.Enter(runId, RunPhase.Memory);
-                    await RecordMemoryAsync(scope.GetRequiredService<IMemoryWriter>(), runId, goal, outcome, ct)
-                        .ConfigureAwait(false);
-                    phaseRecorder.Enter(runId, RunPhase.Finished);
-                    return outcome;
+                    return await RecordTerminalOnThrowAsync(phaseRecorder, runId, async () =>
+                    {
+                        var outcome = await scope.GetRequiredService<Queen>()
+                            .RunAsync(runId, goal, workingDir, domain, ct).ConfigureAwait(false);
+
+                        // WHY governed-only: A-prime is the baseline boundary and must not
+                        // write learned memory (its results must stay uncontaminated by the
+                        // governed path's accumulated knowledge).
+                        phaseRecorder.Enter(runId, RunPhase.Memory);
+                        await RecordMemoryAsync(scope.GetRequiredService<IMemoryWriter>(), runId, goal, outcome, ct)
+                            .ConfigureAwait(false);
+                        phaseRecorder.Enter(runId, RunPhase.Finished);
+                        return outcome;
+                    }).ConfigureAwait(false);
                 }
 
                 case RunMode.APrime:
                 {
-                    var outcome = await scope.GetRequiredService<BaselineRunner>()
-                        .RunAsync(runId, goal, workingDir, ct).ConfigureAwait(false);
-                    scope.GetRequiredService<IRunPhaseRecorder>().Enter(runId, RunPhase.Finished);
-                    return outcome;
+                    var phaseRecorder = scope.GetRequiredService<IRunPhaseRecorder>();
+                    return await RecordTerminalOnThrowAsync(phaseRecorder, runId, async () =>
+                    {
+                        var outcome = await scope.GetRequiredService<BaselineRunner>()
+                            .RunAsync(runId, goal, workingDir, ct).ConfigureAwait(false);
+                        phaseRecorder.Enter(runId, RunPhase.Finished);
+                        return outcome;
+                    }).ConfigureAwait(false);
                 }
 
                 default:
                     throw new NotSupportedException(
                         $"RunMode '{mode}' has no orchestrator (the naked path A is AB#527; an out-of-range value indicates data corruption).");
+            }
+        }
+
+        // A run that throws gets a terminal mark before the exception continues. The mark
+        // is only written when the run already has a run tree (EnterIfRunStarted), so a
+        // contract rejected at the validate_before_execute gate still leaves none.
+        private async Task<Outcome> RecordTerminalOnThrowAsync(
+            IRunPhaseRecorder phaseRecorder, Ulid runId, Func<Task<Outcome>> run)
+        {
+            try
+            {
+                return await run().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                RecordTerminal(phaseRecorder, runId, RunPhase.Stopped);
+                throw;
+            }
+            catch (Exception)
+            {
+                RecordTerminal(phaseRecorder, runId, RunPhase.Failed);
+                throw;
+            }
+        }
+
+        // Broad catch on purpose: this runs while another exception is propagating, and
+        // a recorder implementation that throws must not replace the run's own failure.
+        private void RecordTerminal(IRunPhaseRecorder phaseRecorder, Ulid runId, RunPhase phase)
+        {
+            try
+            {
+                phaseRecorder.EnterIfRunStarted(runId, phase);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex,
+                    "Recording terminal phase {Phase} for run {RunId} failed; the run's own exception is unaffected.",
+                    phase, runId);
             }
         }
 

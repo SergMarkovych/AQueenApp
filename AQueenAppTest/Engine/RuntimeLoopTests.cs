@@ -567,6 +567,79 @@ namespace AQueen.Tests.Engine
                 progress.History.Select(m => m.Phase).ToArray());
         }
 
+        // AB#812: a run that throws instead of producing an outcome must not sit on its
+        // last stage forever — cancellation marks it Stopped, anything else Failed — and
+        // the original exception still reaches RunExecutionService unchanged.
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_AntCancelled_RecordsStoppedAndRethrows()
+        {
+            // Retrieve
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(new ThrowingAnt(new OperationCanceledException("owner stop")));
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+                () => DispatchGovernedAsync(dispatcher, provider, runId)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("owner stop", thrown.Message, "the run's own exception propagates, not a recorder one.");
+            var progress = runStore.TryReadProgress(runId);
+            Assert.IsNotNull(progress);
+            Assert.AreEqual(RunPhase.Stopped, progress.Phase);
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.Stopped },
+                progress.History.Select(m => m.Phase).ToArray());
+        }
+
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_AntThrows_RecordsFailedAndRethrows()
+        {
+            // Retrieve
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(new ThrowingAnt(new InvalidOperationException("ant blew up")));
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => DispatchGovernedAsync(dispatcher, provider, runId)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("ant blew up", thrown.Message, "the run's own exception propagates, not a recorder one.");
+            var progress = runStore.TryReadProgress(runId);
+            Assert.IsNotNull(progress);
+            Assert.AreEqual(RunPhase.Failed, progress.Phase);
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.Failed },
+                progress.History.Select(m => m.Phase).ToArray());
+        }
+
+        private (RunModeDispatcher Dispatcher, ServiceProvider Provider, RunStore RunStore) BuildGovernedDispatch(IExecutionAnt ant)
+        {
+            var runStore = new RunStore(_runsRoot);
+            var phaseRecorder = new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
+            var services = new ServiceCollection();
+            services.AddSingleton(BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false), ant, phaseRecorder: phaseRecorder));
+            services.AddSingleton<IRunPhaseRecorder>(phaseRecorder);
+            services.AddSingleton<IMemoryWriter>(new MemoryWriter(
+                new MemoryStore(Path.Combine(_runsRoot, "memory")), TimeProvider.System));
+            return (new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance), services.BuildServiceProvider(), runStore);
+        }
+
+        private Task<Outcome> DispatchGovernedAsync(RunModeDispatcher dispatcher, IServiceProvider provider, Ulid runId)
+            => dispatcher.DispatchAsync(
+                RunMode.Governed, runId, $"Make all tests in {_fixtureDir} pass without modifying test files.",
+                _fixtureDir, null, provider, CancellationToken.None);
+
+        // Fault injection: the ant's loop throws mid-run, after the Queen has persisted
+        // the contract (so the run tree exists).
+        private sealed class ThrowingAnt(Exception exception) : IExecutionAnt
+        {
+            public Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext recall, CancellationToken ct)
+                => Task.FromException<AntRunResult>(exception);
+        }
+
         private async Task<RunPhase[]> RunAndReadPhasesAsync(IExecutionAnt ant, IMemoryRecall recall, IDiffSnapshotter diffSnapshotter = null)
         {
             var runStore = new RunStore(_runsRoot);

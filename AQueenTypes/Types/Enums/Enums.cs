@@ -83,7 +83,10 @@ public enum RunMode
 
 // AB#812: the pipeline stage a run is in, recorded to runs/<runId>/progress.json as
 // each stage starts. Governed runs walk the Queen's stages; A-prime runs only
-// Planning / Acting / Diff. Finished is entered once the run's outcome is final.
+// Planning / Acting / Diff. The three terminal phases: Finished = an outcome was
+// produced (including a governed failure/stopped outcome); Stopped = the run was
+// cancelled (owner stop, host shutdown) before producing one; Failed = the run threw
+// before producing one.
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<RunPhase>))]
 public enum RunPhase
 {
@@ -98,6 +101,8 @@ public enum RunPhase
     Healing,
     Memory,
     Finished,
+    Stopped,
+    Failed,
 }
 
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<EnvironmentKind>))]

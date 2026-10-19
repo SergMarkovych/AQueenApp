@@ -164,6 +164,101 @@ public class RunPhaseRecorderTests
         Assert.IsNull(progress);
     }
 
+    [TestMethod]
+    public void Enter_WhileAReaderHoldsTheFileWithShareDelete_StillReplacesIt()
+    {
+        // Retrieve — a reader opened the way TryReadProgress opens, held across the write.
+        var store = new RunStore(_root);
+        var logger = new CapturingLogger();
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), logger);
+        var runId = Ulid.New();
+        recorder.Enter(runId, RunPhase.Planning);
+        var path = Path.Combine(store.RunDirectory(runId), "progress.json");
+
+        // Capture
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            recorder.Enter(runId, RunPhase.Acting);
+        }
+
+        // Assert
+        Assert.AreEqual(0, logger.Warnings.Count, "the swap must not be blocked by a FileShare.Delete reader.");
+        Assert.AreEqual(RunPhase.Acting, store.TryReadProgress(runId)?.Phase);
+    }
+
+    [TestMethod]
+    public void Enter_WhileAReaderHoldsTheFileWithoutShareDelete_NeverThrowsOrLeavesTmp()
+    {
+        // Retrieve — a reader that does NOT allow delete. Windows refuses the swap (the
+        // recorder logs and moves on); other platforms allow it. Either way the run is
+        // unaffected and no .tmp is left behind.
+        var store = new RunStore(_root);
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), new CapturingLogger());
+        var runId = Ulid.New();
+        recorder.Enter(runId, RunPhase.Planning);
+        var runDir = store.RunDirectory(runId);
+
+        // Capture
+        using (new FileStream(Path.Combine(runDir, "progress.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            recorder.Enter(runId, RunPhase.Acting);
+        }
+
+        // Assert
+        CollectionAssert.AreEqual(
+            new[] { "progress.json" },
+            Directory.GetFiles(runDir).Select(Path.GetFileName).ToArray());
+    }
+
+    [TestMethod]
+    public void TryReadProgress_CorruptFile_ReturnsNull()
+    {
+        // Retrieve
+        var store = new RunStore(_root);
+        var runId = Ulid.New();
+        Directory.CreateDirectory(store.RunDirectory(runId));
+        File.WriteAllText(Path.Combine(store.RunDirectory(runId), "progress.json"), "{\"phase\":");
+
+        // Capture
+        var progress = store.TryReadProgress(runId);
+
+        // Assert
+        Assert.IsNull(progress);
+    }
+
+    [TestMethod]
+    public void EnterIfRunStarted_NoRunTree_WritesNothing()
+    {
+        // Retrieve — a run rejected before anything was persisted has no run directory.
+        var store = new RunStore(_root);
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), new CapturingLogger());
+        var runId = Ulid.New();
+
+        // Capture
+        recorder.EnterIfRunStarted(runId, RunPhase.Failed);
+
+        // Assert
+        Assert.IsFalse(Directory.Exists(store.RunDirectory(runId)), "a terminal mark must not create a run tree.");
+    }
+
+    [TestMethod]
+    public void EnterIfRunStarted_RunTreeExists_RecordsThePhase()
+    {
+        // Retrieve
+        var store = new RunStore(_root);
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), new CapturingLogger());
+        var runId = Ulid.New();
+        recorder.Enter(runId, RunPhase.Acting);
+
+        // Capture
+        recorder.EnterIfRunStarted(runId, RunPhase.Stopped);
+
+        // Assert
+        CollectionAssert.AreEqual(
+            new[] { RunPhase.Acting, RunPhase.Stopped },
+            store.TryReadProgress(runId)?.History.Select(m => m.Phase).ToArray());
+    }
+
     private sealed class TestClock(DateTimeOffset start) : TimeProvider
     {
         private DateTimeOffset _now = start;
