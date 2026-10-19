@@ -1,4 +1,5 @@
 using AQueen.App.Engine.Persistence;
+using AQueen.Types;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.Logging;
@@ -208,6 +209,88 @@ public class RunPhaseRecorderTests
         CollectionAssert.AreEqual(
             new[] { "progress.json" },
             Directory.GetFiles(runDir).Select(Path.GetFileName).ToArray());
+    }
+
+    [TestMethod]
+    public void WriteProgress_WhileTheProgressReaderHoldsTheFile_Succeeds()
+    {
+        // Retrieve — hold the file open exactly the way TryReadProgress opens it. Fails
+        // on Windows if that open ever drops FileShare.Delete (the swap would be refused).
+        var store = new RunStore(_root);
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), new CapturingLogger());
+        var runId = Ulid.New();
+        recorder.Enter(runId, RunPhase.Planning);
+        var path = Path.Combine(store.RunDirectory(runId), "progress.json");
+
+        // Capture
+        using (RunStore.OpenProgressForRead(path))
+        {
+            store.WriteProgress(new RunProgress(runId.Value, RunPhase.Acting, Start, [new RunPhaseMark(RunPhase.Acting, Start)]));
+        }
+
+        // Assert
+        Assert.AreEqual(RunPhase.Acting, store.TryReadProgress(runId)?.Phase);
+    }
+
+    [TestMethod]
+    public void Enter_TerminalPhase_RetriesUntilABlockingReaderLetsGo()
+    {
+        // Retrieve — a reader WITHOUT FileShare.Delete blocks the swap on Windows. The
+        // injected retry wait releases it, so the terminal mark lands on a later attempt
+        // (on other platforms the first attempt already succeeds).
+        var store = new RunStore(_root);
+        var logger = new CapturingLogger();
+        var runId = Ulid.New();
+        new RunPhaseRecorder(store, new TestClock(Start), logger).Enter(runId, RunPhase.Planning);
+        var blockingReader = new FileStream(
+            Path.Combine(store.RunDirectory(runId), "progress.json"), FileMode.Open, FileAccess.Read, FileShare.Read);
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), logger, _ => blockingReader.Dispose());
+
+        // Capture
+        try
+        {
+            recorder.Enter(runId, RunPhase.Finished);
+        }
+        finally
+        {
+            blockingReader.Dispose();
+        }
+
+        // Assert
+        Assert.AreEqual(RunPhase.Finished, store.TryReadProgress(runId)?.Phase, "nothing writes after a terminal phase, so it must land.");
+        Assert.AreEqual(0, logger.Warnings.Count);
+    }
+
+    [TestMethod]
+    public void Enter_TerminalPhaseThatNeverLands_RetriesFiveTimesThenLogs()
+    {
+        // Retrieve — the runs root is a file, so every attempt fails.
+        File.WriteAllText(_root, "not a directory");
+        var logger = new CapturingLogger();
+        var waits = 0;
+        var recorder = new RunPhaseRecorder(new RunStore(_root), new TestClock(Start), logger, _ => waits++);
+
+        // Capture
+        recorder.Enter(Ulid.New(), RunPhase.Failed);
+
+        // Assert
+        Assert.AreEqual(4, waits, "five attempts means four waits between them.");
+        Assert.AreEqual(1, logger.Warnings.Count);
+    }
+
+    [TestMethod]
+    public void Enter_NonTerminalPhase_IsNotRetried()
+    {
+        // Retrieve — the runs root is a file, so the write fails.
+        File.WriteAllText(_root, "not a directory");
+        var waits = 0;
+        var recorder = new RunPhaseRecorder(new RunStore(_root), new TestClock(Start), new CapturingLogger(), _ => waits++);
+
+        // Capture
+        recorder.Enter(Ulid.New(), RunPhase.Acting);
+
+        // Assert
+        Assert.AreEqual(0, waits, "a later stage's write repairs a missed non-terminal one; no need to wait.");
     }
 
     [TestMethod]

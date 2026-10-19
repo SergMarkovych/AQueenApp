@@ -454,8 +454,8 @@ public sealed class RunStore
     // Windows, Move fails while any reader holds the file open, whereas Replace
     // succeeds against a reader that opened with FileShare.Delete (as TryReadProgress
     // does). A reader that opened WITHOUT FileShare.Delete still makes the swap throw;
-    // the stray .tmp is then removed and the caller (RunPhaseRecorder) logs and moves
-    // on, its next write carrying the full history.
+    // the stray .tmp is then removed and the exception reaches the caller
+    // (RunPhaseRecorder), which retries terminal phases briefly and otherwise logs.
     public void WriteProgress(RunProgress progress)
     {
         ArgumentNullException.ThrowIfNull(progress);
@@ -498,8 +498,7 @@ public sealed class RunStore
 
         try
         {
-            using var stream = new FileStream(
-                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var stream = OpenProgressForRead(path);
             return JsonSerializer.Deserialize<RunProgress>(stream, AQueenJson.Options);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
@@ -507,6 +506,11 @@ public sealed class RunStore
             return null;
         }
     }
+
+    // The one place the progress reader opens the file; shared with tests that hold it
+    // open across a WriteProgress swap.
+    internal static FileStream OpenProgressForRead(string path)
+        => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
     // True once anything has been written into the run's tree. A run rejected at the
     // validate_before_execute gate (or one that threw while planning) has none, which

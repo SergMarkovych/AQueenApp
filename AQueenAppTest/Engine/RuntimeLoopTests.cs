@@ -568,19 +568,21 @@ namespace AQueen.Tests.Engine
         }
 
         // AB#812: a run that throws instead of producing an outcome must not sit on its
-        // last stage forever — cancellation marks it Stopped, anything else Failed — and
-        // the original exception still reaches RunExecutionService unchanged.
+        // last stage forever — cancellation of the RUN's token marks it Stopped, anything
+        // else Failed (matching how RunExecutionService classifies the run) — and the
+        // original exception still reaches RunExecutionService unchanged.
         [TestMethod]
-        public async Task RunModeDispatcher_Governed_AntCancelled_RecordsStoppedAndRethrows()
+        public async Task RunModeDispatcher_Governed_RunTokenCancelled_RecordsStoppedAndRethrows()
         {
-            // Retrieve
-            var (dispatcher, provider, runStore) = BuildGovernedDispatch(new ThrowingAnt(new OperationCanceledException("owner stop")));
+            // Retrieve — the owner's stop cancels the run token while the ant is running.
+            using var runCts = new CancellationTokenSource();
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(new CancellingAnt(runCts, "owner stop"));
             using var _ = provider;
             var runId = Ulid.New();
 
             // Capture
             var thrown = await Assert.ThrowsExactlyAsync<OperationCanceledException>(
-                () => DispatchGovernedAsync(dispatcher, provider, runId)).ConfigureAwait(false);
+                () => DispatchGovernedAsync(dispatcher, provider, runId, runCts.Token)).ConfigureAwait(false);
 
             // Assert
             Assert.AreEqual("owner stop", thrown.Message, "the run's own exception propagates, not a recorder one.");
@@ -593,6 +595,26 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task RunModeDispatcher_Governed_TimeoutWithUncancelledRunToken_RecordsFailedAndRethrows()
+        {
+            // Retrieve — a model HttpClient timeout surfaces as TaskCanceledException while
+            // the run token is untouched; RunExecutionService records that run Failed.
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(new ThrowingAnt(new TaskCanceledException("model call timed out")));
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<TaskCanceledException>(
+                () => DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("model call timed out", thrown.Message, "the run's own exception propagates, not a recorder one.");
+            var progress = runStore.TryReadProgress(runId);
+            Assert.IsNotNull(progress);
+            Assert.AreEqual(RunPhase.Failed, progress.Phase, "a timeout is not an owner stop.");
+        }
+
+        [TestMethod]
         public async Task RunModeDispatcher_Governed_AntThrows_RecordsFailedAndRethrows()
         {
             // Retrieve
@@ -602,7 +624,7 @@ namespace AQueen.Tests.Engine
 
             // Capture
             var thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => DispatchGovernedAsync(dispatcher, provider, runId)).ConfigureAwait(false);
+                () => DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None)).ConfigureAwait(false);
 
             // Assert
             Assert.AreEqual("ant blew up", thrown.Message, "the run's own exception propagates, not a recorder one.");
@@ -627,10 +649,21 @@ namespace AQueen.Tests.Engine
             return (new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance), services.BuildServiceProvider(), runStore);
         }
 
-        private Task<Outcome> DispatchGovernedAsync(RunModeDispatcher dispatcher, IServiceProvider provider, Ulid runId)
+        private Task<Outcome> DispatchGovernedAsync(RunModeDispatcher dispatcher, IServiceProvider provider, Ulid runId, CancellationToken ct)
             => dispatcher.DispatchAsync(
                 RunMode.Governed, runId, $"Make all tests in {_fixtureDir} pass without modifying test files.",
-                _fixtureDir, null, provider, CancellationToken.None);
+                _fixtureDir, null, provider, ct);
+
+        // Models an owner stop landing mid-loop: the run token is cancelled, then the ant
+        // observes it.
+        private sealed class CancellingAnt(CancellationTokenSource runCts, string message) : IExecutionAnt
+        {
+            public Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext recall, CancellationToken ct)
+            {
+                runCts.Cancel();
+                return Task.FromException<AntRunResult>(new OperationCanceledException(message, runCts.Token));
+            }
+        }
 
         // Fault injection: the ant's loop throws mid-run, after the Queen has persisted
         // the contract (so the run tree exists).

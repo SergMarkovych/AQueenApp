@@ -59,7 +59,7 @@ namespace AQueen.App.BackgroundTasks
                             .ConfigureAwait(false);
                         phaseRecorder.Enter(runId, RunPhase.Finished);
                         return outcome;
-                    }).ConfigureAwait(false);
+                    }, ct).ConfigureAwait(false);
                 }
 
                 case RunMode.APrime:
@@ -71,7 +71,7 @@ namespace AQueen.App.BackgroundTasks
                             .RunAsync(runId, goal, workingDir, ct).ConfigureAwait(false);
                         phaseRecorder.Enter(runId, RunPhase.Finished);
                         return outcome;
-                    }).ConfigureAwait(false);
+                    }, ct).ConfigureAwait(false);
                 }
 
                 default:
@@ -83,14 +83,19 @@ namespace AQueen.App.BackgroundTasks
         // A run that throws gets a terminal mark before the exception continues. The mark
         // is only written when the run already has a run tree (EnterIfRunStarted), so a
         // contract rejected at the validate_before_execute gate still leaves none.
+        //
+        // Stopped means the RUN's token was cancelled — the same test RunExecutionService
+        // uses to mark the run Stopped. Any other OperationCanceledException (e.g. a model
+        // HttpClient timeout surfacing as TaskCanceledException) is a failure there, so it
+        // is a failure here too.
         private async Task<Outcome> RecordTerminalOnThrowAsync(
-            IRunPhaseRecorder phaseRecorder, Ulid runId, Func<Task<Outcome>> run)
+            IRunPhaseRecorder phaseRecorder, Ulid runId, Func<Task<Outcome>> run, CancellationToken ct)
         {
             try
             {
                 return await run().ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 RecordTerminal(phaseRecorder, runId, RunPhase.Stopped);
                 throw;
