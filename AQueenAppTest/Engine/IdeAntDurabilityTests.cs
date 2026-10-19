@@ -769,6 +769,12 @@ namespace AQueen.Tests.Engine
             public bool TryResolve(string runId, string answer) => false;
 
             public bool TryResolveSingle(string answer) => false;
+
+            public bool TryGetPendingQuestion(string runId, out string question)
+            {
+                question = null;
+                return false;
+            }
         }
 
         // Fake awaiter whose await is "pending" when the process dies: it throws
@@ -788,6 +794,12 @@ namespace AQueen.Tests.Engine
             public bool TryResolve(string runId, string answer) => false;
 
             public bool TryResolveSingle(string answer) => false;
+
+            public bool TryGetPendingQuestion(string runId, out string question)
+            {
+                question = null;
+                return false;
+            }
         }
 
         // Counts how many times the approval gate is consulted — the duplicate-request

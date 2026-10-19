@@ -244,6 +244,12 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
                 => throw new NotSupportedException("Unused in the answer path.");
+
+            public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
+                => throw new NotSupportedException("Unused in the answer path.");
+
+            public Task<Result> AnswerAsync(string runId, string answer)
+                => throw new NotSupportedException("Unused in the answer path.");
         }
 
         private sealed class UnusedCompletionNotifier : IRunCompletionNotifier

@@ -1,5 +1,6 @@
 using AQueen.App.Business.Run;
 using AQueen.Dto;
+using AQueen.Messages;
 using Microsoft.AspNetCore.Mvc;
 
 namespace AQueen.App.Controllers
@@ -50,5 +51,30 @@ namespace AQueen.App.Controllers
             var result = await runFacade.GetLedgerAsync(runId).ConfigureAwait(false);
             return result.IsSuccess ? Ok(result.Value) : NotFound(result.Error);
         }
+
+        // POST /api/runs/{runId}/cancel — request cancellation of a Pending/Running
+        // run. 202 (requested; poll for Stopped), 404 unknown run, 409 already terminal.
+        [HttpPost("{runId}/cancel")]
+        public async Task<IActionResult> CancelRun(string runId)
+        {
+            var result = await runFacade.CancelAsync(runId).ConfigureAwait(false);
+            return result.IsSuccess ? Accepted(result.Value) : ToErrorResult(result.Error);
+        }
+
+        // POST /api/runs/{runId}/answer — answer the question the run is parked on.
+        // 200 resumed, 400 blank answer, 404 unknown run, 409 no pending question.
+        [HttpPost("{runId}/answer")]
+        public async Task<IActionResult> AnswerRun(string runId, [FromBody] RunAnswerDto request)
+        {
+            var result = await runFacade.AnswerAsync(runId, request?.Answer).ConfigureAwait(false);
+            return result.IsSuccess ? Ok() : ToErrorResult(result.Error);
+        }
+
+        private ObjectResult ToErrorResult(ResultError error) => error.Code switch
+        {
+            RunErrorCodes.NotFound => NotFound(error),
+            RunErrorCodes.Conflict => Conflict(error),
+            _ => BadRequest(error),
+        };
     }
 }

@@ -47,5 +47,25 @@ namespace AQueen.Helper
                     $"api/runs/{Uri.EscapeDataString(runId)}/ledger", ct)
                 .ConfigureAwait(false);
         }
+
+        public async Task<RunAcceptedMessage> CancelRunAsync(string runId, CancellationToken ct = default)
+        {
+            using var response = await httpClient
+                .PostAsync(new Uri($"api/runs/{Uri.EscapeDataString(runId)}/cancel", UriKind.Relative), content: null, ct)
+                .ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            return await response.Content
+                .ReadFromJsonAsync<RunAcceptedMessage>(ct)
+                .ConfigureAwait(false);
+        }
+
+        public async Task AnswerRunAsync(string runId, string answer, CancellationToken ct = default)
+        {
+            using var response = await httpClient
+                .PostAsJsonAsync(
+                    $"api/runs/{Uri.EscapeDataString(runId)}/answer", new RunAnswerDto { Answer = answer }, ct)
+                .ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+        }
     }
 }

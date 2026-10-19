@@ -25,6 +25,12 @@ namespace AQueen.App.BackgroundTasks
         // no-op), true when an awaiter was resolved.
         bool TryResolve(string runId, string answer);
 
+        // AB#805: the question a run is currently parked on, for the web UI's
+        // "awaiting input" panel. True (with the question) only while an
+        // AwaitAnswerAsync for runId is parked and not yet answered; false (question
+        // null) once it is resolved, timed out, or cancelled, or for an unknown run.
+        bool TryGetPendingQuestion(string runId, out string question);
+
         // Single-awaiter fallback for the solo case (AB#451). When the owner's
         // /answer can't be correlated to a RunId (AskOwner's question goes out via a
         // one-way NotifyAsync, so the inbound message carries no matching thread id),
