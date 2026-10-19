@@ -177,7 +177,9 @@ namespace AQueen.App.Business.Run
 
             public int LastStepNumber { get; private set; }
 
-            public Money Cost => new(Usd, _costUsd.ToString(CultureInfo.InvariantCulture));
+            // Six decimals like every gateway's amounts ("0.000000"), but never rounded:
+            // a sum carrying more precision keeps it.
+            public Money Cost => new(Usd, _costUsd.ToString("0.000000############################", CultureInfo.InvariantCulture));
 
             public void Add(ModelCallAuditRow call, decimal costUsd)
             {

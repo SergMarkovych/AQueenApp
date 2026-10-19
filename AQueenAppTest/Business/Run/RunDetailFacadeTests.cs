@@ -306,8 +306,61 @@ namespace AQueen.Tests.Business.Run
 
             // Assert
             Assert.IsTrue(result.IsSuccess);
-            Assert.AreEqual("0.3", result.Value.Agents[0].Cost.Amount);
+            Assert.AreEqual("0.300000", result.Value.Agents[0].Cost.Amount);
             Assert.AreEqual(0.3m, decimal.Parse(result.Value.Totals.Cost.Amount, CultureInfo.InvariantCulture));
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_CostAmounts_PadToSixDecimalsButNeverRound()
+        {
+            // Arrange — a sum carrying more than the gateways' six decimals.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl",
+                CallLine(runId, "ide-ant", 1, "0.1234567") + "\n" + CallLine(runId, "gate1", 2, "0.000001") + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual("0.1234567", result.Value.Agents.Single(a => a.ActorId == "ide-ant").Cost.Amount);
+            Assert.AreEqual("0.000001", result.Value.Agents.Single(a => a.ActorId == "gate1").Cost.Amount);
+            Assert.AreEqual("0.1234577", result.Value.Totals.Cost.Amount);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_ActorWhoseEarliestCallIsLaterInTheFile_IsOrderedByThatCall()
+        {
+            // Arrange — file order alpha, beta; beta's second row is the run's earliest call.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl", string.Join("\n",
+                CallLine(runId, "alpha", 1, "0.1", startSecond: 20),
+                CallLine(runId, "beta", 2, "0.1", startSecond: 30),
+                CallLine(runId, "beta", 3, "0.1", startSecond: 5)) + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            CollectionAssert.AreEqual(new[] { "beta", "alpha" }, result.Value.Agents.Select(a => a.ActorId).ToArray());
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_FirstCallTie_IsBrokenByActorId()
+        {
+            // Arrange — same first-call instant; the file lists delta before charlie.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl", string.Join("\n",
+                CallLine(runId, "delta", 1, "0.1", startSecond: 40),
+                CallLine(runId, "charlie", 1, "0.1", startSecond: 40)) + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            CollectionAssert.AreEqual(new[] { "charlie", "delta" }, result.Value.Agents.Select(a => a.ActorId).ToArray());
         }
 
         [TestMethod]
@@ -336,7 +389,7 @@ namespace AQueen.Tests.Business.Run
             Assert.IsTrue(result.IsSuccess);
             Assert.AreEqual(0, result.Value.Agents.Count);
             Assert.AreEqual(0, result.Value.Totals.Calls);
-            Assert.AreEqual(0m, decimal.Parse(result.Value.Totals.Cost.Amount, CultureInfo.InvariantCulture));
+            Assert.AreEqual("0.000000", result.Value.Totals.Cost.Amount);
         }
 
         [TestMethod]
@@ -471,24 +524,25 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
-        public async Task WriteDiffSnapshotAsync_WhileAnApiReaderHoldsTheFile_SwapsTheDocumentIn()
+        [DataRow("contract.json")]
+        [DataRow("acceptance.json")]
+        [DataRow("diff.json")]
+        public async Task RunStoreWrite_WhileAnApiReaderHoldsTheFile_SwapsTheDocumentIn(string artifact)
         {
-            // Arrange — the API reader's open handle on the current diff.json. The engine's
+            // Arrange — the API reader's open handle on the current document. The engine's
             // File.Replace swap only succeeds against a reader that shares Delete.
             var runId = await StartedRunIdAsync().ConfigureAwait(false);
-            await _runStore.WriteDiffSnapshotAsync(LargeDiff(runId, 'a'), CancellationToken.None).ConfigureAwait(false);
-            var path = Path.Combine(_runsRoot, runId, "diff.json");
+            await WriteArtifactAsync(artifact, runId, "first-version").ConfigureAwait(false);
+            var path = Path.Combine(_runsRoot, runId, artifact);
 
             using (await RunArtifactReader.OpenSharedAsync(path, CancellationToken.None).ConfigureAwait(false))
             {
                 // Act
-                await _runStore.WriteDiffSnapshotAsync(LargeDiff(runId, 'z'), CancellationToken.None).ConfigureAwait(false);
+                await WriteArtifactAsync(artifact, runId, "second-version").ConfigureAwait(false);
             }
 
             // Assert — the new document is in place and no .tmp is left behind.
-            var result = await _facade.GetDiffAsync(runId).ConfigureAwait(false);
-            Assert.IsTrue(result.IsSuccess);
-            Assert.AreEqual('z', result.Value.Entries[0].AfterContent[0]);
+            StringAssert.Contains(await File.ReadAllTextAsync(path).ConfigureAwait(false), "second-version");
             Assert.IsFalse(File.Exists(path + ".tmp"));
         }
 
@@ -576,15 +630,47 @@ namespace AQueen.Tests.Business.Run
             await File.WriteAllTextAsync(Path.Combine(dir, fileName), content).ConfigureAwait(false);
         }
 
+        // Writes one of the three atomically-swapped artifacts through its real RunStore
+        // writer, with `marker` embedded in the document.
+        private async Task WriteArtifactAsync(string artifact, string runId, string marker)
+        {
+            var ulid = Ulid.Parse(runId);
+            switch (artifact)
+            {
+                case "contract.json":
+                    var fixture = await File.ReadAllTextAsync(
+                        Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", "contract.json")).ConfigureAwait(false);
+                    var contract = JsonSerializer.Deserialize<AQueen.Types.Contracts.ExecutionContract>(
+                        fixture, AQueen.Types.Serialization.AQueenJson.Options);
+                    await _runStore.WriteContractAsync(contract with { RunId = ulid, Goal = marker }, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    break;
+                case "acceptance.json":
+                    var now = DateTimeOffset.UtcNow;
+                    var decision = new AcceptanceDecision(
+                        marker, "task", "sha256:c", "sha256:e", AcceptanceVerdict.Accepted, 1, 4,
+                        new GateL1Result(GateStatus.Pass, 1, 1, now), new FalseCompletionGuard(EvidencePresent: true),
+                        new DecidedBy("acc-policy-1.0"), NextAction.EmitCompleted, now);
+                    await _runStore.WriteAcceptanceAsync(decision, ulid, CancellationToken.None).ConfigureAwait(false);
+                    break;
+                case "diff.json":
+                    var diff = new DiffSnapshot(ulid, [new DiffEntry(marker, DiffStatus.Added, "B", "A", string.Empty, "x")], Truncated: false);
+                    await _runStore.WriteDiffSnapshotAsync(diff, CancellationToken.None).ConfigureAwait(false);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(artifact), artifact, "not an atomically-written artifact");
+            }
+        }
+
         private static DiffSnapshot LargeDiff(string runId, char fill)
             => new(
                 Ulid.Parse(runId),
                 [new DiffEntry("src/Big.cs", DiffStatus.Modified, "BEFORE", "AFTER", new string('a', 250_000), new string(fill, 250_000))],
                 Truncated: false);
 
-        private static string CallLine(string runId, string actorId, int stepNumber, string costAmount, string currency = "USD")
+        private static string CallLine(string runId, string actorId, int stepNumber, string costAmount, string currency = "USD", int? startSecond = null)
         {
-            var startedAt = new DateTimeOffset(2026, 10, 19, 4, 45, stepNumber, TimeSpan.Zero);
+            var startedAt = new DateTimeOffset(2026, 10, 19, 4, 45, startSecond ?? stepNumber, TimeSpan.Zero);
             var row = new AQueen.Types.Gateway.ModelCallAuditRow(
                 CallId: Ulid.New(),
                 RunId: Ulid.Parse(runId),
