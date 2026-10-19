@@ -16,9 +16,11 @@ namespace AQueen.App.BackgroundTasks
     //
     // AB#810: a tombstone is only left for a run the index reports Pending/Running, and
     // dropped again if the run turned terminal meanwhile. The executor marks the index
-    // terminal BEFORE its finally Unregisters, so a Cancel that lands after the run's
-    // Unregister (or names an unknown/finished run) either never tombstones or sees the
-    // terminal status on its re-read and drops its own tombstone — none outlives the run.
+    // terminal BEFORE its finally Unregisters, so for any run the executor drives to a
+    // persisted terminal status, a Cancel that lands after the run's Unregister (or names
+    // an unknown/finished run) either never tombstones or sees the terminal status on its
+    // re-read and drops its own tombstone. A row left Pending/Running that is never driven
+    // again (not resumed, or its terminal write threw) can still strand one.
     public sealed class RunCancellationRegistry(IRunIndex runIndex) : IRunCancellationRegistry
     {
         private readonly ConcurrentDictionary<string, CancellationTokenSource> _byRun =

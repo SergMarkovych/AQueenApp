@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Globalization;
 using System.Linq;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Data.Runs;
@@ -156,37 +155,66 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
-        public async Task Cancel_RacingUnregister_NeverThrows()
+        public async Task Cancel_RacingTerminalThenUnregister_NeverThrows_AndLeavesNoTombstone()
         {
             // The live race the ObjectDisposedException guard exists for: a /control stop
-            // (Cancel) and the run's finally (Unregister -> Dispose) hit the same id at the
-            // same instant. Without the guard, Cancel can hit a just-disposed CTS and throw.
+            // (Cancel) and the run's finish (terminal write, then the finally's Unregister ->
+            // Dispose) hit the same live run at the same instant. Without the guard, Cancel
+            // can hit a just-disposed CTS and throw; without the AB#810 re-read, a Cancel
+            // landing after Unregister can strand a tombstone that cancels a later resume.
             var registry = new RunCancellationRegistry(_index);
             var failures = new ConcurrentBag<Exception>();
+            var orphaned = new List<string>();
 
             for (var i = 0; i < 2000; i++)
             {
-                var id = "run-" + i.ToString(CultureInfo.InvariantCulture);
+                var id = QueuedRunId();
+                _index.MarkRunning(id);
                 registry.Register(id, CancellationToken.None);
+                var stop = i % 2 == 0;
 
                 var cancel = Task.Run(() =>
                 {
                     try { registry.Cancel(id); }
                     catch (Exception ex) { failures.Add(ex); }
                 });
-                var unregister = Task.Run(() =>
+                var finish = Task.Run(() =>
                 {
-                    try { registry.Unregister(id); }
+                    try
+                    {
+                        if (stop)
+                        {
+                            _index.MarkStopped(id, RunInterruption.StoppedReason);
+                        }
+                        else
+                        {
+                            _index.Fail(id, "boom");
+                        }
+
+                        registry.Unregister(id);
+                    }
                     catch (Exception ex) { failures.Add(ex); }
                 });
-                await Task.WhenAll(cancel, unregister).ConfigureAwait(false);
+                await Task.WhenAll(cancel, finish).ConfigureAwait(false);
+
+                if (registry.Register(id, CancellationToken.None).IsCancellationRequested)
+                {
+                    orphaned.Add(id);
+                }
+
+                registry.Unregister(id);
             }
 
             Assert.AreEqual(
                 0,
                 failures.Count,
-                "Cancel racing Unregister must never throw: "
+                "Cancel racing the run's finish must never throw: "
                     + string.Join("; ", failures.Select(e => e.GetType().Name)));
+            Assert.AreEqual(
+                0,
+                orphaned.Count,
+                "A cancel racing the run's finish must never strand a tombstone: "
+                    + string.Join(", ", orphaned.Take(5)));
         }
 
         [TestMethod]
@@ -274,22 +302,54 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsTrue(token.IsCancellationRequested, "A tombstone for a still-live run must survive the re-read.");
         }
 
+        [TestMethod]
+        public void Cancel_TombstoneIsInPlace_BeforeTheStatusReRead()
+        {
+            // Retrieve — at the moment of the second status read, a Register stands in for the
+            // run's own drive and snapshots whether the tombstone has already landed.
+            var index = new SequencedStatusIndex(RunStatus.Running, RunStatus.Succeeded);
+            var registry = new RunCancellationRegistry(index);
+            bool? tombstonedAtReRead = null;
+            index.OnRead = read =>
+            {
+                if (read == 2)
+                {
+                    tombstonedAtReRead = registry.Register("run-racing", CancellationToken.None).IsCancellationRequested;
+                }
+            };
+
+            // Capture
+            registry.Cancel("run-racing");
+
+            // Assert — the re-read must come AFTER the add; read before it, a run finishing in
+            // between would Unregister ahead of the add and nothing would ever drop the tombstone.
+            Assert.IsTrue(tombstonedAtReRead, "The tombstone must already be in place when the status is re-read.");
+        }
+
         private string QueuedRunId() => _index.Register("goal", Path.GetTempPath()).RunId;
 
         // IRunIndex whose Get reports the given statuses in order (the last one repeats),
-        // to place a run's terminal transition between the registry's two reads.
+        // to place a run's terminal transition between the registry's two reads. OnRead
+        // fires with the 1-based read number before the status is returned.
         private sealed class SequencedStatusIndex(params RunStatus[] statuses) : IRunIndex
         {
             private int _reads;
 
-            public RunRecord Get(string runId) => new()
+            public Action<int> OnRead { get; set; }
+
+            public RunRecord Get(string runId)
             {
-                RunId = runId,
-                Goal = "goal",
-                WorkingDir = "wd",
-                CreatedAt = DateTimeOffset.UnixEpoch,
-                Status = statuses[Math.Min(_reads++, statuses.Length - 1)],
-            };
+                var read = ++_reads;
+                OnRead?.Invoke(read);
+                return new RunRecord
+                {
+                    RunId = runId,
+                    Goal = "goal",
+                    WorkingDir = "wd",
+                    CreatedAt = DateTimeOffset.UnixEpoch,
+                    Status = statuses[Math.Min(read, statuses.Length) - 1],
+                };
+            }
 
             public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
                 => throw new NotSupportedException();
