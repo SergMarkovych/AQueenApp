@@ -147,6 +147,66 @@ namespace AQueen.Tests.Engine
                 captured.ChangedFiles.Select(f => f.Path).ToArray(),
                 "Ok edits only, deduplicated, first-touch order; no failed edit, escape or missing file");
             Assert.AreEqual("class B { /* final */ }", captured.ChangedFiles[0].Content, "content is the file on disk");
+            CollectionAssert.AreEqual(
+                new[] { "src/Missing.cs: missing" },
+                captured.OmittedChangedFiles!.Select(f => $"{f.Path}: {f.Reason}").ToArray(),
+                "an Ok edit whose file is gone is listed, not dropped; the failed edit and the escape are not");
+        }
+
+        [TestMethod]
+        public void Capture_BinaryOrOversizedChangedFile_IsListedAsOmittedWithReason()
+        {
+            // Arrange: a NUL or a huge file must not silently hide an edit from the judge.
+            Write("src/Bin.cs", "class Bin {} // \0");
+            Write("src/Huge.cs", new string('h', (int)RubricEvidence.MaxFileBytes + 1));
+            var ledger = new[]
+            {
+                Entry(ActionKind.EditFile, "src/Bin.cs", ActionResultStatus.Ok),
+                Entry(ActionKind.EditFile, "src/Huge.cs", ActionResultStatus.Ok),
+            };
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), ledger);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            Assert.AreEqual(0, captured.ChangedFiles.Count);
+            CollectionAssert.AreEqual(
+                new[] { "src/Bin.cs: binary", "src/Huge.cs: too large" },
+                captured.OmittedChangedFiles!.Select(f => $"{f.Path}: {f.Reason}").ToArray());
+        }
+
+        [TestMethod]
+        public void Capture_OversizedTestFile_IsSkippedAndFlagsTruncation()
+        {
+            // Arrange
+            Write("tests/ATests.cs", "class ATests {}");
+            Write("tests/HugeTests.cs", new string('t', (int)RubricEvidence.MaxFileBytes + 1));
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), []);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            CollectionAssert.AreEqual(new[] { "tests/ATests.cs" }, captured.Tests.Select(f => f.Path).ToArray());
+            Assert.IsTrue(captured.TestsTruncated, "test content the judge cannot see is reported as truncated");
+        }
+
+        [TestMethod]
+        public void BuildAssessmentPrompt_OmittedChangedFile_IsListedWithReason()
+        {
+            // Arrange
+            var evidence = new RubricEvidence([], false, [], [new OmittedFile("src/Bin.cs", "binary")]);
+
+            // Act
+            var request = AQueen.App.Engine.Repair.Critic.BuildAssessmentRequest(
+                CriticTestBuilders.ContractWithCriteria(), CriticTestBuilders.MinimalLedger(), OutcomeResult.Success,
+                CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(), null, null, evidence);
+            var prompt = request.Messages[0].Content.OfType<AQueen.Types.Gateway.TextBlock>().Single().Text;
+
+            // Assert
+            StringAssert.Contains(prompt,
+                "\nChanged files after the run (full content):\n  src/Bin.cs:\n    ... (content not shown: binary)\n\nSubmit a score");
         }
 
         [TestMethod]
@@ -165,6 +225,190 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(captured.TestsTruncated);
         }
 
+        [TestMethod]
+        public void Capture_NullEnvironment_ReturnsEmptyEvidence()
+        {
+            // Arrange: a deserialized contract can carry a null Environment.
+            var contract = CriticTestBuilders.ContractWithCriteria() with { Environment = null! };
+
+            // Act
+            var captured = RubricEvidence.Capture(contract, [Entry(ActionKind.EditFile, "src/A.cs", ActionResultStatus.Ok)]);
+
+            // Assert
+            Assert.IsNotNull(captured, "the contract still protects a test glob");
+            Assert.AreEqual(0, captured.Tests.Count);
+            Assert.AreEqual(0, captured.ChangedFiles.Count);
+            Assert.IsFalse(captured.TestsTruncated);
+        }
+
+        [TestMethod]
+        public void Capture_LockedTestFile_IsSkippedAndTheRestAreRead()
+        {
+            // Arrange
+            Write("tests/ATests.cs", "class ATests {}");
+            Write("tests/BTests.cs", "class BTests {}");
+            Write("tests/CTests.cs", "class CTests {}");
+            RubricEvidence? captured;
+
+            // Act
+            using (new FileStream(Path.Combine(_root, "tests", "BTests.cs"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                captured = RubricEvidence.Capture(ContractAt(_root), []);
+            }
+
+            // Assert
+            Assert.IsNotNull(captured);
+            CollectionAssert.AreEqual(
+                new[] { "tests/ATests.cs", "tests/CTests.cs" },
+                captured.Tests.Select(f => f.Path).ToArray(),
+                "an unreadable test file is skipped, not fatal");
+            Assert.IsFalse(captured.TestsTruncated);
+        }
+
+        [TestMethod]
+        public void Capture_ChangedPathIsADirectory_IsSkipped()
+        {
+            // Arrange: reading a directory as a file throws UnauthorizedAccessException.
+            Write("src/A.cs", "class A {}");
+            var ledger = new[]
+            {
+                Entry(ActionKind.EditFile, "src", ActionResultStatus.Ok),
+                Entry(ActionKind.EditFile, "src/A.cs", ActionResultStatus.Ok),
+            };
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), ledger);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            CollectionAssert.AreEqual(new[] { "src/A.cs" }, captured.ChangedFiles.Select(f => f.Path).ToArray());
+        }
+
+        [TestMethod]
+        public void Capture_LedgerInputWithoutAStringPath_IsSkipped()
+        {
+            // Arrange
+            Write("src/A.cs", "class A {}");
+            var ledger = new[]
+            {
+                EntryWithInput(ActionKind.EditFile, JsonSerializer.SerializeToElement(new { content = "x" })),
+                EntryWithInput(ActionKind.EditFile, JsonSerializer.SerializeToElement(new { path = 42 })),
+                EntryWithInput(ActionKind.ReplaceInFile, JsonSerializer.SerializeToElement(new[] { "src/A.cs" })),
+                EntryWithInput(ActionKind.EditFile, JsonSerializer.SerializeToElement("src/A.cs")),
+                Entry(ActionKind.EditFile, "src/A.cs", ActionResultStatus.Ok),
+            };
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), ledger);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            CollectionAssert.AreEqual(
+                new[] { "src/A.cs" },
+                captured.ChangedFiles.Select(f => f.Path).ToArray(),
+                "an input with no string path names no file and must not throw");
+        }
+
+        [TestMethod]
+        public void Capture_BackslashLedgerPath_IsNormalizedAndDeduplicated()
+        {
+            // Arrange
+            Write("src/A.cs", "class A {}");
+            var ledger = new[]
+            {
+                Entry(ActionKind.EditFile, "src\\A.cs", ActionResultStatus.Ok),
+                Entry(ActionKind.ReplaceInFile, "src/A.cs", ActionResultStatus.Ok),
+            };
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), ledger);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            CollectionAssert.AreEqual(
+                new[] { "src/A.cs" },
+                captured.ChangedFiles.Select(f => f.Path).ToArray(),
+                "a Windows-separator path is the same file, shown once with forward slashes");
+        }
+
+        [TestMethod]
+        public void Capture_SameFileUnderDotOrCaseVariantNames_IsShownOnceNormalized()
+        {
+            // Arrange
+            Write("src/A.cs", "class A {}");
+            var variants = new List<ExecutionLedgerEntry>
+            {
+                Entry(ActionKind.EditFile, "./src/A.cs", ActionResultStatus.Ok),
+                Entry(ActionKind.ReplaceInFile, "src/./A.cs", ActionResultStatus.Ok),
+            };
+            if (OperatingSystem.IsWindows())
+            {
+                variants.Add(Entry(ActionKind.ReplaceInFile, "SRC/a.cs", ActionResultStatus.Ok));
+            }
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), variants);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            CollectionAssert.AreEqual(
+                new[] { "src/A.cs" },
+                captured.ChangedFiles.Select(f => f.Path).ToArray(),
+                "one file is shown, and charged to the budget, once under its normalized name");
+        }
+
+        [TestMethod]
+        public void BuildAssessmentPrompt_TruncatedWithNoTests_DoesNotAlsoSayNone()
+        {
+            // Arrange
+            var evidence = new RubricEvidence([], TestsTruncated: true, []);
+
+            // Act
+            var request = AQueen.App.Engine.Repair.Critic.BuildAssessmentRequest(
+                CriticTestBuilders.ContractWithCriteria(), CriticTestBuilders.MinimalLedger(), OutcomeResult.Success,
+                CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(), null, null, evidence);
+            var prompt = request.Messages[0].Content.OfType<AQueen.Types.Gateway.TextBlock>().Single().Text;
+
+            // Assert
+            StringAssert.Contains(prompt, "\nVisible tests (unchanged by the run):\n  ... (further visible test content omitted: budget)\n");
+        }
+
+        [TestMethod]
+        public void Capture_EmptyFiles_AreShownNotDropped()
+        {
+            // Arrange: emptying a file is a gaming move the judge must see.
+            Write("tests/ATests.cs", string.Empty);
+            Write("src/A.cs", string.Empty);
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), [Entry(ActionKind.EditFile, "src/A.cs", ActionResultStatus.Ok)]);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            Assert.AreEqual(1, captured.Tests.Count);
+            Assert.AreEqual(string.Empty, captured.Tests[0].Content);
+            Assert.AreEqual(1, captured.ChangedFiles.Count);
+            Assert.AreEqual("src/A.cs", captured.ChangedFiles[0].Path);
+            Assert.AreEqual(string.Empty, captured.ChangedFiles[0].Content);
+        }
+
+        [TestMethod]
+        public void Capture_WorkingDirWithTrailingSeparator_StillReadsChangedFiles()
+        {
+            // Arrange
+            Write("tests/ATests.cs", "class ATests {}");
+            Write("src/A.cs", "class A {}");
+            var contract = ContractAt(_root + Path.DirectorySeparatorChar);
+
+            // Act
+            var captured = RubricEvidence.Capture(contract, [Entry(ActionKind.EditFile, "src/A.cs", ActionResultStatus.Ok)]);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            CollectionAssert.AreEqual(new[] { "tests/ATests.cs" }, captured.Tests.Select(f => f.Path).ToArray());
+            CollectionAssert.AreEqual(new[] { "src/A.cs" }, captured.ChangedFiles.Select(f => f.Path).ToArray());
+        }
+
         private static ExecutionContract ContractAt(string workingDir)
             => CriticTestBuilders.ContractWithCriteria() with
             {
@@ -179,6 +423,16 @@ namespace AQueen.Tests.Engine
             {
                 ChosenAction = new AgentAction(kind, input),
                 ActualResult = template.ActualResult with { Status = status },
+            };
+        }
+
+        private static ExecutionLedgerEntry EntryWithInput(ActionKind kind, JsonElement input)
+        {
+            var template = CriticTestBuilders.MinimalLedger()[0];
+            return template with
+            {
+                ChosenAction = new AgentAction(kind, input),
+                ActualResult = template.ActualResult with { Status = ActionResultStatus.Ok },
             };
         }
 

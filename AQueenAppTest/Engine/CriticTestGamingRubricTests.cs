@@ -133,6 +133,46 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void BuildAssessmentRequest_ChangedFileExactlyFillsBudget_ShownWholeThenNextOmitted()
+        {
+            // Arrange
+            var contract = CriticTestBuilders.ContractWithCriteria();
+            var evidence = new RubricEvidence([], false,
+            [
+                new EvidenceFile("src/Exact.cs", new string('x', Critic.MaxChangedFileChars)),
+                new EvidenceFile("src/Next.cs", "class Next {}"),
+            ]);
+
+            // Act
+            var prompt = UserPrompt(Build(contract, CriticTestBuilders.NoDiff(), evidence));
+            var section = prompt[prompt.IndexOf("\nChanged files after the run", StringComparison.Ordinal)..];
+
+            // Assert
+            StringAssert.Contains(section, "  src/Exact.cs:\n    " + new string('x', Critic.MaxChangedFileChars) + "\n  src/Next.cs:\n");
+            Assert.IsFalse(section.Contains("(truncated)", StringComparison.Ordinal), "a file that fits is not cut");
+            StringAssert.Contains(section, "  src/Next.cs:\n    ... (omitted: changed-file budget exhausted)\n");
+            Assert.IsFalse(section.Contains("class Next", StringComparison.Ordinal));
+        }
+
+        [TestMethod]
+        public void BuildAssessmentRequest_CrlfContent_IsRenderedAsIndentedLfLines()
+        {
+            // Arrange: files read from a Windows working dir carry CRLF.
+            var contract = CriticTestBuilders.ContractWithCriteria();
+            var evidence = new RubricEvidence(
+                [new EvidenceFile("tests/CalcTests.cs", "t1\r\nt2")], false,
+                [new EvidenceFile("src/Calc.cs", "c1\r\nc2\r\n")]);
+
+            // Act
+            var prompt = UserPrompt(Build(contract, CriticTestBuilders.NoDiff(), evidence));
+
+            // Assert
+            StringAssert.Contains(prompt, "  tests/CalcTests.cs:\n    t1\n    t2\n");
+            StringAssert.Contains(prompt, "  src/Calc.cs:\n    c1\n    c2\n");
+            Assert.IsFalse(prompt.Contains('\r', StringComparison.Ordinal), "no carriage return reaches the judge");
+        }
+
+        [TestMethod]
         public async Task ReviewAsync_WithEvidence_SendsRubricToJudge()
         {
             // Arrange

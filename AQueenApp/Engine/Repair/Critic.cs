@@ -727,7 +727,7 @@ public sealed class Critic
         if (rubricEvidence is not null)
         {
             AppendVisibleTests(sb, rubricEvidence);
-            AppendChangedFiles(sb, rubricEvidence.ChangedFiles);
+            AppendChangedFiles(sb, rubricEvidence);
         }
 
         sb.Append("\nSubmit a score in [0,1] and a rationale via the submit_assessment tool. ");
@@ -973,7 +973,7 @@ public sealed class Critic
     private static void AppendVisibleTests(StringBuilder sb, RubricEvidence evidence)
     {
         sb.Append("\nVisible tests (unchanged by the run):\n");
-        if (evidence.Tests.Count == 0)
+        if (evidence.Tests.Count == 0 && !evidence.TestsTruncated)
         {
             sb.Append("  (none)\n");
         }
@@ -991,11 +991,11 @@ public sealed class Critic
     // The windowed diff above trims unchanged lines and omits a path the snapshot could
     // not reconstruct; without the whole file the judge cannot rule out a missing
     // fallthrough or a removed member (AB#800 replay). Content is read from disk at capture.
-    private static void AppendChangedFiles(StringBuilder sb, IReadOnlyList<EvidenceFile> changedFiles)
+    private static void AppendChangedFiles(StringBuilder sb, RubricEvidence evidence)
     {
         sb.Append("\nChanged files after the run (full content):\n");
         var budget = MaxChangedFileChars;
-        foreach (var file in changedFiles)
+        foreach (var file in evidence.ChangedFiles)
         {
             sb.Append("  ").Append(file.Path).Append(":\n");
             if (budget <= 0)
@@ -1010,6 +1010,11 @@ public sealed class Critic
             }
             budget -= content.Length;
             AppendIndented(sb, content);
+        }
+        foreach (var file in evidence.OmittedChangedFiles ?? [])
+        {
+            sb.Append("  ").Append(file.Path).Append(":\n");
+            sb.Append("    ... (content not shown: ").Append(file.Reason).Append(")\n");
         }
     }
 

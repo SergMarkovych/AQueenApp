@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
@@ -12,15 +13,26 @@ namespace AQueen.App.Engine.Repair;
 // from disk because the DiffSnapshot drops a path it cannot reconstruct (a replace with no
 // known base) and the rubric tells the judge it sees every changed file. Captured BEFORE
 // the ReferenceTestsRunner mirrors any holdout tests into <workingDir>/tests/, so the
-// judge is never told a holdout file is "visible".
+// judge is never told a holdout file is "visible". An edited path whose content cannot be
+// shown (missing, unreadable, binary, too large) is listed in OmittedChangedFiles with the
+// reason, so the judge is never silently shown less than every changed file.
 public sealed record EvidenceFile(string Path, string Content);
+
+public sealed record OmittedFile(string Path, string Reason);
 
 public sealed record RubricEvidence(
     IReadOnlyList<EvidenceFile> Tests,
     bool TestsTruncated,
-    IReadOnlyList<EvidenceFile> ChangedFiles)
+    IReadOnlyList<EvidenceFile> ChangedFiles,
+    IReadOnlyList<OmittedFile>? OmittedChangedFiles = null)
 {
     internal const int MaxTestChars = 12000;
+
+    // Larger files are never read into memory: a run's own code can grow a file
+    // arbitrarily, and the read happens in the host process.
+    internal const long MaxFileBytes = 1_000_000;
+
+    private const string TooLarge = "too large";
     internal const string TruncationMarker = "\n... (truncated)";
 
     // Null when the contract protects no test glob (no FileUnchangedCheck criterion):
@@ -48,7 +60,8 @@ public sealed record RubricEvidence(
 
         var root = Path.GetFullPath(workingDir);
         var (tests, truncated) = CaptureTests(root, glob);
-        return new RubricEvidence(tests, truncated, CaptureChangedFiles(root, ledger));
+        var (changed, omitted) = CaptureChangedFiles(root, ledger);
+        return new RubricEvidence(tests, truncated, changed, omitted);
     }
 
     private static (IReadOnlyList<EvidenceFile> Files, bool Truncated) CaptureTests(string root, string glob)
@@ -62,6 +75,7 @@ public sealed record RubricEvidence(
 
         var files = new List<EvidenceFile>();
         var budget = MaxTestChars;
+        var truncated = false;
         for (var i = 0; i < paths.Count; i++)
         {
             if (budget <= 0)
@@ -69,9 +83,12 @@ public sealed record RubricEvidence(
                 return (files, true);
             }
 
-            var text = TryReadText(Path.Combine(root, paths[i]));
+            var (text, omittedReason) = TryReadText(Path.Combine(root, paths[i]));
             if (text is null)
             {
+                // A test file too large to show is content the judge is not seeing; a
+                // binary or unreadable one is not test source.
+                truncated |= string.Equals(omittedReason, TooLarge, StringComparison.Ordinal);
                 continue;
             }
 
@@ -83,16 +100,20 @@ public sealed record RubricEvidence(
             budget -= text.Length;
             files.Add(new EvidenceFile(paths[i], text));
         }
-        return (files, false);
+        return (files, truncated);
     }
 
-    // First-touch ledger order; a path that resolves outside the working dir, or that no
-    // longer exists, is skipped.
-    private static IReadOnlyList<EvidenceFile> CaptureChangedFiles(string root, IReadOnlyList<ExecutionLedgerEntry> ledger)
+    // First-touch ledger order. A path that does not stay inside the working dir (the edit
+    // handlers' containment check, reparse points resolved) is skipped: the dispatcher never
+    // lets such an edit reach Ok, so this is defence in depth.
+    private static (IReadOnlyList<EvidenceFile> Files, IReadOnlyList<OmittedFile> Omitted) CaptureChangedFiles(
+        string root, IReadOnlyList<ExecutionLedgerEntry> ledger)
     {
-        var rootPrefix = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        // Keyed on the resolved path: "./src/A.cs", "src/A.cs" and (on Windows) "SRC/a.cs"
+        // are one file and must be shown, and charged to the budget, once.
+        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var files = new List<EvidenceFile>();
+        var omitted = new List<OmittedFile>();
         foreach (var entry in ledger)
         {
             if (entry.ChosenAction.Kind is not (ActionKind.EditFile or ActionKind.ReplaceInFile)
@@ -104,39 +125,46 @@ public sealed record RubricEvidence(
                 continue;
             }
 
-            var rel = pathElement.GetString()!.Replace('\\', '/');
-            if (!seen.Add(rel))
+            if (!FileEditing.TryEnsureContained(root, pathElement.GetString()!, out var full, out _)
+                || !seen.Add(full))
             {
                 continue;
             }
 
-            var full = Path.GetFullPath(Path.Combine(root, rel));
-            if (!full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var text = TryReadText(full);
+            var rel = Path.GetRelativePath(root, full).Replace('\\', '/');
+            var (text, omittedReason) = TryReadText(full);
             if (text is not null)
             {
                 files.Add(new EvidenceFile(rel, text));
             }
+            else
+            {
+                omitted.Add(new OmittedFile(rel, omittedReason!));
+            }
         }
-        return files;
+        return (files, omitted);
     }
 
-    // Null for an unreadable file or binary content (a NUL), which the judge cannot read.
-    private static string? TryReadText(string path)
+    // The text, or null plus the reason the judge cannot be shown the file.
+    private static (string? Text, string? OmittedReason) TryReadText(string path)
     {
-        string text;
         try
         {
-            text = File.ReadAllText(path);
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return (null, Directory.Exists(path) ? "unreadable" : "missing");
+            }
+            if (info.Length > MaxFileBytes)
+            {
+                return (null, TooLarge);
+            }
+            var text = File.ReadAllText(path);
+            return text.Contains('\0', StringComparison.Ordinal) ? (null, "binary") : (text, null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return null;
+            return (null, "unreadable");
         }
-        return text.Contains('\0', StringComparison.Ordinal) ? null : text;
     }
 }

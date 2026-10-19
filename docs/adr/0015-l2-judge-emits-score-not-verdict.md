@@ -153,4 +153,8 @@ The replay showed changed files from the diff's post-run content, and the
 shipped code reads them from disk. Both are the same final files for every
 replayed run, but no replayed run had a diff that dropped an edited path, so
 that case is unmeasured. Change the rule text only by re-running the replay;
-each replay row now records `systemPromptSha256`.
+each replay row now records `systemPromptSha256`. An edited path whose content
+cannot be shown (missing, unreadable, binary, over 1 MB, or past the 24000-char
+budget) is listed with the reason, but the judge can still score it 0.8 or more.
+A deterministic Concerns floor for incomplete evidence, and for disk content that
+differs from the diff, is AB#804.
