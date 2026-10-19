@@ -4,10 +4,11 @@ using AQueen.Types.Serialization;
 namespace AQueen.App.Business.Run
 {
     // Read side of the on-disk run artifacts the run API serves (runs/<runId>/).
-    // Every open shares ReadWrite | Delete: the engine appends to the .jsonl files and
-    // rewrites the .json ones while a run is live, and the File.ReadAll* helpers open
-    // with FileShare.Read — which fails the writer's open-for-write for as long as an
-    // API read holds the file. A dashboard poll must never fail an engine write.
+    // Every open shares ReadWrite | Delete: while a run is live the engine appends to the
+    // .jsonl files and swaps the .json ones in whole (RunStore.WriteAtomicAsync — its
+    // File.Replace needs FileShare.Delete), and the File.ReadAll* helpers open with
+    // FileShare.Read — which fails the engine's write for as long as an API read holds
+    // the file. A dashboard poll must never fail an engine write.
     internal static class RunArtifactReader
     {
         // One record per non-blank line; empty when the file does not exist yet.
@@ -48,11 +49,12 @@ namespace AQueen.App.Business.Run
         }
 
         // The deserialized document, or null when the file does not exist yet or is
-        // still empty (a writer's FileMode.Create truncates before it writes).
+        // zero-length. A non-empty document that fails to parse throws: RunStore swaps
+        // these files in whole, so a parse failure is corruption, not a torn read.
         public static async Task<T> ReadJsonAsync<T>(string path, CancellationToken ct)
             where T : class
         {
-            var stream = OpenShared(path);
+            var stream = await OpenSharedAsync(path, ct).ConfigureAwait(false);
             if (stream is null)
             {
                 return null;
@@ -72,7 +74,7 @@ namespace AQueen.App.Business.Run
         private static async Task<List<string>> ReadLinesAsync(string path, CancellationToken ct)
         {
             var lines = new List<string>();
-            var stream = OpenShared(path);
+            var stream = await OpenSharedAsync(path, ct).ConfigureAwait(false);
             if (stream is null)
             {
                 return lines;
@@ -88,24 +90,58 @@ namespace AQueen.App.Business.Run
             return lines;
         }
 
-        private static FileStream OpenShared(string path)
+        // On Windows, a reader opening during RunStore's File.Replace swap sees one of two
+        // brief windows instead of either document: a sharing violation (the swap holds
+        // the destination unshared) or no file at all (the old one is moved away before
+        // the new one lands). Both are retried within a small bound. A missing file still
+        // missing after that is "not written yet"; a sharing violation that outlasts the
+        // bound fails loud — a file held that long is a real problem, not a swap.
+        internal static async Task<FileStream> OpenSharedAsync(string path, CancellationToken ct)
         {
-            try
+            for (var attempt = 1; ; attempt++)
             {
-                return new FileStream(
-                    path,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete,
-                    bufferSize: 4096,
-                    FileOptions.Asynchronous | FileOptions.SequentialScan);
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-            {
-                // Not written yet (run still Pending, or it stopped before producing it).
-                return null;
+                try
+                {
+                    return new FileStream(
+                        path,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete,
+                        bufferSize: 4096,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan);
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    // No run tree yet (run still Pending).
+                    return null;
+                }
+                catch (FileNotFoundException) when (attempt >= MissingRetryAttempts)
+                {
+                    // Not written yet (or the run stopped before producing it).
+                    return null;
+                }
+                catch (FileNotFoundException)
+                {
+                    // Possibly mid-swap: look again after the delay below.
+                }
+                catch (IOException ex) when (attempt < SharingRetryAttempts && IsSharingViolation(ex))
+                {
+                    // Mid-swap: look again after the delay below.
+                }
+
+                await Task.Delay(SwapRetryDelay, ct).ConfigureAwait(false);
             }
         }
+
+        private const int MissingRetryAttempts = 3;
+
+        private const int SharingRetryAttempts = 10;
+
+        private static readonly TimeSpan SwapRetryDelay = TimeSpan.FromMilliseconds(10);
+
+        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) as HRESULTs.
+        private static bool IsSharingViolation(IOException ex)
+            => ex.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021);
 
         // A torn write only ever affects the FINAL record. A line is the last
         // content line when every later line is blank, so a parse failure there is

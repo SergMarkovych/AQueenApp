@@ -120,9 +120,10 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
-        public async Task GetContractAsync_FileTruncatedByAnInFlightRewrite_FailsNotAvailable()
+        public async Task GetContractAsync_ZeroLengthFile_FailsNotAvailable()
         {
-            // Arrange — FileMode.Create truncates before the writer's single write lands.
+            // Arrange — a zero-length file holds no document at all. RunStore's atomic
+            // writers never leave one; the reader still treats it as "not written yet".
             var runId = await StartedRunIdAsync().ConfigureAwait(false);
             await WriteRunFileAsync(runId, "contract.json", string.Empty).ConfigureAwait(false);
 
@@ -423,6 +424,75 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        public async Task GetDiffAsync_WhileTheEngineRewritesALargeDiff_NeverServesATornDocument()
+        {
+            // Arrange — a ~500K-char diff.json that the engine keeps rewriting while the
+            // API polls it. An in-place write (truncate + chunked writes) is readable
+            // mid-write and fails to parse; the atomic swap never is. Detection is
+            // probabilistic (it needs a read to overlap a write) but a pass is not.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await _runStore.WriteDiffSnapshotAsync(LargeDiff(runId, 'a'), CancellationToken.None).ConfigureAwait(false);
+            const int rewrites = 20;
+            var writer = Task.Run(async () =>
+            {
+                for (var i = 0; i < rewrites; i++)
+                {
+                    var fill = (char)('b' + (i % 20));
+                    await _runStore.WriteDiffSnapshotAsync(LargeDiff(runId, fill), CancellationToken.None).ConfigureAwait(false);
+                }
+            });
+
+            // Act
+            var reads = 0;
+            var failures = new List<string>();
+            while (!writer.IsCompleted)
+            {
+                try
+                {
+                    var result = await _facade.GetDiffAsync(runId).ConfigureAwait(false);
+                    if (!result.IsSuccess)
+                    {
+                        failures.Add(result.Error.Code);
+                    }
+                }
+                catch (JsonException ex)
+                {
+                    failures.Add(ex.Message);
+                }
+
+                reads++;
+            }
+
+            await writer.ConfigureAwait(false);
+
+            // Assert — every read parsed a whole document; the writer never failed.
+            Assert.IsTrue(reads > 0, "the reader must have polled while the writer ran");
+            Assert.AreEqual(0, failures.Count, $"{failures.Count} of {reads} reads failed: {string.Join(" | ", failures.Take(3))}");
+        }
+
+        [TestMethod]
+        public async Task WriteDiffSnapshotAsync_WhileAnApiReaderHoldsTheFile_SwapsTheDocumentIn()
+        {
+            // Arrange — the API reader's open handle on the current diff.json. The engine's
+            // File.Replace swap only succeeds against a reader that shares Delete.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await _runStore.WriteDiffSnapshotAsync(LargeDiff(runId, 'a'), CancellationToken.None).ConfigureAwait(false);
+            var path = Path.Combine(_runsRoot, runId, "diff.json");
+
+            using (await RunArtifactReader.OpenSharedAsync(path, CancellationToken.None).ConfigureAwait(false))
+            {
+                // Act
+                await _runStore.WriteDiffSnapshotAsync(LargeDiff(runId, 'z'), CancellationToken.None).ConfigureAwait(false);
+            }
+
+            // Assert — the new document is in place and no .tmp is left behind.
+            var result = await _facade.GetDiffAsync(runId).ConfigureAwait(false);
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual('z', result.Value.Entries[0].AfterContent[0]);
+            Assert.IsFalse(File.Exists(path + ".tmp"));
+        }
+
+        [TestMethod]
         public async Task GetDiffAsync_UnknownRun_FailsNotFound()
         {
             // Act
@@ -505,6 +575,12 @@ namespace AQueen.Tests.Business.Run
             Directory.CreateDirectory(dir);
             await File.WriteAllTextAsync(Path.Combine(dir, fileName), content).ConfigureAwait(false);
         }
+
+        private static DiffSnapshot LargeDiff(string runId, char fill)
+            => new(
+                Ulid.Parse(runId),
+                [new DiffEntry("src/Big.cs", DiffStatus.Modified, "BEFORE", "AFTER", new string('a', 250_000), new string(fill, 250_000))],
+                Truncated: false);
 
         private static string CallLine(string runId, string actorId, int stepNumber, string costAmount, string currency = "USD")
         {

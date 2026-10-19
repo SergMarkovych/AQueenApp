@@ -55,7 +55,7 @@ public sealed class RunStore
         var dir = RunDirectory(contract.RunId);
         Directory.CreateDirectory(dir);
         var json = JsonSerializer.Serialize(contract, AQueenJson.Indented);
-        await File.WriteAllTextAsync(Path.Combine(dir, "contract.json"), json, Utf8NoBom, ct)
+        await WriteAtomicAsync(Path.Combine(dir, "contract.json"), json, ct)
             .ConfigureAwait(false);
     }
 
@@ -438,7 +438,7 @@ public sealed class RunStore
         }
 
         var json = JsonSerializer.Serialize(sealed_, AQueenJson.Indented);
-        await File.WriteAllTextAsync(Path.Combine(dir, "acceptance.json"), json, Utf8NoBom, ct)
+        await WriteAtomicAsync(Path.Combine(dir, "acceptance.json"), json, ct)
             .ConfigureAwait(false);
     }
 
@@ -448,18 +448,14 @@ public sealed class RunStore
         var dir = RunDirectory(snapshot.RunId);
         Directory.CreateDirectory(dir);
         var json = JsonSerializer.Serialize(snapshot, AQueenJson.Indented);
-        await File.WriteAllTextAsync(Path.Combine(dir, "diff.json"), json, Utf8NoBom, ct)
+        await WriteAtomicAsync(Path.Combine(dir, "diff.json"), json, ct)
             .ConfigureAwait(false);
     }
 
     // AB#812: the run's current pipeline stage. Rewritten on every stage entry while
-    // the run is live and read concurrently by the HTTP layer, so the document is
-    // written to a .tmp sibling and then swapped in whole — never written in place.
-    // An existing file is swapped with File.Replace, not File.Move(overwrite): on
-    // Windows, Move fails while any reader holds the file open, whereas Replace
-    // succeeds against a reader that opened with FileShare.Delete (as TryReadProgress
-    // does). A reader that opened WITHOUT FileShare.Delete still makes the swap throw;
-    // the stray .tmp is then removed and the exception reaches the caller
+    // the run is live and read concurrently by the HTTP layer, so it goes through the
+    // same .tmp-then-swap as the AB#813 artifacts (see SwapIntoPlace). A swap that
+    // throws removes the stray .tmp and the exception reaches the caller
     // (RunPhaseRecorder), which retries terminal phases briefly and otherwise logs.
     public void WriteProgress(RunProgress progress)
     {
@@ -467,24 +463,60 @@ public sealed class RunStore
         ArgumentException.ThrowIfNullOrEmpty(progress.RunId);
         var dir = Path.Combine(_runsRoot, progress.RunId);
         Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, "progress.json");
+        WriteAtomic(Path.Combine(dir, "progress.json"), JsonSerializer.Serialize(progress, AQueenJson.Options));
+    }
+
+    // AB#813: contract.json / acceptance.json / diff.json are read by the run API while
+    // the run is live. These artifacts are execution truth: a failed write or swap
+    // removes the stray .tmp and rethrows — never best-effort.
+    private static async Task WriteAtomicAsync(string path, string contents, CancellationToken ct)
+    {
         var tmp = path + ".tmp";
         try
         {
-            File.WriteAllText(tmp, JsonSerializer.Serialize(progress, AQueenJson.Options), Utf8NoBom);
-            if (File.Exists(path))
-            {
-                File.Replace(tmp, path, destinationBackupFileName: null);
-            }
-            else
-            {
-                File.Move(tmp, path);
-            }
+            await File.WriteAllTextAsync(tmp, contents, Utf8NoBom, ct).ConfigureAwait(false);
+            SwapIntoPlace(tmp, path);
+        }
+        catch
+        {
+            DeleteBestEffort(tmp);
+            throw;
+        }
+    }
+
+    // Synchronous twin of WriteAtomicAsync for WriteProgress (AB#812): same swap,
+    // same .tmp cleanup, rethrown for the caller to decide.
+    private static void WriteAtomic(string path, string contents)
+    {
+        var tmp = path + ".tmp";
+        try
+        {
+            File.WriteAllText(tmp, contents, Utf8NoBom);
+            SwapIntoPlace(tmp, path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             DeleteBestEffort(tmp);
             throw;
+        }
+    }
+
+    // Writing a live-read document in place (truncate, then chunked writes) lets a
+    // concurrent reader parse a torn document, so it is written to a .tmp sibling and
+    // swapped in whole. An existing file is swapped with File.Replace, not
+    // File.Move(overwrite): on Windows, Move fails while any reader holds the file open,
+    // whereas Replace succeeds against a reader that opened with FileShare.Delete (as
+    // TryReadProgress and RunArtifactReader do). A reader that opened WITHOUT
+    // FileShare.Delete still makes the swap throw.
+    private static void SwapIntoPlace(string tmp, string path)
+    {
+        if (File.Exists(path))
+        {
+            File.Replace(tmp, path, destinationBackupFileName: null);
+        }
+        else
+        {
+            File.Move(tmp, path);
         }
     }
 
@@ -535,7 +567,8 @@ public sealed class RunStore
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Best-effort: a leftover .tmp is overwritten by the next write.
+            // Best-effort: the original failure is the one worth surfacing, and a leftover
+            // .tmp is overwritten by the next write.
         }
     }
 
