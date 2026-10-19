@@ -482,7 +482,9 @@ public sealed class ClaudeCliModelGateway : IModelGateway
             Outcome: outcome,
             ErrorClass: errorClass,
             RequestHash: requestHash,
-            ResponseHash: responseHash);
+            ResponseHash: responseHash,
+            Provider: ModelProviders.ClaudeCli,
+            Host: null);
 
     private static readonly JsonSerializerOptions CliJson = new()
     {

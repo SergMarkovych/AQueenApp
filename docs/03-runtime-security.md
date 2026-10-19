@@ -220,6 +220,8 @@ ModelCallAuditRow {
   errorClass           : string?         // present iff outcome != success
   requestHash          : string          // sha256 of canonical request JSON, hex
   responseHash         : string?         // sha256 of canonical response JSON; absent on failure
+  provider             : string?         // AB#822: serving gateway — "anthropic" | "claude-cli" | "ollama" | "llamacpp"; absent on pre-AB#822 rows
+  host                 : string?         // AB#822: serving endpoint host[:port] only (never userinfo/path/query); absent for claude-cli
 }
 ```
 

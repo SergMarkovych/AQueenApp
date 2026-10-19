@@ -81,12 +81,13 @@ public sealed class OllamaModelGateway : IModelGateway
         {
             var attemptStart = _clock.GetUtcNow();
             var callId = Ulid.New();
+            using var client = _httpFactory.CreateClient(HttpClientName);
+            var host = ModelProviders.HostOf(client.BaseAddress);
 
             try
             {
                 var ollamaRequest = BuildOllamaRequest(request);
                 var requestJson = JsonSerializer.Serialize(ollamaRequest, OllamaJson);
-                using var client = _httpFactory.CreateClient(HttpClientName);
                 using var requestContent = new StringContent(requestJson, Encoding.UTF8, "application/json");
                 using var httpResponse = await client
                     .PostAsync(new Uri("api/chat", UriKind.Relative), requestContent, ct)
@@ -129,7 +130,8 @@ public sealed class OllamaModelGateway : IModelGateway
                     outcome: "success",
                     errorClass: null,
                     requestHash: requestHash,
-                    responseHash: HashJson(response)), ct).ConfigureAwait(false);
+                    responseHash: HashJson(response),
+                    host: host), ct).ConfigureAwait(false);
 
                 return response;
             }
@@ -144,7 +146,8 @@ public sealed class OllamaModelGateway : IModelGateway
                     outcome: "retried",
                     errorClass: ex.GetType().Name,
                     requestHash: requestHash,
-                    responseHash: null), ct).ConfigureAwait(false);
+                    responseHash: null,
+                    host: host), ct).ConfigureAwait(false);
                 await Task.Delay(RetryPolicy.ComputeBackoff(attempt, _jitter), ct).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -156,7 +159,8 @@ public sealed class OllamaModelGateway : IModelGateway
                     outcome: "failed",
                     errorClass: ex.GetType().Name,
                     requestHash: requestHash,
-                    responseHash: null), ct).ConfigureAwait(false);
+                    responseHash: null,
+                    host: host), ct).ConfigureAwait(false);
                 throw;
             }
         }
@@ -426,7 +430,8 @@ public sealed class OllamaModelGateway : IModelGateway
         string outcome,
         string errorClass,
         string requestHash,
-        string responseHash)
+        string responseHash,
+        string host)
         => new(
             CallId: callId,
             RunId: request.RunId,
@@ -448,7 +453,9 @@ public sealed class OllamaModelGateway : IModelGateway
             Outcome: outcome,
             ErrorClass: errorClass,
             RequestHash: requestHash,
-            ResponseHash: responseHash);
+            ResponseHash: responseHash,
+            Provider: ModelProviders.Ollama,
+            Host: host);
 
     // --- Internal wire types for Ollama /api/chat ---
 
