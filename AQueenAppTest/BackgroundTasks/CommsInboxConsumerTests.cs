@@ -858,6 +858,18 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<Result> AnswerAsync(string runId, string answer)
                 => throw new NotSupportedException("The consumer answers via IRunInputAwaiter, not the facade.");
+
+            public Task<Result<RunContractMessage>> GetContractAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("The consumer never reads run detail.");
+
+            public Task<Result<RunAcceptanceMessage>> GetAcceptanceAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("The consumer never reads run detail.");
+
+            public Task<Result<RunAgentsMessage>> GetAgentsAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("The consumer never reads run detail.");
+
+            public Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("The consumer never reads run detail.");
         }
     }
 }

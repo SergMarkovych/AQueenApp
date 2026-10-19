@@ -124,5 +124,17 @@ namespace AQueen.Tests.BackgroundTasks
             IReadOnlyList<ExecutionLedgerEntry> entries = _ledgers.TryGetValue(runId, out var list) ? [.. list] : [];
             return Task.FromResult(Result<IReadOnlyList<ExecutionLedgerEntry>>.Ok(entries));
         }
+
+        public Task<Result<RunContractMessage>> GetContractAsync(string runId, CancellationToken ct = default)
+            => throw new NotSupportedException("Telegram paths never read run detail.");
+
+        public Task<Result<RunAcceptanceMessage>> GetAcceptanceAsync(string runId, CancellationToken ct = default)
+            => throw new NotSupportedException("Telegram paths never read run detail.");
+
+        public Task<Result<RunAgentsMessage>> GetAgentsAsync(string runId, CancellationToken ct = default)
+            => throw new NotSupportedException("Telegram paths never read run detail.");
+
+        public Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default)
+            => throw new NotSupportedException("Telegram paths never read run detail.");
     }
 }

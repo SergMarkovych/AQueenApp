@@ -62,6 +62,42 @@ namespace AQueen.App.Controllers
             return result.IsSuccess ? Ok(result.Value) : NotFound(result.Error);
         }
 
+        // GET /api/runs/{runId}/contract — the sealed contract's criteria and budgets.
+        // 200, 204 not sealed yet, 404 unknown run.
+        [HttpGet("{runId}/contract")]
+        public async Task<IActionResult> GetContract(string runId, CancellationToken ct)
+        {
+            var result = await runFacade.GetContractAsync(runId, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
+        // GET /api/runs/{runId}/acceptance — the Critic's gate scores and verdict.
+        // 200, 204 no decision (not judged yet, or an APrime run), 404 unknown run.
+        [HttpGet("{runId}/acceptance")]
+        public async Task<IActionResult> GetAcceptance(string runId, CancellationToken ct)
+        {
+            var result = await runFacade.GetAcceptanceAsync(runId, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
+        // GET /api/runs/{runId}/agents — per-actor model-call activity, live while the
+        // run executes. 200 (empty before the first call), 404 unknown run.
+        [HttpGet("{runId}/agents")]
+        public async Task<IActionResult> GetAgents(string runId, CancellationToken ct)
+        {
+            var result = await runFacade.GetAgentsAsync(runId, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
+        // GET /api/runs/{runId}/diff — the run's file changes.
+        // 200, 204 not captured yet, 404 unknown run.
+        [HttpGet("{runId}/diff")]
+        public async Task<IActionResult> GetDiff(string runId, CancellationToken ct)
+        {
+            var result = await runFacade.GetDiffAsync(runId, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
         // POST /api/runs/{runId}/cancel — request cancellation of a Pending/Running
         // run. 202 (requested; poll for Stopped), 404 unknown run, 409 already terminal.
         [HttpPost("{runId}/cancel")]
@@ -80,10 +116,11 @@ namespace AQueen.App.Controllers
             return result.IsSuccess ? Ok() : ToErrorResult(result.Error);
         }
 
-        private ObjectResult ToErrorResult(ResultError error) => error.Code switch
+        private IActionResult ToErrorResult(ResultError error) => error.Code switch
         {
             RunErrorCodes.NotFound => NotFound(error),
             RunErrorCodes.Conflict => Conflict(error),
+            RunErrorCodes.NotAvailable => NoContent(),
             _ => BadRequest(error),
         };
     }

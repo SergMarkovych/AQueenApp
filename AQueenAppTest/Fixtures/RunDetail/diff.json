@@ -1,0 +1,14 @@
+{
+  "runId": "01M597NS7XQRA22T711DD2VBK2",
+  "entries": [
+    {
+      "path": "src/Calculator.cs",
+      "status": 1,
+      "beforeHash": "62969157704D63FAB5DCBE5052CBF3B72395240D6CF1AEB8D0C4FC8AF3E87524",
+      "afterHash": "4A13FC8E2D32EE1485ADA609D1F06244587CF5DCF28CBB524993AFD8932139B2",
+      "beforeContent": "namespace SampleProject;\r\n\r\npublic static class Calculator\r\n{\r\n    // Deliberate bug for AQueen v1 demo: should return x \u002B y.\r\n    // The IdeAnt loop must observe the failing test, identify this operator\r\n    // typo, and patch it via edit_file.\r\n    public static int Add(int x, int y) =\u003E x - y;\r\n}\r\n",
+      "afterContent": "namespace SampleProject;\r\n\r\npublic static class Calculator\r\n{\r\n    // Deliberate bug for AQueen v1 demo: should return x \u002B y.\r\n    // The IdeAnt loop must observe the failing test, identify this operator\r\n    // typo, and patch it via edit_file.\r\n    public static int Add(int x, int y) =\u003E x \u002B y;\r\n}\r\n"
+    }
+  ],
+  "truncated": false
+}

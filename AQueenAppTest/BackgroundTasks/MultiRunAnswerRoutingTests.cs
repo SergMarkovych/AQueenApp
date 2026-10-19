@@ -250,6 +250,18 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<Result> AnswerAsync(string runId, string answer)
                 => throw new NotSupportedException("Unused in the answer path.");
+
+            public Task<Result<RunContractMessage>> GetContractAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("Unused in the answer path.");
+
+            public Task<Result<RunAcceptanceMessage>> GetAcceptanceAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("Unused in the answer path.");
+
+            public Task<Result<RunAgentsMessage>> GetAgentsAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("Unused in the answer path.");
+
+            public Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("Unused in the answer path.");
         }
 
         private sealed class UnusedCompletionNotifier : IRunCompletionNotifier

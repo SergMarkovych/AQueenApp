@@ -1,0 +1,42 @@
+{
+  "decisionId": "dec-01M597NSCYQSPARTKTBNV7MNYB-a1",
+  "taskId": "01M597NSCYQSPARTKTBNV7MNYB",
+  "contractRef": "sha256:2f5bebf0b218294c7c232744fa2f5adbfb4fd7242ccb2132c9fead0f93515c7c",
+  "evidenceRef": "sha256:feae7d8b93a707ac65585a182109829467581c60b100b5c867a8b19900eb7090",
+  "verdict": "accepted",
+  "attempt": 1,
+  "maxAttempts": 4,
+  "gateL1": {
+    "status": "pass",
+    "criteriaTotal": 2,
+    "criteriaPassed": 2,
+    "ranAt": "2026-10-19T04:46:20.3085777+00:00"
+  },
+  "falseCompletionGuard": {
+    "evidencePresent": true,
+    "bornVerified": true,
+    "requiresVerification": true
+  },
+  "decidedBy": {
+    "policyVersion": "acc-policy-1.0",
+    "component": "critic",
+    "deterministicDecision": true
+  },
+  "nextAction": "emit_completed",
+  "createdAt": "2026-10-19T04:46:20.3085777+00:00",
+  "gateL2": {
+    "status": "pass",
+    "score": 0.97,
+    "threshold": 0.8,
+    "holdoutApplied": false,
+    "ranAt": "2026-10-19T04:46:20.3085777+00:00",
+    "judges": [
+      {
+        "judgeId": "critic-primary",
+        "score": 0.97
+      }
+    ]
+  },
+  "ledgerEventRef": "f226b0a2cc38cea1e257a3c0d83b76de5e0b2f040e61c09bb5f5128bb35ea308",
+  "schemaVersion": "1.0"
+}

@@ -64,6 +64,7 @@ namespace AQueen.App.Data.Runs
                     OutcomeResult.Stopped => RunStatus.Stopped,
                     _ => RunStatus.Failed,
                 };
+                record.CompletedAt = _clock.GetUtcNow();
             }
         }
 
@@ -73,6 +74,7 @@ namespace AQueen.App.Data.Runs
             {
                 record.Error = error;
                 record.Status = RunStatus.Failed;
+                record.CompletedAt = _clock.GetUtcNow();
             }
         }
 
@@ -82,6 +84,7 @@ namespace AQueen.App.Data.Runs
             {
                 record.Error = reason;
                 record.Status = RunStatus.Stopped;
+                record.CompletedAt = _clock.GetUtcNow();
             }
         }
     }

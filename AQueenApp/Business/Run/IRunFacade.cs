@@ -19,6 +19,18 @@ namespace AQueen.App.Business.Run
         // The run's ExecutionLedger entries, read back from ledger.jsonl.
         Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId);
 
+        // AB#813 run-detail reads, projected from the run's on-disk artifacts. Each
+        // fails NotFound for an unknown run; the single-document reads fail
+        // NotAvailable while their artifact is not written yet.
+        Task<Result<RunContractMessage>> GetContractAsync(string runId, CancellationToken ct = default);
+
+        Task<Result<RunAcceptanceMessage>> GetAcceptanceAsync(string runId, CancellationToken ct = default);
+
+        // Per-actor model-call activity; empty (never NotAvailable) before the first call.
+        Task<Result<RunAgentsMessage>> GetAgentsAsync(string runId, CancellationToken ct = default);
+
+        Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default);
+
         // AB#805: requests cancellation of a Pending/Running run through the shared
         // per-run cancellation registry. Fails NotFound for an unknown run and
         // Conflict once the run is terminal; success means "requested", not "stopped".

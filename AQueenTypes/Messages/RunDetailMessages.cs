@@ -1,0 +1,184 @@
+using System.Text.Json.Serialization;
+using AQueen.Types;
+using AQueen.Types.Acceptance;
+using AQueen.Types.Enums;
+using AQueen.Types.Time;
+
+namespace AQueen.Messages
+{
+    // AB#813: run-detail projections of the on-disk run artifacts (runs/<runId>/).
+    // Each is a deliberately small, stable view — not the raw artifact — so the
+    // engine's file schemas can evolve without breaking dashboard consumers.
+
+    // GET /api/runs/{runId}/contract body: the sealed contract's criteria and budgets.
+    public class RunContractMessage
+    {
+        public string Goal { get; set; }
+
+        public IReadOnlyList<RunCriterionMessage> Criteria { get; set; }
+
+        public int MaxSteps { get; set; }
+
+        // Wall-clock budget as an ISO 8601 duration (e.g. "PT15M") — the same wire
+        // form contract.json uses, typed for .NET consumers via Duration.
+        public Duration Timeout { get; set; }
+
+        public int TokenBudget { get; set; }
+
+        public Money CostBudget { get; set; }
+    }
+
+    public class RunCriterionMessage
+    {
+        public string Id { get; set; }
+
+        public string Description { get; set; }
+
+        // True when the criterion is withheld from the producer (AB#749) and
+        // evaluated only by the Critic.
+        public bool Holdout { get; set; }
+
+        // The contract's check discriminator: exitCode | fileUnchanged |
+        // referenceTests | domainCheck.
+        public string CheckKind { get; set; }
+    }
+
+    // GET /api/runs/{runId}/acceptance body: the Critic's latest acceptance decision.
+    public class RunAcceptanceMessage
+    {
+        public AcceptanceVerdict Verdict { get; set; }
+
+        public NextAction NextAction { get; set; }
+
+        public RunGateL1Message GateL1 { get; set; }
+
+        // Null when the L2 (semantic) gate never ran for the decision.
+        public RunGateL2Message GateL2 { get; set; }
+    }
+
+    public class RunGateL1Message
+    {
+        public GateStatus Status { get; set; }
+
+        public int CriteriaTotal { get; set; }
+
+        public int CriteriaPassed { get; set; }
+
+        public IReadOnlyList<RunGateL1FailureMessage> Failures { get; set; }
+    }
+
+    public class RunGateL1FailureMessage
+    {
+        public string CriterionId { get; set; }
+
+        public string Message { get; set; }
+    }
+
+    public class RunGateL2Message
+    {
+        public GateL2Status Status { get; set; }
+
+        // Null when the gate was skipped without a judge score.
+        public double? Score { get; set; }
+
+        public double Threshold { get; set; }
+
+        public bool HoldoutApplied { get; set; }
+
+        public IReadOnlyList<RunJudgeScoreMessage> Judges { get; set; }
+    }
+
+    public class RunJudgeScoreMessage
+    {
+        public string JudgeId { get; set; }
+
+        public double Score { get; set; }
+    }
+
+    // GET /api/runs/{runId}/agents body: model-call activity per actor (from
+    // model-calls.jsonl), ordered by first call, plus the run-wide totals. Served
+    // while the run is live, so it reflects the calls recorded so far. Costs are
+    // exact decimal sums in USD — the only currency the model gateways price in.
+    public class RunAgentsMessage
+    {
+        public IReadOnlyList<RunAgentActivityMessage> Agents { get; set; }
+
+        public RunAgentTotalsMessage Totals { get; set; }
+    }
+
+    public class RunAgentActivityMessage
+    {
+        public string ActorId { get; set; }
+
+        public int Calls { get; set; }
+
+        public long InputTokens { get; set; }
+
+        public long OutputTokens { get; set; }
+
+        public long CacheReadTokens { get; set; }
+
+        public long CacheCreationTokens { get; set; }
+
+        public Money Cost { get; set; }
+
+        public long TotalDurationMs { get; set; }
+
+        // Start of the actor's earliest call.
+        public DateTimeOffset FirstCallAt { get; set; }
+
+        // Finish of the actor's latest call.
+        public DateTimeOffset LastCallAt { get; set; }
+
+        // Highest ledger step the actor made a call on (0 for post-loop roles
+        // such as the critic).
+        public int LastStepNumber { get; set; }
+    }
+
+    public class RunAgentTotalsMessage
+    {
+        public int Calls { get; set; }
+
+        public long InputTokens { get; set; }
+
+        public long OutputTokens { get; set; }
+
+        public long CacheReadTokens { get; set; }
+
+        public long CacheCreationTokens { get; set; }
+
+        public Money Cost { get; set; }
+
+        public long TotalDurationMs { get; set; }
+    }
+
+    // GET /api/runs/{runId}/diff body: the run's file changes (diff.json).
+    public class RunDiffMessage
+    {
+        // True when the engine capped the snapshot and some changes are omitted.
+        public bool Truncated { get; set; }
+
+        public IReadOnlyList<RunDiffEntryMessage> Entries { get; set; }
+    }
+
+    public class RunDiffEntryMessage
+    {
+        public string Path { get; set; }
+
+        public RunDiffEntryStatus Status { get; set; }
+
+        public string BeforeContent { get; set; }
+
+        public string AfterContent { get; set; }
+    }
+
+    // Wire form of a diff entry's change kind. Separate from the engine's
+    // DiffStatus, which diff.json persists numerically and the SemanticGrader reads.
+    [JsonConverter(typeof(SnakeCaseLowerEnumConverter<RunDiffEntryStatus>))]
+    public enum RunDiffEntryStatus
+    {
+        Added,
+        Modified,
+        Deleted,
+    }
+}
