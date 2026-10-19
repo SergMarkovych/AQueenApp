@@ -1,9 +1,11 @@
+using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using Microsoft.EntityFrameworkCore;
 
 namespace AQueen.App.Data
 {
-    // EF Core context for the AQueen run index. Holds the queryable Run table;
+    // EF Core context for the AQueen run index. Holds the queryable Run table (and,
+    // AB#821, the Project table runs can be started for);
     // the ExecutionLedger and model-call audit stay on disk as JSONL (the
     // hybrid-persistence decision — EF for the index, JSONL for the trail).
     public class AQueenContext : DbContext
@@ -13,6 +15,8 @@ namespace AQueen.App.Data
         }
 
         public DbSet<RunEntity> Runs { get; set; }
+
+        public DbSet<ProjectEntity> Projects { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -27,8 +31,24 @@ namespace AQueen.App.Data
                 entity.Property(x => x.ChannelId).HasMaxLength(200);
                 entity.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
                 entity.Property(x => x.Mode).HasConversion<string>().HasMaxLength(20);
+                entity.Property(x => x.ProjectId).HasMaxLength(26);
                 entity.HasIndex(x => x.Status);
                 entity.HasIndex(x => x.CreatedAt);
+                entity.HasIndex(x => x.ProjectId);
+            });
+
+            // AB#821: no unique index on Name or NormalizedWorkingDir — both are unique
+            // only among non-archived projects, enforced by EfProjectStore.
+            modelBuilder.Entity<ProjectEntity>(entity =>
+            {
+                entity.ToTable("Project");
+                entity.HasKey(x => x.Id);
+                entity.Property(x => x.Id).HasMaxLength(26);
+                entity.Property(x => x.Name).IsRequired().HasMaxLength(100);
+                entity.Property(x => x.WorkingDir).IsRequired().HasMaxLength(1000);
+                entity.Property(x => x.NormalizedWorkingDir).IsRequired().HasMaxLength(1000);
+                entity.Property(x => x.ChannelId).HasMaxLength(100);
+                entity.Property(x => x.DefaultRunMode).HasConversion<string>().HasMaxLength(20);
             });
         }
     }

@@ -74,11 +74,13 @@ namespace AQueen.Tests.BackgroundTasks
 
     // IRunFacade stub: StartRunAsync hands back a fixed run id, GetRunAsync reports
     // Running with the seeded goal, GetLedgerAsync serves a per-run mutable ledger so
-    // a test can grow it between progress ticks.
+    // a test can grow it between progress ticks. GetChannelIdAsync reports the started
+    // request's ChannelId, as the real facade does for a run without a project.
     internal sealed class TelegramStubRunFacade : IRunFacade
     {
         private readonly ConcurrentDictionary<string, List<ExecutionLedgerEntry>> _ledgers = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, string> _goals = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, string> _channels = new(StringComparer.Ordinal);
 
         public string NextRunId { get; set; } = "01HTTPRUN0000000000000000A";
 
@@ -88,12 +90,19 @@ namespace AQueen.Tests.BackgroundTasks
 
         public void SeedGoal(string runId, string goal) => _goals[runId] = goal;
 
+        public void SeedChannel(string runId, string channelId) => _channels[runId] = channelId;
+
         public void AppendStep(string runId, ExecutionLedgerEntry entry)
             => _ledgers.GetOrAdd(runId, _ => []).Add(entry);
 
         public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request)
         {
             StartedRequests.Add(request);
+            if (request?.ChannelId is not null)
+            {
+                _channels[NextRunId] = request.ChannelId;
+            }
+
             return Task.FromResult(Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
             {
                 RunId = NextRunId,
@@ -109,8 +118,10 @@ namespace AQueen.Tests.BackgroundTasks
                 Goal = _goals.GetValueOrDefault(runId),
             }));
 
-        public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync()
+        public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false)
             => Task.FromResult(Result<IReadOnlyList<RunMessage>>.Ok([]));
+
+        public Task<string> GetChannelIdAsync(string runId) => Task.FromResult(_channels.GetValueOrDefault(runId));
 
         public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
             => throw new NotSupportedException("Telegram paths cancel via IRunCancellationRegistry, not the facade.");

@@ -13,8 +13,14 @@ namespace AQueen.App.Business.Run
         // Current status + outcome (outcome is null until the run finishes).
         Task<Result<RunMessage>> GetRunAsync(string runId);
 
-        // All registered runs, most-recent-first.
-        Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync();
+        // Registered runs, most-recent-first. AB#821: projectId keeps only the runs
+        // attributed to that project (none for an unknown id); activeOnly keeps only
+        // Pending / Running runs.
+        Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false);
+
+        // AB#821: the Comms channel the run was registered with — the request's, or its
+        // project's default. Null when it has none or the run is unknown.
+        Task<string> GetChannelIdAsync(string runId);
 
         // The run's ExecutionLedger entries, read back from ledger.jsonl.
         Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId);

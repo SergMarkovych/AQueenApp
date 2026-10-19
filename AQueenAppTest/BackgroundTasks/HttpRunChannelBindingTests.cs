@@ -75,6 +75,29 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task StartRun_ForProjectWithAChannel_BindsTheChannelTheRunWasRegisteredWith()
+        {
+            // Retrieve — AB#821: the request names no channel; the facade registered the
+            // run with its project's channel, and that is the one the run is bound to.
+            var fixture = new Fixture();
+            var facade = new TelegramStubRunFacade { NextRunId = RunId };
+            facade.SeedChannel(RunId, "project-channel");
+            var controller = fixture.BuildController(facade: facade);
+
+            // Capture
+            var response = await controller.StartRun(new RunRequestDto
+            {
+                Goal = "make the build green",
+                ProjectId = "01HV0M5W2K7Z3PXY7ZB9C0NTR1",
+            }).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsInstanceOfType<AcceptedAtActionResult>(response);
+            Assert.AreEqual("project-channel", fixture.ChannelMap.Get(RunId));
+            Assert.AreEqual("project-channel", fixture.Comms.CreatedTopics.Single().ChannelId);
+        }
+
+        [TestMethod]
         public async Task StartRun_RunAlreadyTerminalWhenBound_GetsCompletionNotice_AndNothingStaysRegistered()
         {
             // Retrieve — the executor finished the run (Failed) before the binder ran, so
@@ -130,9 +153,9 @@ namespace AQueen.Tests.BackgroundTasks
 
             public OwnerRunCompletionNotifier Notifier { get; }
 
-            public RunsController BuildController(string runId = RunId)
+            public RunsController BuildController(string runId = RunId, TelegramStubRunFacade facade = null)
                 => new(
-                    new TelegramStubRunFacade { NextRunId = runId },
+                    facade ?? new TelegramStubRunFacade { NextRunId = runId },
                     new RunChannelBinder(
                         Comms,
                         TopicMap,

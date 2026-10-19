@@ -12,7 +12,8 @@ namespace AQueen.Dto
         [StringLength(2000, MinimumLength = 1)]
         public string Goal { get; set; }
 
-        [Required]
+        // Required unless ProjectId is set (the project supplies it), so presence is
+        // checked by the facade rather than [Required].
         [StringLength(1000, MinimumLength = 1)]
         public string WorkingDir { get; set; }
 
@@ -31,5 +32,9 @@ namespace AQueen.Dto
         // to the RunRecord so resume rebinds to it directly. Absent for HTTP-started
         // runs and existing callers.
         public string? ChannelId { get; set; }
+
+        // AB#821: start the run for a project. The project supplies WorkingDir and
+        // defaults ChannelId and RunMode; it must exist and not be archived.
+        public string? ProjectId { get; set; }
     }
 }

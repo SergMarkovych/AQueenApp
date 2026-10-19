@@ -110,6 +110,7 @@ namespace AQueen.Tests.BackgroundTasks
                 registry,
                 new AQueen.Tests.Business.Run.StubRunInputAwaiter(),
                 AQueen.Tests.Business.Run.StubWorkingDirPolicy.Unconfigured,
+                new AQueen.App.Data.Projects.InMemoryProjectStore(TimeProvider.System),
                 NullLogger<AQueen.App.Business.Run.RunFacade>.Instance);
             var cancel = await facade.CancelAsync(runId).ConfigureAwait(false);
 
@@ -203,7 +204,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             public string FailedWith { get; private set; }
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null)
                 => throw new NotSupportedException();
 
             public RunRecord Get(string runId) => null;

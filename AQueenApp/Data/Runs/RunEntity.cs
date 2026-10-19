@@ -41,5 +41,9 @@ namespace AQueen.App.Data.Runs
         // WorkingDir. Nullable so rows created before the column existed read back
         // as null and fall back to the WorkingDir reverse-map.
         public string ChannelId { get; set; }
+
+        // AB#821: the project the run was started for. Null for runs started without
+        // one and for rows created before the column existed.
+        public string ProjectId { get; set; }
     }
 }

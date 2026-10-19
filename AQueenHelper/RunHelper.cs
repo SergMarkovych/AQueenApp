@@ -41,6 +41,25 @@ namespace AQueen.Helper
                 .ConfigureAwait(false);
         }
 
+        public async Task<IReadOnlyList<RunMessage>> GetRunsAsync(string projectId, bool activeOnly, CancellationToken ct = default)
+        {
+            var query = new List<string>(2);
+            if (!string.IsNullOrWhiteSpace(projectId))
+            {
+                query.Add($"projectId={Uri.EscapeDataString(projectId)}");
+            }
+
+            if (activeOnly)
+            {
+                query.Add("status=active");
+            }
+
+            var path = query.Count == 0 ? "api/runs" : $"api/runs?{string.Join('&', query)}";
+            return await httpClient
+                .GetFromJsonAsync<IReadOnlyList<RunMessage>>(path, ct)
+                .ConfigureAwait(false);
+        }
+
         public async Task<IReadOnlyList<ExecutionLedgerEntry>> GetLedgerAsync(string runId, CancellationToken ct = default)
         {
             return await httpClient

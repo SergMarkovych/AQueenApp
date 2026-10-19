@@ -1,5 +1,6 @@
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
+using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 
 namespace AQueen.App.DependencyInjection;
@@ -14,6 +15,10 @@ public static partial class ServicesExtensions
         // contexts per operation via IDbContextFactory, so there is no captive
         // scoped dependency. InMemoryRunIndex remains for tests.
         services.AddSingleton<IRunIndex, EfRunIndex>();
+
+        // AB#821: the project store, same shape and lifetime as the run index (a
+        // context per operation via IDbContextFactory). InMemoryProjectStore for tests.
+        services.AddSingleton<IProjectStore, EfProjectStore>();
         services.AddSingleton<RunQueue>();
 
         // AB#555: the run-mode execution seam. Singleton — it is stateless and

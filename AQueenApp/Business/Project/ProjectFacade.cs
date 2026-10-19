@@ -1,0 +1,233 @@
+using System.Runtime.InteropServices;
+using AQueen.App.Business.Run;
+using AQueen.App.Data.Projects;
+using AQueen.App.Data.Runs;
+using AQueen.Dto;
+using AQueen.Messages;
+using AQueen.Types.Enums;
+using Microsoft.Extensions.Logging;
+
+namespace AQueen.App.Business.Project
+{
+    public class ProjectFacade(
+        IProjectStore projectStore,
+        IRunIndex runIndex,
+        IWorkingDirPolicy workingDirPolicy,
+        ILogger<ProjectFacade> logger) : IProjectFacade
+    {
+        private const int MaxNameLength = 100;
+        private const int MaxChannelIdLength = 100;
+        private const int MaxWorkingDirLength = 1000;
+
+        public Task<Result<IReadOnlyList<ProjectMessage>>> GetProjectsAsync(bool includeArchived)
+        {
+            var projects = projectStore.GetAll();
+            var stats = TaskStats(projects);
+            IReadOnlyList<ProjectMessage> messages = projects
+                .Where(p => includeArchived || !p.Archived)
+                .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(p => p.Name, StringComparer.Ordinal)
+                .Select(p => ToMessage(p, stats))
+                .ToList();
+
+            return Task.FromResult(Result<IReadOnlyList<ProjectMessage>>.Ok(messages));
+        }
+
+        public Task<Result<ProjectMessage>> GetProjectAsync(string projectId)
+        {
+            var project = projectStore.Get(projectId);
+            if (project is null)
+            {
+                return Task.FromResult(NotFound<ProjectMessage>(projectId));
+            }
+
+            var projects = projectStore.GetAll();
+            return Task.FromResult(Result<ProjectMessage>.Ok(ToMessage(project, TaskStats(projects))));
+        }
+
+        public Task<Result<ProjectMessage>> CreateProjectAsync(ProjectRequestDto request)
+        {
+            var draft = Validate(request);
+            if (!draft.IsSuccess)
+            {
+                return Task.FromResult(Result<ProjectMessage>.Fail(draft.Error.Code, draft.Error.Message));
+            }
+
+            var write = projectStore.Create(draft.Value);
+            if (write.Status != ProjectWriteStatus.Saved)
+            {
+                return Task.FromResult(WriteFailure(write.Status, null, draft.Value));
+            }
+
+            logger.LogInformation("Project {ProjectId} created: {ProjectName}.", write.Project.ProjectId, LogText.Escape(write.Project.Name));
+
+            // A new project already owns the earlier runs in its directory.
+            var projects = projectStore.GetAll();
+            return Task.FromResult(Result<ProjectMessage>.Ok(ToMessage(write.Project, TaskStats(projects))));
+        }
+
+        public Task<Result<ProjectMessage>> UpdateProjectAsync(string projectId, ProjectRequestDto request)
+        {
+            if (projectStore.Get(projectId) is null)
+            {
+                return Task.FromResult(NotFound<ProjectMessage>(projectId));
+            }
+
+            var draft = Validate(request);
+            if (!draft.IsSuccess)
+            {
+                return Task.FromResult(Result<ProjectMessage>.Fail(draft.Error.Code, draft.Error.Message));
+            }
+
+            var write = projectStore.Update(projectId, draft.Value);
+            if (write.Status != ProjectWriteStatus.Saved)
+            {
+                return Task.FromResult(WriteFailure(write.Status, projectId, draft.Value));
+            }
+
+            logger.LogInformation("Project {ProjectId} updated.", projectId);
+            var projects = projectStore.GetAll();
+            return Task.FromResult(Result<ProjectMessage>.Ok(ToMessage(write.Project, TaskStats(projects))));
+        }
+
+        public Task<Result> ArchiveProjectAsync(string projectId)
+        {
+            var project = projectStore.Get(projectId);
+            if (project is null)
+            {
+                return Task.FromResult(Result.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}"));
+            }
+
+            var stats = TaskStats(projectStore.GetAll());
+            if (stats.TryGetValue(project.ProjectId, out var projectStats) && projectStats.Active > 0)
+            {
+                return Task.FromResult(Result.Fail(
+                    ProjectErrorCodes.Conflict,
+                    $"project {projectId} has {projectStats.Active} pending or running task(s); stop them before archiving."));
+            }
+
+            if (!projectStore.Archive(projectId))
+            {
+                return Task.FromResult(Result.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}"));
+            }
+
+            logger.LogInformation("Project {ProjectId} archived.", projectId);
+            return Task.FromResult(Result.Ok());
+        }
+
+        // Trims name and channelId; the working dir goes through the same policy a run
+        // start applies (allowed roots first, then existence).
+        private Result<ProjectDraft> Validate(ProjectRequestDto request)
+        {
+            if (request is null)
+            {
+                return Result<ProjectDraft>.Fail(ProjectErrorCodes.Invalid, "name and workingDir are required.");
+            }
+
+            var name = request.Name?.Trim();
+            if (string.IsNullOrEmpty(name) || name.Length > MaxNameLength)
+            {
+                return Result<ProjectDraft>.Fail(
+                    ProjectErrorCodes.Invalid, $"name is required and must be at most {MaxNameLength} characters.");
+            }
+
+            var channelId = string.IsNullOrWhiteSpace(request.ChannelId) ? null : request.ChannelId.Trim();
+            if (channelId?.Length > MaxChannelIdLength)
+            {
+                return Result<ProjectDraft>.Fail(
+                    ProjectErrorCodes.Invalid, $"channelId must be at most {MaxChannelIdLength} characters.");
+            }
+
+            // The enum converter also binds integers; reject an out-of-range one here.
+            if (request.DefaultRunMode is { } mode && !Enum.IsDefined(mode))
+            {
+                return Result<ProjectDraft>.Fail(ProjectErrorCodes.Invalid, $"defaultRunMode is not a known mode: {mode}");
+            }
+
+            var workingDir = request.WorkingDir;
+            if (string.IsNullOrWhiteSpace(workingDir))
+            {
+                return Result<ProjectDraft>.Fail(RunErrorCodes.WorkingDirNotFound, "workingDir is required.");
+            }
+
+            if (workingDir.Length > MaxWorkingDirLength)
+            {
+                return Result<ProjectDraft>.Fail(
+                    ProjectErrorCodes.Invalid, $"workingDir must be at most {MaxWorkingDirLength} characters.");
+            }
+
+            var verdict = workingDirPolicy.Evaluate(workingDir);
+            if (verdict == WorkingDirVerdict.OutsideRoots)
+            {
+                logger.LogWarning("Project rejected: workingDir {WorkingDir} is outside the allowed roots.", LogText.Escape(workingDir));
+                return Result<ProjectDraft>.Fail(
+                    RunErrorCodes.WorkingDirNotAllowed, workingDirPolicy.OutsideRootsMessage(workingDir));
+            }
+
+            var normalized = ProjectWorkingDir.Normalize(workingDir);
+            if (verdict == WorkingDirVerdict.NotFound || normalized is null)
+            {
+                return Result<ProjectDraft>.Fail(RunErrorCodes.WorkingDirNotFound, $"workingDir does not exist: {workingDir}");
+            }
+
+            return Result<ProjectDraft>.Ok(
+                new ProjectDraft(name, workingDir, normalized, channelId, request.DefaultRunMode ?? RunMode.Governed));
+        }
+
+        private static Result<ProjectMessage> WriteFailure(ProjectWriteStatus status, string projectId, ProjectDraft draft) => status switch
+        {
+            ProjectWriteStatus.NotFound => NotFound<ProjectMessage>(projectId),
+            ProjectWriteStatus.NameTaken => Result<ProjectMessage>.Fail(
+                ProjectErrorCodes.Conflict, $"a project named \"{draft.Name}\" already exists."),
+            _ => Result<ProjectMessage>.Fail(
+                ProjectErrorCodes.Conflict, $"another project already uses workingDir: {draft.WorkingDir}"),
+        };
+
+        private static Result<T> NotFound<T>(string projectId)
+            => Result<T>.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}");
+
+        // Active (Pending / Running) count and latest CreatedAt per project id, over
+        // every run attributed to a project.
+        private Dictionary<string, ProjectTaskStats> TaskStats(IReadOnlyList<ProjectRecord> projects)
+        {
+            var attribution = new RunProjectAttribution(projects);
+            var stats = new Dictionary<string, ProjectTaskStats>(StringComparer.Ordinal);
+            foreach (var run in runIndex.GetAll())
+            {
+                var projectId = attribution.ProjectIdOf(run);
+                if (projectId is null)
+                {
+                    continue;
+                }
+
+                stats.TryGetValue(projectId, out var current);
+                var active = run.Status is RunStatus.Pending or RunStatus.Running ? 1 : 0;
+                stats[projectId] = new ProjectTaskStats(
+                    current.Active + active,
+                    current.LastTaskAt is { } last && last >= run.CreatedAt ? last : run.CreatedAt);
+            }
+
+            return stats;
+        }
+
+        private static ProjectMessage ToMessage(ProjectRecord project, Dictionary<string, ProjectTaskStats> stats)
+        {
+            stats.TryGetValue(project.ProjectId, out var projectStats);
+            return new ProjectMessage
+            {
+                ProjectId = project.ProjectId,
+                Name = project.Name,
+                WorkingDir = project.WorkingDir,
+                ChannelId = project.ChannelId,
+                DefaultRunMode = project.DefaultRunMode,
+                CreatedAt = project.CreatedAt,
+                Archived = project.Archived,
+                ActiveTaskCount = projectStats.Active,
+                LastTaskAt = projectStats.LastTaskAt,
+            };
+        }
+
+        [StructLayout(LayoutKind.Auto)]
+        private readonly record struct ProjectTaskStats(int Active, DateTimeOffset? LastTaskAt);
+    }
+}

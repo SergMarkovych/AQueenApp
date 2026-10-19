@@ -1,5 +1,7 @@
 using System.Text.Json;
 using AQueen.App.BackgroundTasks;
+using AQueen.App.Business.Project;
+using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
@@ -22,6 +24,7 @@ namespace AQueen.App.Business.Run
         IRunCancellationRegistry cancellation,
         IRunInputAwaiter inputAwaiter,
         IWorkingDirPolicy workingDirPolicy,
+        IProjectStore projectStore,
         ILogger<RunFacade> logger) : IRunFacade
     {
         // Default payload for a domain selected without an explicit payload —
@@ -31,32 +34,66 @@ namespace AQueen.App.Business.Run
 
         public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request)
         {
+            var forProject = !string.IsNullOrWhiteSpace(request?.ProjectId);
             if (request is null
                 || string.IsNullOrWhiteSpace(request.Goal)
-                || string.IsNullOrWhiteSpace(request.WorkingDir))
+                || (!forProject && string.IsNullOrWhiteSpace(request.WorkingDir)))
             {
-                return Result<RunAcceptedMessage>.Fail("ERRRUN001", "goal and workingDir are required.");
+                return Result<RunAcceptedMessage>.Fail(
+                    "ERRRUN001", forProject ? "goal is required." : "goal and workingDir are required.");
+            }
+
+            var workingDir = request.WorkingDir;
+            var channelId = request.ChannelId;
+            var requestedMode = request.RunMode;
+            string projectId = null;
+
+            // AB#821: a run for a project works in the project's directory and defaults
+            // to its channel and run mode; the policy below still judges that directory.
+            if (forProject)
+            {
+                var project = projectStore.Get(request.ProjectId);
+                if (project is null || project.Archived)
+                {
+                    return Result<RunAcceptedMessage>.Fail(
+                        ProjectErrorCodes.NotFound,
+                        project is null
+                            ? $"project not found: {request.ProjectId}"
+                            : $"project {request.ProjectId} is archived and cannot start new tasks.");
+                }
+
+                if (!string.IsNullOrWhiteSpace(request.WorkingDir)
+                    && !ProjectWorkingDir.AreSame(ProjectWorkingDir.Normalize(request.WorkingDir), project.NormalizedWorkingDir))
+                {
+                    return Result<RunAcceptedMessage>.Fail(
+                        ProjectErrorCodes.Invalid, $"workingDir conflicts with the project: {request.WorkingDir} is not {project.WorkingDir}");
+                }
+
+                workingDir = project.WorkingDir;
+                channelId = string.IsNullOrWhiteSpace(request.ChannelId) ? project.ChannelId : request.ChannelId;
+                requestedMode ??= project.DefaultRunMode;
+                projectId = project.ProjectId;
             }
 
             // AB#809: the allowed-roots verdict comes first, so an outside path is refused
             // as outside whether or not it exists (no existence probe for it).
-            var verdict = workingDirPolicy.Evaluate(request.WorkingDir);
+            var verdict = workingDirPolicy.Evaluate(workingDir);
             if (verdict == WorkingDirVerdict.OutsideRoots)
             {
-                logger.LogWarning("Run start rejected: workingDir {WorkingDir} is outside the allowed roots.", LogText.Escape(request.WorkingDir));
+                logger.LogWarning("Run start rejected: workingDir {WorkingDir} is outside the allowed roots.", LogText.Escape(workingDir));
                 return Result<RunAcceptedMessage>.Fail(
-                    RunErrorCodes.WorkingDirNotAllowed, workingDirPolicy.OutsideRootsMessage(request.WorkingDir));
+                    RunErrorCodes.WorkingDirNotAllowed, workingDirPolicy.OutsideRootsMessage(workingDir));
             }
 
             if (verdict == WorkingDirVerdict.NotFound)
             {
                 return Result<RunAcceptedMessage>.Fail(
-                    "ERRRUN002", $"workingDir does not exist: {request.WorkingDir}");
+                    RunErrorCodes.WorkingDirNotFound, $"workingDir does not exist: {workingDir}");
             }
 
             // AB#808: the enum converter also binds integers, so an out-of-range number
             // would register a run that only fails later at dispatch. Reject it up front.
-            if (request.RunMode is { } runMode && !Enum.IsDefined(runMode))
+            if (requestedMode is { } runMode && !Enum.IsDefined(runMode))
             {
                 return Result<RunAcceptedMessage>.Fail(RunErrorCodes.UnknownRunMode, $"runMode is not a known mode: {runMode}");
             }
@@ -69,7 +106,7 @@ namespace AQueen.App.Business.Run
             }
 
             var record = runIndex.Register(
-                request.Goal, request.WorkingDir, request.ChannelId, domain, request.RunMode ?? RunMode.Governed);
+                request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId);
             await runQueue.EnqueueAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} registered and enqueued.", record.RunId);
 
@@ -88,20 +125,34 @@ namespace AQueen.App.Business.Run
                 return Task.FromResult(Result<RunMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
             }
 
-            return Task.FromResult(Result<RunMessage>.Ok(ToMessage(record)));
+            var attribution = new RunProjectAttribution(projectStore.GetAll());
+            return Task.FromResult(Result<RunMessage>.Ok(ToMessage(record, attribution)));
         }
 
-        public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync()
+        public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false)
         {
-            var records = runIndex.GetAll();
-            var messages = new List<RunMessage>(records.Count);
-            foreach (var record in records)
+            var attribution = new RunProjectAttribution(projectStore.GetAll());
+            var messages = new List<RunMessage>();
+            foreach (var record in runIndex.GetAll())
             {
-                messages.Add(ToMessage(record));
+                if (activeOnly && record.Status is not (RunStatus.Pending or RunStatus.Running))
+                {
+                    continue;
+                }
+
+                if (projectId is not null && !string.Equals(attribution.ProjectIdOf(record), projectId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                messages.Add(ToMessage(record, attribution));
             }
 
             return Task.FromResult(Result<IReadOnlyList<RunMessage>>.Ok(messages));
         }
+
+        public Task<string> GetChannelIdAsync(string runId)
+            => Task.FromResult(runIndex.Get(runId)?.ChannelId);
 
         public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
         {
@@ -246,9 +297,19 @@ namespace AQueen.App.Business.Run
             return Result<RunDiffMessage>.Ok(RunDetailProjection.ToDiffMessage(snapshot));
         }
 
-        private RunMessage ToMessage(RunRecord record)
+        private RunMessage ToMessage(RunRecord record, RunProjectAttribution attribution)
         {
             inputAwaiter.TryGetPendingQuestion(record.RunId, out var pendingQuestion);
+            var projectId = attribution.ProjectIdOf(record);
+
+            // AB#821: progress.json is read only through TryReadProgress (it shares the
+            // file with the concurrent writer's swap) and only while the run is live.
+            RunPhase? currentPhase = null;
+            if (record.Status is (RunStatus.Pending or RunStatus.Running) && Ulid.TryParse(record.RunId, out var runUlid))
+            {
+                currentPhase = runStore.TryReadProgress(runUlid)?.Phase;
+            }
+
             return new RunMessage
             {
                 RunId = record.RunId,
@@ -261,6 +322,9 @@ namespace AQueen.App.Business.Run
                 Outcome = record.Outcome,
                 Error = record.Error,
                 PendingQuestion = pendingQuestion,
+                ProjectId = projectId,
+                ProjectName = attribution.Find(projectId)?.Name,
+                CurrentPhase = currentPhase,
             };
         }
     }
