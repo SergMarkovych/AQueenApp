@@ -42,7 +42,7 @@ namespace AQueen.Tests.Engine
                     CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(),
                     Inputs(contract),
  null,
- null, visibleTests: null, CancellationToken.None)
+ null, rubricEvidence: null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsTrue(review.Decision.GateL2!.HoldoutApplied);
@@ -59,7 +59,7 @@ namespace AQueen.Tests.Engine
                     CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(),
                     Inputs(contract),
  null,
- null, visibleTests: null, CancellationToken.None)
+ null, rubricEvidence: null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsFalse(review.Decision.GateL2!.HoldoutApplied);
@@ -85,7 +85,7 @@ namespace AQueen.Tests.Engine
                     fullResults, CriticTestBuilders.NoDiff(),
                     Inputs(contract),
  null,
- null, visibleTests: null, CancellationToken.None)
+ null, rubricEvidence: null, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, review.Verdict);

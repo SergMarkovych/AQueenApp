@@ -44,7 +44,7 @@ namespace AQueen.Tests.Engine
                     acceptance,
                     provenance,
                     memoryUnavailableReason,
-                    visibleTests: null, CancellationToken.None)
+                    rubricEvidence: null, CancellationToken.None)
                 .ConfigureAwait(false);
         }
 

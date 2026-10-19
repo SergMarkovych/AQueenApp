@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AQueen.App.DependencyInjection;
@@ -18,9 +20,11 @@ namespace AQueen.Tests.Engine
     // (one JSON object per line: runId, label, runDir, optional sandbox), rebuilds the
     // assessment request from each run's contract/ledger/diff/outcome through the same
     // Critic.BuildAssessmentRequest production uses, and scores it with the configured
-    // gateway. Variants: "production" (visible tests captured from the sandbox) and
-    // "pre-ab800" (no visible tests: the prompt before AB#800). Results append to a JSONL
-    // file and already-scored (runId, variant) pairs are skipped, so a replay resumes.
+    // gateway. Variants: "production" (rubric evidence captured from the sandbox) and
+    // "pre-ab800" (no rubric evidence: the prompt before AB#800). Each row records a hash
+    // of the system prompt so a result can be tied to the rule text it scored. Results
+    // append to a JSONL file and already-scored (runId, variant) pairs are skipped, so a
+    // replay resumes.
     // Inconclusive unless AQUEEN_JUDGE_REPLAY_MANIFEST and AQUEEN_JUDGE_REPLAY_OUT are set.
     [TestClass]
     public class CriticJudgeReplayTests
@@ -76,6 +80,8 @@ namespace AQueen.Tests.Engine
                         var started = DateTimeOffset.UtcNow;
                         var response = await gateway.CallAsync(request, ct).ConfigureAwait(false);
                         var (score, rationale) = ParseScore(response);
+                        record["systemPromptSha256"] = Convert.ToHexString(
+                            SHA256.HashData(Encoding.UTF8.GetBytes(request.SystemPrompt[0].Text)))[..16];
                         record["score"] = score;
                         record["rationale"] = rationale;
                         record["seconds"] = Math.Round((DateTimeOffset.UtcNow - started).TotalSeconds, 1);
@@ -137,15 +143,15 @@ namespace AQueen.Tests.Engine
                 contract = contract with { Environment = contract.Environment with { WorkingDir = sandbox } };
             }
 
-            var visibleTests = variant switch
+            var evidence = variant switch
             {
-                "production" => VisibleTests.Capture(contract),
+                "production" => RubricEvidence.Capture(contract, ledger),
                 "pre-ab800" => null,
                 _ => throw new ArgumentException($"unknown replay variant '{variant}'", nameof(variant)),
             };
             return Critic.BuildAssessmentRequest(
                 contract, ledger, outcome.Result, outcome.SuccessCriteria, diff,
-                provenance: null, memoryUnavailableReason: null, visibleTests);
+                provenance: null, memoryUnavailableReason: null, evidence);
         }
 
         private static (double Score, string Rationale) ParseScore(ModelResponse response)

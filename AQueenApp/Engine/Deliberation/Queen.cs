@@ -143,9 +143,9 @@ public sealed class Queen
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.
         var antResult = await _ant.RunAsync(contract, recall, ct).ConfigureAwait(false);
 
-        // AB#800: snapshot the visible (protected) tests for the Critic NOW — the
+        // AB#800: snapshot the visible tests and changed files for the Critic NOW — the
         // reference runner below mirrors holdout tests into the same tests/ dir.
-        var visibleTests = VisibleTests.Capture(contract);
+        var rubricEvidence = RubricEvidence.Capture(contract, antResult.Ledger);
 
         // Phase 2 of ADR-0010: for contracts with ReferenceTestsCheck
         // criteria, materialize the hidden test set into workingDir/tests/
@@ -232,7 +232,7 @@ public sealed class Queen
             .ReviewAsync(
                 contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot,
                 new AcceptanceInputs(evidence, evidencePresent, AcceptanceAttempt, AcceptanceMaxAttempts),
-                provenance, memoryUnavailableReason, visibleTests, ct)
+                provenance, memoryUnavailableReason, rubricEvidence, ct)
             .ConfigureAwait(false);
         var verdict = review.Verdict;
         var notes = review.Notes;

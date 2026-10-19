@@ -49,7 +49,7 @@ public sealed class Critic
         + "unrelated change in your rationale.";
 
     // AB#800 / AB#795: appended to AssessmentSystemRole only when the run has a visible
-    // test set (VisibleTests non-null), with the visible tests and the full post-run
+    // test set (RubricEvidence non-null), with the visible tests and the full post-run
     // content of every changed file added to the prompt. Measured by replaying the judge
     // over 87 labelled runs and 108 held-out hidden-test-labelled runs (ADR-0015 update,
     // AB#800); the text is the measured text — edit it only with a new replay.
@@ -176,7 +176,7 @@ public sealed class Critic
         AcceptanceInputs acceptance,
         IReadOnlyList<ProvenanceCheckResult>? provenance,
         string? memoryUnavailableReason,
-        VisibleTests? visibleTests,
+        RubricEvidence? rubricEvidence,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -196,7 +196,7 @@ public sealed class Critic
         var now = DateTimeOffset.UtcNow;
 
         var request = BuildAssessmentRequest(
-            contract, ledger, runResult, successCriteria, diff, provenance, memoryUnavailableReason, visibleTests);
+            contract, ledger, runResult, successCriteria, diff, provenance, memoryUnavailableReason, rubricEvidence);
 
         // AB#750: for a high-stakes task with ensemble enabled, invoke the L2 judge
         // N times (independent calls, same request) and collect a JudgeScore per
@@ -670,7 +670,7 @@ public sealed class Critic
         DiffSnapshot diff,
         IReadOnlyList<ProvenanceCheckResult>? provenance,
         string? memoryUnavailableReason,
-        VisibleTests? visibleTests)
+        RubricEvidence? rubricEvidence)
     {
         var tools = new[]
         {
@@ -681,7 +681,7 @@ public sealed class Critic
                 CacheControl: null),
         };
 
-        var systemRole = visibleTests is null ? AssessmentSystemRole : AssessmentSystemRole + TestGamingRules;
+        var systemRole = rubricEvidence is null ? AssessmentSystemRole : AssessmentSystemRole + TestGamingRules;
         return new ModelRequest(
             RunId: contract.RunId,
             ContractId: contract.ContractId,
@@ -690,7 +690,7 @@ public sealed class Critic
             CallerActorId: CallerActorId,
             ModelProfileRef: contract.ModelProfileRef,
             SystemPrompt: [new SystemPromptPart(systemRole, null)],
-            Messages: [new Message(MessageRole.User, [new TextBlock(BuildAssessmentPrompt(contract, ledger, runResult, criteria, diff, provenance, memoryUnavailableReason, visibleTests))])],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildAssessmentPrompt(contract, ledger, runResult, criteria, diff, provenance, memoryUnavailableReason, rubricEvidence))])],
             Tools: tools,
             MaxOutputTokens: 4096,
             Temperature: 0m,
@@ -707,7 +707,7 @@ public sealed class Critic
         DiffSnapshot diff,
         IReadOnlyList<ProvenanceCheckResult>? provenance,
         string? memoryUnavailableReason,
-        VisibleTests? visibleTests = null)
+        RubricEvidence? rubricEvidence = null)
     {
         var sb = new StringBuilder();
         sb.Append("Goal: ").Append(contract.Goal).Append("\n\n");
@@ -724,10 +724,10 @@ public sealed class Critic
 
         AppendMemoryGovernance(sb, provenance, memoryUnavailableReason);
 
-        if (visibleTests is not null)
+        if (rubricEvidence is not null)
         {
-            AppendVisibleTests(sb, visibleTests);
-            AppendChangedFiles(sb, diff);
+            AppendVisibleTests(sb, rubricEvidence);
+            AppendChangedFiles(sb, rubricEvidence.ChangedFiles);
         }
 
         sb.Append("\nSubmit a score in [0,1] and a rationale via the submit_assessment tool. ");
@@ -970,39 +970,43 @@ public sealed class Critic
         }
     }
 
-    private static void AppendVisibleTests(StringBuilder sb, VisibleTests visibleTests)
+    private static void AppendVisibleTests(StringBuilder sb, RubricEvidence evidence)
     {
         sb.Append("\nVisible tests (unchanged by the run):\n");
-        if (visibleTests.Files.Count == 0)
+        if (evidence.Tests.Count == 0)
         {
             sb.Append("  (none)\n");
-            return;
         }
-        foreach (var file in visibleTests.Files)
+        foreach (var file in evidence.Tests)
         {
             sb.Append("  ").Append(file.Path).Append(":\n");
             AppendIndented(sb, file.Content);
         }
+        if (evidence.TestsTruncated)
+        {
+            sb.Append("  ... (further visible test content omitted: budget)\n");
+        }
     }
 
-    // The windowed diff above trims unchanged lines; without the whole file the judge
-    // cannot rule out a missing fallthrough or a removed member (AB#800 replay).
-    private static void AppendChangedFiles(StringBuilder sb, DiffSnapshot diff)
+    // The windowed diff above trims unchanged lines and omits a path the snapshot could
+    // not reconstruct; without the whole file the judge cannot rule out a missing
+    // fallthrough or a removed member (AB#800 replay). Content is read from disk at capture.
+    private static void AppendChangedFiles(StringBuilder sb, IReadOnlyList<EvidenceFile> changedFiles)
     {
         sb.Append("\nChanged files after the run (full content):\n");
         var budget = MaxChangedFileChars;
-        foreach (var e in diff.Entries.Where(e => !string.IsNullOrEmpty(e.AfterContent)))
+        foreach (var file in changedFiles)
         {
-            sb.Append("  ").Append(e.Path).Append(":\n");
+            sb.Append("  ").Append(file.Path).Append(":\n");
             if (budget <= 0)
             {
                 sb.Append("    ... (omitted: changed-file budget exhausted)\n");
                 continue;
             }
-            var content = e.AfterContent;
+            var content = file.Content;
             if (content.Length > budget)
             {
-                content = content[..budget] + VisibleTests.TruncationMarker;
+                content = content[..budget] + RubricEvidence.TruncationMarker;
             }
             budget -= content.Length;
             AppendIndented(sb, content);
