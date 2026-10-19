@@ -91,6 +91,42 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task GetAcceptance_Decision_SerializesEnumsAsSnakeCase()
+        {
+            // Arrange
+            var runId = RegisterRun();
+            CopyFixtureIntoRunDirectory(runId, "acceptance.json");
+
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/acceptance", UriKind.Relative));
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+            // Assert — the type-level converters are the wire contract.
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            var root = body.RootElement;
+            Assert.AreEqual("accepted", root.GetProperty("verdict").GetString());
+            Assert.AreEqual("emit_completed", root.GetProperty("nextAction").GetString());
+            Assert.AreEqual("pass", root.GetProperty("gateL1").GetProperty("status").GetString());
+            Assert.AreEqual("pass", root.GetProperty("gateL2").GetProperty("status").GetString());
+        }
+
+        [TestMethod]
+        public async Task GetDiff_Snapshot_SerializesEntryStatusAsSnakeCase()
+        {
+            // Arrange — diff.json stores the status numerically; the API must not.
+            var runId = RegisterRun();
+            CopyFixtureIntoRunDirectory(runId, "diff.json");
+
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/diff", UriKind.Relative));
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("modified", body.RootElement.GetProperty("entries")[0].GetProperty("status").GetString());
+        }
+
+        [TestMethod]
         public async Task RunHelperGetContract_SealedContract_ReturnsTheProjection()
         {
             // Arrange

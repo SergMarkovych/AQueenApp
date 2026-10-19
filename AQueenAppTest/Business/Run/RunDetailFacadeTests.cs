@@ -38,7 +38,7 @@ namespace AQueen.Tests.Business.Run
             _index = new InMemoryRunIndex(TimeProvider.System);
             _runStore = new RunStore(_runsRoot);
             _facade = new RunFacade(
-                _index, new RunQueue(), _runStore, new RunCancellationRegistry(), new StubRunInputAwaiter(),
+                _index, new RunQueue(), _runStore, new RunCancellationRegistry(_index), new StubRunInputAwaiter(),
                 NullLogger<RunFacade>.Instance);
         }
 
