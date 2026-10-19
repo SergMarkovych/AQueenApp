@@ -14,7 +14,7 @@ namespace AQueen.App.Engine.Persistence;
 // A re-driven (resumed) run gets a fresh scope and starts a fresh history, matching
 // the stages it actually re-walks.
 //
-// Best-effort: an IO failure is logged and swallowed — progress is illumination for
+// Best-effort: any failure is logged and swallowed — progress is illumination for
 // the UI, never something a run may fail on. A write the platform refuses (e.g. a
 // reader holding progress.json without FileShare.Delete — see RunStore.WriteProgress)
 // drops that one document. Nothing is written after a terminal phase (Finished /
@@ -50,7 +50,31 @@ public sealed class RunPhaseRecorder : IRunPhaseRecorder
         _sleep = sleep;
     }
 
+    // Broad catch on purpose: "recording never fails the run" is the contract, and the
+    // Queen calls this directly with no outer catch. Only IO failures are retried (for
+    // terminal phases); anything else — or the last failed attempt — is logged here.
     public void Enter(Ulid runId, RunPhase phase)
+    {
+        try
+        {
+            EnterCore(runId, phase);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Recording phase {Phase} for run {RunId} failed; the run is unaffected.", phase, runId);
+        }
+    }
+
+    public void EnterIfRunStarted(Ulid runId, RunPhase phase)
+    {
+        if (_runStore.RunDirectoryExists(runId))
+        {
+            Enter(runId, phase);
+        }
+    }
+
+    private void EnterCore(Ulid runId, RunPhase phase)
     {
         if (_runId != runId)
         {
@@ -74,21 +98,6 @@ public sealed class RunPhaseRecorder : IRunPhaseRecorder
             {
                 _sleep(TerminalRetryDelay);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                _logger.LogWarning(ex,
-                    "Recording phase {Phase} for run {RunId} failed after {Attempts} attempt(s); the run is unaffected.",
-                    phase, runId, attempt);
-                return;
-            }
-        }
-    }
-
-    public void EnterIfRunStarted(Ulid runId, RunPhase phase)
-    {
-        if (_runStore.RunDirectoryExists(runId))
-        {
-            Enter(runId, phase);
         }
     }
 

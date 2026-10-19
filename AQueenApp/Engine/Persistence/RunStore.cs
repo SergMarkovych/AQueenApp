@@ -27,6 +27,11 @@ public sealed class RunStore
     // BOM-suppressing UTF-8 encoding for every write.
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
+    // AB#812: progress.json is read on every UI poll; a document past this size is not
+    // one WriteProgress produced (the full phase history is well under 2 KB), so it is
+    // treated as unreadable rather than parsed.
+    internal const int MaxProgressBytes = 64 * 1024;
+
     private readonly string _runsRoot;
 
     // AB#754: when present, ledger appends are HMAC hash-chained and reads/resume
@@ -484,7 +489,8 @@ public sealed class RunStore
     }
 
     // Null when the run has recorded no stage yet, never existed, or the document
-    // cannot be read right now (locked, or unparseable) — progress is illumination,
+    // cannot be read right now (locked, unparseable, or larger than MaxProgressBytes —
+    // a real document holds at most a dozen marks) — progress is illumination,
     // so a reader degrades to "no progress" rather than failing. Opened with
     // FileShare.ReadWrite | FileShare.Delete so a concurrent WriteProgress swap
     // is never blocked by this reader.
@@ -499,6 +505,10 @@ public sealed class RunStore
         try
         {
             using var stream = OpenProgressForRead(path);
+            if (stream.Length > MaxProgressBytes)
+            {
+                return null;
+            }
             return JsonSerializer.Deserialize<RunProgress>(stream, AQueenJson.Options);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)

@@ -294,6 +294,38 @@ public class RunPhaseRecorderTests
     }
 
     [TestMethod]
+    public void Enter_WhenTheClockThrowsANonIoException_SwallowsAndLogs()
+    {
+        // Retrieve — a failure that is not IO; the Queen's Enter calls have no outer catch.
+        var logger = new CapturingLogger();
+        var recorder = new RunPhaseRecorder(new RunStore(_root), new ThrowingClock(), logger);
+
+        // Capture
+        recorder.Enter(Ulid.New(), RunPhase.Planning);
+
+        // Assert
+        Assert.AreEqual(1, logger.Warnings.Count, "any recording failure is logged, never thrown into the run.");
+    }
+
+    [TestMethod]
+    public void TryReadProgress_FileOverTheSizeCap_ReturnsNullWithoutParsing()
+    {
+        // Retrieve — valid JSON padded past the cap, so only the size check can reject it.
+        var store = new RunStore(_root);
+        var runId = Ulid.New();
+        Directory.CreateDirectory(store.RunDirectory(runId));
+        var padded = "{\"runId\":\"" + runId.Value + "\",\"phase\":\"acting\",\"phaseStartedAt\":\"2026-10-19T09:00:00+00:00\",\"history\":[]}"
+            + new string(' ', RunStore.MaxProgressBytes);
+        File.WriteAllText(Path.Combine(store.RunDirectory(runId), "progress.json"), padded);
+
+        // Capture
+        var progress = store.TryReadProgress(runId);
+
+        // Assert
+        Assert.IsNull(progress);
+    }
+
+    [TestMethod]
     public void TryReadProgress_CorruptFile_ReturnsNull()
     {
         // Retrieve
@@ -349,6 +381,11 @@ public class RunPhaseRecorderTests
         public void Advance(TimeSpan by) => _now += by;
 
         public override DateTimeOffset GetUtcNow() => _now;
+    }
+
+    private sealed class ThrowingClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => throw new InvalidOperationException("clock unavailable");
     }
 
     private sealed class CapturingLogger : ILogger<RunPhaseRecorder>
