@@ -8,10 +8,12 @@ namespace AQueen.App.BackgroundTasks
     // land in that channel/topic and /control can address it.
     public interface IRunChannelBinder
     {
-        // Best-effort on the Comms calls: a topic-create or ack failure is logged and
-        // the run keeps going (answers fall back to single-awaiter routing). A blank
-        // channelId leaves the run unmapped, so its outbound calls fall back to the
-        // configured InboxConsumer:ChannelId (unchanged single-channel behavior).
+        // Best-effort on the Comms calls: a topic-create or ack failure (or a call that
+        // exceeds the per-call timeout) is logged and the run keeps going (answers fall
+        // back to single-awaiter routing). A blank channelId binds the run to the
+        // configured InboxConsumer:ChannelId (unchanged single-channel behavior). The
+        // run is registered for completion before any Comms call, and a run that is
+        // already terminal once bound gets its completion notice immediately.
         Task BindAsync(string aqueenRunId, string goal, string channelId, CancellationToken ct);
     }
 }

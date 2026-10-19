@@ -29,6 +29,10 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `GET /health` | Liveness. |
 | `GET /` | The web UI (`AQueenApp/wwwroot`, static — no Node build): start runs, watch status + steps, answer questions, cancel. |
 
+Answering a run's question in the web UI requires Comms to be reachable: the question
+is delivered to the owner through Comms first, and a run whose question cannot be
+delivered safe-pauses instead of waiting for an answer.
+
 > **The web UI and the run API have no authentication (v1).** Anyone who can reach
 > the port can start, cancel, and answer runs. Keep the host bound to localhost.
 

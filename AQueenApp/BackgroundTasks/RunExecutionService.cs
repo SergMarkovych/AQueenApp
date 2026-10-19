@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Data.Runs;
-using AQueen.Messages;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -53,15 +52,6 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
-            // AB#805: a run cancelled while still queued is already Stopped in the index.
-            // Pending (normal dequeue) and Running (resumption re-drive) are the only
-            // statuses that may be driven.
-            if (record.Status is not (RunStatus.Pending or RunStatus.Running))
-            {
-                logger.LogInformation("Dequeued run {RunId} is already {Status}; skipping.", runId, record.Status);
-                return;
-            }
-
             // AB#577: claim the runId before driving. A false TryAdd means this run
             // is already being driven in THIS process (a resumption re-enqueue of a
             // still-executing run, or an overlapping pass) — skip the duplicate drive.
@@ -98,6 +88,12 @@ namespace AQueen.App.BackgroundTasks
 
             try
             {
+                // AB#805/#806: a cancel that landed while the run was still queued left a
+                // tombstone, so Register returned an already-cancelled token. Never
+                // dispatch such a run: throwing here routes it through the same
+                // cancellation catch a mid-drive cancel takes (Stopped + owner cleanup).
+                runToken.ThrowIfCancellationRequested();
+
                 using var scope = scopeFactory.CreateScope();
 
                 // AB#555: branch on the persisted RunMode. Governed -> Queen,

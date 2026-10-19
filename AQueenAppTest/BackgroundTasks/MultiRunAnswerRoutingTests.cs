@@ -42,8 +42,8 @@ namespace AQueen.Tests.BackgroundTasks
             // Mirror HandleGoalAsync after CreateTopicAsync: map each run to its topic
             // BEFORE parking, so the question threads into the topic and the inbound
             // thread id can chain thread -> run -> awaiter.
-            topicMap.Set(RunIdA, ThreadIdA);
-            topicMap.Set(RunIdB, ThreadIdB);
+            topicMap.Set(RunIdA, "owner", ThreadIdA);
+            topicMap.Set(RunIdB, "owner", ThreadIdB);
 
             // Capture — park BOTH runs as background tasks (do not await yet). Each parks
             // on the real TCS and sends its question.

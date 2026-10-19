@@ -1,4 +1,5 @@
 using AQueen.App.DependencyInjection;
+using AQueen.App.Middleware;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -73,6 +74,10 @@ namespace AQueenApp
             // The UI has no auth (v1) — keep the host bound to localhost.
             app.UseDefaultFiles();
             app.UseStaticFiles();
+
+            // AB#805/#806: refuse cross-site state-changing /api requests (Sec-Fetch-Site)
+            // before they reach routing / controllers. Header-less clients pass.
+            app.UseCrossSiteApiRequestGuard();
 
             app.UseRouting();
             app.UseAuthorization();

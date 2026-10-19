@@ -101,14 +101,73 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual($"Run {RunAlpha}: Running on: fix the parser.", comms.Notifications.Single().Text);
         }
 
-        private static InboundMessage Control(string runId, string text, int? threadId)
+        [TestMethod]
+        public async Task ControlStopInsideFinishedRunsTopic_StopsNothing_AndSaysTheRunIsGone()
+        {
+            // Retrieve — ALPHA is the only active run; thread 222 belonged to a run that
+            // already finished (its topic mapping was dropped at completion).
+            var fixture = new Fixture();
+            var alphaToken = fixture.Bind(RunAlpha, threadId: 111);
+            var comms = new RecordingCommsClient(
+                RecordingCommsClient.Poll("c1", Control(runId: "222", "stop", threadId: 222)));
+            var consumer = fixture.BuildConsumer(comms);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, comms.DrainToken).ConfigureAwait(false);
+
+            // Assert — the in-topic stop never falls through to the single active run.
+            Assert.IsFalse(alphaToken.IsCancellationRequested, "A stop in a dead run's topic must not stop another run.");
+            var reply = comms.Notifications.Single();
+            Assert.AreEqual("This topic's run is no longer active.", reply.Text);
+            Assert.AreEqual(222, reply.MessageThreadId);
+        }
+
+        [TestMethod]
+        public async Task ControlStopInsideTopic_SameThreadIdInTwoChannels_StopsTheRunInTheMessagesChannel()
+        {
+            // Retrieve — Telegram thread ids are chat-local: both projects have thread 111.
+            var fixture = new Fixture();
+            var alphaToken = fixture.Bind(RunAlpha, threadId: 111, channelId: "approvals");
+            var betaToken = fixture.Bind(RunBeta, threadId: 111, channelId: "project-b");
+            var comms = new RecordingCommsClient(
+                RecordingCommsClient.Poll("c1", Control(runId: "111", "stop", threadId: 111, channelId: "project-b")));
+            var consumer = fixture.BuildConsumer(comms);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(betaToken.IsCancellationRequested, "Thread 111 in project-b must pin BETA.");
+            Assert.IsFalse(alphaToken.IsCancellationRequested, "ALPHA owns thread 111 in a different channel.");
+            Assert.AreEqual($"Run {RunBeta} stopped.", comms.Notifications.Single().Text);
+        }
+
+        [TestMethod]
+        public async Task ControlStopOutsideTopic_InChannelA_DoesNotStopTheOnlyActiveRunBoundToChannelB()
+        {
+            // Retrieve — the only active run is bound to project-b; the stop arrives in approvals.
+            var fixture = new Fixture();
+            var betaToken = fixture.Bind(RunBeta, threadId: null, channelId: "project-b");
+            var comms = new RecordingCommsClient(
+                RecordingCommsClient.Poll("c1", Control(runId: Guid.NewGuid().ToString("N"), "stop", threadId: null)));
+            var consumer = fixture.BuildConsumer(comms);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, comms.DrainToken).ConfigureAwait(false);
+
+            // Assert — no run is active in approvals, so nothing is stopped.
+            Assert.IsFalse(betaToken.IsCancellationRequested, "A stop must never cross into another channel's run.");
+            Assert.AreEqual("No active run to stop.", comms.Notifications.Single().Text);
+        }
+
+        private static InboundMessage Control(string runId, string text, int? threadId, string channelId = "approvals")
             => new()
             {
                 RunId = runId,
                 Kind = InboundKind.Control,
                 Text = text,
                 MessageThreadId = threadId,
-                ChannelId = "approvals",
+                ChannelId = channelId,
                 ReceivedAtUtc = DateTimeOffset.UtcNow,
             };
 
@@ -131,7 +190,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             // Mirrors a bound, executing run: registered for completion (active), mapped
             // to its topic, and holding the executor-side per-run token.
-            public CancellationToken Bind(string runId, int? threadId, string goal = "do work")
+            public CancellationToken Bind(string runId, int? threadId, string goal = "do work", string channelId = "approvals")
             {
                 Notifier ??= new OwnerRunCompletionNotifier(
                     new ServiceCollection().BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
@@ -141,9 +200,10 @@ namespace AQueen.Tests.BackgroundTasks
                     NullLogger<OwnerRunCompletionNotifier>.Instance);
                 Notifier.Register(runId, goal);
                 Facade.SeedGoal(runId, goal);
+                ChannelMap.Set(runId, channelId);
                 if (threadId is int tid)
                 {
-                    TopicMap.Set(runId, tid);
+                    TopicMap.Set(runId, channelId, tid);
                 }
 
                 return Registry.Register(runId, CancellationToken.None);

@@ -212,10 +212,29 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
-            var activeRunIds = services.GetRequiredService<IRunCompletionNotifier>().GetRegisteredRunIds();
-            var target = ResolveControlTarget(services, message, activeRunIds);
+            // AB#806: a control only ever addresses runs bound to the channel it arrived
+            // on — a stop in project A's chat must never reach project B's run.
+            var channelMap = services.GetRequiredService<IRunChannelMap>();
+            var channelKey = RunChannel.Resolve(channelId, _options.ChannelId);
+            bool InChannel(string runId)
+                => string.Equals(RunChannel.Resolve(channelMap.Get(runId), _options.ChannelId), channelKey, StringComparison.Ordinal);
+
+            var activeRunIds = services.GetRequiredService<IRunCompletionNotifier>().GetRegisteredRunIds()
+                .Where(InChannel)
+                .ToList();
+            var target = ResolveControlTarget(services, message, channelKey, activeRunIds, InChannel);
             if (!target.IsResolved)
             {
+                if (threadId is not null)
+                {
+                    // Sent inside a topic whose run is gone (finished / stopped) or not one
+                    // of ours: never fall through to another run.
+                    logger.LogInformation("Control '{Command}' sent in topic {ThreadId} with no live run; nothing done.", command, threadId);
+                    await NotifyOwnerAsync(services, "This topic's run is no longer active.", Severity.Info, channelId, threadId, ct)
+                        .ConfigureAwait(false);
+                    return;
+                }
+
                 await ReplyNoControlTargetAsync(services, command, isStop, activeRunIds, channelId, threadId, ct).ConfigureAwait(false);
                 return;
             }
@@ -239,9 +258,15 @@ namespace AQueen.App.BackgroundTasks
         // does: topic thread -> run; else an explicit id (the /goal-time correlation,
         // or the inbound RunId being an AQueen run id itself); else the single active
         // Telegram-bound run. A run is a valid target when it is Telegram-bound and
-        // live (registered for completion or owning a topic) or was /goal-started here.
+        // live (registered for completion or owning a topic) or was /goal-started here,
+        // AND bound to the control's channel. A control sent inside a topic resolves
+        // only through that topic (topicIsAuthoritative).
         private InboundRunResolution ResolveControlTarget(
-            IServiceProvider services, InboundMessage message, IReadOnlyCollection<string> activeRunIds)
+            IServiceProvider services,
+            InboundMessage message,
+            string channelKey,
+            IReadOnlyCollection<string> activeRunIds,
+            Func<string, bool> inChannel)
         {
             var topicMap = services.GetRequiredService<IRunTopicMap>();
             var active = new HashSet<string>(activeRunIds, StringComparer.Ordinal);
@@ -256,9 +281,12 @@ namespace AQueen.App.BackgroundTasks
 
             return InboundRunResolver.Resolve(
                 message,
+                channelKey,
                 topicMap,
+                topicIsAuthoritative: true,
                 explicitIds,
-                runId => active.Contains(runId) || topicMap.GetThreadId(runId) is not null || IsGoalStarted(runId),
+                runId => inChannel(runId)
+                    && (active.Contains(runId) || topicMap.GetThreadId(runId) is not null || IsGoalStarted(runId)),
                 (out string runId) =>
                 {
                     runId = active.Count == 1 ? active.First() : null;
@@ -348,9 +376,13 @@ namespace AQueen.App.BackgroundTasks
             var awaiter = services.GetRequiredService<IRunInputAwaiter>();
             var topicMap = services.GetRequiredService<IRunTopicMap>();
 
+            // AB#806: the topic is looked up in the answer's own channel (thread ids are
+            // chat-local); an answer still falls through to the RunId / single tiers.
             var resolution = InboundRunResolver.Resolve(
                 message,
+                RunChannel.Resolve(message.ChannelId, _options.ChannelId),
                 topicMap,
+                topicIsAuthoritative: false,
                 [message.RunId],
                 runId => awaiter.TryResolve(runId, message.Text),
                 (out string runId) =>

@@ -143,6 +143,8 @@ if (Test-Healthy -BaseUrl $AQueenUrl) {
 
 $aqueenEnv = [ordered]@{
     'ASPNETCORE_ENVIRONMENT'           = 'Development'
+    # Host-header allowlist (DNS-rebinding guard); mirrors appsettings.Development.json.
+    'AllowedHosts'                     = 'localhost;127.0.0.1;[::1]'
     'InboxConsumer__Enabled'           = 'true'
     'InboxConsumer__ChannelId'         = $ChannelId
     'InboxConsumer__DefaultWorkingDir' = $DefaultWorkingDir
@@ -168,7 +170,8 @@ $null = New-Item -ItemType Directory -Path $logDir -Force
 try {
     # --- Build AQueen first so a compile error never leaves Comms running ----------
     Write-Host "Building $aqueenProject ..." -ForegroundColor Cyan
-    & dotnet build $aqueenProject -c Debug --nologo -v minimal
+    # NuGetAudit off: the private feed's vulnerability endpoint fails here (NU1900 as error).
+    & dotnet build $aqueenProject -c Debug --nologo -v minimal -p:NuGetAudit=false
     if ($LASTEXITCODE -ne 0) {
         throw "AQueen build failed (exit $LASTEXITCODE)."
     }

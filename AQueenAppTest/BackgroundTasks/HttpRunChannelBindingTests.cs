@@ -1,7 +1,9 @@
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Controllers;
+using AQueen.App.Data.Runs;
 using AQueen.Dto;
 using AQueen.Types.Configurations;
+using Comms.Helper;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -13,8 +15,8 @@ namespace AQueen.Tests.BackgroundTasks
     // AB#806: POST /api/runs carrying a ChannelId binds the run to that Telegram channel
     // through the same IRunChannelBinder a /goal uses — channel map, run topic,
     // completion registration, start ack — so UI/API runs report back. Without a
-    // ChannelId the run is unbound, as before. Real binder, maps and notifier; the
-    // facade and Comms are hand-rolled doubles.
+    // ChannelId the run is unbound, as before. Real binder, maps, index and notifier;
+    // the facade and Comms are hand-rolled doubles.
     [TestClass]
     public class HttpRunChannelBindingTests
     {
@@ -72,18 +74,51 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(0, fixture.Comms.Notifications.Count);
         }
 
+        [TestMethod]
+        public async Task StartRun_RunAlreadyTerminalWhenBound_GetsCompletionNotice_AndNothingStaysRegistered()
+        {
+            // Retrieve — the executor finished the run (Failed) before the binder ran, so
+            // its own completion notify found nothing registered and reported nothing.
+            var fixture = new Fixture();
+            var runId = fixture.Index.Register("make the build green", "D:/Git/Repo").RunId;
+            fixture.Index.Fail(runId, "build exploded");
+            var controller = fixture.BuildController(runId);
+
+            // Capture
+            var response = await controller.StartRun(new RunRequestDto
+            {
+                Goal = "make the build green",
+                WorkingDir = "D:/Git/Repo",
+                ChannelId = "approvals",
+            }).ConfigureAwait(false);
+
+            // Assert — the owner got the result, and no binding is left behind.
+            Assert.IsInstanceOfType<AcceptedAtActionResult>(response);
+            var notice = fixture.Comms.Notifications.Single(n => n.Text.Contains("finished", StringComparison.Ordinal));
+            StringAssert.Contains(notice.Text, "finished: Failed - build exploded");
+            Assert.AreEqual("approvals", notice.ChannelId);
+            CollectionAssert.DoesNotContain(fixture.Notifier.GetRegisteredRunIds().ToList(), runId,
+                "A run already terminal when bound must not be left registered.");
+            Assert.IsNull(fixture.TopicMap.GetThreadId(runId), "The run's topic mapping must be dropped.");
+            Assert.IsNull(fixture.ChannelMap.Get(runId), "The run's channel binding must be dropped.");
+        }
+
         private sealed class Fixture
         {
             private readonly IOptions<InboxConsumerOptions> _options =
                 Options.Create(new InboxConsumerOptions { ChannelId = "approvals" });
 
             public Fixture()
-                => Notifier = new OwnerRunCompletionNotifier(
-                    new ServiceCollection().BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
+            {
+                var services = new ServiceCollection();
+                services.AddScoped<ICommsClient>(_ => Comms);
+                Notifier = new OwnerRunCompletionNotifier(
+                    services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
                     TopicMap,
                     ChannelMap,
                     _options,
                     NullLogger<OwnerRunCompletionNotifier>.Instance);
+            }
 
             public RecordingCommsClient Comms { get; } = new();
 
@@ -91,16 +126,19 @@ namespace AQueen.Tests.BackgroundTasks
 
             public RunChannelMap ChannelMap { get; } = new();
 
+            public InMemoryRunIndex Index { get; } = new(TimeProvider.System);
+
             public OwnerRunCompletionNotifier Notifier { get; }
 
-            public RunsController BuildController()
+            public RunsController BuildController(string runId = RunId)
                 => new(
-                    new TelegramStubRunFacade { NextRunId = RunId },
+                    new TelegramStubRunFacade { NextRunId = runId },
                     new RunChannelBinder(
                         Comms,
                         TopicMap,
                         ChannelMap,
                         Notifier,
+                        Index,
                         _options,
                         NullLogger<RunChannelBinder>.Instance));
         }

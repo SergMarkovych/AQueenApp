@@ -232,11 +232,13 @@ namespace AQueen.Tests.Business.Run
             // Act
             var result = await _facade.CancelAsync(runId).ConfigureAwait(false);
 
-            // Assert
+            // Assert — accepted as "cancel requested": the executor, not the facade,
+            // records the Stopped outcome when it dequeues the run.
             Assert.IsTrue(result.IsSuccess);
-            Assert.AreEqual(RunStatus.Stopped, result.Value.Status, "the response reports the status after the cancel");
-            Assert.AreEqual(RunStatus.Stopped, _index.Get(runId).Status,
-                "a queued run has no token to cancel, so it is recorded Stopped for the executor to skip");
+            Assert.AreEqual(RunStatus.Pending, result.Value.Status, "the response reports the run's current status");
+            Assert.AreEqual(RunStatus.Pending, _index.Get(runId).Status, "the facade must not mark the run Stopped itself");
+            Assert.IsTrue(_cancellation.Register(runId, CancellationToken.None).IsCancellationRequested,
+                "the cancel must be tombstoned so the executor's later Register sees it");
         }
 
         [TestMethod]

@@ -68,6 +68,14 @@ namespace AQueen.App.BackgroundTasks
                 // an undelivered question is pure dead time that stalls the whole queue.
                 if (!await SendQuestionAsync(runId, question, ct).ConfigureAwait(false))
                 {
+                    // AB#805: the slot is parked (and visible to the web UI) while the send
+                    // is in flight, so the question may already have been answered through
+                    // the UI. A real answer wins over the delivery failure.
+                    if (tcs.Task.IsCompletedSuccessfully)
+                    {
+                        return await tcs.Task.ConfigureAwait(false);
+                    }
+
                     throw new TimeoutException(
                         $"Question for run {runId} could not be delivered (Comms unreachable); "
                         + "safe-pausing immediately (no guessed answer).");

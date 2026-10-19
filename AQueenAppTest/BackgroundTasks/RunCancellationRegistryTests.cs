@@ -40,6 +40,52 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public void Cancel_BeforeRegister_RegisterReturnsAlreadyCancelledToken()
+        {
+            // Retrieve — the run is still queued: nothing registered under its id yet.
+            var registry = new RunCancellationRegistry();
+
+            // Capture — the cancel lands first (tombstone), then the executor registers.
+            registry.Cancel("run-queued");
+            var token = registry.Register("run-queued", CancellationToken.None);
+
+            // Assert — the queued run cannot escape the cancel.
+            Assert.IsTrue(token.IsCancellationRequested,
+                "A cancel requested before Register must yield an already-cancelled token.");
+        }
+
+        [TestMethod]
+        public void CancelBeforeRegister_TombstoneIsConsumed_ByTheFirstRegister()
+        {
+            // Retrieve
+            var registry = new RunCancellationRegistry();
+            registry.Cancel("run-queued");
+            registry.Register("run-queued", CancellationToken.None);
+            registry.Unregister("run-queued");
+
+            // Capture — a later legitimate re-register of the same id.
+            var second = registry.Register("run-queued", CancellationToken.None);
+
+            // Assert — the tombstone fired once and is gone; it does not poison later runs.
+            Assert.IsFalse(second.IsCancellationRequested, "A consumed tombstone must not cancel a later registration.");
+        }
+
+        [TestMethod]
+        public void Unregister_DropsAPendingTombstone()
+        {
+            // Retrieve
+            var registry = new RunCancellationRegistry();
+            registry.Cancel("run-queued");
+
+            // Capture — the run is torn down without ever registering, then re-registers.
+            registry.Unregister("run-queued");
+            var token = registry.Register("run-queued", CancellationToken.None);
+
+            // Assert
+            Assert.IsFalse(token.IsCancellationRequested, "Unregister must drop the pending tombstone.");
+        }
+
+        [TestMethod]
         public void RegisteredToken_CancelsWhenHostTokenCancels()
         {
             // Retrieve — the per-run token is linked to the host token.

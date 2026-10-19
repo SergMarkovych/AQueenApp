@@ -110,6 +110,15 @@ namespace AQueen.App.BackgroundTasks
 
         private async Task ReportRunAsync(IRunFacade runFacade, ICommsClient comms, string runId, CancellationToken ct)
         {
+            // Every bound run has a channel mapping (the binder records the default for a
+            // blank channel). None means the run completed after the active-run snapshot
+            // and its mappings were cleared — a ping now would land outside any topic.
+            var channelId = channelMap.Get(runId);
+            if (string.IsNullOrEmpty(channelId))
+            {
+                return;
+            }
+
             var ledger = await runFacade.GetLedgerAsync(runId).ConfigureAwait(false);
             if (!ledger.IsSuccess || ledger.Value.Count == 0)
             {
@@ -124,12 +133,6 @@ namespace AQueen.App.BackgroundTasks
             }
 
             var threadId = topicMap.GetThreadId(runId);
-            var channelId = channelMap.Get(runId);
-            if (string.IsNullOrEmpty(channelId))
-            {
-                channelId = _options.ChannelId;
-            }
-
             await comms.NotifyAsync(
                 new NotifyMessage
                 {

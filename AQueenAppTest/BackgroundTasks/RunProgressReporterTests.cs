@@ -87,6 +87,26 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task ReportOnce_RunWhoseChannelMappingWasCleared_IsSkipped()
+        {
+            // Retrieve — still in the active snapshot, but its completion already cleared
+            // the channel/topic mappings (the run is effectively over).
+            var fixture = new Fixture();
+            fixture.BindRun(RunId, threadId: 333);
+            fixture.ChannelMap.Remove(RunId);
+            fixture.TopicMap.Remove(RunId);
+            fixture.Facade.AppendStep(RunId, Step(1, ActionKind.ReadFile, "a.txt", VerificationStatus.Pass));
+            var reporter = fixture.BuildReporter();
+
+            // Capture
+            await reporter.ReportOnceAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — no stray ping outside any topic, and the ledger was not even read.
+            Assert.AreEqual(0, fixture.Comms.Notifications.Count, "A run with no channel mapping must not be pinged.");
+            Assert.AreEqual(0, fixture.Facade.LedgerReads);
+        }
+
+        [TestMethod]
         public async Task Execute_IntervalZero_IsDisabled_AndNeverPosts()
         {
             // Retrieve — a bound run with a step, but progress pings switched off.
@@ -169,7 +189,7 @@ namespace AQueen.Tests.BackgroundTasks
                 ChannelMap.Set(runId, "approvals");
                 if (threadId is int tid)
                 {
-                    TopicMap.Set(runId, tid);
+                    TopicMap.Set(runId, "approvals", tid);
                 }
             }
 

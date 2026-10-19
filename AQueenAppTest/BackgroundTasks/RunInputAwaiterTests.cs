@@ -149,7 +149,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Retrieve — a run with a known topic thread.
             var comms = new FakeCommsClient();
             var topicMap = new RunTopicMap();
-            topicMap.Set("run-topic", 4242);
+            topicMap.Set("run-topic", "owner", 4242);
             var awaiter = Build(comms, topicMap);
 
             // Capture
@@ -259,11 +259,40 @@ namespace AQueen.Tests.BackgroundTasks
                 "After a fail-fast safe-pause the awaiter slot must be removed.");
         }
 
+        // AB#805: the question is visible to the web UI while its Telegram delivery is
+        // still in flight. If the owner answers in the UI and the delivery then fails,
+        // the run must take the real answer, not safe-pause.
+        [TestMethod]
+        public async Task AwaitAnswerAsync_AnsweredInUiWhileSendFails_ReturnsTheAnswer()
+        {
+            // Retrieve — the send fails, but only after the UI resolved the parked slot.
+            IRunInputAwaiter awaiter = null;
+            var comms = new ThrowingCommsClient(new HttpRequestException("Connection refused"))
+            {
+                BeforeThrow = () => awaiter.TryResolve("run-ui", "staging"),
+            };
+            awaiter = Build(comms);
+
+            // Capture
+            var answer = await awaiter.AwaitAnswerAsync("run-ui", "Which env?", TimeSpan.FromHours(1), CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("staging", answer, "An answer that arrived during a failed send must be returned.");
+            Assert.IsFalse(awaiter.TryGetPendingQuestion("run-ui", out _), "The slot must be released.");
+        }
+
         // ICommsClient fake that throws on NotifyAsync to simulate a Comms outage.
+        // BeforeThrow runs first, to model something happening while the send is in flight.
         private sealed class ThrowingCommsClient(Exception toThrow) : ICommsClient
         {
+            public Action BeforeThrow { get; init; }
+
             public Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
-                => throw toThrow;
+            {
+                BeforeThrow?.Invoke();
+                throw toThrow;
+            }
 
             public Task<Answer> AskAsync(ApprovalRequest request, CancellationToken ct)
                 => throw new NotSupportedException();

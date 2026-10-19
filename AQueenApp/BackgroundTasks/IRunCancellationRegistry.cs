@@ -13,13 +13,19 @@ namespace AQueen.App.BackgroundTasks
         // Creates a CTS linked to hostToken, stores it under runId, and returns
         // its token. The executor passes the returned token (not the raw host
         // token) into the run so a /control stop can cancel just this run.
+        // When Cancel(runId) already ran before this Register (the run was still
+        // queued), the returned token is ALREADY cancelled; the CTS is stored as
+        // usual so Unregister still disposes it.
         CancellationToken Register(string runId, CancellationToken hostToken);
 
-        // Cancels the run's stored CTS if present. No-op for an unknown run
-        // (the run already finished and unregistered, or never registered).
+        // Cancels the run's stored CTS if present. For a run not registered yet
+        // (still queued) it records a "cancel requested before register" tombstone
+        // that the run's next Register consumes, so a queued run cannot escape a
+        // cancel. The tombstone is also dropped by Unregister.
         void Cancel(string runId);
 
-        // Removes and disposes the run's CTS. Safe against double-unregister.
+        // Removes and disposes the run's CTS and drops any pending tombstone.
+        // Safe against double-unregister.
         void Unregister(string runId);
     }
 }

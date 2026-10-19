@@ -71,21 +71,21 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
-        public async Task RunStoppedWhileQueued_IsNotDriven()
+        public async Task InterruptedRun_ReEnqueuedForResume_IsDriven()
         {
-            // Arrange — cancelled via the API while still Pending (AB#805).
+            // Retrieve — a run stopped by host shutdown: RunResumptionService.IsResumable
+            // re-enqueues exactly this signature, so the executor must drive it again.
             using var gate = new ManualResetEventSlim(true);
             var index = new InMemoryRunIndex(TimeProvider.System);
             var record = index.Register("g", "w");
-            index.MarkStopped(record.RunId, "Cancelled before start");
+            index.MarkStopped(record.RunId, RunInterruption.InterruptedReason);
             var service = BuildGated(index, gate);
 
-            // Act
+            // Capture
             await service.ExecuteRunAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
-            Assert.AreEqual(0, service.DriveCount, "A run already Stopped when dequeued must not be driven.");
-            Assert.AreEqual(RunStatus.Stopped, index.Get(record.RunId).Status);
+            Assert.AreEqual(1, service.DriveCount, "A Stopped/Interrupted run re-enqueued for resume must be driven.");
         }
 
         private static GatedExecutionService BuildGated(IRunIndex index, ManualResetEventSlim gate)
