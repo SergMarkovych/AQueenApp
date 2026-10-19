@@ -94,6 +94,33 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task PostRun_WithUndefinedIntegerRunMode_Returns400()
+        {
+            // Arrange
+            using var content = RunRequestJson(99);
+
+            // Act
+            using var response = await _client.PostAsync(new Uri("/api/runs", UriKind.Relative), content);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+        }
+
+        [TestMethod]
+        public async Task PostRun_WithDefinedIntegerRunMode_RegistersThatMode()
+        {
+            // Arrange
+            using var content = RunRequestJson((int)RunMode.APrime);
+
+            // Act
+            using var response = await _client.PostAsync(new Uri("/api/runs", UriKind.Relative), content);
+            var runId = await ReadRunIdAsync(response);
+
+            // Assert
+            Assert.AreEqual(RunMode.APrime, _factory.Services.GetRequiredService<IRunIndex>().Get(runId).Mode);
+        }
+
+        [TestMethod]
         public async Task RunHelper_StartAPrimeRun_IsAcceptedAndReadBackAsAPrime()
         {
             // Arrange
@@ -166,7 +193,7 @@ namespace AQueen.Tests.Integration
             }
         }
 
-        private StringContent RunRequestJson(string runMode) => new(
+        private StringContent RunRequestJson(object runMode) => new(
             JsonSerializer.Serialize(new { goal = "goal", workingDir = _workingDir, runMode }),
             Encoding.UTF8,
             "application/json");

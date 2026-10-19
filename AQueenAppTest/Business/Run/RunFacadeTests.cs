@@ -99,6 +99,27 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        public async Task StartRunAsync_UndefinedRunMode_FailsAndRegistersNothing()
+        {
+            // Arrange
+            var request = new RunRequestDto
+            {
+                Goal = "make the tests pass",
+                WorkingDir = _workingDir,
+                RunMode = (RunMode)99,
+            };
+
+            // Act
+            var result = await _facade.StartRunAsync(request).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual("ERRRUN004", result.Error.Code);
+            Assert.AreEqual("runMode is not a known mode: 99", result.Error.Message);
+            Assert.AreEqual(0, _index.GetAll().Count, "A rejected run must not be registered.");
+        }
+
+        [TestMethod]
         public async Task GetRunAsync_UnknownRunId_Fails404()
         {
             var result = await _facade.GetRunAsync("01HV0M5W2K7Z3PXY7ZB9C0NTR1").ConfigureAwait(false);
