@@ -101,12 +101,20 @@ namespace AQueen.App.Business.Run
             // cancelled per-run token and records the run as Stopped. Accepted, not
             // completed — the caller polls GET /api/runs/{runId} for the final status.
             cancellation.Cancel(runId);
+
+            // A Pending run has no registered token yet (the executor registers one only
+            // when it starts the drive), so the Cancel above is a no-op for it. Record it
+            // Stopped now; the executor skips a dequeued run that is already terminal.
+            if (record.Status == RunStatus.Pending)
+            {
+                runIndex.MarkStopped(runId, "Cancelled before start");
+            }
             logger.LogInformation("Run {RunId} cancellation requested via the HTTP API.", runId);
 
             return Task.FromResult(Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
             {
                 RunId = record.RunId,
-                Status = record.Status,
+                Status = runIndex.Get(runId)?.Status ?? record.Status,
             }));
         }
 

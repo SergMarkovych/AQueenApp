@@ -234,7 +234,9 @@ namespace AQueen.Tests.Business.Run
 
             // Assert
             Assert.IsTrue(result.IsSuccess);
-            Assert.AreEqual(RunStatus.Pending, result.Value.Status);
+            Assert.AreEqual(RunStatus.Stopped, result.Value.Status, "the response reports the status after the cancel");
+            Assert.AreEqual(RunStatus.Stopped, _index.Get(runId).Status,
+                "a queued run has no token to cancel, so it is recorded Stopped for the executor to skip");
         }
 
         [TestMethod]
