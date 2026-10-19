@@ -90,7 +90,7 @@ namespace AQueen.Tests.BackgroundTasks
                 new RunQueue(),
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 index,
-                new RunCancellationRegistry(),
+                new RunCancellationRegistry(index),
                 dispatcher,
                 NullLogger<RunExecutionService>.Instance);
         }

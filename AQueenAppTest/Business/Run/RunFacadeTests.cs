@@ -35,7 +35,7 @@ namespace AQueen.Tests.Business.Run
 
             _queue = new RunQueue();
             _index = new InMemoryRunIndex(TimeProvider.System);
-            _cancellation = new RunCancellationRegistry();
+            _cancellation = new RunCancellationRegistry(_index);
             _inputAwaiter = new StubRunInputAwaiter();
             _facade = new RunFacade(
                 _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, NullLogger<RunFacade>.Instance);

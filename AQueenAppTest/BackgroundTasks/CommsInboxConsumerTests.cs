@@ -72,7 +72,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             // Retrieve — a real registry; pre-register the run the way the executor does.
             var starter = new RecordingRunStarter();
-            var registry = new RunCancellationRegistry();
+            var registry = new RunCancellationRegistry(new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System));
             var comms = new FakeCommsClient(
                 Poll(NextCursor: "c1", Goal("run-1", "do work")),
                 Poll(NextCursor: "c2", Control("run-1", "stop")),
@@ -567,6 +567,7 @@ namespace AQueen.Tests.BackgroundTasks
             ILogger<CommsInboxConsumer> logger = null)
         {
             var consumerOptions = Options.Create(options ?? new InboxConsumerOptions { Enabled = true, ChannelId = "owner" });
+            var runIndex = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
             services.AddScoped(_ => starter);
@@ -574,12 +575,12 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton<IRunInputAwaiter>(awaiter ?? new RecordingInputAwaiter());
             services.AddSingleton(notifier ?? new RecordingRunCompletionNotifier());
             services.AddSingleton<IRunTopicMap>(topicMap ?? new RunTopicMap());
-            services.AddSingleton(cancellation ?? new RunCancellationRegistry());
+            services.AddSingleton(cancellation ?? new RunCancellationRegistry(runIndex));
             services.AddSingleton<IRunChannelMap>(channelMap ?? new RunChannelMap());
             // AB#806: the goal path binds through the shared binder (real, same scope).
             services.AddSingleton(consumerOptions);
             services.AddLogging();
-            services.AddSingleton<AQueen.App.Data.Runs.IRunIndex>(new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System));
+            services.AddSingleton<AQueen.App.Data.Runs.IRunIndex>(runIndex);
             services.AddScoped<IRunChannelBinder, RunChannelBinder>();
             var provider = services.BuildServiceProvider();
 

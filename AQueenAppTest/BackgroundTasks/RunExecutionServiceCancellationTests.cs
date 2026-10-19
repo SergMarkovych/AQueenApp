@@ -99,7 +99,7 @@ namespace AQueen.Tests.BackgroundTasks
             // executor registered it (AB#805/#806 tombstone), sharing one registry.
             var notifier = new RecordingNotifier();
             var index = new InMemoryRunIndex(TimeProvider.System);
-            var registry = new RunCancellationRegistry();
+            var registry = new RunCancellationRegistry(index);
             var dispatcher = new CountingDispatcher();
             var service = Build(notifier, index, registry, dispatcher);
             var runId = index.Register("g", Path.GetTempPath()).RunId;
@@ -127,7 +127,7 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         private static RunExecutionService Build(IRunCompletionNotifier notifier, IRunIndex index)
-            => Build(notifier, index, new RunCancellationRegistry(), new ThrowingDispatcher());
+            => Build(notifier, index, new RunCancellationRegistry(index), new ThrowingDispatcher());
 
         private static RunExecutionService Build(
             IRunCompletionNotifier notifier, IRunIndex index, IRunCancellationRegistry registry, IRunModeDispatcher dispatcher)
