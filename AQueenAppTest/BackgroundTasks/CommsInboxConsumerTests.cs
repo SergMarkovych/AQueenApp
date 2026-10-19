@@ -41,6 +41,33 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("make the tests pass", starter.StartedGoals[0]);
         }
 
+        // AB#809: a goal the run facade refuses (e.g. its working dir is outside the
+        // allowed roots) tells the owner WHY, not just that it could not start.
+        [TestMethod]
+        public async Task GoalRejectedByRunStart_NotifiesOwnerWithTheReason()
+        {
+            // Retrieve
+            const string reason = @"workingDir is outside the allowed roots: C:\Windows (allowed: D:\Git\Repo)";
+            var starter = new RecordingRunStarter
+            {
+                Failure = new ResultError { Code = RunErrorCodes.WorkingDirNotAllowed, Message = reason },
+            };
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", Goal("run-1", "make the tests pass")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, starter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — one refusal naming the goal and the facade's reason; no run started.
+            var refusal = comms.Notifications.Find(n => n.Text.StartsWith("Could not start a run for:", StringComparison.Ordinal));
+            Assert.IsNotNull(refusal, "the owner must be told the goal could not start");
+            StringAssert.Contains(refusal.Text, "make the tests pass");
+            StringAssert.Contains(refusal.Text, reason);
+            Assert.IsFalse(comms.Notifications.Exists(n => n.Text.Contains("Started run")), "a refused goal must not be acked as started");
+        }
+
         [TestMethod]
         public async Task ControlStop_CancelsTheStartedRun()
         {
@@ -713,10 +740,13 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         // Records every goal start and the token it was handed, and returns a
-        // distinct AQueen run id so stop/status can be correlated.
+        // distinct AQueen run id so stop/status can be correlated. With a Failure
+        // set it refuses every start with that error instead (AB#809).
         private sealed class RecordingRunStarter : IInboxRunStarter
         {
             private int _counter;
+
+            public ResultError Failure { get; init; }
 
             public List<string> StartedGoals { get; } = [];
 
@@ -728,14 +758,19 @@ namespace AQueen.Tests.BackgroundTasks
 
             public string LastReturnedRunId { get; private set; }
 
-            public Task<string> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
+            public Task<Result<string>> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
             {
                 StartedGoals.Add(goal);
                 StartedWorkingDirs.Add(workingDir);
                 StartedChannelIds.Add(channelId);
                 IssuedTokens.Add(ct);
+                if (Failure is not null)
+                {
+                    return Task.FromResult(Result<string>.Fail(Failure.Code, Failure.Message));
+                }
+
                 LastReturnedRunId = $"AQUEEN-RUN-{++_counter}";
-                return Task.FromResult(LastReturnedRunId);
+                return Task.FromResult(Result<string>.Ok(LastReturnedRunId));
             }
         }
 

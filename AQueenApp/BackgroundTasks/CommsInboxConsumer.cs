@@ -169,15 +169,19 @@ namespace AQueen.App.BackgroundTasks
 
             var runStarter = services.GetRequiredService<IInboxRunStarter>();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var aqueenRunId = await runStarter.StartAsync(message.Text, workingDir, channelId, cts.Token).ConfigureAwait(false);
+            var start = await runStarter.StartAsync(message.Text, workingDir, channelId, cts.Token).ConfigureAwait(false);
 
-            if (aqueenRunId is null)
+            if (!start.IsSuccess)
             {
                 cts.Dispose();
-                await NotifyOwnerAsync(services, $"Could not start a run for: {RunText.Truncate(message.Text)}", Severity.Warning, channelId, null, ct)
+                // AB#809: name the reason (the run facade's own error message) so the
+                // owner can fix it, e.g. a project dir outside the allowed roots.
+                await NotifyOwnerAsync(services, $"Could not start a run for: {RunText.Truncate(message.Text)} - {start.Error.Message}", Severity.Warning, channelId, null, ct)
                     .ConfigureAwait(false);
                 return;
             }
+
+            var aqueenRunId = start.Value;
 
             var handle = new RunHandle(aqueenRunId, cts);
             // Key by the owner's correlation id so later Control/Answer messages

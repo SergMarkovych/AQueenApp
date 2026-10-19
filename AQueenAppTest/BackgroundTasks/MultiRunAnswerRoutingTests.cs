@@ -227,7 +227,7 @@ namespace AQueen.Tests.BackgroundTasks
         // these throw so an accidental call surfaces instead of passing silently.
         private sealed class UnusedRunStarter : IInboxRunStarter
         {
-            public Task<string> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
+            public Task<Result<string>> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
                 => throw new NotSupportedException("The answer path never starts a run.");
         }
 

@@ -43,12 +43,23 @@ namespace AQueenApp
                 else
                 {
                     logger.LogInformation("Run working-dir guard: allowed roots = {AllowedRoots}.", string.Join("; ", workingDirPolicy.AllowedRoots));
-                    var defaultWorkingDir = scope.ServiceProvider.GetRequiredService<IOptions<InboxConsumerOptions>>().Value.DefaultWorkingDir;
+                    var inboxOptions = scope.ServiceProvider.GetRequiredService<IOptions<InboxConsumerOptions>>().Value;
+                    var defaultWorkingDir = inboxOptions.DefaultWorkingDir;
                     if (!string.IsNullOrWhiteSpace(defaultWorkingDir) && !workingDirPolicy.IsAllowed(defaultWorkingDir))
                     {
                         logger.LogWarning(
                             "{Setting} {DefaultWorkingDir} is outside the allowed roots; Telegram /goal runs that fall back to it will be rejected.",
                             $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.DefaultWorkingDir)}", defaultWorkingDir);
+                    }
+
+                    foreach (var (projectChannel, projectWorkingDir) in inboxOptions.ProjectChannels)
+                    {
+                        if (!string.IsNullOrWhiteSpace(projectWorkingDir) && !workingDirPolicy.IsAllowed(projectWorkingDir))
+                        {
+                            logger.LogWarning(
+                                "{Setting} {ProjectWorkingDir} is outside the allowed roots; Telegram /goal runs on that channel will be rejected.",
+                                $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.ProjectChannels)}:{projectChannel}", projectWorkingDir);
+                        }
                     }
                 }
             }
