@@ -1,7 +1,9 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Persistence;
+using AQueen.Tests.Engine;
 using AQueen.Types;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
@@ -308,7 +310,7 @@ public class LedgerDiffSnapshotterTests
     {
         var ledger = new[]
         {
-            EditLedgerEntry("src/a.cs", "v1\n", "v2\n", ok: true, bytesWritten: 3),
+            EditLedgerEntry("src/a.cs", "v1\n", "v2\n", ok: true, writtenContent: "v2\n"),
             ReplaceEntry("src/a.cs", "v2", "v3", "v3\n"),
         };
 
@@ -326,7 +328,7 @@ public class LedgerDiffSnapshotterTests
         {
             FullReadEntry("src/a.cs", "v1\n"),
             ReplaceEntry("src/a.cs", "v1", "v2", "v2\n"),
-            EditLedgerEntry("src/a.cs", "v2\n", "v3\n", ok: true, bytesWritten: 3),
+            EditLedgerEntry("src/a.cs", "v2\n", "v3\n", ok: true, writtenContent: "v3\n"),
         };
 
         var snapshot = _sut.Compute(_runId, ledger);
@@ -384,6 +386,67 @@ public class LedgerDiffSnapshotterTests
         Assert.AreEqual(1, snapshot.Entries.Count);
         Assert.AreEqual("a = 10; // external\n", snapshot.Entries[0].BeforeContent);
         Assert.AreEqual("a = 12; // external\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_SameLengthChangeOutsideLedger_SkipsUntilNextFullRead()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\nabc\n"),
+            ReplaceEntry("src/a.cs", "a = 1;", "a = 2;", "a = 2;\nxyz\n"),
+            FullReadEntry("src/a.cs", "a = 2;\nxyz\n"),
+            ReplaceEntry("src/a.cs", "a = 2;", "a = 3;", "a = 3;\nxyz\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("a = 2;\nxyz\n", snapshot.Entries[0].BeforeContent);
+        Assert.AreEqual("a = 3;\nxyz\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public async Task Compute_RealReplaceAfterSameLengthChangeOutsideLedger_ReportsNoAfterContentThatDiffersFromDisk()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"aqueen-snapshot-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(root, "src"));
+        try
+        {
+            var file = Path.Combine(root, "src", "a.cs");
+            await File.WriteAllTextAsync(file, "a = 1;\nabc\n");
+            var read = FullReadEntry("src/a.cs", await File.ReadAllTextAsync(file));
+            await File.WriteAllTextAsync(file, "a = 1;\nxyz\n");
+            var replaceInput = JsonSerializer.SerializeToElement(new { path = "src/a.cs", oldString = "a = 1;", newString = "a = 2;" });
+            var result = await new ReplaceInFileHandler().ExecuteAsync(replaceInput, ContractFactory.IdeContract(root), CancellationToken.None);
+            Assert.IsTrue(result.Ok, result.Error);
+            var disk = await File.ReadAllTextAsync(file);
+
+            var snapshot = _sut.Compute(_runId, [read, BuildEntry(ActionKind.ReplaceInFile, replaceInput, ok: true, result.Output)]);
+
+            Assert.IsFalse(
+                snapshot.Entries.Any(e => !string.Equals(e.AfterContent, disk, StringComparison.Ordinal)),
+                "an entry reports AfterContent that is not what is on disk");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void Compute_SameLengthFormattingChangeBeforeEdit_IsNotABaseForReplay()
+    {
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\rb\r"),
+            EditLedgerEntry("src/a.cs", "a = 1;\nb\n", "a = 2;\nb\n", ok: true, writtenContent: "a = 2;\nb\n"),
+            ReplaceEntry("src/a.cs", "a = 2;", "a = 3;", "a = 3;\nb\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
     }
 
     [TestMethod]
@@ -499,7 +562,7 @@ public class LedgerDiffSnapshotterTests
             ReplaceEntry("src/a.cs", "a = 1;", "a = 2;", "a = 2;\n"),
             RangedReadEntry("src/a.cs", "a = 2;\n"),
             ReplaceEntry("src/a.cs", "a = 2;", "a = 3;", "a = 3;\n"),
-            EditLedgerEntry("src/a.cs", "a = 3;\n", "a = 5;\n", ok: true, bytesWritten: 7),
+            EditLedgerEntry("src/a.cs", "a = 3;\n", "a = 5;\n", ok: true, writtenContent: "a = 5;\n"),
         };
 
         var snapshot = _sut.Compute(_runId, ledger);
@@ -552,8 +615,9 @@ public class LedgerDiffSnapshotterTests
         return JsonSerializer.SerializeToElement(output);
     }
 
-    // bytesWritten mirrors what the handler reports for the content it actually
-    // wrote — the signal the snapshotter uses to detect a replay that diverged.
+    // bytesWritten and sha256 mirror what the handler reports for the content it
+    // actually wrote; sha256 is the signal the snapshotter uses to detect a replay
+    // that diverged.
     private ExecutionLedgerEntry ReplaceEntry(string path, string oldString, string newString, string writtenContent, bool ok = true)
     {
         var input = JsonSerializer.SerializeToElement(new { path, oldString, newString });
@@ -562,14 +626,21 @@ public class LedgerDiffSnapshotterTests
             path,
             occurrencesReplaced = 1,
             bytesWritten = Encoding.UTF8.GetByteCount(writtenContent),
+            sha256 = HashOf(writtenContent),
         });
         return BuildEntry(ActionKind.ReplaceInFile, input, ok, output);
     }
 
-    private ExecutionLedgerEntry EditLedgerEntry(string path, string oldContent, string newContent, bool ok, int bytesWritten)
+    private ExecutionLedgerEntry EditLedgerEntry(string path, string oldContent, string newContent, bool ok, string writtenContent)
     {
         var input = JsonSerializer.SerializeToElement(new { path, oldContent, newContent });
-        var output = JsonSerializer.SerializeToElement(new { path, bytesWritten, patchApplied = true });
+        var output = JsonSerializer.SerializeToElement(new
+        {
+            path,
+            bytesWritten = Encoding.UTF8.GetByteCount(writtenContent),
+            sha256 = HashOf(writtenContent),
+            patchApplied = true,
+        });
         return BuildEntry(ActionKind.EditFile, input, ok, output);
     }
 
