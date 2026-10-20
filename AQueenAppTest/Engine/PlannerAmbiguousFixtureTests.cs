@@ -1,8 +1,12 @@
 using System.Text.Json;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Repair;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -63,7 +67,7 @@ namespace AQueen.Tests.Engine
                 referenceTestsSource: refSource,
                 referenceTestsCommand: "dotnet test",
                 referenceTestsExpectedExit: 0);
-            var planner = new Planner();
+            var planner = PlannerWithTempHoldoutRoot();
 
             var contract = planner.Plan(
                 "Make Calculator.Add handle negative operands correctly.",
@@ -93,7 +97,7 @@ namespace AQueen.Tests.Engine
                 referenceTestsSource: Path.Combine(_tempDir, "..", "ref"),
                 referenceTestsCommand: "dotnet test",
                 referenceTestsExpectedExit: 0);
-            var planner = new Planner();
+            var planner = PlannerWithTempHoldoutRoot();
 
             var contract = planner.Plan("g", _tempDir, Ulid.New());
 
@@ -145,7 +149,7 @@ namespace AQueen.Tests.Engine
                 referenceTestsSource: refSource,
                 referenceTestsCommand: "dotnet test",
                 referenceTestsExpectedExit: 0);
-            var planner = new Planner();
+            var planner = PlannerWithTempHoldoutRoot();
 
             var contract = planner.Plan("g", _tempDir, Ulid.New());
             var violations = ContractValidator.Validate(contract);
@@ -153,6 +157,16 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, violations.Count,
                 $"Planner must emit a contract that passes the sandbox-leak validator. Violations: {string.Join("; ", violations)}");
         }
+
+        // AB#818: fixture reference tests are admitted only from a holdout root. These
+        // markers point beside the temp working dir, so the temp dir is the root here.
+        private static Planner PlannerWithTempHoldoutRoot() => new(
+            TimeProvider.System,
+            [],
+            null,
+            null,
+            new ReferenceTestsPolicy(Options.Create(new ReferenceTestsOptions { HoldoutRoots = [Path.GetTempPath()] })),
+            NullLogger<Planner>.Instance);
 
         private static void WriteFixtureMarker(
             string dir,

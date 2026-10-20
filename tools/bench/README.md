@@ -103,6 +103,13 @@ across spaces and tokens leak into other positional parameters.
   tests via `list_files`) and template-substitutes `{FIXTURE_ROOT}` in
   `aqueen-fixture.json` with the absolute source-fixture path so the
   Planner resolves a path that sits outside the sandbox.
+- **The host must admit that path (AB#818).** The reference source must be
+  inside `ReferenceTests:HoldoutRoots` and the command must be `dotnet test`
+  (`ReferenceTests:AllowedCommands`). `appsettings.Development.json` sets the
+  root to `D:\git\AQueenApp\tests\Fixtures` (this script's `-FixturesRoot`
+  default). With a different `-FixturesRoot`, start the host with
+  `ReferenceTests__HoldoutRoots__0=<that path>`, or the fixture is refused and
+  the run fails before it starts (`reference-tests-refused`).
 - **Per-fixture goal override (AB#44).** `aqueen-fixture.json` may
   carry an optional `goal` field. When present, the bench POSTs that
   goal instead of the `-Goal` parameter default. Required for
@@ -111,6 +118,21 @@ across spaces and tokens leak into other positional parameters.
   needs a goal that describes the bug shape without revealing the
   hidden reference-test inputs). Each row in `results.jsonl` carries
   `goalSource: 'fixture' | 'default'` to make the dispatch auditable.
+- **Risk tiers (AB#715, ADR-0023 Phase 0).** Every fixture manifest carries
+  `riskTier: low | medium | high` (A/B low, C/D high, M01 and the misc
+  fixtures medium; the ambiguous-goal fixture carries it in
+  `aqueen-fixture.json`). `Validate-Fixtures.ps1` rejects a missing or
+  invalid tier. Each row records `riskTier`, `lane` (`Full` for every
+  Governed run until a later phase reports one; null for APrime),
+  `effectiveRiskClass` (null until the runtime reports it) and `costUsd`
+  (run-wide total from `GET /api/runs/{id}/agents`; null when unavailable).
+  `metrics.ps1` adds a per-tier table (pass@1, pass^k, false-completion with
+  the 3/n bound when zero, median cost and latency) and the paired capability
+  tax against the A-prime config (`-TaxBaselineConfig`, defaulting to the
+  single all-APrime config): pass@1 tax with a fixture-bootstrap 95% CI,
+  McNemar over per-run pairs, non-inferiority at `-NonInferiorityMarginPp`
+  (5; issued only with >= 10 paired fixtures, else `INCONCLUSIVE (n<10)`),
+  and the cost ratio. Tests: `tier-metrics.Tests.ps1`.
 
 ## Unattended real-chore run (ADR-0012 gate)
 

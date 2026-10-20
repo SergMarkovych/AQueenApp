@@ -14,4 +14,9 @@ public interface IRunPhaseRecorder
     // terminal Stopped / Failed marks on a thrown run, so a contract rejected before
     // anything was persisted still leaves no run tree behind.
     void EnterIfRunStarted(Ulid runId, RunPhase phase);
+
+    // AB#827/#828: records a terminal phase for a run no executor is driving (stopped
+    // while it waited, or closed at startup), appended to the history already on disk
+    // so the stages it walked before are kept. Only when the run has a run tree.
+    void AppendIfRunStarted(Ulid runId, RunPhase phase);
 }

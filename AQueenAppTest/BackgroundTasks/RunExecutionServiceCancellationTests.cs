@@ -111,6 +111,7 @@ namespace AQueen.Tests.BackgroundTasks
                 new AQueen.Tests.Business.Run.StubRunInputAwaiter(),
                 AQueen.Tests.Business.Run.StubWorkingDirPolicy.Unconfigured,
                 new AQueen.App.Data.Projects.InMemoryProjectStore(TimeProvider.System),
+                AQueen.Tests.TestBase.PhaseRecorders.For(new AQueen.App.Engine.Persistence.RunStore(Path.GetTempPath())),
                 NullLogger<AQueen.App.Business.Run.RunFacade>.Instance);
             var cancel = await facade.CancelAsync(runId).ConfigureAwait(false);
 
@@ -211,19 +212,23 @@ namespace AQueen.Tests.BackgroundTasks
 
             public IReadOnlyList<RunRecord> GetAll() => [];
 
-            public void MarkRunning(string runId)
-            {
-            }
+            public bool MarkRunning(string runId) => true;
 
-            public void Complete(string runId, Outcome outcome)
-            {
-            }
+            public bool Complete(string runId, Outcome outcome) => true;
 
-            public void Fail(string runId, string error) => FailedWith = error;
+            public bool Fail(string runId, string error, RunStatus? expected = null)
+            {
+                FailedWith = error;
+                return true;
+            }
 
             public string StoppedWith { get; private set; }
 
-            public void MarkStopped(string runId, string reason) => StoppedWith = reason;
+            public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
+            {
+                StoppedWith = reason;
+                return true;
+            }
         }
     }
 }

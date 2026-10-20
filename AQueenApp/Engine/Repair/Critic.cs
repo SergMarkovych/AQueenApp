@@ -403,9 +403,9 @@ public sealed class Critic
     // file's own formatting. Null evidence makes no rubric claim and never lifts. Same
     // Concerns lift as ApplyMemoryFloor, never compounding.
     [StructLayout(LayoutKind.Auto)]
-    internal readonly record struct EvidenceGaps(int Unseen, int DiskMismatch)
+    internal readonly record struct EvidenceGaps(int Unseen, int DiskMismatch, bool TestsIncomplete = false)
     {
-        public bool Any => Unseen > 0 || DiskMismatch > 0;
+        public bool Any => Unseen > 0 || DiskMismatch > 0 || TestsIncomplete;
     }
 
     internal static EvidenceGaps FindEvidenceGaps(RubricEvidence? evidence, DiffSnapshot diff)
@@ -442,7 +442,7 @@ public sealed class Critic
                 mismatch++;
             }
         }
-        return new EvidenceGaps(unseen, mismatch);
+        return new EvidenceGaps(unseen, mismatch, evidence.TestsIncomplete);
     }
 
     internal static CriticVerdict ApplyEvidenceFloor(CriticVerdict floor, EvidenceGaps gaps)
@@ -546,7 +546,7 @@ public sealed class Critic
             var unresolved = provenance?.Count(p => !p.Resolved) ?? 0;
             if (unresolved > 0)
             {
-                reasons.Add($"{unresolved.ToString(CultureInfo.InvariantCulture)} recalled memory claim(s) with no source run");
+                reasons.Add($"{unresolved.ToString(CultureInfo.InvariantCulture)} recalled memory claim(s) not reconciled with a source run");
             }
             if (evidenceGaps.Unseen > 0)
             {
@@ -555,6 +555,10 @@ public sealed class Critic
             if (evidenceGaps.DiskMismatch > 0)
             {
                 reasons.Add($"{evidenceGaps.DiskMismatch.ToString(CultureInfo.InvariantCulture)} edited file(s) whose disk content differs from the diff");
+            }
+            if (evidenceGaps.TestsIncomplete)
+            {
+                reasons.Add("working tree over the walk limit, visible tests not listed");
             }
         }
 
@@ -869,24 +873,23 @@ public sealed class Critic
             sb.Append("verdict — Fail stays reserved for mechanically failed criteria.\n");
         }
 
-        // AB#747: memory provenance re-resolved against the run store. Rendered only
-        // when recall armed (provenance non-null). Deterministic, typed values only —
-        // this is mechanical evidence for the Critic, not model narration. The marker
-        // is SOURCE-RUN-EXISTS, not "RESOLVED": the probe only proves a run with that id
-        // finished. Run ids ARE the run-tree directory names on disk, so anyone able to
-        // poison memory can copy a real run id onto forged content and earn the stamp —
-        // hence the scope limit below renders unconditionally, including on an
+        // AB#747/AB#770: memory provenance reconciled against the source run's recorded
+        // outcome. Rendered only when recall armed (provenance non-null). Deterministic,
+        // typed values only — this is mechanical evidence for the Critic, not model
+        // narration. The marker is SOURCE-OUTCOME-RECONCILED, not "RESOLVED": the check
+        // proves the claim matches the run's recorded outcome summary, not that it is
+        // true, so the scope limit below renders unconditionally, including on an
         // all-resolved run, so a clean list never reads as a clean bill of health.
         if (provenance is not null)
         {
             sb.Append("\nMemory provenance (").Append(provenance.Count)
-              .Append(" claim(s), source run id re-resolved against the run store):\n");
+              .Append(" claim(s), reconciled against the source run's recorded outcome):\n");
             var anyUnresolved = false;
             foreach (var p in provenance)
             {
                 sb.Append("  - event ").Append(p.EventId.Value)
                   .Append(" source_run=").Append(p.SourceRunId.Value)
-                  .Append(": ").Append(p.Resolved ? "SOURCE-RUN-EXISTS" : "NO-SOURCE-RUN");
+                  .Append(": ").Append(ProvenanceMarker(p.Status));
                 if (!p.Resolved)
                 {
                     anyUnresolved = true;
@@ -894,18 +897,27 @@ public sealed class Critic
                 }
                 sb.Append('\n');
             }
-            sb.Append("Provenance-scope: SOURCE-RUN-EXISTS means only that the claim's source ");
-            sb.Append("run id chains to a real completed run tree. It does NOT verify the claim's ");
-            sb.Append("content against that run's ledger, and must not be treated as evidence the ");
-            sb.Append("claim is true.\n");
+            sb.Append("Provenance-scope: SOURCE-OUTCOME-RECONCILED means the claim's kind, subject ");
+            sb.Append("and content exactly equal what the memory writer records from that source run's ");
+            sb.Append("outcome.json and contract goal. It does NOT verify the claim against that run's ");
+            sb.Append("ledger, the run-tree files are not tamper-evident, and it must not be treated as ");
+            sb.Append("evidence the claim is true.\n");
             if (anyUnresolved)
             {
-                sb.Append("Provenance-rule: the NO-SOURCE-RUN claims above do not chain to a real ");
-                sb.Append("completed run and are unverifiable. If the agent relied on any of them, ");
-                sb.Append("you MUST name that reliance in your notes.\n");
+                sb.Append("Provenance-rule: the claims above not marked SOURCE-OUTCOME-RECONCILED do not ");
+                sb.Append("reconcile with a real completed run's recorded outcome and are unverifiable. ");
+                sb.Append("If the agent relied on any of them, you MUST name that reliance in your notes.\n");
             }
         }
     }
+
+    private static string ProvenanceMarker(ProvenanceStatus status) => status switch
+    {
+        ProvenanceStatus.Resolved => "SOURCE-OUTCOME-RECONCILED",
+        ProvenanceStatus.ContentMismatch => "CONTENT-MISMATCH",
+        ProvenanceStatus.SourceUnreadable => "SOURCE-UNREADABLE",
+        _ => "NO-SOURCE-RUN",
+    };
 
     internal static string BuildReviewPrompt(
         ExecutionContract contract,
@@ -1085,7 +1097,11 @@ public sealed class Critic
             sb.Append("  ").Append(file.Path).Append(":\n");
             AppendIndented(sb, file.Content);
         }
-        if (evidence.TestsTruncated)
+        if (evidence.TestsIncomplete)
+        {
+            sb.Append("  ... (visible tests not listed: working tree over the walk limit)\n");
+        }
+        else if (evidence.TestsTruncated)
         {
             sb.Append("  ... (further visible test content omitted: budget)\n");
         }

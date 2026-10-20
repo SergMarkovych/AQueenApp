@@ -221,7 +221,7 @@ namespace AQueen.Tests.BackgroundTasks
         [TestMethod]
         public void Cancel_RunningRunNotYetRegistered_RegisterReturnsAlreadyCancelledToken()
         {
-            // Retrieve — the executor marks the run Running before it registers its token.
+            // Retrieve — a Running run whose drive has not registered its token yet (a resumed run still queued).
             var registry = new RunCancellationRegistry(_index);
             var runId = QueuedRunId();
             _index.MarkRunning(runId);
@@ -396,13 +396,13 @@ namespace AQueen.Tests.BackgroundTasks
 
             public IReadOnlyList<RunRecord> GetAll() => throw new NotSupportedException();
 
-            public void MarkRunning(string runId) => throw new NotSupportedException();
+            public bool MarkRunning(string runId) => throw new NotSupportedException();
 
-            public void Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+            public bool Complete(string runId, Outcome outcome) => throw new NotSupportedException();
 
-            public void Fail(string runId, string error) => throw new NotSupportedException();
+            public bool Fail(string runId, string error, RunStatus? expected = null) => throw new NotSupportedException();
 
-            public void MarkStopped(string runId, string reason) => throw new NotSupportedException();
+            public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
         }
     }
 }

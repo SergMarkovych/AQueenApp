@@ -74,6 +74,32 @@ public sealed class RunPhaseRecorder : IRunPhaseRecorder
         }
     }
 
+    public void AppendIfRunStarted(Ulid runId, RunPhase phase)
+    {
+        try
+        {
+            if (!_runStore.RunDirectoryExists(runId))
+            {
+                return;
+            }
+
+            if (_runId != runId)
+            {
+                _history.Clear();
+                _history.AddRange(_runStore.TryReadProgress(runId)?.History ?? []);
+                _runId = runId;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Reading the recorded phases of run {RunId} failed; the run is unaffected.", runId);
+            return;
+        }
+
+        Enter(runId, phase);
+    }
+
     private void EnterCore(Ulid runId, RunPhase phase)
     {
         if (_runId != runId)

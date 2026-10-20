@@ -1,4 +1,6 @@
 using System.Text.Json;
+using AQueen.App.Business.Run;
+using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
@@ -7,6 +9,8 @@ using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Time;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Deliberation;
@@ -26,6 +30,7 @@ public sealed class Planner
     private const int DefaultMaxSteps = 30;
     private const int DefaultTokenBudget = 200_000;
     internal const string DefaultModelProfileRef = "claude-sonnet-4-6";
+    internal const string ReferenceTestsRefusedViolation = "reference-tests-refused";
 
     private readonly TimeProvider _clock;
     private readonly Dictionary<string, IDomainPack> _packsByDomainId;
@@ -38,6 +43,8 @@ public sealed class Planner
 
     private readonly Duration _timeout;
     private readonly string _costBudgetUsd;
+    private readonly IReferenceTestsPolicy _referenceTestsPolicy;
+    private readonly ILogger<Planner> _logger;
 
     public Planner()
         : this(TimeProvider.System)
@@ -62,18 +69,33 @@ public sealed class Planner
     {
     }
 
-    // DI resolves this greediest ctor: TimeProvider + every registered IDomainPack +
-    // the acceptance policy that decides how many criteria are withheld per run +
-    // the per-run budget defaults. A non-positive budget fails construction rather
-    // than sealing contracts that stop on step one or never stop on cost.
     public Planner(
         TimeProvider clock,
         IEnumerable<IDomainPack> packs,
         IOptions<AcceptancePolicy>? acceptancePolicy,
         IOptions<ContractBudgetOptions>? budgets)
+        : this(clock, packs, acceptancePolicy, budgets, null, null)
+    {
+    }
+
+    // DI resolves this greediest ctor: TimeProvider + every registered IDomainPack +
+    // the acceptance policy that decides how many criteria are withheld per run +
+    // the per-run budget defaults + the AB#818 reference-tests policy. A non-positive
+    // budget fails construction rather than sealing contracts that stop on step one
+    // or never stop on cost. A null reference-tests policy refuses every fixture's
+    // reference tests (fail closed).
+    public Planner(
+        TimeProvider clock,
+        IEnumerable<IDomainPack> packs,
+        IOptions<AcceptancePolicy>? acceptancePolicy,
+        IOptions<ContractBudgetOptions>? budgets,
+        IReferenceTestsPolicy? referenceTestsPolicy,
+        ILogger<Planner>? logger)
     {
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(packs);
+        _referenceTestsPolicy = referenceTestsPolicy ?? ReferenceTestsPolicy.Disabled;
+        _logger = logger ?? NullLogger<Planner>.Instance;
         var budget = budgets?.Value ?? new ContractBudgetOptions();
         var budgetError = ContractBudgetOptions.Validate(budget);
         if (budgetError is not null)
@@ -96,7 +118,9 @@ public sealed class Planner
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
 
-        var fixtureMarker = TryReadFixtureMarker(workingDir);
+        // AB#818: the marker is read once here and the same instance shapes the whole
+        // contract, so the sealed contract is fixed before the Ant can act.
+        var fixtureMarker = ReadAdmittedFixtureMarker(workingDir, runId);
         var isAmbiguousGoal = fixtureMarker?.IsAmbiguousGoal ?? false;
 
         // ADR-0010 phase 3: ambiguous-goal fixtures (those carrying an
@@ -132,7 +156,7 @@ public sealed class Planner
         // Domain-pack criteria + the unregistered-pack guard are applied inside
         // BuildContract so the ContractCompiler (which also calls BuildContract)
         // gets identical domain handling — single source of truth for the scaffold.
-        return BuildContract(goal, workingDir, runId, domain, successCriteria);
+        return BuildContract(goal, workingDir, runId, domain, successCriteria, fixtureMarker);
     }
 
     // Assembles the full ExecutionContract from caller-supplied success criteria.
@@ -152,7 +176,17 @@ public sealed class Planner
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
         ArgumentNullException.ThrowIfNull(successCriteria);
+        return BuildContract(goal, workingDir, runId, domain, successCriteria, ReadAdmittedFixtureMarker(workingDir, runId));
+    }
 
+    private ExecutionContract BuildContract(
+        string goal,
+        string workingDir,
+        Ulid runId,
+        DomainContext domain,
+        IReadOnlyList<SuccessCriterion> successCriteria,
+        FixtureMarker? fixtureMarker)
+    {
         // ADR-0011 Phase 3: when a domain is selected, append one SuccessCriterion
         // per pack VerificationRule. DomainChecks are scored by the post-Ant
         // DomainVerificationRunner over SuccessCriteria — NOT by the in-loop
@@ -190,7 +224,6 @@ public sealed class Planner
             successCriteria, runId.Value, _acceptancePolicy?.HoldoutCount ?? 0);
 
         var createdAt = _clock.GetUtcNow();
-        var fixtureMarker = TryReadFixtureMarker(workingDir);
         var isAmbiguousGoal = fixtureMarker?.IsAmbiguousGoal ?? false;
 
         FailureCondition[] failureConditions = isAmbiguousGoal
@@ -310,7 +343,7 @@ public sealed class Planner
     // the standard 2-criterion contract.
     internal static FixtureMarker? TryReadFixtureMarker(string workingDir)
     {
-        var path = Path.Combine(workingDir, "aqueen-fixture.json");
+        var path = Path.Combine(workingDir, ProtectedPaths.FixtureMarkerFileName);
         if (!File.Exists(path)) { return null; }
         try
         {
@@ -341,6 +374,37 @@ public sealed class Planner
         {
             return null;
         }
+    }
+
+    // AB#818: an ambiguous-goal marker whose reference tests the policy refuses fails
+    // the run here, before anything is copied, run or sealed. Its fixture ships no
+    // failing test, so the standard contract would pass without any fix; the AB#530
+    // validate-before-execute path (ContractValidationException -> run Failed with the
+    // violation as its reason) is how a contract that cannot be verified is refused.
+    // Markers of any other type never reach the reference-tests runner, so they keep
+    // shaping the standard contract as before.
+    private FixtureMarker? ReadAdmittedFixtureMarker(string workingDir, Ulid runId)
+    {
+        var marker = TryReadFixtureMarker(workingDir);
+        if (marker is null || !marker.IsAmbiguousGoal)
+        {
+            return marker;
+        }
+
+        var verdict = _referenceTestsPolicy.Evaluate(marker.ReferenceTestsSource, marker.ReferenceTestsCommand, workingDir);
+        if (verdict.IsAllowed)
+        {
+            return marker;
+        }
+
+        var reason = LogText.Escape(verdict.Refusal);
+        _logger.LogWarning(
+            "Run {RunId}: {FixtureMarker} reference tests refused, the run cannot be verified: {Reason}",
+            runId, ProtectedPaths.FixtureMarkerFileName, reason);
+        throw new ContractValidationException(
+        [
+            $"{ReferenceTestsRefusedViolation}: {ProtectedPaths.FixtureMarkerFileName} declares an ambiguous-goal fixture whose reference tests were refused ({reason}); without them the run cannot be verified",
+        ]);
     }
 
     internal sealed record FixtureMarker(

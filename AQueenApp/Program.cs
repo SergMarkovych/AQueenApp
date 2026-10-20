@@ -1,5 +1,6 @@
 using AQueen.App.Business.Run;
 using AQueen.App.Data;
+using AQueen.App.Engine.Repair;
 using AQueen.Types.Configurations;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -56,6 +57,28 @@ namespace AQueenApp
                             $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.ProjectChannels)}:{projectChannel}",
                             projectWorkingDir,
                             "Telegram /goal runs on that channel will be rejected");
+                    }
+                }
+
+                // AB#818: what an aqueen-fixture.json may copy and run. Off refuses every
+                // fixture's reference tests; a missing root admits nothing, so name it.
+                var referenceTestsPolicy = scope.ServiceProvider.GetRequiredService<IReferenceTestsPolicy>();
+                if (!referenceTestsPolicy.IsEnabled)
+                {
+                    logger.LogWarning(
+                        "Reference tests are OFF: {Section}:{Setting} is not configured, so aqueen-fixture.json reference tests are refused.",
+                        ReferenceTestsOptions.SectionName, nameof(ReferenceTestsOptions.HoldoutRoots));
+                }
+                else
+                {
+                    logger.LogInformation(
+                        "Reference tests: holdout roots = {HoldoutRoots}; allowed commands = {AllowedCommands}.",
+                        string.Join("; ", referenceTestsPolicy.HoldoutRoots), string.Join("; ", referenceTestsPolicy.AllowedCommands));
+                    foreach (var root in referenceTestsPolicy.HoldoutRoots.Where(root => !Directory.Exists(root)))
+                    {
+                        logger.LogWarning(
+                            "{Section}:{Setting} entry {HoldoutRoot} does not exist; it admits no reference tests.",
+                            ReferenceTestsOptions.SectionName, nameof(ReferenceTestsOptions.HoldoutRoots), root);
                     }
                 }
             }

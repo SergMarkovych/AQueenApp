@@ -17,7 +17,7 @@ namespace AQueen.App.Business.Run
         // Matches the platform default. A case-sensitive directory on Windows
         // (fsutil setCaseSensitiveInfo) is still compared case-insensitively, so two
         // names differing only in case there are treated as the same path.
-        private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
+        internal static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
 
@@ -81,9 +81,13 @@ namespace AQueen.App.Business.Run
             return WorkingDirVerdict.OutsideRoots;
         }
 
-        public string ResolveRealPath(string workingDir)
+        public string ResolveRealPath(string workingDir) => RealPathOf(workingDir);
+
+        // ResolveRealPath without the instance: AB#818 resolves reference-test sources,
+        // holdout roots and mirror targets with the same rules.
+        internal static string RealPathOf(string path)
         {
-            if (string.IsNullOrWhiteSpace(workingDir))
+            if (string.IsNullOrWhiteSpace(path))
             {
                 return null;
             }
@@ -91,7 +95,7 @@ namespace AQueen.App.Business.Run
             string fullPath;
             try
             {
-                fullPath = Normalize(StripDevicePrefix(Path.GetFullPath(workingDir)));
+                fullPath = Normalize(StripDevicePrefix(Path.GetFullPath(path)));
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
@@ -154,7 +158,7 @@ namespace AQueen.App.Business.Run
         private static string Normalize(string path)
             => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
-        private static bool IsSameOrUnder(string path, string root)
+        internal static bool IsSameOrUnder(string path, string root)
         {
             if (string.Equals(path, root, PathComparison))
             {
