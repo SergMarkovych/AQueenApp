@@ -1,7 +1,10 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.ModelGateway;
+using AQueen.App.Engine.Persistence;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
@@ -192,7 +195,8 @@ public sealed class Critic
         // Dropping the lift here — as the pre-integration score path did — would fail OPEN:
         // forged memory provenance would stop tainting the verdict entirely.
         var mechanicalFloor = ComputeFloor(runResult, successCriteria);
-        var floor = ApplyMemoryFloor(mechanicalFloor, provenance, memoryUnavailableReason);
+        var evidenceGaps = FindEvidenceGaps(rubricEvidence, diff);
+        var floor = ApplyEvidenceFloor(ApplyMemoryFloor(mechanicalFloor, provenance, memoryUnavailableReason), evidenceGaps);
         var now = DateTimeOffset.UtcNow;
 
         var request = BuildAssessmentRequest(
@@ -230,7 +234,7 @@ public sealed class Critic
         var verdict = CombineScoreOnFloor(floor, score, threshold);
         var notes = ComposeNotes(
             verdict, score, threshold, rationale, mechanicalFloor, floor,
-            runResult, successCriteria, provenance, memoryUnavailableReason);
+            runResult, successCriteria, provenance, memoryUnavailableReason, evidenceGaps);
 
         // Mechanical floor, deliberately not the lifted one: GateL1 reports the Layer-1
         // criteria outcome, and a memory-governance lift is not a criterion result. Today
@@ -382,6 +386,70 @@ public sealed class Critic
         return floor;
     }
 
+    // AB#804: the test-gaming rubric tells the judge it sees every changed file, so code,
+    // not the judge, lifts the floor to Concerns when that is not true. Unseen: an Ok-edited
+    // path shown in neither the diff nor the full-content section. A file cut by the
+    // changed-file budget is not unseen: the prompt says it was cut, and real files over the
+    // budget are common. DiskMismatch: a diffed path whose disk content is not the diff's
+    // after-image, or could not be read to check (the run's own code can rewrite its source
+    // after compiling). Line endings and trailing newlines are compared canonically because
+    // the edit handlers re-apply the file's own formatting. Null evidence makes no rubric
+    // claim and never lifts. Same Concerns lift as ApplyMemoryFloor, never compounding.
+    [StructLayout(LayoutKind.Auto)]
+    internal readonly record struct EvidenceGaps(int Unseen, int DiskMismatch)
+    {
+        public bool Any => Unseen > 0 || DiskMismatch > 0;
+    }
+
+    internal static EvidenceGaps FindEvidenceGaps(RubricEvidence? evidence, DiffSnapshot diff)
+    {
+        if (evidence is null)
+        {
+            return default;
+        }
+
+        var diffByPath = new Dictionary<string, DiffEntry>(LedgerDiffSnapshotter.PathKeyComparer);
+        foreach (var entry in diff.Entries)
+        {
+            diffByPath.TryAdd(LedgerDiffSnapshotter.NormalizePathKey(entry.Path), entry);
+        }
+
+        var unseen = 0;
+        var mismatch = 0;
+        foreach (var file in evidence.OmittedChangedFiles ?? [])
+        {
+            if (!diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry))
+            {
+                unseen++;
+            }
+            else if (!IsDeliberatelyUnread(file.Reason, entry))
+            {
+                mismatch++;
+            }
+        }
+        foreach (var file in evidence.ChangedFiles)
+        {
+            if (diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry)
+                && !MatchesAfterImage(entry, file.Content))
+            {
+                mismatch++;
+            }
+        }
+        return new EvidenceGaps(unseen, mismatch);
+    }
+
+    internal static CriticVerdict ApplyEvidenceFloor(CriticVerdict floor, EvidenceGaps gaps)
+        => gaps.Any ? (CriticVerdict)Math.Max((int)floor, (int)CriticVerdict.Concerns) : floor;
+
+    // A secret-pattern file is never read, and a missing file is what a diff that emptied it shows.
+    private static bool IsDeliberatelyUnread(string reason, DiffEntry entry)
+        => string.Equals(reason, RubricEvidence.SecretPattern, StringComparison.Ordinal)
+            || (string.Equals(reason, RubricEvidence.Missing, StringComparison.Ordinal) && entry.AfterHash.Length == 0);
+
+    private static bool MatchesAfterImage(DiffEntry entry, string disk)
+        => string.Equals(LedgerDiffSnapshotter.HashContent(disk), entry.AfterHash, StringComparison.Ordinal)
+            || string.Equals(FileEditing.Canonicalize(disk), FileEditing.Canonicalize(entry.AfterContent), StringComparison.Ordinal);
+
     // Score-on-floor combine (ADR-0015). The floor is authoritative for
     // correctness; the LLM score only ever RAISES concern, never lowers below the
     // floor and never standalone-fails on a passing floor:
@@ -421,7 +489,8 @@ public sealed class Critic
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> criteria,
         IReadOnlyList<ProvenanceCheckResult>? provenance,
-        string? memoryUnavailableReason)
+        string? memoryUnavailableReason,
+        EvidenceGaps evidenceGaps = default)
     {
         if (verdict <= CombineScoreOnFloor(CriticVerdict.Pass, score, threshold))
         {
@@ -452,6 +521,14 @@ public sealed class Critic
             if (unresolved > 0)
             {
                 reasons.Add($"{unresolved.ToString(CultureInfo.InvariantCulture)} recalled memory claim(s) with no source run");
+            }
+            if (evidenceGaps.Unseen > 0)
+            {
+                reasons.Add($"{evidenceGaps.Unseen.ToString(CultureInfo.InvariantCulture)} edited file(s) not shown to the judge");
+            }
+            if (evidenceGaps.DiskMismatch > 0)
+            {
+                reasons.Add($"{evidenceGaps.DiskMismatch.ToString(CultureInfo.InvariantCulture)} edited file(s) whose disk content differs from the diff");
             }
         }
 

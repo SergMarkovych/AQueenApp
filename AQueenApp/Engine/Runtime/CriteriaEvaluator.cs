@@ -7,6 +7,13 @@ namespace AQueen.App.Engine.Runtime;
 // Used to evaluate FileUnchangedCheck: capture at run start, compare later.
 internal sealed class FileBaseline
 {
+    private static readonly EnumerationOptions RecurseWithoutLinks = new()
+    {
+        RecurseSubdirectories = true,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = false,
+    };
+
     private readonly Dictionary<string, string> _hashes;
 
     private FileBaseline(Dictionary<string, string> hashes) => _hashes = hashes;
@@ -30,7 +37,7 @@ internal sealed class FileBaseline
 
         if (Directory.Exists(fullRoot))
         {
-            foreach (var file in Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories))
+            foreach (var file in Directory.EnumerateFiles(fullRoot, "*", RecurseWithoutLinks))
             {
                 var rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
                 // AB#313: skip build/cache output regardless of glob. A src-only

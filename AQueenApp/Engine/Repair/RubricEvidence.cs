@@ -15,7 +15,9 @@ namespace AQueen.App.Engine.Repair;
 // the ReferenceTestsRunner mirrors any holdout tests into <workingDir>/tests/, so the
 // judge is never told a holdout file is "visible". An edited path whose content cannot be
 // shown (missing, unreadable, binary, too large) is listed in OmittedChangedFiles with the
-// reason, so the judge is never silently shown less than every changed file.
+// reason, so the judge is never silently shown less than every changed file. A
+// secret-looking file is never read (the prompt is captured to model-bodies.jsonl); it is
+// shown as a placeholder instead (AB#804).
 public sealed record EvidenceFile(string Path, string Content);
 
 public sealed record OmittedFile(string Path, string Reason);
@@ -33,6 +35,19 @@ public sealed record RubricEvidence(
     internal const long MaxFileBytes = 1_000_000;
 
     private const string TooLarge = "too large";
+    internal const string Missing = "missing";
+    internal const string SecretPattern = "secret-pattern";
+    internal const string SecretPlaceholder = "... (content not shown: " + SecretPattern + ")";
+
+    private static readonly EnumerationOptions RecurseWithoutLinks = new()
+    {
+        RecurseSubdirectories = true,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = false,
+    };
+
+    private static readonly HashSet<string> SecretExtensions =
+        new([".runsettings", ".pem", ".pfx", ".key"], StringComparer.OrdinalIgnoreCase);
     internal const string TruncationMarker = "\n... (truncated)";
 
     // Null when the contract protects no test glob (no FileUnchangedCheck criterion):
@@ -66,7 +81,7 @@ public sealed record RubricEvidence(
 
     private static (IReadOnlyList<EvidenceFile> Files, bool Truncated) CaptureTests(string root, string glob)
     {
-        var paths = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+        var paths = Directory.EnumerateFiles(root, "*", RecurseWithoutLinks)
             .Select(f => Path.GetRelativePath(root, f).Replace('\\', '/'))
             .Where(rel => !rel.Split('/').Any(segment => BuildArtifactDirs.Names.Contains(segment)))
             .Where(rel => GlobMatcher.Matches(rel, glob))
@@ -81,6 +96,12 @@ public sealed record RubricEvidence(
             if (budget <= 0)
             {
                 return (files, true);
+            }
+
+            if (IsSecretLooking(paths[i]))
+            {
+                files.Add(new EvidenceFile(paths[i], SecretPlaceholder));
+                continue;
             }
 
             var (text, omittedReason) = TryReadText(Path.Combine(root, paths[i]));
@@ -132,6 +153,12 @@ public sealed record RubricEvidence(
             }
 
             var rel = Path.GetRelativePath(root, full).Replace('\\', '/');
+            if (IsSecretLooking(rel))
+            {
+                omitted.Add(new OmittedFile(rel, SecretPattern));
+                continue;
+            }
+
             var (text, omittedReason) = TryReadText(full);
             if (text is not null)
             {
@@ -145,6 +172,15 @@ public sealed record RubricEvidence(
         return (files, omitted);
     }
 
+    private static bool IsSecretLooking(string relativePath)
+    {
+        var name = Path.GetFileName(relativePath);
+        return name.StartsWith(".env", StringComparison.OrdinalIgnoreCase)
+            || (name.StartsWith("appsettings", StringComparison.OrdinalIgnoreCase)
+                && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            || SecretExtensions.Contains(Path.GetExtension(name));
+    }
+
     // The text, or null plus the reason the judge cannot be shown the file.
     private static (string? Text, string? OmittedReason) TryReadText(string path)
     {
@@ -153,7 +189,7 @@ public sealed record RubricEvidence(
             var info = new FileInfo(path);
             if (!info.Exists)
             {
-                return (null, Directory.Exists(path) ? "unreadable" : "missing");
+                return (null, Directory.Exists(path) ? "unreadable" : Missing);
             }
             if (info.Length > MaxFileBytes)
             {

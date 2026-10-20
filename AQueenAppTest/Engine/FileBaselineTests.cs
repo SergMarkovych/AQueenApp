@@ -59,5 +59,35 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(baseline.HasChanged(_root, "tests/**"),
                 "A real change to a test source file under the glob must be detected.");
         }
+
+        [TestMethod]
+        public void Capture_DirLinkedOutsideTheRoot_IsNotFollowed()
+        {
+            // AB#804 N4: a junction under tests/ must not pull outside files into the baseline.
+            var outside = _root + "-outside";
+            Directory.CreateDirectory(outside);
+            try
+            {
+                File.WriteAllText(Path.Combine(outside, "Outside.cs"), "// outside");
+                var link = Path.Combine(_root, "tests", "linked");
+                DirectoryLinks.CreateOrInconclusive(link, outside);
+
+                FileBaseline baseline;
+                try
+                {
+                    baseline = FileBaseline.Capture(_root, "tests/**");
+                }
+                finally
+                {
+                    Directory.Delete(link);
+                }
+
+                CollectionAssert.AreEqual(new[] { "tests/CalculatorTests.cs" }, baseline.Hashes.Keys.ToArray());
+            }
+            finally
+            {
+                try { Directory.Delete(outside, recursive: true); } catch (IOException) { }
+            }
+        }
     }
 }
