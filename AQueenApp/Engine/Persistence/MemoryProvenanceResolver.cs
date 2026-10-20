@@ -70,7 +70,7 @@ public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IM
     {
         if (outcome.RunId != claim.SourceRunId || contract.RunId != claim.SourceRunId)
         {
-            return (ProvenanceStatus.SourceUnreadable, RunIdMismatchReason);
+            return (ProvenanceStatus.ContentMismatch, RunIdMismatchReason);
         }
         if (string.IsNullOrWhiteSpace(contract.Goal))
         {

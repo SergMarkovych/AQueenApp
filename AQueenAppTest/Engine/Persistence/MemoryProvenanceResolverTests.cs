@@ -396,10 +396,10 @@ public class MemoryProvenanceResolverTests
     }
 
     [TestMethod]
-    public async Task ResolveAsync_OutcomeRecordsDifferentRunId_SourceUnreadable()
+    public async Task ResolveAsync_OutcomeRecordsDifferentRunId_ContentMismatch()
     {
-        // A run tree whose outcome.json names another run is ambiguous, so it cannot
-        // vouch for the claim even when the content matches.
+        // AB#776: a run tree whose outcome.json names another run is a copied or forged
+        // outcome, so it is tampering, not an outage.
         var store = Store();
         var sourceRunId = Ulid.New();
         await store.WriteContractAsync(Contract(sourceRunId), CancellationToken.None);
@@ -411,8 +411,32 @@ public class MemoryProvenanceResolverTests
 
         var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
 
-        Assert.AreEqual(ProvenanceStatus.SourceUnreadable, results[0].Status);
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(MemoryProvenanceResolver.RunIdMismatchReason, results[0].Reason);
+    }
+
+    [TestMethod]
+    public async Task ResolveAsync_OutcomeRecordsDifferentRunId_IsGovernanceFloorCause()
+    {
+        // Arrange
+        var store = Store();
+        var sourceRunId = Ulid.New();
+        await store.WriteContractAsync(Contract(sourceRunId), CancellationToken.None);
+        Directory.CreateDirectory(store.RunDirectory(sourceRunId));
+        await File.WriteAllTextAsync(
+            Path.Combine(store.RunDirectory(sourceRunId), "outcome.json"),
+            JsonSerializer.Serialize(MinimalOutcome(Ulid.New()), AQueenJson.Indented));
+
+        // Act
+        var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
+        var floor = Critic.ApplyMemoryFloor(
+            Critic.ComputeTypedFloor(OutcomeResult.Success, []), results, null);
+
+        // Assert
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
+        var cause = floor.Causes.Single();
+        Assert.AreEqual(Critic.FloorCauseKind.ProvenanceContentMismatch, cause.Kind);
+        Assert.AreEqual(Critic.FloorCauseClass.Governance, cause.Class);
     }
 
     // A probe that throws only for a designated run id; every other id reads as a real
