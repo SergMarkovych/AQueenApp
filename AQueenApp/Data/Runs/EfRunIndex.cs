@@ -127,7 +127,9 @@ namespace AQueen.App.Data.Runs
             if (expected is { } status)
             {
                 RunIndexTransitions.EnsureExpectable(status);
-                return row.Where(x => x.Status == status);
+                return status == RunStatus.Stopped
+                    ? row.Where(x => x.Status == RunStatus.Stopped && x.Error == RunInterruption.InterruptedReason)
+                    : row.Where(x => x.Status == status);
             }
 
             return row.Where(x => x.Status == RunStatus.Pending

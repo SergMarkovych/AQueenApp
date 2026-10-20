@@ -51,6 +51,26 @@ namespace AQueen.Tests.Data.Runs
         }
 
         [TestMethod]
+        public void MarkStopped_ExpectingStopped_MatchesOnlyAnInterruptedRun()
+        {
+            // Arrange
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var interrupted = index.Register("interrupted", "wd").RunId;
+            index.MarkStopped(interrupted, RunInterruption.InterruptedReason);
+            var ownerStopped = index.Register("owner", "wd").RunId;
+            index.MarkStopped(ownerStopped, RunInterruption.StoppedReason);
+
+            // Act
+            var stoppedInterrupted = index.MarkStopped(interrupted, RunInterruption.StoppedReason, RunStatus.Stopped);
+            var stoppedFinal = index.MarkStopped(ownerStopped, "other", RunStatus.Stopped);
+
+            // Assert
+            Assert.IsTrue(stoppedInterrupted);
+            Assert.IsFalse(stoppedFinal);
+            Assert.AreEqual(RunInterruption.StoppedReason, index.Get(ownerStopped).Error);
+        }
+
+        [TestMethod]
         public void MarkRunning_OnAnInterruptedRun_ClearsItsStopReasonAndEndTime()
         {
             // Arrange

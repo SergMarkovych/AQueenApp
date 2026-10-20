@@ -32,6 +32,9 @@ public sealed class RunStore
     // treated as unreadable rather than parsed.
     internal const int MaxProgressBytes = 64 * 1024;
 
+    // AB#828: outcome.json is read back only by the startup scan; a real one is a few KB.
+    internal const int MaxOutcomeBytes = 1024 * 1024;
+
     private readonly string _runsRoot;
 
     // AB#754: when present, ledger appends are HMAC hash-chained and reads/resume
@@ -550,7 +553,7 @@ public sealed class RunStore
     }
 
     // AB#828: the run's recorded Outcome, or null when outcome.json is missing, empty,
-    // unreadable, or not this run's outcome. WriteOutcomeAsync writes in place, so a
+    // larger than MaxOutcomeBytes, unreadable, or not this run's outcome. WriteOutcomeAsync writes in place, so a
     // kill mid-write can leave a torn document; that reads as no outcome.
     public Outcome? TryReadOutcome(Ulid runId)
     {
@@ -563,7 +566,7 @@ public sealed class RunStore
         try
         {
             using var stream = OpenProgressForRead(path);
-            if (stream.Length == 0)
+            if (stream.Length == 0 || stream.Length > MaxOutcomeBytes)
             {
                 return null;
             }

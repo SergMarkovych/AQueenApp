@@ -352,6 +352,43 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        public async Task CancelAsync_InterruptedRunWaitingToResume_IsStoppedForGood()
+        {
+            // Arrange — stopped by a host restart; the startup scan re-queues such a run.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+
+            // Act
+            var result = await _facade.CancelAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, "an interrupted run is live, so it can be stopped");
+            Assert.AreEqual(RunStatus.Stopped, result.Value.Status);
+            Assert.AreEqual(RunInterruption.StoppedReason, _index.Get(runId).Error, "no longer resumable");
+            Assert.IsFalse(_index.MarkRunning(runId), "the executor's later claim must fail");
+        }
+
+        [TestMethod]
+        public async Task GetRunsAsync_ActiveOnly_CountsAnInterruptedRunAsActive()
+        {
+            // Arrange
+            var interrupted = await StartedRunIdAsync().ConfigureAwait(false);
+            _index.MarkRunning(interrupted);
+            _index.MarkStopped(interrupted, RunInterruption.InterruptedReason);
+            var ownerStopped = await StartedRunIdAsync().ConfigureAwait(false);
+            _index.MarkStopped(ownerStopped, RunInterruption.StoppedReason);
+
+            // Act
+            var active = await _facade.GetRunsAsync(activeOnly: true).ConfigureAwait(false);
+
+            // Assert
+            var ids = active.Value.Select(r => r.RunId).ToList();
+            CollectionAssert.Contains(ids, interrupted, "it will run again unless stopped");
+            CollectionAssert.DoesNotContain(ids, ownerStopped);
+        }
+
+        [TestMethod]
         public async Task CancelAsync_RunningRunWithNoExecutor_IsStoppedImmediately()
         {
             // Arrange — AB#828: Running in the index, but nothing in this process holds

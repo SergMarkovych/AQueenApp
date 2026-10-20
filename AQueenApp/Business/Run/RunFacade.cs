@@ -145,7 +145,7 @@ namespace AQueen.App.Business.Run
             var messages = new List<RunMessage>();
             foreach (var record in runIndex.GetAll())
             {
-                if (activeOnly && record.Status is not (RunStatus.Pending or RunStatus.Running))
+                if (activeOnly && !RunInterruption.IsLive(record.Status, record.Error))
                 {
                     continue;
                 }
@@ -168,9 +168,10 @@ namespace AQueen.App.Business.Run
         // compare-and-swap on its status; a run an executor in this process is driving
         // is cancelled through its token (the same seam as the owner's /control stop) and
         // the executor records Stopped — that response carries Running and the caller
-        // polls. A lost swap means another writer moved the run first, so act on what it
-        // is now: Pending can only become Running (the executor registers its token
-        // before it claims) or final.
+        // polls. A run Stopped/"Interrupted" by a restart, waiting to resume, is live too
+        // and is stopped for good the same way. A lost swap means another writer moved the
+        // run first, so act on what it is now: Pending or interrupted can only become
+        // Running (the executor registers its token before it claims) or final.
         public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
         {
             var record = runIndex.Get(runId);
@@ -184,6 +185,16 @@ namespace AQueen.App.Business.Run
                 if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Pending))
                 {
                     return Task.FromResult(StoppedWithoutExecutor(runId, "while queued"));
+                }
+
+                record = runIndex.Get(runId);
+            }
+
+            if (record is not null && record.Status == RunStatus.Stopped && RunInterruption.IsLive(record.Status, record.Error))
+            {
+                if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Stopped))
+                {
+                    return Task.FromResult(StoppedWithoutExecutor(runId, "while waiting to resume"));
                 }
 
                 record = runIndex.Get(runId);

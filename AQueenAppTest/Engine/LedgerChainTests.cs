@@ -167,7 +167,41 @@ namespace AQueen.Tests.EnginePersistence
 
             // Assert
             Assert.AreEqual(RunStatus.Failed, index.Get(tamperedId).Status);
-            Assert.AreEqual(RunInterruption.NotResumableReason, index.Get(tamperedId).Error);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, index.Get(tamperedId).Error);
+        }
+
+        [TestMethod]
+        [DataRow(true, RunStatus.Failed)]
+        [DataRow(false, RunStatus.Succeeded)]
+        public async Task Close_RunningRunWithOutcome_TrustsTheOutcomeOnlyWhenItsLedgerVerifies(bool tamper, RunStatus expected)
+        {
+            // Arrange — the run recorded a Success outcome; its ledger is clean or tampered.
+            var runId = await SeedResumableRun(tamper).ConfigureAwait(false);
+            var runStore = new RunStore(_runsRoot, Signer());
+            await runStore.WriteOutcomeAsync(
+                AQueen.Tests.TestBase.LedgerEntries.Outcome(Ulid.Parse(runId), OutcomeResult.Success), CancellationToken.None)
+                .ConfigureAwait(false);
+            var index = new StubIndex();
+            index.Add(runId);
+            var service = new RunResumptionService(
+                index,
+                runStore,
+                new RunQueue(),
+                new RunChannelMap(),
+                AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
+                Options.Create(new InboxConsumerOptions()),
+                NullLogger<RunResumptionService>.Instance);
+
+            // Act
+            await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var record = index.Get(runId);
+            Assert.AreEqual(expected, record.Status);
+            if (tamper)
+            {
+                Assert.AreEqual(RunInterruption.LedgerFailedReason, record.Error, "a tampered ledger voids the outcome");
+            }
         }
 
         [TestMethod]
@@ -309,7 +343,18 @@ namespace AQueen.Tests.EnginePersistence
 
             public bool MarkRunning(string runId) => throw new NotSupportedException();
 
-            public bool Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+            public bool Complete(string runId, Outcome outcome)
+            {
+                var record = Get(runId);
+                if (record is null || record.Status != RunStatus.Running)
+                {
+                    return false;
+                }
+
+                record.Outcome = outcome;
+                record.Status = outcome.Result == OutcomeResult.Success ? RunStatus.Succeeded : RunStatus.Failed;
+                return true;
+            }
 
             public bool Fail(string runId, string error, RunStatus? expected = null)
             {

@@ -114,7 +114,7 @@ namespace AQueen.App.Data.Runs
             lock (_transitionGate)
             {
                 var matches = expected is { } exact
-                    ? record.Status == exact
+                    ? RunIndexTransitions.Matches(exact, record.Status, record.Error)
                     : RunInterruption.IsLive(record.Status, record.Error);
                 if (!matches)
                 {

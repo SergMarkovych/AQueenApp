@@ -234,6 +234,53 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task InterruptedRunStoppedWhileWaitingToResume_IsNeverDriven_AndOwnerToldOnce()
+        {
+            // Arrange
+            var runId = await StartRunAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            var dispatcher = new ScriptedDispatcher(_ => Task.FromResult(SucceededOutcome()));
+            var service = Executor(_index, dispatcher);
+
+            // Act — stopped, then the resumed drive dequeues it.
+            var cancel = await Facade(_index).CancelAsync(runId).ConfigureAwait(false);
+            await service.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Stopped, cancel.Value.Status);
+            Assert.AreEqual(0, dispatcher.Calls);
+            AssertStoppedByOwner(runId);
+            Assert.AreEqual(1, _notifier.Completed.Count);
+            Assert.AreEqual("Stopped", _notifier.Completed[0].Status);
+        }
+
+        [TestMethod]
+        public async Task InterruptedRunStop_LosingTheSwapToTheResumedClaim_SignalsTheExecutor()
+        {
+            // Arrange — the resumed executor registers and claims between the facade's read
+            // (Stopped/"Interrupted") and its compare-and-swap.
+            var runId = await StartRunAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            var facadeIndex = new InterleavingIndex(_index);
+            var executorToken = CancellationToken.None;
+            facadeIndex.BeforeMarkStopped = () =>
+            {
+                executorToken = _registry.Register(runId, CancellationToken.None);
+                _index.MarkRunning(runId);
+            };
+
+            // Act
+            var cancel = await Facade(facadeIndex).CancelAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Running, cancel.Value.Status);
+            Assert.IsTrue(executorToken.IsCancellationRequested, "the executor that won the claim must be told to stop");
+            Assert.AreEqual(RunStatus.Running, _index.Get(runId).Status, "only the executor records the final state");
+        }
+
+        [TestMethod]
         public async Task StopLandingAfterComplete_DoesNotOverwriteSucceeded()
         {
             // Arrange — AB#816: the run completes, then a stop cancels its token while the

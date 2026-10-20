@@ -21,6 +21,10 @@ namespace AQueen.App.Data.Runs
         // re-enqueue: no executor will ever finish it, so it is closed as Failed.
         public const string NotResumableReason = "Interrupted (not resumable)";
 
+        // AB#754/#828: as NotResumableReason, but the run's ledger failed its HMAC chain
+        // check or could not be read, so neither a resume nor its outcome.json is trusted.
+        public const string LedgerFailedReason = "Ledger failed verification (not resumable)";
+
         // A run is live while it may still be driven: Pending, Running, or Stopped by a
         // host shutdown (RunResumptionService re-queues those). Every other status is final.
         public static bool IsLive(RunStatus status, string error)
@@ -31,14 +35,20 @@ namespace AQueen.App.Data.Runs
     internal static class RunIndexTransitions
     {
         // A compare-and-swap may only be conditioned on a status that is not final.
+        // Stopped stands for its live form only: Stopped with the "Interrupted" reason.
         public static void EnsureExpectable(RunStatus expected)
         {
-            if (expected is not (RunStatus.Pending or RunStatus.Running))
+            if (expected is not (RunStatus.Pending or RunStatus.Running or RunStatus.Stopped))
             {
                 throw new ArgumentOutOfRangeException(
-                    nameof(expected), expected, "A transition can only be conditioned on Pending or Running.");
+                    nameof(expected), expected, "A transition can only be conditioned on Pending, Running or interrupted Stopped.");
             }
         }
+
+        public static bool Matches(RunStatus expected, RunStatus status, string error)
+            => expected == RunStatus.Stopped
+                ? RunInterruption.IsLive(status, error) && status == RunStatus.Stopped
+                : status == expected;
     }
 
     // Mutable in-flight state of a single run. Outcome / Error are populated
@@ -104,7 +114,8 @@ namespace AQueen.App.Data.Runs
         bool Complete(string runId, Outcome outcome);
 
         // expected null: from any live status; otherwise only from exactly that
-        // status, which must be Pending or Running.
+        // status, which must be Pending, Running, or Stopped — Stopped matching only an
+        // interrupted (still live) run, never a final one.
         bool Fail(string runId, string error, RunStatus? expected = null);
 
         // A run that was cancelled (owner /control stop or host shutdown) did not fail —

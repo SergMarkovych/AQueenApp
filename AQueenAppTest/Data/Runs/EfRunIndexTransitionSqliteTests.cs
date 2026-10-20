@@ -163,9 +163,29 @@ namespace AQueen.Tests.Data.Runs
         }
 
         [TestMethod]
+        public void MarkStopped_ExpectingStopped_MatchesOnlyAnInterruptedRun()
+        {
+            // Arrange
+            var interrupted = _index.Register("interrupted", "wd").RunId;
+            _index.MarkRunning(interrupted);
+            _index.MarkStopped(interrupted, RunInterruption.InterruptedReason);
+            var ownerStopped = _index.Register("owner", "wd").RunId;
+            _index.MarkStopped(ownerStopped, RunInterruption.StoppedReason);
+
+            // Act
+            var stoppedInterrupted = _index.MarkStopped(interrupted, RunInterruption.StoppedReason, RunStatus.Stopped);
+            var stoppedFinal = _index.MarkStopped(ownerStopped, "other", RunStatus.Stopped);
+
+            // Assert
+            Assert.IsTrue(stoppedInterrupted);
+            Assert.AreEqual(RunInterruption.StoppedReason, _index.Get(interrupted).Error);
+            Assert.IsFalse(stoppedFinal, "a final Stopped is never a swap's starting point");
+            Assert.AreEqual(RunInterruption.StoppedReason, _index.Get(ownerStopped).Error);
+        }
+
+        [TestMethod]
         [DataRow(RunStatus.Succeeded)]
         [DataRow(RunStatus.Failed)]
-        [DataRow(RunStatus.Stopped)]
         public void Transitions_ExpectingAFinalStatus_AreRejected(RunStatus final)
         {
             // Arrange

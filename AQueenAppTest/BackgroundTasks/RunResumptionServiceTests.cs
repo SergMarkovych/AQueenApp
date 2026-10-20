@@ -138,6 +138,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             // Arrange — killed after outcome.json was written but before the index was.
             var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(runId), 1), CancellationToken.None).ConfigureAwait(false);
             await _store.WriteOutcomeAsync(OutcomeFor(runId, result), CancellationToken.None).ConfigureAwait(false);
 
             // Act
@@ -167,6 +168,82 @@ namespace AQueen.Tests.BackgroundTasks
             // Assert
             Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
             Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_GovernedRunWithOutcomeButNoLedger_IsNotCompleted_AndFailsWithTheLedgerReason()
+        {
+            // Arrange — a governed run records every step in its ledger; an outcome.json
+            // with no ledger behind it is not trusted (it may have been planted).
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, _index.Get(runId).Error);
+            Assert.IsNull(_index.Get(runId).Outcome);
+        }
+
+        [TestMethod]
+        public async Task Scan_APrimeRunWithOutcomeAndNoLedger_IsCompletedFromIt()
+        {
+            // Arrange — A-prime keeps no ledger, so there is nothing to check its outcome against.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false, mode: RunMode.APrime).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Succeeded, _index.Get(runId).Status);
+        }
+
+        [TestMethod]
+        public async Task Scan_OversizedOutcomeFile_IsNotTrusted_AndTheRunFails()
+        {
+            // Arrange — a valid outcome padded past the 1 MiB cap (trailing whitespace is valid JSON),
+            // with a ledger that would otherwise back it.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(runId), 1), CancellationToken.None).ConfigureAwait(false);
+            var json = System.Text.Json.JsonSerializer.Serialize(OutcomeFor(runId, OutcomeResult.Success), AQueen.Types.Serialization.AQueenJson.Options);
+            await File.WriteAllTextAsync(
+                Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), "outcome.json"),
+                json + new string(' ', RunStore.MaxOutcomeBytes)).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_CorruptLedgerOnOneRun_DoesNotStopTheScan_AndBothRunsAreClosed()
+        {
+            // Arrange — a resumable run whose ledger has a corrupt line mid-file, then a
+            // Running run that never started (both still Running in the index).
+            var corrupt = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            var ledgerPath = Path.Combine(_store.RunDirectory(Ulid.Parse(corrupt)), "ledger.jsonl");
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(corrupt), 1), CancellationToken.None).ConfigureAwait(false);
+            var good = await File.ReadAllTextAsync(ledgerPath).ConfigureAwait(false);
+            await File.WriteAllTextAsync(ledgerPath, "{not json\n" + good).ConfigureAwait(false);
+            var neverStarted = await Seed(RunStatus.Running, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var queue = new RunQueue();
+
+            // Act
+            await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, enqueued.Count, "a run with an unreadable ledger is not resumed");
+            Assert.AreEqual(RunStatus.Failed, _index.Get(corrupt).Status);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, _index.Get(corrupt).Error);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(neverStarted).Status, "the scan went on past the corrupt run");
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(neverStarted).Error);
         }
 
         [TestMethod]
@@ -363,10 +440,10 @@ namespace AQueen.Tests.BackgroundTasks
             CriticNotes: "ok",
             FailureHandling: null);
 
-        private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd", string channelId = null)
+        private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd", string channelId = null, RunMode mode = RunMode.Governed)
         {
             var runId = Ulid.New();
-            _index.Add(runId.Value, status, error, workingDir, channelId);
+            _index.Add(runId.Value, status, error, workingDir, channelId, mode);
             var dir = _store.RunDirectory(runId);
             Directory.CreateDirectory(dir);
             if (journal)
@@ -376,6 +453,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             if (outcome)
             {
+                await _store.AppendLedgerEntryAsync(LedgerEntries.For(runId, 1), CancellationToken.None).ConfigureAwait(false);
                 await _store.WriteOutcomeAsync(OutcomeFor(runId.Value, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
             }
 
@@ -409,9 +487,10 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly List<RunRecord> _records = [];
 
-            public void Add(string runId, RunStatus status, string error, string workingDir = "wd", string channelId = null)
+            public void Add(string runId, RunStatus status, string error, string workingDir = "wd", string channelId = null, RunMode mode = RunMode.Governed)
                 => _records.Add(new RunRecord
                 {
+                    Mode = mode,
                     RunId = runId,
                     Goal = "goal",
                     WorkingDir = workingDir,
