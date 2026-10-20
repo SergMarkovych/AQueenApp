@@ -16,6 +16,29 @@ namespace AQueen.App.Data.Runs
 
         // Owner /control stop: deliberate, not resumable.
         public const string StoppedReason = "Stopped";
+
+        // AB#828: a run found Running at startup that the resumption scan did not
+        // re-enqueue: no executor will ever finish it, so it is closed as Failed.
+        public const string NotResumableReason = "Interrupted (not resumable)";
+
+        // A run is live while it may still be driven: Pending, Running, or Stopped by a
+        // host shutdown (RunResumptionService re-queues those). Every other status is final.
+        public static bool IsLive(RunStatus status, string error)
+            => status is RunStatus.Pending or RunStatus.Running
+                || (status == RunStatus.Stopped && string.Equals(error, InterruptedReason, StringComparison.Ordinal));
+    }
+
+    internal static class RunIndexTransitions
+    {
+        // A compare-and-swap may only be conditioned on a status that is not final.
+        public static void EnsureExpectable(RunStatus expected)
+        {
+            if (expected is not (RunStatus.Pending or RunStatus.Running))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(expected), expected, "A transition can only be conditioned on Pending or Running.");
+            }
+        }
     }
 
     // Mutable in-flight state of a single run. Outcome / Error are populated
@@ -71,15 +94,22 @@ namespace AQueen.App.Data.Runs
         // All run records, most-recent-first.
         IReadOnlyList<RunRecord> GetAll();
 
-        void MarkRunning(string runId);
+        // AB#827/#828: every transition below is one status-conditioned update and
+        // returns false when the row was not in a state it may move from (another writer
+        // got there first, or the run is unknown). A final status is never overwritten.
 
-        void Complete(string runId, Outcome outcome);
+        // The executor's claim: a live run (IsLive) becomes Running.
+        bool MarkRunning(string runId);
 
-        void Fail(string runId, string error);
+        bool Complete(string runId, Outcome outcome);
+
+        // expected null: from any live status; otherwise only from exactly that
+        // status, which must be Pending or Running.
+        bool Fail(string runId, string error, RunStatus? expected = null);
 
         // A run that was cancelled (owner /control stop or host shutdown) did not fail —
         // record it as Stopped, not Failed, so run history stays honest. reason is the
-        // free-text cause (e.g. "Stopped" / "Interrupted").
-        void MarkStopped(string runId, string reason);
+        // free-text cause (e.g. "Stopped" / "Interrupted"). expected as for Fail.
+        bool MarkStopped(string runId, string reason, RunStatus? expected = null);
     }
 }

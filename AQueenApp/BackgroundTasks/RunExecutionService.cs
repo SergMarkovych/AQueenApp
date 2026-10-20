@@ -92,21 +92,39 @@ namespace AQueen.App.BackgroundTasks
             {
                 var reason = workingDirPolicy.OutsideRootsMessage(record.WorkingDir);
                 logger.LogWarning("Run {RunId} not driven: {Reason}", runId, LogText.Escape(reason));
-                runIndex.Fail(runId, reason);
+                var failed = runIndex.Fail(runId, reason);
                 cancellation.Unregister(runId);
-                await NotifyOwnerOfFailureAsync(runId, reason, stoppingToken).ConfigureAwait(false);
+                if (failed)
+                {
+                    await NotifyOwnerOfFailureAsync(runId, reason, stoppingToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
+
                 return;
             }
-
-            runIndex.MarkRunning(runId);
 
             // AB#502: register a per-run token linked to the host token so /control
             // stop can cancel THIS run by id without tearing down the host. The queen
             // gets the linked token, not the raw host token.
+            //
+            // AB#827/#828: registered BEFORE the claim below, so a run the index shows
+            // Running is always either registered here or not being driven at all —
+            // RunFacade relies on that to stop an undriven run directly.
             var runToken = cancellation.Register(runId, stoppingToken);
 
             try
             {
+                // AB#827: the claim is a compare-and-swap on a live status. A run stopped
+                // while it waited in the queue (or finished by anyone else) is not driven.
+                if (!runIndex.MarkRunning(runId))
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                    return;
+                }
+
                 // AB#805/#806: a cancel that landed while the run was still queued left a
                 // tombstone, so Register returned an already-cancelled token. Never
                 // dispatch such a run: throwing here routes it through the same
@@ -179,6 +197,18 @@ namespace AQueen.App.BackgroundTasks
             }
 
             return hostShutdown;
+        }
+
+        // AB#827: a dequeued run that is already final (stopped while queued) is not
+        // driven; the owner still gets its result and its topic closed, once.
+        private async Task SkipFinishedRunAsync(string runId)
+        {
+            var status = runIndex.Get(runId)?.Status;
+            logger.LogInformation("Dequeued run {RunId} is already {Status}; not driven.", runId, status);
+            if (status is { } final)
+            {
+                await CleanupCancelledRunAsync(runId, final.ToString()).ConfigureAwait(false);
+            }
         }
 
         // The run/host token that aborted the run is already cancelled, so cleanup

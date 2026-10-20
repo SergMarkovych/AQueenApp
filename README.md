@@ -29,7 +29,7 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `GET /api/runs/{runId}/acceptance` | Verdict, next action, L1/L2 gate scores → `200`; `204` no decision (not judged yet, or an APrime run), `404` unknown. |
 | `GET /api/runs/{runId}/agents` | Per-actor model-call activity (calls, tokens, USD cost, duration, first/last call, `models[modelId, provider, host, calls, cost]`, `lastModelId`/`lastProvider`/`lastHost`) + totals (incl. `models`), live during a run → `200` (empty before the first call); `404` unknown. |
 | `GET /api/runs/{runId}/diff` | The run's file changes (`truncated`, `entries[path, status, beforeContent, afterContent]`) → `200`; `204` not captured yet, `404` unknown. |
-| `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running run → `202`; `404` unknown, `409` already terminal. |
+| `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running run → `202` with `status` `stopped` when nothing was executing it (stopped at once), or `running` when its executor was signalled (poll for `stopped`); `404` unknown, `409` already terminal. |
 | `POST /api/runs/{runId}/answer` | `{ answer }` for a run awaiting input (`pendingQuestion` set) → `200`; `400` blank, `404` unknown, `409` no pending question. |
 | `GET /api/projects` | Projects ordered by name, with `activeTaskCount` / `lastTaskAt`; `?includeArchived=true` adds archived ones. |
 | `GET /api/projects/{projectId}` | One project → `200`; `404` unknown. |

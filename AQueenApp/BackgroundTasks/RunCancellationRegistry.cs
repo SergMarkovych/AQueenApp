@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data.Common;
 using AQueen.App.Data.Runs;
-using AQueen.Messages;
 
 namespace AQueen.App.BackgroundTasks
 {
@@ -103,6 +102,9 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
+        public bool IsRegistered(string runId)
+            => !string.IsNullOrWhiteSpace(runId) && _byRun.ContainsKey(runId);
+
         public void Unregister(string runId)
         {
             if (string.IsNullOrWhiteSpace(runId))
@@ -125,8 +127,7 @@ namespace AQueen.App.BackgroundTasks
             try
             {
                 var record = runIndex.Get(runId);
-                return record?.Status is RunStatus.Pending or RunStatus.Running
-                    || (record?.Status == RunStatus.Stopped && record.Error == RunInterruption.InterruptedReason);
+                return record is not null && RunInterruption.IsLive(record.Status, record.Error);
             }
             catch (DbException)
             {

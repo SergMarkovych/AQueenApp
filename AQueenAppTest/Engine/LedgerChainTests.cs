@@ -146,6 +146,31 @@ namespace AQueen.Tests.EnginePersistence
         }
 
         [TestMethod]
+        public async Task Resume_TamperedRunningRun_IsClosedAsFailedNotResumable()
+        {
+            // Arrange — AB#828: a refused resume leaves nothing to drive the run.
+            var tamperedId = await SeedResumableRun(tamper: true).ConfigureAwait(false);
+            var index = new StubIndex();
+            index.Add(tamperedId);
+            var runStore = new RunStore(_runsRoot, Signer());
+            var service = new RunResumptionService(
+                index,
+                runStore,
+                new RunQueue(),
+                new RunChannelMap(),
+                AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
+                Options.Create(new InboxConsumerOptions()),
+                NullLogger<RunResumptionService>.Instance);
+
+            // Act
+            await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, index.Get(tamperedId).Status);
+            Assert.AreEqual(RunInterruption.NotResumableReason, index.Get(tamperedId).Error);
+        }
+
+        [TestMethod]
         public async Task Resume_RefusesTamperedRun_ButResumesCleanRun()
         {
             // Clean run: chained ledger verifies -> resumed.
@@ -157,11 +182,13 @@ namespace AQueen.Tests.EnginePersistence
             index.Add(cleanId);
             index.Add(tamperedId);
             var queue = new RunQueue();
+            var runStore = new RunStore(_runsRoot, Signer());
             var service = new RunResumptionService(
                 index,
-                new RunStore(_runsRoot, Signer()),
+                runStore,
                 queue,
                 new RunChannelMap(),
+                AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
                 NullLogger<RunResumptionService>.Instance);
 
@@ -280,13 +307,24 @@ namespace AQueen.Tests.EnginePersistence
             public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null)
                 => throw new NotSupportedException();
 
-            public void MarkRunning(string runId) => throw new NotSupportedException();
+            public bool MarkRunning(string runId) => throw new NotSupportedException();
 
-            public void Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+            public bool Complete(string runId, Outcome outcome) => throw new NotSupportedException();
 
-            public void Fail(string runId, string error) => throw new NotSupportedException();
+            public bool Fail(string runId, string error, RunStatus? expected = null)
+            {
+                var record = Get(runId);
+                if (record is null || (expected is { } status && record.Status != status))
+                {
+                    return false;
+                }
 
-            public void MarkStopped(string runId, string reason) => throw new NotSupportedException();
+                record.Status = RunStatus.Failed;
+                record.Error = error;
+                return true;
+            }
+
+            public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
         }
     }
 }

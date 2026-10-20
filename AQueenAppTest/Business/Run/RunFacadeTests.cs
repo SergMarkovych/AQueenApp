@@ -42,7 +42,8 @@ namespace AQueen.Tests.Business.Run
             _inputAwaiter = new StubRunInputAwaiter();
             _facade = new RunFacade(
                 _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, StubWorkingDirPolicy.Unconfigured,
-                new InMemoryProjectStore(TimeProvider.System), NullLogger<RunFacade>.Instance);
+                new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(_runsRoot)),
+                NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]
@@ -108,7 +109,8 @@ namespace AQueen.Tests.Business.Run
             // Retrieve — a facade whose working-dir policy rejects every directory.
             var facade = new RunFacade(
                 _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, new StubWorkingDirPolicy(WorkingDirVerdict.OutsideRoots),
-                new InMemoryProjectStore(TimeProvider.System), NullLogger<RunFacade>.Instance);
+                new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(_runsRoot)),
+                NullLogger<RunFacade>.Instance);
 
             // Capture
             var result = await facade.StartRunAsync(new RunRequestDto
@@ -180,7 +182,8 @@ namespace AQueen.Tests.Business.Run
             => new(
                 _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter,
                 new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] })),
-                new InMemoryProjectStore(TimeProvider.System), NullLogger<RunFacade>.Instance);
+                new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(_runsRoot)),
+                NullLogger<RunFacade>.Instance);
 
         [TestMethod]
         public async Task StartRunAsync_UndefinedRunMode_FailsAndRegistersNothing()
@@ -329,21 +332,69 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
-        public async Task CancelAsync_PendingRun_IsAccepted()
+        public async Task CancelAsync_PendingRun_IsStoppedImmediately_AndNoLongerActive()
         {
             // Arrange
             var runId = await StartedRunIdAsync().ConfigureAwait(false);
 
             // Act
             var result = await _facade.CancelAsync(runId).ConfigureAwait(false);
+            var active = await _facade.GetRunsAsync(activeOnly: true).ConfigureAwait(false);
 
-            // Assert — accepted as "cancel requested": the executor, not the facade,
-            // records the Stopped outcome when it dequeues the run.
+            // Assert — AB#827: no runner is needed to stop a queued run.
             Assert.IsTrue(result.IsSuccess);
-            Assert.AreEqual(RunStatus.Pending, result.Value.Status, "the response reports the run's current status");
-            Assert.AreEqual(RunStatus.Pending, _index.Get(runId).Status, "the facade must not mark the run Stopped itself");
-            Assert.IsTrue(_cancellation.Register(runId, CancellationToken.None).IsCancellationRequested,
-                "the cancel must be tombstoned so the executor's later Register sees it");
+            Assert.AreEqual(RunStatus.Stopped, result.Value.Status, "the response reports the run's new status");
+            var record = _index.Get(runId);
+            Assert.AreEqual(RunStatus.Stopped, record.Status);
+            Assert.AreEqual(RunInterruption.StoppedReason, record.Error, "an owner stop, not a resumable interruption");
+            Assert.IsNotNull(record.CompletedAt);
+            Assert.IsFalse(active.Value.Any(r => r.RunId == runId), "a stopped run is not counted active");
+        }
+
+        [TestMethod]
+        public async Task CancelAsync_RunningRunWithNoExecutor_IsStoppedImmediately()
+        {
+            // Arrange — AB#828: Running in the index, but nothing in this process holds
+            // its token (no executor will ever record its end).
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+
+            // Act
+            var result = await _facade.CancelAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(RunStatus.Stopped, result.Value.Status);
+            Assert.AreEqual(RunStatus.Stopped, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.StoppedReason, _index.Get(runId).Error);
+            Assert.IsFalse(_cancellation.Register(runId, CancellationToken.None).IsCancellationRequested,
+                "a run stopped outright must not leave a tombstone behind");
+        }
+
+        [TestMethod]
+        public async Task CancelAsync_RunningRunWithNoExecutor_AppendsStoppedToItsRecordedPhases()
+        {
+            // Arrange — the run walked Planning and Acting before its executor went away.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+            var started = DateTimeOffset.UtcNow.AddMinutes(-5);
+            var store = new RunStore(_runsRoot);
+            store.WriteProgress(new RunProgress(runId, RunPhase.Acting, started.AddMinutes(1),
+            [
+                new RunPhaseMark(RunPhase.Planning, started),
+                new RunPhaseMark(RunPhase.Acting, started.AddMinutes(1)),
+            ]));
+
+            // Act
+            await _facade.CancelAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            var progress = store.TryReadProgress(Ulid.Parse(runId));
+            Assert.AreEqual(RunPhase.Stopped, progress.Phase);
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.Stopped },
+                progress.History.Select(m => m.Phase).ToArray(),
+                "the stages the run walked are kept");
         }
 
         [TestMethod]

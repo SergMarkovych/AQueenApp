@@ -2,6 +2,7 @@ using AQueen.App.BackgroundTasks;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
@@ -69,6 +70,63 @@ namespace AQueen.Tests.BackgroundTasks
             CollectionAssert.DoesNotContain(enqueued, failed, "A failed run must not resume.");
             CollectionAssert.DoesNotContain(enqueued, runningNoJournal, "A run that never started (no journal) must not resume.");
             CollectionAssert.DoesNotContain(enqueued, runningHasOutcome, "A run with an outcome (finished) must not resume.");
+        }
+
+        [TestMethod]
+        public async Task Scan_ClosesRunningRunsItDoesNotResume_AsFailedNotResumable_AndLeavesTheRest()
+        {
+            // Arrange — AB#828: Running rows nothing will drive again, beside rows the scan
+            // must leave exactly as they are.
+            var resumable = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            var interrupted = await Seed(RunStatus.Stopped, RunInterruption.InterruptedReason, journal: true, outcome: false).ConfigureAwait(false);
+            var neverStarted = await Seed(RunStatus.Running, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var finishedOnDisk = await Seed(RunStatus.Running, error: null, journal: true, outcome: true).ConfigureAwait(false);
+            var pending = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var ownerStopped = await Seed(RunStatus.Stopped, RunInterruption.StoppedReason, journal: true, outcome: false).ConfigureAwait(false);
+            var queue = new RunQueue();
+
+            // Act
+            await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEquivalent(new[] { resumable, interrupted }, enqueued, "resume is unchanged");
+            Assert.AreEqual(RunStatus.Running, _index.Get(resumable).Status, "a resumed run stays Running for its executor");
+            Assert.AreEqual(RunStatus.Stopped, _index.Get(interrupted).Status);
+            Assert.AreEqual(RunInterruption.InterruptedReason, _index.Get(interrupted).Error);
+            foreach (var closed in new[] { neverStarted, finishedOnDisk })
+            {
+                Assert.AreEqual(RunStatus.Failed, _index.Get(closed).Status, $"{closed} has nothing to resume it");
+                Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(closed).Error);
+            }
+
+            Assert.AreEqual(RunStatus.Pending, _index.Get(pending).Status, "Pending rows are not this scan's to close");
+            Assert.AreEqual(RunStatus.Stopped, _index.Get(ownerStopped).Status);
+            Assert.AreEqual(RunInterruption.StoppedReason, _index.Get(ownerStopped).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_ClosedRunWithRecordedPhases_GetsFailedAppendedToThem()
+        {
+            // Arrange — a crashed run (journal + outcome on disk, index still Running)
+            // that had recorded two stages.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: true).ConfigureAwait(false);
+            var started = DateTimeOffset.UtcNow.AddHours(-2);
+            _store.WriteProgress(new RunProgress(runId, AQueen.Types.Enums.RunPhase.Acting, started.AddMinutes(1),
+            [
+                new RunPhaseMark(AQueen.Types.Enums.RunPhase.Planning, started),
+                new RunPhaseMark(AQueen.Types.Enums.RunPhase.Acting, started.AddMinutes(1)),
+            ]));
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var progress = _store.TryReadProgress(Ulid.Parse(runId));
+            Assert.AreEqual(AQueen.Types.Enums.RunPhase.Failed, progress.Phase);
+            CollectionAssert.AreEqual(
+                new[] { AQueen.Types.Enums.RunPhase.Planning, AQueen.Types.Enums.RunPhase.Acting, AQueen.Types.Enums.RunPhase.Failed },
+                progress.History.Select(m => m.Phase).ToArray());
         }
 
         [TestMethod]
@@ -225,6 +283,7 @@ namespace AQueen.Tests.BackgroundTasks
                 _store,
                 queue,
                 channelMap ?? new RunChannelMap(),
+                PhaseRecorders.ScopesFor(_store),
                 Options.Create(options ?? new InboxConsumerOptions()),
                 NullLogger<RunResumptionService>.Instance);
 
@@ -293,13 +352,24 @@ namespace AQueen.Tests.BackgroundTasks
             public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null)
                 => throw new NotSupportedException();
 
-            public void MarkRunning(string runId) => throw new NotSupportedException();
+            public bool MarkRunning(string runId) => throw new NotSupportedException();
 
-            public void Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+            public bool Complete(string runId, Outcome outcome) => throw new NotSupportedException();
 
-            public void Fail(string runId, string error) => throw new NotSupportedException();
+            public bool Fail(string runId, string error, RunStatus? expected = null)
+            {
+                var record = Get(runId);
+                if (record is null || (expected is { } status && record.Status != status))
+                {
+                    return false;
+                }
 
-            public void MarkStopped(string runId, string reason) => throw new NotSupportedException();
+                record.Status = RunStatus.Failed;
+                record.Error = error;
+                return true;
+            }
+
+            public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
         }
     }
 }

@@ -3014,9 +3014,11 @@ async function onCancelConfirmed() {
   if (!id || Date.now() - cancelArmedAt < CONFIRM_GUARD_MS) return;
   $('cancel-yes').disabled = true;
   try {
-    await api(runPath(id, '/cancel'), { method: 'POST' });
-    app.cancelRequested.set(id, Date.now());
-    saveSession();
+    const { data } = await api(runPath(id, '/cancel'), { method: 'POST' });
+    if (!data || ACTIVE.has(data.status)) {
+      app.cancelRequested.set(id, Date.now());
+      saveSession();
+    }
     showError($('detail-error'), '');
     setCancelConfirm(false);
     if (detail && detail.runId === id && detail.run) renderHeader(detail);

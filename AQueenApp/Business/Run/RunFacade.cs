@@ -25,6 +25,7 @@ namespace AQueen.App.Business.Run
         IRunInputAwaiter inputAwaiter,
         IWorkingDirPolicy workingDirPolicy,
         IProjectStore projectStore,
+        IRunPhaseRecorder phaseRecorder,
         ILogger<RunFacade> logger) : IRunFacade
     {
         // Default payload for a domain selected without an explicit payload —
@@ -163,6 +164,13 @@ namespace AQueen.App.Business.Run
         public Task<string> GetChannelIdAsync(string runId)
             => Task.FromResult(runIndex.Get(runId)?.ChannelId);
 
+        // AB#827/#828: a run nothing is executing is stopped here, at once, by a
+        // compare-and-swap on its status; a run an executor in this process is driving
+        // is cancelled through its token (the same seam as the owner's /control stop) and
+        // the executor records Stopped — that response carries Running and the caller
+        // polls. A lost swap means another writer moved the run first, so act on what it
+        // is now: Pending can only become Running (the executor registers its token
+        // before it claims) or final.
         public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
         {
             var record = runIndex.Get(runId);
@@ -171,27 +179,59 @@ namespace AQueen.App.Business.Run
                 return Task.FromResult(Result<RunAcceptedMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
             }
 
-            if (record.Status is not (RunStatus.Pending or RunStatus.Running))
+            if (record.Status == RunStatus.Pending)
             {
-                return Task.FromResult(Result<RunAcceptedMessage>.Fail(
-                    RunErrorCodes.Conflict, $"run {runId} is {record.Status} and cannot be cancelled."));
+                if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Pending))
+                {
+                    return Task.FromResult(StoppedWithoutExecutor(runId, "while queued"));
+                }
+
+                record = runIndex.Get(runId);
             }
 
-            // Same seam as the owner's /control stop: the executor observes the
-            // cancelled per-run token and records the run as Stopped. A still-queued
-            // (Pending) run has no token yet; the registry tombstones the cancel so the
-            // executor's Register hands back an already-cancelled token and the run is
-            // never dispatched. Accepted, not completed — the response carries the
-            // current Pending/Running status and the caller polls for Stopped.
-            cancellation.Cancel(runId);
-            logger.LogInformation("Run {RunId} cancellation requested via the HTTP API.", runId);
-
-            return Task.FromResult(Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
+            if (record?.Status == RunStatus.Running)
             {
-                RunId = record.RunId,
-                Status = record.Status,
-            }));
+                if (cancellation.IsRegistered(runId))
+                {
+                    cancellation.Cancel(runId);
+                    logger.LogInformation("Run {RunId} cancellation requested via the HTTP API.", runId);
+                    return Task.FromResult(Accepted(runId, RunStatus.Running));
+                }
+
+                if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Running))
+                {
+                    return Task.FromResult(StoppedWithoutExecutor(runId, "with no executor"));
+                }
+
+                record = runIndex.Get(runId);
+            }
+
+            if (record is null)
+            {
+                return Task.FromResult(Result<RunAcceptedMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
+            }
+
+            return Task.FromResult(Result<RunAcceptedMessage>.Fail(
+                RunErrorCodes.Conflict, $"run {runId} is {record.Status} and cannot be cancelled."));
         }
+
+        // The swap to Stopped won. An executor that registered and claimed the run after
+        // the registry check above is still told, through its token; a run that never
+        // started has no run tree, so only a run that had started gets the Stopped phase.
+        private Result<RunAcceptedMessage> StoppedWithoutExecutor(string runId, string when)
+        {
+            cancellation.Cancel(runId);
+            if (Ulid.TryParse(runId, out var runUlid))
+            {
+                phaseRecorder.AppendIfRunStarted(runUlid, RunPhase.Stopped);
+            }
+
+            logger.LogInformation("Run {RunId} stopped {When} via the HTTP API.", runId, when);
+            return Accepted(runId, RunStatus.Stopped);
+        }
+
+        private static Result<RunAcceptedMessage> Accepted(string runId, RunStatus status)
+            => Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage { RunId = runId, Status = status });
 
         public Task<Result> AnswerAsync(string runId, string answer)
         {

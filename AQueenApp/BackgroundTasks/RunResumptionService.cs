@@ -3,8 +3,10 @@ using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
 using AQueen.Types.Configurations;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -18,11 +20,17 @@ namespace AQueen.App.BackgroundTasks
     //
     // Runs once at startup (StartAsync) — a fresh queue each restart means no
     // cross-restart duplicate enqueue, and each candidate is enqueued exactly once.
+    //
+    // AB#828: the same pass then closes every Running row it did NOT re-enqueue as
+    // Failed / "Interrupted (not resumable)": nothing will ever drive it again, so it
+    // must not read as Running. Resume is decided first, so the two never disagree.
+    // Pending rows are left alone: this pass neither re-enqueues nor closes them.
     public sealed class RunResumptionService(
         IRunIndex runIndex,
         RunStore runStore,
         RunQueue queue,
         IRunChannelMap channelMap,
+        IServiceScopeFactory scopeFactory,
         IOptions<InboxConsumerOptions> inboxOptions,
         ILogger<RunResumptionService> logger) : IHostedService
     {
@@ -52,12 +60,14 @@ namespace AQueen.App.BackgroundTasks
         private async Task ResumeInterruptedRunsAsync(CancellationToken ct)
         {
             var resumed = 0;
+            var notResumed = new List<string>();
             foreach (var record in runIndex.GetAll())
             {
                 ct.ThrowIfCancellationRequested();
 
                 if (!IsResumable(record))
                 {
+                    AddIfRunning(notResumed, record);
                     continue;
                 }
 
@@ -77,6 +87,7 @@ namespace AQueen.App.BackgroundTasks
                         logger.LogError(ex,
                             "Ledger chain verification failed for run {RunId}; refusing to resume a tampered run.",
                             record.RunId);
+                        AddIfRunning(notResumed, record);
                         continue;
                     }
                 }
@@ -99,6 +110,45 @@ namespace AQueen.App.BackgroundTasks
             if (resumed > 0)
             {
                 logger.LogInformation("Startup resumption re-enqueued {Count} interrupted run(s).", resumed);
+            }
+
+            FailNotResumedRuns(notResumed);
+        }
+
+        private static void AddIfRunning(List<string> notResumed, RunRecord record)
+        {
+            if (record.Status == RunStatus.Running)
+            {
+                notResumed.Add(record.RunId);
+            }
+        }
+
+        // Conditioned on Running, so a row anything else moved meanwhile is left as it
+        // is. The progress document gets the Failed mark the executor would have written.
+        private void FailNotResumedRuns(List<string> runIds)
+        {
+            if (runIds.Count == 0)
+            {
+                return;
+            }
+
+            using var scope = scopeFactory.CreateScope();
+            var phaseRecorder = scope.ServiceProvider.GetRequiredService<IRunPhaseRecorder>();
+            foreach (var runId in runIds)
+            {
+                if (!runIndex.Fail(runId, RunInterruption.NotResumableReason, RunStatus.Running))
+                {
+                    continue;
+                }
+
+                if (Ulid.TryParse(runId, out var runUlid))
+                {
+                    phaseRecorder.AppendIfRunStarted(runUlid, RunPhase.Failed);
+                }
+
+                logger.LogWarning(
+                    "Run {RunId} was Running with nothing to resume it; marked Failed ({Reason}).",
+                    runId, RunInterruption.NotResumableReason);
             }
         }
 
