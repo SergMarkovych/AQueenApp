@@ -34,6 +34,11 @@ internal static class OutcomeMemoryProjection
                 result = outcome.Result.ToString(),
                 criticVerdict = outcome.CriticVerdict.ToString(),
                 totalSteps = outcome.TotalSteps,
+
+                // AB#774: memoryUnavailable tags a verdict the memory outage lifted, so recall
+                // can tell infrastructure-driven Concerns from task learning. It is the exception
+                // TYPE only (machine-generated), and absent when memory was available.
+                memoryUnavailable = outcome.MemoryUnavailableReason,
                 failedCriteria = outcome.SuccessCriteria
                     .Where(c => c.Status == CriterionStatus.Fail)
                     .Select(c => c.CriterionId)

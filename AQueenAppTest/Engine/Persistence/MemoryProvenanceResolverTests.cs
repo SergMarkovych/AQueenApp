@@ -307,6 +307,52 @@ public class MemoryProvenanceResolverTests
     }
 
     [TestMethod]
+    public async Task ResolveAsync_ClaimWrittenByRunModeDispatcherFromMemoryDegradedRun_Resolves()
+    {
+        var store = Store();
+        var sourceRunId = Ulid.New();
+        const string goal = "fix the failing parser test";
+        var outcome = FailedOutcome(sourceRunId) with
+        {
+            CriticVerdict = CriticVerdict.Concerns,
+            MemoryUnavailableReason = nameof(IOException),
+        };
+        await WriteSourceRunAsync(store, outcome, goal);
+
+        var memoryStore = new MemoryStore(Path.Combine(_root, "memory"));
+        var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+        await dispatcher.RecordMemoryAsync(
+            new MemoryWriter(memoryStore, TimeProvider.System), sourceRunId, goal, outcome, CancellationToken.None);
+        var recall = await new MemoryRecall(memoryStore, Options.Create(new RecallOptions { Enabled = true }))
+            .RecallAsync(goal, CancellationToken.None);
+
+        var results = await Resolver(store).ResolveAsync(recall, CancellationToken.None);
+
+        Assert.AreEqual(1, results.Count);
+        Assert.AreEqual(ProvenanceStatus.Resolved, results[0].Status, results[0].Reason);
+    }
+
+    [TestMethod]
+    public async Task ResolveAsync_ClaimMissingMemoryUnavailableOfDegradedSourceRun_ContentMismatch()
+    {
+        var store = Store();
+        var sourceRunId = Ulid.New();
+        await WriteSourceRunAsync(store, MinimalOutcome(sourceRunId) with
+        {
+            CriticVerdict = CriticVerdict.Concerns,
+            MemoryUnavailableReason = nameof(IOException),
+        });
+        const string contentWithoutMemoryUnavailable =
+            "{\"result\":\"Success\",\"criticVerdict\":\"Concerns\",\"totalSteps\":1,\"failedCriteria\":[]}";
+
+        var results = await Resolver(store).ResolveAsync(
+            new RecallContext([Claim(sourceRunId, contentWithoutMemoryUnavailable)]), CancellationToken.None);
+
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
+        Assert.AreEqual(MemoryProvenanceResolver.ContentMismatchReason, results[0].Reason);
+    }
+
+    [TestMethod]
     public async Task ResolveAsync_UnreadableSourceOutcome_SourceUnreadable()
     {
         var store = Store();
