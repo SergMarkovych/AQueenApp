@@ -14,6 +14,7 @@ namespace AQueen.App.Data.Runs
     {
         private readonly ConcurrentDictionary<string, RunRecord> _runs = new(StringComparer.Ordinal);
         private readonly TimeProvider _clock;
+        private readonly Lock _transitionGate = new();
 
         public InMemoryRunIndex(TimeProvider clock)
         {
@@ -54,18 +55,19 @@ namespace AQueen.App.Data.Runs
             }
         }
 
-        public void MarkRunning(string runId)
-        {
-            if (_runs.TryGetValue(runId, out var record))
+        // As EfRunIndex: the claim clears a resumed run's stop reason and end time.
+        public bool MarkRunning(string runId)
+            => Transition(runId, expected: null, record =>
             {
                 record.Status = RunStatus.Running;
-            }
-        }
+                record.Error = null;
+                record.CompletedAt = null;
+            });
 
-        public void Complete(string runId, Outcome outcome)
+        public bool Complete(string runId, Outcome outcome)
         {
             ArgumentNullException.ThrowIfNull(outcome);
-            if (_runs.TryGetValue(runId, out var record))
+            return Transition(runId, expected: null, record =>
             {
                 record.Outcome = outcome;
                 record.Status = outcome.Result switch
@@ -76,26 +78,51 @@ namespace AQueen.App.Data.Runs
                     _ => RunStatus.Failed,
                 };
                 record.CompletedAt = _clock.GetUtcNow();
-            }
+            });
         }
 
-        public void Fail(string runId, string error)
-        {
-            if (_runs.TryGetValue(runId, out var record))
+        public bool Fail(string runId, string error, RunStatus? expected = null)
+            => Transition(runId, expected, record =>
             {
                 record.Error = error;
                 record.Status = RunStatus.Failed;
                 record.CompletedAt = _clock.GetUtcNow();
-            }
-        }
+            });
 
-        public void MarkStopped(string runId, string reason)
-        {
-            if (_runs.TryGetValue(runId, out var record))
+        public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
+            => Transition(runId, expected, record =>
             {
                 record.Error = reason;
                 record.Status = RunStatus.Stopped;
                 record.CompletedAt = _clock.GetUtcNow();
+            });
+
+        // The in-memory compare-and-swap: one lock makes the status check and the write a
+        // single step, the same guarantee EfRunIndex gets from a conditioned UPDATE.
+        private bool Transition(string runId, RunStatus? expected, Action<RunRecord> apply)
+        {
+            if (expected is { } status)
+            {
+                RunIndexTransitions.EnsureExpectable(status);
+            }
+
+            if (!_runs.TryGetValue(runId, out var record))
+            {
+                return false;
+            }
+
+            lock (_transitionGate)
+            {
+                var matches = expected is { } exact
+                    ? RunIndexTransitions.Matches(exact, record.Status, record.Error)
+                    : RunInterruption.IsLive(record.Status, record.Error);
+                if (!matches)
+                {
+                    return false;
+                }
+
+                apply(record);
+                return true;
             }
         }
     }

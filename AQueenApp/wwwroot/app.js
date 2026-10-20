@@ -330,6 +330,16 @@ function isActive(run) {
   return Boolean(run) && ACTIVE.has(run.status);
 }
 
+// Stopped by a host restart and waiting to resume (error 'Interrupted', the server's
+// RunInterruption reason): not active, but it will run again unless stopped.
+function awaitingResume(run) {
+  return Boolean(run) && run.status === 'stopped' && run.error === 'Interrupted';
+}
+
+function isStoppable(run) {
+  return isActive(run) || awaitingResume(run);
+}
+
 function awaitingInput(run) {
   return Boolean(run) && run.status === 'running' && Boolean(run.pendingQuestion);
 }
@@ -346,11 +356,13 @@ const STATUS = {
   failed: { label: 'Failed', icon: 'alert', cls: 'fail' },
   stopped: { label: 'Stopped', icon: 'stop', cls: 'stop' },
   queued: { label: 'Queued', icon: 'clock', cls: 'stop' },
+  resuming: { label: 'Waiting to resume', icon: 'clock', cls: 'stop' },
 };
 
 function statusKey(run) {
   if (awaitingInput(run)) return 'waiting';
   if (run && run.status === 'pending') return 'queued';
+  if (awaitingResume(run)) return 'resuming';
   if (judgesRejected(run)) return 'rejected';
   return own(STATUS, run && run.status) ? run.status : 'stopped';
 }
@@ -799,7 +811,15 @@ function pruneSession() {
   [app.cancelRequested, app.answers].forEach((map) => {
     [...map.keys()].forEach((id) => {
       const run = app.runs.find((r) => r.runId === id);
-      if (run && !isActive(run)) { map.delete(id); changed = true; }
+      if (!run || isActive(run)) return;
+      // The open task page holds its own copy of the run: keep its stop echo until that
+      // copy is final too, else the page briefly shows a live task with a Stop button.
+      if (detail && detail.runId === id && detail.run && isActive(detail.run)) {
+        scheduleDetail(0);
+        return;
+      }
+      map.delete(id);
+      changed = true;
     });
   });
   if (changed) saveSession();
@@ -1488,7 +1508,8 @@ const ALL_FILTERS = [
 
 function filterKey(run) {
   const key = statusKey(run);
-  return key === 'waiting' ? 'running' : key;
+  if (key === 'waiting') return 'running';
+  return key === 'resuming' ? 'queued' : key;
 }
 
 function allRuns() {
@@ -1836,11 +1857,12 @@ function renderHeader(state) {
     ? [statusBadge('succeeded', true), h('span', { class: 'status s-rej lg' }, icon('x'), 'Not accepted by the judges')]
     : [statusBadge(key, true), over ? overLimitBadge() : null]));
 
-  if (!active && app.cancelRequested.delete(run.runId)) saveSession();
+  const stoppable = isStoppable(run);
+  if (!stoppable && app.cancelRequested.delete(run.runId)) saveSession();
   const stopping = active && app.cancelRequested.has(run.runId);
   const confirmOpen = !$('cancel-confirm').hidden;
-  setHidden($('cancel-button'), !active || confirmOpen || stopping);
-  if (!active && confirmOpen) setCancelConfirm(false);
+  setHidden($('cancel-button'), !stoppable || confirmOpen || stopping);
+  if (!stoppable && confirmOpen) setCancelConfirm(false);
 
   const stage = currentStage(run, state.progress);
   const ran = stepsRan(state);
@@ -1967,6 +1989,9 @@ function nowLine(state, stage, stopping, steps, waitMs) {
       parts.push(h('span', {}, info ? info.detail : 'starting'));
     }
     return parts;
+  }
+  if (awaitingResume(run)) {
+    return h('span', { class: 'outcome-note' }, 'Waiting to resume - a restart interrupted it; it runs again when a runner picks it up.');
   }
   const at = when(run.completedAt);
   const reason = stopReasonText(run);
@@ -3005,7 +3030,7 @@ let cancelArmedAt = 0;
 function setCancelConfirm(open) {
   setHidden($('cancel-confirm'), !open);
   if (open) cancelArmedAt = Date.now();
-  const cancellable = detail && isActive(detail.run) && !app.cancelRequested.has(detail.runId);
+  const cancellable = detail && isStoppable(detail.run) && !app.cancelRequested.has(detail.runId);
   setHidden($('cancel-button'), open || !cancellable);
 }
 
@@ -3014,9 +3039,22 @@ async function onCancelConfirmed() {
   if (!id || Date.now() - cancelArmedAt < CONFIRM_GUARD_MS) return;
   $('cancel-yes').disabled = true;
   try {
-    await api(runPath(id, '/cancel'), { method: 'POST' });
-    app.cancelRequested.set(id, Date.now());
-    saveSession();
+    const { data } = await api(runPath(id, '/cancel'), { method: 'POST' });
+    if (!data || ACTIVE.has(data.status)) {
+      app.cancelRequested.set(id, Date.now());
+      saveSession();
+      // A waiting task that resumed at that moment: show it live, so the header says Stopping.
+      if (data && detail && detail.runId === id && awaitingResume(detail.run)) {
+        detail.run.status = data.status;
+        detail.run.error = null;
+        detail.run.completedAt = null;
+      }
+    } else if (detail && detail.runId === id && detail.run) {
+      // Already final: show it now; the refresh below brings the server's completedAt.
+      detail.run.status = data.status;
+      if (!detail.run.completedAt) detail.run.completedAt = new Date().toISOString();
+      if (awaitingResume(detail.run)) detail.run.error = null;
+    }
     showError($('detail-error'), '');
     setCancelConfirm(false);
     if (detail && detail.runId === id && detail.run) renderHeader(detail);

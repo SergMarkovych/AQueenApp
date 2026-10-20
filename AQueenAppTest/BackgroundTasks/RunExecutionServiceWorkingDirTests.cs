@@ -171,6 +171,8 @@ namespace AQueen.Tests.BackgroundTasks
 
             public void Cancel(string runId) => inner.Cancel(runId);
 
+            public bool IsRegistered(string runId) => inner.IsRegistered(runId);
+
             public void Unregister(string runId)
             {
                 inner.Unregister(runId);
