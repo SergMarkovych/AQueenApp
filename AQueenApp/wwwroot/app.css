@@ -290,7 +290,7 @@ dialog.modal::backdrop { background: var(--scrim); }
 /* ---------- 12. Recent list ---------- */
 .rlist { list-style: none; margin: 0; padding: 0; background: var(--surface); border-radius: var(--r-lg); box-shadow: var(--sh-1), 0 0 0 1px var(--border); }
 .rlist li + li { border-top: 1px solid var(--border); }
-.rrow { display: grid; grid-template-columns: 132px minmax(0, 1fr) 128px 76px 96px 60px; gap: var(--sp-4); align-items: center; padding: var(--sp-3) var(--sp-5); color: var(--text); }
+.rrow { display: grid; grid-template-columns: 132px minmax(0, 1fr) minmax(0, 128px) auto auto 60px; gap: var(--sp-4); align-items: center; padding: var(--sp-3) var(--sp-5); color: var(--text); }
 .rrow:hover { background: var(--surface-2); text-decoration: none; }
 .rrow .g { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--fw-medium); }
 .rrow .p { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -454,7 +454,7 @@ dialog.modal::backdrop { background: var(--scrim); }
 /* ---------- 22. Responsive ---------- */
 @media (max-width: 1180px) {
   .ov { grid-template-columns: minmax(0, 1fr); }
-  .rrow { grid-template-columns: 120px minmax(0, 1fr) 120px 76px 60px; }
+  .rrow { grid-template-columns: 120px minmax(0, 1fr) minmax(0, 120px) auto 60px; }
   .rrow .o { display: none; }
 }
 @media (max-width: 860px) {
@@ -564,7 +564,8 @@ dialog.modal::backdrop { background: var(--scrim); }
 .filter-chip[aria-pressed="true"] { border-color: var(--primary); background: var(--primary-tint); color: var(--primary-text); font-weight: var(--fw-bold); }
 .filter-chip .n { color: var(--text-3); font-weight: var(--fw-normal); }
 .project-filter .input { width: auto; max-width: 100%; min-height: 36px; }
-.rrow.arow { grid-template-columns: 120px minmax(0, 1fr) minmax(0, 150px) 112px 96px 64px 84px; }
+.rrow.arow { grid-template-columns: 120px minmax(0, 1fr) minmax(0, 150px) max-content max-content max-content max-content; }
+.arow .w { white-space: nowrap; }
 .arow .nums { display: contents; }
 .arow .k, .arow .c, .arow .d { font-size: var(--fs-13); color: var(--text-2); text-align: right; white-space: nowrap; }
 .all-more { margin-top: var(--sp-4); }
@@ -600,7 +601,7 @@ dialog.modal::backdrop { background: var(--scrim); }
 .empty .btn { white-space: normal; overflow-wrap: anywhere; text-align: center; }
 
 .task-row .meta { overflow-wrap: anywhere; }
-.tasks-head h2 { min-width: 0; overflow-wrap: anywhere; }
+.tasks-head h2 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-row > span { min-width: 0; }
 .sidebar { overflow-x: hidden; }
 .rrow .p { min-width: 0; }
@@ -631,6 +632,24 @@ dialog.modal::backdrop { background: var(--scrim); }
   dialog.modal > form { display: flex; flex-direction: column; height: 100%; }
   .modal-body { flex: 1; overflow-y: auto; }
   .section-head { margin-top: var(--sp-6); }
+}
+
+/* ---------- 25. Critic + re-test fixes ---------- */
+.tc-goal { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.project-filter .input { max-width: 280px; }
+.ask-hint { margin: calc(-1 * var(--sp-1)) 0 0; }
+.ask.banner .ask-hint { margin-top: var(--sp-1); }
+.gates { align-items: start; }
+.pipe .end-txt { font-size: var(--fs-12); }
+@media (max-width: 1180px) {
+  .rrow.arow { grid-template-columns: 110px minmax(0, 1fr) minmax(0, 120px) max-content max-content max-content max-content; }
+}
+@media (max-width: 860px) {
+  .project-filter .input { max-width: none; }
+  .rrow, .rrow.arow { grid-template-columns: auto minmax(0, 1fr); }
+  .pipe { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; }
+  .pipe.pipe-3 { grid-template-columns: repeat(3, minmax(0, 1fr)) auto; }
+  .pipe .end { grid-column: auto; border-left: 1px solid var(--border); padding-left: var(--sp-2); }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -104,6 +104,11 @@ namespace AQueen.Tests.Integration
             Assert.IsFalse(script.Contains("DOMParser", StringComparison.Ordinal), "app.js must not use DOMParser");
             Assert.IsFalse(script.Contains("srcdoc", StringComparison.Ordinal), "app.js must not use srcdoc");
             Assert.IsFalse(script.Contains("createContextualFragment", StringComparison.Ordinal), "app.js must not use createContextualFragment");
+            Assert.IsFalse(script.Contains("setHTMLUnsafe", StringComparison.Ordinal), "app.js must not use setHTMLUnsafe");
+            Assert.IsFalse(script.Contains("parseHTMLUnsafe", StringComparison.Ordinal), "app.js must not use parseHTMLUnsafe");
+            Assert.IsFalse(
+                System.Text.RegularExpressions.Regex.IsMatch(script, @"setAttribute\(\s*['""](href|src)['""]\s*,\s*[^'""\s]"),
+                "app.js must not set href/src from a non-literal value via setAttribute");
         }
 
         [TestMethod]
