@@ -278,7 +278,7 @@ Only then is the handler invoked. The handler itself MUST NOT re-derive permissi
 
 - `read_file`: opens with `FileShare.Read`, never `FileShare.ReadWrite`. Reads bounded by `contract.environment.workingDir`.
 - `edit_file`: requires `oldContent` to match current file content exactly before writing (atomic compare-and-swap via temp file + rename). Prevents drift if the Ant's mental model lags reality.
-- `run_tests`: spawns the exact command from `BoundSpec.command`, with `cwd = contract.environment.workingDir`, `UseShellExecute = false`, no inherited environment beyond what the Host sets, **excluding `ANTHROPIC_API_KEY`** (the child has no need for it). stdout, stderr, exit code captured into `ActionResult.output`.
+- `run_tests`: spawns the exact command from `BoundSpec.command`, with `cwd = contract.environment.workingDir`, `UseShellExecute = false`, the host's environment inherited minus a secret denylist (`ChildEnvironment`, AB#818; the same scrub applies to the reference-tests child, since both run the repo's own build and test code): `ANTHROPIC_*`, `AQUEEN_LEDGER_HMAC_KEY`, names starting `CommsClient__` / `Comms__` / `Telegram__` (or the `:` form), and any name containing `ApiKey`, `BotToken`, `HmacKey`, `Secret`, `Password` or `Token` (case-insensitive, `_` and `:` ignored, so `COMMS_API_KEY` counts; also checked after a `DOTNET_` / `ASPNETCORE_` configuration prefix). `NUGET_*` and `VSS_NUGET_*` are never removed, so restore keeps its feed credentials; everything else (`PATH`, `DOTNET_ROOT`, `TEMP`, ...) is inherited. It is a denylist, not an allowlist: an unlisted secret-bearing name still reaches the child. stdout, stderr, exit code captured into `ActionResult.output`.
 
 ### 10.3 ContractViolationException flow
 
@@ -344,7 +344,7 @@ The v1 deployment is single-machine, single-user, local. The threats this spec d
 | Runaway costs from infinite loops or model errors | `maxSteps`, `timeout`, `tokenBudget`, `costBudget` enforced by the runtime loop. Each Gateway call increments running totals. |
 | Path traversal escaping the fixture | Path normalization + `..` rejection + workingDir containment in `edit_file` / `read_file` handlers. |
 | Command injection via `run_tests` | Exact-match `BoundSpec.command`; no shell; no argument concatenation. |
-| Cross-process secret theft via spawned child | Child process environment is filtered; `ANTHROPIC_API_KEY` is not inherited. |
+| Cross-process secret theft via spawned child | Child process environment is filtered by a secret denylist (§10.2); `ANTHROPIC_*`, the ledger HMAC key and Comms/Telegram credentials are not inherited. |
 
 **Not** defended against at v1 (out of scope per §2):
 

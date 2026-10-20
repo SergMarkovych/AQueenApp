@@ -1,0 +1,157 @@
+using AQueen.App.Engine.Repair;
+using AQueen.App.Engine.Runtime;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    // AB#818: a child that runs repo code (run_tests, criteria verification, reference
+    // tests) must not inherit host secrets, while restore / SDK variables survive.
+    // Only ProcessStartInfo objects are built here; no process is started.
+    [TestClass]
+    public class ChildEnvironmentTests
+    {
+        [TestMethod]
+        [DataRow("ANTHROPIC_API_KEY")]
+        [DataRow("anthropic_base_url")]
+        [DataRow("AQUEEN_LEDGER_HMAC_KEY")]
+        [DataRow("aqueen_ledger_hmac_key")]
+        [DataRow("CommsClient__ApiKey")]
+        [DataRow("CommsClient__BaseAddress")]
+        [DataRow("commsclient:apikey")]
+        [DataRow("Comms__ChannelId")]
+        [DataRow("Telegram__ChatId")]
+        [DataRow("COMMS_API_KEY")]
+        [DataRow("TELEGRAM_BOT_TOKEN")]
+        [DataRow("GITHUB_TOKEN")]
+        [DataRow("SYSTEM_ACCESSTOKEN")]
+        [DataRow("AZURE_CLIENT_SECRET")]
+        [DataRow("DB_PASSWORD")]
+        [DataRow("Foo__HmacKey")]
+        [DataRow("DOTNET_CommsClient__ApiKey")]
+        [DataRow("ASPNETCORE_Comms__ChannelId")]
+        [DataRow("DOTNET_AQUEEN_LEDGER_HMAC_KEY")]
+        public void Scrub_SecretName_Removed(string name)
+        {
+            // Retrieve
+            var environment = Environment(name, "PATH");
+
+            // Capture
+            var removed = ChildEnvironment.Scrub(environment);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { name }, removed.ToArray());
+            Assert.IsFalse(environment.ContainsKey(name));
+            Assert.IsTrue(environment.ContainsKey("PATH"));
+        }
+
+        [TestMethod]
+        [DataRow("PATH")]
+        [DataRow("TEMP")]
+        [DataRow("USERPROFILE")]
+        [DataRow("DOTNET_ROOT")]
+        [DataRow("DOTNET_CLI_HOME")]
+        [DataRow("DOTNET_NOLOGO")]
+        [DataRow("NUGET_PACKAGES")]
+        [DataRow("NUGET_AUTH_TOKEN")]
+        [DataRow("nuget_http_cache_path")]
+        [DataRow("VSS_NUGET_ACCESSTOKEN")]
+        [DataRow("VSS_NUGET_EXTERNAL_FEED_ENDPOINTS")]
+        [DataRow("ASPNETCORE_ENVIRONMENT")]
+        [DataRow("MSBuildExtensionsPath")]
+        public void Scrub_ToolchainName_Kept(string name)
+        {
+            // Retrieve
+            var environment = Environment(name);
+
+            // Capture
+            var removed = ChildEnvironment.Scrub(environment);
+
+            // Assert
+            Assert.AreEqual(0, removed.Count);
+            Assert.IsTrue(environment.ContainsKey(name));
+        }
+
+        [TestMethod]
+        public void ProcessRunner_CreateStartInfo_ScrubsInheritedSecrets()
+        {
+            // Retrieve
+            var names = InheritedNames();
+            SetInherited(names);
+            try
+            {
+                // Capture
+                var psi = ProcessRunner.CreateStartInfo("dotnet test", Path.GetTempPath());
+
+                // Assert
+                AssertScrubbed(psi.Environment, names);
+            }
+            finally
+            {
+                ClearInherited(names);
+            }
+        }
+
+        [TestMethod]
+        public void ReferenceTestsRunner_CreateStartInfo_ScrubsInheritedSecrets()
+        {
+            // Retrieve
+            var names = InheritedNames();
+            SetInherited(names);
+            try
+            {
+                // Capture
+                var psi = ReferenceTestsRunner.CreateStartInfo(
+                    Path.GetTempPath(),
+                    new ReferenceTestsInvocation(Path.GetTempPath(), "dotnet", ["test"]));
+
+                // Assert
+                AssertScrubbed(psi.Environment, names);
+                CollectionAssert.AreEqual(new[] { "test" }, psi.ArgumentList.ToArray());
+            }
+            finally
+            {
+                ClearInherited(names);
+            }
+        }
+
+        private static Dictionary<string, string> Environment(params string[] names)
+            => names.ToDictionary(name => name, _ => "x", StringComparer.OrdinalIgnoreCase);
+
+        // Unique names, so setting them on this process cannot disturb another test.
+        private static (string ApiKey, string Comms, string Token, string NuGet, string DotNet) InheritedNames()
+        {
+            var id = Guid.NewGuid().ToString("N")[..8].ToUpperInvariant();
+            return ($"AQT_{id}_ApiKey", $"Comms__AQT{id}", $"AQT_{id}_TOKEN", $"NUGET_AQT_{id}_TOKEN", $"DOTNET_AQT_{id}");
+        }
+
+        private static void SetInherited((string ApiKey, string Comms, string Token, string NuGet, string DotNet) names)
+        {
+            System.Environment.SetEnvironmentVariable(names.ApiKey, "fake-secret");
+            System.Environment.SetEnvironmentVariable(names.Comms, "fake-secret");
+            System.Environment.SetEnvironmentVariable(names.Token, "fake-secret");
+            System.Environment.SetEnvironmentVariable(names.NuGet, "fake-feed-token");
+            System.Environment.SetEnvironmentVariable(names.DotNet, "1");
+        }
+
+        private static void ClearInherited((string ApiKey, string Comms, string Token, string NuGet, string DotNet) names)
+        {
+            System.Environment.SetEnvironmentVariable(names.ApiKey, null);
+            System.Environment.SetEnvironmentVariable(names.Comms, null);
+            System.Environment.SetEnvironmentVariable(names.Token, null);
+            System.Environment.SetEnvironmentVariable(names.NuGet, null);
+            System.Environment.SetEnvironmentVariable(names.DotNet, null);
+        }
+
+        private static void AssertScrubbed(
+            IDictionary<string, string> environment,
+            (string ApiKey, string Comms, string Token, string NuGet, string DotNet) names)
+        {
+            Assert.IsFalse(environment.ContainsKey(names.ApiKey));
+            Assert.IsFalse(environment.ContainsKey(names.Comms));
+            Assert.IsFalse(environment.ContainsKey(names.Token));
+            Assert.IsTrue(environment.ContainsKey(names.NuGet), "NUGET_* must survive for restore");
+            Assert.IsTrue(environment.ContainsKey(names.DotNet), "DOTNET_* must survive");
+            Assert.IsTrue(environment.Keys.Any(key => string.Equals(key, "PATH", StringComparison.OrdinalIgnoreCase)), "PATH must survive");
+        }
+    }
+}

@@ -352,6 +352,42 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(verdict.IsAllowed, verdict.Refusal);
         }
 
+        // The real bench layout (run-bench.ps1 -SandboxRoot default) puts the sandbox
+        // INSIDE the holdout root: <fixturesRoot>\.aqueen-runs\bench\<batch>\<fixture>-t1.
+        // Rebuilt under temp with the shipped marker's values, so the repo tree is untouched.
+        // The shipped fixture is still admitted; a source containing the sandbox is not.
+        [TestMethod]
+        public void Evaluate_BenchSandboxInsideFixturesRoot_AdmitsShippedFixtureRefusesContainingSource()
+        {
+            // Retrieve
+            var shippedFixture = Path.Combine(LocateRepoRoot(), "tests", "Fixtures", "AmbiguousNegativeHandling");
+            using var marker = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(shippedFixture, "aqueen-fixture.json")));
+            var fixturesRoot = Path.Combine(_base, "Fixtures");
+            var fixtureRoot = Path.Combine(fixturesRoot, "AmbiguousNegativeHandling");
+            var source = marker.RootElement.GetProperty("referenceTestsSource").GetString()
+                .Replace("{FIXTURE_ROOT}", fixtureRoot.Replace('\\', '/'), StringComparison.Ordinal);
+            var command = marker.RootElement.GetProperty("referenceTestsCommand").GetString();
+            Directory.CreateDirectory(source);
+            var benchRoot = Path.Combine(fixturesRoot, ".aqueen-runs", "bench");
+            var sandbox = Path.Combine(benchRoot, "batch1", "AmbiguousNegativeHandling-t1");
+            Directory.CreateDirectory(sandbox);
+            var policy = PolicyFor([fixturesRoot]);
+
+            // Capture
+            var shipped = policy.Evaluate(source, command, sandbox);
+            var containing = new[] { fixturesRoot, Path.Combine(fixturesRoot, ".aqueen-runs"), benchRoot }
+                .Select(containingSource => policy.Evaluate(containingSource, command, sandbox))
+                .ToList();
+
+            // Assert
+            Assert.IsTrue(shipped.IsAllowed, shipped.Refusal);
+            foreach (var verdict in containing)
+            {
+                Assert.IsFalse(verdict.IsAllowed);
+                StringAssert.Contains(verdict.Refusal, "must not contain it");
+            }
+        }
+
         private static ReferenceTestsPolicy PolicyFor(string[] holdoutRoots, string[] allowedCommands = null)
             => new(Options.Create(new ReferenceTestsOptions
             {

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using AQueen.App.Business.Run;
+using AQueen.App.Engine.Runtime;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ledger;
@@ -17,8 +18,8 @@ namespace AQueen.App.Engine.Repair;
 //   3. Mirrors the contents of `Source` into `<workingDir>/tests/`
 //      (overwriting agent-authored tests), skipping symlinks / junctions and
 //      refusing any target that resolves outside the working dir.
-//   4. Spawns the allowed command (no shell, ANTHROPIC_API_KEY removed from
-//      the child environment) with `<workingDir>` as cwd.
+//   4. Spawns the allowed command (no shell, host secrets removed from the
+//      child environment by ChildEnvironment) with `<workingDir>` as cwd.
 //   5. Compares the exit code to `Expected`; writes Pass / Fail into
 //      the criterion-result for that criterion.
 //
@@ -150,25 +151,7 @@ public sealed class ReferenceTestsRunner(IReferenceTestsPolicy policy, ILogger<R
             return false;
         }
 
-        // The policy split the command on whitespace and allowlisted the
-        // executable + verb; arguments go through ArgumentList, never a shell.
-        var psi = new ProcessStartInfo
-        {
-            FileName = invocation.Executable,
-            WorkingDirectory = workingDir,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
-        foreach (var argument in invocation.Arguments)
-        {
-            psi.ArgumentList.Add(argument);
-        }
-
-        // Same child-environment rule as ProcessRunner (03-runtime-security §12).
-        psi.Environment.Remove("ANTHROPIC_API_KEY");
-
+        var psi = CreateStartInfo(workingDir, invocation);
         using var proc = Process.Start(psi);
         if (proc is null) { return false; }
 
@@ -192,6 +175,30 @@ public sealed class ReferenceTestsRunner(IReferenceTestsPolicy policy, ILogger<R
         }
 
         return proc.ExitCode == expected;
+    }
+
+    // The policy split the command on whitespace and allowlisted the executable +
+    // verb; arguments go through ArgumentList, never a shell. The child runs the
+    // repo's build and tests, so host secrets are scrubbed (ChildEnvironment).
+    internal static ProcessStartInfo CreateStartInfo(string workingDir, ReferenceTestsInvocation invocation)
+    {
+        ArgumentNullException.ThrowIfNull(invocation);
+        var psi = new ProcessStartInfo
+        {
+            FileName = invocation.Executable,
+            WorkingDirectory = workingDir,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        foreach (var argument in invocation.Arguments)
+        {
+            psi.ArgumentList.Add(argument);
+        }
+
+        ChildEnvironment.Scrub(psi.Environment);
+        return psi;
     }
 
     // Recursive copy — preserves directory structure. Files in dst with
