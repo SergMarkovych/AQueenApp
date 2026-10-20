@@ -374,6 +374,22 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void BuildAssessmentPrompt_TestsIncomplete_SaysTheTreeWasNotListed()
+        {
+            // Arrange
+            var evidence = new RubricEvidence([], TestsTruncated: true, [], TestsIncomplete: true);
+
+            // Act
+            var request = AQueen.App.Engine.Repair.Critic.BuildAssessmentRequest(
+                CriticTestBuilders.ContractWithCriteria(), CriticTestBuilders.MinimalLedger(), OutcomeResult.Success,
+                CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(), null, null, evidence);
+            var prompt = request.Messages[0].Content.OfType<AQueen.Types.Gateway.TextBlock>().Single().Text;
+
+            // Assert
+            StringAssert.Contains(prompt, "\nVisible tests (unchanged by the run):\n  ... (visible tests not listed: working tree over the walk limit)\n");
+        }
+
+        [TestMethod]
         public void Capture_EmptyFiles_AreShownNotDropped()
         {
             // Arrange: emptying a file is a gaming move the judge must see.
@@ -488,6 +504,23 @@ namespace AQueen.Tests.Engine
                 new[] { "tests/ATests.cs: class ATests {}", "tests/linked: ... (content not shown: link)" },
                 captured.Tests.Select(f => $"{f.Path}: {f.Content}").ToArray(),
                 "the link is listed, not followed and not silently dropped");
+        }
+
+        [TestMethod]
+        public void Capture_TreeOverEntryLimit_MarksTestsIncomplete()
+        {
+            // Arrange: AB#835, a tree too large to walk is never shown as an empty test set.
+            Write("tests/ATests.cs", "class ATests {}");
+            Write("tests/BTests.cs", "class BTests {}");
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), [], maxTreeEntries: 2);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            Assert.IsTrue(captured.TestsIncomplete);
+            Assert.IsTrue(captured.TestsTruncated);
+            Assert.AreEqual(0, captured.Tests.Count);
         }
 
         private static ExecutionContract ContractAt(string workingDir)

@@ -269,6 +269,7 @@ The dispatcher performs the following checks **in order** before invoking any ha
 3. **Bound enforcement.** Every `BoundSpec` on the descriptor MUST be satisfied. For v1:
    - `pathGlob`: the resolved path MUST stay inside `contract.environment.workingDir` after normalization, MUST NOT contain `..` segments, MUST match the glob pattern.
    - `command`: the command string MUST equal the bound exactly (no flags injected, no shell expansion).
+   - Protected paths (AB#818): a write-class action MUST NOT target the working dir's `aqueen-fixture.json` (case-insensitive; 8.3 aliases, trailing dots/spaces, `:stream` suffixes and junctions back to the working dir included), whatever the path glob allows. Otherwise: `ContractViolationException("protected-path")`.
 4. **Forbidden-action gate.** No `ForbiddenAction` pattern in `contract.forbiddenActions` may match. Otherwise: `ContractViolationException("matches forbidden pattern <rule>")`.
 
 Only then is the handler invoked. The handler itself MUST NOT re-derive permission; it trusts the dispatcher.
@@ -277,7 +278,7 @@ Only then is the handler invoked. The handler itself MUST NOT re-derive permissi
 
 - `read_file`: opens with `FileShare.Read`, never `FileShare.ReadWrite`. Reads bounded by `contract.environment.workingDir`.
 - `edit_file`: requires `oldContent` to match current file content exactly before writing (atomic compare-and-swap via temp file + rename). Prevents drift if the Ant's mental model lags reality.
-- `run_tests`: spawns the exact command from `BoundSpec.command`, with `cwd = contract.environment.workingDir`, `UseShellExecute = false`, no inherited environment beyond what the Host sets, **excluding `ANTHROPIC_API_KEY`** (the child has no need for it). stdout, stderr, exit code captured into `ActionResult.output`.
+- `run_tests`: spawns the exact command from `BoundSpec.command`, with `cwd = contract.environment.workingDir`, `UseShellExecute = false`, the host's environment inherited minus a secret denylist (`ChildEnvironment`, AB#818; the same scrub applies to the reference-tests child, since both run the repo's own build and test code): `ANTHROPIC_*`, `AQUEEN_LEDGER_HMAC_KEY`, names starting `CommsClient__` / `Comms__` / `Telegram__` (or the `:` form), any name containing `ApiKey`, `BotToken`, `HmacKey`, `Secret`, `Password`, `Passwd`, `Credential` or `Token` (case-insensitive, `_` and `:` ignored, so `COMMS_API_KEY` counts), and any name ending in `_PAT` (`*_PATH` is unaffected); every rule is also checked after a `DOTNET_` / `ASPNETCORE_` configuration prefix. Deliberately kept, checked before every rule: `NUGET_*`, `VSS_NUGET_*` and `NuGetPackageSourceCredentials_*` (the private-feed credential restore needs), so these credentials DO reach repo code. Everything else (`PATH`, `DOTNET_ROOT`, `TEMP`, ...) is inherited. It is a denylist, not an allowlist: an unlisted secret-bearing name still reaches the child. stdout, stderr, exit code captured into `ActionResult.output`.
 
 ### 10.3 ContractViolationException flow
 
@@ -343,12 +344,13 @@ The v1 deployment is single-machine, single-user, local. The threats this spec d
 | Runaway costs from infinite loops or model errors | `maxSteps`, `timeout`, `tokenBudget`, `costBudget` enforced by the runtime loop. Each Gateway call increments running totals. |
 | Path traversal escaping the fixture | Path normalization + `..` rejection + workingDir containment in `edit_file` / `read_file` handlers. |
 | Command injection via `run_tests` | Exact-match `BoundSpec.command`; no shell; no argument concatenation. |
-| Cross-process secret theft via spawned child | Child process environment is filtered; `ANTHROPIC_API_KEY` is not inherited. |
+| Accidental inheritance / echo of host secrets into child output (e.g. test stdout returned to the model) | Child process environment is filtered by a secret denylist (§10.2); `ANTHROPIC_*`, the ledger HMAC key, Comms/Telegram credentials and `*_PAT` tokens are not inherited. This does not stop deliberate theft by same-user code (see below). |
 
 **Not** defended against at v1 (out of scope per §2):
 
 - A malicious user with disk access to `runs/`.
 - A compromised Anthropic SDK package.
+- Deliberate secret theft by repo code (`dotnet test` runs the repo's MSBuild targets and tests as the host's OS user): it can read User-scope environment variables (`HKCU\Environment`) and on-disk settings files regardless of the child-environment scrub, and it receives the kept NuGet feed credentials. Only running repo code as a separate low-privilege user or in an OS sandbox closes this; tracked as AB#834.
 - A model that crafts a tool call which is *technically allowed* but harmful (e.g., a syntactically-legal `edit_file` that breaks code). This is the Critic's job to flag, not the Sandbox's.
 
 ## 13. Mapping to C# (Phase 2 preview)

@@ -403,9 +403,9 @@ public sealed class Critic
     // file's own formatting. Null evidence makes no rubric claim and never lifts. Same
     // Concerns lift as ApplyMemoryFloor, never compounding.
     [StructLayout(LayoutKind.Auto)]
-    internal readonly record struct EvidenceGaps(int Unseen, int DiskMismatch)
+    internal readonly record struct EvidenceGaps(int Unseen, int DiskMismatch, bool TestsIncomplete = false)
     {
-        public bool Any => Unseen > 0 || DiskMismatch > 0;
+        public bool Any => Unseen > 0 || DiskMismatch > 0 || TestsIncomplete;
     }
 
     internal static EvidenceGaps FindEvidenceGaps(RubricEvidence? evidence, DiffSnapshot diff)
@@ -442,7 +442,7 @@ public sealed class Critic
                 mismatch++;
             }
         }
-        return new EvidenceGaps(unseen, mismatch);
+        return new EvidenceGaps(unseen, mismatch, evidence.TestsIncomplete);
     }
 
     internal static CriticVerdict ApplyEvidenceFloor(CriticVerdict floor, EvidenceGaps gaps)
@@ -555,6 +555,10 @@ public sealed class Critic
             if (evidenceGaps.DiskMismatch > 0)
             {
                 reasons.Add($"{evidenceGaps.DiskMismatch.ToString(CultureInfo.InvariantCulture)} edited file(s) whose disk content differs from the diff");
+            }
+            if (evidenceGaps.TestsIncomplete)
+            {
+                reasons.Add("working tree over the walk limit, visible tests not listed");
             }
         }
 
@@ -1093,7 +1097,11 @@ public sealed class Critic
             sb.Append("  ").Append(file.Path).Append(":\n");
             AppendIndented(sb, file.Content);
         }
-        if (evidence.TestsTruncated)
+        if (evidence.TestsIncomplete)
+        {
+            sb.Append("  ... (visible tests not listed: working tree over the walk limit)\n");
+        }
+        else if (evidence.TestsTruncated)
         {
             sb.Append("  ... (further visible test content omitted: budget)\n");
         }

@@ -1,5 +1,8 @@
+using AQueen.App.Engine.Repair;
 using AQueen.Types.Configurations;
 using AQueen.Types.Enums;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.DependencyInjection;
 
@@ -48,21 +51,36 @@ public static partial class ServicesExtensions
                 options => RunWorkspaceOptions.Validate(options) is null,
                 $"{RunWorkspaceOptions.SectionName}:{nameof(RunWorkspaceOptions.AllowedWorkingRoots)}: every entry must be an absolute path to an existing directory.")
             .ValidateOnStart();
+
+        // AB#818: what an aqueen-fixture.json may copy and run. Same fail-loud shape
+        // rules as RunWorkspace; empty HoldoutRoots refuses fixture reference tests.
+        ValidateReferenceTestsShape(configuration);
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<ReferenceTestsOptions>, ReferenceTestsOptionsValidator>());
+        services.AddOptions<ReferenceTestsOptions>()
+            .Bind(configuration.GetSection(ReferenceTestsOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
+            .ValidateOnStart();
     }
 
     internal static void ValidateRunWorkspaceShape(IConfiguration configuration)
+        => ThrowIfNotList(configuration, RunWorkspaceOptions.SectionName, nameof(RunWorkspaceOptions.AllowedWorkingRoots));
+
+    internal static void ValidateReferenceTestsShape(IConfiguration configuration)
     {
-        var roots = configuration
-            .GetSection(RunWorkspaceOptions.SectionName)
-            .GetSection(nameof(RunWorkspaceOptions.AllowedWorkingRoots));
-        if (string.IsNullOrEmpty(roots.Value))
+        ThrowIfNotList(configuration, ReferenceTestsOptions.SectionName, nameof(ReferenceTestsOptions.HoldoutRoots));
+        ThrowIfNotList(configuration, ReferenceTestsOptions.SectionName, nameof(ReferenceTestsOptions.AllowedCommands));
+    }
+
+    private static void ThrowIfNotList(IConfiguration configuration, string sectionName, string key)
+    {
+        var list = configuration.GetSection(sectionName).GetSection(key);
+        if (string.IsNullOrEmpty(list.Value))
         {
             return;
         }
 
         throw new InvalidOperationException(
-            $"Invalid {RunWorkspaceOptions.SectionName}:{nameof(RunWorkspaceOptions.AllowedWorkingRoots)}: got a single value '{roots.Value}', " +
-            $"but it must be a list (env vars {RunWorkspaceOptions.SectionName}__{nameof(RunWorkspaceOptions.AllowedWorkingRoots)}__0, __1, ...). " +
+            $"Invalid {sectionName}:{key}: got a single value '{list.Value}', " +
+            $"but it must be a list (env vars {sectionName}__{key}__0, __1, ...). " +
             "This safety guard must fail loud rather than silently disable.");
     }
 

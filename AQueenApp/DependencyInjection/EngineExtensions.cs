@@ -198,6 +198,7 @@ public static partial class ServicesExtensions
 
         services.AddScoped<Critic>();
         services.AddScoped<SemanticGrader>();
+        services.AddSingleton<IReferenceTestsPolicy, ReferenceTestsPolicy>();
         services.AddScoped<IReferenceTestsRunner, ReferenceTestsRunner>();
         services.AddScoped<IDomainVerificationRunner, DomainVerificationRunner>();
         services.AddScoped<Healer>();
