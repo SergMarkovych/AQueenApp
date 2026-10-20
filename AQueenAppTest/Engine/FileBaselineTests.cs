@@ -114,6 +114,32 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void HasChanged_PreexistingInRootLink_TargetEdited_IsDetected()
+        {
+            // AB#804 security-critic probe: tests/Shared -> shared/ ships in the repo, so an
+            // edit through the real path weakens a protected test.
+            var shared = Path.Combine(_root, "shared");
+            Directory.CreateDirectory(shared);
+            File.WriteAllText(Path.Combine(shared, "SharedTests.cs"), "Assert.AreEqual(3, Add(1, 2));");
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "tests", "Shared"), shared);
+            var baseline = FileBaseline.Capture(_root, "tests/**");
+
+            File.WriteAllText(Path.Combine(shared, "SharedTests.cs"), "Assert.IsTrue(true);");
+
+            Assert.IsTrue(baseline.HasChanged(_root, "tests/**"), "a protected test reached through an in-root link was weakened");
+        }
+
+        [TestMethod]
+        public void Capture_InRootLinkCycle_Terminates()
+        {
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "tests", "Loop"), Path.Combine(_root, "tests"));
+
+            var baseline = FileBaseline.Capture(_root, "tests/**");
+
+            CollectionAssert.AreEquivalent(new[] { "tests/CalculatorTests.cs", "tests/Loop" }, baseline.Hashes.Keys.ToArray());
+        }
+
+        [TestMethod]
         public void Capture_GlobRootIsALink_IsRecorded()
         {
             // A link at the glob's own root hides everything the glob protects.

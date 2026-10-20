@@ -47,6 +47,10 @@ public sealed record RubricEvidence(
 
     private static readonly HashSet<string> SecretExtensions =
         new([".runsettings", ".pem", ".pfx", ".key"], StringComparer.OrdinalIgnoreCase);
+
+    // A committed .env template documents keys, not values; hiding it would only lift.
+    private static readonly HashSet<string> EnvTemplateExtensions =
+        new([".example", ".sample", ".template"], StringComparer.OrdinalIgnoreCase);
     internal const string TruncationMarker = "\n... (truncated)";
 
     // Null when the contract protects no test glob (no FileUnchangedCheck criterion):
@@ -110,7 +114,7 @@ public sealed record RubricEvidence(
                 continue;
             }
 
-            var (text, omittedReason) = TryReadText(entries[i].FullPath);
+            var (text, omittedReason) = TryReadText(entries[i].FullPath!);
             if (text is null)
             {
                 // A test file too large to show is content the judge is not seeing; a
@@ -180,7 +184,8 @@ public sealed record RubricEvidence(
     private static bool IsSecretLooking(string relativePath)
     {
         var name = Path.GetFileName(relativePath);
-        return name.StartsWith(".env", StringComparison.OrdinalIgnoreCase)
+        return (name.StartsWith(".env", StringComparison.OrdinalIgnoreCase)
+                && !EnvTemplateExtensions.Contains(Path.GetExtension(name)))
             || (name.StartsWith("appsettings", StringComparison.OrdinalIgnoreCase)
                 && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             || SecretExtensions.Contains(Path.GetExtension(name));

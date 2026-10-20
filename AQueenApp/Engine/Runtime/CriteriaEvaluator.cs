@@ -44,18 +44,21 @@ internal sealed class FileBaseline
                 {
                     continue;
                 }
-                // AB#804: a link is recorded, never followed, so adding, removing or
-                // retargeting one under the glob is a change.
+                // AB#804: a link is recorded, so adding, removing or retargeting one under
+                // the glob is a change. An in-root directory target is also walked under the
+                // link's path (WorkingTree), and an in-root file target is hashed with it.
                 if (entry.LinkTarget is not null)
                 {
                     if (WorkingTree.LinkCouldHideMatch(rel, glob))
                     {
-                        hashes[rel] = LinkHashPrefix + entry.LinkTarget;
+                        hashes[rel] = entry.FullPath is { } target && File.Exists(target)
+                            ? LinkHashPrefix + entry.LinkTarget + "|" + HashFile(target)
+                            : LinkHashPrefix + entry.LinkTarget;
                     }
                 }
                 else if (GlobMatcher.Matches(rel, glob))
                 {
-                    hashes[rel] = HashFile(entry.FullPath);
+                    hashes[rel] = HashFile(entry.FullPath!);
                 }
             }
         }

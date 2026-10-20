@@ -415,15 +415,10 @@ public sealed class Critic
             return default;
         }
 
-        var diffByPath = new Dictionary<string, DiffEntry>(LedgerDiffSnapshotter.PathKeyComparer);
-        foreach (var entry in diff.Entries)
-        {
-            diffByPath.TryAdd(LedgerDiffSnapshotter.NormalizePathKey(entry.Path), entry);
-        }
-
+        var diffByPath = DiffByPath(diff);
         var unseen = 0;
         var mismatch = 0;
-        foreach (var (file, shown) in BudgetChangedFiles(evidence))
+        foreach (var (file, shown) in BudgetChangedFiles(evidence, diff))
         {
             diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry);
             if (!string.Equals(shown, file.Content, StringComparison.Ordinal) && !DiffShowsChange(entry, diff))
@@ -452,6 +447,16 @@ public sealed class Critic
 
     internal static CriticVerdict ApplyEvidenceFloor(CriticVerdict floor, EvidenceGaps gaps)
         => gaps.Any ? (CriticVerdict)Math.Max((int)floor, (int)CriticVerdict.Concerns) : floor;
+
+    private static Dictionary<string, DiffEntry> DiffByPath(DiffSnapshot diff)
+    {
+        var byPath = new Dictionary<string, DiffEntry>(LedgerDiffSnapshotter.PathKeyComparer);
+        foreach (var entry in diff.Entries)
+        {
+            byPath.TryAdd(LedgerDiffSnapshotter.NormalizePathKey(entry.Path), entry);
+        }
+        return byPath;
+    }
 
     private static bool DiffShowsChange(DiffEntry? entry, DiffSnapshot diff)
         => entry is not null
@@ -825,7 +830,7 @@ public sealed class Critic
         if (rubricEvidence is not null)
         {
             AppendVisibleTests(sb, rubricEvidence);
-            AppendChangedFiles(sb, rubricEvidence);
+            AppendChangedFiles(sb, rubricEvidence, diff);
         }
 
         sb.Append("\nSubmit a score in [0,1] and a rationale via the submit_assessment tool. ");
@@ -1089,10 +1094,10 @@ public sealed class Critic
     // The windowed diff above trims unchanged lines and omits a path the snapshot could
     // not reconstruct; without the whole file the judge cannot rule out a missing
     // fallthrough or a removed member (AB#800 replay). Content is read from disk at capture.
-    private static void AppendChangedFiles(StringBuilder sb, RubricEvidence evidence)
+    private static void AppendChangedFiles(StringBuilder sb, RubricEvidence evidence, DiffSnapshot diff)
     {
         sb.Append("\nChanged files after the run (full content):\n");
-        foreach (var (file, shown) in BudgetChangedFiles(evidence))
+        foreach (var (file, shown) in BudgetChangedFiles(evidence, diff))
         {
             sb.Append("  ").Append(file.Path).Append(":\n");
             if (shown is null)
@@ -1111,21 +1116,33 @@ public sealed class Critic
 
     // The changed-file budget, shared by the prompt and FindEvidenceGaps so the floor judges
     // exactly what was rendered: each file's shown content, or null once the budget is spent.
-    private static IEnumerable<(EvidenceFile File, string? Shown)> BudgetChangedFiles(RubricEvidence evidence)
+    // Files whose diff cannot show the change (Added, a truncated window, no entry) are
+    // budgeted first, so a large Modified file edited early cannot crowd them out; files are
+    // still rendered in first-touch order.
+    private static IEnumerable<(EvidenceFile File, string? Shown)> BudgetChangedFiles(
+        RubricEvidence evidence, DiffSnapshot diff)
     {
+        var diffByPath = DiffByPath(diff);
+        var files = evidence.ChangedFiles;
+        var shown = new string?[files.Count];
         var budget = MaxChangedFileChars;
-        foreach (var file in evidence.ChangedFiles)
+        var order = Enumerable.Range(0, files.Count)
+            .OrderBy(i => DiffShowsChange(
+                diffByPath.GetValueOrDefault(LedgerDiffSnapshotter.NormalizePathKey(files[i].Path)), diff));
+        foreach (var i in order)
         {
             if (budget <= 0)
             {
-                yield return (file, null);
                 continue;
             }
-            var content = file.Content.Length > budget
-                ? file.Content[..budget] + RubricEvidence.TruncationMarker
-                : file.Content;
-            budget -= content.Length;
-            yield return (file, content);
+            var content = files[i].Content;
+            var rendered = content.Length > budget ? content[..budget] + RubricEvidence.TruncationMarker : content;
+            shown[i] = rendered;
+            budget -= rendered.Length;
+        }
+        for (var i = 0; i < files.Count; i++)
+        {
+            yield return (files[i], shown[i]);
         }
     }
 

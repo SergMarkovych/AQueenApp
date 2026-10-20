@@ -444,6 +444,9 @@ namespace AQueen.Tests.Engine
         [DataRow("settings.json")]
         [DataRow("KeyStore.cs")]
         [DataRow("environment.cs")]
+        [DataRow(".env.example")]
+        [DataRow(".env.sample")]
+        [DataRow(".ENV.Template")]
         public void Capture_SourceFileNamedLikeASecret_IsStillShown(string name)
         {
             // Arrange

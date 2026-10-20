@@ -132,6 +132,22 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ReviewAsync_LargeModifiedFileFirstThenSmallAddedFile_DoesNotLift()
+        {
+            // Arrange: budget goes first to the file whose diff cannot show the change.
+            var body = string.Concat(Enumerable.Repeat("// filler line\n", 2000));
+            var run = OnDisk(
+                ("src/Big.cs", body + "return a - b;\n", body + "return a + b;\n"),
+                ("src/New.cs", string.Empty, "class New {}"));
+
+            // Act
+            var review = await Review(run.Evidence, run.Diff, contract: run.Contract).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Pass, review.Verdict);
+        }
+
+        [TestMethod]
         public async Task ReviewAsync_LargeModifiedDiffTruncatedAndFileCutByBudget_Lifts()
         {
             // Arrange
