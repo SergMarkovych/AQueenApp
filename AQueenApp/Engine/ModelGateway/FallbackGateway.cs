@@ -69,7 +69,8 @@ public sealed class FallbackGateway : IModelGateway
         {
             var breaker = _breakers[provider.Name];
 
-            if (!breaker.TryAcquire())
+            var admission = breaker.TryAcquire();
+            if (admission == BreakerAdmission.Rejected)
             {
                 failures.Add(new ProviderFailure(provider.Name, "circuit-open", null));
                 continue;
@@ -79,7 +80,7 @@ public sealed class FallbackGateway : IModelGateway
             {
                 // Reserve failed => no estimate was booked; a probe admitted above must
                 // be abandoned so the breaker isn't left with a phantom in-flight probe.
-                breaker.AbandonProbe();
+                breaker.AbandonProbe(admission);
                 failures.Add(new ProviderFailure(provider.Name, "budget-exhausted", null));
                 continue;
             }
@@ -88,7 +89,7 @@ public sealed class FallbackGateway : IModelGateway
             try
             {
                 var response = await provider.Gateway.CallAsync(request, ct).ConfigureAwait(false);
-                breaker.RecordSuccess();
+                breaker.RecordSuccess(admission);
                 _budgets.Record(provider.Name, response.Usage);
                 committed = true;
                 return response;
@@ -97,7 +98,7 @@ public sealed class FallbackGateway : IModelGateway
             {
                 // Caller cancellation is not a provider fault: don't trip the breaker,
                 // but abandon an admitted probe so it isn't bricked half-open forever.
-                breaker.AbandonProbe();
+                breaker.AbandonProbe(admission);
                 throw;
             }
             catch (Exception ex) when (IsRequestPoison(ex))
@@ -109,12 +110,12 @@ public sealed class FallbackGateway : IModelGateway
                 // request error is no signal about provider health). Provider-config
                 // errors (401/403/404) are NOT poison: they are provider-specific, so
                 // they fall through to the failover default below.
-                breaker.AbandonProbe();
+                breaker.AbandonProbe(admission);
                 throw;
             }
             catch (Exception ex)
             {
-                breaker.RecordFailure();
+                breaker.RecordFailure(admission);
                 failures.Add(new ProviderFailure(provider.Name, ex.Message, ex.GetType().Name));
             }
             finally

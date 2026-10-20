@@ -122,6 +122,49 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task StaleClosedCallPoison_DuringHalfOpenProbe_DoesNotAdmitSecondProbe()
+        {
+            var clock = new TestClock(Start);
+            var callA = new TaskCompletionSource<ModelResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var callC = new TaskCompletionSource<ModelResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var p1 = new ScriptedGateway(n => n switch
+            {
+                1 => callA.Task,
+                2 => Task.FromException<ModelResponse>(new HttpRequestException("503", null, HttpStatusCode.ServiceUnavailable)),
+                3 => callC.Task,
+                _ => Task.FromResult(Ok("primary")),
+            });
+            var p2 = new StubGateway(_ => Ok("secondary"));
+            var sut = Build([("primary", p1), ("secondary", p2)], OptionsValue(threshold: 1), clock);
+
+            var a = sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None);
+
+            var b = await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual("secondary", b.ModelId, "B trips p1's breaker while A is still in flight");
+
+            clock.Advance(TimeSpan.FromSeconds(60));
+            var c = sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None);
+            Assert.AreEqual(3, p1.CallCount, "C is admitted as the half-open probe");
+
+            callA.TrySetException(new HttpRequestException("400", null, HttpStatusCode.BadRequest));
+#pragma warning disable VSTHRD003 // deliberately awaiting the stale call started above
+            await Assert.ThrowsExactlyAsync<HttpRequestException>(() => a).ConfigureAwait(false);
+#pragma warning restore VSTHRD003
+
+            var d = await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual("secondary", d.ModelId, "D must fail over while C's probe is in flight");
+            Assert.AreEqual(3, p1.CallCount, "no second concurrent probe reaches p1");
+
+            callC.TrySetResult(Ok("primary"));
+#pragma warning disable VSTHRD003 // deliberately awaiting the probe call started above
+            Assert.AreEqual("primary", (await c.ConfigureAwait(false)).ModelId);
+#pragma warning restore VSTHRD003
+            var e = await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual("primary", e.ModelId, "C's successful probe closes the breaker");
+        }
+
+        [TestMethod]
         public async Task ConcurrentCallsAgainstCap_ReserveBoundsOvershootToOneCall()
         {
             var release = new TaskCompletionSource();
@@ -315,6 +358,21 @@ namespace AQueen.Tests.Engine
             {
                 CallCount++;
                 return Task.FromResult(_respond(CallCount));
+            }
+        }
+
+        private sealed class ScriptedGateway : IModelGateway
+        {
+            private readonly Func<int, Task<ModelResponse>> _respond;
+
+            public ScriptedGateway(Func<int, Task<ModelResponse>> respond) => _respond = respond;
+
+            public int CallCount { get; private set; }
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                CallCount++;
+                return _respond(CallCount);
             }
         }
 
