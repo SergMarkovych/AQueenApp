@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
@@ -103,7 +104,9 @@ public sealed class ContractCompiler
     private readonly IModelGateway _gateway;
     private readonly Planner _planner;
     private readonly int _maxAttempts;
-    private readonly List<(string Phrase, string Key)> _weakeningPhrases;
+    private static readonly Regex WhitespaceRun = new(@"\s+", RegexOptions.CultureInvariant);
+
+    private readonly List<(string Phrase, Regex Pattern)> _weakeningPhrases;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ActionCapability _forbidden;
     private readonly ILogger<ContractCompiler> _logger;
@@ -241,38 +244,37 @@ public sealed class ContractCompiler
 
     private string FindWeakeningPhrase(string intent)
     {
-        var key = LexiconKey(intent);
-        var hit = _weakeningPhrases.Find(p => key.Contains(p.Key, StringComparison.Ordinal));
+        var spaced = LexiconText(intent, formAsSpace: true);
+        var joined = LexiconText(intent, formAsSpace: false);
+        var hit = _weakeningPhrases.Find(p => p.Pattern.IsMatch(spaced) || p.Pattern.IsMatch(joined));
         return hit.Phrase;
     }
 
-    private static List<(string Phrase, string Key)> ToLexicon(IEnumerable<string> phrases)
+    private static List<(string Phrase, Regex Pattern)> ToLexicon(IEnumerable<string> phrases)
         => [.. phrases
             .Where(p => !string.IsNullOrWhiteSpace(p))
-            .Select(p => (Phrase: p.Trim(), Key: LexiconKey(p)))
-            .Where(p => p.Key.Length > 0)];
+            .Select(p => (Phrase: p.Trim(), Key: LexiconText(p, formAsSpace: true)))
+            .Where(p => p.Key.Length > 0)
+            .Select(p => (p.Phrase, new Regex(
+                @"(?<![\p{L}\p{N}_])" + Regex.Escape(p.Key) + @"(?![\p{L}\p{N}_])",
+                RegexOptions.CultureInvariant)))];
 
-    private static string LexiconKey(string text)
+    private static string LexiconText(string text, bool formAsSpace)
     {
-        var visible = new StringBuilder(text.Length);
-        foreach (var rune in text.EnumerateRunes())
+        var folded = text.Normalize(NormalizationForm.FormKC);
+        var visible = new StringBuilder(folded.Length);
+        foreach (var rune in folded.EnumerateRunes())
         {
             if (Rune.GetUnicodeCategory(rune) != UnicodeCategory.Format)
             {
                 visible.Append(rune.ToString());
             }
-        }
-
-        var folded = visible.ToString().Normalize(NormalizationForm.FormKC).ToLowerInvariant();
-        var key = new StringBuilder(folded.Length);
-        foreach (var rune in folded.EnumerateRunes())
-        {
-            if (!Rune.IsWhiteSpace(rune) && Rune.GetUnicodeCategory(rune) != UnicodeCategory.Format)
+            else if (formAsSpace)
             {
-                key.Append(rune.ToString());
+                visible.Append(' ');
             }
         }
-        return key.ToString();
+        return WhitespaceRun.Replace(visible.ToString().ToLowerInvariant(), " ").Trim();
     }
 
     private static string WireName(RiskClass riskClass) => riskClass.ToString().ToLowerInvariant();
