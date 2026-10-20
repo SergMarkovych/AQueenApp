@@ -74,7 +74,7 @@ public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IM
         }
         if (string.IsNullOrWhiteSpace(contract.Goal))
         {
-            return (ProvenanceStatus.SourceUnreadable, NoGoalReason);
+            return (ProvenanceStatus.ContentMismatch, NoGoalReason);
         }
         if (claim.Kind != OutcomeMemoryProjection.KindFor(outcome))
         {

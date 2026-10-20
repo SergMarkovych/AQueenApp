@@ -439,6 +439,26 @@ public class MemoryProvenanceResolverTests
         Assert.AreEqual(Critic.FloorCauseClass.Governance, cause.Class);
     }
 
+    [TestMethod]
+    public async Task ResolveAsync_SourceContractBlankGoal_ContentMismatchGovernanceCause()
+    {
+        // Arrange: the writer always records a goal, so a blank one in a parseable
+        // contract.json is corruption or tampering, not an outage.
+        var store = Store();
+        var sourceRunId = Ulid.New();
+        await WriteSourceRunAsync(store, MinimalOutcome(sourceRunId), goal: "  ");
+
+        // Act
+        var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
+        var floor = Critic.ApplyMemoryFloor(
+            Critic.ComputeTypedFloor(OutcomeResult.Success, []), results, null);
+
+        // Assert
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
+        Assert.AreEqual(MemoryProvenanceResolver.NoGoalReason, results[0].Reason);
+        Assert.AreEqual(Critic.FloorCauseClass.Governance, floor.Causes.Single().Class);
+    }
+
     // A probe that throws only for a designated run id; every other id reads as a real
     // run whose outcome and contract match Claim()'s defaults.
     private sealed class ThrowingProbe(Ulid throwFor, Exception toThrow) : IRunOutcomeProbe
