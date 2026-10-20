@@ -102,7 +102,7 @@ public sealed class ClaudeCliModelGateway : IModelGateway
                 var attemptEnd = _clock.GetUtcNow();
                 var content = MapResponseContent(envelope);
                 var stopReason = MapStopReason(envelope, content);
-                var modelId = string.IsNullOrEmpty(envelope.ModelId) ? _settings.Model : envelope.ModelId;
+                var modelId = ModelProviders.SanitizeServerModelId(envelope.ModelId) ?? _settings.Model;
 
                 var usage = new ModelUsage(
                     InputTokens: envelope.Usage?.InputTokens ?? 0,
