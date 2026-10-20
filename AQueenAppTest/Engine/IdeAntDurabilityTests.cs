@@ -524,6 +524,7 @@ namespace AQueen.Tests.Engine
                 runStore,
                 queue,
                 new RunChannelMap(),
+                AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.InboxConsumerOptions()),
                 NullLogger<RunResumptionService>.Instance);
 
@@ -573,13 +574,24 @@ namespace AQueen.Tests.Engine
             public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null)
                 => throw new NotSupportedException();
 
-            public void MarkRunning(string runId) => throw new NotSupportedException();
+            public bool MarkRunning(string runId) => throw new NotSupportedException();
 
-            public void Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+            public bool Complete(string runId, Outcome outcome) => throw new NotSupportedException();
 
-            public void Fail(string runId, string error) => throw new NotSupportedException();
+            public bool Fail(string runId, string error, RunStatus? expected = null)
+            {
+                var record = Get(runId);
+                if (record is null || (expected is { } status && record.Status != status))
+                {
+                    return false;
+                }
 
-            public void MarkStopped(string runId, string reason) => throw new NotSupportedException();
+                record.Status = RunStatus.Failed;
+                record.Error = error;
+                return true;
+            }
+
+            public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
         }
 
         private IdeAnt BuildAnt(IModelGateway gateway, SpyEditFileHandler spyEdit, RunStore runStore)
