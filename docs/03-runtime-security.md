@@ -269,6 +269,7 @@ The dispatcher performs the following checks **in order** before invoking any ha
 3. **Bound enforcement.** Every `BoundSpec` on the descriptor MUST be satisfied. For v1:
    - `pathGlob`: the resolved path MUST stay inside `contract.environment.workingDir` after normalization, MUST NOT contain `..` segments, MUST match the glob pattern.
    - `command`: the command string MUST equal the bound exactly (no flags injected, no shell expansion).
+   - Protected paths (AB#818): a write-class action MUST NOT target the working dir's `aqueen-fixture.json` (case-insensitive; 8.3 aliases, trailing dots/spaces, `:stream` suffixes and junctions back to the working dir included), whatever the path glob allows. Otherwise: `ContractViolationException("protected-path")`.
 4. **Forbidden-action gate.** No `ForbiddenAction` pattern in `contract.forbiddenActions` may match. Otherwise: `ContractViolationException("matches forbidden pattern <rule>")`.
 
 Only then is the handler invoked. The handler itself MUST NOT re-derive permission; it trusts the dispatcher.

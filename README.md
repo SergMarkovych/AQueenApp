@@ -84,6 +84,25 @@ a single value or a misspelled key is rejected), or the host fails at startup. U
 directory. `scripts/run-local.ps1` always sets it (`-AllowedWorkingRoots`, default the
 `-DefaultWorkingDir`).
 
+An `aqueen-fixture.json` in a working dir can name hidden reference tests that are
+copied into `<workingDir>/tests` and run at the end of the run. Only these are honoured:
+the `referenceTestsSource` must be an absolute local path (relative, UNC and `\\?\` /
+`\\.\` device paths are refused) whose real path, symlinks and junctions resolved, is
+inside one of `ReferenceTests:HoldoutRoots` (e.g. env
+`ReferenceTests__HoldoutRoots__0=D:\git\AQueenApp\tests\Fixtures`) and is neither inside
+the working dir nor contains it. The `referenceTestsCommand` must start with an entry of
+`ReferenceTests:AllowedCommands` (default `dotnet test`; executable then verb, exact, no
+path-qualified executable), and every further argument is refused if it has a shell
+character, `..`, `:`, or a rooted / network path. It is run without a shell. Unset
+`HoldoutRoots` refuses every fixture's reference tests. A refused fixture is logged and
+the run gets the standard contract (`dotnet test` must pass, `tests/` untouched), the
+same as a run without a fixture. `appsettings.Development.json` sets
+`HoldoutRoots` to the bench fixtures tree (`D:\git\AQueenApp\tests\Fixtures`, the
+`tools/bench/run-bench.ps1` `-FixturesRoot` default). Roots must be absolute local paths
+and both settings must be lists, or the host fails at startup; a root that does not exist
+is only a startup warning (it admits nothing). Agent write tools can never modify the
+working dir's `aqueen-fixture.json`, whatever the editable glob.
+
 The repo ships `tests/Fixtures/SampleProject` — a standalone project with one
 deliberately buggy method — as the v1 demo target.
 
