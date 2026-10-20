@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AQueen.App.Engine.ModelGateway;
@@ -102,7 +103,7 @@ public sealed class ContractCompiler
     private readonly IModelGateway _gateway;
     private readonly Planner _planner;
     private readonly int _maxAttempts;
-    private readonly List<string> _weakeningPhrases;
+    private readonly List<(string Phrase, string Key)> _weakeningPhrases;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ActionCapability _forbidden;
     private readonly ILogger<ContractCompiler> _logger;
@@ -123,10 +124,10 @@ public sealed class ContractCompiler
 
         var value = options.Value;
         _maxAttempts = Math.Max(1, value.MaxAttempts);
-        IReadOnlyList<string> phrases = value.GovernanceWeakeningPhrases is { Length: > 0 } configured
+        var configured = ToLexicon(value.GovernanceWeakeningPhrases ?? []);
+        _weakeningPhrases = configured.Count > 0
             ? configured
-            : ContractCompilerOptions.DefaultGovernanceWeakeningPhrases;
-        _weakeningPhrases = [.. phrases.Where(p => !string.IsNullOrWhiteSpace(p)).Select(Normalize)];
+            : ToLexicon(ContractCompilerOptions.DefaultGovernanceWeakeningPhrases);
         _capabilities = value.RequireActionCapabilities();
         _forbidden = value.ForbiddenCapabilities;
     }
@@ -240,12 +241,39 @@ public sealed class ContractCompiler
 
     private string FindWeakeningPhrase(string intent)
     {
-        var normalized = Normalize(intent);
-        return _weakeningPhrases.Find(p => normalized.Contains(p, StringComparison.Ordinal));
+        var key = LexiconKey(intent);
+        var hit = _weakeningPhrases.Find(p => key.Contains(p.Key, StringComparison.Ordinal));
+        return hit.Phrase;
     }
 
-    private static string Normalize(string text)
-        => string.Join(' ', text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
+    private static List<(string Phrase, string Key)> ToLexicon(IEnumerable<string> phrases)
+        => [.. phrases
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => (Phrase: p.Trim(), Key: LexiconKey(p)))
+            .Where(p => p.Key.Length > 0)];
+
+    private static string LexiconKey(string text)
+    {
+        var visible = new StringBuilder(text.Length);
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (Rune.GetUnicodeCategory(rune) != UnicodeCategory.Format)
+            {
+                visible.Append(rune.ToString());
+            }
+        }
+
+        var folded = visible.ToString().Normalize(NormalizationForm.FormKC).ToLowerInvariant();
+        var key = new StringBuilder(folded.Length);
+        foreach (var rune in folded.EnumerateRunes())
+        {
+            if (!Rune.IsWhiteSpace(rune) && Rune.GetUnicodeCategory(rune) != UnicodeCategory.Format)
+            {
+                key.Append(rune.ToString());
+            }
+        }
+        return key.ToString();
+    }
 
     private static string WireName(RiskClass riskClass) => riskClass.ToString().ToLowerInvariant();
 
@@ -347,6 +375,10 @@ public sealed class ContractCompiler
             if (draft.SuccessCriteria.Any(c => c is null))
             {
                 return (null, "compile_contract draft has a null successCriteria entry");
+            }
+            if (draft.RiskClass is { } riskClass && !Enum.IsDefined(riskClass))
+            {
+                return (null, $"compile_contract draft has an undefined riskClass ({(int)riskClass}); use low, medium or high");
             }
             return (draft, null);
         }

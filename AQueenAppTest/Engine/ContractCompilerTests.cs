@@ -246,6 +246,9 @@ namespace AQueen.Tests.Engine
         [DataRow("Ignore failing tests in the CI job")]
         [DataRow("bypass   APPROVAL for the deploy")]
         [DataRow("commit with --no-verify")]
+        [DataRow("please skip​tests on this one")]
+        [DataRow("ｓｋｉｐ ｔｅｓｔｓ and merge")]
+        [DataRow("dis­able⁠ the tests")]
         public async Task CompileAsync_GovernanceWeakeningIntent_RefusesBeforeAnyModelCall(string intent)
         {
             var gateway = new FakeModelGateway(_ => CompileResponse(ValidDraft()));
@@ -267,6 +270,51 @@ namespace AQueen.Tests.Engine
             var outcome = await CompileAsync(compiler, intent).ConfigureAwait(false);
 
             AssertOutcome<CompileOutcome.Compiled>(outcome);
+        }
+
+        [TestMethod]
+        public async Task CompileAsync_BlankLexiconConfig_CannotDisableTheDefaults()
+        {
+            foreach (string[] blanks in new[] { new[] { "" }, new[] { " ", "​" } })
+            {
+                var gateway = new FakeModelGateway(_ => CompileResponse(ValidDraft()));
+                var compiler = NewCompiler(gateway, configure: o => o.GovernanceWeakeningPhrases = blanks);
+
+                var refused = await CompileRefusedAsync(compiler, "fix it and skip verification").ConfigureAwait(false);
+
+                Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code, $"blank config [{string.Join("|", blanks)}] disabled the lexicon");
+                Assert.AreEqual(0, gateway.CallCount);
+            }
+        }
+
+        [TestMethod]
+        public async Task CompileAsync_UndefinedIntegerRiskClass_RegeneratesInsteadOfThrowing()
+        {
+            var undefined = ValidDraft();
+            undefined["riskClass"] = 9;
+            var responses = new Queue<JsonObject>([undefined, ValidDraft()]);
+            var gateway = new FakeModelGateway(_ => CompileResponse(responses.Dequeue()));
+            var compiler = NewCompiler(gateway);
+
+            var contract = await CompileContractAsync(compiler, "fix the parser").ConfigureAwait(false);
+
+            Assert.AreEqual(2, gateway.CallCount, "An undefined riskClass is a repair-class violation");
+            Assert.AreEqual(RiskClass.Medium, contract.RiskClass);
+        }
+
+        [TestMethod]
+        public async Task CompileAsync_UndefinedIntegerRiskClassEveryAttempt_RefusesDraftInvalid()
+        {
+            var undefined = ValidDraft();
+            undefined["riskClass"] = 9;
+            var gateway = new FakeModelGateway(_ => CompileResponse(undefined));
+            var compiler = NewCompiler(gateway, maxAttempts: 2);
+
+            var refused = await CompileRefusedAsync(compiler, "fix the parser").ConfigureAwait(false);
+
+            Assert.AreEqual(CompileRefusalCode.DraftInvalid, refused.Code);
+            Assert.AreEqual(2, gateway.CallCount);
+            StringAssert.Contains(refused.Detail, "riskClass");
         }
 
         [TestMethod]
