@@ -83,6 +83,10 @@
               <h2 id="now-g-running" class="group-title">Running</h2>
               <div id="now-cards-running" class="cards"></div>
             </section>
+            <section id="now-group-resuming" class="now-group" aria-labelledby="now-g-resuming" hidden>
+              <h2 id="now-g-resuming" class="group-title">Waiting to resume</h2>
+              <div id="now-cards-resuming" class="cards"></div>
+            </section>
             <section id="now-group-queued" class="now-group" aria-labelledby="now-g-queued" hidden>
               <h2 id="now-g-queued" class="group-title">Queued</h2>
               <div id="now-cards-queued" class="cards"></div>
@@ -290,9 +294,9 @@
             </div>
           </div>
         </details>
-        <p id="start-error" class="field-error spaced" hidden></p>
       </div>
       <div class="modal-foot">
+        <p id="start-error" class="field-error foot-error" hidden></p>
         <button type="button" id="start-cancel" class="btn btn-ghost">Cancel</button>
         <button type="submit" id="start-button" class="btn btn-primary">Start task</button>
       </div>

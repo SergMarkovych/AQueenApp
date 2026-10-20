@@ -708,6 +708,7 @@ dialog.modal::backdrop { background: var(--scrim); }
 /* Notes: applied-not-committed, resumed after a restart */
 .notice { display: flex; gap: var(--sp-2); align-items: flex-start; flex-wrap: wrap; font-size: var(--fs-13); color: var(--text-2); }
 .notice > .icon { color: var(--text-3); margin-top: 2px; }
+.notice > span { flex: 1 1 12rem; min-width: 0; }
 .notice b { color: var(--text); font-weight: var(--fw-medium); }
 .notice a { color: var(--primary-text); }
 .notice.warn { color: var(--wait); margin-bottom: var(--sp-3); }
@@ -794,12 +795,29 @@ mark { background: var(--wait-bg); color: inherit; border-radius: 2px; padding: 
 .prefill-note { display: flex; gap: var(--sp-2); align-items: flex-start; padding: var(--sp-3) var(--sp-4); border-radius: var(--r-md); background: var(--surface-2); color: var(--text-2); font-size: var(--fs-13); margin-bottom: var(--sp-5); }
 .prefill-note .icon { color: var(--text-3); margin-top: 2px; }
 
+/* Round 3 fixes (AB#836 re-walk) */
+/* The stop popover drops into the header: the status sentence and figures make room. */
+@media (min-width: 861px) {
+  .th:has(.th-actions.has-pop) > :not(.crumbs):not(.th-title) { padding-right: 344px; }
+}
+/* Pipeline live labels: a short form on a phone keeps each cell on one line. */
+.pipe .sub-short { display: none; }
+/* Dialogs scroll inside their body; the title and the footer (with its error) stay in view. */
+dialog.modal > form { display: flex; flex-direction: column; max-height: calc(100vh - 48px); }
+dialog.modal .modal-head, dialog.modal .modal-foot { flex: none; }
+dialog.modal .modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.modal-foot { align-items: center; }
+.modal-foot .foot-error { margin-right: auto; flex: 1 1 auto; min-width: 0; }
+
 /* R2-14. Phone + touch */
 @media (hover: none) {
   .ask-hint { display: none; }
 }
 @media (pointer: coarse) {
   .btn, .btn-sm, .proj-link, .add-link, .filter-chip, .tab, .task-row, .side-more, .btn-danger-quiet { min-height: 44px; }
+  .input, select.input, textarea.input, .ask-form textarea, .toolbar .project-filter .input { min-height: 44px; }
+  .topbar .brand { min-height: 44px; }
+  .see-all, .tc-top a.proj, .crumbs a, .notice a, .blocked-list a { display: inline-flex; align-items: center; min-height: 44px; }
   .copy-btn, .icon-btn { min-height: 44px; min-width: 44px; justify-content: center; }
   .icon-btn { width: 44px; height: 44px; }
 }
@@ -826,6 +844,12 @@ mark { background: var(--wait-bg); color: inherit; border-radius: 2px; padding: 
   .page-head .acts { width: 100%; }
   .page-head .acts .btn { flex: 1; }
   .modal-foot.split { flex-wrap: wrap; }
+  .pipe .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pipe .sub-long { display: none; }
+  .pipe .sub-short { display: inline; }
+  dialog.modal > form { max-height: 100dvh; }
+  .modal-foot { flex-wrap: wrap; }
+  .modal-foot .foot-error { flex-basis: 100%; }
   .side-model { margin: var(--sp-5) 0 0; padding: var(--sp-3) var(--sp-2) 0; border-top: 1px solid var(--border); border-bottom: 0; }
 }
 

@@ -591,7 +591,9 @@ function quietMs(run, progress, agent, ledger) {
   const stage = currentStage(run, progress);
   if (!stage || !own(STAGES, stage).actor) return 0;
   const lastStep = Array.isArray(ledger) && ledger.length ? ledger[ledger.length - 1].finishedAt : null;
-  const marks = [progress && progress.phaseStartedAt, agent && agent.lastCallAt, lastStep]
+  const answer = app.answers.get(run.runId);
+  const marks = [progress && progress.phaseStartedAt, agent && agent.lastCallAt, lastStep,
+    app.waitEndedAt.get(run.runId), answer && answer.at]
     .map(toMs).filter(Number.isFinite);
   marks.push(driveStartMs(run));
   const quiet = nowMs() - Math.max(...marks);
@@ -692,10 +694,70 @@ function failedCopy(error) {
     why = `Couldn't reach the model server${host ? ` at ${host[1]}` : ''}.`;
     fix = 'Start the model server, then run the task again.';
   }
-  return {
-    why, runAgain: 'primary',
-    box: { cls: 'fail', icon: 'alert', title, err, fix: fix || null, raw: raw.length > title.length + 2 ? raw : null },
-  };
+  const box = { cls: 'fail', icon: 'alert', title, err, fix: fix || null, raw: raw.length > title.length + 2 ? raw : null };
+  return { why, runAgain: 'primary', box: title || err || box.fix || box.raw ? box : null };
+}
+
+// The checks a finished task failed: from its outcome, else from the judges' gate 1.
+function failedChecks(run, acceptance) {
+  const criteria = run.outcome && Array.isArray(run.outcome.successCriteria) ? run.outcome.successCriteria : [];
+  if (criteria.length) {
+    return { total: criteria.length, ids: criteria.filter((c) => String(c.status).toLowerCase() === 'fail').map((c) => c.criterionId) };
+  }
+  const l1 = acceptance && acceptance.gateL1;
+  if (l1 && l1.criteriaTotal) return { total: l1.criteriaTotal, ids: (l1.failures || []).map((f) => f.criterionId) };
+  return { total: 0, ids: [] };
+}
+
+// A task the engine failed without an error text (verification failed, contract violated,
+// a limit): the reason comes from its stop condition and the checks it failed.
+function failedOutcomeCopy(state) {
+  const { run } = state;
+  const condition = stopCondition(run).toLowerCase();
+  const checks = failedChecks(run, state.acceptance);
+  const checksText = checks.ids.length
+    ? `${checks.ids.length} of ${plural(checks.total, 'check')} failed: ${checks.ids.join(', ')}.` : '';
+  const reason = stopReasonText(run);
+  const handling = run.outcome && run.outcome.failureHandling;
+  const verification = handling && handling.verificationFailure;
+  const detail = verification && String(verification.status).toLowerCase() === 'fail' && verification.details ? String(verification.details) : '';
+  let why;
+  if ((condition === 'verificationfailed' || !reason) && checksText) why = checksText;
+  else if (reason) why = sentence(capitalize(reason));
+  else why = 'It failed before it could finish.';
+  const title = why === checksText ? '' : checksText;
+  const box = title || detail
+    ? { cls: 'fail', icon: 'alert', title, err: detail || null, fix: 'Open Steps to see what it tried, then run it again.' }
+    : null;
+  return { why, runAgain: 'primary', box };
+}
+
+const FAILURE_LABELS = {
+  verificationfailed: 'checks failed',
+  contractviolated: 'contract violated',
+  maxstepsexceeded: 'step limit',
+  timeoutexceeded: 'time limit',
+  tokenbudgetexceeded: 'token limit',
+  costbudgetexceeded: 'cost limit',
+  modelerror: 'model error',
+  awaitinginputtimedout: 'no answer in time',
+  stuck: 'kept repeating',
+};
+
+// The short outcome-column label of a failed task.
+function failureLabel(run) {
+  const error = String(run.error || '');
+  if (!error) {
+    const condition = stopCondition(run).toLowerCase().replace(/[_-]/g, '');
+    if (own(FAILURE_LABELS, condition)) return own(FAILURE_LABELS, condition);
+    const checks = failedChecks(run, acceptanceFor(run));
+    return checks.ids.length ? 'checks failed' : 'failed';
+  }
+  if (/Required secret '/.test(error)) return 'secret missing';
+  if (/error_max_turns|claude CLI/i.test(error)) return 'CLI error';
+  if (/HttpClient\.Timeout/i.test(error)) return 'model timed out';
+  if (/actively refused|connection refused|No connection could be made|ECONNREFUSED/i.test(error)) return 'model server down';
+  return 'error';
 }
 
 function interruptedCopy(run) {
@@ -753,7 +815,7 @@ function explain(state) {
       return { why: checks.judged ? `${checks.passed} of ${checks.total} checks passed. Not judged.` : 'Not judged.', runAgain: null };
     }
     case 'failed':
-      return failedCopy(run.error);
+      return run.error ? failedCopy(run.error) : failedOutcomeCopy(state);
     case 'interrupted':
       return interruptedCopy(run);
     default:
@@ -795,7 +857,7 @@ function outcomeText(run) {
   }
   if (key === 'nochange') return 'changed no files';
   if (key === 'interrupted') return 'by a restart';
-  if (key === 'failed') return failedCopy(run.error).why.replace(/\.$/, '');
+  if (key === 'failed') return failureLabel(run);
   const checks = outcomeChecks(run);
   return checks ? `${checks.passed}/${checks.total} checks` : '';
 }
@@ -1010,6 +1072,8 @@ const app = {
   cancelRequested: new Map(), // task id → when the owner asked to stop it (until it reaches terminal)
   answers: new Map(), // task id → { text, at } of the answer sent from this page, echoed until the task ends
   acceptanceById: new Map(), // finished succeeded task → the judges' decision (null = none recorded)
+  acceptanceTriedAt: new Map(), // fresh finished task → when its /acceptance was last asked
+  waitEndedAt: new Map(), // task id → when its wait for the owner ended (seen here)
   projectsLoaded: false,
   view: 'now', // 'now' (board) or 'all' (every task)
   allFilter: 'all',
@@ -1285,6 +1349,8 @@ function announceNewQuestions() {
   const waiting = app.runs.filter(awaitingInput);
   const ids = new Set(waiting.map((r) => r.runId));
   if (app.waitingIds) {
+    // A wait that ended restarts the "no new activity" clock: the agent works again from here.
+    app.waitingIds.forEach((id) => { if (!ids.has(id)) app.waitEndedAt.set(id, Date.now()); });
     const fresh = waiting.find((r) => !app.waitingIds.has(r.runId));
     if (fresh) {
       const where = runProjectName(fresh);
@@ -1371,19 +1437,30 @@ async function refreshSideData() {
         });
       }
     });
+    // Each finished row's side data is read once: the attempt is recorded in a finally, so
+    // a failing endpoint is not asked again on every poll.
     finishedShown.forEach((run) => {
       const known = app.agentsById.get(run.runId);
       if (!(known && known.final)) {
         jobs.push(async () => {
-          const { status, data } = await getOnce(runPath(run.runId, '/agents'));
-          app.agentsById.set(run.runId, { ...(status === 200 && data ? data : { totals: null }), final: true });
+          let rollup = { totals: null };
+          try {
+            const { status, data } = await getOnce(runPath(run.runId, '/agents'));
+            if (status === 200 && data) rollup = data;
+          } finally {
+            app.agentsById.set(run.runId, { ...rollup, final: true });
+          }
         });
       }
-      if (!app.finalProgressFetched.has(run.runId)) {
+      // A row reads its progress only to tell "removed from the queue" from "stopped by you".
+      if (stoppedByOwner(run) && !app.finalProgressFetched.has(run.runId)) {
         jobs.push(async () => {
-          const { status, data } = await getOnce(runPath(run.runId, '/progress'));
-          if (status === 200 && data) noteProgress(run.runId, data);
-          app.finalProgressFetched.add(run.runId);
+          try {
+            const { status, data } = await getOnce(runPath(run.runId, '/progress'));
+            if (status === 200 && data) noteProgress(run.runId, data);
+          } finally {
+            app.finalProgressFetched.add(run.runId);
+          }
         });
       }
     });
@@ -1395,10 +1472,20 @@ async function refreshSideData() {
   if (!app.taskId && app.view === 'all') allVisible().slice(0, app.allLimit).forEach((r) => listed.set(r.runId, r));
   listed.forEach((run) => {
     if (run.status !== 'succeeded' || isBaseline(run) || app.acceptanceById.has(run.runId)) return;
+    const triedAt = app.acceptanceTriedAt.get(run.runId);
+    if (triedAt && Date.now() - triedAt < FINAL_AFTER_MS) return;
     jobs.push(async () => {
-      const { status, data } = await getOnce(runPath(run.runId, '/acceptance'));
-      if (status === 200 && data) app.acceptanceById.set(run.runId, data);
-      else if (Date.now() - toMs(run.completedAt) > FINAL_AFTER_MS) app.acceptanceById.set(run.runId, null);
+      try {
+        const { status, data } = await getOnce(runPath(run.runId, '/acceptance'));
+        if (status === 200 && data) app.acceptanceById.set(run.runId, data);
+      } finally {
+        // A task that finished a while ago has written everything it will: one try.
+        // A fresh one may still be writing its decision, so it is asked again later.
+        if (!app.acceptanceById.has(run.runId)) {
+          if (Date.now() - toMs(run.completedAt) > FINAL_AFTER_MS) app.acceptanceById.set(run.runId, null);
+          else app.acceptanceTriedAt.set(run.runId, Date.now());
+        }
+      }
     });
   });
   await runLimited(jobs, SIDE_REQUEST_CONCURRENCY);
@@ -1592,7 +1679,8 @@ function renderNow() {
   const live = runs.filter(isLive);
   const groups = {
     waiting: sortActive(live.filter(awaitingInput)),
-    running: sortActive(live.filter((r) => (r.status === 'running' && !awaitingInput(r)) || awaitingResume(r))),
+    running: sortActive(live.filter((r) => r.status === 'running' && !awaitingInput(r))),
+    resuming: sortActive(live.filter(awaitingResume)),
     queued: sortActive(live.filter((r) => r.status === 'pending')),
   };
   const finished = sortRecent(runs.filter((r) => !isLive(r))).slice(0, NOW_FINISHED_MAX);
@@ -1608,6 +1696,7 @@ function renderNow() {
       const parts = [];
       if (groups.running.length) parts.push(`${groups.running.length} running`);
       if (groups.waiting.length) parts.push(`${groups.waiting.length} waiting for you`);
+      if (groups.resuming.length) parts.push(`${groups.resuming.length} waiting to resume`);
       if (groups.queued.length) parts.push(`${groups.queued.length} queued`);
       text = parts.length
         ? `${parts.join(' · ')}${groups.waiting.length ? '' : ' · nothing needs you'}`
@@ -1842,6 +1931,7 @@ async function sendAnswer(box) {
       showError(box.error, '');
     }
     app.answers.set(runId, { text: answer, at: Date.now() });
+    app.waitEndedAt.set(runId, Date.now());
     saveSession();
     announce('Answer sent to Ant');
     // Optimistically clear the question; the next poll is authoritative.
@@ -2280,7 +2370,16 @@ async function pollDetailOnce(state, gen) {
   }
 
   // A network failure (no HTTP status) is the connection banner's job, not a panel line.
-  if (failure && !failure.error.status) failure = null;
+  if (failure && !failure.error.status) {
+    // Nothing to show yet and no connection: say so instead of an empty page.
+    const blank = failure.key === 'run' && !state.run;
+    failure = null;
+    if (blank) {
+      showError($('detail-error'), "Can't load this task while the connection is down. It loads as soon as AQueen is back.");
+      scheduleDetail();
+      return;
+    }
+  }
   if (failure && failure.key === 'run') {
     const notFound = failure.error.status === 404;
     showError($('detail-error'), notFound ? 'This task does not exist on this host.' : `Couldn't load the task: ${failure.error.message}`);
@@ -2478,12 +2577,18 @@ function renderHeader(state) {
   const neverStarted = stoppedBeforeStart(run, true) && ran === 0;
   let timeFig;
   if (run.status === 'pending') timeFig = [dur(queuedMs(run)), '', 'in queue'];
-  else if (neverStarted) timeFig = [dur(toMs(run.completedAt) - toMs(run.createdAt)), '', 'in queue · never started'];
-  else if (awaitingResume(run)) timeFig = [dur(runElapsedMs(run)), limitSmall, 'elapsed before the restart'];
+  else if (awaitingResume(run)) {
+    const ranFor = tookMs(run, state.ledger);
+    timeFig = [ranFor === null ? '—' : dur(ranFor), '', 'waiting to resume · ran before the restart'];
+  } else if (neverStarted) timeFig = [dur(toMs(run.completedAt) - toMs(run.createdAt)), '', 'in queue · never started'];
   else if (active) timeFig = [dur(workingMs(run)), limitSmall, elapsedLabel(run, over), over ? 'wait' : ''];
   else {
+    // AB#837: the limit counts the agent's time only, so the owner's waits are shown apart.
     const took = tookMs(run, state.ledger);
-    timeFig = took === null ? ['—', '', 'time not recorded'] : [dur(took), limitSmall, 'time'];
+    const waited = finishedWaitMs(state, took);
+    if (took === null) timeFig = ['—', '', 'time not recorded'];
+    else if (waited) timeFig = [dur(took - waited), limitSmall, `time · ${dur(waited)} waiting for you`];
+    else timeFig = [dur(took), limitSmall, 'time'];
   }
   const maxSteps = contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '';
   const recorded = stepCount(state);
@@ -2522,9 +2627,17 @@ function whenLine(state) {
   else if (stoppedByOwner(run) && stoppedBeforeStart(run, true) && stepsRan(state) === 0) text = `Queued at ${when(run.createdAt)}`;
   else {
     const took = tookMs(run, state.ledger);
-    text = `Finished ${when(run.completedAt)}${took !== null ? ` · took ${dur(took)}` : ''}`;
+    const waited = finishedWaitMs(state, took);
+    text = `Finished ${when(run.completedAt)}${took !== null ? ` · took ${dur(took)}` : ''}${waited ? ` · ${dur(waited)} waiting for you` : ''}`;
   }
   return [text, app.offlineSince ? ` · last update ${clock(app.lastOkAt)}` : ''];
+}
+
+// Time a finished task spent waiting for the owner's answers (progress.ownerWaitMs);
+// 0 when none was recorded or it does not fit inside the task's own time.
+function finishedWaitMs(state, took) {
+  const waited = state.progress ? Number(state.progress.ownerWaitMs) : NaN;
+  return Number.isFinite(waited) && waited >= 1000 && took !== null && waited < took ? waited : 0;
 }
 
 // A resumed drive restarts progress.history, so ledger steps older than its first mark
@@ -2692,6 +2805,17 @@ function computePipeline(state) {
   const judge = items.find((p) => p.key === 'judge');
   if (judge && rejected) judge.status = 'failed';
   if (judge && nothingToJudge) { judge.status = 'skipped'; judge.nothingToJudge = true; }
+  // A limit (time, steps, tokens, cost, a stall, no answer) ends the Ant loop: the stop is
+  // in Build, whatever ran after it to wrap up. Later phases without a mark were not reached.
+  const limit = own(LIMIT_STOPS, stopCondition(run).toLowerCase().replace(/[_-]/g, ''));
+  if (!active && !awaitingResume(run) && limit) {
+    const buildIndex = items.findIndex((p) => p.key === 'build');
+    if (buildIndex >= 0) {
+      items[buildIndex].status = 'stopped';
+      items[buildIndex].limit = limit;
+      items.slice(buildIndex + 1).forEach((p) => { if (!firstStart.has(p.key)) p.status = 'unreached'; });
+    }
+  }
 
   let end;
   if (active) end = { cls: 'faint', icon: null, label: 'Done' };
@@ -2701,6 +2825,15 @@ function computePipeline(state) {
   }
   return { items, end, liveStage, rejected };
 }
+
+const LIMIT_STOPS = {
+  maxstepsexceeded: 'step limit',
+  timeoutexceeded: 'time limit',
+  tokenbudgetexceeded: 'token limit',
+  costbudgetexceeded: 'cost limit',
+  stuck: 'kept repeating',
+  awaitinginputtimedout: 'no answer in time',
+};
 
 const PHASE_SPOKEN = {
   done: 'done', current: 'in progress', todo: 'not started', failed: 'not accepted',
@@ -2728,6 +2861,7 @@ function renderPipeline(state) {
   const paused = awaitingResume(run);
   const all = items.map((p) => {
     let sub;
+    let short = null;
     let glyph = null;
     let tone = 'faint';
     if (p.status === 'done') { glyph = 'check'; tone = 'c-ok'; sub = Number.isFinite(p.ms) ? dur(p.ms) : 'done'; }
@@ -2736,17 +2870,19 @@ function renderPipeline(state) {
       const actor = actorIdFor(liveStage ? own(STAGES, liveStage) : null, run);
       const who = app.offlineSince ? 'last known' : actor ? `${actorName(actor)} now` : 'now';
       sub = `${waiting ? 'waiting for you' : who} · ${dur(p.ms)}`;
+      short = `${waiting ? 'waiting' : app.offlineSince ? 'last known' : actor ? actorName(actor) : 'now'} · ${dur(p.ms)}`;
     } else if (p.status === 'failed') { glyph = 'x'; tone = 'c-fail'; sub = rejected && p.key === 'judge' ? 'not accepted' : 'failed here'; }
     else if (p.status === 'stopped' && paused) { glyph = 'restart'; tone = 'c-stop'; sub = 'paused by the restart'; }
-    else if (p.status === 'stopped') { glyph = 'stop'; tone = 'c-stop'; sub = 'stopped here'; }
+    else if (p.status === 'stopped') { glyph = 'stop'; tone = 'c-stop'; sub = p.limit ? `stopped: ${p.limit}` : 'stopped here'; }
     else if (p.status === 'unreached') { glyph = 'dash'; sub = 'not reached'; }
-    else if (p.status === 'skipped') { glyph = 'dash'; sub = p.nothingToJudge ? 'nothing to judge' : 'skipped'; }
+    else if (p.status === 'skipped') { glyph = 'dash'; sub = p.nothingToJudge ? 'no edit to accept' : 'skipped'; }
     else sub = 'next';
     let spoken = PHASE_SPOKEN[p.status];
     if (p.status === 'failed' && !(rejected && p.key === 'judge')) spoken = 'failed here';
-    if (p.nothingToJudge) spoken = 'nothing to judge';
+    if (p.nothingToJudge) spoken = 'no edit to accept';
     if (p.status === 'stopped' && paused) spoken = 'paused by the restart';
-    return { key: p.key, label: p.label, cls: `${p.status}${p.status === 'current' && waiting ? ' wait' : ''}`, glyph, tone, sub, spoken };
+    if (p.status === 'stopped' && p.limit) spoken = `stopped here: ${p.limit}`;
+    return { key: p.key, label: p.label, cls: `${p.status}${p.status === 'current' && waiting ? ' wait' : ''}`, glyph, tone, sub, short, spoken };
   });
   all.push({ key: 'end', end });
   setClass($('pipeline'), `pipe${isBaseline(run) ? ' pipe-3' : ''}`);
@@ -2760,11 +2896,13 @@ function renderPipeline(state) {
     setClass(li, p.cls);
     setAttr(li, 'aria-label', `${p.label}: ${p.spoken}`);
     setAttr(li, 'aria-current', p.cls.startsWith('current') ? 'step' : null);
-    renderInto(li, `${p.cls}|${p.glyph}|${p.sub}`, () => [
+    // A phone shows the short form of the live label, so the cell stays on one line.
+    renderInto(li, `${p.cls}|${p.glyph}|${p.sub}|${p.short}`, () => [
       h('span', { class: 'bar' }),
       h('span', { class: 'ph' }, p.glyph ? h('span', { class: `st-icon ${p.tone}` },
         icon(p.glyph, p.glyph === 'dot' && !waiting ? 'pulse' : '')) : null, p.label),
-      h('span', { class: 'sub' }, p.sub)]);
+      h('span', { class: 'sub' }, p.short
+        ? [h('span', { class: 'sub-long' }, p.sub), h('span', { class: 'sub-short' }, p.short)] : p.sub)]);
   });
 }
 
@@ -2934,14 +3072,21 @@ function renderChecks(state) {
 function renderAbout(state) {
   const { run, contract } = state;
   const projectName = runProjectName(run);
-  const sources = { dashboard: 'Dashboard', api: 'API', telegram: `Telegram chat ${run.channelId || ''}`.trim() };
+  // A Telegram task reports to the chat it came from: one row says both.
+  const sameChat = run.source === 'telegram' && Boolean(run.channelId);
+  const sources = {
+    dashboard: 'Dashboard', api: 'API',
+    telegram: sameChat ? `Telegram chat ${run.channelId} (updates go there too)` : 'Telegram',
+  };
+  const neverStarted = stoppedByOwner(run) && stoppedBeforeStart(run, true) && stepsRan(state) === 0;
   const rows = [
     projectName ? ['Project', projectName] : null,
     ['Folder', 'folder'],
     own(sources, run.source) ? ['Started from', 'source'] : null,
-    run.channelId ? ['Updates go to', `Telegram chat ${run.channelId}`] : null,
-    ['Started', fullDate(run.createdAt)],
-    run.completedAt && !notResumable(run) && !awaitingResume(run) ? ['Finished', fullDate(run.completedAt)] : null,
+    run.channelId && !sameChat ? ['Updates go to', `Telegram chat ${run.channelId}`] : null,
+    [neverStarted || run.status === 'pending' ? 'Queued at' : 'Started', fullDate(run.createdAt)],
+    neverStarted && run.completedAt ? ['Removed', fullDate(run.completedAt)] : null,
+    run.completedAt && !neverStarted && !notResumable(run) && !awaitingResume(run) ? ['Finished', fullDate(run.completedAt)] : null,
     run.completedAt && notResumable(run) ? ['Closed', `${fullDate(run.completedAt)} (after a restart)`] : null,
     ['Mode', modeLabel(run.mode)],
     contract && contract.tokenBudget ? ['Token limit', integerFormat.format(contract.tokenBudget)] : null,
@@ -2951,7 +3096,7 @@ function renderAbout(state) {
     let dd;
     if (value === 'folder') dd = h('dd', {}, pathLine(run.workingDir));
     else if (value === 'id') dd = h('dd', {}, copyButton(run.runId, 'Copy task ID', 'Copied task ID'));
-    else if (value === 'source') dd = h('dd', {}, run.source === 'telegram' ? icon('send') : null, own(sources, run.source));
+    else if (value === 'source') dd = h('dd', {}, h('span', {}, run.source === 'telegram' ? [icon('send'), ' '] : null, own(sources, run.source)));
     else dd = h('dd', {}, value);
     return [h('dt', {}, term), dd];
   }));
@@ -3477,26 +3622,32 @@ function selectedProjectValue() {
 // picks "Another folder".
 // New task opens blank every time (only the scope's project preselected); Run again
 // opens prefilled from the task it copies. Escape / Cancel discard either draft.
+// New task opens blank every time (only the scope's project preselected); Run again
+// opens prefilled from the task it copies. Escape / Cancel discard either draft.
 function openTaskDialog(prefill) {
   const run = prefill && prefill.runId ? prefill : null;
   showError($('start-error'), '');
   showError($('working-dir-error'), '');
   setAttr($('working-dir'), 'aria-invalid', null);
   setText($('task-dialog-title'), run ? 'Run again' : 'New task');
-  setHidden($('prefill-note'), !run);
-  if (run) {
-    const verb = notResumable(run) ? 'was interrupted' : run.status === 'failed' ? 'failed' : run.status === 'stopped' ? 'stopped' : 'finished';
-    renderInto($('prefill-note'), run.runId, () => [icon('retry'),
-      h('span', {}, `${sentence(`Copied from the task that ${verb} at ${when(run.completedAt || run.createdAt)}`)} Change anything before you start.`)]);
-  }
   const supported = app.projectsSupported === true;
   const projects = visibleProjects();
   const runProject = run && run.projectId && projects.some((p) => p.projectId === run.projectId) ? run.projectId : null;
+  // A task whose project was archived since: neither its folder nor its chat is reused.
+  const projectGone = Boolean(run && run.projectId && !runProject && supported);
+  const archived = projectGone && app.projects.some((p) => p.projectId === run.projectId && p.archived);
+  setHidden($('prefill-note'), !run);
+  if (run) {
+    const verb = notResumable(run) ? 'was interrupted' : run.status === 'failed' ? 'failed' : run.status === 'stopped' ? 'stopped' : 'finished';
+    const gone = projectGone ? ` ${archived ? 'Its project was archived' : 'Its project no longer exists'}, so choose a project or a folder.` : '';
+    renderInto($('prefill-note'), `${run.runId}|${gone}`, () => [icon('retry'),
+      h('span', {}, `${sentence(`Copied from the task that ${verb} at ${when(run.completedAt || run.createdAt)}`)}${gone} Change anything before you start.`)]);
+  }
   const picker = $('task-project');
   setHidden(picker, !supported);
   if (supported) {
     let preferred;
-    if (run) preferred = runProject || OTHER_FOLDER;
+    if (run) preferred = runProject || (projectGone ? '' : OTHER_FOLDER);
     else preferred = app.scope && projects.some((p) => p.projectId === app.scope) ? app.scope : projects.length ? '' : OTHER_FOLDER;
     const option = (value, name, folderText, folderTitle, activity) => h('label', { class: 'pick-opt' },
       h('input', { type: 'radio', name: 'project', value, checked: value === preferred }),
@@ -3515,13 +3666,16 @@ function openTaskDialog(prefill) {
   }
   const project = runProject ? projectById(runProject) : null;
   $('goal').value = run ? run.goal || '' : '';
-  $('working-dir').value = run && !runProject ? run.workingDir || '' : '';
-  $('run-mode').value = run && own(MODES, run.mode) ? run.mode : '';
-  $('channel-id').value = run && run.channelId && !(project && project.channelId === run.channelId) ? run.channelId : '';
-  $('task-dialog').querySelector('details.more').open = Boolean(run);
+  $('working-dir').value = run && !runProject && !projectGone ? run.workingDir || '' : '';
+  // The mode is prefilled only where it differs from the default the task would get anyway.
+  const defaultMode = project ? project.defaultRunMode : 'governed';
+  $('run-mode').value = run && own(MODES, run.mode) && run.mode !== defaultMode ? run.mode : '';
+  // A task's chat is reused only for a folder task; a project's task takes the project's
+  // current chat, which is the default when the field is empty.
+  $('channel-id').value = run && !run.projectId && run.channelId ? run.channelId : '';
+  $('task-dialog').querySelector('details.more').open = Boolean(run && ($('run-mode').value || $('channel-id').value));
   syncTaskDialog();
-  const goalFirst = !supported ? Boolean(run) : true;
-  openDialog($('task-dialog'), goalFirst ? $('goal') : $('working-dir'));
+  openDialog($('task-dialog'), supported || run ? $('goal') : $('working-dir'));
 }
 
 const MODE_HINTS = {
@@ -3644,7 +3798,7 @@ function openArchiveConfirm() {
   setHidden($('archive-blocked'), true);
   setHidden($('archive-confirm'), false);
   $('project-button').disabled = true;
-  $('archive-button').disabled = true;
+  setHidden($('archive-button'), true);
   $('archive-keep').focus();
 }
 
@@ -3652,7 +3806,7 @@ function closeArchiveConfirm() {
   setHidden($('archive-confirm'), true);
   setHidden($('archive-blocked'), true);
   $('project-button').disabled = false;
-  $('archive-button').disabled = false;
+  setHidden($('archive-button'), false);
   $('archive-button').focus();
 }
 
