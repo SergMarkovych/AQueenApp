@@ -91,7 +91,7 @@ namespace AQueen.App.Business.Run
             string fullPath;
             try
             {
-                fullPath = Normalize(StripDevicePrefix(workingDir));
+                fullPath = Normalize(StripDevicePrefix(Path.GetFullPath(workingDir)));
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
@@ -123,7 +123,8 @@ namespace AQueen.App.Business.Run
         }
 
         // \\?\C:\x and \\.\C:\x name C:\x, and \\?\UNC\host\share names \\host\share.
-        // Any other device path is left as is.
+        // Any other device path is left as is. Callers pass GetFullPath output, so a
+        // forward-slash spelling (//?/C:/x) is already in backslash form here.
         private static string StripDevicePrefix(string path)
         {
             if (!OperatingSystem.IsWindows())

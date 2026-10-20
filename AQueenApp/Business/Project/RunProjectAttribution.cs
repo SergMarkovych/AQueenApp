@@ -45,9 +45,11 @@ namespace AQueen.App.Business.Project
                 return null;
             }
 
+            // A project key is never a network path (projects refuse them), so a run on a
+            // share is attributed to no project without resolving — no SMB traffic per poll.
             if (!_keyByRunDir.TryGetValue(run.WorkingDir, out var key))
             {
-                key = _workingDirPolicy.ResolveRealPath(run.WorkingDir);
+                key = WorkingDirPolicy.IsNetworkPath(run.WorkingDir) ? null : _workingDirPolicy.ResolveRealPath(run.WorkingDir);
                 _keyByRunDir[run.WorkingDir] = key;
             }
 

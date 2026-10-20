@@ -71,7 +71,8 @@ namespace AQueen.App.Business.Project
 
         public Task<Result<ProjectMessage>> UpdateProjectAsync(string projectId, ProjectRequestDto request)
         {
-            if (projectStore.Get(projectId) is null)
+            var existing = projectStore.Get(projectId);
+            if (existing is null)
             {
                 return Task.FromResult(NotFound<ProjectMessage>(projectId));
             }
@@ -82,7 +83,24 @@ namespace AQueen.App.Business.Project
                 return Task.FromResult(Result<ProjectMessage>.Fail(draft.Error.Code, draft.Error.Message));
             }
 
-            var write = projectStore.Update(projectId, draft.Value);
+            // Moving the project to another folder: its live tasks would keep running in
+            // the old one, so refuse; otherwise pin its folder-only history first, as
+            // archiving does, so the old runs stay its own.
+            List<string> pinRunIds = null;
+            if (!ProjectWorkingDir.AreSame(existing.NormalizedWorkingDir, draft.Value.NormalizedWorkingDir))
+            {
+                var (active, folderOnly) = FolderHistory(existing);
+                if (active > 0)
+                {
+                    return Task.FromResult(Result<ProjectMessage>.Fail(
+                        ProjectErrorCodes.Conflict,
+                        $"project {projectId} has {active} pending or running task(s); its folder cannot change until they finish."));
+                }
+
+                pinRunIds = folderOnly;
+            }
+
+            var write = projectStore.Update(projectId, draft.Value, pinRunIds);
             if (write.Status != ProjectWriteStatus.Saved)
             {
                 return Task.FromResult(WriteFailure(write, projectId, draft.Value));
@@ -101,29 +119,10 @@ namespace AQueen.App.Business.Project
                 return Task.FromResult(Result.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}"));
             }
 
-            // The project's runs: any still active blocks the archive; the ones it owns
-            // only by folder are pinned to it, so a project created later for the same
-            // folder does not take over its history.
-            var attribution = new RunProjectAttribution(projectStore.GetAll(), workingDirPolicy);
-            var active = 0;
-            var pinRunIds = new List<string>();
-            foreach (var run in runIndex.GetAll())
-            {
-                if (!string.Equals(attribution.ProjectIdOf(run), project.ProjectId, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (run.Status is RunStatus.Pending or RunStatus.Running)
-                {
-                    active++;
-                }
-                else if (string.IsNullOrEmpty(run.ProjectId))
-                {
-                    pinRunIds.Add(run.RunId);
-                }
-            }
-
+            // Any active run blocks the archive; the runs it owns only by folder are
+            // pinned to it, so a project created later for the same folder does not take
+            // over its history.
+            var (active, pinRunIds) = FolderHistory(project);
             if (active > 0)
             {
                 return Task.FromResult(Result.Fail(
@@ -138,6 +137,34 @@ namespace AQueen.App.Business.Project
 
             logger.LogInformation("Project {ProjectId} archived.", projectId);
             return Task.FromResult(Result.Ok());
+        }
+
+        // The project's runs: how many are Pending / Running, and the finished ones it
+        // owns only by folder (no ProjectId) — the runs pinning writes before the
+        // project lets go of its folder (archive, or an update that moves it).
+        private (int Active, List<string> FolderOnlyRunIds) FolderHistory(ProjectRecord project)
+        {
+            var attribution = new RunProjectAttribution(projectStore.GetAll(), workingDirPolicy);
+            var active = 0;
+            var folderOnly = new List<string>();
+            foreach (var run in runIndex.GetAll())
+            {
+                if (!string.Equals(attribution.ProjectIdOf(run), project.ProjectId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (run.Status is RunStatus.Pending or RunStatus.Running)
+                {
+                    active++;
+                }
+                else if (string.IsNullOrEmpty(run.ProjectId))
+                {
+                    folderOnly.Add(run.RunId);
+                }
+            }
+
+            return (active, folderOnly);
         }
 
         // Trims name and channelId; the working dir goes through the same policy a run
@@ -162,7 +189,7 @@ namespace AQueen.App.Business.Project
 
             // Control and format (bidi override, zero-width) characters would let two
             // names look identical, or a name rewrite the text around it.
-            if (name.EnumerateRunes().Any(r => Rune.GetUnicodeCategory(r) is UnicodeCategory.Control or UnicodeCategory.Format))
+            if (HasControlOrFormatCharacters(name))
             {
                 return Result<ProjectDraft>.Fail(ProjectErrorCodes.Invalid, InvalidNameCharactersMessage);
             }
@@ -172,6 +199,14 @@ namespace AQueen.App.Business.Project
             {
                 return Result<ProjectDraft>.Fail(
                     ProjectErrorCodes.Invalid, $"channelId must be at most {MaxChannelIdLength} characters.");
+            }
+
+            // The channel is copied onto every run started for the project and written to
+            // logs, so it gets the same character rule as the name.
+            if (channelId is not null && HasControlOrFormatCharacters(channelId))
+            {
+                return Result<ProjectDraft>.Fail(
+                    ProjectErrorCodes.Invalid, "channelId must not contain control or invisible formatting characters.");
             }
 
             // The enum converter also binds integers; reject an out-of-range one here.
@@ -229,6 +264,9 @@ namespace AQueen.App.Business.Project
             return Result<ProjectDraft>.Ok(
                 new ProjectDraft(name, absoluteDir, key, channelId, request.DefaultRunMode ?? RunMode.Governed));
         }
+
+        private static bool HasControlOrFormatCharacters(string value)
+            => value.EnumerateRunes().Any(r => Rune.GetUnicodeCategory(r) is UnicodeCategory.Control or UnicodeCategory.Format);
 
         // Trimmed and NFC-normalized, so composed and decomposed spellings of a name are
         // one name for the uniqueness check. False for text that is not valid Unicode

@@ -69,7 +69,7 @@ namespace AQueen.App.Data.Projects
             }
         }
 
-        public ProjectWriteResult Update(string projectId, ProjectDraft draft)
+        public ProjectWriteResult Update(string projectId, ProjectDraft draft, IReadOnlyCollection<string> pinRunIds = null)
         {
             ArgumentNullException.ThrowIfNull(draft);
 
@@ -94,6 +94,7 @@ namespace AQueen.App.Data.Projects
                 }
 
                 Apply(entity, draft);
+                PinRuns(context, pinRunIds, projectId);
                 context.SaveChanges();
                 transaction.Commit();
 
@@ -116,20 +117,27 @@ namespace AQueen.App.Data.Projects
 
                 entity.Archived = true;
 
-                // Only runs with no project yet: a run started for (or already pinned
-                // to) another project keeps it.
-                if (pinRunIds is { Count: > 0 })
-                {
-                    var runIds = pinRunIds.ToArray();
-                    foreach (var run in context.Runs.Where(r => runIds.Contains(r.RunId) && r.ProjectId == null).ToList())
-                    {
-                        run.ProjectId = projectId;
-                    }
-                }
+                PinRuns(context, pinRunIds, projectId);
 
                 context.SaveChanges();
                 transaction.Commit();
                 return true;
+            }
+        }
+
+        // Only runs with no project yet: a run started for (or already pinned to)
+        // another project keeps it. Tracked, so the caller's SaveChanges writes it.
+        private static void PinRuns(AQueenContext context, IReadOnlyCollection<string> pinRunIds, string projectId)
+        {
+            if (pinRunIds is not { Count: > 0 })
+            {
+                return;
+            }
+
+            var runIds = pinRunIds.ToArray();
+            foreach (var run in context.Runs.Where(r => runIds.Contains(r.RunId) && r.ProjectId == null).ToList())
+            {
+                run.ProjectId = projectId;
             }
         }
 

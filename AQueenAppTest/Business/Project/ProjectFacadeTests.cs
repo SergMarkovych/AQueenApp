@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Project;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
 using AQueen.Tests.Business.Run;
@@ -388,6 +390,123 @@ namespace AQueen.Tests.Business.Project
             // Assert
             Assert.IsFalse(result.IsSuccess);
             Assert.AreEqual(ProjectErrorCodes.Conflict, result.Error.Code);
+        }
+
+        [TestMethod]
+        [DataRow("//?/")]
+        [DataRow("//./")]
+        public async Task CreateProjectAsync_ForwardSlashDevicePrefixedSpellingOfAnotherProjectsDir_FailsConflict(string prefix)
+        {
+            // Arrange — //?/C:/x is \\?\C:\x once GetFullPath has normalized separators.
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("device paths exist only on Windows.");
+            }
+
+            await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var spelling = prefix + _dirA.Replace('\\', '/');
+
+            // Act
+            var result = await _facade.CreateProjectAsync(Request("Bravo", spelling)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess, $"{spelling} is Alpha's folder");
+            Assert.AreEqual(ProjectErrorCodes.Conflict, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task UpdateProjectAsync_MovingTheFolderWhileATaskIsActive_FailsConflictAndChangesNothing()
+        {
+            // Arrange — a Pending run attributed to Alpha by its folder.
+            var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var run = _index.Register("g", _dirA);
+
+            // Act
+            var result = await _facade.UpdateProjectAsync(alpha.ProjectId, Request("Alpha", _dirB)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(ProjectErrorCodes.Conflict, result.Error.Code);
+            Assert.AreEqual(_dirA, _store.Get(alpha.ProjectId).WorkingDir);
+            Assert.IsNull(_index.Get(run.RunId).ProjectId, "a refused update pins nothing");
+        }
+
+        [TestMethod]
+        public async Task UpdateProjectAsync_MovingTheFolderAfterTasksFinish_KeepsTheOldRunsAttributed()
+        {
+            // Arrange — a finished project-less run in Alpha's old folder.
+            var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var run = _index.Register("g", _dirA);
+            _index.Fail(run.RunId, "boom");
+
+            // Act
+            var result = await _facade.UpdateProjectAsync(alpha.ProjectId, Request("Alpha", _dirB)).ConfigureAwait(false);
+            var alphaNow = await _facade.GetProjectAsync(alpha.ProjectId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual(_dirB, alphaNow.Value.WorkingDir);
+            Assert.AreEqual(alpha.ProjectId, _index.Get(run.RunId).ProjectId, "the old run is pinned to Alpha");
+            Assert.AreEqual(run.CreatedAt, alphaNow.Value.LastTaskAt);
+        }
+
+        [TestMethod]
+        public async Task UpdateProjectAsync_SameFolder_PinsNothing()
+        {
+            // Arrange
+            var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var run = _index.Register("g", _dirA);
+
+            // Act — renaming with an active task is fine; the folder is unchanged.
+            var result = await _facade.UpdateProjectAsync(alpha.ProjectId, Request("Alpha 2", _dirA)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.IsNull(_index.Get(run.RunId).ProjectId);
+        }
+
+        [TestMethod]
+        public async Task StartRunAsync_ProjectFolderJunctionRepointed_FailsWorkingDirNotAllowed()
+        {
+            // Arrange — Alpha's folder is a link to _dirA; it is later re-pointed elsewhere.
+            var link = Path.Combine(_dirB, "alpha-link");
+            CreateDirectoryLinkOrInconclusive(link, _dirA);
+            var alpha = await CreateAsync("Alpha", link).ConfigureAwait(false);
+            var elsewhere = Directory.CreateDirectory(Path.Combine(_dirB, "elsewhere")).FullName;
+            Directory.Delete(link);
+            CreateDirectoryLinkOrInconclusive(link, elsewhere);
+            var runsRoot = Path.Combine(_dirB, "runs");
+            var runs = new RunFacade(
+                _index, new RunQueue(), new RunStore(runsRoot), new RunCancellationRegistry(_index), new StubRunInputAwaiter(),
+                StubWorkingDirPolicy.Unconfigured, _store, NullLogger<RunFacade>.Instance);
+
+            // Act
+            var result = await runs.StartRunAsync(new RunRequestDto { Goal = "g", ProjectId = alpha.ProjectId }).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.WorkingDirNotAllowed, result.Error.Code);
+            StringAssert.Contains(result.Error.Message, "the project's folder now resolves somewhere else");
+            Assert.AreEqual(0, _index.GetAll().Count);
+        }
+
+        [TestMethod]
+        [DataRow("chan\u0007nel")]
+        [DataRow("chan\u202Enel")]
+        [DataRow("chan\u200Bnel")]
+        public async Task CreateProjectAsync_ChannelIdWithControlOrFormatChars_FailsInvalid(string channelId)
+        {
+            // Arrange
+            var request = Request("Alpha", _dirA);
+            request.ChannelId = channelId;
+
+            // Act
+            var result = await _facade.CreateProjectAsync(request).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(ProjectErrorCodes.Invalid, result.Error.Code);
+            Assert.AreEqual("channelId must not contain control or invisible formatting characters.", result.Error.Message);
         }
 
         [TestMethod]

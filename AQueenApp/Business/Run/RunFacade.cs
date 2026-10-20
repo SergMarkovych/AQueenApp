@@ -69,6 +69,15 @@ namespace AQueen.App.Business.Run
                         ProjectErrorCodes.Invalid, $"workingDir conflicts with the project: {request.WorkingDir} is not {project.WorkingDir}");
                 }
 
+                // The folder was keyed when the project was saved; a re-pointed junction /
+                // symlink would now send the run (and its attribution) somewhere else.
+                if (!ProjectWorkingDir.AreSame(workingDirPolicy.ResolveRealPath(project.WorkingDir), project.NormalizedWorkingDir))
+                {
+                    logger.LogWarning("Run start rejected: project {ProjectId} folder {WorkingDir} now resolves somewhere else.", project.ProjectId, LogText.Escape(project.WorkingDir));
+                    return Result<RunAcceptedMessage>.Fail(
+                        RunErrorCodes.WorkingDirNotAllowed, $"the project's folder now resolves somewhere else: {project.WorkingDir}");
+                }
+
                 workingDir = project.WorkingDir;
                 channelId = string.IsNullOrWhiteSpace(request.ChannelId) ? project.ChannelId : request.ChannelId;
                 requestedMode ??= project.DefaultRunMode;

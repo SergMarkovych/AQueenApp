@@ -54,7 +54,7 @@ namespace AQueen.App.Data.Projects
             }
         }
 
-        public ProjectWriteResult Update(string projectId, ProjectDraft draft)
+        public ProjectWriteResult Update(string projectId, ProjectDraft draft, IReadOnlyCollection<string> pinRunIds = null)
         {
             ArgumentNullException.ThrowIfNull(draft);
 
@@ -74,6 +74,7 @@ namespace AQueen.App.Data.Projects
                     }
                 }
 
+                PinRuns(pinRunIds, projectId);
                 var project = ToRecord(projectId, draft, existing.CreatedAt, existing.Archived);
                 _projects[projectId] = project;
                 return new ProjectWriteResult(ProjectWriteStatus.Saved, project);
@@ -89,10 +90,7 @@ namespace AQueen.App.Data.Projects
                     return false;
                 }
 
-                foreach (var runId in pinRunIds ?? [])
-                {
-                    _runIndex?.PinProject(runId, projectId);
-                }
+                PinRuns(pinRunIds, projectId);
 
                 _projects[projectId] = new ProjectRecord
                 {
@@ -106,6 +104,14 @@ namespace AQueen.App.Data.Projects
                     Archived = true,
                 };
                 return true;
+            }
+        }
+
+        private void PinRuns(IReadOnlyCollection<string> pinRunIds, string projectId)
+        {
+            foreach (var runId in pinRunIds ?? [])
+            {
+                _runIndex?.PinProject(runId, projectId);
             }
         }
 

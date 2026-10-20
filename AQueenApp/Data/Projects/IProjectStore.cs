@@ -63,8 +63,9 @@ namespace AQueen.App.Data.Projects
 
         // Replaces the project's fields. NotFound for an unknown id; NameTaken /
         // WorkingDirTaken as Create, against the other non-archived projects (an
-        // archived project being edited is not checked — it holds no claim).
-        ProjectWriteResult Update(string projectId, ProjectDraft draft);
+        // archived project being edited is not checked — it holds no claim). In the
+        // same write, pins each of `pinRunIds` that has no project yet to it (see Archive).
+        ProjectWriteResult Update(string projectId, ProjectDraft draft, IReadOnlyCollection<string> pinRunIds = null);
 
         // Marks the project archived (idempotent) and, in the same write, pins each of
         // `pinRunIds` that has no project yet to it, so runs attributed to it by folder
