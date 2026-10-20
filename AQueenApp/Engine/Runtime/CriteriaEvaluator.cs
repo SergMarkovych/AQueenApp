@@ -9,6 +9,10 @@ internal sealed class FileBaseline
 {
     private const string LinkHashPrefix = "link:";
 
+    // AB#835: no file can be named with a NUL, so this key never collides with a path. It is
+    // a hash entry, not a field, so a journaled baseline over the limit stays over it on resume.
+    private const string TreeLimitKey = "\0tree-over-entry-limit";
+
     private readonly Dictionary<string, string> _hashes;
 
     private FileBaseline(Dictionary<string, string> hashes) => _hashes = hashes;
@@ -25,14 +29,19 @@ internal sealed class FileBaseline
         return new FileBaseline(new Dictionary<string, string>(hashes, StringComparer.Ordinal));
     }
 
-    public static FileBaseline Capture(string root, string glob)
+    public static FileBaseline Capture(string root, string glob, int maxEntries = WorkingTree.MaxEntries)
     {
         var fullRoot = Path.GetFullPath(root);
         var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
 
         if (Directory.Exists(fullRoot))
         {
-            foreach (var entry in WorkingTree.Enumerate(fullRoot))
+            if (!WorkingTree.TryEnumerate(fullRoot, out var entries, maxEntries))
+            {
+                hashes[TreeLimitKey] = TreeLimitKey;
+                return new FileBaseline(hashes);
+            }
+            foreach (var entry in entries)
             {
                 var rel = entry.RelativePath;
                 // AB#313: skip build/cache output regardless of glob. A src-only
@@ -66,10 +75,12 @@ internal sealed class FileBaseline
         return new FileBaseline(hashes);
     }
 
-    public bool HasChanged(string root, string glob)
+    public bool HasChanged(string root, string glob, int maxEntries = WorkingTree.MaxEntries)
     {
-        var current = Capture(root, glob);
-        if (current._hashes.Count != _hashes.Count)
+        var current = Capture(root, glob, maxEntries);
+        if (_hashes.ContainsKey(TreeLimitKey)
+            || current._hashes.ContainsKey(TreeLimitKey)
+            || current._hashes.Count != _hashes.Count)
         {
             return true;
         }

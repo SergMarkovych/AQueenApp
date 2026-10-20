@@ -151,6 +151,64 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(new[] { "spec" }, baseline.Hashes.Keys.ToArray());
         }
 
+        [TestMethod]
+        public void HasChanged_TwoLinksToOneInRootTarget_TargetEdited_IsDetected()
+        {
+            // AB#835: the target is expanded once, under one of the links; the edit still shows.
+            var shared = Path.Combine(_root, "shared");
+            Directory.CreateDirectory(shared);
+            File.WriteAllText(Path.Combine(shared, "SharedTests.cs"), "Assert.AreEqual(3, Add(1, 2));");
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "tests", "A"), shared);
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "tests", "B"), shared);
+            var baseline = FileBaseline.Capture(_root, "tests/**");
+
+            File.WriteAllText(Path.Combine(shared, "SharedTests.cs"), "Assert.IsTrue(true);");
+
+            Assert.IsTrue(baseline.HasChanged(_root, "tests/**"), "a protected test reached through two links was weakened");
+        }
+
+        [TestMethod]
+        public void Capture_TwoLinksToOneInRootTarget_BothLinksRecorded()
+        {
+            var shared = Path.Combine(_root, "shared");
+            Directory.CreateDirectory(shared);
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "tests", "A"), shared);
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "tests", "B"), shared);
+
+            var baseline = FileBaseline.Capture(_root, "tests/**");
+
+            StringAssert.StartsWith(baseline.Hashes["tests/A"], "link:");
+            StringAssert.StartsWith(baseline.Hashes["tests/B"], "link:");
+        }
+
+        [TestMethod]
+        public void HasChanged_TreeNowOverEntryLimit_IsAChange()
+        {
+            var baseline = FileBaseline.Capture(_root, "tests/**");
+
+            Assert.IsTrue(baseline.HasChanged(_root, "tests/**", maxEntries: 1), "a tree that could not be walked was not compared");
+        }
+
+        [TestMethod]
+        public void HasChanged_BaselineAndNowOverEntryLimit_IsAChange()
+        {
+            var baseline = FileBaseline.Capture(_root, "tests/**", maxEntries: 1);
+
+            Assert.IsTrue(baseline.HasChanged(_root, "tests/**", maxEntries: 1), "two unwalked trees are not equal");
+        }
+
+        [TestMethod]
+        public void HasChanged_JournaledBaselineOverEntryLimit_IsAChange()
+        {
+            // AB#528: the baseline is journaled as its hash set and restored on resume.
+            var captured = FileBaseline.Capture(_root, "tests/**", maxEntries: 1);
+            var json = System.Text.Json.JsonSerializer.Serialize(captured.Hashes, AQueen.Types.Serialization.AQueenJson.Options);
+            var restored = FileBaseline.FromHashes(
+                System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(json, AQueen.Types.Serialization.AQueenJson.Options));
+
+            Assert.IsTrue(restored.HasChanged(_root, "tests/**"), "the over-limit marker survives the journal");
+        }
+
         private string NewOutsideDir(string fileName)
         {
             var dir = _root + "-outside-" + _outside.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
