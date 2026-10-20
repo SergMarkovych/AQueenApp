@@ -374,13 +374,13 @@ public sealed class RunStore
         var dir = RunDirectory(outcome.RunId);
         Directory.CreateDirectory(dir);
 
+        // Atomic: the dispatcher rewrites an existing outcome.json to record a failed
+        // post-verdict memory write, and a torn rewrite must never destroy the canon.
         var json = JsonSerializer.Serialize(outcome, AQueenJson.Indented);
-        await File.WriteAllTextAsync(Path.Combine(dir, "outcome.json"), json, Utf8NoBom, ct)
-            .ConfigureAwait(false);
+        await WriteAtomicAsync(Path.Combine(dir, "outcome.json"), json, ct).ConfigureAwait(false);
 
         var markdown = RenderMarkdown(outcome);
-        await File.WriteAllTextAsync(Path.Combine(dir, "outcome.md"), markdown, Utf8NoBom, ct)
-            .ConfigureAwait(false);
+        await WriteAtomicAsync(Path.Combine(dir, "outcome.md"), markdown, ct).ConfigureAwait(false);
     }
 
     // AB#753: contract freeze by content-hash. Reads the persisted, frozen contract.json,
@@ -599,6 +599,14 @@ public sealed class RunStore
           .Append(")\n");
         sb.Append("- **Cost:** ").Append(outcome.TotalUsage.Cost.Currency).Append(' ').Append(outcome.TotalUsage.Cost.Amount).Append('\n');
         sb.Append("- **Critic verdict:** ").Append(outcome.CriticVerdict).Append('\n');
+        if (outcome.MemoryUnavailableReason is { } memoryUnavailable)
+        {
+            sb.Append("- **Memory unavailable:** ").Append(memoryUnavailable).Append('\n');
+        }
+        if (outcome.MemoryWriteFailure is { } memoryWriteFailure)
+        {
+            sb.Append("- **Memory write failed:** ").Append(memoryWriteFailure).Append('\n');
+        }
         if (outcome.PromotedFrom is { } promotedFrom)
         {
             sb.Append("- **Promoted from:** ").Append(promotedFrom).Append('\n');

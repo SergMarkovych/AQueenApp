@@ -247,6 +247,105 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task RecordMemory_WriterThrows_ReturnsFailureType()
+        {
+            var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+            var failure = await dispatcher.RecordMemoryAsync(
+                new ThrowingMemoryWriter(), Ulid.New(), "any goal", SuccessOutcome(Ulid.New(), totalSteps: 1),
+                CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(nameof(IOException), failure);
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_WriteSucceeds_ReturnsNull()
+        {
+            var root = NewTempDir();
+            try
+            {
+                var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+                var failure = await dispatcher.RecordMemoryAsync(
+                    new MemoryWriter(new MemoryStore(root), TimeProvider.System), Ulid.New(), "any goal",
+                    SuccessOutcome(Ulid.New(), totalSteps: 1), CancellationToken.None).ConfigureAwait(false);
+
+                Assert.IsNull(failure);
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_WriterCancelled_Propagates()
+        {
+            var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() => dispatcher.RecordMemoryAsync(
+                new CancelledMemoryWriter(), Ulid.New(), "any goal", SuccessOutcome(Ulid.New(), totalSteps: 1),
+                CancellationToken.None)).ConfigureAwait(false);
+        }
+
+        // AB#774: a verdict lifted by a memory outage is tagged with the outage reason, so a
+        // later recall can tell infrastructure-driven Concerns from task learning.
+        [TestMethod]
+        public async Task RecordMemory_MemoryUnavailableOutcome_TagsContentWithReason()
+        {
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+                var outcome = SuccessOutcome(Ulid.New(), totalSteps: 2) with
+                {
+                    CriticVerdict = CriticVerdict.Concerns,
+                    MemoryUnavailableReason = nameof(IOException),
+                };
+
+                await dispatcher.RecordMemoryAsync(
+                    new MemoryWriter(store, TimeProvider.System), Ulid.New(), "tag the outage", outcome, CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                var content = (await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false)).Single().Content;
+                Assert.AreEqual(nameof(IOException), content.GetProperty("memoryUnavailable").GetString());
+                Assert.AreEqual("Concerns", content.GetProperty("criticVerdict").GetString());
+                var raw = content.GetRawText();
+                Assert.IsTrue(
+                    raw.IndexOf("memoryUnavailable", StringComparison.Ordinal) < raw.IndexOf("failedCriteria", StringComparison.Ordinal),
+                    "the tag must sit ahead of the variable-length criteria so recall truncation keeps it");
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        [TestMethod]
+        public async Task RecordMemory_MemoryAvailable_OmitsMemoryUnavailable()
+        {
+            var root = NewTempDir();
+            try
+            {
+                var store = new MemoryStore(root);
+                var dispatcher = new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance);
+
+                await dispatcher.RecordMemoryAsync(
+                    new MemoryWriter(store, TimeProvider.System), Ulid.New(), "clean run", SuccessOutcome(Ulid.New(), totalSteps: 1),
+                    CancellationToken.None).ConfigureAwait(false);
+
+                var content = (await store.ReadAllAsync(CancellationToken.None).ConfigureAwait(false)).Single().Content;
+                Assert.IsFalse(content.TryGetProperty("memoryUnavailable", out _),
+                    "absence over fallback: a run with memory available carries no tag");
+            }
+            finally
+            {
+                Cleanup(root);
+            }
+        }
+
+        [TestMethod]
         public async Task RecordMemory_ConflictsWithPlantedSentinel_AttributableToPlant()
         {
             // AB#745 (danger-5 instrument): the deterministic proof that a memory-caused
@@ -630,6 +729,14 @@ namespace AQueen.Tests.BackgroundTasks
                     Errors.Add(formatter(state, exception));
                 }
             }
+        }
+
+        private sealed class CancelledMemoryWriter : IMemoryWriter
+        {
+            public Task<MemoryWriteResult> RecordAsync(
+                Ulid sourceRunId, MemoryEventKind kind, string subject, string reason,
+                System.Text.Json.JsonElement content, CancellationToken ct)
+                => throw new OperationCanceledException("shutdown");
         }
 
         private sealed class ThrowingMemoryWriter : IMemoryWriter

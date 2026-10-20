@@ -55,8 +55,13 @@ namespace AQueen.App.BackgroundTasks
                         // write learned memory (its results must stay uncontaminated by the
                         // governed path's accumulated knowledge).
                         phaseRecorder.Enter(runId, RunPhase.Memory);
-                        await RecordMemoryAsync(scope.GetRequiredService<IMemoryWriter>(), runId, goal, outcome, ct)
-                            .ConfigureAwait(false);
+                        var writeFailure = await RecordMemoryAsync(
+                            scope.GetRequiredService<IMemoryWriter>(), runId, goal, outcome, ct).ConfigureAwait(false);
+                        if (writeFailure is not null)
+                        {
+                            outcome = outcome with { MemoryWriteFailure = writeFailure };
+                            await PersistMemoryWriteFailureAsync(scope, outcome, ct).ConfigureAwait(false);
+                        }
                         phaseRecorder.Enter(runId, RunPhase.Finished);
                         return outcome;
                     }, ct).ConfigureAwait(false);
@@ -123,7 +128,24 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        internal async Task RecordMemoryAsync(
+        // AB#775: the write runs after the Critic verdict, so its failure is recorded on
+        // outcome.json as a post-verdict fact and never moves the verdict.
+        private async Task PersistMemoryWriteFailureAsync(IServiceProvider scope, Outcome outcome, CancellationToken ct)
+        {
+            try
+            {
+                await scope.GetRequiredService<RunStore>().WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogError(ex,
+                    "Recording the memory-write failure on outcome.json failed for run {RunId}; the run outcome is unaffected.",
+                    outcome.RunId);
+            }
+        }
+
+        // Returns the exception type of a failed write, or null when the write succeeded.
+        internal async Task<string?> RecordMemoryAsync(
             IMemoryWriter writer,
             Ulid runId,
             string goal,
@@ -150,12 +172,17 @@ namespace AQueen.App.BackgroundTasks
             // The three original fields stay FIRST and failedCriteria is capped: the recall
             // renderer truncates content at 500 chars (AB#771), so an unbounded criteria
             // list would push the useful fields past the cut.
+            //
+            // AB#774: memoryUnavailable tags a verdict the memory outage lifted, so recall
+            // can tell infrastructure-driven Concerns from task learning. It is the exception
+            // TYPE only (machine-generated), and absent when memory was available.
             var content = JsonSerializer.SerializeToElement(
                 new
                 {
                     result = outcome.Result.ToString(),
                     criticVerdict = outcome.CriticVerdict.ToString(),
                     totalSteps = outcome.TotalSteps,
+                    memoryUnavailable = outcome.MemoryUnavailableReason,
                     failedCriteria = outcome.SuccessCriteria
                         .Where(c => c.Status == CriterionStatus.Fail)
                         .Select(c => c.CriterionId)
@@ -183,12 +210,15 @@ namespace AQueen.App.BackgroundTasks
                         "Governed run {RunId} recorded a decision for goal \"{Goal}\" that conflicts with {Count} prior memory event(s): {Prior}",
                         runId, goal, result.ConflictsWith.Count, string.Join(",", result.ConflictsWith));
                 }
+
+                return null;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger.LogError(ex,
                     "Post-verify memory write failed for run {RunId} (task {TaskId}); the run outcome is unaffected.",
                     runId, outcome.TaskId);
+                return ex.GetType().Name;
             }
         }
     }

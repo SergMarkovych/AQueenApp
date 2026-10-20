@@ -567,6 +567,128 @@ namespace AQueen.Tests.Engine
                 progress.History.Select(m => m.Phase).ToArray());
         }
 
+        // AB#774 + AB#775: one corrupt mid-file line makes the armed recall throw. The
+        // reason must reach the persisted Outcome, and the outage-lifted Concerns verdict
+        // must not enter the corpus as task learning. The writer reads the same store
+        // first, so the write fails too, and that failure is recorded without moving the
+        // verdict.
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_CorruptMidFileMemoryLine_PersistsReasonAndKeepsOutageOutOfCorpus()
+        {
+            // Retrieve
+            var memoryRoot = Path.Combine(_runsRoot, "memory");
+            Directory.CreateDirectory(memoryRoot);
+            var storePath = Path.Combine(memoryRoot, "store.jsonl");
+            var validEvent = new MemoryEvent(
+                EventId: Ulid.New(),
+                SourceRunId: Ulid.New(),
+                Kind: MemoryEventKind.Decision,
+                Subject: "an earlier goal",
+                Reason: "post-verify governed outcome",
+                Content: JsonDocument.Parse("{\"result\":\"Success\"}").RootElement,
+                RecordedAt: DateTimeOffset.UnixEpoch);
+            await File.WriteAllTextAsync(
+                storePath,
+                "{not json\n" + JsonSerializer.Serialize(validEvent, AQueen.Types.Serialization.AQueenJson.Options) + "\n").ConfigureAwait(false);
+            var storeBefore = await File.ReadAllTextAsync(storePath).ConfigureAwait(false);
+
+            var store = new MemoryStore(memoryRoot);
+            var recall = new MemoryRecall(store, Options.Create(new RecallOptions { Enabled = true }));
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(ant, recall, new MemoryWriter(store, TimeProvider.System));
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Capture
+            var outcome = await DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None).ConfigureAwait(false);
+            var persisted = await ReadPersistedOutcomeAsync(runStore, runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(nameof(JsonException), outcome.MemoryUnavailableReason);
+            Assert.AreEqual(nameof(JsonException), persisted.MemoryUnavailableReason,
+                "the degradation reason must survive in outcome.json, not only in the host log");
+            Assert.AreEqual(CriticVerdict.Concerns, persisted.CriticVerdict, "the AB#771 floor lift is unchanged");
+            Assert.AreEqual(storeBefore, await File.ReadAllTextAsync(storePath).ConfigureAwait(false),
+                "the outage-lifted verdict must not enter the corpus");
+            Assert.AreEqual(nameof(JsonException), persisted.MemoryWriteFailure,
+                "the failed post-run write must be recorded in the run's own artifacts");
+        }
+
+        // AB#775: a post-verdict write failure is recorded on outcome.json; the verdict the
+        // Critic produced stays exactly as it was, and the run still finishes.
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_MemoryWriteFails_RecordsFailureAndKeepsVerdict()
+        {
+            // Retrieve
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(
+                ant, new ThrowingMemoryRecall(isArmed: false), new FaultingMemoryWriter(new IOException("disk full")));
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Capture
+            var outcome = await DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None).ConfigureAwait(false);
+            var persisted = await ReadPersistedOutcomeAsync(runStore, runId).ConfigureAwait(false);
+            var markdown = await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "outcome.md")).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(nameof(IOException), outcome.MemoryWriteFailure);
+            Assert.AreEqual(nameof(IOException), persisted.MemoryWriteFailure);
+            Assert.AreEqual(CriticVerdict.Pass, persisted.CriticVerdict, "a post-verdict write failure must not move the verdict");
+            Assert.AreEqual(OutcomeResult.Success, persisted.Result);
+            Assert.AreEqual(outcome.CriticNotes, persisted.CriticNotes);
+            Assert.IsNull(persisted.MemoryUnavailableReason);
+            StringAssert.Contains(markdown, "- **Memory write failed:** IOException\n");
+            Assert.AreEqual(RunPhase.Finished, runStore.TryReadProgress(runId)!.Phase, "the run still completes");
+        }
+
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_MemoryWriteCancelled_Propagates()
+        {
+            // Retrieve
+            using var cts = new CancellationTokenSource();
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(
+                ant, new ThrowingMemoryRecall(isArmed: false), new CancellingMemoryWriter(cts));
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Capture
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                () => DispatchGovernedAsync(dispatcher, provider, runId, cts.Token)).ConfigureAwait(false);
+            var persisted = await ReadPersistedOutcomeAsync(runStore, runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(persisted.MemoryWriteFailure, "cancellation is not a write failure");
+        }
+
+        // Absence over fallback: a disarmed run whose memory write succeeds writes neither
+        // field, so outcome.json and outcome.md keep their pre-AB#774 shape.
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_DisarmedCleanWrite_OmitsBothMemoryFields()
+        {
+            // Retrieve
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(ant);
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Capture
+            await DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None).ConfigureAwait(false);
+            var runDir = runStore.RunDirectory(runId);
+            var json = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(runDir, "outcome.json")).ConfigureAwait(false))!.AsObject();
+            var markdown = await File.ReadAllTextAsync(Path.Combine(runDir, "outcome.md")).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(json.ContainsKey("memoryUnavailableReason"));
+            Assert.IsFalse(json.ContainsKey("memoryWriteFailure"));
+            Assert.IsFalse(markdown.Contains("Memory", StringComparison.Ordinal));
+        }
+
         // AB#812: a run that throws instead of producing an outcome must not sit on its
         // last stage forever — cancellation of the RUN's token marks it Stopped, anything
         // else Failed (matching how RunExecutionService classifies the run) — and the
@@ -636,17 +758,42 @@ namespace AQueen.Tests.Engine
                 progress.History.Select(m => m.Phase).ToArray());
         }
 
-        private (RunModeDispatcher Dispatcher, ServiceProvider Provider, RunStore RunStore) BuildGovernedDispatch(IExecutionAnt ant)
+        private (RunModeDispatcher Dispatcher, ServiceProvider Provider, RunStore RunStore) BuildGovernedDispatch(
+            IExecutionAnt ant, IMemoryRecall recall = null, IMemoryWriter writer = null)
         {
             var runStore = new RunStore(_runsRoot);
             var phaseRecorder = new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
             var services = new ServiceCollection();
             services.AddSingleton(BuildQueen(
-                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false), ant, phaseRecorder: phaseRecorder));
+                new FakeModelGateway(Respond), runStore, recall ?? new ThrowingMemoryRecall(isArmed: false), ant, phaseRecorder: phaseRecorder));
+            services.AddSingleton(runStore);
             services.AddSingleton<IRunPhaseRecorder>(phaseRecorder);
-            services.AddSingleton<IMemoryWriter>(new MemoryWriter(
+            services.AddSingleton<IMemoryWriter>(writer ?? new MemoryWriter(
                 new MemoryStore(Path.Combine(_runsRoot, "memory")), TimeProvider.System));
             return (new RunModeDispatcher(NullLogger<RunModeDispatcher>.Instance), services.BuildServiceProvider(), runStore);
+        }
+
+        private static async Task<Outcome> ReadPersistedOutcomeAsync(RunStore runStore, Ulid runId)
+            => JsonSerializer.Deserialize<Outcome>(
+                await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "outcome.json")).ConfigureAwait(false),
+                AQueen.Types.Serialization.AQueenJson.Options);
+
+        private sealed class FaultingMemoryWriter(Exception exception) : IMemoryWriter
+        {
+            public Task<MemoryWriteResult> RecordAsync(
+                Ulid sourceRunId, MemoryEventKind kind, string subject, string reason, JsonElement content, CancellationToken ct)
+                => Task.FromException<MemoryWriteResult>(exception);
+        }
+
+        private sealed class CancellingMemoryWriter(CancellationTokenSource cts) : IMemoryWriter
+        {
+            public Task<MemoryWriteResult> RecordAsync(
+                Ulid sourceRunId, MemoryEventKind kind, string subject, string reason, JsonElement content, CancellationToken ct)
+            {
+                cts.Cancel();
+                ct.ThrowIfCancellationRequested();
+                return Task.FromResult<MemoryWriteResult>(null);
+            }
         }
 
         private Task<Outcome> DispatchGovernedAsync(RunModeDispatcher dispatcher, IServiceProvider provider, Ulid runId, CancellationToken ct)

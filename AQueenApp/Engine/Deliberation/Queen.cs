@@ -289,7 +289,8 @@ public sealed class Queen
             Escalation: antResult.Escalation,
             MaxNonAdvancingStreak: antResult.MaxNonAdvancingStreak,
             PromotedFrom: ResolvePromotedFrom(antResult, finalResult),
-            ClaimedDoneBeforeStop: ResolveClaimedDoneBeforeStop(antResult, finalResult));
+            ClaimedDoneBeforeStop: ResolveClaimedDoneBeforeStop(antResult, finalResult),
+            MemoryUnavailableReason: memoryUnavailableReason);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 
