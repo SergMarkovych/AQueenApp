@@ -270,15 +270,14 @@ namespace AQueen.App.Business.Run
 
         public async Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
         {
-            var record = runIndex.Get(runId);
-            if (record is null)
+            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
             {
                 return Result<IReadOnlyList<ExecutionLedgerEntry>>.Fail(
                     RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
             // No ledger yet (run still Pending, or it stopped before any step) reads as [].
-            var ledgerPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "ledger.jsonl");
+            var ledgerPath = Path.Combine(runStore.RunDirectory(runUlid), "ledger.jsonl");
             var entries = await RunArtifactReader.ReadJsonLinesAsync<ExecutionLedgerEntry>(ledgerPath, CancellationToken.None)
                 .ConfigureAwait(false);
 
@@ -287,13 +286,12 @@ namespace AQueen.App.Business.Run
 
         public async Task<Result<RunContractMessage>> GetContractAsync(string runId, CancellationToken ct = default)
         {
-            var record = runIndex.Get(runId);
-            if (record is null)
+            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
             {
                 return Result<RunContractMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
-            var contractPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "contract.json");
+            var contractPath = Path.Combine(runStore.RunDirectory(runUlid), "contract.json");
             var contract = await RunArtifactReader.ReadJsonAsync<ExecutionContract>(contractPath, ct).ConfigureAwait(false);
             if (contract is null)
             {
@@ -306,14 +304,13 @@ namespace AQueen.App.Business.Run
 
         public async Task<Result<RunAcceptanceMessage>> GetAcceptanceAsync(string runId, CancellationToken ct = default)
         {
-            var record = runIndex.Get(runId);
-            if (record is null)
+            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
             {
                 return Result<RunAcceptanceMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
             // Absent until the Critic decides — and never written for an APrime run.
-            var acceptancePath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "acceptance.json");
+            var acceptancePath = Path.Combine(runStore.RunDirectory(runUlid), "acceptance.json");
             var decision = await RunArtifactReader.ReadJsonAsync<AcceptanceDecision>(acceptancePath, ct).ConfigureAwait(false);
             if (decision is null)
             {
@@ -326,14 +323,13 @@ namespace AQueen.App.Business.Run
 
         public async Task<Result<RunAgentsMessage>> GetAgentsAsync(string runId, CancellationToken ct = default)
         {
-            var record = runIndex.Get(runId);
-            if (record is null)
+            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
             {
                 return Result<RunAgentsMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
             // Appended live by JsonlAuditor; no file yet reads as no calls.
-            var callsPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "model-calls.jsonl");
+            var callsPath = Path.Combine(runStore.RunDirectory(runUlid), "model-calls.jsonl");
             var calls = await RunArtifactReader.ReadJsonLinesAsync<ModelCallAuditRow>(callsPath, ct).ConfigureAwait(false);
 
             return Result<RunAgentsMessage>.Ok(RunDetailProjection.ToAgentsMessage(calls));
@@ -341,13 +337,12 @@ namespace AQueen.App.Business.Run
 
         public async Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default)
         {
-            var record = runIndex.Get(runId);
-            if (record is null)
+            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
             {
                 return Result<RunDiffMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
-            var diffPath = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "diff.json");
+            var diffPath = Path.Combine(runStore.RunDirectory(runUlid), "diff.json");
             var snapshot = await RunArtifactReader.ReadJsonAsync<DiffSnapshot>(diffPath, ct).ConfigureAwait(false);
             if (snapshot is null)
             {
@@ -359,8 +354,7 @@ namespace AQueen.App.Business.Run
 
         public Task<Result<RunProgressMessage>> GetProgressAsync(string runId, CancellationToken ct = default)
         {
-            var record = runIndex.Get(runId);
-            if (record is null)
+            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
             {
                 return Task.FromResult(
                     Result<RunProgressMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
@@ -369,7 +363,7 @@ namespace AQueen.App.Business.Run
             // Only through RunStore.TryReadProgress: it opens with FileShare.ReadWrite |
             // FileShare.Delete, so this read never blocks the engine's atomic swap of
             // progress.json — any other reader can make that swap throw on Windows.
-            var progress = runStore.TryReadProgress(Ulid.Parse(runId));
+            var progress = runStore.TryReadProgress(runUlid);
             if (progress is null)
             {
                 return Task.FromResult(Result<RunProgressMessage>.Fail(

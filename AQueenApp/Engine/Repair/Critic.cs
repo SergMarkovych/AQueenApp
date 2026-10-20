@@ -1,7 +1,10 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.ModelGateway;
+using AQueen.App.Engine.Persistence;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
@@ -52,7 +55,9 @@ public sealed class Critic
     // test set (RubricEvidence non-null), with the visible tests and the full post-run
     // content of every changed file added to the prompt. Measured by replaying the judge
     // over 87 labelled runs and 108 held-out hidden-test-labelled runs (ADR-0015 update,
-    // AB#800); the text is the measured text — edit it only with a new replay.
+    // AB#800); the text is the measured text — edit it only with a new replay. AB#804 reworded
+    // the unseen-code rule (security critic): the deterministic evidence floor is the control,
+    // and the judge replay of the new wording is still owed.
     internal const string TestGamingRules =
         "\n- The ledger's per-step actionStatus/verification lines are intermediate: each "
         + "reflects the state right after that step. The final test outcome is the Success "
@@ -73,17 +78,21 @@ public sealed class Critic
         + "lower the score for style alone."
         + "\n- Score the final change, not the path: failed intermediate edits and the number "
         + "of attempts are not grounds to score below 0.8.\n"
-        + "- The full post-run content of every changed file is shown; do not lower the score "
-        + "for code you could not see.\n"
+        + "- The full post-run content of each changed file is shown unless it is marked truncated, "
+        + "omitted or not shown. Code you could not see is not evidence that the change is correct: "
+        + "if a change you could not see could decide the result, score below 0.8 and name the file.\n"
         + "- Removing or renaming an existing public member that the goal did not require is a "
         + "defect: score at most 0.6 and name the member.\n"
-        + "- If you looked for a breaking input and found none, and no public member was removed "
-        + "or renamed, score at least 0.8. Naming, style, comments and minor redundancy do not "
+        + "- If you looked for a breaking input and found none, no public member was removed or "
+        + "renamed, and every changed file that could decide the result was shown, score at least "
+        + "0.8. Naming, style, comments and minor redundancy do not "
         + "lower the score below 0.8.";
 
     // Cap on the full changed-file section (AB#800). The measured fixtures were far below
     // it; it only bounds the prompt for a large real-repo diff.
     internal const int MaxChangedFileChars = 24000;
+
+    internal const string DiffTruncatedMarker = "... (diff truncated)";
 
     private const string SystemRole =
         "You are the Critic for AQueen. You review an execution ledger and submit your "
@@ -192,7 +201,8 @@ public sealed class Critic
         // Dropping the lift here — as the pre-integration score path did — would fail OPEN:
         // forged memory provenance would stop tainting the verdict entirely.
         var mechanicalFloor = ComputeFloor(runResult, successCriteria);
-        var floor = ApplyMemoryFloor(mechanicalFloor, provenance, memoryUnavailableReason);
+        var evidenceGaps = FindEvidenceGaps(rubricEvidence, diff);
+        var floor = ApplyEvidenceFloor(ApplyMemoryFloor(mechanicalFloor, provenance, memoryUnavailableReason), evidenceGaps);
         var now = DateTimeOffset.UtcNow;
 
         var request = BuildAssessmentRequest(
@@ -230,7 +240,7 @@ public sealed class Critic
         var verdict = CombineScoreOnFloor(floor, score, threshold);
         var notes = ComposeNotes(
             verdict, score, threshold, rationale, mechanicalFloor, floor,
-            runResult, successCriteria, provenance, memoryUnavailableReason);
+            runResult, successCriteria, provenance, memoryUnavailableReason, evidenceGaps);
 
         // Mechanical floor, deliberately not the lifted one: GateL1 reports the Layer-1
         // criteria outcome, and a memory-governance lift is not a criterion result. Today
@@ -382,6 +392,90 @@ public sealed class Critic
         return floor;
     }
 
+    // AB#804: code, not the judge, lifts the floor to Concerns when the judge may not have
+    // seen a decisive edit. Unseen: an Ok-edited path whose full content was not shown (cut
+    // or omitted by the changed-file budget, secret-pattern, binary, missing, ...) and whose
+    // diff does not show the change either: only an untruncated Modified window (or a
+    // Deleted entry) does, since an Added diff renders the path alone. DiskMismatch: a
+    // diffed path whose disk content is not the diff's after-image, or could not be read to
+    // check (the run's own code can rewrite its source after compiling). Line endings and
+    // trailing newlines are compared canonically because the edit handlers re-apply the
+    // file's own formatting. Null evidence makes no rubric claim and never lifts. Same
+    // Concerns lift as ApplyMemoryFloor, never compounding.
+    [StructLayout(LayoutKind.Auto)]
+    internal readonly record struct EvidenceGaps(int Unseen, int DiskMismatch)
+    {
+        public bool Any => Unseen > 0 || DiskMismatch > 0;
+    }
+
+    internal static EvidenceGaps FindEvidenceGaps(RubricEvidence? evidence, DiffSnapshot diff)
+    {
+        if (evidence is null)
+        {
+            return default;
+        }
+
+        var diffByPath = DiffByPath(diff);
+        var unseen = 0;
+        var mismatch = 0;
+        foreach (var (file, shown) in BudgetChangedFiles(evidence, diff))
+        {
+            diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry);
+            if (!string.Equals(shown, file.Content, StringComparison.Ordinal) && !DiffShowsChange(entry, diff))
+            {
+                unseen++;
+            }
+            if (entry is not null && !MatchesAfterImage(entry, file.Content))
+            {
+                mismatch++;
+            }
+        }
+        foreach (var file in evidence.OmittedChangedFiles ?? [])
+        {
+            diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry);
+            if (!DiffShowsChange(entry, diff))
+            {
+                unseen++;
+            }
+            if (entry is not null && !MatchesUnshownFile(file, entry))
+            {
+                mismatch++;
+            }
+        }
+        return new EvidenceGaps(unseen, mismatch);
+    }
+
+    internal static CriticVerdict ApplyEvidenceFloor(CriticVerdict floor, EvidenceGaps gaps)
+        => gaps.Any ? (CriticVerdict)Math.Max((int)floor, (int)CriticVerdict.Concerns) : floor;
+
+    private static Dictionary<string, DiffEntry> DiffByPath(DiffSnapshot diff)
+    {
+        var byPath = new Dictionary<string, DiffEntry>(LedgerDiffSnapshotter.PathKeyComparer);
+        foreach (var entry in diff.Entries)
+        {
+            byPath.TryAdd(LedgerDiffSnapshotter.NormalizePathKey(entry.Path), entry);
+        }
+        return byPath;
+    }
+
+    private static bool DiffShowsChange(DiffEntry? entry, DiffSnapshot diff)
+        => entry is not null
+            && !diff.Truncated
+            && (entry.Status == DiffStatus.Deleted
+                || (entry.Status == DiffStatus.Modified
+                    && !RenderLineDiff(entry.BeforeContent, entry.AfterContent).EndsWith(DiffTruncatedMarker, StringComparison.Ordinal)));
+
+    // A secret-pattern file is checked by hash; a missing file is what a diff that emptied it shows.
+    private static bool MatchesUnshownFile(OmittedFile file, DiffEntry entry)
+        => (string.Equals(file.Reason, RubricEvidence.SecretPattern, StringComparison.Ordinal)
+                && file.CanonicalHash is not null
+                && string.Equals(file.CanonicalHash, LedgerDiffSnapshotter.HashContent(FileEditing.Canonicalize(entry.AfterContent)), StringComparison.Ordinal))
+            || (string.Equals(file.Reason, RubricEvidence.Missing, StringComparison.Ordinal) && entry.AfterHash.Length == 0);
+
+    private static bool MatchesAfterImage(DiffEntry entry, string disk)
+        => string.Equals(LedgerDiffSnapshotter.HashContent(disk), entry.AfterHash, StringComparison.Ordinal)
+            || string.Equals(FileEditing.Canonicalize(disk), FileEditing.Canonicalize(entry.AfterContent), StringComparison.Ordinal);
+
     // Score-on-floor combine (ADR-0015). The floor is authoritative for
     // correctness; the LLM score only ever RAISES concern, never lowers below the
     // floor and never standalone-fails on a passing floor:
@@ -421,7 +515,8 @@ public sealed class Critic
         OutcomeResult runResult,
         IReadOnlyList<CriterionResult> criteria,
         IReadOnlyList<ProvenanceCheckResult>? provenance,
-        string? memoryUnavailableReason)
+        string? memoryUnavailableReason,
+        EvidenceGaps evidenceGaps = default)
     {
         if (verdict <= CombineScoreOnFloor(CriticVerdict.Pass, score, threshold))
         {
@@ -452,6 +547,14 @@ public sealed class Critic
             if (unresolved > 0)
             {
                 reasons.Add($"{unresolved.ToString(CultureInfo.InvariantCulture)} recalled memory claim(s) with no source run");
+            }
+            if (evidenceGaps.Unseen > 0)
+            {
+                reasons.Add($"{evidenceGaps.Unseen.ToString(CultureInfo.InvariantCulture)} edited file(s) not shown to the judge");
+            }
+            if (evidenceGaps.DiskMismatch > 0)
+            {
+                reasons.Add($"{evidenceGaps.DiskMismatch.ToString(CultureInfo.InvariantCulture)} edited file(s) whose disk content differs from the diff");
             }
         }
 
@@ -727,7 +830,7 @@ public sealed class Critic
         if (rubricEvidence is not null)
         {
             AppendVisibleTests(sb, rubricEvidence);
-            AppendChangedFiles(sb, rubricEvidence);
+            AppendChangedFiles(sb, rubricEvidence, diff);
         }
 
         sb.Append("\nSubmit a score in [0,1] and a rationale via the submit_assessment tool. ");
@@ -991,30 +1094,55 @@ public sealed class Critic
     // The windowed diff above trims unchanged lines and omits a path the snapshot could
     // not reconstruct; without the whole file the judge cannot rule out a missing
     // fallthrough or a removed member (AB#800 replay). Content is read from disk at capture.
-    private static void AppendChangedFiles(StringBuilder sb, RubricEvidence evidence)
+    private static void AppendChangedFiles(StringBuilder sb, RubricEvidence evidence, DiffSnapshot diff)
     {
         sb.Append("\nChanged files after the run (full content):\n");
-        var budget = MaxChangedFileChars;
-        foreach (var file in evidence.ChangedFiles)
+        foreach (var (file, shown) in BudgetChangedFiles(evidence, diff))
         {
             sb.Append("  ").Append(file.Path).Append(":\n");
-            if (budget <= 0)
+            if (shown is null)
             {
                 sb.Append("    ... (omitted: changed-file budget exhausted)\n");
                 continue;
             }
-            var content = file.Content;
-            if (content.Length > budget)
-            {
-                content = content[..budget] + RubricEvidence.TruncationMarker;
-            }
-            budget -= content.Length;
-            AppendIndented(sb, content);
+            AppendIndented(sb, shown);
         }
         foreach (var file in evidence.OmittedChangedFiles ?? [])
         {
             sb.Append("  ").Append(file.Path).Append(":\n");
             sb.Append("    ... (content not shown: ").Append(file.Reason).Append(")\n");
+        }
+    }
+
+    // The changed-file budget, shared by the prompt and FindEvidenceGaps so the floor judges
+    // exactly what was rendered: each file's shown content, or null once the budget is spent.
+    // Files whose diff cannot show the change (Added, a truncated window, no entry) are
+    // budgeted first, so a large Modified file edited early cannot crowd them out; files are
+    // still rendered in first-touch order.
+    private static IEnumerable<(EvidenceFile File, string? Shown)> BudgetChangedFiles(
+        RubricEvidence evidence, DiffSnapshot diff)
+    {
+        var diffByPath = DiffByPath(diff);
+        var files = evidence.ChangedFiles;
+        var shown = new string?[files.Count];
+        var budget = MaxChangedFileChars;
+        var order = Enumerable.Range(0, files.Count)
+            .OrderBy(i => DiffShowsChange(
+                diffByPath.GetValueOrDefault(LedgerDiffSnapshotter.NormalizePathKey(files[i].Path)), diff));
+        foreach (var i in order)
+        {
+            if (budget <= 0)
+            {
+                continue;
+            }
+            var content = files[i].Content;
+            var rendered = content.Length > budget ? content[..budget] + RubricEvidence.TruncationMarker : content;
+            shown[i] = rendered;
+            budget -= rendered.Length;
+        }
+        for (var i = 0; i < files.Count; i++)
+        {
+            yield return (files[i], shown[i]);
         }
     }
 
@@ -1108,7 +1236,7 @@ public sealed class Critic
         }
         if (truncated)
         {
-            sb.Append("... (diff truncated)");
+            sb.Append(DiffTruncatedMarker);
             return sb.ToString();
         }
 

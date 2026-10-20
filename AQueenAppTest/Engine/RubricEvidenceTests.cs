@@ -409,6 +409,87 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(new[] { "src/A.cs" }, captured.ChangedFiles.Select(f => f.Path).ToArray());
         }
 
+        [DataTestMethod]
+        [DataRow("appsettings.json")]
+        [DataRow("appsettings.Production.json")]
+        [DataRow("APPSETTINGS.JSON")]
+        [DataRow("ci.runsettings")]
+        [DataRow("server.pem")]
+        [DataRow("server.pfx")]
+        [DataRow("signing.key")]
+        [DataRow(".env")]
+        [DataRow(".env.local")]
+        public void Capture_SecretLookingFile_IsNotReadAndShowsAPlaceholder(string name)
+        {
+            // Arrange: the prompt is captured to model-bodies.jsonl (AB#804 N3).
+            Write("tests/" + name, "s3cret");
+            Write("src/" + name, "s3cret");
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), [Entry(ActionKind.EditFile, "src/" + name, ActionResultStatus.Ok)]);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            CollectionAssert.AreEqual(
+                new[] { $"tests/{name}: ... (content not shown: secret-pattern)" },
+                captured.Tests.Select(f => $"{f.Path}: {f.Content}").ToArray(),
+                "the judge is told a test file was hidden");
+            Assert.AreEqual(0, captured.ChangedFiles.Count);
+            CollectionAssert.AreEqual(
+                new[] { $"src/{name}: secret-pattern" },
+                captured.OmittedChangedFiles!.Select(f => $"{f.Path}: {f.Reason}").ToArray());
+        }
+
+        [DataTestMethod]
+        [DataRow("settings.json")]
+        [DataRow("KeyStore.cs")]
+        [DataRow("environment.cs")]
+        [DataRow(".env.example")]
+        [DataRow(".env.sample")]
+        [DataRow(".ENV.Template")]
+        public void Capture_SourceFileNamedLikeASecret_IsStillShown(string name)
+        {
+            // Arrange
+            Write("tests/" + name, "class T {}");
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), []);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            Assert.AreEqual("class T {}", captured.Tests.Single().Content);
+        }
+
+        [TestMethod]
+        public void Capture_TestDirLinkedOutsideTheWorkingDir_IsListedNotFollowed()
+        {
+            // Arrange: AB#804 N4, a junction under tests/ must not pull outside files into the prompt.
+            Write("tests/ATests.cs", "class ATests {}");
+            var escapeDir = _root + "-escape";
+            Directory.CreateDirectory(escapeDir);
+            File.WriteAllText(Path.Combine(escapeDir, "Leaked.cs"), "class Leaked {}");
+            var link = Path.Combine(_root, "tests", "linked");
+            DirectoryLinks.CreateOrInconclusive(link, escapeDir);
+            RubricEvidence? captured;
+
+            // Act
+            try
+            {
+                captured = RubricEvidence.Capture(ContractAt(_root), []);
+            }
+            finally
+            {
+                Directory.Delete(link);
+            }
+
+            // Assert
+            Assert.IsNotNull(captured);
+            CollectionAssert.AreEqual(
+                new[] { "tests/ATests.cs: class ATests {}", "tests/linked: ... (content not shown: link)" },
+                captured.Tests.Select(f => $"{f.Path}: {f.Content}").ToArray(),
+                "the link is listed, not followed and not silently dropped");
+        }
+
         private static ExecutionContract ContractAt(string workingDir)
             => CriticTestBuilders.ContractWithCriteria() with
             {

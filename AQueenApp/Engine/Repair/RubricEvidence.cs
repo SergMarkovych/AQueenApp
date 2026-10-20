@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AQueen.App.Engine.Ants.Ide;
+using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
@@ -15,10 +16,15 @@ namespace AQueen.App.Engine.Repair;
 // the ReferenceTestsRunner mirrors any holdout tests into <workingDir>/tests/, so the
 // judge is never told a holdout file is "visible". An edited path whose content cannot be
 // shown (missing, unreadable, binary, too large) is listed in OmittedChangedFiles with the
-// reason, so the judge is never silently shown less than every changed file.
+// reason, so the judge is never silently shown less than every changed file. A
+// secret-looking file is never shown (the prompt is captured to model-bodies.jsonl), and a
+// symlink or junction under the test glob is never followed; each is shown as a placeholder
+// instead (AB#804).
 public sealed record EvidenceFile(string Path, string Content);
 
-public sealed record OmittedFile(string Path, string Reason);
+// CanonicalHash is set only for a secret-pattern file: its content is never shown, but the
+// Critic still checks it against the diff (AB#804).
+public sealed record OmittedFile(string Path, string Reason, string? CanonicalHash = null);
 
 public sealed record RubricEvidence(
     IReadOnlyList<EvidenceFile> Tests,
@@ -33,6 +39,18 @@ public sealed record RubricEvidence(
     internal const long MaxFileBytes = 1_000_000;
 
     private const string TooLarge = "too large";
+    internal const string Missing = "missing";
+    internal const string SecretPattern = "secret-pattern";
+    internal const string SecretPlaceholder = "... (content not shown: " + SecretPattern + ")";
+
+    internal const string LinkPlaceholder = "... (content not shown: link)";
+
+    private static readonly HashSet<string> SecretExtensions =
+        new([".runsettings", ".pem", ".pfx", ".key"], StringComparer.OrdinalIgnoreCase);
+
+    // A committed .env template documents keys, not values; hiding it would only lift.
+    private static readonly HashSet<string> EnvTemplateExtensions =
+        new([".example", ".sample", ".template"], StringComparer.OrdinalIgnoreCase);
     internal const string TruncationMarker = "\n... (truncated)";
 
     // Null when the contract protects no test glob (no FileUnchangedCheck criterion):
@@ -66,24 +84,37 @@ public sealed record RubricEvidence(
 
     private static (IReadOnlyList<EvidenceFile> Files, bool Truncated) CaptureTests(string root, string glob)
     {
-        var paths = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Select(f => Path.GetRelativePath(root, f).Replace('\\', '/'))
-            .Where(rel => !rel.Split('/').Any(segment => BuildArtifactDirs.Names.Contains(segment)))
-            .Where(rel => GlobMatcher.Matches(rel, glob))
-            .Order(StringComparer.Ordinal)
+        var entries = WorkingTree.Enumerate(root)
+            .Where(e => !e.RelativePath.Split('/').Any(segment => BuildArtifactDirs.Names.Contains(segment)))
+            .Where(e => e.LinkTarget is null
+                ? GlobMatcher.Matches(e.RelativePath, glob)
+                : WorkingTree.LinkCouldHideMatch(e.RelativePath, glob))
+            .OrderBy(e => e.RelativePath, StringComparer.Ordinal)
             .ToList();
 
         var files = new List<EvidenceFile>();
         var budget = MaxTestChars;
         var truncated = false;
-        for (var i = 0; i < paths.Count; i++)
+        for (var i = 0; i < entries.Count; i++)
         {
             if (budget <= 0)
             {
                 return (files, true);
             }
 
-            var (text, omittedReason) = TryReadText(Path.Combine(root, paths[i]));
+            var path = entries[i].RelativePath;
+            if (entries[i].LinkTarget is not null)
+            {
+                files.Add(new EvidenceFile(path, LinkPlaceholder));
+                continue;
+            }
+            if (IsSecretLooking(path))
+            {
+                files.Add(new EvidenceFile(path, SecretPlaceholder));
+                continue;
+            }
+
+            var (text, omittedReason) = TryReadText(entries[i].FullPath!);
             if (text is null)
             {
                 // A test file too large to show is content the judge is not seeing; a
@@ -94,11 +125,11 @@ public sealed record RubricEvidence(
 
             if (text.Length > budget)
             {
-                files.Add(new EvidenceFile(paths[i], text[..budget] + TruncationMarker));
+                files.Add(new EvidenceFile(path, text[..budget] + TruncationMarker));
                 return (files, true);
             }
             budget -= text.Length;
-            files.Add(new EvidenceFile(paths[i], text));
+            files.Add(new EvidenceFile(path, text));
         }
         return (files, truncated);
     }
@@ -133,7 +164,12 @@ public sealed record RubricEvidence(
 
             var rel = Path.GetRelativePath(root, full).Replace('\\', '/');
             var (text, omittedReason) = TryReadText(full);
-            if (text is not null)
+            if (IsSecretLooking(rel))
+            {
+                omitted.Add(new OmittedFile(rel, SecretPattern,
+                    text is null ? null : LedgerDiffSnapshotter.HashContent(FileEditing.Canonicalize(text))));
+            }
+            else if (text is not null)
             {
                 files.Add(new EvidenceFile(rel, text));
             }
@@ -145,6 +181,16 @@ public sealed record RubricEvidence(
         return (files, omitted);
     }
 
+    private static bool IsSecretLooking(string relativePath)
+    {
+        var name = Path.GetFileName(relativePath);
+        return (name.StartsWith(".env", StringComparison.OrdinalIgnoreCase)
+                && !EnvTemplateExtensions.Contains(Path.GetExtension(name)))
+            || (name.StartsWith("appsettings", StringComparison.OrdinalIgnoreCase)
+                && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            || SecretExtensions.Contains(Path.GetExtension(name));
+    }
+
     // The text, or null plus the reason the judge cannot be shown the file.
     private static (string? Text, string? OmittedReason) TryReadText(string path)
     {
@@ -153,7 +199,7 @@ public sealed record RubricEvidence(
             var info = new FileInfo(path);
             if (!info.Exists)
             {
-                return (null, Directory.Exists(path) ? "unreadable" : "missing");
+                return (null, Directory.Exists(path) ? "unreadable" : Missing);
             }
             if (info.Length > MaxFileBytes)
             {
