@@ -374,6 +374,96 @@ public class RunPhaseRecorderTests
             store.TryReadProgress(runId)?.History.Select(m => m.Phase).ToArray());
     }
 
+    [TestMethod]
+    public void OwnerWait_BeginThenEnd_AnnotatesTheCurrentPhaseAndAccumulates()
+    {
+        // Retrieve
+        var store = new RunStore(_root);
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), new CapturingLogger());
+        var runId = Ulid.New();
+        recorder.Enter(runId, RunPhase.Acting);
+        var since = Start.AddSeconds(10);
+
+        // Capture
+        recorder.BeginOwnerWait(runId, since, since.AddMinutes(30));
+        var waiting = store.TryReadProgress(runId);
+        recorder.EndOwnerWait(runId, TimeSpan.FromMinutes(6));
+        recorder.BeginOwnerWait(runId, since.AddMinutes(7), since.AddMinutes(37));
+        recorder.EndOwnerWait(runId, TimeSpan.FromMinutes(2));
+        var after = store.TryReadProgress(runId);
+
+        // Assert
+        Assert.IsNotNull(waiting);
+        Assert.AreEqual(RunPhase.Acting, waiting.Phase);
+        Assert.AreEqual(1, waiting.History.Count, "a wait is not a stage of its own.");
+        Assert.AreEqual(since, waiting.AwaitingAnswerSince);
+        Assert.AreEqual(since.AddMinutes(30), waiting.AnswerDeadline);
+        Assert.IsNull(waiting.OwnerWaitMs);
+        Assert.IsNotNull(after);
+        Assert.AreEqual((long)TimeSpan.FromMinutes(8).TotalMilliseconds, after.OwnerWaitMs);
+        Assert.IsNull(after.AwaitingAnswerSince);
+        Assert.IsNull(after.AnswerDeadline);
+    }
+
+    [TestMethod]
+    public void OwnerWait_LaterStages_KeepTheTotal_TerminalClearsAnOpenWait()
+    {
+        // Retrieve
+        var store = new RunStore(_root);
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), new CapturingLogger());
+        var runId = Ulid.New();
+        recorder.Enter(runId, RunPhase.Acting);
+        recorder.BeginOwnerWait(runId, Start, Start.AddMinutes(30));
+        recorder.EndOwnerWait(runId, TimeSpan.FromMinutes(3));
+        recorder.Enter(runId, RunPhase.Critic);
+        var critic = store.TryReadProgress(runId);
+        recorder.BeginOwnerWait(runId, Start.AddMinutes(4), Start.AddMinutes(34));
+
+        // Capture
+        recorder.Enter(runId, RunPhase.Stopped);
+
+        // Assert
+        Assert.AreEqual((long)TimeSpan.FromMinutes(3).TotalMilliseconds, critic?.OwnerWaitMs);
+        var stopped = store.TryReadProgress(runId);
+        Assert.IsNotNull(stopped);
+        Assert.AreEqual(RunPhase.Stopped, stopped.Phase);
+        Assert.IsNull(stopped.AwaitingAnswerSince, "a finished run is not waiting for anyone.");
+        Assert.IsNull(stopped.AnswerDeadline);
+    }
+
+    [TestMethod]
+    public void OwnerWait_BeforeAnyStage_WritesNothing()
+    {
+        // Retrieve
+        var store = new RunStore(_root);
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), new CapturingLogger());
+        var runId = Ulid.New();
+
+        // Capture
+        recorder.BeginOwnerWait(runId, Start, Start.AddMinutes(30));
+
+        // Assert
+        Assert.IsFalse(Directory.Exists(store.RunDirectory(runId)), "a wait annotates a recorded stage; it never starts a document.");
+    }
+
+    [TestMethod]
+    public void OwnerWait_ProgressJson_OmitsAbsentWaitFields()
+    {
+        // Retrieve
+        var store = new RunStore(_root);
+        var recorder = new RunPhaseRecorder(store, new TestClock(Start), new CapturingLogger());
+        var runId = Ulid.New();
+
+        // Capture
+        recorder.Enter(runId, RunPhase.Acting);
+
+        // Assert
+        var json = File.ReadAllText(Path.Combine(store.RunDirectory(runId), "progress.json"));
+        Assert.IsFalse(json.Contains("ownerWaitMs", StringComparison.Ordinal));
+        Assert.IsFalse(json.Contains("awaitingAnswerSince", StringComparison.Ordinal));
+        Assert.IsFalse(json.Contains("answerDeadline", StringComparison.Ordinal));
+    }
+
     private sealed class TestClock(DateTimeOffset start) : TimeProvider
     {
         private DateTimeOffset _now = start;

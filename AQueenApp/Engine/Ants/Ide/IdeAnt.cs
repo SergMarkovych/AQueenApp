@@ -140,6 +140,7 @@ public sealed class IdeAnt : IExecutionAnt
     private readonly IRunInputAwaiter _inputAwaiter;
     private readonly TimeSpan _answerTimeout;
     private readonly ICompensator _compensator;
+    private readonly IRunPhaseRecorder _phaseRecorder;
 
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
@@ -171,9 +172,11 @@ public sealed class IdeAnt : IExecutionAnt
         IOptions<InboxConsumerOptions> inboxOptions,
         IClaudeCliDelegate? escalationDelegate = null,
         IOptions<EscalationSettings>? escalationOptions = null,
-        ICompensator? compensator = null)
+        ICompensator? compensator = null,
+        IRunPhaseRecorder? phaseRecorder = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
-            inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator)
+            inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
+            phaseRecorder)
     {
     }
 
@@ -225,7 +228,8 @@ public sealed class IdeAnt : IExecutionAnt
         TimeSpan answerTimeout,
         IClaudeCliDelegate? escalationDelegate = null,
         EscalationSettings? escalationSettings = null,
-        ICompensator? compensator = null)
+        ICompensator? compensator = null,
+        IRunPhaseRecorder? phaseRecorder = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -244,6 +248,7 @@ public sealed class IdeAnt : IExecutionAnt
         _delegate = escalationDelegate;
         _escalation = escalationSettings ?? new EscalationSettings();
         _compensator = compensator ?? new Compensator(runStore);
+        _phaseRecorder = phaseRecorder ?? new UnrecordedRunPhases();
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -587,33 +592,29 @@ public sealed class IdeAnt : IExecutionAnt
         // so the accumulator is reconstructed exactly, then live timing resumes
         // for new steps. For an uninterrupted run cumulative live time ~= wall
         // clock, so normal-case timeout semantics are unchanged.
-        var liveElapsed = TimeSpan.Zero;
-        DateTimeOffset? lastStepStart = null;
+        // AB#837: live time excludes owner waits (AgentClock), so a slow answer
+        // never spends the time limit; the answer timeout bounds the wait instead.
+        var agentClock = new AgentClock(_clock);
 
         for (var step = 1; step <= contract.MaxSteps; step++)
         {
             ct.ThrowIfCancellationRequested();
-            var stepStart = _clock.GetUtcNow();
 
             // Fold the previous step's live duration into the accumulator. A
             // replayed step's "clock" below overwrites this with its recorded
             // value, so resumed steps never contribute re-execution time.
-            if (lastStepStart is { } prior)
-            {
-                liveElapsed += stepStart - prior;
-            }
-            lastStepStart = stepStart;
+            var stepStart = agentClock.Lap();
 
             var (recordedElapsedMs, elapsedReplayed) = await journal
                 .RunActivityAsync(step, "clock",
-                    _ => Task.FromResult(liveElapsed.TotalMilliseconds), ct)
+                    _ => Task.FromResult(agentClock.Elapsed.TotalMilliseconds), ct)
                 .ConfigureAwait(false);
             if (elapsedReplayed)
             {
-                liveElapsed = TimeSpan.FromMilliseconds(recordedElapsedMs);
+                agentClock.Restore(TimeSpan.FromMilliseconds(recordedElapsedMs));
             }
 
-            if (liveElapsed >= contract.Timeout.Value)
+            if (agentClock.Elapsed >= contract.Timeout.Value)
             {
                 return Stop(StopCondition.TimeoutExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
             }
@@ -761,8 +762,11 @@ public sealed class IdeAnt : IExecutionAnt
 
                 string answer;
                 bool answerReplayed;
+                var waitStart = agentClock.PauseForOwner();
                 try
                 {
+                    _phaseRecorder.BeginOwnerWait(contract.RunId, waitStart, waitStart + _answerTimeout);
+
                     // Journal the owner's answer through the same replay primitive as
                     // every other non-deterministic activity. On a fresh run this awaits
                     // the owner and records the answer; on resume it returns the recorded
@@ -788,6 +792,10 @@ public sealed class IdeAnt : IExecutionAnt
                     ledger.Add(pauseEntry);
                     await _runStore.AppendLedgerEntryAsync(pauseEntry, ct).ConfigureAwait(false);
                     return Stop(StopCondition.AwaitingInputTimedOut, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                }
+                finally
+                {
+                    _phaseRecorder.EndOwnerWait(contract.RunId, agentClock.ResumeFromOwner());
                 }
 
                 var askResult = new ActionResult(
@@ -1708,6 +1716,31 @@ public sealed class IdeAnt : IExecutionAnt
         {
             question = null;
             return false;
+        }
+    }
+
+    // Default recorder for the test/contract ctors that don't wire one: owner waits
+    // still pause the agent clock, they are just not written to progress.json.
+    private sealed class UnrecordedRunPhases : IRunPhaseRecorder
+    {
+        public void Enter(Ulid runId, RunPhase phase)
+        {
+        }
+
+        public void EnterIfRunStarted(Ulid runId, RunPhase phase)
+        {
+        }
+
+        public void AppendIfRunStarted(Ulid runId, RunPhase phase)
+        {
+        }
+
+        public void BeginOwnerWait(Ulid runId, DateTimeOffset since, DateTimeOffset deadline)
+        {
+        }
+
+        public void EndOwnerWait(Ulid runId, TimeSpan waited)
+        {
         }
     }
 

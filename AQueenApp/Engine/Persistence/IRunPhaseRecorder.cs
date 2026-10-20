@@ -19,4 +19,12 @@ public interface IRunPhaseRecorder
     // while it waited, or closed at startup), appended to the history already on disk
     // so the stages it walked before are kept. Only when the run has a run tree.
     void AppendIfRunStarted(Ulid runId, RunPhase phase);
+
+    // AB#837: the run is parked on the owner's answer from `since`; the wait times out
+    // at `deadline`. Annotates the current phase; never records a new one.
+    void BeginOwnerWait(Ulid runId, DateTimeOffset since, DateTimeOffset deadline);
+
+    // AB#837: the owner wait begun above ended (answered, timed out or cancelled) after
+    // `waited`, which is added to the drive's total owner-wait time.
+    void EndOwnerWait(Ulid runId, TimeSpan waited);
 }

@@ -170,7 +170,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IOptions<InboxConsumerOptions>>(),
             sp.GetRequiredService<IClaudeCliDelegate>(),
             sp.GetRequiredService<IOptions<EscalationSettings>>(),
-            sp.GetRequiredService<ICompensator>()));
+            sp.GetRequiredService<ICompensator>(),
+            sp.GetRequiredService<IRunPhaseRecorder>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
