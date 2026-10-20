@@ -49,10 +49,17 @@ namespace AQueen.Tests.BackgroundTasks
         public Task<InboxPollResult> PollInboxAsync(string after, string channelId, CancellationToken ct)
             => PollInboxAsync(after, ct);
 
-        public Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
+        // When set, NotifyAsync never completes until its token is cancelled (a hung Comms).
+        public bool HangNotify { get; set; }
+
+        public async Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
         {
+            if (HangNotify)
+            {
+                await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+            }
+
             Notifications.Add(msg);
-            return Task.CompletedTask;
         }
 
         public Task<Answer> AskAsync(ApprovalRequest request, CancellationToken ct)

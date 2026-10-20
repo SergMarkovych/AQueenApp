@@ -88,7 +88,7 @@ namespace AQueen.App.BackgroundTasks
                         MessageThreadId = topicMap.GetThreadId(aqueenRunId),
                     },
                     ct).ConfigureAwait(false);
-                bindingStore.MarkCompletionNotified(aqueenRunId);
+                RecordNotified(aqueenRunId);
                 logger.LogInformation("Reported run {RunId} completion to owner on channel '{ChannelId}': {Status}.",
                     aqueenRunId, channelId, status);
 
@@ -104,6 +104,22 @@ namespace AQueen.App.BackgroundTasks
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "Failed to report run {RunId} completion to owner.", aqueenRunId);
+            }
+        }
+
+        // The notice already went out, so the topic close and map cleanup still run. An
+        // unrecorded notice is sent again by the next startup reconcile (at-least-once).
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "Failing to record a delivered notice must not skip the topic close.")]
+        private void RecordNotified(string aqueenRunId)
+        {
+            try
+            {
+                bindingStore.MarkCompletionNotified(aqueenRunId);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Could not record the completion notice of run {RunId} as delivered.", aqueenRunId);
             }
         }
 

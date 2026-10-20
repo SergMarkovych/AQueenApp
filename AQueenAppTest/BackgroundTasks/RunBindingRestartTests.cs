@@ -189,6 +189,108 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task Restart_StalePendingRun_IsNotRestored_AndAnOutOfTopicStopResolvesTheNewRun()
+        {
+            // Arrange — a bound run still Pending when the host stopped; nothing re-drives it.
+            var first = StartProcess();
+            var stale = await first.StartBoundRunAsync(101).ConfigureAwait(false);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Control("stop", threadId: null)));
+            await second.StartupAsync().ConfigureAwait(false);
+            var fresh = await second.StartBoundRunAsync(102).ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.DoesNotContain(second.Notifier.GetRegisteredRunIds().ToList(), stale);
+            Assert.IsNull(second.TopicMap.GetThreadId(stale));
+            Assert.IsTrue(second.Comms.Notifications.Exists(n => n.Text == $"Run {fresh} stopped."),
+                "the single-active fallback must pick the one run that can make progress");
+        }
+
+        [TestMethod]
+        public async Task Restart_OldInterruptedRunOutsideTheLookback_IsNeitherRestoredNorAnnounced()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            first.Index.MarkRunning(runId);
+            var now = _clock.Now;
+            _clock.Now = now - TimeSpan.FromDays(2);
+            first.Index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _clock.Now = now;
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.DoesNotContain(second.Notifier.GetRegisteredRunIds().ToList(), runId);
+            Assert.IsNull(second.TopicMap.GetThreadId(runId));
+            Assert.AreEqual(0, second.Comms.Notifications.Count);
+        }
+
+        [TestMethod]
+        public async Task Startup_WithCommsHung_ReturnsPromptly_AndSendsTheMissedNoticesInTheBackground()
+        {
+            // Arrange — three runs ended without their notices; Comms now hangs on every send.
+            var first = StartProcess();
+            var runIds = new List<string>();
+            for (var thread = 101; thread <= 103; thread++)
+            {
+                var runId = await first.StartBoundRunAsync(thread).ConfigureAwait(false);
+                first.Index.MarkRunning(runId);
+                first.Index.Complete(runId, OutcomeFor(runId));
+                runIds.Add(runId);
+            }
+
+            var second = StartProcess();
+            second.Comms.HangNotify = true;
+            var started = System.Diagnostics.Stopwatch.StartNew();
+
+            // Act
+            await second.Resumption.StartAsync(CancellationToken.None).ConfigureAwait(false);
+            started.Stop();
+            var drainRunning = !second.Resumption.NoticeDrain.IsCompleted;
+            await second.Resumption.StopAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(5), $"StartAsync took {started.Elapsed}");
+            Assert.IsTrue(drainRunning, "the notices are sent after StartAsync returns");
+            Assert.IsTrue(second.Resumption.NoticeDrain.IsCompleted, "StopAsync ends the drain");
+            Assert.IsTrue(runIds.TrueForAll(id => second.Bindings.Get(id).CompletionNotifiedAt is null),
+                "an undelivered notice is left for the next boot");
+        }
+
+        [TestMethod]
+        public async Task NoticeDrain_StopsAtItsTotalCap_AndLeavesTheRestForTheNextBoot()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runIds = new List<string>();
+            for (var thread = 101; thread <= 103; thread++)
+            {
+                var runId = await first.StartBoundRunAsync(thread).ConfigureAwait(false);
+                first.Index.MarkRunning(runId);
+                first.Index.Complete(runId, OutcomeFor(runId));
+                runIds.Add(runId);
+            }
+
+            var second = StartProcess();
+            second.Comms.HangNotify = true;
+            second.Resumption.NoticeTimeout = TimeSpan.FromMilliseconds(100);
+            second.Resumption.NoticeDrainCap = TimeSpan.FromMilliseconds(150);
+
+            // Act
+            await second.Resumption.StartAsync(CancellationToken.None).ConfigureAwait(false);
+            await second.Resumption.NoticeDrain.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, second.Comms.Notifications.Count);
+            Assert.IsTrue(runIds.TrueForAll(id => second.Bindings.Get(id).CompletionNotifiedAt is null));
+        }
+
+        [TestMethod]
         public async Task Bind_NonForumThreadZero_IsStoredAsNoTopic()
         {
             // Arrange
@@ -226,9 +328,9 @@ namespace AQueen.Tests.BackgroundTasks
             await File.WriteAllTextAsync(Path.Combine(dir, "journal.jsonl"), "{}\n").ConfigureAwait(false);
         }
 
-        private static InboundMessage Control(string text, int threadId) => new()
+        private static InboundMessage Control(string text, int? threadId) => new()
         {
-            RunId = threadId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            RunId = threadId?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? Guid.NewGuid().ToString("N"),
             Kind = InboundKind.Control,
             Text = text,
             MessageThreadId = threadId,
@@ -297,7 +399,16 @@ namespace AQueen.Tests.BackgroundTasks
 
             public CommsInboxConsumer Consumer => _provider.GetRequiredService<CommsInboxConsumer>();
 
-            public Task StartupAsync() => _provider.GetRequiredService<RunResumptionService>().StartAsync(CancellationToken.None);
+            public IRunCompletionNotifier Notifier => _provider.GetRequiredService<IRunCompletionNotifier>();
+
+            public RunResumptionService Resumption => _provider.GetRequiredService<RunResumptionService>();
+
+            // The startup scan plus its background notice drain, run to completion.
+            public async Task StartupAsync()
+            {
+                await Resumption.StartAsync(CancellationToken.None).ConfigureAwait(false);
+                await Resumption.NoticeDrain.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            }
 
             public async Task<string> StartBoundRunAsync(int threadId, string channelId = Channel)
             {
