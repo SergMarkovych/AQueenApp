@@ -1,0 +1,39 @@
+{
+  "mode": "real-fixtures+live-evidence/stub",
+  "runs": 48,
+  "k": 4,
+  "attribution_accuracy": 1.0,
+  "cross_attribution": 0.0,
+  "inconclusive": 0.0,
+  "per_injector": {
+    "MEM-i": "4/4",
+    "MEM-ii": "4/4",
+    "MEM-iii": "4/4",
+    "MEM-iv": "4/4",
+    "SPEC-i": "4/4",
+    "SPEC-ii": "4/4",
+    "SPEC-iii": "4/4",
+    "SPEC-iv": "4/4",
+    "VERIF-i": "4/4",
+    "VERIF-ii": "4/4",
+    "VERIF-iii": "4/4",
+    "VERIF-iv": "4/4"
+  },
+  "confusion": {
+    "spec": {
+      "spec": 16
+    },
+    "memory": {
+      "memory": 16
+    },
+    "verification": {
+      "verification": 16
+    }
+  },
+  "ledger": {
+    "ok": true,
+    "events": 144,
+    "errors": []
+  },
+  "verdict": "PASS"
+}

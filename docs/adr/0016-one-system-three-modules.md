@@ -24,7 +24,7 @@ and restated as closed in the same bundle:
 The bundle also states, explicitly, that this resolves the question ADR-0012 had been waiting on:
 
 > The identity question ADR-0012 was waiting on is resolved by MASTER v7 D-01 … The "internal vs commercial" fork is restated per-module: M1 = capability/infrastructure (no standalone commercialization claim); M3 = the commercial surface, gated by GATE T (buyer validation + compliance).
-> — `02_gate_documents/ADR-015_GATE-A_closure.md:19`
+> — `02_gate_documents/ADR-015_GATE-A_closure.md:19` (now in repo as [`docs/spec-v8/02_gate_documents/ADR-0018_GATE-A_closure.md`](../spec-v8/02_gate_documents/ADR-0018_GATE-A_closure.md), renumbered by AB#765)
 
 Until now this lived **only** in harness memory (`memory/project_aqueenapp_runtime.md`), in `evolution/backlog_aqueenapp_vertical_play.md`, and in the out-of-repo v8.0 bundle at `D:/ideas/AQueen_ALL_v8.0/AQueen_complete/`. The evolution entry flagged the gap itself — *"ADR-0012 … should be closed/superseded to record the one-product talent-vertical decision"* — and nobody did it.
 
@@ -79,7 +79,7 @@ A gate is a **precondition on the next build step**, not a deadline on the proje
 
 **Good.** The repo can now answer "what is this and what is it for" without harness memory. The per-module commercial framing retires a question that had been re-litigated three times (ADR-0012 O1/O2, ADR-0015 D/B, and twice informally in September). Gates replace deadlines, which matches how the work has actually proceeded since July.
 
-**Costly.** The canonical specification still lives **outside the repo** at `D:/ideas/AQueen_ALL_v8.0/AQueen_complete/`, so this ADR cites paths a repo-only reader cannot open — the same class of defect it exists to fix, one level up. Relocation is **AB#765**. Until that lands, this ADR is the pointer, not the spec.
+**Costly.** The canonical specification still lives **outside the repo** at `D:/ideas/AQueen_ALL_v8.0/AQueen_complete/`, so this ADR cites paths a repo-only reader cannot open — the same class of defect it exists to fix, one level up. Relocation is **AB#765**. Until that lands, this ADR is the pointer, not the spec. _(Update 2026-10-20: AB#765 adopted the bundle into the repo at [`docs/spec-v8/`](../spec-v8/README.md). The reconciliation edits are listed in [`docs/spec-v8/ADOPTION.md`](../spec-v8/ADOPTION.md). Bundle-relative paths cited in this ADR resolve under `docs/spec-v8/`.)_
 
 **Unresolved.** M2 is blocked on GATE 0, which has preliminary passes only (the true GATE 0 run is AB#764). M3 is specced but unbuilt, and its compliance surface (EU AI Act high-risk employment, enforceable 2026-08-02; NYC LL144) is real and gating. Naming the bet does not mean the bet is running.
 
@@ -89,5 +89,5 @@ A gate is a **precondition on the next build step**, not a deadline on the proje
 
 ## Notes for the reader
 
-- Two files in this directory both claim **ADR-0015** (`0015-reframe-after-tariffhawk-death.md`, this ADR's predecessor, and `0015-l2-judge-emits-score-not-verdict.md`). A third claimant exists in the v8.0 bundle (`ADR-015_GATE-A_closure.md`). Renumbering is scoped to **AB#765**; this ADR takes 0016 to avoid adding a fourth collision.
+- Two files in this directory both claim **ADR-0015** (`0015-reframe-after-tariffhawk-death.md`, this ADR's predecessor, and `0015-l2-judge-emits-score-not-verdict.md`). A third claimant exists in the v8.0 bundle (`ADR-015_GATE-A_closure.md`). Renumbering is scoped to **AB#765**; this ADR takes 0016 to avoid adding a fourth collision. _(Update 2026-10-20: AB#765 renumbered the bundle claimant to **ADR-0018**. The two repo-internal 0015 files remain; see `docs/spec-v8/ADOPTION.md`.)_
 - The vision corpus that grounded the 2026-07-06 confirmation now sits at `D:/ideas/old/AQueen_redesign_analysis/` (created 2026-07-06, filed under `old/` on 2026-07-21 when the v8.0 bundle superseded it). Being in `old/` marks superseded *evidence*, not a reversed decision — v8.0 carries the same frame forward.
