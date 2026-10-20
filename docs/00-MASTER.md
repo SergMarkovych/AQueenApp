@@ -123,7 +123,7 @@ canon, not in code.
 | [0015-b](adr/0015-l2-judge-emits-score-not-verdict.md) | Accepted | L2 judge emits a score, not a verdict (score-on-floor hybrid). Number collides with 0015-a; renumbering is AB#765. |
 | [0016](adr/0016-one-system-three-modules.md) | Accepted | AQueen is ONE system of THREE modules (M1 engine / M2 knowledge / M3 talent app); commercial frame answered per-module; gate ladder 0/A/B/C/T replaces the promotion treadmill. |
 | [0017](adr/0017-termination-precedence-deviates-from-spec-08.md) | Accepted | Termination precedence deviates from spec 08 §3: budgets and failure conditions still precede done, but a verified pass outranks the stall tripwires and terminal re-verify (AB#725) can promote a walled run to Success, except on resource caps (AB#794, which also adds `Outcome.PromotedFrom`); revisit when AB#767's no-progress stop is enabled. |
-| [0021](adr/0021-durable-telegram-binding-and-resumable-pause.md) | Proposed | Persist the Telegram run binding (channel, topic, owner-bound, notified) and inbound receipts in the EF index; dedupe inbox replay by Comms message id; AwaitingInputTimedOut becomes a non-terminal `Paused` state, resumed by writing the answer into the journal (TTL, channel-scoped, no single-awaiter fallback). AB#807. |
+| [0021](adr/0021-durable-telegram-binding-and-resumable-pause.md) | Accepted | Persist the Telegram run binding (channel, topic, owner-bound, notified) and inbound receipts in the EF index; dedupe inbox replay by Comms message id; AwaitingInputTimedOut becomes a non-terminal `Paused` state, resumed by writing the answer into the journal (TTL, channel-scoped, no single-awaiter fallback). AB#807. |
 
 ## 6. Build phases
 

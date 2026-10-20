@@ -1,6 +1,6 @@
 # ADR 0021 — Durable Telegram run binding, idempotent inbox replay, resumable AwaitingInput pause
 
-- Status: **Proposed**
+- Status: **Accepted** (2026-10-20)
 - Date: 2026-10-20
 - Deciders: Serg
 - Tracking: AB#807 (follow-up from the AB#805/AB#806 survey, PR #170)
@@ -203,7 +203,7 @@ The table has an index on `(channel, thread)` for inbound routing.
   A resume with no answer, which would ask again live, is out of scope for v1:
   it would re-park the serial executor. The `AnswerAsync` order becomes: resolve
   a parked awaiter, else resume a paused run, else conflict.
-- **TTL.** `PausedRunTtl` is configurable, default 7 days. An expired pause
+- **TTL.** The pause TTL is a per-project setting, default 7 days. An expired pause
   becomes `Stopped` with the reason `PauseExpired`, and the run then gets its
   completion notice and its topic is closed. Expiry is enforced in three places:
   - lazily, on any answer;
@@ -226,7 +226,8 @@ The table has an index on `(channel, thread)` for inbound routing.
   recorded (git HEAD plus a hash of the dirty tree). On resume, a mismatch
   **refuses** the resume with an owner-visible reason. A replayed model context
   that believes stale file contents is exactly the "incorrect resume" incident
-  that ADR-0014's tripwire counts. See open question 2.
+  that ADR-0014's tripwire counts. The owner confirmed this policy (see Owner
+  decisions).
 
 ### Who knows what (AQueen ↔ Comms ↔ Telegram)
 
@@ -369,21 +370,35 @@ Each phase ships and reverts on its own.
   to be a pure saving. Needs confirmation that no downstream step depends on a
   Stopped outcome existing for paused runs.
 
-## Open questions (owner)
+## Owner decisions (2026-10-20)
 
-1. **Pause TTL default.** 7 days is recommended (it covers a long weekend away,
-   and drift risk grows with time). Should it be shorter, or is per-project
-   configuration needed?
+The owner accepted the recommendation as written. That includes the two
+migrations applied automatically at boot and the new public `paused` value of
+`RunStatus`. The open questions were answered as follows:
+
+1. **Pause TTL.** The TTL is a **per-project setting, default 7 days**.
 2. **Drift policy.** If the working tree changed while the run was paused,
-   **refuse** (recommended), **warn and require a second confirmation**, or
-   **resume anyway**?
-3. **Explicit-id answers from Telegram.** Topic routing covers forum chats. For a
-   non-forum chat (thread 0), should Comms' `/answer` parser accept a run short
-   id, a Comms change, so that a paused run there can be resumed from the phone
-   and not only from the web UI?
-4. **Missed-completion lookback.** How far back should the startup reconcile
-   send missed notices: 24 hours (recommended), or only for runs resumed in this
-   boot?
+   **refuse** the resume.
+3. **Explicit-id answers from Telegram.** **Yes.** Comms' `/answer` will accept a
+   run short id, so a paused run in a non-forum chat can be resumed from the
+   phone. This is a Comms-side follow-up (below). Until it ships, such a run can
+   be resumed only from the web UI.
+4. **Missed-completion lookback.** The startup reconcile sends missed completion
+   notices for runs that ended in the **last 24 hours**.
+
+**Sequencing.** Implementation waits until PR #187 (AB#827/AB#828) has merged.
+
+## Comms follow-ups (out of scope here)
+
+- **Short-id `/answer`.** The Comms `/answer` parser accepts a run short id and
+  forwards it so AQueen can resolve the run by explicit id (owner decision 3).
+- **In-memory inbox restart gap.** With `Store=InMemory`, a Comms restart resets
+  the inbox sequence while AQueen's in-memory cursor stays high. AQueen then
+  silently misses messages until it restarts itself. The default Sqlite store is
+  not affected (`InboxStoreExtensions.cs:23-38`).
+- **Re-delivered Telegram updates.** If Comms restarts and re-enqueues a Telegram
+  update, the copy gets a new GUID (`InboundMessage.cs:12`), so AQueen's receipts
+  cannot dedupe it.
 
 ## Reversal
 
