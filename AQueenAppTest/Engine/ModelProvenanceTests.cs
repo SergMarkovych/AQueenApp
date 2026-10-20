@@ -127,6 +127,52 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual("api.anthropic.com", failed.Host);
         }
 
+        [TestMethod]
+        public async Task Ollama_TransientThenSuccess_RetriedRowCarriesProviderAndHost()
+        {
+            // Arrange — 503 is transient: a "retried" row, then the "success" row.
+            var auditor = new CollectingAuditor();
+            var sut = new OllamaModelGateway(
+                new SequenceHttpClientFactory("http://localhost:11434/", (HttpStatusCode.ServiceUnavailable, "{}"), (HttpStatusCode.OK, OllamaReply)),
+                new OllamaSettings { BaseUrl = "http://localhost:11434/", Model = "qwen3:8b" },
+                auditor,
+                new NullModelBodyCapturer(),
+                TimeProvider.System,
+                new Random(Seed: 42));
+
+            // Act
+            await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var retried = auditor.Rows.Single(r => r.Outcome == "retried");
+            Assert.AreEqual("ollama", retried.Provider);
+            Assert.AreEqual("localhost:11434", retried.Host);
+            Assert.AreEqual(1, auditor.Rows.Count(r => r.Outcome == "success"));
+        }
+
+        [TestMethod]
+        public async Task LlamaCpp_TransientThenSuccess_RetriedRowCarriesProviderAndHost()
+        {
+            // Arrange
+            var auditor = new CollectingAuditor();
+            var sut = new LlamaCppModelGateway(
+                new SequenceHttpClientFactory("http://127.0.0.1:8080/", (HttpStatusCode.ServiceUnavailable, "{}"), (HttpStatusCode.OK, LlamaCppReply)),
+                new LlamaCppSettings { BaseUrl = "http://127.0.0.1:8080/", ModelLabel = "llamacpp" },
+                auditor,
+                new NullModelBodyCapturer(),
+                TimeProvider.System,
+                new Random(Seed: 42));
+
+            // Act
+            await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var retried = auditor.Rows.Single(r => r.Outcome == "retried");
+            Assert.AreEqual("llamacpp", retried.Provider);
+            Assert.AreEqual("127.0.0.1:8080", retried.Host);
+            Assert.AreEqual(1, auditor.Rows.Count(r => r.Outcome == "success"));
+        }
+
         // A malformed BaseUrl (e.g. no scheme) throws UriFormatException from the DI
         // configure delegate inside CreateClient; the attempt must still be audited.
         [TestMethod]
@@ -282,6 +328,19 @@ namespace AQueen.Tests.Engine
         {
             public HttpClient CreateClient(string name)
                 => new(new StubHandler(status, body), disposeHandler: true) { BaseAddress = new Uri(baseAddress) };
+        }
+
+        // Serves the scripted responses in order across every client it hands out, so
+        // each retry attempt (a fresh client) gets the next response.
+        private sealed class SequenceHttpClientFactory(string baseAddress, params (HttpStatusCode Status, string Body)[] responses) : IHttpClientFactory
+        {
+            private readonly Queue<(HttpStatusCode Status, string Body)> _responses = new(responses);
+
+            public HttpClient CreateClient(string name)
+            {
+                var (status, body) = _responses.Dequeue();
+                return new(new StubHandler(status, body), disposeHandler: true) { BaseAddress = new Uri(baseAddress) };
+            }
         }
 
         private sealed class ThrowingHttpClientFactory : IHttpClientFactory

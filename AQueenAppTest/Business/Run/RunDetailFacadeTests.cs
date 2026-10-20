@@ -393,6 +393,27 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        public async Task GetAgentsAsync_LastModel_OnAStartedAtTie_IsTheLaterLine()
+        {
+            // Arrange — both calls start at the same instant; the later line wins.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl", string.Join("\n",
+                CallLine(runId, "ide-ant", 1, "0.000000", startSecond: 20, modelId: "qwen3", provider: "ollama", host: "localhost:11434"),
+                CallLine(runId, "ide-ant", 1, "0.000000", startSecond: 20, modelId: "a-model", provider: "llamacpp", host: "gpu-box:8080"))
+                + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            var ant = result.Value.Agents.Single();
+            Assert.AreEqual("a-model", ant.LastModelId);
+            Assert.AreEqual("llamacpp", ant.LastProvider);
+            Assert.AreEqual("gpu-box:8080", ant.LastHost);
+        }
+
+        [TestMethod]
         public async Task GetAgentsAsync_TotalsModels_SpanEveryActorWithExactDecimals()
         {
             // Arrange — two actors share the anthropic model; the critic adds a CLI call.
