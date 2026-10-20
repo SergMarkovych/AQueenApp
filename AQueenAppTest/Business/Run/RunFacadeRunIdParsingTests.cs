@@ -24,9 +24,11 @@ namespace AQueen.Tests.Business.Run
         {
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
             var index = new EfRunIndex(Factory, TimeProvider.System);
+            var store = new RunStore(_runsRoot);
             _facade = new RunFacade(
-                index, new RunQueue(), new RunStore(_runsRoot), new RunCancellationRegistry(index), new StubRunInputAwaiter(),
-                StubWorkingDirPolicy.Unconfigured, new InMemoryProjectStore(TimeProvider.System), NullLogger<RunFacade>.Instance);
+                index, new RunQueue(), store, new RunCancellationRegistry(index), new StubRunInputAwaiter(),
+                StubWorkingDirPolicy.Unconfigured, new InMemoryProjectStore(TimeProvider.System), PhaseRecorders.For(store),
+                NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]
