@@ -441,8 +441,18 @@ function progressFor(run) {
   return app.progressById.get(run.runId) || null;
 }
 
+// Time the current drive spent waiting for the owner's answers: the ended waits plus
+// the one in progress. The engine does not count it against the time limit.
+function ownerWaitMs(progress, now) {
+  if (!progress) return 0;
+  const ended = Number.isFinite(progress.ownerWaitMs) ? progress.ownerWaitMs : 0;
+  const since = toMs(progress.awaitingAnswerSince);
+  return ended + (Number.isFinite(since) && now > since ? now - since : 0);
+}
+
 // The engine's time limit covers the Ant loop only, so the task is "over" it only
-// while it is acting, measured from the start of acting in the current drive.
+// while it is acting, measured from the start of acting in the current drive, less
+// the time spent waiting for the owner.
 function overLimit(run, contract, progress) {
   const limit = timeLimitMs(contract);
   if (!run || run.status !== 'running' || !Number.isFinite(limit)) return false;
@@ -450,7 +460,20 @@ function overLimit(run, contract, progress) {
   if (currentStage(run, doc) !== 'acting') return false;
   const acting = phaseMarks(doc).find((m) => m.phase === 'acting');
   const start = acting ? toMs(acting.startedAt) : NaN;
-  return Number.isFinite(start) && Date.now() - start > limit;
+  const now = Date.now();
+  return Number.isFinite(start) && now - start - ownerWaitMs(doc, now) > limit;
+}
+
+function elapsedLabel(run, over) {
+  const waited = isActive(run) ? ownerWaitMs(progressFor(run), Date.now()) : 0;
+  const base = over ? 'elapsed · over time limit' : 'elapsed';
+  return waited >= 1000 ? `${base} · ${dur(waited)} waiting for you, not counted` : base;
+}
+
+function answerHint(run) {
+  const doc = progressFor(run);
+  const left = doc ? toMs(doc.answerDeadline) - Date.now() : NaN;
+  return Number.isFinite(left) && left > 0 ? `Answer within ${limitDur(left)} · Ctrl+Enter to send` : 'Ctrl+Enter to send';
 }
 
 function overLimitBadge() {
@@ -988,9 +1011,11 @@ async function refreshSideData() {
       });
     }
     if (run.status !== 'running' || run.runId === app.taskId) return;
-    // /api/runs carries currentPhase: re-read progress only when the phase moves on.
+    // /api/runs carries currentPhase: re-read progress only when the phase moves on or
+    // a wait for the owner starts or ends (the wait is recorded in progress).
     const known = app.progressById.get(run.runId);
-    if (run.currentPhase && known && known.phase === run.currentPhase) return;
+    const waitKnown = Boolean(known && known.awaitingAnswerSince) === awaitingInput(run);
+    if (run.currentPhase && known && known.phase === run.currentPhase && waitKnown) return;
     jobs.push(async () => {
       const { status, data } = await getOnce(runPath(run.runId, '/progress'));
       if (status === 200 && data) {
@@ -1368,8 +1393,9 @@ function updateTaskCard(card, run) {
   const time = dur(queued ? queuedMs(run) : runElapsedMs(run));
   const limit = timeLimitMs(contract);
   const timeSmall = !queued && Number.isFinite(limit) ? ` of ${limitDur(limit)}` : '';
-  renderInto(r.figs, `${queued}|${time}|${timeSmall}|${over}|${spent}|${budget}`, () => [
-    fig(time, timeSmall, queued ? 'queued' : 'elapsed', over ? 'wait' : ''), fig(spent, budget, 'cost')]);
+  const timeLabel = queued ? 'queued' : elapsedLabel(run, false);
+  renderInto(r.figs, `${queued}|${time}|${timeSmall}|${timeLabel}|${over}|${spent}|${budget}`, () => [
+    fig(time, timeSmall, timeLabel, over ? 'wait' : ''), fig(spent, budget, 'cost')]);
 
   updateAskBox(r.ask, run);
   const answer = app.answers.get(run.runId);
@@ -1392,7 +1418,7 @@ function askBox(runId, banner) {
   const hint = h('p', { class: 'hint ask-hint' }, 'Ctrl+Enter to send');
   const section = h('section', { class: `ask${banner ? ' banner' : ''}`, 'aria-label': 'Ant asks you', hidden: true },
     h('div', { class: 'ask-head' }, icon('question'), who), question, form, hint, error);
-  const box = { section, who, question, textarea, button, error, runId, banner };
+  const box = { section, who, question, textarea, button, error, hint, runId, banner };
   form.addEventListener('submit', (event) => { event.preventDefault(); sendAnswer(box); });
   textarea.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); sendAnswer(box); }
@@ -1406,6 +1432,7 @@ function updateAskBox(box, run) {
   if (!waiting) return;
   setText(box.who, 'Ant asks');
   setText(box.question, run.pendingQuestion);
+  setText(box.hint, answerHint(run));
 }
 
 async function sendAnswer(box) {
@@ -1898,7 +1925,7 @@ function renderHeader(state) {
     ? [dur(queuedMs(run)), '', 'queued']
     : neverStarted ? [dur(toMs(run.completedAt) - toMs(run.createdAt)), '', 'in the queue, never started']
     : [dur(runElapsedMs(run)), Number.isFinite(limitMs) ? ` of ${limitDur(limitMs)}` : '',
-      over ? 'elapsed · over time limit' : active ? 'elapsed' : 'time', over ? 'wait' : ''];
+      over || active ? elapsedLabel(run, over) : 'time', over ? 'wait' : ''];
   const maxSteps = contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '';
   const recorded = stepCount(state);
   // A Baseline task keeps its steps in memory: no step log means "not recorded", not 0.
@@ -2015,7 +2042,7 @@ function renderQuestion(state) {
     // The banner reuses the static #question-panel markup.
     state.ask = {
       section: $('question-panel'), who: $('question-title'), question: $('question-text'),
-      textarea: $('answer'), button: $('answer-button'), error: $('answer-error'), runId: state.runId,
+      textarea: $('answer'), button: $('answer-button'), error: $('answer-error'), hint: $('answer-hint'), runId: state.runId,
     };
   }
   state.ask.runId = state.runId;

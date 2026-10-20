@@ -161,6 +161,37 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task GetProgress_OwnerWait_SerializesWaitFieldsAndOmitsAbsentOnes()
+        {
+            // Arrange — AB#837: one wait ended, a second one in progress.
+            var waiting = RegisterRun();
+            var idle = RegisterRun();
+            var start = new DateTimeOffset(2026, 10, 20, 9, 0, 0, TimeSpan.Zero);
+            WriteProgress(waiting, new RunProgress(
+                waiting, RunPhase.Acting, start, [new RunPhaseMark(RunPhase.Acting, start)],
+                OwnerWaitMs: 360000, AwaitingAnswerSince: start.AddMinutes(7), AnswerDeadline: start.AddMinutes(37)));
+            WriteProgress(idle, new RunProgress(idle, RunPhase.Acting, start, [new RunPhaseMark(RunPhase.Acting, start)]));
+
+            // Act
+            var waitingResponse = await _client.GetAsync(new Uri($"/api/runs/{waiting}/progress", UriKind.Relative));
+            using var waitingBody = JsonDocument.Parse(await waitingResponse.Content.ReadAsStringAsync());
+            var idleResponse = await _client.GetAsync(new Uri($"/api/runs/{idle}/progress", UriKind.Relative));
+            using var idleBody = JsonDocument.Parse(await idleResponse.Content.ReadAsStringAsync());
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, waitingResponse.StatusCode);
+            var root = waitingBody.RootElement;
+            Assert.AreEqual(360000, root.GetProperty("ownerWaitMs").GetInt64());
+            Assert.AreEqual(start.AddMinutes(7), root.GetProperty("awaitingAnswerSince").GetDateTimeOffset());
+            Assert.AreEqual(start.AddMinutes(37), root.GetProperty("answerDeadline").GetDateTimeOffset());
+            Assert.AreEqual(HttpStatusCode.OK, idleResponse.StatusCode);
+            var idleRoot = idleBody.RootElement;
+            Assert.IsFalse(idleRoot.TryGetProperty("ownerWaitMs", out _), "absent wait fields are omitted, not null.");
+            Assert.IsFalse(idleRoot.TryGetProperty("awaitingAnswerSince", out _));
+            Assert.IsFalse(idleRoot.TryGetProperty("answerDeadline", out _));
+        }
+
+        [TestMethod]
         public async Task RunHelperGetProgress_RoundTripsAndReturnsNullWhenAbsent()
         {
             // Arrange
