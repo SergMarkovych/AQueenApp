@@ -118,6 +118,21 @@ across spaces and tokens leak into other positional parameters.
   needs a goal that describes the bug shape without revealing the
   hidden reference-test inputs). Each row in `results.jsonl` carries
   `goalSource: 'fixture' | 'default'` to make the dispatch auditable.
+- **Risk tiers (AB#715, ADR-0023 Phase 0).** Every fixture manifest carries
+  `riskTier: low | medium | high` (A/B low, C/D high, M01 and the misc
+  fixtures medium; the ambiguous-goal fixture carries it in
+  `aqueen-fixture.json`). `Validate-Fixtures.ps1` rejects a missing or
+  invalid tier. Each row records `riskTier`, `lane` (`Full` for every
+  Governed run until a later phase reports one; null for APrime),
+  `effectiveRiskClass` (null until the runtime reports it) and `costUsd`
+  (run-wide total from `GET /api/runs/{id}/agents`; null when unavailable).
+  `metrics.ps1` adds a per-tier table (pass@1, pass^k, false-completion with
+  the 3/n bound when zero, median cost and latency) and the paired capability
+  tax against the A-prime config (`-TaxBaselineConfig`, defaulting to the
+  single all-APrime config): pass@1 tax with a fixture-bootstrap 95% CI,
+  McNemar over per-run pairs, non-inferiority at `-NonInferiorityMarginPp`
+  (5; issued only with >= 10 paired fixtures, else `INCONCLUSIVE (n<10)`),
+  and the cost ratio. Tests: `tier-metrics.Tests.ps1`.
 
 ## Unattended real-chore run (ADR-0012 gate)
 
