@@ -11,12 +11,20 @@ namespace AQueen.Types;
 // StartedAt therefore trails the true start of planning by the few milliseconds
 // Plan + Validate take.
 //
+// AB#837: OwnerWaitMs is the time this drive spent on owner waits that have ended
+// (not charged to the time limit). While the run is parked on a question,
+// AwaitingAnswerSince is when that wait began and AnswerDeadline is when it times out.
+// All three are null (omitted) when not applicable.
+//
 // Stored at runs/<runId>/progress.json, replaced whole on each stage entry.
 public sealed record RunProgress(
     string RunId,
     RunPhase Phase,
     DateTimeOffset PhaseStartedAt,
-    IReadOnlyList<RunPhaseMark> History);
+    IReadOnlyList<RunPhaseMark> History,
+    long? OwnerWaitMs = null,
+    DateTimeOffset? AwaitingAnswerSince = null,
+    DateTimeOffset? AnswerDeadline = null);
 
 public sealed record RunPhaseMark(
     RunPhase Phase,
