@@ -356,11 +356,13 @@ const STATUS = {
   failed: { label: 'Failed', icon: 'alert', cls: 'fail' },
   stopped: { label: 'Stopped', icon: 'stop', cls: 'stop' },
   queued: { label: 'Queued', icon: 'clock', cls: 'stop' },
+  resuming: { label: 'Waiting to resume', icon: 'clock', cls: 'stop' },
 };
 
 function statusKey(run) {
   if (awaitingInput(run)) return 'waiting';
   if (run && run.status === 'pending') return 'queued';
+  if (awaitingResume(run)) return 'resuming';
   if (judgesRejected(run)) return 'rejected';
   return own(STATUS, run && run.status) ? run.status : 'stopped';
 }
@@ -1506,7 +1508,8 @@ const ALL_FILTERS = [
 
 function filterKey(run) {
   const key = statusKey(run);
-  return key === 'waiting' ? 'running' : key;
+  if (key === 'waiting') return 'running';
+  return key === 'resuming' ? 'queued' : key;
 }
 
 function allRuns() {
@@ -1986,6 +1989,9 @@ function nowLine(state, stage, stopping, steps, waitMs) {
       parts.push(h('span', {}, info ? info.detail : 'starting'));
     }
     return parts;
+  }
+  if (awaitingResume(run)) {
+    return h('span', { class: 'outcome-note' }, 'Waiting to resume - a restart interrupted it; it runs again when a runner picks it up.');
   }
   const at = when(run.completedAt);
   const reason = stopReasonText(run);
@@ -3037,6 +3043,12 @@ async function onCancelConfirmed() {
     if (!data || ACTIVE.has(data.status)) {
       app.cancelRequested.set(id, Date.now());
       saveSession();
+      // A waiting task that resumed at that moment: show it live, so the header says Stopping.
+      if (data && detail && detail.runId === id && awaitingResume(detail.run)) {
+        detail.run.status = data.status;
+        detail.run.error = null;
+        detail.run.completedAt = null;
+      }
     } else if (detail && detail.runId === id && detail.run) {
       // Already final: show it now; the refresh below brings the server's completedAt.
       detail.run.status = data.status;

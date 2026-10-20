@@ -105,6 +105,9 @@ public sealed class RunStore
         await File.AppendAllTextAsync(path, line, Utf8NoBom, ct).ConfigureAwait(false);
     }
 
+    // AB#828: true when ReadLedgerAsync verifies signed entries (a chain signer is set).
+    public bool HasLedgerSigner => _chainSigner is not null;
+
     // AB#754: read the full ledger for a run and VERIFY its HMAC hash-chain. A recompute
     // mismatch or a broken PrevHash link throws LedgerChainVerificationException (tamper).
     // Legacy null-chain entries are read as unchained (skipped from verification, not

@@ -25,6 +25,10 @@ namespace AQueen.App.Data.Runs
         // check or could not be read, so neither a resume nor its outcome.json is trusted.
         public const string LedgerFailedReason = "Ledger failed verification (not resumable)";
 
+        // AB#828: a governed run with a Success outcome.json but an empty ledger. A real
+        // run can end with no ledger entries, but never successfully, so it is not trusted.
+        public const string OutcomeUnbackedReason = "Outcome not backed by ledger (not resumable)";
+
         // A run is live while it may still be driven: Pending, Running, or Stopped by a
         // host shutdown (RunResumptionService re-queues those). Every other status is final.
         public static bool IsLive(RunStatus status, string error)

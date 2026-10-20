@@ -3,6 +3,7 @@ using System.Text.Json;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
+using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
@@ -145,12 +146,17 @@ namespace AQueen.App.BackgroundTasks
                     "Ledger chain verification failed for run {RunId}; refusing to resume a tampered run.", runId);
                 return false;
             }
-            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (IsLedgerUnverifiable(ex))
             {
-                logger.LogError(ex, "Ledger of run {RunId} could not be read; refusing to trust it.", runId);
+                logger.LogError(ex, "Ledger of run {RunId} could not be read or verified; refusing to trust it.", runId);
                 return false;
             }
         }
+
+        // Unreadable (corrupt line, IO) or unverifiable: HmacLedgerChainSigner throws
+        // InvalidOperationException when its key is not configured.
+        private static bool IsLedgerUnverifiable(Exception ex)
+            => ex is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException;
 
         private static void AddIfRunning(List<(RunRecord Record, string Reason)> notResumed, RunRecord record, string reason)
         {
@@ -189,8 +195,22 @@ namespace AQueen.App.BackgroundTasks
                 }
                 catch (Exception ex)
                 {
-                    logger.LogError(ex, "Closing not-resumed run {RunId} failed; it stays Running.", record.RunId);
+                    logger.LogError(ex, "Closing not-resumed run {RunId} failed; failing it with its reason.", record.RunId);
+                    FailBestEffort(record.RunId, reason);
                 }
+            }
+        }
+
+        // Last resort after a close threw: the row must not stay Running undriven.
+        private void FailBestEffort(string runId, string reason)
+        {
+            try
+            {
+                runIndex.Fail(runId, reason, RunStatus.Running);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Run {RunId} could not be failed; it stays Running.", runId);
             }
         }
 
@@ -206,9 +226,9 @@ namespace AQueen.App.BackgroundTasks
                     logger.LogWarning(
                         "Run {RunId} has an outcome.json that is unreadable, oversized or not its own; not trusted.", runId);
                 }
-                else if (!await OutcomeIsBackedAsync(record, runUlid, ct).ConfigureAwait(false))
+                else if (await OutcomeDistrustReasonAsync(record, runUlid, outcome, ct).ConfigureAwait(false) is { } distrust)
                 {
-                    reason = RunInterruption.LedgerFailedReason;
+                    reason = distrust;
                 }
                 else
                 {
@@ -238,37 +258,48 @@ namespace AQueen.App.BackgroundTasks
                 "Run {RunId} was Running with nothing to resume it; marked Failed ({Reason}).", runId, reason);
         }
 
-        // outcome.json is not signed (AB#832), so for a governed run — whose steps are
-        // always recorded in the HMAC-chained ledger — it is trusted only when that ledger
-        // has entries and verifies. A-prime keeps no ledger, so there is nothing to check.
-        private async Task<bool> OutcomeIsBackedAsync(RunRecord record, Ulid runUlid, CancellationToken ct)
+        // outcome.json is not signed (AB#832), so a governed run's outcome — its steps are
+        // recorded in the HMAC-chained ledger — is trusted only when that ledger verifies
+        // end to end: with a signer configured every entry must be signed (the resume
+        // path's tolerance of unsigned legacy entries does not apply here). An empty ledger
+        // can back a run that ended without a step, but never a Success. A-prime keeps no
+        // ledger, so there is nothing to check. Null when the outcome may be trusted.
+        private async Task<string> OutcomeDistrustReasonAsync(RunRecord record, Ulid runUlid, Outcome outcome, CancellationToken ct)
         {
             if (record.Mode != RunMode.Governed)
             {
-                return true;
+                return null;
             }
 
+            IReadOnlyList<ExecutionLedgerEntry> entries;
             try
             {
-                var entries = await runStore.ReadLedgerAsync(runUlid, ct).ConfigureAwait(false);
-                if (entries.Count > 0)
-                {
-                    return true;
-                }
-
-                logger.LogError("Run {RunId} has an outcome but no ledger entries; the outcome is not trusted.", record.RunId);
-                return false;
+                entries = await runStore.ReadLedgerAsync(runUlid, ct).ConfigureAwait(false);
             }
             catch (LedgerChainVerificationException ex)
             {
                 logger.LogError(ex, "Ledger chain verification failed for run {RunId}; its outcome is not trusted.", record.RunId);
-                return false;
+                return RunInterruption.LedgerFailedReason;
             }
-            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (IsLedgerUnverifiable(ex))
             {
-                logger.LogError(ex, "Ledger of run {RunId} could not be read; its outcome is not trusted.", record.RunId);
-                return false;
+                logger.LogError(ex, "Ledger of run {RunId} could not be read or verified; its outcome is not trusted.", record.RunId);
+                return RunInterruption.LedgerFailedReason;
             }
+
+            if (runStore.HasLedgerSigner && entries.Any(e => e.EntryHmac is null))
+            {
+                logger.LogError("Ledger of run {RunId} has unsigned entries; its outcome is not trusted.", record.RunId);
+                return RunInterruption.LedgerFailedReason;
+            }
+
+            if (entries.Count == 0 && outcome.Result == OutcomeResult.Success)
+            {
+                logger.LogError("Run {RunId} has a Success outcome but no ledger entries; the outcome is not trusted.", record.RunId);
+                return RunInterruption.OutcomeUnbackedReason;
+            }
+
+            return null;
         }
 
         // AB#729: re-bind a resumed run to its project channel by reverse-mapping its

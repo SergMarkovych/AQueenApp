@@ -171,6 +171,72 @@ namespace AQueen.Tests.EnginePersistence
         }
 
         [TestMethod]
+        public async Task Close_UnsignedLedgerBehindASuccessOutcome_IsNotTrusted()
+        {
+            // Arrange — every entry's chain fields stripped (they read as "legacy"), plus a
+            // planted Success outcome.
+            var runId = await SeedResumableRun(tamper: false).ConfigureAwait(false);
+            var runStore = new RunStore(_runsRoot, Signer());
+            var path = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "ledger.jsonl");
+            var lines = await File.ReadAllLinesAsync(path).ConfigureAwait(false);
+            var stripped = lines.Select(line => JsonSerializer.Serialize(
+                JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueenJson.Options)! with { EntryHmac = null, PrevHash = null },
+                AQueenJson.Options));
+            await File.WriteAllLinesAsync(path, stripped).ConfigureAwait(false);
+            await runStore.WriteOutcomeAsync(
+                AQueen.Tests.TestBase.LedgerEntries.Outcome(Ulid.Parse(runId), OutcomeResult.Success), CancellationToken.None)
+                .ConfigureAwait(false);
+            var index = new StubIndex();
+            index.Add(runId);
+
+            // Act
+            await Resumption(index, runStore).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task Close_LedgerKeyMissingAtRestart_ClosesTheRunAsLedgerFailed(bool withOutcome)
+        {
+            // Arrange — written with the key; the restarted host has none configured.
+            var runId = await SeedResumableRun(tamper: false).ConfigureAwait(false);
+            var keyless = new RunStore(_runsRoot, Signer(key: string.Empty));
+            if (withOutcome)
+            {
+                await keyless.WriteOutcomeAsync(
+                    AQueen.Tests.TestBase.LedgerEntries.Outcome(Ulid.Parse(runId), OutcomeResult.Success), CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+
+            var index = new StubIndex();
+            index.Add(runId);
+            var queue = new RunQueue();
+
+            // Act
+            await Resumption(index, keyless, queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert — nothing stays Running undriven.
+            Assert.AreEqual(0, enqueued.Count);
+            Assert.AreEqual(RunStatus.Failed, index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, index.Get(runId).Error);
+        }
+
+        private static RunResumptionService Resumption(StubIndex index, RunStore runStore, RunQueue queue = null)
+            => new(
+                index,
+                runStore,
+                queue ?? new RunQueue(),
+                new RunChannelMap(),
+                AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
+                Options.Create(new InboxConsumerOptions()),
+                NullLogger<RunResumptionService>.Instance);
+
+        [TestMethod]
         [DataRow(true, RunStatus.Failed)]
         [DataRow(false, RunStatus.Succeeded)]
         public async Task Close_RunningRunWithOutcome_TrustsTheOutcomeOnlyWhenItsLedgerVerifies(bool tamper, RunStatus expected)

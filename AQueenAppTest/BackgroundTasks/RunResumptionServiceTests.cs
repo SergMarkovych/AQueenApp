@@ -171,10 +171,10 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
-        public async Task Scan_GovernedRunWithOutcomeButNoLedger_IsNotCompleted_AndFailsWithTheLedgerReason()
+        public async Task Scan_GovernedRunWithSuccessOutcomeButNoLedger_IsNotCompleted_AndFailsAsUnbacked()
         {
-            // Arrange — a governed run records every step in its ledger; an outcome.json
-            // with no ledger behind it is not trusted (it may have been planted).
+            // Arrange — a governed run cannot succeed without a step in its ledger; a
+            // Success outcome.json with no ledger behind it is not trusted (it may be planted).
             var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
             await _store.WriteOutcomeAsync(OutcomeFor(runId, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
 
@@ -183,8 +183,26 @@ namespace AQueen.Tests.BackgroundTasks
 
             // Assert
             Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
-            Assert.AreEqual(RunInterruption.LedgerFailedReason, _index.Get(runId).Error);
+            Assert.AreEqual(RunInterruption.OutcomeUnbackedReason, _index.Get(runId).Error);
             Assert.IsNull(_index.Get(runId).Outcome);
+        }
+
+        [TestMethod]
+        [DataRow(OutcomeResult.Failure, RunStatus.Failed)]
+        [DataRow(OutcomeResult.Stopped, RunStatus.Stopped)]
+        public async Task Scan_GovernedRunEndingWithoutAStep_IsCompletedFromItsNonSuccessOutcome(OutcomeResult result, RunStatus expected)
+        {
+            // Arrange — e.g. stopped by a budget cap or failed verification before any step:
+            // an empty ledger is genuine for such a run, and its outcome claims no success.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, result), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(expected, _index.Get(runId).Status);
+            Assert.AreEqual(result, _index.Get(runId).Outcome.Result);
         }
 
         [TestMethod]
