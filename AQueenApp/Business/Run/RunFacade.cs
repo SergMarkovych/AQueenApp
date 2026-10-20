@@ -63,7 +63,7 @@ namespace AQueen.App.Business.Run
                 }
 
                 if (!string.IsNullOrWhiteSpace(request.WorkingDir)
-                    && !ProjectWorkingDir.AreSame(ProjectWorkingDir.Normalize(request.WorkingDir), project.NormalizedWorkingDir))
+                    && !ProjectWorkingDir.AreSame(workingDirPolicy.ResolveRealPath(request.WorkingDir), project.NormalizedWorkingDir))
                 {
                     return Result<RunAcceptedMessage>.Fail(
                         ProjectErrorCodes.Invalid, $"workingDir conflicts with the project: {request.WorkingDir} is not {project.WorkingDir}");
@@ -125,13 +125,13 @@ namespace AQueen.App.Business.Run
                 return Task.FromResult(Result<RunMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
             }
 
-            var attribution = new RunProjectAttribution(projectStore.GetAll());
+            var attribution = new RunProjectAttribution(projectStore.GetAll(), workingDirPolicy);
             return Task.FromResult(Result<RunMessage>.Ok(ToMessage(record, attribution)));
         }
 
         public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false)
         {
-            var attribution = new RunProjectAttribution(projectStore.GetAll());
+            var attribution = new RunProjectAttribution(projectStore.GetAll(), workingDirPolicy);
             var messages = new List<RunMessage>();
             foreach (var record in runIndex.GetAll())
             {

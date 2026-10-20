@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
@@ -124,11 +126,19 @@ namespace AQueen.App.Business.Project
                 return Result<ProjectDraft>.Fail(ProjectErrorCodes.Invalid, "name and workingDir are required.");
             }
 
-            var name = request.Name?.Trim();
+            var name = NormalizeName(request.Name);
             if (string.IsNullOrEmpty(name) || name.Length > MaxNameLength)
             {
                 return Result<ProjectDraft>.Fail(
                     ProjectErrorCodes.Invalid, $"name is required and must be at most {MaxNameLength} characters.");
+            }
+
+            // Control and format (bidi override, zero-width) characters would let two
+            // names look identical, or a name rewrite the text around it.
+            if (name.EnumerateRunes().Any(r => Rune.GetUnicodeCategory(r) is UnicodeCategory.Control or UnicodeCategory.Format))
+            {
+                return Result<ProjectDraft>.Fail(
+                    ProjectErrorCodes.Invalid, "name must not contain control or invisible formatting characters.");
             }
 
             var channelId = string.IsNullOrWhiteSpace(request.ChannelId) ? null : request.ChannelId.Trim();
@@ -156,6 +166,14 @@ namespace AQueen.App.Business.Project
                     ProjectErrorCodes.Invalid, $"workingDir must be at most {MaxWorkingDirLength} characters.");
             }
 
+            // A relative dir would mean whatever the host's current directory is at the
+            // time — different after a restart from elsewhere.
+            if (!Path.IsPathFullyQualified(workingDir))
+            {
+                return Result<ProjectDraft>.Fail(
+                    ProjectErrorCodes.Invalid, $"workingDir must be an absolute path: {workingDir}");
+            }
+
             var verdict = workingDirPolicy.Evaluate(workingDir);
             if (verdict == WorkingDirVerdict.OutsideRoots)
             {
@@ -164,14 +182,38 @@ namespace AQueen.App.Business.Project
                     RunErrorCodes.WorkingDirNotAllowed, workingDirPolicy.OutsideRootsMessage(workingDir));
             }
 
-            var normalized = ProjectWorkingDir.Normalize(workingDir);
-            if (verdict == WorkingDirVerdict.NotFound || normalized is null)
+            // The key is the real path the policy judged, so a junction / symlink and its
+            // target are one directory; an unresolvable path is refused, not keyed lexically.
+            var key = workingDirPolicy.ResolveRealPath(workingDir);
+            if (verdict == WorkingDirVerdict.NotFound || key is null)
             {
                 return Result<ProjectDraft>.Fail(RunErrorCodes.WorkingDirNotFound, $"workingDir does not exist: {workingDir}");
             }
 
+            var absoluteDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
             return Result<ProjectDraft>.Ok(
-                new ProjectDraft(name, workingDir, normalized, channelId, request.DefaultRunMode ?? RunMode.Governed));
+                new ProjectDraft(name, absoluteDir, key, channelId, request.DefaultRunMode ?? RunMode.Governed));
+        }
+
+        // Trimmed and NFC-normalized, so composed and decomposed spellings of a name are
+        // one name for the uniqueness check. Null for text that is not valid Unicode
+        // (a lone surrogate), which then fails as a missing name.
+        private static string NormalizeName(string name)
+        {
+            var trimmed = name?.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                return trimmed;
+            }
+
+            try
+            {
+                return trimmed.Normalize(NormalizationForm.FormC);
+            }
+            catch (ArgumentException)
+            {
+                return null;
+            }
         }
 
         private static Result<ProjectMessage> WriteFailure(ProjectWriteStatus status, string projectId, ProjectDraft draft) => status switch
@@ -190,7 +232,7 @@ namespace AQueen.App.Business.Project
         // every run attributed to a project.
         private Dictionary<string, ProjectTaskStats> TaskStats(IReadOnlyList<ProjectRecord> projects)
         {
-            var attribution = new RunProjectAttribution(projects);
+            var attribution = new RunProjectAttribution(projects, workingDirPolicy);
             var stats = new Dictionary<string, ProjectTaskStats>(StringComparer.Ordinal);
             foreach (var run in runIndex.GetAll())
             {

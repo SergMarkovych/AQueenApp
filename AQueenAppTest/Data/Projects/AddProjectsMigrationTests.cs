@@ -1,6 +1,7 @@
 using AQueen.App.Data;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
+using AQueen.Tests.Business.Run;
 using AQueen.Messages;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -73,9 +74,56 @@ namespace AQueen.Tests.Data.Projects
             Assert.IsNull(run.ProjectId);
 
             var store = new EfProjectStore(factory, TimeProvider.System);
-            var created = store.Create(new ProjectDraft("Alpha", "wd", ProjectWorkingDir.Normalize("wd"), null, default));
+            var created = store.Create(new ProjectDraft("Alpha", Path.GetTempPath(), StubWorkingDirPolicy.Unconfigured.ResolveRealPath(Path.GetTempPath()), null, default));
             Assert.AreEqual(ProjectWriteStatus.Saved, created.Status);
             Assert.AreEqual(1, store.GetAll().Count);
+        }
+
+        [TestMethod]
+        public void MigrateDown_ToAddRunChannelId_KeepsRunsThroughTheRunTableRebuild()
+        {
+            // Arrange — the AB#821 schema with a run started for a project. SQLite cannot
+            // drop a column in place, so Down rebuilds the Run table.
+            var factory = new FileContextFactory(_options);
+            using (var context = factory.CreateDbContext())
+            {
+                context.Database.Migrate();
+            }
+
+            var runId = new EfRunIndex(factory, TimeProvider.System)
+                .Register("project goal", "wd", channelId: "chan", projectId: LegacyRunId).RunId;
+
+            // Act
+            using (var context = factory.CreateDbContext())
+            {
+                context.GetService<IMigrator>().Migrate(PreviousMigration);
+            }
+
+            // Assert
+            using (var context = factory.CreateDbContext())
+            {
+                Assert.AreEqual(
+                    "project goal",
+                    context.Database.SqlQuery<string>($"SELECT Goal AS Value FROM Run WHERE RunId = {runId}").Single());
+                Assert.AreEqual(
+                    "chan",
+                    context.Database.SqlQuery<string>($"SELECT ChannelId AS Value FROM Run WHERE RunId = {runId}").Single());
+                Assert.AreEqual(
+                    0,
+                    context.Database.SqlQuery<int>($"SELECT COUNT(*) AS Value FROM pragma_table_info('Run') WHERE name = 'ProjectId'").Single(),
+                    "Down must drop Run.ProjectId");
+                Assert.AreEqual(
+                    0,
+                    context.Database.SqlQuery<int>($"SELECT COUNT(*) AS Value FROM sqlite_master WHERE type = 'table' AND name = 'Project'").Single(),
+                    "Down must drop the Project table");
+            }
+
+            using (var context = factory.CreateDbContext())
+            {
+                context.Database.Migrate();
+            }
+
+            Assert.IsNull(new EfRunIndex(factory, TimeProvider.System).Get(runId).ProjectId, "Up again: the run is back with no project");
         }
 
         private sealed class FileContextFactory(DbContextOptions<AQueenContext> options) : IDbContextFactory<AQueenContext>

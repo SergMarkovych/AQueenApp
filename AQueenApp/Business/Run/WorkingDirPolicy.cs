@@ -21,6 +21,10 @@ namespace AQueen.App.Business.Run
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
 
+        private static readonly string[] UncDevicePrefixes = [@"\\?\UNC\", @"\\.\UNC\"];
+
+        private static readonly string[] DevicePrefixes = [@"\\?\", @"\\.\"];
+
         private readonly string[] _roots = [.. (options.Value.AllowedWorkingRoots ?? []).Select(Normalize)];
 
         public bool IsEnforced => _roots.Length > 0;
@@ -59,7 +63,7 @@ namespace AQueen.App.Business.Run
                 return WorkingDirVerdict.OutsideRoots;
             }
 
-            var realPath = ResolveRealPath(fullPath);
+            var realPath = ResolveLinks(fullPath);
             if (realPath is null)
             {
                 return WorkingDirVerdict.OutsideRoots;
@@ -67,7 +71,7 @@ namespace AQueen.App.Business.Run
 
             foreach (var root in _roots)
             {
-                var realRoot = ResolveRealPath(root);
+                var realRoot = ResolveLinks(root);
                 if (realRoot is not null && IsSameOrUnder(realPath, realRoot))
                 {
                     return Directory.Exists(realPath) ? WorkingDirVerdict.Allowed : WorkingDirVerdict.NotFound;
@@ -75,6 +79,54 @@ namespace AQueen.App.Business.Run
             }
 
             return WorkingDirVerdict.OutsideRoots;
+        }
+
+        public string ResolveRealPath(string workingDir)
+        {
+            if (string.IsNullOrWhiteSpace(workingDir))
+            {
+                return null;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = Normalize(StripDevicePrefix(workingDir));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return null;
+            }
+
+            return ResolveLinks(fullPath);
+        }
+
+        // \\?\C:\x and \\.\C:\x name C:\x, and \\?\UNC\host\share names \\host\share.
+        // Any other device path is left as is.
+        private static string StripDevicePrefix(string path)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return path;
+            }
+
+            foreach (var prefix in UncDevicePrefixes)
+            {
+                if (path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return @"\\" + path[prefix.Length..];
+                }
+            }
+
+            foreach (var prefix in DevicePrefixes)
+            {
+                if (path.StartsWith(prefix, StringComparison.Ordinal) && Path.IsPathFullyQualified(path[prefix.Length..]))
+                {
+                    return path[prefix.Length..];
+                }
+            }
+
+            return path;
         }
 
         private static string Normalize(string path)
@@ -93,7 +145,7 @@ namespace AQueen.App.Business.Run
             return path.StartsWith(rootWithSeparator, PathComparison);
         }
 
-        private static string ResolveRealPath(string fullPath)
+        private static string ResolveLinks(string fullPath)
         {
             try
             {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using AQueen.App.Business.Project;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Projects;
@@ -20,6 +21,7 @@ namespace AQueen.Tests.Business.Project
     {
         private string _dirA;
         private string _dirB;
+        private readonly List<string> _links = [];
         private InMemoryProjectStore _store;
         private InMemoryRunIndex _index;
         private ProjectFacade _facade;
@@ -37,6 +39,12 @@ namespace AQueen.Tests.Business.Project
         [TestCleanup]
         public void Cleanup()
         {
+            // Remove links first: a recursive delete of a tree holding a junction throws.
+            foreach (var link in _links)
+            {
+                try { Directory.Delete(link); } catch (IOException) { }
+            }
+
             try { Directory.Delete(_dirA, recursive: true); } catch (IOException) { }
             try { Directory.Delete(_dirB, recursive: true); } catch (IOException) { }
         }
@@ -414,6 +422,193 @@ namespace AQueen.Tests.Business.Project
             // Assert
             Assert.IsFalse(result.IsSuccess);
             Assert.AreEqual(ProjectErrorCodes.NotFound, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task CreateProjectAsync_JunctionToAnotherProjectsDir_FailsConflict()
+        {
+            // Arrange — a link and its target are one directory, as the allowed-roots
+            // check already treats them.
+            await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var link = Path.Combine(_dirB, "link-to-a");
+            CreateDirectoryLinkOrInconclusive(link, _dirA);
+
+            // Act
+            var result = await _facade.CreateProjectAsync(Request("Bravo", link)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess, "a project at a junction to another project's dir must be refused");
+            Assert.AreEqual(ProjectErrorCodes.Conflict, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task GetProjectAsync_RunStartedThroughAJunction_CountsForTheTargetsProject()
+        {
+            // Arrange — a project-less run whose working dir is a link to the project's dir.
+            var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var link = Path.Combine(_dirB, "link-to-a");
+            CreateDirectoryLinkOrInconclusive(link, _dirA);
+            _index.Register("g", link);
+
+            // Act
+            var result = await _facade.GetProjectAsync(alpha.ProjectId).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, result.Value.ActiveTaskCount);
+        }
+
+        [TestMethod]
+        public async Task CreateProjectAsync_DevicePrefixedSpellingOfAnotherProjectsDir_FailsConflict()
+        {
+            // Arrange
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive(@"\\?\ device paths exist only on Windows.");
+            }
+
+            await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.CreateProjectAsync(Request("Bravo", @"\\?\" + _dirA)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(ProjectErrorCodes.Conflict, result.Error.Code);
+        }
+
+        [TestMethod]
+        [DataRow(".")]
+        [DataRow("relative")]
+        [DataRow("sub/dir")]
+        public async Task CreateProjectAsync_RelativeWorkingDir_FailsInvalid(string workingDir)
+        {
+            // Arrange — a relative dir names a different directory after a restart from
+            // another current directory. It exists here, so only its shape is refused.
+            var existing = Path.Combine(Environment.CurrentDirectory, workingDir);
+            var topLevel = Path.Combine(Environment.CurrentDirectory, workingDir.Split('/')[0]);
+            var created = !Directory.Exists(topLevel);
+            Directory.CreateDirectory(existing);
+
+            try
+            {
+                // Act
+                var result = await _facade.CreateProjectAsync(Request("Alpha", workingDir)).ConfigureAwait(false);
+
+                // Assert
+                Assert.IsFalse(result.IsSuccess, "a relative workingDir must be refused");
+                Assert.AreEqual(ProjectErrorCodes.Invalid, result.Error.Code);
+                Assert.AreEqual(0, _store.GetAll().Count);
+            }
+            finally
+            {
+                if (created)
+                {
+                    try { Directory.Delete(topLevel, recursive: true); } catch (IOException) { }
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task CreateProjectAsync_AbsoluteDirSpelledLoosely_StoresTheNormalizedAbsolutePath()
+        {
+            // Arrange
+            var loose = Path.Combine(_dirA, "sub", "..") + Path.DirectorySeparatorChar;
+
+            // Act
+            var result = await _facade.CreateProjectAsync(Request("Alpha", loose)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual(_dirA, result.Value.WorkingDir);
+            Assert.AreEqual(_dirA, _store.Get(result.Value.ProjectId).WorkingDir);
+        }
+
+        [TestMethod]
+        [DataRow("bell\u0007name")]
+        [DataRow("right\u202Eto-left")]
+        [DataRow("zero\u200Bwidth")]
+        public async Task CreateProjectAsync_NameWithControlOrFormatChars_FailsInvalid(string name)
+        {
+            // Act
+            var result = await _facade.CreateProjectAsync(Request(name, _dirA)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(ProjectErrorCodes.Invalid, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task CreateProjectAsync_NameWithALoneSurrogate_FailsInvalid()
+        {
+            // Arrange — built in code: a lone surrogate cannot survive a [DataRow] (attribute
+            // strings are stored as UTF-8 and come back as U+FFFD).
+            var name = "lone" + (char)0xD800 + "surrogate";
+
+            // Act
+            var result = await _facade.CreateProjectAsync(Request(name, _dirA)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(ProjectErrorCodes.Invalid, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task CreateProjectAsync_DecomposedSpellingOfAnExistingName_FailsConflict()
+        {
+            // Arrange — "Café" with a precomposed é, then with e + combining acute.
+            await CreateAsync("Caf\u00E9", _dirA).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.CreateProjectAsync(Request("Cafe\u0301", _dirB)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(ProjectErrorCodes.Conflict, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task CreateProjectAsync_DecomposedName_IsStoredNfc()
+        {
+            // Act
+            var result = await _facade.CreateProjectAsync(Request("Cafe\u0301", _dirA)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual("Caf\u00E9", result.Value.Name);
+        }
+
+        // Symbolic links need Developer Mode/admin on Windows; a directory junction does
+        // not, so fall back to `mklink /J` (as WorkingDirPolicyTests does). Inconclusive
+        // (never a silent pass) when neither can be created here.
+        private void CreateDirectoryLinkOrInconclusive(string link, string target)
+        {
+            _links.Add(link);
+            try
+            {
+                Directory.CreateSymbolicLink(link, target);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    Assert.Inconclusive($"symlink could not be created here: {ex.GetType().Name}");
+                }
+
+                var psi = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                using var process = Process.Start(psi);
+                process.WaitForExit();
+            }
+
+            if (new DirectoryInfo(link).LinkTarget is null)
+            {
+                Assert.Inconclusive("neither a symlink nor a junction could be created here.");
+            }
         }
 
         private ProjectFacade FacadeWith(IWorkingDirPolicy policy)

@@ -261,6 +261,21 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        [DataRow("")]
+        [DataRow("   ")]
+        public async Task PostRun_ForProjectWithAnEmptyWorkingDir_TreatsItAsAbsentAndReturns202(string workingDir)
+        {
+            // Arrange
+            var projectId = await CreateProjectAsync(UniqueName(), NewProjectDir());
+
+            // Act
+            using var response = await PostJsonAsync("/api/runs", new { goal = "g", projectId, workingDir });
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode, await response.Content.ReadAsStringAsync());
+        }
+
+        [TestMethod]
         public async Task PostRun_ForUnknownProject_Returns400Prj404()
         {
             // Act

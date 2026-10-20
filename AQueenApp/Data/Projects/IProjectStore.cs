@@ -23,8 +23,8 @@ namespace AQueen.App.Data.Projects
         public bool Archived { get; init; }
     }
 
-    // The validated fields of a create / update. NormalizedWorkingDir is
-    // ProjectWorkingDir.Normalize(WorkingDir), computed once by the caller.
+    // The validated fields of a create / update. WorkingDir is absolute; NormalizedWorkingDir is
+    // IWorkingDirPolicy.ResolveRealPath(WorkingDir), computed once by the caller.
     public sealed record ProjectDraft(
         string Name,
         string WorkingDir,

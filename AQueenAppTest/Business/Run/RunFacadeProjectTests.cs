@@ -351,7 +351,7 @@ namespace AQueen.Tests.Business.Run
 
         private ProjectRecord AddProject(string name, string workingDir, string channelId = null, RunMode mode = RunMode.Governed)
         {
-            var write = _store.Create(new ProjectDraft(name, workingDir, ProjectWorkingDir.Normalize(workingDir), channelId, mode));
+            var write = _store.Create(new ProjectDraft(name, workingDir, StubWorkingDirPolicy.Unconfigured.ResolveRealPath(workingDir), channelId, mode));
             Assert.AreEqual(ProjectWriteStatus.Saved, write.Status);
             return write.Project;
         }

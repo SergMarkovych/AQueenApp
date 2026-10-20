@@ -11,10 +11,11 @@ namespace AQueen.App.Data.Projects
 
         public string Name { get; set; }
 
-        // The directory as the owner entered it; runs started for the project use it.
+        // The directory as an absolute path (full path, trailing separator trimmed);
+        // runs started for the project use it.
         public string WorkingDir { get; set; }
 
-        // ProjectWorkingDir.Normalize(WorkingDir): the uniqueness and run-attribution key.
+        // IWorkingDirPolicy.ResolveRealPath(WorkingDir): the uniqueness and run-attribution key.
         public string NormalizedWorkingDir { get; set; }
 
         public string ChannelId { get; set; }

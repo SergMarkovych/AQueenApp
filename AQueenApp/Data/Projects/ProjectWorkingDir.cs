@@ -1,10 +1,11 @@
 namespace AQueen.App.Data.Projects
 {
-    // AB#821: the one definition of "same directory" for projects — uniqueness among
-    // projects, a run request's WorkingDir against its project's, and attributing a
-    // project-less run to the project whose directory it ran in. Full path, trailing
-    // separator trimmed, compared case-insensitively on Windows (as WorkingDirPolicy
-    // compares roots).
+    // AB#821: how project directory keys compare. A key is always
+    // IWorkingDirPolicy.ResolveRealPath of the directory — the same real path the
+    // allowed-roots check judges — so uniqueness among projects, a run request's
+    // WorkingDir against its project's, and attributing a project-less run all agree
+    // on "same directory". Compared case-insensitively on Windows, as WorkingDirPolicy
+    // compares roots.
     public static class ProjectWorkingDir
     {
         public static StringComparison Comparison { get; } = OperatingSystem.IsWindows()
@@ -15,25 +16,7 @@ namespace AQueen.App.Data.Projects
             ? StringComparer.OrdinalIgnoreCase
             : StringComparer.Ordinal;
 
-        // Null for a blank path or one GetFullPath rejects.
-        public static string Normalize(string workingDir)
-        {
-            if (string.IsNullOrWhiteSpace(workingDir))
-            {
-                return null;
-            }
-
-            try
-            {
-                return Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
-            }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-            {
-                return null;
-            }
-        }
-
-        public static bool AreSame(string normalizedLeft, string normalizedRight)
-            => normalizedLeft is not null && string.Equals(normalizedLeft, normalizedRight, Comparison);
+        public static bool AreSame(string leftKey, string rightKey)
+            => leftKey is not null && string.Equals(leftKey, rightKey, Comparison);
     }
 }

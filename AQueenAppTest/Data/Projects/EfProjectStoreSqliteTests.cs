@@ -1,7 +1,11 @@
+using AQueen.App.Data;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
+using AQueen.Tests.Business.Run;
 using AQueen.Tests.TestBase;
 using AQueen.Types.Enums;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Data.Projects
@@ -28,7 +32,7 @@ namespace AQueen.Tests.Data.Projects
             Assert.IsNotNull(readBack);
             Assert.AreEqual("Alpha", readBack.Name);
             Assert.AreEqual(Dir("alpha"), readBack.WorkingDir);
-            Assert.AreEqual(ProjectWorkingDir.Normalize(Dir("alpha")), readBack.NormalizedWorkingDir);
+            Assert.AreEqual(StubWorkingDirPolicy.Unconfigured.ResolveRealPath(Dir("alpha")), readBack.NormalizedWorkingDir);
             Assert.AreEqual("chan-a", readBack.ChannelId);
             Assert.AreEqual(RunMode.APrime, readBack.DefaultRunMode);
             Assert.AreEqual(Start, readBack.CreatedAt);
@@ -161,6 +165,46 @@ namespace AQueen.Tests.Data.Projects
         }
 
         [TestMethod]
+        public async Task Create_EightConcurrentSameName_SavesExactlyOne()
+        {
+            // Arrange — a file database and a connection per context, as in production,
+            // so the concurrent creates really race.
+            var dbPath = Path.Combine(Path.GetTempPath(), $"aqueen-prj-race-{Guid.NewGuid():N}.db");
+            var options = new DbContextOptionsBuilder<AQueenContext>().UseSqlite($"Data Source={dbPath}").Options;
+            try
+            {
+                using (var context = new AQueenContext(options))
+                {
+                    context.Database.EnsureCreated();
+                }
+
+                var store = new EfProjectStore(new FileContextFactory(options), TimeProvider.System);
+                using var start = new ManualResetEventSlim();
+                var creates = Enumerable.Range(0, 8)
+                    .Select(i => Task.Run(() =>
+                    {
+                        start.Wait();
+                        return store.Create(Draft("Same", Dir($"race-{i}"))).Status;
+                    }))
+                    .ToList();
+
+                // Act
+                start.Set();
+                var statuses = await Task.WhenAll(creates);
+
+                // Assert
+                Assert.AreEqual(1, statuses.Count(s => s == ProjectWriteStatus.Saved), "exactly one create may win the name");
+                Assert.AreEqual(7, statuses.Count(s => s == ProjectWriteStatus.NameTaken));
+                Assert.AreEqual(1, store.GetAll().Count);
+            }
+            finally
+            {
+                SqliteConnection.ClearAllPools();
+                try { File.Delete(dbPath); } catch (IOException) { }
+            }
+        }
+
+        [TestMethod]
         public void RunIndexRegister_WithProjectId_RoundTripsOverRealSqlite()
         {
             // Arrange
@@ -175,9 +219,14 @@ namespace AQueen.Tests.Data.Projects
             Assert.IsNull(index.Get(withoutProject.RunId).ProjectId);
         }
 
+        private sealed class FileContextFactory(DbContextOptions<AQueenContext> options) : IDbContextFactory<AQueenContext>
+        {
+            public AQueenContext CreateDbContext() => new(options);
+        }
+
         private static string Dir(string name) => Path.Combine(Path.GetTempPath(), "aqueen-store-tests", name);
 
         private static ProjectDraft Draft(string name, string workingDir, string channelId = null, RunMode mode = RunMode.Governed)
-            => new(name, workingDir, ProjectWorkingDir.Normalize(workingDir), channelId, mode);
+            => new(name, workingDir, StubWorkingDirPolicy.Unconfigured.ResolveRealPath(workingDir), channelId, mode);
     }
 }

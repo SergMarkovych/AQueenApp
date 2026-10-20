@@ -8,12 +8,14 @@ namespace AQueen.Dto
     // clears it and an omitted DefaultRunMode resets it to Governed.
     public class ProjectRequestDto
     {
-        // Required; trimmed, 1..100 characters, unique (case-insensitive) among
+        // Required; trimmed and NFC-normalized, 1..100 characters, no control or
+        // invisible formatting characters, unique (case-insensitive) among
         // non-archived projects.
         public string Name { get; set; }
 
-        // Required; must pass the run working-dir policy and be unique among
-        // non-archived projects.
+        // Required; an absolute path that passes the run working-dir policy and is
+        // unique among non-archived projects (a junction / symlink and its target are
+        // the same directory).
         public string WorkingDir { get; set; }
 
         // Optional owner Comms channel (at most 100 characters) runs default to.

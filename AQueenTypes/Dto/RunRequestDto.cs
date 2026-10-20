@@ -13,8 +13,8 @@ namespace AQueen.Dto
         public string Goal { get; set; }
 
         // Required unless ProjectId is set (the project supplies it), so presence is
-        // checked by the facade rather than [Required].
-        [StringLength(1000, MinimumLength = 1)]
+        // checked by the facade rather than [Required]; empty / whitespace is absent.
+        [StringLength(1000)]
         public string WorkingDir { get; set; }
 
         // Optional domain selector (ADR-0011). When present, the Planner seals a
