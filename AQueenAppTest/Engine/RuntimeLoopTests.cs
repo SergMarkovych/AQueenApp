@@ -290,6 +290,116 @@ namespace AQueen.Tests.Engine
                 "no provenance section in the disarmed prompt");
         }
 
+        // AB#776 / ADR-0020 Phase 0: on the production score path an infrastructure outage
+        // cannot turn a Stopped run whose every criterion passed into a Fail, however hard the
+        // judge fails it. Today this holds only as a side effect of ADR-0015
+        // (CombineScoreOnFloor reaches Fail only from a Fail floor), so it is pinned end to
+        // end through the real Queen -> Critic wiring: any later score-path escalation band
+        // would otherwise reopen AB#776 silently. Both judge shapes are covered: a zero
+        // assessment, and a model that answers with the discrete "fail" verdict instead.
+        [TestMethod]
+        [DataRow(Critic.SubmitAssessmentTool)]
+        [DataRow(Critic.SubmitVerdictTool)]
+        public async Task Queen_RunAsync_StoppedAllPass_ArmedRecallFails_JudgeSaysFail_VerdictIsConcernsNotFail(string judgeTool)
+        {
+            // Arrange
+            ModelRequest criticRequest = null;
+            var gateway = new FakeModelGateway(req =>
+            {
+                if (string.Equals(req.CallerActorId, "critic", StringComparison.Ordinal))
+                {
+                    criticRequest = req;
+                    return JudgeSaysFail(judgeTool);
+                }
+                return Respond(req);
+            });
+            var runStore = new RunStore(_runsRoot);
+            var ant = new ScriptedAnt(StoppedAllPass([]));
+            var queen = BuildQueen(gateway, runStore, new ThrowingMemoryRecall(isArmed: true), ant);
+
+            // Act
+            var outcome = await queen
+                .RunAsync(Ulid.New(), $"Make all tests in {_fixtureDir} pass without modifying test files.", _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Stopped, outcome.Result, "Precondition: the run stayed Stopped.");
+            Assert.IsTrue(outcome.SuccessCriteria.All(c => c.Status == CriterionStatus.Pass),
+                "Precondition: every criterion passed, so no mechanical Fail exists.");
+            Assert.IsNotNull(criticRequest, "Precondition: the Critic's L2 judge was called.");
+            StringAssert.Contains(criticRequest.Messages[0].Content.OfType<TextBlock>().Single().Text,
+                "ARMED but UNAVAILABLE (IOException)", "Precondition: the outage reached the Critic.");
+            Assert.AreEqual(CriticVerdict.Concerns, outcome.CriticVerdict,
+                $"AB#776: a memory outage must not escalate to Fail on the production path. Notes: {outcome.CriticNotes}");
+        }
+
+        // AB#776 / ADR-0020 Phase 0, owner decision 4: an AB#804 visibility gap (an edited
+        // file the judge was never shown) caps escalation exactly like an outage. Recall is
+        // disarmed, so the evidence floor is the only governance signal. The edit is a new
+        // secret-pattern file: its content is never shown and an Added diff shows only the
+        // path, so the real RubricEvidence + LedgerDiffSnapshotter count it as Unseen.
+        [TestMethod]
+        [DataRow(Critic.SubmitAssessmentTool)]
+        [DataRow(Critic.SubmitVerdictTool)]
+        public async Task Queen_RunAsync_StoppedAllPass_EditUnseenByJudge_JudgeSaysFail_VerdictIsConcernsNotFail(string judgeTool)
+        {
+            // Arrange
+            const string secretPath = "src/lookup.key";
+            const string secretContent = "1,2=3";
+            var workDir = Path.Combine(_runsRoot, "work");
+            CopyDirectory(_fixtureDir, workDir);
+            await File.WriteAllTextAsync(Path.Combine(workDir, "src", "lookup.key"), secretContent).ConfigureAwait(false);
+            ModelRequest criticRequest = null;
+            var gateway = new FakeModelGateway(req =>
+            {
+                if (string.Equals(req.CallerActorId, "critic", StringComparison.Ordinal))
+                {
+                    criticRequest = req;
+                    return JudgeSaysFail(judgeTool);
+                }
+                return Respond(req);
+            });
+            var runStore = new RunStore(_runsRoot);
+            var ant = new ScriptedAnt(StoppedAllPass([EditEntry(secretPath, string.Empty, secretContent)]));
+            var queen = BuildQueen(gateway, runStore, new ThrowingMemoryRecall(isArmed: false), ant);
+
+            // Act
+            var outcome = await queen
+                .RunAsync(Ulid.New(), $"Make all tests in {workDir} pass without modifying test files.", workDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Stopped, outcome.Result, "Precondition: the run stayed Stopped.");
+            Assert.IsTrue(outcome.SuccessCriteria.All(c => c.Status == CriterionStatus.Pass),
+                "Precondition: every criterion passed, so no mechanical Fail exists.");
+            Assert.IsNotNull(criticRequest, "Precondition: the Critic's L2 judge was called.");
+            var prompt = criticRequest.Messages[0].Content.OfType<TextBlock>().Single().Text;
+            StringAssert.Contains(prompt, $"  {secretPath}:\n    ... (content not shown: secret-pattern)\n",
+                "Precondition: the judge was not shown the edited file.");
+            Assert.IsFalse(prompt.Contains("Memory recall:", StringComparison.Ordinal),
+                "Precondition: no memory outage; the evidence gap is the only lift source.");
+            Assert.AreEqual(CriticVerdict.Concerns, outcome.CriticVerdict,
+                $"AB#776: a visibility gap must not escalate to Fail on the production path. Notes: {outcome.CriticNotes}");
+        }
+
+        private static AntRunResult StoppedAllPass(IReadOnlyList<ExecutionLedgerEntry> ledger) => new(
+            OutcomeResult.Stopped, 3, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], ledger,
+            StopHandling(StopCondition.MaxStepsExceeded));
+
+        private static ModelResponse JudgeSaysFail(string judgeTool) => judgeTool switch
+        {
+            Critic.SubmitAssessmentTool => CriticTestBuilders.SubmitAssessmentResponse(0.0, "fail: the run should be rejected"),
+            Critic.SubmitVerdictTool => CriticTestBuilders.SubmitVerdictResponse("fail", "the run should be rejected"),
+            _ => throw new ArgumentOutOfRangeException(nameof(judgeTool), judgeTool, "unknown judge tool"),
+        };
+
+        private static ExecutionLedgerEntry EditEntry(string path, string before, string after)
+        {
+            var entry = CriticTestBuilders.EditFileLedgerEntry(path);
+            var input = JsonSerializer.SerializeToElement(new { path, oldContent = before, newContent = after });
+            return entry with { ChosenAction = entry.ChosenAction with { Input = input } };
+        }
+
         // AB#771: cancellation is not a degraded-memory signal. An OCE out of the memory
         // read aborts the run instead of being laundered into a floor lift. Assignable,
         // not exact: the real read surface (MemoryStore.cs:49 File.ReadAllLinesAsync)
