@@ -24,6 +24,11 @@ namespace AQueen.App.BackgroundTasks
         // cancel. The tombstone is also dropped by Unregister.
         void Cancel(string runId);
 
+        // AB#828: true while an executor in this process holds a registration for the
+        // run (between its Register and its Unregister) — i.e. something will observe a
+        // Cancel and record the run's final state.
+        bool IsRegistered(string runId);
+
         // Removes and disposes the run's CTS and drops any pending tombstone.
         // Safe against double-unregister.
         void Unregister(string runId);

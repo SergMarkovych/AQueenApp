@@ -478,7 +478,7 @@ namespace AQueen.Tests.Business.Project
             var runsRoot = Path.Combine(_dirB, "runs");
             var runs = new RunFacade(
                 _index, new RunQueue(), new RunStore(runsRoot), new RunCancellationRegistry(_index), new StubRunInputAwaiter(),
-                StubWorkingDirPolicy.Unconfigured, _store, NullLogger<RunFacade>.Instance);
+                StubWorkingDirPolicy.Unconfigured, _store, AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(runsRoot)), NullLogger<RunFacade>.Instance);
 
             // Act
             var result = await runs.StartRunAsync(new RunRequestDto { Goal = "g", ProjectId = alpha.ProjectId }).ConfigureAwait(false);

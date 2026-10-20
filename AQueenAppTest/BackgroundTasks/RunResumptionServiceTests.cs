@@ -2,10 +2,13 @@ using AQueen.App.BackgroundTasks;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -69,6 +72,219 @@ namespace AQueen.Tests.BackgroundTasks
             CollectionAssert.DoesNotContain(enqueued, failed, "A failed run must not resume.");
             CollectionAssert.DoesNotContain(enqueued, runningNoJournal, "A run that never started (no journal) must not resume.");
             CollectionAssert.DoesNotContain(enqueued, runningHasOutcome, "A run with an outcome (finished) must not resume.");
+        }
+
+        [TestMethod]
+        public async Task Scan_ClosesRunningRunsItDoesNotResume_AsFailedNotResumable_AndLeavesTheRest()
+        {
+            // Arrange — AB#828: Running rows nothing will drive again, beside rows the scan
+            // must leave exactly as they are.
+            var resumable = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            var interrupted = await Seed(RunStatus.Stopped, RunInterruption.InterruptedReason, journal: true, outcome: false).ConfigureAwait(false);
+            var neverStarted = await Seed(RunStatus.Running, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var finishedOnDisk = await Seed(RunStatus.Running, error: null, journal: true, outcome: true).ConfigureAwait(false);
+            var pending = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var ownerStopped = await Seed(RunStatus.Stopped, RunInterruption.StoppedReason, journal: true, outcome: false).ConfigureAwait(false);
+            var queue = new RunQueue();
+
+            // Act
+            await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEquivalent(new[] { resumable, interrupted }, enqueued, "resume is unchanged");
+            Assert.AreEqual(RunStatus.Running, _index.Get(resumable).Status, "a resumed run stays Running for its executor");
+            Assert.AreEqual(RunStatus.Stopped, _index.Get(interrupted).Status);
+            Assert.AreEqual(RunInterruption.InterruptedReason, _index.Get(interrupted).Error);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(neverStarted).Status, "it has nothing to resume it");
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(neverStarted).Error);
+            Assert.AreEqual(RunStatus.Succeeded, _index.Get(finishedOnDisk).Status, "it had recorded its (successful) outcome");
+            Assert.IsNotNull(_index.Get(finishedOnDisk).Outcome);
+
+            Assert.AreEqual(RunStatus.Pending, _index.Get(pending).Status, "Pending rows are not this scan's to close");
+            Assert.AreEqual(RunStatus.Stopped, _index.Get(ownerStopped).Status);
+            Assert.AreEqual(RunInterruption.StoppedReason, _index.Get(ownerStopped).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_ClosedRunWithRecordedPhases_GetsFailedAppendedToThem()
+        {
+            // Arrange — a crashed run with no journal and no outcome (index still Running)
+            // that had recorded two stages.
+            var runId = await Seed(RunStatus.Running, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var started = DateTimeOffset.UtcNow.AddHours(-2);
+            _store.WriteProgress(new RunProgress(runId, RunPhase.Acting, started.AddMinutes(1),
+            [
+                new RunPhaseMark(RunPhase.Planning, started),
+                new RunPhaseMark(RunPhase.Acting, started.AddMinutes(1)),
+            ]));
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var progress = _store.TryReadProgress(Ulid.Parse(runId));
+            Assert.AreEqual(RunPhase.Failed, progress.Phase);
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.Failed },
+                progress.History.Select(m => m.Phase).ToArray());
+        }
+
+        [TestMethod]
+        [DataRow(OutcomeResult.Success, RunStatus.Succeeded)]
+        [DataRow(OutcomeResult.Failure, RunStatus.Failed)]
+        [DataRow(OutcomeResult.Stopped, RunStatus.Stopped)]
+        public async Task Scan_RunningRunWithRecordedOutcome_IsCompletedFromIt(OutcomeResult result, RunStatus expected)
+        {
+            // Arrange — killed after outcome.json was written but before the index was.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(runId), 1), CancellationToken.None).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, result), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var record = _index.Get(runId);
+            Assert.AreEqual(expected, record.Status);
+            Assert.AreEqual(result, record.Outcome.Result);
+            Assert.IsNull(record.Error);
+        }
+
+        [TestMethod]
+        [DataRow("{\"runId\":\"01K")]
+        [DataRow("")]
+        [DataRow("{}")]
+        public async Task Scan_RunningRunWithUnusableOutcomeFile_IsFailedNotResumable(string contents)
+        {
+            // Arrange — a torn (WriteOutcomeAsync writes in place), empty, or foreign document.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), "outcome.json"), contents)
+                .ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_GovernedRunWithSuccessOutcomeButNoLedger_IsNotCompleted_AndFailsAsUnbacked()
+        {
+            // Arrange — a governed run cannot succeed without a step in its ledger; a
+            // Success outcome.json with no ledger behind it is not trusted (it may be planted).
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.OutcomeUnbackedReason, _index.Get(runId).Error);
+            Assert.IsNull(_index.Get(runId).Outcome);
+        }
+
+        [TestMethod]
+        [DataRow(OutcomeResult.Failure, RunStatus.Failed)]
+        [DataRow(OutcomeResult.Stopped, RunStatus.Stopped)]
+        public async Task Scan_GovernedRunEndingWithoutAStep_IsCompletedFromItsNonSuccessOutcome(OutcomeResult result, RunStatus expected)
+        {
+            // Arrange — e.g. stopped by a budget cap or failed verification before any step:
+            // an empty ledger is genuine for such a run, and its outcome claims no success.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, result), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(expected, _index.Get(runId).Status);
+            Assert.AreEqual(result, _index.Get(runId).Outcome.Result);
+        }
+
+        [TestMethod]
+        public async Task Scan_APrimeRunWithOutcomeAndNoLedger_IsCompletedFromIt()
+        {
+            // Arrange — A-prime keeps no ledger, so there is nothing to check its outcome against.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false, mode: RunMode.APrime).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Succeeded, _index.Get(runId).Status);
+        }
+
+        [TestMethod]
+        public async Task Scan_OversizedOutcomeFile_IsNotTrusted_AndTheRunFails()
+        {
+            // Arrange — a valid outcome padded past the 1 MiB cap (trailing whitespace is valid JSON),
+            // with a ledger that would otherwise back it.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(runId), 1), CancellationToken.None).ConfigureAwait(false);
+            var json = System.Text.Json.JsonSerializer.Serialize(OutcomeFor(runId, OutcomeResult.Success), AQueen.Types.Serialization.AQueenJson.Options);
+            await File.WriteAllTextAsync(
+                Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), "outcome.json"),
+                json + new string(' ', RunStore.MaxOutcomeBytes)).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_CorruptLedgerOnOneRun_DoesNotStopTheScan_AndBothRunsAreClosed()
+        {
+            // Arrange — a resumable run whose ledger has a corrupt line mid-file, then a
+            // Running run that never started (both still Running in the index).
+            var corrupt = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            var ledgerPath = Path.Combine(_store.RunDirectory(Ulid.Parse(corrupt)), "ledger.jsonl");
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(corrupt), 1), CancellationToken.None).ConfigureAwait(false);
+            var good = await File.ReadAllTextAsync(ledgerPath).ConfigureAwait(false);
+            await File.WriteAllTextAsync(ledgerPath, "{not json\n" + good).ConfigureAwait(false);
+            var neverStarted = await Seed(RunStatus.Running, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var queue = new RunQueue();
+
+            // Act
+            await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, enqueued.Count, "a run with an unreadable ledger is not resumed");
+            Assert.AreEqual(RunStatus.Failed, _index.Get(corrupt).Status);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, _index.Get(corrupt).Error);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(neverStarted).Status, "the scan went on past the corrupt run");
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(neverStarted).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_RunCompletedFromItsOutcome_GetsFinishedAppendedToItsPhases()
+        {
+            // Arrange
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: true).ConfigureAwait(false);
+            var started = DateTimeOffset.UtcNow.AddHours(-2);
+            _store.WriteProgress(new RunProgress(runId, RunPhase.Memory, started.AddMinutes(1),
+            [
+                new RunPhaseMark(RunPhase.Planning, started),
+                new RunPhaseMark(RunPhase.Memory, started.AddMinutes(1)),
+            ]));
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var progress = _store.TryReadProgress(Ulid.Parse(runId));
+            Assert.AreEqual(RunPhase.Finished, progress.Phase);
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Memory, RunPhase.Finished },
+                progress.History.Select(m => m.Phase).ToArray());
         }
 
         [TestMethod]
@@ -225,13 +441,27 @@ namespace AQueen.Tests.BackgroundTasks
                 _store,
                 queue,
                 channelMap ?? new RunChannelMap(),
+                PhaseRecorders.ScopesFor(_store),
                 Options.Create(options ?? new InboxConsumerOptions()),
                 NullLogger<RunResumptionService>.Instance);
 
-        private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd", string channelId = null)
+        private static Outcome OutcomeFor(string runId, OutcomeResult result) => new(
+            RunId: Ulid.Parse(runId),
+            ContractId: Ulid.New(),
+            TaskId: Ulid.New(),
+            Result: result,
+            TotalSteps: 1,
+            TotalDurationMs: 1,
+            TotalUsage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0")),
+            SuccessCriteria: [],
+            CriticVerdict: CriticVerdict.Pass,
+            CriticNotes: "ok",
+            FailureHandling: null);
+
+        private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd", string channelId = null, RunMode mode = RunMode.Governed)
         {
             var runId = Ulid.New();
-            _index.Add(runId.Value, status, error, workingDir, channelId);
+            _index.Add(runId.Value, status, error, workingDir, channelId, mode);
             var dir = _store.RunDirectory(runId);
             Directory.CreateDirectory(dir);
             if (journal)
@@ -241,7 +471,8 @@ namespace AQueen.Tests.BackgroundTasks
 
             if (outcome)
             {
-                await File.WriteAllTextAsync(Path.Combine(dir, "outcome.json"), "{}").ConfigureAwait(false);
+                await _store.AppendLedgerEntryAsync(LedgerEntries.For(runId, 1), CancellationToken.None).ConfigureAwait(false);
+                await _store.WriteOutcomeAsync(OutcomeFor(runId.Value, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
             }
 
             return runId.Value;
@@ -274,9 +505,10 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly List<RunRecord> _records = [];
 
-            public void Add(string runId, RunStatus status, string error, string workingDir = "wd", string channelId = null)
+            public void Add(string runId, RunStatus status, string error, string workingDir = "wd", string channelId = null, RunMode mode = RunMode.Governed)
                 => _records.Add(new RunRecord
                 {
+                    Mode = mode,
                     RunId = runId,
                     Goal = "goal",
                     WorkingDir = workingDir,
@@ -293,13 +525,40 @@ namespace AQueen.Tests.BackgroundTasks
             public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null)
                 => throw new NotSupportedException();
 
-            public void MarkRunning(string runId) => throw new NotSupportedException();
+            public bool MarkRunning(string runId) => throw new NotSupportedException();
 
-            public void Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+            public bool Complete(string runId, Outcome outcome)
+            {
+                var record = Get(runId);
+                if (record is null || record.Status != RunStatus.Running)
+                {
+                    return false;
+                }
 
-            public void Fail(string runId, string error) => throw new NotSupportedException();
+                record.Outcome = outcome;
+                record.Status = outcome.Result switch
+                {
+                    OutcomeResult.Success => RunStatus.Succeeded,
+                    OutcomeResult.Stopped => RunStatus.Stopped,
+                    _ => RunStatus.Failed,
+                };
+                return true;
+            }
 
-            public void MarkStopped(string runId, string reason) => throw new NotSupportedException();
+            public bool Fail(string runId, string error, RunStatus? expected = null)
+            {
+                var record = Get(runId);
+                if (record is null || (expected is { } status && record.Status != status))
+                {
+                    return false;
+                }
+
+                record.Status = RunStatus.Failed;
+                record.Error = error;
+                return true;
+            }
+
+            public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
         }
     }
 }

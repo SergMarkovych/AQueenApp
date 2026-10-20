@@ -369,7 +369,7 @@ namespace AQueen.Tests.Business.Run
         private RunFacade FacadeWith(IWorkingDirPolicy policy)
             => new(
                 _index, new RunQueue(), _runStore, new RunCancellationRegistry(_index), new StubRunInputAwaiter(), policy,
-                _store, NullLogger<RunFacade>.Instance);
+                _store, AQueen.Tests.TestBase.PhaseRecorders.For(_runStore), NullLogger<RunFacade>.Instance);
 
         private ProjectRecord AddProject(string name, string workingDir, string channelId = null, RunMode mode = RunMode.Governed)
         {

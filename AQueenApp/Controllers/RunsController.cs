@@ -126,7 +126,8 @@ namespace AQueen.App.Controllers
         }
 
         // POST /api/runs/{runId}/cancel — request cancellation of a Pending/Running
-        // run. 202 (requested; poll for Stopped), 404 unknown run, 409 already terminal.
+        // run. 202 with status Stopped when nothing was executing it, or Running when the
+        // executor was signalled (poll for Stopped), 404 unknown run, 409 already terminal.
         [HttpPost("{runId}/cancel")]
         public async Task<IActionResult> CancelRun(string runId)
         {

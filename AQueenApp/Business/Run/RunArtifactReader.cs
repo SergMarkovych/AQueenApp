@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using AQueen.Types.Serialization;
 
@@ -93,11 +94,14 @@ namespace AQueen.App.Business.Run
         // On Windows, a reader opening during RunStore's File.Replace swap sees one of two
         // brief windows instead of either document: a sharing violation (the swap holds
         // the destination unshared) or no file at all (the old one is moved away before
-        // the new one lands). Both are retried within a small bound. A missing file still
-        // missing after that is "not written yet"; a sharing violation that outlasts the
-        // bound fails loud — a file held that long is a real problem, not a swap.
+        // the new one lands). A missing file is retried MissingRetryAttempts times, then
+        // means "not written yet". A sharing violation is retried until SharingRetryBudget
+        // has elapsed — a time bound, since back-to-back swaps on a slow host can outlast
+        // any fixed attempt count — and one that outlasts it fails loud: a file held that
+        // long is a real problem, not a swap.
         internal static async Task<FileStream> OpenSharedAsync(string path, CancellationToken ct)
         {
+            var started = Stopwatch.GetTimestamp();
             for (var attempt = 1; ; attempt++)
             {
                 try
@@ -124,7 +128,7 @@ namespace AQueen.App.Business.Run
                 {
                     // Possibly mid-swap: look again after the delay below.
                 }
-                catch (IOException ex) when (attempt < SharingRetryAttempts && IsSharingViolation(ex))
+                catch (IOException ex) when (IsSharingViolation(ex) && Stopwatch.GetElapsedTime(started) < SharingRetryBudget)
                 {
                     // Mid-swap: look again after the delay below.
                 }
@@ -135,7 +139,7 @@ namespace AQueen.App.Business.Run
 
         private const int MissingRetryAttempts = 3;
 
-        private const int SharingRetryAttempts = 10;
+        private static readonly TimeSpan SharingRetryBudget = TimeSpan.FromSeconds(1);
 
         private static readonly TimeSpan SwapRetryDelay = TimeSpan.FromMilliseconds(10);
 

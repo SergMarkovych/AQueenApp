@@ -92,21 +92,39 @@ namespace AQueen.App.BackgroundTasks
             {
                 var reason = workingDirPolicy.OutsideRootsMessage(record.WorkingDir);
                 logger.LogWarning("Run {RunId} not driven: {Reason}", runId, LogText.Escape(reason));
-                runIndex.Fail(runId, reason);
+                var failed = runIndex.Fail(runId, reason);
                 cancellation.Unregister(runId);
-                await NotifyOwnerOfFailureAsync(runId, reason, stoppingToken).ConfigureAwait(false);
+                if (failed)
+                {
+                    await NotifyOwnerOfFailureAsync(runId, reason, stoppingToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
+
                 return;
             }
-
-            runIndex.MarkRunning(runId);
 
             // AB#502: register a per-run token linked to the host token so /control
             // stop can cancel THIS run by id without tearing down the host. The queen
             // gets the linked token, not the raw host token.
+            //
+            // AB#827/#828: registered BEFORE the claim below, so a run the index shows
+            // Running is always either registered here or not being driven at all —
+            // RunFacade relies on that to stop an undriven run directly.
             var runToken = cancellation.Register(runId, stoppingToken);
 
             try
             {
+                // AB#827: the claim is a compare-and-swap on a live status. A run stopped
+                // while it waited in the queue (or finished by anyone else) is not driven.
+                if (!runIndex.MarkRunning(runId))
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                    return;
+                }
+
                 // AB#805/#806: a cancel that landed while the run was still queued left a
                 // tombstone, so Register returned an already-cancelled token. Never
                 // dispatch such a run: throwing here routes it through the same
@@ -147,12 +165,19 @@ namespace AQueen.App.BackgroundTasks
             catch (Exception ex)
             {
                 logger.LogError(ex, "Run {RunId} threw during execution.", runId);
-                runIndex.Fail(runId, ex.Message);
 
                 // AB#455: a run that threw before producing an Outcome still owes the
                 // owner a result. Report Failed + the exception message (no-op for
-                // non-inbox runs).
-                await NotifyOwnerOfFailureAsync(runId, ex.Message, stoppingToken).ConfigureAwait(false);
+                // non-inbox runs) — or, when the run was already final (stopped meanwhile),
+                // that final state instead.
+                if (runIndex.Fail(runId, ex.Message))
+                {
+                    await NotifyOwnerOfFailureAsync(runId, ex.Message, stoppingToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
             }
             finally
             {
@@ -179,6 +204,19 @@ namespace AQueen.App.BackgroundTasks
             }
 
             return hostShutdown;
+        }
+
+        // AB#827: the executor's own write found the run already final (stopped while
+        // queued, or stopped outright meanwhile), so it is not driven further; the owner
+        // still gets that final state and the topic closed, once.
+        private async Task SkipFinishedRunAsync(string runId)
+        {
+            var status = runIndex.Get(runId)?.Status;
+            logger.LogInformation("Run {RunId} is already {Status}; not driven further.", runId, status);
+            if (status is { } final)
+            {
+                await CleanupCancelledRunAsync(runId, final.ToString()).ConfigureAwait(false);
+            }
         }
 
         // The run/host token that aborted the run is already cancelled, so cleanup
