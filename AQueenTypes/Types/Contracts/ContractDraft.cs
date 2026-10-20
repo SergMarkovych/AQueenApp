@@ -1,3 +1,5 @@
+using AQueen.Types.Enums;
+
 namespace AQueen.Types.Contracts;
 
 // The LLM-supplied subset of an ExecutionContract emitted by the
@@ -8,4 +10,5 @@ namespace AQueen.Types.Contracts;
 // already makes the success criteria cleanly System.Text.Json-deserializable.
 public sealed record ContractDraft(
     string Goal,
-    IReadOnlyList<SuccessCriterion> SuccessCriteria);
+    IReadOnlyList<SuccessCriterion> SuccessCriteria,
+    RiskClass? RiskClass = null);

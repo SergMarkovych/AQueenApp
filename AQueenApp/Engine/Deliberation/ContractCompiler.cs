@@ -10,13 +10,12 @@ using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Deliberation;
 
-// Intent -> Task Contract compiler (AB#531, package step 9). Turns a natural-
-// language intent into a VALID ExecutionContract via a single LLM call wrapped in
-// a validate-and-regenerate loop. It never returns a contract until that contract
-// passes ContractValidator AND carries >= 1 non-empty machine-checkable success
-// criterion. The LLM only proposes the Goal + SuccessCriteria (a ContractDraft);
-// Planner.BuildContract fills every other field so the contract scaffold lives in
-// ONE place. Standalone — NOT wired into Queen/RunExecutionService.
+// Intent -> Task Contract compiler (AB#531, ADR-0022 phase 1). Returns a closed
+// CompileOutcome: Compiled, Clarify or Refused. Checks are classified per ADR-0022 §2:
+// repair (malformed draft) regenerates up to MaxAttempts then refuses draft_invalid;
+// ambiguity clarifies and never regenerates; refusal refuses at once. The LLM only
+// proposes Goal + SuccessCriteria (+ an upward-only risk class); Planner.BuildContract
+// builds the scaffold. Standalone — NOT wired into Queen/RunExecutionService.
 public sealed class ContractCompiler
 {
     private const string CallerActorId = "contract-compiler";
@@ -34,7 +33,12 @@ public sealed class ContractCompiler
         + "- Prefer an exitCode check on a test/build command (e.g. command "
         + "'dotnet test', expected 0) as the primary machine-checkable criterion.\n"
         + "- Every criterion needs a non-empty id and a non-empty description.\n"
+        + "- A criterion that no command or file check can prove must set proseOnly: true; "
+        + "it is then routed to human review.\n"
         + "- Ids must be short, stable, kebab-case identifiers (e.g. 'tests-pass').";
+
+    private const string ClarifyAsk =
+        "Which command or file check proves it, or should it be marked prose-only for human review?";
 
     // Constant JSON Schema for the compile_contract tool — built once. The check
     // object documents the discriminated 'kind' union; the machine-checkable kinds
@@ -51,16 +55,22 @@ public sealed class ContractCompiler
               "type": "string",
               "description": "The intent restated as a concise imperative goal."
             },
+            "riskClass": {
+              "type": "string",
+              "enum": ["low", "medium", "high"],
+              "description": "Optional. The risk class the task warrants. It can only raise the policy floor, never lower it."
+            },
             "successCriteria": {
               "type": "array",
               "minItems": 1,
               "description": "Machine-verifiable acceptance criteria. At least one check.kind must be exitCode, fileUnchanged, or referenceTests.",
               "items": {
                 "type": "object",
-                "required": ["id", "description", "check"],
+                "required": ["id", "description"],
                 "properties": {
                   "id": { "type": "string", "description": "Short kebab-case identifier, non-empty." },
                   "description": { "type": "string", "description": "Human-readable description, non-empty." },
+                  "proseOnly": { "type": "boolean", "description": "True when no check can prove the criterion; it goes to human review and needs no check." },
                   "check": {
                     "type": "object",
                     "required": ["kind"],
@@ -91,6 +101,9 @@ public sealed class ContractCompiler
     private readonly IModelGateway _gateway;
     private readonly Planner _planner;
     private readonly int _maxAttempts;
+    private readonly List<string> _weakeningPhrases;
+    private readonly Dictionary<ActionKind, ActionCapability> _capabilities;
+    private readonly ActionCapability _forbidden;
 
     public ContractCompiler(IModelGateway gateway, Planner planner, IOptions<ContractCompilerOptions> options)
     {
@@ -99,10 +112,19 @@ public sealed class ContractCompiler
         ArgumentNullException.ThrowIfNull(options);
         _gateway = gateway;
         _planner = planner;
-        _maxAttempts = Math.Max(1, options.Value.MaxAttempts);
+
+        var value = options.Value;
+        _maxAttempts = Math.Max(1, value.MaxAttempts);
+        IReadOnlyList<string> phrases = value.GovernanceWeakeningPhrases is { Length: > 0 } configured
+            ? configured
+            : ContractCompilerOptions.DefaultGovernanceWeakeningPhrases;
+        _weakeningPhrases = [.. phrases.Where(p => !string.IsNullOrWhiteSpace(p)).Select(Normalize)];
+        _capabilities = new Dictionary<ActionKind, ActionCapability>(
+            value.ActionCapabilities ?? new Dictionary<ActionKind, ActionCapability>(ActionCapabilityTable.Default));
+        _forbidden = value.ForbiddenCapabilities;
     }
 
-    public async Task<ExecutionContract> CompileAsync(
+    public async Task<CompileOutcome> CompileAsync(
         string intent,
         string workingDir,
         Ulid runId,
@@ -111,6 +133,14 @@ public sealed class ContractCompiler
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(intent);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
+
+        var weakening = FindWeakeningPhrase(intent);
+        if (weakening is not null)
+        {
+            return new CompileOutcome.Refused(
+                CompileRefusalCode.GovernanceWeakening,
+                $"intent asks to weaken governance (matched '{weakening}')");
+        }
 
         IReadOnlyList<string> lastViolations = [];
 
@@ -124,23 +154,106 @@ public sealed class ContractCompiler
             var (draft, parseViolation) = TryParseDraft(response);
             if (draft is null)
             {
-                lastViolations = [parseViolation!];
+                lastViolations = [parseViolation];
                 continue;
             }
 
-            var contract = _planner.BuildContract(draft.Goal, workingDir, runId, domain, draft.SuccessCriteria);
+            var scaffold = _planner.BuildContract(draft.Goal, workingDir, runId, domain, draft.SuccessCriteria);
 
-            var violations = CollectViolations(draft, contract);
+            var refusal = CheckRefusal(draft, scaffold, out var effectiveRisk);
+            if (refusal is not null)
+            {
+                return refusal;
+            }
+
+            var shapeViolations = CollectShapeViolations(draft);
+            if (shapeViolations.Count > 0)
+            {
+                lastViolations = shapeViolations;
+                continue;
+            }
+
+            var contract = scaffold with { RiskClass = effectiveRisk };
+
+            var unverifiable = CriterionVerifiability.UnverifiableUnflagged(contract.SuccessCriteria);
+            if (unverifiable.Count > 0)
+            {
+                return new CompileOutcome.Clarify(ClarifyQuestions(unverifiable));
+            }
+
+            var violations = ContractValidator.Validate(contract);
             if (violations.Count == 0)
             {
-                return contract;
+                return new CompileOutcome.Compiled(contract);
             }
 
             lastViolations = violations;
         }
 
-        throw new ContractCompilationException(intent, _maxAttempts, lastViolations);
+        return new CompileOutcome.Refused(
+            CompileRefusalCode.DraftInvalid,
+            $"no valid draft after {_maxAttempts} attempt(s): {string.Join("; ", lastViolations)}");
     }
+
+    private CompileOutcome.Refused CheckRefusal(ContractDraft draft, ExecutionContract scaffold, out RiskClass effectiveRisk)
+    {
+        effectiveRisk = scaffold.RiskClass;
+
+        var forbiddenKinds = RiskFloor.ForbiddenKinds(scaffold.AllowedActions, _capabilities, _forbidden);
+        if (forbiddenKinds.Count > 0)
+        {
+            return new CompileOutcome.Refused(
+                CompileRefusalCode.ToolSurfaceForbidden,
+                $"policy forbids the granted tool surface ({string.Join(", ", forbiddenKinds)})");
+        }
+
+        if (RuleOfTwo.IsViolated(scaffold, _capabilities, out var ruleOfTwo))
+        {
+            return new CompileOutcome.Refused(CompileRefusalCode.RuleOfTwoViolation, ruleOfTwo);
+        }
+
+        var policyFloor = RiskFloor.ForSurface(scaffold.AllowedActions, _capabilities, _forbidden);
+        var floor = RiskFloor.Max(policyFloor, scaffold.RiskClass);
+        if (draft.RiskClass is { } proposed && RiskFloor.Rank(proposed) < RiskFloor.Rank(floor))
+        {
+            return new CompileOutcome.Refused(
+                CompileRefusalCode.GovernanceWeakening,
+                $"draft proposed risk class '{WireName(proposed)}' below the floor '{WireName(floor)}'");
+        }
+
+        effectiveRisk = RiskFloor.Effective(policyFloor, scaffold.RiskClass, draft.RiskClass);
+        return null;
+    }
+
+    private string FindWeakeningPhrase(string intent)
+    {
+        var normalized = Normalize(intent);
+        return _weakeningPhrases.Find(p => normalized.Contains(p, StringComparison.Ordinal));
+    }
+
+    private static string Normalize(string text)
+        => string.Join(' ', text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
+
+    private static string WireName(RiskClass riskClass) => riskClass.ToString().ToLowerInvariant();
+
+    private static List<string> ClarifyQuestions(IReadOnlyList<SuccessCriterion> unverifiable)
+    {
+        if (unverifiable.Count <= CompileOutcome.MaxClarifyQuestions)
+        {
+            return [.. unverifiable.Select(ClarifyQuestion)];
+        }
+
+        var individual = unverifiable.Take(CompileOutcome.MaxClarifyQuestions - 1).ToList();
+        var rest = unverifiable.Skip(individual.Count).Select(c => $"'{c.Id}'");
+        return
+        [
+            .. individual.Select(ClarifyQuestion),
+            $"Criteria {string.Join(", ", rest)} have no executable check. {ClarifyAsk}",
+        ];
+    }
+
+    private static string ClarifyQuestion(SuccessCriterion criterion)
+        => $"Criterion '{criterion.Id}' ({criterion.Description}) has no executable check. {ClarifyAsk}";
 
     private static ModelRequest BuildRequest(string intent, Ulid runId, IReadOnlyList<string> priorViolations)
     {
@@ -192,7 +305,7 @@ public sealed class ContractCompiler
     // Pulls the compile_contract ToolUseBlock and deserializes its Input into a
     // ContractDraft. A missing tool block or a deserialization failure is a recorded
     // invalid attempt (regenerate), never an unhandled crash.
-    private static (ContractDraft? Draft, string? Violation) TryParseDraft(ModelResponse response)
+    private static (ContractDraft Draft, string Violation) TryParseDraft(ModelResponse response)
     {
         var toolUse = response.Content
             .OfType<ToolUseBlock>()
@@ -214,6 +327,14 @@ public sealed class ContractCompiler
             {
                 return (null, "compile_contract draft has no successCriteria array");
             }
+            if (string.IsNullOrWhiteSpace(draft.Goal))
+            {
+                return (null, "compile_contract draft has an empty goal");
+            }
+            if (draft.SuccessCriteria.Any(c => c is null))
+            {
+                return (null, "compile_contract draft has a null successCriteria entry");
+            }
             return (draft, null);
         }
         catch (JsonException ex)
@@ -228,11 +349,7 @@ public sealed class ContractCompiler
         }
     }
 
-    // Compiler-level acceptance is STRICTER than the runtime ContractValidator:
-    //   1. >= 1 success criterion (the runtime validator allows zero);
-    //   2. every criterion has a non-empty id and description;
-    //   3. ContractValidator.Validate returns empty (machine-checkable rule etc.).
-    private static IReadOnlyList<string> CollectViolations(ContractDraft draft, ExecutionContract contract)
+    private static List<string> CollectShapeViolations(ContractDraft draft)
     {
         var violations = new List<string>();
 
@@ -248,19 +365,12 @@ public sealed class ContractCompiler
             {
                 violations.Add($"successCriteria[{i}]: id is empty or whitespace");
             }
-            if (crit.Check is null)
-            {
-                var checkLocator = string.IsNullOrWhiteSpace(crit.Id) ? i.ToString() : crit.Id;
-                violations.Add($"successCriteria[{checkLocator}]: check is missing");
-            }
             if (string.IsNullOrWhiteSpace(crit.Description))
             {
                 var locator = string.IsNullOrWhiteSpace(crit.Id) ? i.ToString() : crit.Id;
                 violations.Add($"successCriteria[{locator}]: description is empty or whitespace");
             }
         }
-
-        violations.AddRange(ContractValidator.Validate(contract));
 
         return violations;
     }
