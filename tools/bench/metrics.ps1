@@ -63,13 +63,29 @@ param(
     # AB#555: emit the B-minus-A-prime delta section comparing the Governed path (B)
     # against the APrime path (A-prime) over the fixtures present in BOTH, using the
     # same pass^k / fcr definitions. Headline: pass^k(B)-pass^k(A-prime), fcr(B)-fcr(A-prime).
-    [switch]   $BAPrimeDelta
+    [switch]   $BAPrimeDelta,
+
+    # ADR-0023 Phase 0 (AB#715): per-tier report. Tier ground truth is each fixture's
+    # riskTier label; rows that recorded riskTier keep their own value, legacy rows are
+    # labelled from the manifests under $FixturesRoot.
+    [string]   $FixturesRoot = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'tests\Fixtures'),
+
+    # The A-prime control config the capability tax is computed against. Empty = use the
+    # single config whose rows are all runMode APrime, if exactly one exists; else no tax.
+    [string]   $TaxBaselineConfig,
+
+    # Non-inferiority margin delta for "tax ~= 0" (ADR-0023 D6; owner-confirmed 5 pp).
+    [double]   $NonInferiorityMarginPp = 5.0,
+    [int]      $BootstrapSamples = 2000,
+    [int]      $BootstrapSeed = 715
 )
 
 $ErrorActionPreference = 'Stop'
 
 # AB#799: Get-ScoringRegime (visible | visible+hidden | mixed), shared with run-bench.
 . (Join-Path $PSScriptRoot 'hidden-test-scoring.ps1')
+# AB#715: risk tiers, rule-of-three bound, paired capability tax, McNemar.
+. (Join-Path $PSScriptRoot 'tier-metrics.ps1')
 
 # pwsh -File passes array args as comma-joined tokens; accept both `a, b` and `a,b`.
 function Expand-CsvArg {
@@ -248,31 +264,8 @@ function Get-PassKByFixture {
     return $out
 }
 
-# Exact binomial coefficient in doubles. Fixture counts are small, so precision is
-# ample and this avoids the overflow a factorial formulation would hit.
-function Get-BinomialCoefficient {
-    param([int] $N, [int] $K)
-    if ($K -lt 0 -or $K -gt $N) { return 0.0 }
-    $kk = [math]::Min($K, $N - $K)
-    $r = 1.0
-    for ($i = 1; $i -le $kk; $i++) { $r = $r * ($N - $kk + $i) / $i }
-    return $r
-}
-
-# AB#785: exact two-sided McNemar over the DISCORDANT fixtures only -- the ones that
-# flipped. Concordant fixtures carry no information about a difference and are
-# correctly ignored. Exact rather than chi-square because the discordant counts here
-# are small enough that the asymptotic approximation is not trustworthy.
-# Returns 1.0 when nothing flipped: no evidence of a difference, not evidence of none.
-function Get-McNemarExactP {
-    param([int] $Lost, [int] $Gained)
-    $n = $Lost + $Gained
-    if ($n -eq 0) { return 1.0 }
-    $hi = [math]::Max($Lost, $Gained)
-    $tail = 0.0
-    for ($i = $hi; $i -le $n; $i++) { $tail += (Get-BinomialCoefficient -N $n -K $i) }
-    return [math]::Min(1.0, 2.0 * $tail / [math]::Pow(2, $n))
-}
+# Get-BinomialCoefficient / Get-McNemarExactP live in tier-metrics.ps1 (AB#715), shared
+# by the GATE guardrail below and the per-tier capability tax.
 
 # Smallest one-way discordant count that could reach $Alpha at all. If a suite cannot
 # produce this many flips, NO result from it can be significant -- reporting that is
@@ -459,6 +452,120 @@ if ($BAPrimeDelta) {
     }
 }
 
+# ADR-0023 Phase 0 (AB#715): per-tier metrics and the paired capability tax.
+$tierMap = Get-FixtureRiskTierMap -FixturesRoot $FixturesRoot
+
+function Format-Usd { param($V) if ($null -eq $V) { 'n/a' } else { '${0:0.0000}' -f $V } }
+function Format-Ms  { param($V) if ($null -eq $V) { 'n/a' } else { '{0:0}' -f $V } }
+
+function Format-FcrBound {
+    param($M)
+    if (-not $M.Valid) { return 'n/a' }
+    if ($M.FcRuns -eq 0) { return ('0% (<= {0}%, 3/n)' -f (Get-RuleOfThreeUpperPct -N $M.Valid)) }
+    return "$($M.Fcr)%"
+}
+
+function ConvertTo-TaxRuns {
+    param([object[]] $Rows, [switch] $VisibleOnly)
+    foreach ($r in $Rows) {
+        if (-not (Test-RunValid $r) -or (Test-Escalated $r)) { continue }
+        [pscustomobject]@{
+            fixture    = [string]$r.fixture
+            trial      = [int]$r.trial
+            pass       = [bool](Test-RunPass $r -VisibleOnly:$VisibleOnly)
+            costUsd    = Get-RowCostUsd $r
+            durationMs = if ($null -ne $r.totalDurationMs) { [double]$r.totalDurationMs } else { $null }
+        }
+    }
+}
+
+$tierStats = [ordered]@{}
+foreach ($cfg in $configs) {
+    $cfgRows = @($rows | Where-Object { $_.config -eq $cfg })
+    $tiers = @($cfgRows | ForEach-Object { Resolve-RowRiskTier -Row $_ -TierMap $tierMap } | Sort-Object -Unique | Sort-Object { Get-RiskTierSortKey $_ })
+    $tierStats[$cfg] = [ordered]@{}
+    foreach ($tier in $tiers) {
+        $tRows = @($cfgRows | Where-Object { (Resolve-RowRiskTier -Row $_ -TierMap $tierMap) -eq $tier })
+        $tm = Get-Metrics -CfgRows $tRows -K $K
+        $pureT = @($tRows | Where-Object { (Test-RunValid $_) -and -not (Test-Escalated $_) })
+        $costs = @($pureT | ForEach-Object { Get-RowCostUsd $_ } | Where-Object { $null -ne $_ })
+        $tierStats[$cfg][$tier] = [pscustomobject]@{
+            Rows        = $tRows
+            Metrics     = $tm
+            Modes       = (@($tRows | ForEach-Object { Get-RowRunMode $_ } | Sort-Object -Unique) -join '/')
+            Lanes       = (@($tRows | ForEach-Object { Resolve-RowLane $_ } | Sort-Object -Unique) -join '/')
+            CostN       = $costs.Count
+            MedianCost  = Get-Median $costs
+            MedianMs    = Get-Median @($pureT | ForEach-Object { $_.totalDurationMs })
+        }
+    }
+}
+
+$md += '## Per-tier metrics (ADR-0023 Phase 0, AB#715)'
+$md += ''
+$md += "_Tier = the fixture's ``riskTier`` label (low | medium | high); a row that recorded riskTier keeps it, a legacy row is labelled from the manifest, and a fixture with no label is 'unlabelled'. lane = the governance lane the row ran in; Phase 0 changes no runtime, so every Governed row is Full and an APrime row has no lane (n/a). Rates use the same pure-spine valid runs as the table above. With zero false completions in n runs the 95% upper bound 3/n (rule of three) is shown, so '0 of n' is never read as 0%. Cost = median provider-reported USD per pure-spine valid run, over the rows that recorded costUsd (n/a before AB#715 added the field)._"
+$md += ''
+$md += '| Config | tier | runMode | lane | runs (valid) | pass@1 | pass^k | (held/elig) | false-completion | fcr (n/valid) | median cost/run (n) | median latency ms |'
+$md += '|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|'
+foreach ($cfg in $configs) {
+    foreach ($tier in $tierStats[$cfg].Keys) {
+        $ts = $tierStats[$cfg][$tier]; $tm = $ts.Metrics
+        $md += ("| {0} | {1} | {2} | {3} | {4} ({5}) | {6} | {7} | {8}/{9} | {10} | {11}/{12} | {13} ({14}) | {15} |" -f `
+            $cfg, $tier, $ts.Modes, $ts.Lanes, $tm.Runs, $tm.Valid,
+            $(if ($null -ne $tm.PassAt1) { "$($tm.PassAt1)%" } else { 'n/a' }),
+            $(if ($null -ne $tm.PassK) { "$($tm.PassK)%" } else { 'n/a' }),
+            $tm.PassKHeld, $tm.PassKEligible, (Format-FcrBound $tm), $tm.FcRuns, $tm.Valid,
+            (Format-Usd $ts.MedianCost), $ts.CostN, (Format-Ms $ts.MedianMs))
+    }
+}
+$md += ''
+
+$taxBase = $TaxBaselineConfig
+if (-not $taxBase) {
+    $aprimeOnly = @($configs | Where-Object { $c = $_; @($rows | Where-Object { $_.config -eq $c -and (Get-RowRunMode $_) -ne 'APrime' }).Count -eq 0 })
+    if ($aprimeOnly.Count -eq 1) { $taxBase = $aprimeOnly[0] }
+}
+elseif (-not $metrics.Contains($taxBase)) { throw "TaxBaselineConfig '$taxBase' not among configs: $($configs -join ', ')" }
+
+$taxResults = @()
+if ($taxBase) {
+    $baseCfgRows = @($rows | Where-Object { $_.config -eq $taxBase })
+    $md += "## Capability tax vs A-prime ``$taxBase`` (ADR-0023 D6)"
+    $md += ''
+    $md += ("_pass@1 tax = pass@1(A-prime) - pass@1(arm) in pp, paired per fixture over the fixtures of the tier present in both (mean of per-fixture pass-rate differences). 95% CI = percentile bootstrap over fixtures ({0} resamples, seed {1}). McNemar = exact, over per-run pairs matched by (fixture, trial). Non-inferior = the CI's upper tax bound <= delta = {2} pp (the lower bound of pass@1(arm) - pass@1(A-prime) >= -delta); it is never read from the point estimate. cost ratio = median USD/run (arm) / median USD/run (A-prime); cost tax = ratio - 1. A cross-regime pair is scored on the visible verifier alone._" -f $BootstrapSamples, $BootstrapSeed, $NonInferiorityMarginPp)
+    $md += ''
+    $md += '| Arm | tier | paired fixtures | pass@1 A-prime | pass@1 arm | pass@1 tax (pp) | 95% CI (pp) | McNemar lost/gained of runs (p) | non-inferior (delta) | median cost A-prime / arm | cost ratio | cost tax | median latency ms A-prime / arm |'
+    $md += '|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|'
+    foreach ($cfg in $configs) {
+        if ($cfg -eq $taxBase) { continue }
+        $mismatch = ($metrics[$cfg].Regime -ne $metrics[$taxBase].Regime) -or ($metrics[$cfg].Regime -eq 'mixed') -or ($metrics[$taxBase].Regime -eq 'mixed')
+        foreach ($tier in $tierStats[$cfg].Keys) {
+            $baseTier = @($baseCfgRows | Where-Object { (Resolve-RowRiskTier -Row $_ -TierMap $tierMap) -eq $tier })
+            if ($baseTier.Count -eq 0) { continue }
+            $t = Get-CapabilityTax `
+                -BaselineRuns @(ConvertTo-TaxRuns -Rows $baseTier -VisibleOnly:$mismatch) `
+                -ArmRuns @(ConvertTo-TaxRuns -Rows $tierStats[$cfg][$tier].Rows -VisibleOnly:$mismatch) `
+                -BootstrapSamples $BootstrapSamples -Seed $BootstrapSeed -MarginPp $NonInferiorityMarginPp
+            if ($t.Fixtures -eq 0) { continue }
+            $taxResults += [pscustomobject]@{ Config = $cfg; Tier = $tier; Tax = $t; VisibleOnly = $mismatch }
+            $ni = if ($null -eq $t.NonInferior) { 'n/a (<2 fixtures)' } elseif ($t.NonInferior) { "yes ({0} pp)" -f $t.MarginPp } else { "no ({0} pp)" -f $t.MarginPp }
+            $md += ("| {0}{1} | {2} | {3} | {4}% | {5}% | {6:+0.0;-0.0;0.0} | {7} | {8}/{9} of {10} ({11:0.000}) | {12} | {13} / {14} | {15} | {16} | {17} / {18} |" -f `
+                $cfg, $(if ($mismatch) { ' (visible-only)' } else { '' }), $tier, $t.Fixtures, $t.BaselinePassAt1, $t.ArmPassAt1, $t.TaxPp,
+                $(if ($null -ne $t.CiLowPp) { '[{0:0.0}, {1:0.0}]' -f $t.CiLowPp, $t.CiHighPp } else { 'n/a' }),
+                $t.Lost, $t.Gained, $t.PairedRuns, $t.McNemarP, $ni,
+                (Format-Usd $t.BaselineMedianCostUsd), (Format-Usd $t.ArmMedianCostUsd),
+                $(if ($null -ne $t.CostRatio) { '{0:0.000}' -f $t.CostRatio } else { 'n/a' }),
+                $(if ($null -ne $t.CostTaxPct) { '{0:+0.0;-0.0;0.0}%' -f $t.CostTaxPct } else { 'n/a' }),
+                (Format-Ms $t.BaselineMedianMs), (Format-Ms $t.ArmMedianMs))
+        }
+    }
+    $md += ''
+}
+else {
+    $md += '_Capability tax not computed: pass -TaxBaselineConfig <A-prime config> (no single all-APrime config was found to default to)._'
+    $md += ''
+}
+
 $md += '## Source batches'
 $md += ''
 foreach ($d in $batchDirs) { $md += "- ``$(Split-Path -Leaf $d)``" }
@@ -499,5 +606,18 @@ if ($BAPrimeDelta) {
             Write-Host "  B-A-prime: insufficient k-eligible fixtures on the shared set" -ForegroundColor DarkYellow
         }
     }
+}
+foreach ($cfg in $configs) {
+    foreach ($tier in $tierStats[$cfg].Keys) {
+        $ts = $tierStats[$cfg][$tier]; $tm = $ts.Metrics
+        Write-Host ("  tier {0,-26} {1,-10} lane={2,-4} valid={3,3} pass@1={4,5}%  fcr={5}  cost={6}" -f $cfg, $tier, $ts.Lanes, $tm.Valid, $tm.PassAt1, (Format-FcrBound $tm), (Format-Usd $ts.MedianCost)) -ForegroundColor DarkCyan
+    }
+}
+foreach ($tr in $taxResults) {
+    $t = $tr.Tax
+    $ci = if ($null -ne $t.CiLowPp) { '[{0:0.0}, {1:0.0}]' -f $t.CiLowPp, $t.CiHighPp } else { 'n/a' }
+    Write-Host ("  tax  {0,-26} {1,-10} n={2,3} pass@1 tax={3:+0.0;-0.0;0.0}pp CI95={4} non-inferior={5} cost ratio={6}{7}" -f $tr.Config, $tr.Tier, $t.Fixtures, $t.TaxPp, $ci,
+        $(if ($null -eq $t.NonInferior) { 'n/a' } else { $t.NonInferior }), $(if ($null -ne $t.CostRatio) { $t.CostRatio } else { 'n/a' }),
+        $(if ($tr.VisibleOnly) { ' (visible-only)' } else { '' })) -ForegroundColor Magenta
 }
 Write-Host "Wrote $OutFile" -ForegroundColor Cyan
