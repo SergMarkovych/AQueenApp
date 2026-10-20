@@ -1,4 +1,3 @@
-using System.Text.Json;
 using AQueen.App.Engine.Baseline;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
@@ -6,7 +5,6 @@ using AQueen.Types;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
-using AQueen.Types.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -28,8 +26,6 @@ namespace AQueen.App.BackgroundTasks
     // orchestrator records into.
     public sealed class RunModeDispatcher(ILogger<RunModeDispatcher> logger) : IRunModeDispatcher
     {
-        private const int MaxRecordedFailedCriteria = 10;
-
         public async Task<Outcome> DispatchAsync(
             RunMode mode,
             Ulid runId,
@@ -161,42 +157,13 @@ namespace AQueen.App.BackgroundTasks
             ArgumentNullException.ThrowIfNull(writer);
             ArgumentNullException.ThrowIfNull(outcome);
 
-            var kind = outcome.Result == OutcomeResult.Success
-                ? MemoryEventKind.Decision
-                : MemoryEventKind.Failure;
+            var kind = OutcomeMemoryProjection.KindFor(outcome);
 
             // Conflict key = the goal (the stable task identity across runs): re-running
             // the same goal to a different decision surfaces a contradiction. TaskId is
             // minted per-run (Planner) so it can NEVER collide — it would make conflict
             // detection dead code. The writer trims/normalizes the subject.
-
-            // WHY CriticNotes is excluded: it is LLM-authored free text shaped by the run's
-            // own content, so storing it would open an agent -> critic notes -> memory ->
-            // future run's prompt injection channel. Criterion ids and StopCondition are
-            // machine-generated and carry the actionable signal at no injection risk.
-            //
-            // The three original fields stay FIRST and failedCriteria is capped: the recall
-            // renderer truncates content at 500 chars (AB#771), so an unbounded criteria
-            // list would push the useful fields past the cut.
-            //
-            // AB#774: memoryUnavailable tags a verdict the memory outage lifted, so recall
-            // can tell infrastructure-driven Concerns from task learning. It is the exception
-            // TYPE only (machine-generated), and absent when memory was available.
-            var content = JsonSerializer.SerializeToElement(
-                new
-                {
-                    result = outcome.Result.ToString(),
-                    criticVerdict = outcome.CriticVerdict.ToString(),
-                    totalSteps = outcome.TotalSteps,
-                    memoryUnavailable = outcome.MemoryUnavailableReason,
-                    failedCriteria = outcome.SuccessCriteria
-                        .Where(c => c.Status == CriterionStatus.Fail)
-                        .Select(c => c.CriterionId)
-                        .Take(MaxRecordedFailedCriteria)
-                        .ToArray(),
-                    stopCondition = outcome.FailureHandling?.StopCondition.ToString(),
-                },
-                AQueenJson.Options);
+            var content = OutcomeMemoryProjection.ContentFor(outcome);
 
             // Best-effort: the run's outcome is already durably written by Queen, so a
             // memory-write failure must NOT fail an otherwise-complete run — log and move on.
@@ -206,7 +173,7 @@ namespace AQueen.App.BackgroundTasks
                     runId,
                     kind,
                     goal,
-                    "post-verify governed outcome",
+                    OutcomeMemoryProjection.Reason,
                     content,
                     ct).ConfigureAwait(false);
 

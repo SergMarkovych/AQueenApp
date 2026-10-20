@@ -319,7 +319,7 @@ public sealed class Queen
         var results = new List<ProvenanceCheckResult>(recall.Claims.Count);
         foreach (var claim in recall.Claims)
         {
-            results.Add(new ProvenanceCheckResult(claim.EventId, claim.SourceRunId, Resolved: false, reason));
+            results.Add(new ProvenanceCheckResult(claim.EventId, claim.SourceRunId, ProvenanceStatus.SourceUnreadable, reason));
         }
         return results;
     }

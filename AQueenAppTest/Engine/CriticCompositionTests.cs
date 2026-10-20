@@ -174,9 +174,9 @@ namespace AQueen.Tests.Engine
         }
 
         private static ProvenanceCheckResult Resolved() =>
-            new(Ulid.New(), Ulid.New(), Resolved: true, "chains to a completed run tree");
+            new(Ulid.New(), Ulid.New(), ProvenanceStatus.Resolved, "chains to a completed run tree");
 
         private static ProvenanceCheckResult Unresolved() =>
-            new(Ulid.New(), Ulid.New(), Resolved: false, "no completed run for that id");
+            new(Ulid.New(), Ulid.New(), ProvenanceStatus.SourceMissing, "no completed run for that id");
     }
 }
