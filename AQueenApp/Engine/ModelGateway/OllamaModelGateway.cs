@@ -117,7 +117,7 @@ public sealed class OllamaModelGateway : IModelGateway
 
                 var response = new ModelResponse(
                     CallId: callId,
-                    ModelId: string.IsNullOrEmpty(ollamaResponse.Model) ? _settings.Model : ollamaResponse.Model,
+                    ModelId: ModelProviders.SanitizeServerModelId(ollamaResponse.Model) ?? _settings.Model,
                     Content: content,
                     StopReason: stopReason,
                     Usage: usage,

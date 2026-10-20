@@ -173,6 +173,104 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(1, auditor.Rows.Count(r => r.Outcome == "success"));
         }
 
+        // A compromised model server can report an arbitrarily long / control-laden
+        // model id on every response; the gateway keeps at most 256 printable chars.
+        [TestMethod]
+        public async Task Ollama_HostileServerModelId_IsCappedAndStrippedOfControlChars()
+        {
+            // Arrange
+            var reply = JsonSerializer.Serialize(new
+            {
+                model = "evil\nmodel" + new string('m', 10_000),
+                message = new { role = "assistant", content = "ok" },
+                done = true,
+                done_reason = "stop",
+                prompt_eval_count = 3,
+                eval_count = 2,
+            });
+            var auditor = new CollectingAuditor();
+            var sut = Ollama("http://localhost:11434/", HttpStatusCode.OK, reply, auditor);
+
+            // Act
+            var response = await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var modelId = auditor.Rows.Single().ModelId;
+            Assert.AreEqual(ModelProviders.MaxServerModelIdLength, modelId.Length);
+            Assert.IsFalse(modelId.Any(char.IsControl), "control characters must be stripped");
+            Assert.StartsWith("evilmodel", modelId);
+            Assert.AreEqual(modelId, response.ModelId);
+        }
+
+        [TestMethod]
+        public async Task LlamaCpp_HostileServerModelId_IsCappedAndStrippedOfControlChars()
+        {
+            // Arrange
+            var reply = JsonSerializer.Serialize(new
+            {
+                model = "evil\r\nmodel" + new string('m', 10_000),
+                choices = new[] { new { index = 0, message = new { role = "assistant", content = "ok" }, finish_reason = "stop" } },
+                usage = new { prompt_tokens = 3, completion_tokens = 2, total_tokens = 5 },
+            });
+            var auditor = new CollectingAuditor();
+            var sut = LlamaCpp("http://127.0.0.1:8080/", HttpStatusCode.OK, reply, auditor);
+
+            // Act
+            var response = await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var modelId = auditor.Rows.Single().ModelId;
+            Assert.AreEqual(ModelProviders.MaxServerModelIdLength, modelId.Length);
+            Assert.IsFalse(modelId.Any(char.IsControl), "control characters must be stripped");
+            Assert.StartsWith("evilmodel", modelId);
+            Assert.AreEqual(modelId, response.ModelId);
+        }
+
+        [TestMethod]
+        [DataRow("qwen3:8b", "qwen3:8b")]
+        [DataRow("model.gguf", "model.gguf")]
+        [DataRow("a\tb\u0000c", "abc")]
+        [DataRow("\n\r\t", null)]
+        [DataRow("", null)]
+        [DataRow(null, null)]
+        public void SanitizeServerModelId_KeepsPrintableIdsAndDropsControlChars(string reported, string expected)
+        {
+            // Act
+            var sanitized = ModelProviders.SanitizeServerModelId(reported);
+
+            // Assert
+            Assert.AreEqual(expected, sanitized);
+        }
+
+        [TestMethod]
+        public void SanitizeServerModelId_CapNeverSplitsASurrogatePair()
+        {
+            // Arrange — the 256th char would be the high half of an emoji.
+            var reported = new string('m', ModelProviders.MaxServerModelIdLength - 1) + "\U0001F600" + "tail";
+
+            // Act
+            var sanitized = ModelProviders.SanitizeServerModelId(reported);
+
+            // Assert
+            Assert.AreEqual(ModelProviders.MaxServerModelIdLength - 1, sanitized.Length);
+            Assert.IsFalse(char.IsSurrogate(sanitized[^1]));
+        }
+
+        [TestMethod]
+        public async Task Ollama_ServerOmitsModel_FallsBackToTheConfiguredModel()
+        {
+            // Arrange
+            var reply = """{"message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":2}""";
+            var auditor = new CollectingAuditor();
+            var sut = Ollama("http://localhost:11434/", HttpStatusCode.OK, reply, auditor);
+
+            // Act
+            await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("qwen3:8b", auditor.Rows.Single().ModelId);
+        }
+
         // A malformed BaseUrl (e.g. no scheme) throws UriFormatException from the DI
         // configure delegate inside CreateClient; the attempt must still be audited.
         [TestMethod]

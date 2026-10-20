@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 
 namespace AQueen.App.Engine.ModelGateway;
 
@@ -22,6 +23,9 @@ internal static class ModelProviders
     // (AnthropicMessagesClient), so every call goes to the SDK's default endpoint.
     public const string AnthropicHost = "api.anthropic.com";
 
+    // Longest server-reported model id kept on a response and its audit row.
+    public const int MaxServerModelIdLength = 256;
+
     // Maps a configured provider name onto its canonical identifier the way the
     // single-provider DI selection does: case-insensitive, and anything that is
     // not ollama / llamacpp / claude-cli selects the Anthropic gateway.
@@ -39,6 +43,39 @@ internal static class ModelProviders
         }
 
         return string.Equals(name, ClaudeCli, StringComparison.OrdinalIgnoreCase) ? ClaudeCli : Anthropic;
+    }
+
+    // A model id reported by an HTTP model server is untrusted input that lands in
+    // every audit row: control characters are dropped and the rest is capped at
+    // MaxServerModelIdLength (never ending on half a surrogate pair). Null when
+    // nothing is left, so the caller falls back to its configured model id.
+    public static string? SanitizeServerModelId(string? reported)
+    {
+        if (string.IsNullOrEmpty(reported))
+        {
+            return null;
+        }
+
+        var builder = new StringBuilder(Math.Min(reported.Length, MaxServerModelIdLength));
+        foreach (var c in reported)
+        {
+            if (builder.Length == MaxServerModelIdLength)
+            {
+                break;
+            }
+
+            if (!char.IsControl(c))
+            {
+                builder.Append(c);
+            }
+        }
+
+        if (builder.Length > 0 && char.IsHighSurrogate(builder[^1]))
+        {
+            builder.Length--;
+        }
+
+        return builder.Length == 0 ? null : builder.ToString();
     }
 
     public static string? HostOf(Uri? baseAddress)

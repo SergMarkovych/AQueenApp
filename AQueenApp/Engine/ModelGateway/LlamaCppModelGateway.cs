@@ -110,7 +110,7 @@ public sealed class LlamaCppModelGateway : IModelGateway
                 var attemptEnd = _clock.GetUtcNow();
                 var content = MapResponseContent(openAiResponse);
                 var stopReason = MapStopReason(openAiResponse, content);
-                var modelId = string.IsNullOrEmpty(openAiResponse.Model) ? _settings.ModelLabel : openAiResponse.Model;
+                var modelId = ModelProviders.SanitizeServerModelId(openAiResponse.Model) ?? _settings.ModelLabel;
 
                 var usage = new ModelUsage(
                     InputTokens: openAiResponse.Usage?.PromptTokens ?? 0,
