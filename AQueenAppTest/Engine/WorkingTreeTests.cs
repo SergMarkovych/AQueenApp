@@ -50,6 +50,58 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void TryEnumerate_BuildArtifactDirsOverTheLimit_AreSkippedNotCounted()
+        {
+            // Arrange: build output alone exceeds the limit; callers drop these paths anyway.
+            foreach (var dir in new[] { "bin", "obj", "node_modules", Path.Combine("tests", "obj") })
+            {
+                Directory.CreateDirectory(Path.Combine(_root, dir));
+                for (var i = 0; i < 10; i++)
+                {
+                    File.WriteAllText(Path.Combine(_root, dir, $"a{i}.dll"), "x");
+                }
+            }
+            Directory.CreateDirectory(Path.Combine(_root, "tests"));
+            File.WriteAllText(Path.Combine(_root, "tests", "ATests.cs"), "x");
+            File.WriteAllText(Path.Combine(_root, "Program.cs"), "x");
+
+            // Act
+            var listed = WorkingTree.TryEnumerate(_root, out var entries, maxEntries: 10);
+
+            // Assert
+            Assert.IsTrue(listed, "build output must not count toward the limit");
+            CollectionAssert.AreEquivalent(
+                new[] { "Program.cs", "tests/ATests.cs" },
+                entries.Select(e => e.RelativePath).ToArray());
+        }
+
+        [TestMethod]
+        public void TryEnumerate_LinkNamedLikeABuildArtifactDir_IsSkippedAsTheCallersFilterDid()
+        {
+            // Arrange: FileBaseline and RubricEvidence already dropped any path with a bin/obj segment.
+            var outside = _root + "-outside";
+            Directory.CreateDirectory(outside);
+            File.WriteAllText(Path.Combine(outside, "Injected.cs"), "x");
+            Directory.CreateDirectory(Path.Combine(_root, "tests"));
+            File.WriteAllText(Path.Combine(_root, "tests", "ATests.cs"), "x");
+            try
+            {
+                DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "tests", "bin"), outside);
+
+                // Act
+                WorkingTree.TryEnumerate(_root, out var entries);
+
+                // Assert
+                CollectionAssert.AreEquivalent(new[] { "tests/ATests.cs" }, entries.Select(e => e.RelativePath).ToArray());
+            }
+            finally
+            {
+                DirectoryLinks.DeleteLinksUnder(_root);
+                Directory.Delete(outside, recursive: true);
+            }
+        }
+
+        [TestMethod]
         public void TryEnumerate_OverTheEntryLimit_ReturnsFalseWithNoEntries()
         {
             // Arrange

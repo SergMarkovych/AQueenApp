@@ -12,7 +12,8 @@ namespace AQueen.App.Engine.Runtime;
 // is walked as an ordinary file or directory.
 // AB#835: a link target is expanded at most once per walk, so links that reach one
 // directory by many paths (a junction diamond) stay linear; a later link to it is still
-// yielded. A walk that visits more than maxEntries items fails rather than truncating.
+// yielded. A walk that visits more than maxEntries items fails rather than truncating. A
+// BuildArtifactDirs name is skipped, not walked or counted: every caller drops those paths.
 internal static class WorkingTree
 {
     internal const int MaxEntries = 100_000;
@@ -64,6 +65,10 @@ internal static class WorkingTree
             var (current, prefix, chain) = pending.Pop();
             foreach (var info in current.EnumerateFileSystemInfos("*", OneLevel))
             {
+                if (BuildArtifactDirs.Names.Contains(info.Name))
+                {
+                    continue;
+                }
                 if (++visited > maxEntries)
                 {
                     entries = [];
