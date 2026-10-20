@@ -25,6 +25,13 @@
 
 $script:RiskTierOrder = @('low', 'medium', 'high')
 
+# Fewest paired fixtures a tier needs before the non-inferiority verdict is issued. Below
+# it the fixture bootstrap can collapse to a point (n=4 identical rates gives CI [0, 0])
+# and would read as "non-inferior" with no real evidence; such a tier is INCONCLUSIVE.
+$script:MinNonInferiorityFixtures = 10
+
+function Get-MinNonInferiorityFixtures { return $script:MinNonInferiorityFixtures }
+
 function Get-FixtureRiskTierMap {
     param([string] $FixturesRoot)
     $map = @{}
@@ -155,7 +162,9 @@ function Get-PassRate {
 #   CI = percentile bootstrap over fixtures (seeded, so a re-score is reproducible).
 #   McNemar = exact, over per-run pairs matched by (fixture, trial).
 #   non-inferior = the CI's upper tax bound <= MarginPp, i.e. the lower bound of
-#     pass@1(arm) - pass@1(A-prime) >= -delta. Never read from the point estimate.
+#     pass@1(arm) - pass@1(A-prime) >= -delta. Never read from the point estimate, and
+#     issued only with >= MinNonInferiorityFixtures paired fixtures; below that the tax
+#     and CI are still reported but Verdict is INCONCLUSIVE and NonInferior is null.
 #   cost ratio = median USD/run (arm) / median USD/run (A-prime); cost tax = ratio - 1.
 function Get-CapabilityTax {
     param(
@@ -193,6 +202,7 @@ function Get-CapabilityTax {
     }
 
     $tax = $null; $ciLo = $null; $ciHi = $null; $nonInf = $null
+    $minN = Get-MinNonInferiorityFixtures
     if ($n -ge 1) { $tax = 100.0 * ($sumA - $sumX) / $n }
     if ($n -ge 2 -and $BootstrapSamples -ge 1) {
         $rng = [System.Random]::new($Seed)
@@ -205,8 +215,9 @@ function Get-CapabilityTax {
         [array]::Sort($means)
         $ciLo = $means[[int][math]::Floor(0.025 * $BootstrapSamples)]
         $ciHi = $means[[int][math]::Max(0, [math]::Ceiling(0.975 * $BootstrapSamples) - 1)]
-        $nonInf = ($ciHi -le $MarginPp)
+        if ($n -ge $minN) { $nonInf = ($ciHi -le $MarginPp) }
     }
+    $verdict = if ($n -lt $minN) { "INCONCLUSIVE (n<$minN)" } elseif ($nonInf) { 'NON-INFERIOR' } else { 'NOT-NON-INFERIOR' }
 
     $medCostA = Get-Median $costA; $medCostX = Get-Median $costX
     $ratio = if ($null -ne $medCostA -and $null -ne $medCostX -and $medCostA -gt 0) { $medCostX / $medCostA } else { $null }
@@ -221,6 +232,8 @@ function Get-CapabilityTax {
         CiHighPp         = if ($null -ne $ciHi) { [math]::Round($ciHi, 1) } else { $null }
         MarginPp         = $MarginPp
         NonInferior      = $nonInf
+        Verdict          = $verdict
+        MinFixtures      = $minN
         Lost             = $lost
         Gained           = $gained
         McNemarP         = Get-McNemarExactP -Lost $lost -Gained $gained

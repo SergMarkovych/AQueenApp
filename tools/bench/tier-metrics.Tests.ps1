@@ -92,7 +92,8 @@ Assert-Equal '1/0' ("{0}/{1}" -f $t.Lost, $t.Gained) 'McNemar discordant runs lo
 Assert-Equal 1.0   $t.McNemarP 'McNemar p for a single flip'
 Assert-Equal 0.0   $t.CiLowPp 'bootstrap CI lower bound (P(all-zero resample)=0.30 > 2.5%)'
 Assert-Equal 50.0  $t.CiHighPp 'bootstrap CI upper bound (P(all-.5 resample)=0.037 > 2.5%)'
-Assert-Equal $false $t.NonInferior 'upper tax bound 50 pp > delta 5 pp -> not non-inferior'
+Assert-Equal $null $t.NonInferior '3 paired fixtures < min-n -> no non-inferiority verdict'
+Assert-Equal 'INCONCLUSIVE (n<10)' $t.Verdict '3 paired fixtures -> INCONCLUSIVE, tax + CI still reported'
 Assert-Equal 0.5   $t.CostRatio 'cost ratio = median arm / median A-prime'
 Assert-Equal (-50.0) $t.CostTaxPct 'cost tax = ratio - 1'
 Assert-Equal 1000.0 $t.BaselineMedianMs 'median latency A-prime'
@@ -104,13 +105,28 @@ $same = @(1..10 | ForEach-Object { New-Run "g$_" 1 ($_ % 2 -eq 0) $null 100 })
 $tSame = Get-CapabilityTax -BaselineRuns $same -ArmRuns $same -BootstrapSamples 500 -MarginPp 5
 Assert-Equal 0.0   $tSame.TaxPp 'identical arms -> tax 0'
 Assert-Equal '0,0' "$($tSame.CiLowPp),$($tSame.CiHighPp)" 'identical arms -> CI [0, 0]'
-Assert-Equal $true $tSame.NonInferior 'identical arms are non-inferior within delta'
+Assert-Equal 10 (Get-MinNonInferiorityFixtures) 'min-n threshold is the named constant (10)'
+Assert-Equal $true $tSame.NonInferior 'n=10 identical arms -> verdict computed: non-inferior within delta'
+Assert-Equal 'NON-INFERIOR' $tSame.Verdict 'n=10 -> NON-INFERIOR verdict'
+
+$four = @(1..4 | ForEach-Object { New-Run "q$_" 1 $true $null 100 })
+$tFour = Get-CapabilityTax -BaselineRuns $four -ArmRuns $four -BootstrapSamples 500 -MarginPp 5
+Assert-Equal '0,0' "$($tFour.CiLowPp),$($tFour.CiHighPp)" 'n=4 identical rates -> point CI [0, 0] still shown'
+Assert-Equal $null $tFour.NonInferior 'n=4 identical rates -> NOT non-inferior (no verdict)'
+Assert-Equal 'INCONCLUSIVE (n<10)' $tFour.Verdict 'n=4 identical rates -> INCONCLUSIVE'
+
+$tenWorse = @(1..10 | ForEach-Object { New-Run "w$_" 1 $false $null 100 })
+$tenBase  = @(1..10 | ForEach-Object { New-Run "w$_" 1 $true $null 100 })
+$tWorse = Get-CapabilityTax -BaselineRuns $tenBase -ArmRuns $tenWorse -BootstrapSamples 500 -MarginPp 5
+Assert-Equal $false $tWorse.NonInferior 'n=10 arm 100 pp worse -> verdict computed: not non-inferior'
+Assert-Equal 'NOT-NON-INFERIOR' $tWorse.Verdict 'n=10 -> NOT-NON-INFERIOR verdict'
 Assert-Equal $null $tSame.CostRatio 'no recorded cost -> cost ratio n/a, never a fabricated $0'
 
 $tOne = Get-CapabilityTax -BaselineRuns @(New-Run h1 1 $true 0 10) -ArmRuns @(New-Run h1 1 $false 0.1 10)
 Assert-Equal 100.0 $tOne.TaxPp 'single shared fixture still has a point tax'
 Assert-Equal $null $tOne.CiLowPp 'single shared fixture -> no CI'
 Assert-Equal $null $tOne.NonInferior 'single shared fixture -> non-inferiority n/a'
+Assert-Equal 'INCONCLUSIVE (n<10)' $tOne.Verdict 'single shared fixture -> INCONCLUSIVE'
 Assert-Equal $null $tOne.CostRatio 'A-prime median cost $0 -> ratio n/a (no divide by zero)'
 
 $tNone = Get-CapabilityTax -BaselineRuns @(New-Run z1 1 $true) -ArmRuns @(New-Run z2 1 $true)
@@ -160,10 +176,12 @@ try {
     Assert-True ($md -match '\| gov \| medium \| Governed \| Full \| 2 \(1\) \| 100% \|[^\n]*\| \$0\.2500 \(1\) \|') 'gov medium: driver error excluded, recorded cost reported'
     Assert-True ($md -match '\| aprime \| high \| APrime \| n/a \| 2 \(2\) \| 50% \|[^\n]*\| 50% \| 1/2 \|') 'aprime high: lane n/a, fcr shown as rate when non-zero'
     Assert-True ($md.Contains('## Capability tax vs A-prime `aprime` (ADR-0023 D6)')) 'tax baseline auto-detected as the all-APrime config'
-    Assert-True ($md -match '\| gov \| low \| 2 \| 75% \| 50% \| \+25\.0 \| \[0\.0, 50\.0\] \| 1/0 of 4 \(1\.000\) \| no \(5 pp\) \|') 'gov low tax: +25 pp, CI, McNemar, not non-inferior'
-    Assert-True ($md -match '\| gov \| high \| 1 \| 50% \| 0% \| \+50\.0 \| n/a \|[^\n]*\| n/a \(<2 fixtures\) \|') 'gov high tax: one fixture -> CI n/a'
+    Assert-True ($md -match '\| gov \| low \| 2 \| 75% \| 50% \| \+25\.0 \| \[0\.0, 50\.0\] \| 1/0 of 4 \(1\.000\) \| INCONCLUSIVE \(n<10\) \|') 'gov low tax: +25 pp, CI, McNemar, n=2 -> INCONCLUSIVE'
+    Assert-True ($md -match '\| gov \| high \| 1 \| 50% \| 0% \| \+50\.0 \| n/a \|[^\n]*\| INCONCLUSIVE \(n<10\) \|') 'gov high tax: one fixture -> CI n/a, INCONCLUSIVE'
     Assert-True (-not ($md -match '\| gov \| medium \| \d+ \| ')) 'no tax row for a tier the baseline never ran'
     Assert-True ($out -match 'tier gov\s+low\s+lane=Full') 'console prints per-tier lines'
+    Assert-True ($md.Contains('Estimator: the mean over those fixtures of the per-fixture pass-rate difference')) 'report header states the tax estimator'
+    Assert-True (-not ($md -match 'yes \(5 pp\)|no \(5 pp\)')) 'no verdict issued for any tier below min-n'
 
     $bad = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'metrics.ps1') -ResultsRoot $resultsRoot -K 2 -OutFile $mdPath -FixturesRoot $FixturesRoot -TaxBaselineConfig nope 2>&1 | Out-String)
     Assert-True ($LASTEXITCODE -ne 0) 'unknown -TaxBaselineConfig fails loud'

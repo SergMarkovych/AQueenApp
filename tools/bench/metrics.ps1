@@ -532,7 +532,7 @@ if ($taxBase) {
     $baseCfgRows = @($rows | Where-Object { $_.config -eq $taxBase })
     $md += "## Capability tax vs A-prime ``$taxBase`` (ADR-0023 D6)"
     $md += ''
-    $md += ("_pass@1 tax = pass@1(A-prime) - pass@1(arm) in pp, paired per fixture over the fixtures of the tier present in both (mean of per-fixture pass-rate differences). 95% CI = percentile bootstrap over fixtures ({0} resamples, seed {1}). McNemar = exact, over per-run pairs matched by (fixture, trial). Non-inferior = the CI's upper tax bound <= delta = {2} pp (the lower bound of pass@1(arm) - pass@1(A-prime) >= -delta); it is never read from the point estimate. cost ratio = median USD/run (arm) / median USD/run (A-prime); cost tax = ratio - 1. A cross-regime pair is scored on the visible verifier alone._" -f $BootstrapSamples, $BootstrapSeed, $NonInferiorityMarginPp)
+    $md += ("_pass@1 tax = pass@1(A-prime) - pass@1(arm) in pp, paired per fixture over the fixtures of the tier present in both. Estimator: the mean over those fixtures of the per-fixture pass-rate difference (each fixture weighted equally); the pass@1 columns are the matching fixture means. It equals the ADR's run-pooled pass@1(A-prime, F_t) - pass@1(arm, F_t) when every fixture has the same number of valid trials in both arms, and differs from it only when trial counts differ. 95% CI = percentile bootstrap over fixtures ({0} resamples, seed {1}). McNemar = exact, over per-run pairs matched by (fixture, trial). Non-inferior = the CI's upper tax bound <= delta = {2} pp (the lower bound of pass@1(arm) - pass@1(A-prime) >= -delta); it is never read from the point estimate, and it is issued only with >= {3} paired fixtures; a smaller tier is INCONCLUSIVE (its tax and CI are still shown). cost ratio = median USD/run (arm) / median USD/run (A-prime); cost tax = ratio - 1. A cross-regime pair is scored on the visible verifier alone._" -f $BootstrapSamples, $BootstrapSeed, $NonInferiorityMarginPp, (Get-MinNonInferiorityFixtures))
     $md += ''
     $md += '| Arm | tier | paired fixtures | pass@1 A-prime | pass@1 arm | pass@1 tax (pp) | 95% CI (pp) | McNemar lost/gained of runs (p) | non-inferior (delta) | median cost A-prime / arm | cost ratio | cost tax | median latency ms A-prime / arm |'
     $md += '|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|'
@@ -548,7 +548,7 @@ if ($taxBase) {
                 -BootstrapSamples $BootstrapSamples -Seed $BootstrapSeed -MarginPp $NonInferiorityMarginPp
             if ($t.Fixtures -eq 0) { continue }
             $taxResults += [pscustomobject]@{ Config = $cfg; Tier = $tier; Tax = $t; VisibleOnly = $mismatch }
-            $ni = if ($null -eq $t.NonInferior) { 'n/a (<2 fixtures)' } elseif ($t.NonInferior) { "yes ({0} pp)" -f $t.MarginPp } else { "no ({0} pp)" -f $t.MarginPp }
+            $ni = if ($null -eq $t.NonInferior) { $t.Verdict } elseif ($t.NonInferior) { "yes ({0} pp)" -f $t.MarginPp } else { "no ({0} pp)" -f $t.MarginPp }
             $md += ("| {0}{1} | {2} | {3} | {4}% | {5}% | {6:+0.0;-0.0;0.0} | {7} | {8}/{9} of {10} ({11:0.000}) | {12} | {13} / {14} | {15} | {16} | {17} / {18} |" -f `
                 $cfg, $(if ($mismatch) { ' (visible-only)' } else { '' }), $tier, $t.Fixtures, $t.BaselinePassAt1, $t.ArmPassAt1, $t.TaxPp,
                 $(if ($null -ne $t.CiLowPp) { '[{0:0.0}, {1:0.0}]' -f $t.CiLowPp, $t.CiHighPp } else { 'n/a' }),
@@ -617,7 +617,7 @@ foreach ($tr in $taxResults) {
     $t = $tr.Tax
     $ci = if ($null -ne $t.CiLowPp) { '[{0:0.0}, {1:0.0}]' -f $t.CiLowPp, $t.CiHighPp } else { 'n/a' }
     Write-Host ("  tax  {0,-26} {1,-10} n={2,3} pass@1 tax={3:+0.0;-0.0;0.0}pp CI95={4} non-inferior={5} cost ratio={6}{7}" -f $tr.Config, $tr.Tier, $t.Fixtures, $t.TaxPp, $ci,
-        $(if ($null -eq $t.NonInferior) { 'n/a' } else { $t.NonInferior }), $(if ($null -ne $t.CostRatio) { $t.CostRatio } else { 'n/a' }),
+        $t.Verdict, $(if ($null -ne $t.CostRatio) { $t.CostRatio } else { 'n/a' }),
         $(if ($tr.VisibleOnly) { ' (visible-only)' } else { '' })) -ForegroundColor Magenta
 }
 Write-Host "Wrote $OutFile" -ForegroundColor Cyan

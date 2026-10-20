@@ -124,7 +124,8 @@ across spaces and tokens leak into other positional parameters.
   tax against the A-prime config (`-TaxBaselineConfig`, defaulting to the
   single all-APrime config): pass@1 tax with a fixture-bootstrap 95% CI,
   McNemar over per-run pairs, non-inferiority at `-NonInferiorityMarginPp`
-  (5), and the cost ratio. Tests: `tier-metrics.Tests.ps1`.
+  (5; issued only with >= 10 paired fixtures, else `INCONCLUSIVE (n<10)`),
+  and the cost ratio. Tests: `tier-metrics.Tests.ps1`.
 
 ## Unattended real-chore run (ADR-0012 gate)
 
