@@ -7,6 +7,8 @@ namespace AQueen.App.Engine.Runtime;
 // Used to evaluate FileUnchangedCheck: capture at run start, compare later.
 internal sealed class FileBaseline
 {
+    private const string LinkHashPrefix = "link:";
+
     private readonly Dictionary<string, string> _hashes;
 
     private FileBaseline(Dictionary<string, string> hashes) => _hashes = hashes;
@@ -30,9 +32,9 @@ internal sealed class FileBaseline
 
         if (Directory.Exists(fullRoot))
         {
-            foreach (var file in Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories))
+            foreach (var entry in WorkingTree.Enumerate(fullRoot))
             {
-                var rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
+                var rel = entry.RelativePath;
                 // AB#313: skip build/cache output regardless of glob. A src-only
                 // edit rebuilds and copies fresh assemblies into tests/**/bin,
                 // which "tests/**" matches — without this the baseline would
@@ -42,9 +44,21 @@ internal sealed class FileBaseline
                 {
                     continue;
                 }
-                if (GlobMatcher.Matches(rel, glob))
+                // AB#804: a link is recorded, so adding, removing or retargeting one under
+                // the glob is a change. An in-root directory target is also walked under the
+                // link's path (WorkingTree), and an in-root file target is hashed with it.
+                if (entry.LinkTarget is not null)
                 {
-                    hashes[rel] = HashFile(file);
+                    if (WorkingTree.LinkCouldHideMatch(rel, glob))
+                    {
+                        hashes[rel] = entry.FullPath is { } target && File.Exists(target)
+                            ? LinkHashPrefix + entry.LinkTarget + "|" + HashFile(target)
+                            : LinkHashPrefix + entry.LinkTarget;
+                    }
+                }
+                else if (GlobMatcher.Matches(rel, glob))
+                {
+                    hashes[rel] = HashFile(entry.FullPath!);
                 }
             }
         }

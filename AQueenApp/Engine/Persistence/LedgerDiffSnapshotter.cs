@@ -27,7 +27,7 @@ namespace AQueen.App.Engine.Persistence;
 // over a fabricated one.
 public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
 {
-    private static readonly StringComparer PathKeyComparer =
+    internal static readonly StringComparer PathKeyComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     public DiffSnapshot Compute(Ulid runId, IReadOnlyList<ExecutionLedgerEntry> ledger)
@@ -130,7 +130,7 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
 
     // Only lexical aliases are folded; ".." never reaches here because the
     // dispatcher rejects traversal before a handler runs.
-    private static string NormalizePathKey(string path)
+    internal static string NormalizePathKey(string path)
     {
         var segments = path.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
         var kept = new List<string>(segments.Length);
@@ -230,7 +230,7 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
         return DiffStatus.Modified;
     }
 
-    private static string HashContent(string content)
+    internal static string HashContent(string content)
     {
         if (string.IsNullOrEmpty(content)) { return string.Empty; }
         return FileEditing.ContentSha256(Encoding.UTF8.GetBytes(content));
