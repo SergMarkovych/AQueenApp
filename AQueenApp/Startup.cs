@@ -73,6 +73,9 @@ namespace AQueenApp
             // ahead of routing, so "/" resolves to index.html and the static files
             // short-circuit before MVC. No CORS: the UI only calls its own origin.
             // The UI has no auth (v1) — keep the host bound to localhost.
+            // AB#814: CSP / frame / sniffing / referrer headers on every response,
+            // registered first because the static files short-circuit.
+            app.UseSecurityHeaders();
             app.UseDefaultFiles();
             app.UseStaticFiles();
 

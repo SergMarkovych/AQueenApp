@@ -112,6 +112,44 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task GetAppJs_BuildsEveryHrefWithHashFor()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert — AB#814: links only point inside the app (hash routes built by
+            // hashFor), so a future `href: data.url` cannot slip in.
+            Assert.IsFalse(
+                System.Text.RegularExpressions.Regex.IsMatch(script, @"setAttr\([^;]*?'href',(?>\s*)(?!hashFor\()"),
+                "setAttr(…, 'href', …) must use hashFor(…)");
+            Assert.IsFalse(
+                System.Text.RegularExpressions.Regex.IsMatch(script, @"\bhref:(?>\s*)(?!hashFor\()"),
+                "h(…, { href: … }) must use hashFor(…)");
+            Assert.IsFalse(
+                System.Text.RegularExpressions.Regex.IsMatch(script, @"\.(href|src)\s*=[^=]"),
+                "app.js must not assign .href / .src directly");
+        }
+
+        [TestMethod]
+        [DataRow("/")]
+        [DataRow("/app.js")]
+        [DataRow("/api/runs")]
+        public async Task Responses_CarryTheSecurityHeaders(string path)
+        {
+            // Act
+            var response = await _client.GetAsync(new Uri(path, UriKind.Relative));
+
+            // Assert — AB#814: no framing, no foreign script, no sniffing, no referrer.
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual(
+                "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+                string.Join(",", response.Headers.GetValues("Content-Security-Policy")));
+            Assert.AreEqual("DENY", string.Join(",", response.Headers.GetValues("X-Frame-Options")));
+            Assert.AreEqual("nosniff", string.Join(",", response.Headers.GetValues("X-Content-Type-Options")));
+            Assert.AreEqual("no-referrer", string.Join(",", response.Headers.GetValues("Referrer-Policy")));
+        }
+
+        [TestMethod]
         public async Task GetHealth_StillServed()
         {
             // Act
