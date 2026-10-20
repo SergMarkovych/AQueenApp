@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using AQueen.App.Engine.Runtime;
 
 namespace AQueen.App.Engine.ModelGateway;
 
@@ -117,6 +118,10 @@ public sealed class ClaudeCliProcess : IClaudeCliProcess
                     if (upper.Contains(marker)) { sensitive = true; break; }
                 }
             }
+            // AB#818: also the host's own credentials the markers miss (the ledger HMAC
+            // key, Comms / Telegram configuration). No ANTHROPIC_ rule here: the CLI
+            // reads its own ANTHROPIC_* configuration.
+            if (!sensitive) { sensitive = ChildEnvironment.IsHostCredential(key); }
             if (sensitive) { remove.Add(key); }
         }
         foreach (var key in remove) { env.Remove(key); }
