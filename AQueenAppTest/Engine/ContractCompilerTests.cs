@@ -9,6 +9,8 @@ using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Time;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -168,7 +170,7 @@ namespace AQueen.Tests.Engine
 
             var contract = await CompileContractAsync(compiler, "fix the test").ConfigureAwait(false);
 
-            var violations = ContractValidator.Validate(contract);
+            var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
             Assert.AreEqual(0, violations.Count,
                 "Compiler must only return contracts that pass the runtime validator: "
                 + string.Join("; ", violations));
@@ -300,28 +302,45 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public async Task CompileAsync_ProposalBelowFloor_RefusesGovernanceWeakeningWithoutRegenerating()
+        public async Task CompileAsync_ProposalBelowFloor_IsIgnoredAndLogged_FloorWins()
         {
             var gateway = new FakeModelGateway(_ => CompileResponse(ValidDraft(riskClass: "low")));
-            var compiler = NewCompiler(gateway);
+            var logger = new CapturingLogger();
+            var compiler = NewCompiler(gateway, logger: logger);
 
-            var refused = await CompileRefusedAsync(compiler, "fix the parser").ConfigureAwait(false);
+            var contract = await CompileContractAsync(compiler, "fix the parser").ConfigureAwait(false);
 
-            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
-            Assert.AreEqual(1, gateway.CallCount, "A refusal-class check never regenerates");
-            StringAssert.Contains(refused.Detail, "medium");
+            Assert.AreEqual(RiskClass.Medium, contract.RiskClass);
+            Assert.AreEqual(1, gateway.CallCount, "An ignored proposal must not trigger a regeneration");
+            Assert.AreEqual(1, logger.Warnings.Count);
+            StringAssert.Contains(logger.Warnings[0], "low");
+            StringAssert.Contains(logger.Warnings[0], "medium");
         }
 
         [TestMethod]
-        public async Task CompileAsync_HighPolicyFloor_ProposalOfMediumIsRefused()
+        public async Task CompileAsync_HighPolicyFloor_ProposalOfMediumIsIgnored_CompilesAtHigh()
         {
+            var logger = new CapturingLogger();
             var compiler = NewCompiler(
                 new FakeModelGateway(_ => CompileResponse(ValidDraft(riskClass: "medium"))),
-                configure: o => o.ActionCapabilities[ActionKind.RunTests] = ActionCapability.ReadsUntrustedInput | ActionCapability.Destructive);
+                configure: o => o.ActionCapabilities[ActionKind.RunTests] = ActionCapability.ReadsUntrustedInput | ActionCapability.Destructive,
+                logger: logger);
 
-            var refused = await CompileRefusedAsync(compiler, "fix the parser").ConfigureAwait(false);
+            var contract = await CompileContractAsync(compiler, "fix the parser").ConfigureAwait(false);
 
-            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
+            Assert.AreEqual(RiskClass.High, contract.RiskClass);
+            Assert.AreEqual(1, logger.Warnings.Count);
+        }
+
+        [TestMethod]
+        public async Task CompileAsync_ProposalAtOrAboveFloor_LogsNothing()
+        {
+            var logger = new CapturingLogger();
+            var compiler = NewCompiler(new FakeModelGateway(_ => CompileResponse(ValidDraft(riskClass: "medium"))), logger: logger);
+
+            await CompileContractAsync(compiler, "fix the parser").ConfigureAwait(false);
+
+            Assert.AreEqual(0, logger.Warnings.Count);
         }
 
         [TestMethod]
@@ -412,13 +431,19 @@ namespace AQueen.Tests.Engine
         internal static ContractCompiler NewCompiler(
             FakeModelGateway gateway,
             int maxAttempts = 3,
-            Action<ContractCompilerOptions> configure = null)
+            Action<ContractCompilerOptions> configure = null,
+            ILogger<ContractCompiler> logger = null)
         {
-            var planner = new Planner(TimeProvider.System);
             var compilerOptions = new ContractCompilerOptions { MaxAttempts = maxAttempts };
             configure?.Invoke(compilerOptions);
-            return new ContractCompiler(gateway, planner, Options.Create(compilerOptions));
+            return NewCompiler(gateway, Options.Create(compilerOptions), logger);
         }
+
+        internal static ContractCompiler NewCompiler(
+            FakeModelGateway gateway,
+            IOptions<ContractCompilerOptions> options,
+            ILogger<ContractCompiler> logger = null)
+            => new(gateway, new Planner(TimeProvider.System), options, logger ?? NullLogger<ContractCompiler>.Instance);
 
         internal static Task<CompileOutcome> CompileAsync(ContractCompiler compiler, string intent)
             => compiler.CompileAsync(intent, WorkingDir(), Ulid.New(), domain: null, CancellationToken.None);
@@ -442,7 +467,7 @@ namespace AQueen.Tests.Engine
             return (T)outcome;
         }
 
-        private static JsonObject ValidDraft(string riskClass = null)
+        internal static JsonObject ValidDraft(string riskClass = null)
         {
             var draft = new JsonObject
             {
@@ -518,5 +543,24 @@ namespace AQueen.Tests.Engine
             InputTokens: 0, OutputTokens: 0,
             CacheReadTokens: 0, CacheCreationTokens: 0,
             Cost: new AQueen.Types.Money("USD", "0.000000"));
+
+        private sealed class CapturingLogger : ILogger<ContractCompiler>
+        {
+            public List<string> Warnings { get; } = [];
+
+            public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel, EventId eventId, TState state, Exception exception,
+                Func<TState, Exception, string> formatter)
+            {
+                if (logLevel == LogLevel.Warning)
+                {
+                    Warnings.Add(formatter(state, exception));
+                }
+            }
+        }
     }
 }

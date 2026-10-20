@@ -1,4 +1,5 @@
 using AQueen.App.Engine.Deliberation;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
@@ -103,9 +104,9 @@ namespace AQueen.Tests.Types
         }
 
         [TestMethod]
-        public void Validator_DefaultTable_TodaysPlannerContract_HasNoRuleOfTwoViolation()
+        public void Validator_DefaultOptionsTable_TodaysPlannerContract_HasNoRuleOfTwoViolation()
         {
-            var violations = ContractValidator.Validate(PlannerContract());
+            var violations = ContractValidator.Validate(PlannerContract(), new ContractCompilerOptions().RequireActionCapabilities());
 
             Assert.IsFalse(violations.Any(v => v.Contains("rule of two", StringComparison.OrdinalIgnoreCase)), string.Join("; ", violations));
         }

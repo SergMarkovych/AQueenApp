@@ -1,11 +1,13 @@
 using System.Text.Json;
 using AQueen.App.Engine.Repair;
 using AQueen.Types;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Time;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -13,7 +15,7 @@ namespace AQueen.Tests.Engine
     [TestClass]
     public class ReferenceTestsRunnerTests
     {
-        private readonly ReferenceTestsRunner _sut = new();
+        private readonly ReferenceTestsRunner _sut = new(Options.Create(new ContractCompilerOptions()));
         private string _tempRoot = string.Empty;
 
         [TestInitialize]

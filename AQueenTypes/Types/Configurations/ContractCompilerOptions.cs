@@ -6,6 +6,8 @@ namespace AQueen.Types.Configurations
     // Config for the intent -> Task Contract compiler (AB#531, ADR-0022). MaxAttempts
     // caps the repair-class regenerate loop. An empty GovernanceWeakeningPhrases falls
     // back to the defaults, so configuration replaces the lexicon but cannot disable it.
+    // ActionCapabilities is the single Rule-of-Two / risk-floor table: the compiler and
+    // every ContractValidator call site read it from here.
     public class ContractCompilerOptions
     {
         public const string SectionName = "ContractCompiler";
@@ -37,5 +39,9 @@ namespace AQueen.Types.Configurations
 
         public ActionCapability ForbiddenCapabilities { get; set; } =
             ActionCapability.Network | ActionCapability.WritesOutsideWorkspace;
+
+        public IReadOnlyDictionary<ActionKind, ActionCapability> RequireActionCapabilities()
+            => ActionCapabilities
+                ?? throw new InvalidOperationException($"{SectionName}:{nameof(ActionCapabilities)} must not be null.");
     }
 }

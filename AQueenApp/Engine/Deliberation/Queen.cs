@@ -7,11 +7,13 @@ using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
+using AQueen.Types.Configurations;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Serialization;
 using AQueen.Types.Memory;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Deliberation;
 
@@ -39,11 +41,12 @@ public sealed class Queen
     private readonly IMemoryRecall _recall;
     private readonly IMemoryProvenanceResolver _provenanceResolver;
     private readonly IRunPhaseRecorder _phaseRecorder;
+    private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IOptions<ContractCompilerOptions> compilerOptions, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -58,6 +61,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(recall);
         ArgumentNullException.ThrowIfNull(provenanceResolver);
         ArgumentNullException.ThrowIfNull(phaseRecorder);
+        ArgumentNullException.ThrowIfNull(compilerOptions);
         ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
         _critic = critic;
@@ -72,6 +76,7 @@ public sealed class Queen
         _recall = recall;
         _provenanceResolver = provenanceResolver;
         _phaseRecorder = phaseRecorder;
+        _capabilities = compilerOptions.Value.RequireActionCapabilities();
         _logger = logger;
     }
 
@@ -91,7 +96,7 @@ public sealed class Queen
         // The throw propagates to RunExecutionService's catch -> runIndex.Fail,
         // which records the run Failed with the concrete violations. No local
         // try/catch here by design — the propagation IS the failure path.
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, _capabilities);
         if (violations.Count > 0)
         {
             throw new ContractValidationException(violations);

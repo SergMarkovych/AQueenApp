@@ -3,11 +3,13 @@ using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Types;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Time;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -76,7 +78,7 @@ namespace AQueen.Tests.Engine
 
             // Step 1: ReferenceTestsRunner runs the hidden Command (exit 1) and
             // returns Fail for the ref-tests criterion.
-            var runner = new ReferenceTestsRunner();
+            var runner = new ReferenceTestsRunner(Options.Create(new ContractCompilerOptions()));
             var augmented = await runner.RunAsync(contract, antCriteria, CancellationToken.None);
 
             Assert.AreEqual(CriterionStatus.Fail, augmented[0].Status,
@@ -143,7 +145,7 @@ namespace AQueen.Tests.Engine
                 new CriterionResult("ref-tests", CriterionStatus.Pass),
             };
 
-            var runner = new ReferenceTestsRunner();
+            var runner = new ReferenceTestsRunner(Options.Create(new ContractCompilerOptions()));
             var augmented = await runner.RunAsync(contract, antCriteria, CancellationToken.None);
 
             Assert.AreEqual(CriterionStatus.Pass, augmented[0].Status);

@@ -6,6 +6,7 @@ using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Deliberation;
@@ -102,16 +103,23 @@ public sealed class ContractCompiler
     private readonly Planner _planner;
     private readonly int _maxAttempts;
     private readonly List<string> _weakeningPhrases;
-    private readonly Dictionary<ActionKind, ActionCapability> _capabilities;
+    private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ActionCapability _forbidden;
+    private readonly ILogger<ContractCompiler> _logger;
 
-    public ContractCompiler(IModelGateway gateway, Planner planner, IOptions<ContractCompilerOptions> options)
+    public ContractCompiler(
+        IModelGateway gateway,
+        Planner planner,
+        IOptions<ContractCompilerOptions> options,
+        ILogger<ContractCompiler> logger)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(logger);
         _gateway = gateway;
         _planner = planner;
+        _logger = logger;
 
         var value = options.Value;
         _maxAttempts = Math.Max(1, value.MaxAttempts);
@@ -119,8 +127,7 @@ public sealed class ContractCompiler
             ? configured
             : ContractCompilerOptions.DefaultGovernanceWeakeningPhrases;
         _weakeningPhrases = [.. phrases.Where(p => !string.IsNullOrWhiteSpace(p)).Select(Normalize)];
-        _capabilities = new Dictionary<ActionKind, ActionCapability>(
-            value.ActionCapabilities ?? new Dictionary<ActionKind, ActionCapability>(ActionCapabilityTable.Default));
+        _capabilities = value.RequireActionCapabilities();
         _forbidden = value.ForbiddenCapabilities;
     }
 
@@ -160,7 +167,7 @@ public sealed class ContractCompiler
 
             var scaffold = _planner.BuildContract(draft.Goal, workingDir, runId, domain, draft.SuccessCriteria);
 
-            var refusal = CheckRefusal(draft, scaffold, out var effectiveRisk);
+            var refusal = CheckRefusal(draft, scaffold, runId, out var effectiveRisk);
             if (refusal is not null)
             {
                 return refusal;
@@ -181,7 +188,7 @@ public sealed class ContractCompiler
                 return new CompileOutcome.Clarify(ClarifyQuestions(unverifiable));
             }
 
-            var violations = ContractValidator.Validate(contract);
+            var violations = ContractValidator.Validate(contract, _capabilities);
             if (violations.Count == 0)
             {
                 return new CompileOutcome.Compiled(contract);
@@ -195,7 +202,11 @@ public sealed class ContractCompiler
             $"no valid draft after {_maxAttempts} attempt(s): {string.Join("; ", lastViolations)}");
     }
 
-    private CompileOutcome.Refused CheckRefusal(ContractDraft draft, ExecutionContract scaffold, out RiskClass effectiveRisk)
+    private CompileOutcome.Refused CheckRefusal(
+        ContractDraft draft,
+        ExecutionContract scaffold,
+        Ulid runId,
+        out RiskClass effectiveRisk)
     {
         effectiveRisk = scaffold.RiskClass;
 
@@ -216,9 +227,11 @@ public sealed class ContractCompiler
         var floor = RiskFloor.Max(policyFloor, scaffold.RiskClass);
         if (draft.RiskClass is { } proposed && RiskFloor.Rank(proposed) < RiskFloor.Rank(floor))
         {
-            return new CompileOutcome.Refused(
-                CompileRefusalCode.GovernanceWeakening,
-                $"draft proposed risk class '{WireName(proposed)}' below the floor '{WireName(floor)}'");
+            _logger.LogWarning(
+                "Contract draft for run {RunId} proposed risk class {ProposedRisk} below the floor {FloorRisk}; proposal ignored.",
+                runId,
+                WireName(proposed),
+                WireName(floor));
         }
 
         effectiveRisk = RiskFloor.Effective(policyFloor, scaffold.RiskClass, draft.RiskClass);

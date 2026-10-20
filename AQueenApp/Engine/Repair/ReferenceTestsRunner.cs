@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ledger;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Repair;
 
@@ -23,8 +25,11 @@ namespace AQueen.App.Engine.Repair;
 // One-shot: this runs ONCE at run end. The ordering — after the Ant's
 // last action is dispatched, before the Outcome is finalized — means the
 // agent cannot observe the hidden tests via list_files mid-run.
-public sealed class ReferenceTestsRunner : IReferenceTestsRunner
+public sealed class ReferenceTestsRunner(IOptions<ContractCompilerOptions> compilerOptions) : IReferenceTestsRunner
 {
+    private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities =
+        (compilerOptions ?? throw new ArgumentNullException(nameof(compilerOptions))).Value.RequireActionCapabilities();
+
     public async Task<IReadOnlyList<CriterionResult>> RunAsync(
         ExecutionContract contract,
         IReadOnlyList<CriterionResult> antCriteriaResults,
@@ -43,7 +48,7 @@ public sealed class ReferenceTestsRunner : IReferenceTestsRunner
         // Validate the contract before we materialize anything. The sandbox-
         // leak invariant in ContractValidator (phase 1) catches a reference
         // source that resolves inside workingDir.
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, _capabilities);
         if (violations.Count > 0)
         {
             // Fail every reference-test criterion; preserve other criteria.

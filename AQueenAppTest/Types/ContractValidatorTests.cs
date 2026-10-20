@@ -20,7 +20,7 @@ public class ContractValidatorTests
             new VerificationRule("post-edit-tests", ActionKind.EditFile, new ExitCodeCheck("dotnet test", 0)),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }
@@ -34,7 +34,7 @@ public class ContractValidatorTests
                 new ReferenceTestsCheck(@"C:\sandbox\reference\tests", "dotnet test", 0)),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }
@@ -48,7 +48,7 @@ public class ContractValidatorTests
                 new ReferenceTestsCheck(@"C:\sandbox\working\hidden", "dotnet test", 0)),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(1, violations.Count);
         StringAssert.Contains(violations[0], "ref-tests-pass");
@@ -64,7 +64,7 @@ public class ContractValidatorTests
                 new ReferenceTestsCheck(@"C:\sandbox\working", "dotnet test", 0)),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(1, violations.Count);
     }
@@ -80,7 +80,7 @@ public class ContractValidatorTests
                 new ReferenceTestsCheck(@"C:\sandbox\working-other\tests", "dotnet test", 0)),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }
@@ -94,7 +94,7 @@ public class ContractValidatorTests
                 new ReferenceTestsCheck("", "dotnet test", 0)),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(1, violations.Count);
         StringAssert.Contains(violations[0], "empty");
@@ -114,7 +114,7 @@ public class ContractValidatorTests
                 new ExitCodeCheck("dotnet test", 0), Holdout: true),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(1, violations.Count, string.Join("; ", violations));
         StringAssert.Contains(violations[0], "PRODUCER-VISIBLE");
@@ -133,7 +133,7 @@ public class ContractValidatorTests
                 new ExitCodeCheck("dotnet test --filter Hidden", 0), Holdout: true),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }

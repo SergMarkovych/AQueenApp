@@ -13,9 +13,6 @@ namespace AQueen.Types.Contracts;
 // decide whether to fail-fast or collect.
 public static class ContractValidator
 {
-    public static IReadOnlyList<string> Validate(ExecutionContract contract)
-        => Validate(contract, ActionCapabilityTable.Default);
-
     public static IReadOnlyList<string> Validate(
         ExecutionContract contract,
         IReadOnlyDictionary<ActionKind, ActionCapability> capabilities)
