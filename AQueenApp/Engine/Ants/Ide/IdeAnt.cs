@@ -1275,7 +1275,7 @@ public sealed class IdeAnt : IExecutionAnt
         ActionKind.ReplaceInFile => "Find/replace a unique snippet in a source file. Input: { path, oldString, newString }. "
             + "oldString MUST occur EXACTLY ONCE in the file — copy it verbatim from read_file with enough "
             + "surrounding context to be unique. Zero matches or multiple matches are rejected (no write). "
-            + "Output: { path, occurrencesReplaced, bytesWritten }.",
+            + "Output: { path, occurrencesReplaced, bytesWritten, sha256 }.",
         ActionKind.RunTests => "Run the project's test command. Input: {}.",
         ActionKind.AskOwner => "Ask the human owner a free-text question and wait for their answer. "
             + "Input: { question }. The run pauses until the owner replies; the answer arrives as the "
