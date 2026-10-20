@@ -22,6 +22,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'tier-metrics.ps1')
 
 $manifests = Get-ChildItem -Path $FixturesRoot -Filter 'fixture.json' -Recurse -Depth 1 -File -ErrorAction SilentlyContinue
 if (-not $manifests) { Write-Host "No fixture.json under $FixturesRoot." -ForegroundColor Yellow; exit 1 }
@@ -36,6 +37,9 @@ foreach ($mf in $manifests) {
     $name = if ($m.name) { [string]$m.name } else { $mf.Directory.Name }
     if ($Category -and ([string]$m.category) -ne $Category) { continue }
     if ($DevOnly -and [bool]$m.heldOut) { continue }
+
+    # AB#715 (ADR-0023): every fixture carries the riskTier ground-truth label.
+    if (-not (Test-RiskTier ([string]$m.riskTier))) { $invalid += "${name}: manifest riskTier '$($m.riskTier)' is not low|medium|high"; continue }
 
     $filter = [string]$m.verifier.filter
     if (-not $filter) { $invalid += "${name}: manifest has no verifier.filter"; continue }

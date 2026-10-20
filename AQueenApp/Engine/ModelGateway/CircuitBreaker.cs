@@ -18,7 +18,6 @@ internal sealed class CircuitBreaker
     private CircuitState _state = CircuitState.Closed;
     private int _consecutiveFailures;
     private DateTimeOffset _openedAt;
-    private bool _probeInFlight;
 
     public CircuitBreaker(int failureThreshold, TimeSpan cooldown, TimeProvider clock)
     {
@@ -35,58 +34,58 @@ internal sealed class CircuitBreaker
         get { lock (_gate) { return _state; } }
     }
 
-    // True when a call may proceed. Transitions Open -> HalfOpen once the cooldown
-    // has elapsed and admits a single probe; while a probe is in flight (or the
-    // breaker is Open within cooldown) it returns false so the caller fails over.
-    public bool TryAcquire()
+    // Transitions Open -> HalfOpen once the cooldown has elapsed and admits a single
+    // probe, returned as AdmittedAsProbe. The caller passes the admission back to
+    // RecordSuccess/RecordFailure/AbandonProbe; only the probe owner may move the
+    // breaker out of HalfOpen, so a stale Closed-state admission resolving late
+    // cannot release (or resolve) another caller's in-flight probe.
+    public BreakerAdmission TryAcquire()
     {
         lock (_gate)
         {
             switch (_state)
             {
                 case CircuitState.Closed:
-                    return true;
+                    return BreakerAdmission.Admitted;
 
                 case CircuitState.Open:
                     if (_clock.GetUtcNow() - _openedAt >= _cooldown)
                     {
                         _state = CircuitState.HalfOpen;
-                        _probeInFlight = true;
-                        return true;
+                        return BreakerAdmission.AdmittedAsProbe;
                     }
-                    return false;
-
-                case CircuitState.HalfOpen:
-                    // A probe is always in flight while HalfOpen (the Open->HalfOpen
-                    // transition sets it, and every exit path clears it), so no further
-                    // call is admitted until the probe resolves.
-                    return false;
+                    return BreakerAdmission.Rejected;
 
                 default:
-                    return false;
+                    return BreakerAdmission.Rejected;
             }
         }
     }
 
-    public void RecordSuccess()
+    public void RecordSuccess(BreakerAdmission admission)
     {
         lock (_gate)
         {
+            if (_state == CircuitState.HalfOpen && admission != BreakerAdmission.AdmittedAsProbe)
+            {
+                return;
+            }
+
             _consecutiveFailures = 0;
-            _probeInFlight = false;
             _state = CircuitState.Closed;
         }
     }
 
-    public void RecordFailure()
+    public void RecordFailure(BreakerAdmission admission)
     {
         lock (_gate)
         {
-            _probeInFlight = false;
-
             if (_state == CircuitState.HalfOpen)
             {
-                Open();
+                if (admission == BreakerAdmission.AdmittedAsProbe)
+                {
+                    Open();
+                }
                 return;
             }
 
@@ -100,21 +99,17 @@ internal sealed class CircuitBreaker
 
     // Undo an admitted-but-unresolved probe. Called when a HalfOpen probe neither
     // succeeds nor fails as a provider fault (caller cancellation, or a non-transient
-    // client error that must not be read as a health signal): clear the in-flight
-    // flag and revert HalfOpen -> Open, keeping _openedAt so the original cooldown
-    // window governs the next probe. Without this the breaker would stay HalfOpen
-    // with a phantom in-flight probe and skip the provider for the process lifetime.
-    public void AbandonProbe()
+    // client error that must not be read as a health signal): revert HalfOpen -> Open,
+    // keeping _openedAt so the original cooldown window governs the next probe.
+    // Without this the breaker would stay HalfOpen with a phantom in-flight probe and
+    // skip the provider for the process lifetime. A no-op for non-probe admissions.
+    public void AbandonProbe(BreakerAdmission admission)
     {
         lock (_gate)
         {
-            if (_probeInFlight)
+            if (admission == BreakerAdmission.AdmittedAsProbe && _state == CircuitState.HalfOpen)
             {
-                _probeInFlight = false;
-                if (_state == CircuitState.HalfOpen)
-                {
-                    _state = CircuitState.Open;
-                }
+                _state = CircuitState.Open;
             }
         }
     }

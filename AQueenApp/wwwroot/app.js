@@ -330,6 +330,16 @@ function isActive(run) {
   return Boolean(run) && ACTIVE.has(run.status);
 }
 
+// Stopped by a host restart and waiting to resume (error 'Interrupted', the server's
+// RunInterruption reason): not active, but it will run again unless stopped.
+function awaitingResume(run) {
+  return Boolean(run) && run.status === 'stopped' && run.error === 'Interrupted';
+}
+
+function isStoppable(run) {
+  return isActive(run) || awaitingResume(run);
+}
+
 function awaitingInput(run) {
   return Boolean(run) && run.status === 'running' && Boolean(run.pendingQuestion);
 }
@@ -346,11 +356,13 @@ const STATUS = {
   failed: { label: 'Failed', icon: 'alert', cls: 'fail' },
   stopped: { label: 'Stopped', icon: 'stop', cls: 'stop' },
   queued: { label: 'Queued', icon: 'clock', cls: 'stop' },
+  resuming: { label: 'Waiting to resume', icon: 'clock', cls: 'stop' },
 };
 
 function statusKey(run) {
   if (awaitingInput(run)) return 'waiting';
   if (run && run.status === 'pending') return 'queued';
+  if (awaitingResume(run)) return 'resuming';
   if (judgesRejected(run)) return 'rejected';
   return own(STATUS, run && run.status) ? run.status : 'stopped';
 }
@@ -429,8 +441,18 @@ function progressFor(run) {
   return app.progressById.get(run.runId) || null;
 }
 
+// Time the current drive spent waiting for the owner's answers: the ended waits plus
+// the one in progress. The engine does not count it against the time limit.
+function ownerWaitMs(progress, now) {
+  if (!progress) return 0;
+  const ended = Number.isFinite(progress.ownerWaitMs) ? progress.ownerWaitMs : 0;
+  const since = toMs(progress.awaitingAnswerSince);
+  return ended + (Number.isFinite(since) && now > since ? now - since : 0);
+}
+
 // The engine's time limit covers the Ant loop only, so the task is "over" it only
-// while it is acting, measured from the start of acting in the current drive.
+// while it is acting, measured from the start of acting in the current drive, less
+// the time spent waiting for the owner.
 function overLimit(run, contract, progress) {
   const limit = timeLimitMs(contract);
   if (!run || run.status !== 'running' || !Number.isFinite(limit)) return false;
@@ -438,7 +460,20 @@ function overLimit(run, contract, progress) {
   if (currentStage(run, doc) !== 'acting') return false;
   const acting = phaseMarks(doc).find((m) => m.phase === 'acting');
   const start = acting ? toMs(acting.startedAt) : NaN;
-  return Number.isFinite(start) && Date.now() - start > limit;
+  const now = Date.now();
+  return Number.isFinite(start) && now - start - ownerWaitMs(doc, now) > limit;
+}
+
+function elapsedLabel(run, over) {
+  const waited = isActive(run) ? ownerWaitMs(progressFor(run), Date.now()) : 0;
+  const base = over ? 'elapsed · over time limit' : 'elapsed';
+  return waited >= 1000 ? `${base} · ${dur(waited)} waiting for you, not counted` : base;
+}
+
+function answerHint(run) {
+  const doc = progressFor(run);
+  const left = doc ? toMs(doc.answerDeadline) - Date.now() : NaN;
+  return Number.isFinite(left) && left > 0 ? `Answer within ${limitDur(left)} · Ctrl+Enter to send` : 'Ctrl+Enter to send';
 }
 
 function overLimitBadge() {
@@ -799,7 +834,15 @@ function pruneSession() {
   [app.cancelRequested, app.answers].forEach((map) => {
     [...map.keys()].forEach((id) => {
       const run = app.runs.find((r) => r.runId === id);
-      if (run && !isActive(run)) { map.delete(id); changed = true; }
+      if (!run || isActive(run)) return;
+      // The open task page holds its own copy of the run: keep its stop echo until that
+      // copy is final too, else the page briefly shows a live task with a Stop button.
+      if (detail && detail.runId === id && detail.run && isActive(detail.run)) {
+        scheduleDetail(0);
+        return;
+      }
+      map.delete(id);
+      changed = true;
     });
   });
   if (changed) saveSession();
@@ -968,9 +1011,11 @@ async function refreshSideData() {
       });
     }
     if (run.status !== 'running' || run.runId === app.taskId) return;
-    // /api/runs carries currentPhase: re-read progress only when the phase moves on.
+    // /api/runs carries currentPhase: re-read progress only when the phase moves on or
+    // a wait for the owner starts or ends (the wait is recorded in progress).
     const known = app.progressById.get(run.runId);
-    if (run.currentPhase && known && known.phase === run.currentPhase) return;
+    const waitKnown = Boolean(known && known.awaitingAnswerSince) === awaitingInput(run);
+    if (run.currentPhase && known && known.phase === run.currentPhase && waitKnown) return;
     jobs.push(async () => {
       const { status, data } = await getOnce(runPath(run.runId, '/progress'));
       if (status === 200 && data) {
@@ -1348,8 +1393,9 @@ function updateTaskCard(card, run) {
   const time = dur(queued ? queuedMs(run) : runElapsedMs(run));
   const limit = timeLimitMs(contract);
   const timeSmall = !queued && Number.isFinite(limit) ? ` of ${limitDur(limit)}` : '';
-  renderInto(r.figs, `${queued}|${time}|${timeSmall}|${over}|${spent}|${budget}`, () => [
-    fig(time, timeSmall, queued ? 'queued' : 'elapsed', over ? 'wait' : ''), fig(spent, budget, 'cost')]);
+  const timeLabel = queued ? 'queued' : elapsedLabel(run, false);
+  renderInto(r.figs, `${queued}|${time}|${timeSmall}|${timeLabel}|${over}|${spent}|${budget}`, () => [
+    fig(time, timeSmall, timeLabel, over ? 'wait' : ''), fig(spent, budget, 'cost')]);
 
   updateAskBox(r.ask, run);
   const answer = app.answers.get(run.runId);
@@ -1372,7 +1418,7 @@ function askBox(runId, banner) {
   const hint = h('p', { class: 'hint ask-hint' }, 'Ctrl+Enter to send');
   const section = h('section', { class: `ask${banner ? ' banner' : ''}`, 'aria-label': 'Ant asks you', hidden: true },
     h('div', { class: 'ask-head' }, icon('question'), who), question, form, hint, error);
-  const box = { section, who, question, textarea, button, error, runId, banner };
+  const box = { section, who, question, textarea, button, error, hint, runId, banner };
   form.addEventListener('submit', (event) => { event.preventDefault(); sendAnswer(box); });
   textarea.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); sendAnswer(box); }
@@ -1386,6 +1432,7 @@ function updateAskBox(box, run) {
   if (!waiting) return;
   setText(box.who, 'Ant asks');
   setText(box.question, run.pendingQuestion);
+  setText(box.hint, answerHint(run));
 }
 
 async function sendAnswer(box) {
@@ -1488,7 +1535,8 @@ const ALL_FILTERS = [
 
 function filterKey(run) {
   const key = statusKey(run);
-  return key === 'waiting' ? 'running' : key;
+  if (key === 'waiting') return 'running';
+  return key === 'resuming' ? 'queued' : key;
 }
 
 function allRuns() {
@@ -1836,11 +1884,12 @@ function renderHeader(state) {
     ? [statusBadge('succeeded', true), h('span', { class: 'status s-rej lg' }, icon('x'), 'Not accepted by the judges')]
     : [statusBadge(key, true), over ? overLimitBadge() : null]));
 
-  if (!active && app.cancelRequested.delete(run.runId)) saveSession();
+  const stoppable = isStoppable(run);
+  if (!stoppable && app.cancelRequested.delete(run.runId)) saveSession();
   const stopping = active && app.cancelRequested.has(run.runId);
   const confirmOpen = !$('cancel-confirm').hidden;
-  setHidden($('cancel-button'), !active || confirmOpen || stopping);
-  if (!active && confirmOpen) setCancelConfirm(false);
+  setHidden($('cancel-button'), !stoppable || confirmOpen || stopping);
+  if (!stoppable && confirmOpen) setCancelConfirm(false);
 
   const stage = currentStage(run, state.progress);
   const ran = stepsRan(state);
@@ -1876,7 +1925,7 @@ function renderHeader(state) {
     ? [dur(queuedMs(run)), '', 'queued']
     : neverStarted ? [dur(toMs(run.completedAt) - toMs(run.createdAt)), '', 'in the queue, never started']
     : [dur(runElapsedMs(run)), Number.isFinite(limitMs) ? ` of ${limitDur(limitMs)}` : '',
-      over ? 'elapsed · over time limit' : active ? 'elapsed' : 'time', over ? 'wait' : ''];
+      over || active ? elapsedLabel(run, over) : 'time', over ? 'wait' : ''];
   const maxSteps = contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '';
   const recorded = stepCount(state);
   // A Baseline task keeps its steps in memory: no step log means "not recorded", not 0.
@@ -1968,6 +2017,9 @@ function nowLine(state, stage, stopping, steps, waitMs) {
     }
     return parts;
   }
+  if (awaitingResume(run)) {
+    return h('span', { class: 'outcome-note' }, 'Waiting to resume - a restart interrupted it; it runs again when a runner picks it up.');
+  }
   const at = when(run.completedAt);
   const reason = stopReasonText(run);
   if (run.status === 'stopped') {
@@ -1990,7 +2042,7 @@ function renderQuestion(state) {
     // The banner reuses the static #question-panel markup.
     state.ask = {
       section: $('question-panel'), who: $('question-title'), question: $('question-text'),
-      textarea: $('answer'), button: $('answer-button'), error: $('answer-error'), runId: state.runId,
+      textarea: $('answer'), button: $('answer-button'), error: $('answer-error'), hint: $('answer-hint'), runId: state.runId,
     };
   }
   state.ask.runId = state.runId;
@@ -3005,7 +3057,7 @@ let cancelArmedAt = 0;
 function setCancelConfirm(open) {
   setHidden($('cancel-confirm'), !open);
   if (open) cancelArmedAt = Date.now();
-  const cancellable = detail && isActive(detail.run) && !app.cancelRequested.has(detail.runId);
+  const cancellable = detail && isStoppable(detail.run) && !app.cancelRequested.has(detail.runId);
   setHidden($('cancel-button'), open || !cancellable);
 }
 
@@ -3014,9 +3066,22 @@ async function onCancelConfirmed() {
   if (!id || Date.now() - cancelArmedAt < CONFIRM_GUARD_MS) return;
   $('cancel-yes').disabled = true;
   try {
-    await api(runPath(id, '/cancel'), { method: 'POST' });
-    app.cancelRequested.set(id, Date.now());
-    saveSession();
+    const { data } = await api(runPath(id, '/cancel'), { method: 'POST' });
+    if (!data || ACTIVE.has(data.status)) {
+      app.cancelRequested.set(id, Date.now());
+      saveSession();
+      // A waiting task that resumed at that moment: show it live, so the header says Stopping.
+      if (data && detail && detail.runId === id && awaitingResume(detail.run)) {
+        detail.run.status = data.status;
+        detail.run.error = null;
+        detail.run.completedAt = null;
+      }
+    } else if (detail && detail.runId === id && detail.run) {
+      // Already final: show it now; the refresh below brings the server's completedAt.
+      detail.run.status = data.status;
+      if (!detail.run.completedAt) detail.run.completedAt = new Date().toISOString();
+      if (awaitingResume(detail.run)) detail.run.error = null;
+    }
     showError($('detail-error'), '');
     setCancelConfirm(false);
     if (detail && detail.runId === id && detail.run) renderHeader(detail);

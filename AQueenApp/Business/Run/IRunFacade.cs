@@ -23,7 +23,7 @@ namespace AQueen.App.Business.Run
         Task<string> GetChannelIdAsync(string runId);
 
         // The run's ExecutionLedger entries, read back from ledger.jsonl.
-        Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId);
+        Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId, CancellationToken ct = default);
 
         // AB#813 run-detail reads, projected from the run's on-disk artifacts. Each
         // fails NotFound for an unknown run; the single-document reads fail

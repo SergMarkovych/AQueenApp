@@ -10,8 +10,14 @@ namespace AQueen.App.Engine.Runtime;
 // changes what the link exposes; a link back to a directory already on the walked path is
 // not expanded again. A reparse point that is not a link (a cloud-files placeholder, dedup)
 // is walked as an ordinary file or directory.
+// AB#835: a link target is expanded at most once per walk, so links that reach one
+// directory by many paths (a junction diamond) stay linear; a later link to it is still
+// yielded. A walk that visits more than maxEntries items fails rather than truncating. A
+// BuildArtifactDirs name is skipped, not walked or counted: every caller drops those paths.
 internal static class WorkingTree
 {
+    internal const int MaxEntries = 100_000;
+
     private static readonly EnumerationOptions OneLevel = new()
     {
         RecurseSubdirectories = false,
@@ -21,6 +27,9 @@ internal static class WorkingTree
 
     private static readonly StringComparison PathComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     // For a link, FullPath is the resolved target when it lies inside the root, else null.
     [StructLayout(LayoutKind.Auto)]
@@ -41,9 +50,14 @@ internal static class WorkingTree
         }
     }
 
-    public static IEnumerable<Entry> Enumerate(string root)
+    // False, with no entries, when the walk exceeds maxEntries: a caller must treat that as
+    // a tree it could not see, never as an empty one.
+    public static bool TryEnumerate(string root, out IReadOnlyList<Entry> entries, int maxEntries = MaxEntries)
     {
         var rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var found = new List<Entry>();
+        var expandedTargets = new HashSet<string>(PathComparer);
+        var visited = 0;
         var pending = new Stack<(DirectoryInfo Dir, string Prefix, Chain Chain)>();
         pending.Push((new DirectoryInfo(rootFull), string.Empty, new Chain(rootFull, null)));
         while (pending.Count > 0)
@@ -51,12 +65,21 @@ internal static class WorkingTree
             var (current, prefix, chain) = pending.Pop();
             foreach (var info in current.EnumerateFileSystemInfos("*", OneLevel))
             {
+                if (BuildArtifactDirs.Names.Contains(info.Name))
+                {
+                    continue;
+                }
+                if (++visited > maxEntries)
+                {
+                    entries = [];
+                    return false;
+                }
                 var rel = prefix.Length == 0 ? info.Name : prefix + "/" + info.Name;
                 if (info.Attributes.HasFlag(FileAttributes.ReparsePoint) && info.LinkTarget is { } target)
                 {
                     var resolved = ResolveInside(info, rootFull);
-                    yield return new Entry(rel, resolved, target);
-                    if (resolved is not null && info is DirectoryInfo && !chain.Reaches(resolved))
+                    found.Add(new Entry(rel, resolved, target));
+                    if (resolved is not null && info is DirectoryInfo && !chain.Reaches(resolved) && expandedTargets.Add(resolved))
                     {
                         pending.Push((new DirectoryInfo(resolved), rel, new Chain(resolved, chain)));
                     }
@@ -67,10 +90,12 @@ internal static class WorkingTree
                 }
                 else
                 {
-                    yield return new Entry(rel, info.FullName, null);
+                    found.Add(new Entry(rel, info.FullName, null));
                 }
             }
         }
+        entries = found;
+        return true;
     }
 
     // True when a link at linkPath could stand in for a path the glob matches: the link

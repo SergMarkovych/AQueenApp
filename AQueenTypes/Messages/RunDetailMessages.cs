@@ -221,6 +221,16 @@ namespace AQueen.Messages
         public DateTimeOffset PhaseStartedAt { get; set; }
 
         public IReadOnlyList<RunPhaseMarkMessage> History { get; set; }
+
+        // AB#837: owner-wait time that has ended this drive, and — while the run is
+        // parked on a question — when that wait began and when it times out. The time
+        // limit counts agent time only, so a client measuring against it subtracts
+        // OwnerWaitMs and the current wait. Null (omitted) when not applicable.
+        public long? OwnerWaitMs { get; set; }
+
+        public DateTimeOffset? AwaitingAnswerSince { get; set; }
+
+        public DateTimeOffset? AnswerDeadline { get; set; }
     }
 
     public class RunPhaseMarkMessage

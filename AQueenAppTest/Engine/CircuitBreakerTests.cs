@@ -12,6 +12,7 @@ namespace AQueen.Tests.Engine
     {
         private static readonly DateTimeOffset Start = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
         private static readonly TimeSpan Cooldown = TimeSpan.FromSeconds(60);
+        private const BreakerAdmission Closed = BreakerAdmission.Admitted;
 
         [TestMethod]
         public void Opens_AfterThresholdConsecutiveFailures()
@@ -19,12 +20,12 @@ namespace AQueen.Tests.Engine
             var clock = new TestClock(Start);
             var sut = new CircuitBreaker(failureThreshold: 3, cooldown: Cooldown, clock: clock);
 
-            sut.RecordFailure();
-            sut.RecordFailure();
+            sut.RecordFailure(Closed);
+            sut.RecordFailure(Closed);
             Assert.AreEqual(CircuitState.Closed, sut.State);
-            Assert.IsTrue(sut.TryAcquire(), "still closed after 2 of 3 failures");
+            Assert.AreEqual(BreakerAdmission.Admitted, sut.TryAcquire(), "still closed after 2 of 3 failures");
 
-            sut.RecordFailure();
+            sut.RecordFailure(Closed);
 
             Assert.AreEqual(CircuitState.Open, sut.State);
         }
@@ -35,12 +36,12 @@ namespace AQueen.Tests.Engine
             var clock = new TestClock(Start);
             var sut = new CircuitBreaker(failureThreshold: 1, cooldown: Cooldown, clock: clock);
 
-            sut.RecordFailure();
+            sut.RecordFailure(Closed);
             Assert.AreEqual(CircuitState.Open, sut.State);
 
             clock.Advance(TimeSpan.FromSeconds(59));
 
-            Assert.IsFalse(sut.TryAcquire(), "cooldown not elapsed => no call permitted");
+            Assert.AreEqual(BreakerAdmission.Rejected, sut.TryAcquire(), "cooldown not elapsed => no call permitted");
             Assert.AreEqual(CircuitState.Open, sut.State);
         }
 
@@ -50,16 +51,17 @@ namespace AQueen.Tests.Engine
             var clock = new TestClock(Start);
             var sut = new CircuitBreaker(failureThreshold: 1, cooldown: Cooldown, clock: clock);
 
-            sut.RecordFailure();
+            sut.RecordFailure(Closed);
             clock.Advance(Cooldown);
 
-            Assert.IsTrue(sut.TryAcquire(), "cooldown elapsed => one probe admitted");
+            var probe = sut.TryAcquire();
+            Assert.AreEqual(BreakerAdmission.AdmittedAsProbe, probe, "cooldown elapsed => one probe admitted");
             Assert.AreEqual(CircuitState.HalfOpen, sut.State);
 
-            sut.RecordSuccess();
+            sut.RecordSuccess(probe);
 
             Assert.AreEqual(CircuitState.Closed, sut.State);
-            Assert.IsTrue(sut.TryAcquire(), "closed again after successful probe");
+            Assert.AreEqual(BreakerAdmission.Admitted, sut.TryAcquire(), "closed again after successful probe");
         }
 
         [TestMethod]
@@ -68,18 +70,19 @@ namespace AQueen.Tests.Engine
             var clock = new TestClock(Start);
             var sut = new CircuitBreaker(failureThreshold: 1, cooldown: Cooldown, clock: clock);
 
-            sut.RecordFailure();
+            sut.RecordFailure(Closed);
             clock.Advance(Cooldown);
-            Assert.IsTrue(sut.TryAcquire());
+            var probe = sut.TryAcquire();
+            Assert.AreEqual(BreakerAdmission.AdmittedAsProbe, probe);
             Assert.AreEqual(CircuitState.HalfOpen, sut.State);
 
-            sut.RecordFailure();
+            sut.RecordFailure(probe);
 
             Assert.AreEqual(CircuitState.Open, sut.State);
-            Assert.IsFalse(sut.TryAcquire(), "cooldown restarts from the failed probe");
+            Assert.AreEqual(BreakerAdmission.Rejected, sut.TryAcquire(), "cooldown restarts from the failed probe");
 
             clock.Advance(Cooldown);
-            Assert.IsTrue(sut.TryAcquire(), "probe admitted again after the new cooldown");
+            Assert.AreEqual(BreakerAdmission.AdmittedAsProbe, sut.TryAcquire(), "probe admitted again after the new cooldown");
             Assert.AreEqual(CircuitState.HalfOpen, sut.State);
         }
 
@@ -89,11 +92,89 @@ namespace AQueen.Tests.Engine
             var clock = new TestClock(Start);
             var sut = new CircuitBreaker(failureThreshold: 1, cooldown: Cooldown, clock: clock);
 
-            sut.RecordFailure();
+            sut.RecordFailure(Closed);
             clock.Advance(Cooldown);
 
-            Assert.IsTrue(sut.TryAcquire(), "first probe admitted");
-            Assert.IsFalse(sut.TryAcquire(), "second concurrent probe rejected while one is in flight");
+            Assert.AreEqual(BreakerAdmission.AdmittedAsProbe, sut.TryAcquire(), "first probe admitted");
+            Assert.AreEqual(BreakerAdmission.Rejected, sut.TryAcquire(), "second concurrent probe rejected while one is in flight");
+        }
+
+        [TestMethod]
+        public void StaleClosedAdmissionAbandon_DoesNotReleaseInFlightProbe()
+        {
+            var clock = new TestClock(Start);
+            var sut = new CircuitBreaker(failureThreshold: 1, cooldown: Cooldown, clock: clock);
+
+            var a = sut.TryAcquire();
+            Assert.AreEqual(BreakerAdmission.Admitted, a, "A admitted while closed");
+            sut.RecordFailure(Closed);
+            clock.Advance(Cooldown);
+            Assert.AreEqual(BreakerAdmission.AdmittedAsProbe, sut.TryAcquire(), "C admitted as the half-open probe");
+
+            sut.AbandonProbe(a);
+
+            Assert.AreEqual(BreakerAdmission.Rejected, sut.TryAcquire(), "D must be rejected while C is in flight");
+            Assert.AreEqual(CircuitState.HalfOpen, sut.State);
+        }
+
+        [TestMethod]
+        public void StaleClosedAdmissionSuccess_DoesNotResolveInFlightProbe()
+        {
+            var clock = new TestClock(Start);
+            var sut = new CircuitBreaker(failureThreshold: 1, cooldown: Cooldown, clock: clock);
+
+            var a = sut.TryAcquire();
+            sut.RecordFailure(Closed);
+            clock.Advance(Cooldown);
+            var c = sut.TryAcquire();
+            Assert.AreEqual(BreakerAdmission.AdmittedAsProbe, c);
+
+            sut.RecordSuccess(a);
+
+            Assert.AreEqual(CircuitState.HalfOpen, sut.State);
+            Assert.AreEqual(BreakerAdmission.Rejected, sut.TryAcquire(), "D must be rejected while C is in flight");
+
+            sut.RecordFailure(c);
+
+            Assert.AreEqual(CircuitState.Open, sut.State, "the probe owner's outcome still governs");
+        }
+
+        [TestMethod]
+        public void StaleClosedAdmissionFailure_DoesNotResolveInFlightProbe()
+        {
+            var clock = new TestClock(Start);
+            var sut = new CircuitBreaker(failureThreshold: 1, cooldown: Cooldown, clock: clock);
+
+            var a = sut.TryAcquire();
+            sut.RecordFailure(Closed);
+            clock.Advance(Cooldown);
+            var c = sut.TryAcquire();
+            Assert.AreEqual(BreakerAdmission.AdmittedAsProbe, c);
+
+            sut.RecordFailure(a);
+
+            Assert.AreEqual(CircuitState.HalfOpen, sut.State);
+            Assert.AreEqual(BreakerAdmission.Rejected, sut.TryAcquire(), "D must be rejected while C is in flight");
+
+            sut.RecordSuccess(c);
+
+            Assert.AreEqual(CircuitState.Closed, sut.State, "the probe owner's outcome still governs");
+        }
+
+        [TestMethod]
+        public void ProbeOwnerAbandon_RevertsToOpen_KeepingOriginalCooldown()
+        {
+            var clock = new TestClock(Start);
+            var sut = new CircuitBreaker(failureThreshold: 1, cooldown: Cooldown, clock: clock);
+
+            sut.RecordFailure(Closed);
+            clock.Advance(Cooldown);
+            var c = sut.TryAcquire();
+
+            sut.AbandonProbe(c);
+
+            Assert.AreEqual(CircuitState.Open, sut.State);
+            Assert.AreEqual(BreakerAdmission.AdmittedAsProbe, sut.TryAcquire(), "original cooldown already elapsed => next probe admitted");
         }
 
         [TestMethod]
@@ -102,15 +183,15 @@ namespace AQueen.Tests.Engine
             var clock = new TestClock(Start);
             var sut = new CircuitBreaker(failureThreshold: 3, cooldown: Cooldown, clock: clock);
 
-            sut.RecordFailure();
-            sut.RecordFailure();
-            sut.RecordSuccess();
-            sut.RecordFailure();
-            sut.RecordFailure();
+            sut.RecordFailure(Closed);
+            sut.RecordFailure(Closed);
+            sut.RecordSuccess(Closed);
+            sut.RecordFailure(Closed);
+            sut.RecordFailure(Closed);
 
             Assert.AreEqual(CircuitState.Closed, sut.State);
 
-            sut.RecordFailure();
+            sut.RecordFailure(Closed);
 
             Assert.AreEqual(CircuitState.Open, sut.State);
         }

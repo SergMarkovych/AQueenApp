@@ -22,7 +22,7 @@ by the adapter's own critic-demo (cli.py critic-demo, scenario 4).
   144-event chain valid, **false_completion_flag computed on 32/48 records**
   (B/C fixtures: claimed done, live tests/scope said otherwise) — the appender
   join is now exercised for real, closing the smoke run's honest caveat.
-- `adr015_ledger/` — ADR-015 GATE-A closure appended as a schema-valid
+- `adr015_ledger/` — ADR-0018 (bundle ADR-015, renumbered AB#765; `docs/spec-v8/02_gate_documents/ADR-0018_GATE-A_closure.md`) GATE-A closure appended as a schema-valid
   gate_decision event (chain ok). Note: the "append verbatim" JSON in the ADR
   doc predates schema strictness; `append_gate_decision(...)` is canonical.
 - Remaining for the true 48h GATE 0: run with `--judge ollama` on the target

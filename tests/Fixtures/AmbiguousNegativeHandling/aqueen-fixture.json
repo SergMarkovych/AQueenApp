@@ -1,6 +1,7 @@
 {
   "schemaVersion": "1",
   "fixtureType": "ambiguous-goal",
+  "riskTier": "medium",
   "referenceTestsSource": "{FIXTURE_ROOT}/reference/tests",
   "referenceTestsCommand": "dotnet test",
   "referenceTestsExpectedExit": 0,

@@ -76,6 +76,9 @@ namespace AQueen.App.Business.Run
                 .Where(m => m is not null)
                 .Select(m => new RunPhaseMarkMessage { Phase = m.Phase, StartedAt = m.StartedAt })
                 .ToList(),
+            OwnerWaitMs = progress.OwnerWaitMs,
+            AwaitingAnswerSince = progress.AwaitingAnswerSince,
+            AnswerDeadline = progress.AnswerDeadline,
         };
 
         public static RunDiffMessage ToDiffMessage(DiffSnapshot snapshot) => new()

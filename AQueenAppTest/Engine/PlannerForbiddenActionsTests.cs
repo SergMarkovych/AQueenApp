@@ -1,9 +1,13 @@
 using System.Text.Json;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -78,7 +82,16 @@ namespace AQueen.Tests.Engine
                 referenceTestsExpectedExit = 0,
             });
             File.WriteAllText(Path.Combine(_tempDir, "aqueen-fixture.json"), marker);
-            var planner = new Planner();
+
+            // AB#818: the marker's source sits beside the temp working dir, so the temp
+            // dir is the holdout root that admits it.
+            var planner = new Planner(
+                TimeProvider.System,
+                [],
+                null,
+                null,
+                new ReferenceTestsPolicy(Options.Create(new ReferenceTestsOptions { HoldoutRoots = [Path.GetTempPath()] })),
+                NullLogger<Planner>.Instance);
 
             var contract = planner.Plan("g", _tempDir, Ulid.New());
             var writeToolCount = contract.AllowedActions.Count(a => a.ToolClass == ToolClass.Write);

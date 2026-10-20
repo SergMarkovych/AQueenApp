@@ -852,7 +852,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<string> GetChannelIdAsync(string runId) => Task.FromResult<string>(null);
 
-            public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
+            public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId, CancellationToken ct = default)
                 => Task.FromResult(Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>.Ok([]));
 
             public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
