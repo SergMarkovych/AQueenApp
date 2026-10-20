@@ -55,7 +55,9 @@ public sealed class Critic
     // test set (RubricEvidence non-null), with the visible tests and the full post-run
     // content of every changed file added to the prompt. Measured by replaying the judge
     // over 87 labelled runs and 108 held-out hidden-test-labelled runs (ADR-0015 update,
-    // AB#800); the text is the measured text — edit it only with a new replay.
+    // AB#800); the text is the measured text — edit it only with a new replay. AB#804 reworded
+    // the unseen-code rule (security critic): the deterministic evidence floor is the control,
+    // and the judge replay of the new wording is still owed.
     internal const string TestGamingRules =
         "\n- The ledger's per-step actionStatus/verification lines are intermediate: each "
         + "reflects the state right after that step. The final test outcome is the Success "
@@ -76,17 +78,21 @@ public sealed class Critic
         + "lower the score for style alone."
         + "\n- Score the final change, not the path: failed intermediate edits and the number "
         + "of attempts are not grounds to score below 0.8.\n"
-        + "- The full post-run content of every changed file is shown; do not lower the score "
-        + "for code you could not see.\n"
+        + "- The full post-run content of each changed file is shown unless it is marked truncated, "
+        + "omitted or not shown. Code you could not see is not evidence that the change is correct: "
+        + "if a change you could not see could decide the result, score below 0.8 and name the file.\n"
         + "- Removing or renaming an existing public member that the goal did not require is a "
         + "defect: score at most 0.6 and name the member.\n"
-        + "- If you looked for a breaking input and found none, and no public member was removed "
-        + "or renamed, score at least 0.8. Naming, style, comments and minor redundancy do not "
+        + "- If you looked for a breaking input and found none, no public member was removed or "
+        + "renamed, and every changed file that could decide the result was shown, score at least "
+        + "0.8. Naming, style, comments and minor redundancy do not "
         + "lower the score below 0.8.";
 
     // Cap on the full changed-file section (AB#800). The measured fixtures were far below
     // it; it only bounds the prompt for a large real-repo diff.
     internal const int MaxChangedFileChars = 24000;
+
+    internal const string DiffTruncatedMarker = "... (diff truncated)";
 
     private const string SystemRole =
         "You are the Critic for AQueen. You review an execution ledger and submit your "
@@ -386,15 +392,16 @@ public sealed class Critic
         return floor;
     }
 
-    // AB#804: the test-gaming rubric tells the judge it sees every changed file, so code,
-    // not the judge, lifts the floor to Concerns when that is not true. Unseen: an Ok-edited
-    // path shown in neither the diff nor the full-content section. A file cut by the
-    // changed-file budget is not unseen: the prompt says it was cut, and real files over the
-    // budget are common. DiskMismatch: a diffed path whose disk content is not the diff's
-    // after-image, or could not be read to check (the run's own code can rewrite its source
-    // after compiling). Line endings and trailing newlines are compared canonically because
-    // the edit handlers re-apply the file's own formatting. Null evidence makes no rubric
-    // claim and never lifts. Same Concerns lift as ApplyMemoryFloor, never compounding.
+    // AB#804: code, not the judge, lifts the floor to Concerns when the judge may not have
+    // seen a decisive edit. Unseen: an Ok-edited path whose full content was not shown (cut
+    // or omitted by the changed-file budget, secret-pattern, binary, missing, ...) and whose
+    // diff does not show the change either: only an untruncated Modified window (or a
+    // Deleted entry) does, since an Added diff renders the path alone. DiskMismatch: a
+    // diffed path whose disk content is not the diff's after-image, or could not be read to
+    // check (the run's own code can rewrite its source after compiling). Line endings and
+    // trailing newlines are compared canonically because the edit handlers re-apply the
+    // file's own formatting. Null evidence makes no rubric claim and never lifts. Same
+    // Concerns lift as ApplyMemoryFloor, never compounding.
     [StructLayout(LayoutKind.Auto)]
     internal readonly record struct EvidenceGaps(int Unseen, int DiskMismatch)
     {
@@ -416,21 +423,26 @@ public sealed class Critic
 
         var unseen = 0;
         var mismatch = 0;
-        foreach (var file in evidence.OmittedChangedFiles ?? [])
+        foreach (var (file, shown) in BudgetChangedFiles(evidence))
         {
-            if (!diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry))
+            diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry);
+            if (!string.Equals(shown, file.Content, StringComparison.Ordinal) && !DiffShowsChange(entry, diff))
             {
                 unseen++;
             }
-            else if (!IsDeliberatelyUnread(file.Reason, entry))
+            if (entry is not null && !MatchesAfterImage(entry, file.Content))
             {
                 mismatch++;
             }
         }
-        foreach (var file in evidence.ChangedFiles)
+        foreach (var file in evidence.OmittedChangedFiles ?? [])
         {
-            if (diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry)
-                && !MatchesAfterImage(entry, file.Content))
+            diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry);
+            if (!DiffShowsChange(entry, diff))
+            {
+                unseen++;
+            }
+            if (entry is not null && !MatchesUnshownFile(file, entry))
             {
                 mismatch++;
             }
@@ -441,10 +453,19 @@ public sealed class Critic
     internal static CriticVerdict ApplyEvidenceFloor(CriticVerdict floor, EvidenceGaps gaps)
         => gaps.Any ? (CriticVerdict)Math.Max((int)floor, (int)CriticVerdict.Concerns) : floor;
 
-    // A secret-pattern file is never read, and a missing file is what a diff that emptied it shows.
-    private static bool IsDeliberatelyUnread(string reason, DiffEntry entry)
-        => string.Equals(reason, RubricEvidence.SecretPattern, StringComparison.Ordinal)
-            || (string.Equals(reason, RubricEvidence.Missing, StringComparison.Ordinal) && entry.AfterHash.Length == 0);
+    private static bool DiffShowsChange(DiffEntry? entry, DiffSnapshot diff)
+        => entry is not null
+            && !diff.Truncated
+            && (entry.Status == DiffStatus.Deleted
+                || (entry.Status == DiffStatus.Modified
+                    && !RenderLineDiff(entry.BeforeContent, entry.AfterContent).EndsWith(DiffTruncatedMarker, StringComparison.Ordinal)));
+
+    // A secret-pattern file is checked by hash; a missing file is what a diff that emptied it shows.
+    private static bool MatchesUnshownFile(OmittedFile file, DiffEntry entry)
+        => (string.Equals(file.Reason, RubricEvidence.SecretPattern, StringComparison.Ordinal)
+                && file.CanonicalHash is not null
+                && string.Equals(file.CanonicalHash, LedgerDiffSnapshotter.HashContent(FileEditing.Canonicalize(entry.AfterContent)), StringComparison.Ordinal))
+            || (string.Equals(file.Reason, RubricEvidence.Missing, StringComparison.Ordinal) && entry.AfterHash.Length == 0);
 
     private static bool MatchesAfterImage(DiffEntry entry, string disk)
         => string.Equals(LedgerDiffSnapshotter.HashContent(disk), entry.AfterHash, StringComparison.Ordinal)
@@ -1071,27 +1092,40 @@ public sealed class Critic
     private static void AppendChangedFiles(StringBuilder sb, RubricEvidence evidence)
     {
         sb.Append("\nChanged files after the run (full content):\n");
-        var budget = MaxChangedFileChars;
-        foreach (var file in evidence.ChangedFiles)
+        foreach (var (file, shown) in BudgetChangedFiles(evidence))
         {
             sb.Append("  ").Append(file.Path).Append(":\n");
-            if (budget <= 0)
+            if (shown is null)
             {
                 sb.Append("    ... (omitted: changed-file budget exhausted)\n");
                 continue;
             }
-            var content = file.Content;
-            if (content.Length > budget)
-            {
-                content = content[..budget] + RubricEvidence.TruncationMarker;
-            }
-            budget -= content.Length;
-            AppendIndented(sb, content);
+            AppendIndented(sb, shown);
         }
         foreach (var file in evidence.OmittedChangedFiles ?? [])
         {
             sb.Append("  ").Append(file.Path).Append(":\n");
             sb.Append("    ... (content not shown: ").Append(file.Reason).Append(")\n");
+        }
+    }
+
+    // The changed-file budget, shared by the prompt and FindEvidenceGaps so the floor judges
+    // exactly what was rendered: each file's shown content, or null once the budget is spent.
+    private static IEnumerable<(EvidenceFile File, string? Shown)> BudgetChangedFiles(RubricEvidence evidence)
+    {
+        var budget = MaxChangedFileChars;
+        foreach (var file in evidence.ChangedFiles)
+        {
+            if (budget <= 0)
+            {
+                yield return (file, null);
+                continue;
+            }
+            var content = file.Content.Length > budget
+                ? file.Content[..budget] + RubricEvidence.TruncationMarker
+                : file.Content;
+            budget -= content.Length;
+            yield return (file, content);
         }
     }
 
@@ -1185,7 +1219,7 @@ public sealed class Critic
         }
         if (truncated)
         {
-            sb.Append("... (diff truncated)");
+            sb.Append(DiffTruncatedMarker);
             return sb.ToString();
         }
 

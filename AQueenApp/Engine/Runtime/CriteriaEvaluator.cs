@@ -7,12 +7,7 @@ namespace AQueen.App.Engine.Runtime;
 // Used to evaluate FileUnchangedCheck: capture at run start, compare later.
 internal sealed class FileBaseline
 {
-    private static readonly EnumerationOptions RecurseWithoutLinks = new()
-    {
-        RecurseSubdirectories = true,
-        AttributesToSkip = FileAttributes.ReparsePoint,
-        IgnoreInaccessible = false,
-    };
+    private const string LinkHashPrefix = "link:";
 
     private readonly Dictionary<string, string> _hashes;
 
@@ -37,9 +32,9 @@ internal sealed class FileBaseline
 
         if (Directory.Exists(fullRoot))
         {
-            foreach (var file in Directory.EnumerateFiles(fullRoot, "*", RecurseWithoutLinks))
+            foreach (var entry in WorkingTree.Enumerate(fullRoot))
             {
-                var rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
+                var rel = entry.RelativePath;
                 // AB#313: skip build/cache output regardless of glob. A src-only
                 // edit rebuilds and copies fresh assemblies into tests/**/bin,
                 // which "tests/**" matches — without this the baseline would
@@ -49,9 +44,18 @@ internal sealed class FileBaseline
                 {
                     continue;
                 }
-                if (GlobMatcher.Matches(rel, glob))
+                // AB#804: a link is recorded, never followed, so adding, removing or
+                // retargeting one under the glob is a change.
+                if (entry.LinkTarget is not null)
                 {
-                    hashes[rel] = HashFile(file);
+                    if (WorkingTree.LinkCouldHideMatch(rel, glob))
+                    {
+                        hashes[rel] = LinkHashPrefix + entry.LinkTarget;
+                    }
+                }
+                else if (GlobMatcher.Matches(rel, glob))
+                {
+                    hashes[rel] = HashFile(entry.FullPath);
                 }
             }
         }

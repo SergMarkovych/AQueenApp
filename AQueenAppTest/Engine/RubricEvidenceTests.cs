@@ -458,7 +458,7 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void Capture_TestDirLinkedOutsideTheWorkingDir_IsNotFollowed()
+        public void Capture_TestDirLinkedOutsideTheWorkingDir_IsListedNotFollowed()
         {
             // Arrange: AB#804 N4, a junction under tests/ must not pull outside files into the prompt.
             Write("tests/ATests.cs", "class ATests {}");
@@ -481,7 +481,10 @@ namespace AQueen.Tests.Engine
 
             // Assert
             Assert.IsNotNull(captured);
-            CollectionAssert.AreEqual(new[] { "tests/ATests.cs" }, captured.Tests.Select(f => f.Path).ToArray());
+            CollectionAssert.AreEqual(
+                new[] { "tests/ATests.cs: class ATests {}", "tests/linked: ... (content not shown: link)" },
+                captured.Tests.Select(f => $"{f.Path}: {f.Content}").ToArray(),
+                "the link is listed, not followed and not silently dropped");
         }
 
         private static ExecutionContract ContractAt(string workingDir)

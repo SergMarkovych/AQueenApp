@@ -8,6 +8,29 @@ namespace AQueen.Tests.Engine
     // created here.
     internal static class DirectoryLinks
     {
+        // A recursive delete of a tree holding a junction throws, so remove links first.
+        public static void DeleteLinksUnder(string root)
+        {
+            if (!Directory.Exists(root))
+            {
+                return;
+            }
+            var pending = new Stack<string>();
+            pending.Push(root);
+            while (pending.Count > 0)
+            {
+                foreach (var dir in Directory.EnumerateDirectories(pending.Pop()))
+                {
+                    if (new DirectoryInfo(dir).LinkTarget is null)
+                    {
+                        pending.Push(dir);
+                        continue;
+                    }
+                    try { Directory.Delete(dir); } catch (IOException) { }
+                }
+            }
+        }
+
         public static void CreateOrInconclusive(string link, string target)
         {
             try

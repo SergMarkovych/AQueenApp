@@ -14,6 +14,7 @@ namespace AQueen.Tests.Engine
     public class FileBaselineTests
     {
         private string _root;
+        private readonly List<string> _outside = [];
 
         [TestInitialize]
         public void Setup()
@@ -26,7 +27,11 @@ namespace AQueen.Tests.Engine
         [TestCleanup]
         public void Cleanup()
         {
-            try { Directory.Delete(_root, recursive: true); } catch (IOException) { }
+            DirectoryLinks.DeleteLinksUnder(_root);
+            foreach (var dir in _outside.Append(_root))
+            {
+                try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+            }
         }
 
         [TestMethod]
@@ -61,33 +66,72 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void Capture_DirLinkedOutsideTheRoot_IsNotFollowed()
+        public void Capture_DirLinkUnderGlob_IsRecordedAsLinkNotFollowed()
         {
-            // AB#804 N4: a junction under tests/ must not pull outside files into the baseline.
-            var outside = _root + "-outside";
-            Directory.CreateDirectory(outside);
-            try
-            {
-                File.WriteAllText(Path.Combine(outside, "Outside.cs"), "// outside");
-                var link = Path.Combine(_root, "tests", "linked");
-                DirectoryLinks.CreateOrInconclusive(link, outside);
+            // AB#804 N4: the link is a keyed entry; the outside tree is never read.
+            var outside = NewOutsideDir("Outside.cs");
+            var link = Path.Combine(_root, "tests", "linked");
+            DirectoryLinks.CreateOrInconclusive(link, outside);
 
-                FileBaseline baseline;
-                try
-                {
-                    baseline = FileBaseline.Capture(_root, "tests/**");
-                }
-                finally
-                {
-                    Directory.Delete(link);
-                }
+            var baseline = FileBaseline.Capture(_root, "tests/**");
 
-                CollectionAssert.AreEqual(new[] { "tests/CalculatorTests.cs" }, baseline.Hashes.Keys.ToArray());
-            }
-            finally
-            {
-                try { Directory.Delete(outside, recursive: true); } catch (IOException) { }
-            }
+            CollectionAssert.AreEquivalent(new[] { "tests/CalculatorTests.cs", "tests/linked" }, baseline.Hashes.Keys.ToArray());
+            StringAssert.StartsWith(baseline.Hashes["tests/linked"], "link:");
+        }
+
+        [TestMethod]
+        public void HasChanged_JunctionAddedUnderTests_IsDetected()
+        {
+            // AB#804 security-critic probe: run_tests code can `mklink /J tests\Extra <dir>`
+            // holding an injected test; skipping the link must not hide it.
+            var baseline = FileBaseline.Capture(_root, "tests/**");
+            var outside = NewOutsideDir("Injected.cs");
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "tests", "Extra"), outside);
+
+            Assert.IsTrue(baseline.HasChanged(_root, "tests/**"), "an added link under the glob is a change");
+        }
+
+        [TestMethod]
+        public void HasChanged_LinkRetargeted_IsDetected()
+        {
+            var link = Path.Combine(_root, "tests", "linked");
+            DirectoryLinks.CreateOrInconclusive(link, NewOutsideDir("A.cs"));
+            var baseline = FileBaseline.Capture(_root, "tests/**");
+
+            Directory.Delete(link);
+            DirectoryLinks.CreateOrInconclusive(link, NewOutsideDir("B.cs"));
+
+            Assert.IsTrue(baseline.HasChanged(_root, "tests/**"), "a retargeted link is a change");
+        }
+
+        [TestMethod]
+        public void HasChanged_UnchangedLink_IsNotAChange()
+        {
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "tests", "linked"), NewOutsideDir("A.cs"));
+            var baseline = FileBaseline.Capture(_root, "tests/**");
+
+            Assert.IsFalse(baseline.HasChanged(_root, "tests/**"));
+        }
+
+        [TestMethod]
+        public void Capture_GlobRootIsALink_IsRecorded()
+        {
+            // A link at the glob's own root hides everything the glob protects.
+            var outside = NewOutsideDir("Injected.cs");
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "spec"), outside);
+
+            var baseline = FileBaseline.Capture(_root, "spec/**");
+
+            CollectionAssert.AreEqual(new[] { "spec" }, baseline.Hashes.Keys.ToArray());
+        }
+
+        private string NewOutsideDir(string fileName)
+        {
+            var dir = _root + "-outside-" + _outside.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, fileName), "class X {}");
+            _outside.Add(dir);
+            return dir;
         }
     }
 }
