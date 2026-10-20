@@ -21,9 +21,10 @@ namespace AQueen.App.BackgroundTasks
     // Runs once at startup (StartAsync) — a fresh queue each restart means no
     // cross-restart duplicate enqueue, and each candidate is enqueued exactly once.
     //
-    // AB#828: the same pass then closes every Running row it did NOT re-enqueue as
-    // Failed / "Interrupted (not resumable)": nothing will ever drive it again, so it
-    // must not read as Running. Resume is decided first, so the two never disagree.
+    // AB#828: the same pass then closes every Running row it did NOT re-enqueue —
+    // completed from its outcome.json when the run had recorded one, else Failed /
+    // "Interrupted (not resumable)": nothing will ever drive it again, so it must not
+    // read as Running. Resume is decided first, so the two never disagree.
     // Pending rows are left alone: this pass neither re-enqueues nor closes them.
     public sealed class RunResumptionService(
         IRunIndex runIndex,
@@ -112,7 +113,7 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogInformation("Startup resumption re-enqueued {Count} interrupted run(s).", resumed);
             }
 
-            FailNotResumedRuns(notResumed);
+            CloseNotResumedRuns(notResumed);
         }
 
         private static void AddIfRunning(List<string> notResumed, RunRecord record)
@@ -123,9 +124,12 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        // Conditioned on Running, so a row anything else moved meanwhile is left as it
-        // is. The progress document gets the Failed mark the executor would have written.
-        private void FailNotResumedRuns(List<string> runIds)
+        // A run whose outcome.json was written before the kill DID finish: it is completed
+        // from that outcome (the same status mapping as the executor's Complete). Only a
+        // run with no readable outcome is Failed. Both are conditioned on a live / Running
+        // row, so a row anything else moved meanwhile is left as it is. The progress
+        // document gets the terminal mark the executor would have written.
+        private void CloseNotResumedRuns(List<string> runIds)
         {
             if (runIds.Count == 0)
             {
@@ -136,12 +140,27 @@ namespace AQueen.App.BackgroundTasks
             var phaseRecorder = scope.ServiceProvider.GetRequiredService<IRunPhaseRecorder>();
             foreach (var runId in runIds)
             {
+                var hasId = Ulid.TryParse(runId, out var runUlid);
+                var outcome = hasId ? runStore.TryReadOutcome(runUlid) : null;
+                if (outcome is not null)
+                {
+                    if (runIndex.Complete(runId, outcome))
+                    {
+                        phaseRecorder.AppendIfRunStarted(runUlid, RunPhase.Finished);
+                        logger.LogWarning(
+                            "Run {RunId} was Running but had recorded its outcome; completed as {Result}.",
+                            runId, outcome.Result);
+                    }
+
+                    continue;
+                }
+
                 if (!runIndex.Fail(runId, RunInterruption.NotResumableReason, RunStatus.Running))
                 {
                     continue;
                 }
 
-                if (Ulid.TryParse(runId, out var runUlid))
+                if (hasId)
                 {
                     phaseRecorder.AppendIfRunStarted(runUlid, RunPhase.Failed);
                 }

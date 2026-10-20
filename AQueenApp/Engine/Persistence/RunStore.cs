@@ -549,6 +549,34 @@ public sealed class RunStore
         }
     }
 
+    // AB#828: the run's recorded Outcome, or null when outcome.json is missing, empty,
+    // unreadable, or not this run's outcome. WriteOutcomeAsync writes in place, so a
+    // kill mid-write can leave a torn document; that reads as no outcome.
+    public Outcome? TryReadOutcome(Ulid runId)
+    {
+        var path = Path.Combine(RunDirectory(runId), "outcome.json");
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var stream = OpenProgressForRead(path);
+            if (stream.Length == 0)
+            {
+                return null;
+            }
+
+            var outcome = JsonSerializer.Deserialize<Outcome>(stream, AQueenJson.Options);
+            return outcome is not null && outcome.RunId == runId && Enum.IsDefined(outcome.Result) ? outcome : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
     // The one place the progress reader opens the file; shared with tests that hold it
     // open across a WriteProgress swap.
     internal static FileStream OpenProgressForRead(string path)

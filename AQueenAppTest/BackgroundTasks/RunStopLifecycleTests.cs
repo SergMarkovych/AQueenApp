@@ -166,6 +166,74 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task UndrivenStop_ThenResumedExecutorClaims_BeforeTheSwap_EndsStoppedOnce()
+        {
+            // Arrange — a resumed run: Running in the index, no token yet. The facade sees
+            // no registration; then the executor registers, claims and starts dispatching;
+            // then the facade's Running -> Stopped swap lands and its Cancel hits that token.
+            var runId = await StartRunAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+            var dispatcher = new ScriptedDispatcher(WaitForCancellationAsync);
+            var service = Executor(_index, dispatcher);
+            var facadeIndex = new InterleavingIndex(_index);
+            Task drive = null;
+            facadeIndex.BeforeMarkStopped = () => drive = service.ExecuteRunAsync(runId, CancellationToken.None);
+
+            // Act
+            var cancel = await Facade(facadeIndex).CancelAsync(runId).ConfigureAwait(false);
+            await drive.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Stopped, cancel.Value.Status);
+            Assert.AreEqual(1, dispatcher.Calls, "the executor had started before the stop landed");
+            AssertStoppedByOwner(runId);
+            Assert.AreEqual(1, _notifier.Completed.Count, "the owner is told once");
+            Assert.AreEqual("Stopped", _notifier.Completed[0].Status);
+            Assert.IsFalse(_registry.IsRegistered(runId));
+        }
+
+        [TestMethod]
+        public async Task DispatchThrowingAfterTheRunWasStoppedOutright_KeepsStopped_AndTellsTheOwnerStopped()
+        {
+            // Arrange — the run is stopped outright while dispatching, then dispatch throws.
+            var runId = await StartRunAsync().ConfigureAwait(false);
+            var dispatcher = new ScriptedDispatcher(_ =>
+            {
+                _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Running);
+                throw new InvalidOperationException("boom");
+            });
+            var service = Executor(_index, dispatcher);
+
+            // Act
+            await service.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            AssertStoppedByOwner(runId);
+            Assert.AreEqual(1, _notifier.Completed.Count);
+            Assert.AreEqual("Stopped", _notifier.Completed[0].Status, "the owner hears the real final state, not Failed");
+        }
+
+        [TestMethod]
+        public async Task InterruptedRun_EndingWithAStoppedOutcome_IsNotLeftLookingResumable()
+        {
+            // Arrange
+            var runId = await StartRunAsync().ConfigureAwait(false);
+            _index.MarkRunning(runId);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            var dispatcher = new ScriptedDispatcher(_ => Task.FromResult(SucceededOutcome() with { Result = OutcomeResult.Stopped }));
+            var service = Executor(_index, dispatcher);
+
+            // Act
+            await service.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var record = _index.Get(runId);
+            Assert.AreEqual(RunStatus.Stopped, record.Status);
+            Assert.AreNotEqual(RunInterruption.InterruptedReason, record.Error);
+            Assert.IsFalse(RunInterruption.IsLive(record.Status, record.Error));
+        }
+
+        [TestMethod]
         public async Task StopLandingAfterComplete_DoesNotOverwriteSucceeded()
         {
             // Arrange — AB#816: the run completes, then a stop cancels its token while the
@@ -243,6 +311,17 @@ namespace AQueen.Tests.BackgroundTasks
                 dispatcher,
                 StubWorkingDirPolicy.Unconfigured,
                 NullLogger<RunExecutionService>.Instance);
+        }
+
+        // Parks like a live model call until the run's token is cancelled; the cancel's
+        // continuation runs on the pool, not inside the canceller's Cancel call.
+        private static async Task<Outcome> WaitForCancellationAsync(CancellationToken ct)
+        {
+            var parked = new TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using (ct.Register(() => parked.TrySetCanceled(ct)).ConfigureAwait(false))
+            {
+                return await parked.Task.ConfigureAwait(false);
+            }
         }
 
         private static Outcome SucceededOutcome() => new(

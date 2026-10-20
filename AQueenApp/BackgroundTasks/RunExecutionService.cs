@@ -165,12 +165,19 @@ namespace AQueen.App.BackgroundTasks
             catch (Exception ex)
             {
                 logger.LogError(ex, "Run {RunId} threw during execution.", runId);
-                runIndex.Fail(runId, ex.Message);
 
                 // AB#455: a run that threw before producing an Outcome still owes the
                 // owner a result. Report Failed + the exception message (no-op for
-                // non-inbox runs).
-                await NotifyOwnerOfFailureAsync(runId, ex.Message, stoppingToken).ConfigureAwait(false);
+                // non-inbox runs) — or, when the run was already final (stopped meanwhile),
+                // that final state instead.
+                if (runIndex.Fail(runId, ex.Message))
+                {
+                    await NotifyOwnerOfFailureAsync(runId, ex.Message, stoppingToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
             }
             finally
             {
@@ -199,12 +206,13 @@ namespace AQueen.App.BackgroundTasks
             return hostShutdown;
         }
 
-        // AB#827: a dequeued run that is already final (stopped while queued) is not
-        // driven; the owner still gets its result and its topic closed, once.
+        // AB#827: the executor's own write found the run already final (stopped while
+        // queued, or stopped outright meanwhile), so it is not driven further; the owner
+        // still gets that final state and the topic closed, once.
         private async Task SkipFinishedRunAsync(string runId)
         {
             var status = runIndex.Get(runId)?.Status;
-            logger.LogInformation("Dequeued run {RunId} is already {Status}; not driven.", runId, status);
+            logger.LogInformation("Run {RunId} is already {Status}; not driven further.", runId, status);
             if (status is { } final)
             {
                 await CleanupCancelledRunAsync(runId, final.ToString()).ConfigureAwait(false);

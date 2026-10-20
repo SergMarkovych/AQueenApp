@@ -49,5 +49,25 @@ namespace AQueen.Tests.Data.Runs
             // Assert
             Assert.AreEqual(0, inconsistent.Count, string.Join("; ", inconsistent.Take(5)));
         }
+
+        [TestMethod]
+        public void MarkRunning_OnAnInterruptedRun_ClearsItsStopReasonAndEndTime()
+        {
+            // Arrange
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var runId = index.Register("g", "wd").RunId;
+            index.MarkRunning(runId);
+            index.MarkStopped(runId, RunInterruption.InterruptedReason);
+
+            // Act
+            var claimed = index.MarkRunning(runId);
+
+            // Assert
+            Assert.IsTrue(claimed);
+            var record = index.Get(runId);
+            Assert.AreEqual(RunStatus.Running, record.Status);
+            Assert.IsNull(record.Error);
+            Assert.IsNull(record.CompletedAt);
+        }
     }
 }

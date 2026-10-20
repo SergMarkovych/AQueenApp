@@ -67,11 +67,16 @@ namespace AQueen.App.Data.Runs
                 .ToList();
         }
 
+        // A claimed run is live again: the stop reason and end time a resumed
+        // (Stopped/"Interrupted") run carried are cleared with the claim.
         public bool MarkRunning(string runId)
         {
             using var context = _contextFactory.CreateDbContext();
             return Live(context, runId, expected: null)
-                .ExecuteUpdate(s => s.SetProperty(x => x.Status, RunStatus.Running)) == 1;
+                .ExecuteUpdate(s => s
+                    .SetProperty(x => x.Status, RunStatus.Running)
+                    .SetProperty(x => x.Error, (string)null)
+                    .SetProperty(x => x.CompletedAt, (DateTimeOffset?)null)) == 1;
         }
 
         public bool Complete(string runId, Outcome outcome)

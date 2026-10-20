@@ -55,8 +55,14 @@ namespace AQueen.App.Data.Runs
             }
         }
 
+        // As EfRunIndex: the claim clears a resumed run's stop reason and end time.
         public bool MarkRunning(string runId)
-            => Transition(runId, expected: null, record => record.Status = RunStatus.Running);
+            => Transition(runId, expected: null, record =>
+            {
+                record.Status = RunStatus.Running;
+                record.Error = null;
+                record.CompletedAt = null;
+            });
 
         public bool Complete(string runId, Outcome outcome)
         {

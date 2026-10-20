@@ -3018,6 +3018,10 @@ async function onCancelConfirmed() {
     if (!data || ACTIVE.has(data.status)) {
       app.cancelRequested.set(id, Date.now());
       saveSession();
+    } else if (detail && detail.runId === id && detail.run) {
+      // Already final: show it now; the refresh below brings the server's completedAt.
+      detail.run.status = data.status;
+      if (!detail.run.completedAt) detail.run.completedAt = new Date().toISOString();
     }
     showError($('detail-error'), '');
     setCancelConfirm(false);

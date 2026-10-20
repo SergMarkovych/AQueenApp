@@ -83,7 +83,29 @@ namespace AQueen.Tests.Data.Runs
 
             // Assert
             Assert.IsTrue(claimed, "an interrupted run stays resumable");
-            Assert.AreEqual(RunStatus.Running, _index.Get(runId).Status);
+            var record = _index.Get(runId);
+            Assert.AreEqual(RunStatus.Running, record.Status);
+            Assert.IsNull(record.Error, "the claim clears the interruption reason");
+            Assert.IsNull(record.CompletedAt, "a running run has no end time");
+        }
+
+        [TestMethod]
+        public void ResumedRun_EndingStopped_IsFinal_NotLive()
+        {
+            // Arrange — interrupted, claimed again, then stopped by its outcome.
+            var runId = _index.Register("g", "wd").RunId;
+            _index.MarkRunning(runId);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _index.MarkRunning(runId);
+
+            // Act
+            _index.Complete(runId, SucceededOutcome() with { Result = OutcomeResult.Stopped });
+
+            // Assert
+            var record = _index.Get(runId);
+            Assert.AreEqual(RunStatus.Stopped, record.Status);
+            Assert.IsFalse(RunInterruption.IsLive(record.Status, record.Error), "a stopped outcome must not read as resumable");
+            Assert.IsFalse(_index.MarkRunning(runId));
         }
 
         [TestMethod]

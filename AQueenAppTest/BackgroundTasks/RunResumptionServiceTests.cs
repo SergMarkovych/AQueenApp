@@ -6,7 +6,9 @@ using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -94,11 +96,10 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(RunStatus.Running, _index.Get(resumable).Status, "a resumed run stays Running for its executor");
             Assert.AreEqual(RunStatus.Stopped, _index.Get(interrupted).Status);
             Assert.AreEqual(RunInterruption.InterruptedReason, _index.Get(interrupted).Error);
-            foreach (var closed in new[] { neverStarted, finishedOnDisk })
-            {
-                Assert.AreEqual(RunStatus.Failed, _index.Get(closed).Status, $"{closed} has nothing to resume it");
-                Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(closed).Error);
-            }
+            Assert.AreEqual(RunStatus.Failed, _index.Get(neverStarted).Status, "it has nothing to resume it");
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(neverStarted).Error);
+            Assert.AreEqual(RunStatus.Succeeded, _index.Get(finishedOnDisk).Status, "it had recorded its (successful) outcome");
+            Assert.IsNotNull(_index.Get(finishedOnDisk).Outcome);
 
             Assert.AreEqual(RunStatus.Pending, _index.Get(pending).Status, "Pending rows are not this scan's to close");
             Assert.AreEqual(RunStatus.Stopped, _index.Get(ownerStopped).Status);
@@ -108,14 +109,14 @@ namespace AQueen.Tests.BackgroundTasks
         [TestMethod]
         public async Task Scan_ClosedRunWithRecordedPhases_GetsFailedAppendedToThem()
         {
-            // Arrange — a crashed run (journal + outcome on disk, index still Running)
+            // Arrange — a crashed run with no journal and no outcome (index still Running)
             // that had recorded two stages.
-            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: true).ConfigureAwait(false);
+            var runId = await Seed(RunStatus.Running, error: null, journal: false, outcome: false).ConfigureAwait(false);
             var started = DateTimeOffset.UtcNow.AddHours(-2);
-            _store.WriteProgress(new RunProgress(runId, AQueen.Types.Enums.RunPhase.Acting, started.AddMinutes(1),
+            _store.WriteProgress(new RunProgress(runId, RunPhase.Acting, started.AddMinutes(1),
             [
-                new RunPhaseMark(AQueen.Types.Enums.RunPhase.Planning, started),
-                new RunPhaseMark(AQueen.Types.Enums.RunPhase.Acting, started.AddMinutes(1)),
+                new RunPhaseMark(RunPhase.Planning, started),
+                new RunPhaseMark(RunPhase.Acting, started.AddMinutes(1)),
             ]));
 
             // Act
@@ -123,9 +124,71 @@ namespace AQueen.Tests.BackgroundTasks
 
             // Assert
             var progress = _store.TryReadProgress(Ulid.Parse(runId));
-            Assert.AreEqual(AQueen.Types.Enums.RunPhase.Failed, progress.Phase);
+            Assert.AreEqual(RunPhase.Failed, progress.Phase);
             CollectionAssert.AreEqual(
-                new[] { AQueen.Types.Enums.RunPhase.Planning, AQueen.Types.Enums.RunPhase.Acting, AQueen.Types.Enums.RunPhase.Failed },
+                new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.Failed },
+                progress.History.Select(m => m.Phase).ToArray());
+        }
+
+        [TestMethod]
+        [DataRow(OutcomeResult.Success, RunStatus.Succeeded)]
+        [DataRow(OutcomeResult.Failure, RunStatus.Failed)]
+        [DataRow(OutcomeResult.Stopped, RunStatus.Stopped)]
+        public async Task Scan_RunningRunWithRecordedOutcome_IsCompletedFromIt(OutcomeResult result, RunStatus expected)
+        {
+            // Arrange — killed after outcome.json was written but before the index was.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, result), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var record = _index.Get(runId);
+            Assert.AreEqual(expected, record.Status);
+            Assert.AreEqual(result, record.Outcome.Result);
+            Assert.IsNull(record.Error);
+        }
+
+        [TestMethod]
+        [DataRow("{\"runId\":\"01K")]
+        [DataRow("")]
+        [DataRow("{}")]
+        public async Task Scan_RunningRunWithUnusableOutcomeFile_IsFailedNotResumable(string contents)
+        {
+            // Arrange — a torn (WriteOutcomeAsync writes in place), empty, or foreign document.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), "outcome.json"), contents)
+                .ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_RunCompletedFromItsOutcome_GetsFinishedAppendedToItsPhases()
+        {
+            // Arrange
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: true).ConfigureAwait(false);
+            var started = DateTimeOffset.UtcNow.AddHours(-2);
+            _store.WriteProgress(new RunProgress(runId, RunPhase.Memory, started.AddMinutes(1),
+            [
+                new RunPhaseMark(RunPhase.Planning, started),
+                new RunPhaseMark(RunPhase.Memory, started.AddMinutes(1)),
+            ]));
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var progress = _store.TryReadProgress(Ulid.Parse(runId));
+            Assert.AreEqual(RunPhase.Finished, progress.Phase);
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Memory, RunPhase.Finished },
                 progress.History.Select(m => m.Phase).ToArray());
         }
 
@@ -287,6 +350,19 @@ namespace AQueen.Tests.BackgroundTasks
                 Options.Create(options ?? new InboxConsumerOptions()),
                 NullLogger<RunResumptionService>.Instance);
 
+        private static Outcome OutcomeFor(string runId, OutcomeResult result) => new(
+            RunId: Ulid.Parse(runId),
+            ContractId: Ulid.New(),
+            TaskId: Ulid.New(),
+            Result: result,
+            TotalSteps: 1,
+            TotalDurationMs: 1,
+            TotalUsage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0")),
+            SuccessCriteria: [],
+            CriticVerdict: CriticVerdict.Pass,
+            CriticNotes: "ok",
+            FailureHandling: null);
+
         private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd", string channelId = null)
         {
             var runId = Ulid.New();
@@ -300,7 +376,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             if (outcome)
             {
-                await File.WriteAllTextAsync(Path.Combine(dir, "outcome.json"), "{}").ConfigureAwait(false);
+                await _store.WriteOutcomeAsync(OutcomeFor(runId.Value, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
             }
 
             return runId.Value;
@@ -354,7 +430,23 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool MarkRunning(string runId) => throw new NotSupportedException();
 
-            public bool Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+            public bool Complete(string runId, Outcome outcome)
+            {
+                var record = Get(runId);
+                if (record is null || record.Status != RunStatus.Running)
+                {
+                    return false;
+                }
+
+                record.Outcome = outcome;
+                record.Status = outcome.Result switch
+                {
+                    OutcomeResult.Success => RunStatus.Succeeded,
+                    OutcomeResult.Stopped => RunStatus.Stopped,
+                    _ => RunStatus.Failed,
+                };
+                return true;
+            }
 
             public bool Fail(string runId, string error, RunStatus? expected = null)
             {
