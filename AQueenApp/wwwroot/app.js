@@ -1,44 +1,674 @@
-// AQueen web UI v1 (AB#805). Plain ES module, no build step. Every piece of
-// server-supplied text is rendered through textContent — never innerHTML.
+// AQueen dashboard (AB#814), "Calm" design. Plain ES module, no build step, no framework.
+// Every piece of server-supplied text reaches the page through textContent / DOM APIs
+// only — never parsed as markup (WebUiSmokeTests guards the HTML sinks).
+//
+// Vocabulary on screen: Tasks (runs), Checks (success criteria), Projects, Agents.
 
 const LIST_POLL_MS = 3000;
+const PROJECTS_POLL_MS = 10000;
+const MODEL_POLL_MS = 60000;
+const NOW_COST_POLL_MS = 6000;
 const DETAIL_POLL_MS = 2000;
+const LATE_ARTIFACT_ATTEMPTS = 5;
+const FINAL_AFTER_MS = 30000;
+const SIDE_REQUEST_CONCURRENCY = 3;
+const RECENT_PAGE = 30;
+const NOW_FINISHED_MAX = 6;
 const RECENT_DIRS_KEY = 'aqueen.recentDirs';
 const RECENT_DIRS_MAX = 10;
+const DIFF_LCS_MAX_LINES = 2000;
+const DIFF_CONTEXT = 3;
+// LCS table cells a Changes render may spend across all files; the rest show side by side.
+const DIFF_CELL_BUDGET = 8000000;
+const OUTPUT_MAX_CHARS = 20000;
+const OTHER_FOLDER = '__folder';
+const SESSION_KEY = 'aqueen.session';
+const SIDEBAR_RECENT = 6;
+const CONFIRM_GUARD_MS = 400;
+const TASK_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const ACTIVE = new Set(['pending', 'running']);
+const TERMINAL_PHASES = new Set(['finished', 'stopped', 'failed']);
+const BASE_TITLE = 'AQueen';
+
+// Four owner-facing phases over the engine's stages (RunPhase, snake_case).
+const PHASES = [
+  { key: 'plan', label: 'Plan' },
+  { key: 'build', label: 'Build' },
+  { key: 'verify', label: 'Verify' },
+  { key: 'judge', label: 'Judge' },
+];
+const BASELINE_PHASES = PHASES.filter((p) => p.key !== 'judge');
+
+const STAGES = {
+  planning: { phase: 'plan', detail: 'planning' },
+  recall: { phase: 'plan', detail: 'recalling similar tasks' },
+  acting: { phase: 'build', actor: 'ant' },
+  reference_tests: { phase: 'verify', detail: 'running reference tests' },
+  domain_checks: { phase: 'verify', detail: 'running checks' },
+  diff: { phase: 'verify', detail: 'comparing files' },
+  critic: { phase: 'judge', actor: 'critic', detail: 'reviewing the change' },
+  grading: { phase: 'judge', actor: 'semantic-grader', detail: 'scoring the change' },
+  healing: { phase: 'judge', detail: 'healing' },
+  memory: { phase: 'judge', detail: 'saving to memory' },
+};
+
+const ACTORS = {
+  planner: { name: 'Planner', role: 'Plans the work and sets the checks', av: 'P', phase: 'plan' },
+  'ide-ant': { name: 'Ant', role: 'Edits files and runs tools', av: 'A', phase: 'build' },
+  'baseline-ant': { name: 'Ant', role: 'Edits files and runs tools, without review', av: 'A', phase: 'build' },
+  gate1: { name: 'Inline critic', role: 'Gate 1 - checks each risky step before it runs', av: 'G1', phase: 'build' },
+  critic: { name: 'Critic', role: 'Judges the result', av: 'C', phase: 'judge' },
+  'semantic-grader': { name: 'Grader', role: 'Grades the quality of the change', av: 'Gr', phase: 'judge' },
+};
+
+const PROVIDERS = {
+  anthropic: { label: 'Anthropic API', loc: 'cloud' },
+  'claude-cli': { label: 'Claude CLI', loc: 'cloud' },
+  claude_cli: { label: 'Claude CLI', loc: 'cloud' },
+  ollama: { label: 'Ollama', loc: 'local' },
+  llamacpp: { label: 'llama.cpp', loc: 'local' },
+  'llama-cpp': { label: 'llama.cpp', loc: 'local' },
+  llama_cpp: { label: 'llama.cpp', loc: 'local' },
+};
+
+const ACTIONS = {
+  list_files: 'List files',
+  read_file: 'Read file',
+  edit_file: 'Edit file',
+  replace_in_file: 'Edit file',
+  write_file: 'Write file',
+  run_tests: 'Run tests',
+  run_command: 'Run command',
+  ask_owner: 'Asked you',
+};
+
+const CHECK_KINDS = {
+  exitCode: 'Exit code',
+  fileUnchanged: 'File unchanged',
+  referenceTests: 'Reference tests',
+  domainCheck: 'Domain check',
+};
+
+const MODES = { governed: 'Governed', a_prime: 'Baseline' };
 
 const $ = (id) => document.getElementById(id);
+const narrowLayout = window.matchMedia('(max-width: 860px)');
 
-let selectedRunId = null;
-let detailTimer = null;
-let detailGeneration = 0;
+// ---------- DOM helpers ----------
 
-function el(tag, text, className) {
+// h(tag, attrs, ...children): attributes via setAttribute, children as text nodes / nodes.
+function h(tag, attrs, ...kids) {
   const node = document.createElement(tag);
-  if (text !== undefined && text !== null) node.textContent = String(text);
-  if (className) node.className = className;
+  Object.entries(attrs || {}).forEach(([k, v]) => {
+    if (v === null || v === undefined || v === false) return;
+    if (k === 'class') node.className = v;
+    else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v === true ? '' : String(v));
+  });
+  appendKids(node, kids);
   return node;
 }
 
-function showError(node, message) {
-  node.textContent = message || '';
-  node.hidden = !message;
+function appendKids(node, kids) {
+  kids.flat(Infinity).forEach((kid) => {
+    if (kid === null || kid === undefined || kid === false || kid === '') return;
+    node.append(typeof kid === 'string' || typeof kid === 'number' ? document.createTextNode(String(kid)) : kid);
+  });
+  return node;
 }
+
+function setText(node, text) {
+  const value = text === undefined || text === null ? '' : String(text);
+  if (node.textContent !== value) node.textContent = value;
+}
+
+function setHidden(node, hidden) {
+  if (node.hidden !== Boolean(hidden)) node.hidden = Boolean(hidden);
+}
+
+function setAttr(node, name, value) {
+  if (value === null || value === undefined || value === false) {
+    if (node.hasAttribute(name)) node.removeAttribute(name);
+  } else if (node.getAttribute(name) !== String(value)) {
+    node.setAttribute(name, String(value));
+  }
+}
+
+function setClass(node, className) {
+  if (node.className !== className) node.className = className;
+}
+
+// Rebuild a node's children only when the content signature changed.
+function renderInto(node, sig, build) {
+  if (node.dataset.sig === sig) return;
+  node.dataset.sig = sig;
+  node.replaceChildren(...[build()].flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
+}
+
+// Errors are announced (role=alert) — so the text is written only when it changes.
+function showError(node, message) {
+  if (!node.hasAttribute('role')) node.setAttribute('role', 'alert');
+  setText(node, message || '');
+  setHidden(node, !message);
+}
+
+function srOnly(text) {
+  return h('span', { class: 'sr-only' }, text);
+}
+
+
+
+// Lookup tables are keyed by values that come from the server: only own keys count.
+function own(map, key) {
+  return key !== undefined && key !== null && Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+function announce(text) {
+  if (!text) return;
+  const node = $('announcer');
+  node.textContent = '';
+  setTimeout(() => { node.textContent = text; }, 60);
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  check: ['M4.5 10.5l3.5 3.5 7.5-8'],
+  x: ['M5.5 5.5l9 9', 'M14.5 5.5l-9 9'],
+  stop: ['FILL:M5.5 5.5h9v9h-9z'],
+  dot: ['FILL:M10 5.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z'],
+  question: ['M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M7.8 7.7a2.3 2.3 0 0 1 4.4.8c0 1.6-2.2 2-2.2 3.3', 'M10 14.6h.01'],
+  clock: ['M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M10 6v4l2.5 1.5'],
+  cloud: ['M6 15.5h8.2a3.3 3.3 0 0 0 .5-6.6A4.8 4.8 0 0 0 5.4 9.6 3 3 0 0 0 6 15.5z'],
+  computer: ['M3 4.5h14v9H3z', 'M7 17h6', 'M10 13.5V17'],
+  server: ['M3.5 4h13v5h-13z', 'M3.5 11h13v5h-13z', 'M6.5 6.5h.01', 'M6.5 13.5h.01'],
+  plus: ['M10 4.5v11', 'M4.5 10h11'],
+  menu: ['M3.5 6h13', 'M3.5 10h13', 'M3.5 14h13'],
+  copy: ['M7.5 7.5h8v8h-8z', 'M4.5 12.5v-8h8'],
+  chev: ['M8 5l5 5-5 5'],
+  folder: ['M3 6.2c0-.7.5-1.2 1.2-1.2h3.6l1.8 2h6.2c.7 0 1.2.5 1.2 1.2v6.6c0 .7-.5 1.2-1.2 1.2H4.2c-.7 0-1.2-.5-1.2-1.2z'],
+  alert: ['M10 3.5l7.5 13h-15z', 'M10 8.5v3.5', 'M10 14.3h.01'],
+  close: ['M5.5 5.5l9 9', 'M14.5 5.5l-9 9'],
+  dash: ['M6 10h8'],
+  send: ['M3.5 10l13-6-4.5 13-2.5-5.5z'],
+};
+
+function icon(name, className) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const paths = own(ICONS, name) || [];
+  const fill = paths.some((d) => d.startsWith('FILL:'));
+  svg.setAttribute('class', `icon${fill ? ' fill' : ''}${className ? ` ${className}` : ''}`);
+  paths.forEach((d) => {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', d.replace('FILL:', ''));
+    svg.append(path);
+  });
+  return svg;
+}
+
+// ---------- formatting ----------
+
+function toMs(value) {
+  if (!value) return NaN;
+  return new Date(value).getTime();
+}
+
+function clock(value) {
+  const ms = toMs(value);
+  if (Number.isNaN(ms)) return '';
+  return new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+}
+
+function when(value) {
+  const ms = toMs(value);
+  if (Number.isNaN(ms)) return '';
+  const date = new Date(ms);
+  return date.toDateString() === new Date().toDateString()
+    ? clock(value)
+    : `${date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${clock(value)}`;
+}
+
+function fullDate(value) {
+  const ms = toMs(value);
+  if (Number.isNaN(ms)) return value ? String(value) : '';
+  return new Date(ms).toLocaleString(undefined, {
+    month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
+  });
+}
+
+function dur(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return ms < 100 ? `${Math.round(ms)} ms` : '<1s';
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+}
+
+// Budget-style duration: "15m", "1h 30m".
+function limitDur(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const minutes = Math.round(ms / 60000);
+  if (minutes < 1) return dur(ms);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
+}
+
+const integerFormat = new Intl.NumberFormat();
+const compactFormat = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+
+function formatTokens(value) {
+  const n = Number(value) || 0;
+  return n >= 10000 ? compactFormat.format(n) : integerFormat.format(n);
+}
+
+function moneyAmount(money) {
+  if (!money || money.amount === undefined || money.amount === null) return NaN;
+  return Number(money.amount);
+}
+
+function money(value) {
+  const amount = moneyAmount(value);
+  if (Number.isNaN(amount)) return '';
+  const currency = value.currency || 'USD';
+  let format;
+  try {
+    format = new Intl.NumberFormat(undefined, { style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  } catch {
+    return `${amount} ${currency}`;
+  }
+  if (amount > 0 && amount < 0.01) return `<${format.format(0.01)}`;
+  return format.format(amount);
+}
+
+// ISO 8601 duration ("PT15M", "P1DT2H", "PT90.5S") → milliseconds; NaN if unparseable.
+function parseIsoDuration(value) {
+  const match = /^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/
+    .exec(String(value || ''));
+  if (!match || match[0] === 'P' || match[0] === 'PT') return NaN;
+  const [, d, hh, m, s] = match.map((part) => (part === undefined ? 0 : Number(part)));
+  return (((d * 24 + hh) * 60 + m) * 60 + s) * 1000;
+}
+
+function snippet(text, max = 90) {
+  const value = String(text || '').replace(/\s+/g, ' ').trim();
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+function baseName(path) {
+  const parts = String(path || '').split(/[\\/]+/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(path || '');
+}
+
+// One separator style per path: a Windows path shows backslashes throughout.
+function displayPath(path) {
+  const value = String(path || '');
+  return /^[A-Za-z]:/.test(value) || value.includes('\\') ? value.replace(/\//g, '\\') : value;
+}
+
+function plural(n, word, many) {
+  return `${n} ${n === 1 ? word : (many || `${word}s`)}`;
+}
+
+function humanize(value) {
+  if (value === undefined || value === null || value === '') return '';
+  const text = String(value).replace(/_/g, ' ');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function modeLabel(mode) {
+  return own(MODES, mode) || MODES.governed;
+}
+
+// ---------- task (run) semantics ----------
+
+function isActive(run) {
+  return Boolean(run) && ACTIVE.has(run.status);
+}
+
+function awaitingInput(run) {
+  return Boolean(run) && run.status === 'running' && Boolean(run.pendingQuestion);
+}
+
+function isBaseline(run) {
+  return Boolean(run) && run.mode === 'a_prime';
+}
+
+const STATUS = {
+  running: { label: 'Running', icon: 'dot', cls: 'run' },
+  waiting: { label: 'Waiting for you', icon: 'question', cls: 'wait' },
+  succeeded: { label: 'Succeeded', icon: 'check', cls: 'ok' },
+  rejected: { label: 'Rejected', icon: 'x', cls: 'rej' },
+  failed: { label: 'Failed', icon: 'alert', cls: 'fail' },
+  stopped: { label: 'Stopped', icon: 'stop', cls: 'stop' },
+  queued: { label: 'Queued', icon: 'clock', cls: 'stop' },
+};
+
+function statusKey(run) {
+  if (awaitingInput(run)) return 'waiting';
+  if (run && run.status === 'pending') return 'queued';
+  if (judgesRejected(run)) return 'rejected';
+  return own(STATUS, run && run.status) ? run.status : 'stopped';
+}
+
+// The run status is mechanical (the outcome's result). The judges' acceptance is a
+// separate decision: a task can succeed mechanically and still not be accepted.
+// "Rejected" is only that combined state; "Failed" is a mechanical failure
+// (verification failed, contract violated, or an error).
+function acceptanceFor(run) {
+  if (!run) return null;
+  if (detail && detail.runId === run.runId && detail.acceptance) return detail.acceptance;
+  return app.acceptanceById.get(run.runId) || null;
+}
+
+function judgesRejected(run) {
+  if (!run || run.status !== 'succeeded' || isBaseline(run)) return false;
+  const acceptance = acceptanceFor(run);
+  return Boolean(acceptance) && String(acceptance.verdict) !== 'accepted';
+}
+
+
+
+function statusBadge(key, large) {
+  const s = own(STATUS, key);
+  return h('span', { class: `status s-${s.cls}${large ? ' lg' : ''}` }, icon(s.icon, key === 'running' ? 'pulse' : ''), s.label);
+}
+
+function statusIcon(key) {
+  const s = own(STATUS, key);
+  return h('span', { class: `st-icon c-${s.cls}`, title: s.label }, icon(s.icon, key === 'running' ? 'pulse' : ''), srOnly(s.label));
+}
+
+function passBadge(pass) {
+  return h('span', { class: `status ${pass ? 's-ok' : 's-fail'}` }, icon(pass ? 'check' : 'x'), pass ? 'Pass' : 'Fail');
+}
+
+// Time is measured from the start of the CURRENT drive: the engine restarts
+// progress.history on resume, so its first mark is when this drive began. A resumed
+// or long-queued task therefore never compares its queue time to the time limit.
+function noteProgress(runId, progress) {
+  const marks = phaseMarks(progress);
+  const first = marks.length ? toMs(marks[0].startedAt) : NaN;
+  if (Number.isFinite(first)) app.driveStartById.set(runId, first);
+}
+
+function driveStartMs(run) {
+  const created = toMs(run.createdAt);
+  const start = app.driveStartById.get(run.runId);
+  const end = run.completedAt ? toMs(run.completedAt) : Date.now();
+  return Number.isFinite(start) && start >= created && start <= end ? start : created;
+}
+
+// Working time of the current drive (active) or "took" (finished).
+function runElapsedMs(run) {
+  const end = run.completedAt ? toMs(run.completedAt) : Date.now();
+  return end - driveStartMs(run);
+}
+
+// How long a queued task has been waiting for a runner.
+function queuedMs(run) {
+  return Date.now() - toMs(run.createdAt);
+}
+
+const MODEL_QUIET_MS = 60000;
+// diff.json exists once the run has passed the diff stage.
+const DIFF_READY_STAGES = new Set(['diff', 'critic', 'grading', 'healing', 'memory']);
+const STOP_STALE_MS = 60000;
+
+function timeLimitMs(contract) {
+  return contract ? parseIsoDuration(contract.timeout) : NaN;
+}
+
+// A running task past its time limit (the engine should have stopped it).
+function progressFor(run) {
+  if (detail && detail.runId === run.runId && detail.progress) return detail.progress;
+  return app.progressById.get(run.runId) || null;
+}
+
+// The engine's time limit covers the Ant loop only, so the task is "over" it only
+// while it is acting, measured from the start of acting in the current drive.
+function overLimit(run, contract, progress) {
+  const limit = timeLimitMs(contract);
+  if (!run || run.status !== 'running' || !Number.isFinite(limit)) return false;
+  const doc = progress || progressFor(run);
+  if (currentStage(run, doc) !== 'acting') return false;
+  const acting = phaseMarks(doc).find((m) => m.phase === 'acting');
+  const start = acting ? toMs(acting.startedAt) : NaN;
+  return Number.isFinite(start) && Date.now() - start > limit;
+}
+
+function overLimitBadge() {
+  return h('span', { class: 'status s-wait over-limit' }, icon('alert'), 'Over time limit');
+}
+
+// How long the active agent has gone without a finished model call or a new step
+// (0 while under a minute): "waiting for the model" rather than "working".
+// Time since the active agent last showed any sign of work (0 under a minute, or when
+// it is waiting for the owner). Neutral: it never says why.
+function quietMs(run, progress, agent, ledger) {
+  if (!isActive(run) || run.status !== 'running' || awaitingInput(run)) return 0;
+  const stage = currentStage(run, progress);
+  if (!stage || !own(STAGES, stage).actor) return 0;
+  const lastStep = Array.isArray(ledger) && ledger.length ? ledger[ledger.length - 1].finishedAt : null;
+  const marks = [progress && progress.phaseStartedAt, agent && agent.lastCallAt, lastStep]
+    .map(toMs).filter(Number.isFinite);
+  marks.push(driveStartMs(run));
+  const quiet = Date.now() - Math.max(...marks);
+  return quiet > MODEL_QUIET_MS ? quiet : 0;
+}
+
+// Task page only: with the step log we can tell the model is the one being waited
+// for — the last finished step is newer than the last finished model call, so the
+// next call is in flight. A call newer than the last step means a tool is running.
+// Without the step log (Now cards) this is always 0: never blame the model on a guess.
+function modelWaitMs(run, progress, agent, ledger) {
+  if (!Array.isArray(ledger)) return 0;
+  const quiet = quietMs(run, progress, agent, ledger);
+  if (!quiet) return 0;
+  const lastStep = ledger.length ? toMs(ledger[ledger.length - 1].finishedAt) : NaN;
+  const lastCall = agent ? toMs(agent.lastCallAt) : NaN;
+  if (Number.isFinite(lastCall) && (!Number.isFinite(lastStep) || lastCall > lastStep)) return 0;
+  return quiet;
+}
+
+function workingText(run, waitMs, quiet) {
+  if (awaitingInput(run)) return ' is waiting for your answer';
+  if (waitMs) return ` is waiting for the model for ${dur(waitMs)}`;
+  if (quiet) return ` is working · no new activity for ${dur(quiet)}`;
+  return ' is working';
+}
+
+// Plain words for the engine's stop condition (outcome.failureHandling.stopCondition).
+const STOP_REASONS = {
+  verificationfailed: 'the checks were still failing',
+  contractviolated: 'it broke a rule of the task',
+  maxstepsexceeded: 'it hit the step limit',
+  timeoutexceeded: 'it ran out of time',
+  tokenbudgetexceeded: 'it hit the token limit',
+  costbudgetexceeded: 'it hit the cost limit',
+  modelerror: 'the model returned an error',
+  awaitinginputtimedout: "your answer didn't arrive in time",
+  stuck: 'it kept repeating the same step',
+};
+
+function stopReasonText(run) {
+  const handling = run && run.outcome && run.outcome.failureHandling;
+  const condition = handling && handling.stopCondition;
+  if (condition) return own(STOP_REASONS, String(condition).toLowerCase().replace(/[_-]/g, '')) || humanize(condition);
+  return run && run.stopReason ? humanize(run.stopReason) : '';
+}
+
+// What the page may say about files after a stop with no recorded steps. Only a
+// governed task's step log is authoritative; a Baseline task keeps its steps in
+// memory and writes its file changes only at the end.
+function noStepsFilesText(run) {
+  return isBaseline(run)
+    ? "File changes weren't captured for this task — check the folder."
+    : 'No files were changed.';
+}
+
+// Known engine / transport errors in plain language; the raw text stays behind "Details".
+function friendlyFailure(text) {
+  const raw = String(text || '');
+  const timeout = /HttpClient\.Timeout of (\d+) seconds/i.exec(raw);
+  if (timeout) {
+    const seconds = Number(timeout[1]);
+    const span = seconds % 60 === 0 ? plural(seconds / 60, 'minute') : plural(seconds, 'second');
+    return `The model didn't answer within ${span}.`;
+  }
+  if (/actively refused|connection refused|No connection could be made|ECONNREFUSED/i.test(raw)) {
+    return "Couldn't reach the model server.";
+  }
+  if (/connection (was )?(reset|closed)|forcibly closed|unexpected end of/i.test(raw)) {
+    return 'The connection to the model server was lost.';
+  }
+  if (/budget|cost limit/i.test(raw)) return 'The task hit its cost limit.';
+  if (/timed? ?out|time limit|timeout/i.test(raw)) return 'The task hit its time limit.';
+  const sentence = raw.split(/(?<=[.!?])\s/)[0];
+  return humanize(sentence.replace(/workingDir/g, 'folder'));
+}
+
+// API errors for the two dialogs, in plain text and aimed at the field at fault.
+function friendlyApiError(err) {
+  const message = String(err && err.message ? err.message : '');
+  const quoted = /"([^"]+)"/.exec(message);
+  const code = err && err.code;
+  if (code === 'ERRRUN002') {
+    return { field: 'folder', text: /required/i.test(message) ? 'Choose a folder.' : "This folder doesn't exist." };
+  }
+  if (code === 'ERRRUN004') return { field: 'folder', text: outsideRootsText(message) };
+  if (code === 'ERRPRJ409' || (err && err.status === 409)) {
+    if (/already used by project/i.test(message)) {
+      return { field: 'folder', text: `This folder is already used by project ${quoted ? quoted[1] : 'another project'}.` };
+    }
+    return { field: 'name', text: `A project named ${quoted ? quoted[1] : 'like this'} already exists.` };
+  }
+  if (code === 'ERRPRJ001') {
+    const max = /at most (\d+)/.exec(message);
+    if (/^name and workingDir are required/i.test(message)) return { field: 'general', text: 'Give the project a name and a folder.' };
+    if (/^name must not contain/i.test(message)) return { field: 'name', text: "The name has characters that can't be used." };
+    if (/^name /i.test(message)) return { field: 'name', text: `Use a name of up to ${max ? max[1] : 'a few hundred'} characters.` };
+    if (/^channelId must be at most/i.test(message)) return { field: 'channel', text: `Use a Telegram chat id of up to ${max ? max[1] : 'a few hundred'} characters.` };
+    if (/^channelId/i.test(message)) return { field: 'channel', text: "The Telegram chat id has characters that can't be used." };
+    if (/^defaultRunMode/i.test(message)) return { field: 'general', text: 'Pick Governed or Baseline.' };
+    if (/^workingDir must be at most/i.test(message)) return { field: 'folder', text: 'This folder path is too long.' };
+    if (/absolute path/i.test(message)) return { field: 'folder', text: 'Use a full folder path, like D:\\Git\\my-project.' };
+    if (/network paths/i.test(message)) return { field: 'folder', text: "Network folders aren't supported. Use a folder on this computer." };
+  }
+  if (code === 'ERRRUN005') return { field: 'general', text: 'Pick Governed or Baseline.' };
+  return { field: 'general', text: humanize(message.replace(/workingDir/g, 'folder')) || 'Something went wrong.' };
+}
+
+function actorIdFor(stageInfo, run) {
+  if (!stageInfo || !stageInfo.actor) return null;
+  if (stageInfo.actor === 'ant') return isBaseline(run) ? 'baseline-ant' : 'ide-ant';
+  return stageInfo.actor;
+}
+
+function actorName(actorId) {
+  return own(ACTORS, actorId) ? own(ACTORS, actorId).name : actorId;
+}
+
+// The live stage of an active task: RunMessage.currentPhase when the server sends it,
+// else the last /progress we saw. Null when queued, finished, or unknown.
+function currentStage(run, progress) {
+  if (!isActive(run) || run.status === 'pending') return null;
+  if (run.currentPhase && own(STAGES, run.currentPhase)) return run.currentPhase;
+  const fromProgress = progress && progress.phase;
+  return fromProgress && own(STAGES, fromProgress) ? fromProgress : null;
+}
+
+function phaseLabel(key) {
+  const phase = PHASES.find((p) => p.key === key);
+  return phase ? phase.label : '';
+}
+
+// ---------- model chip ----------
+
+function modelInfo(provider, host, location) {
+  const known = own(PROVIDERS, String(provider || '').toLowerCase());
+  const loc = location || (known ? known.loc : (host ? 'remote' : ''));
+  return { label: known ? known.label : (provider || ''), loc };
+}
+
+function modelChip(m, compact) {
+  if (!m || !m.modelId) return null;
+  const { label, loc } = modelInfo(m.provider, m.host, m.location);
+  let where = '';
+  if (loc === 'local') where = compact || !m.host ? 'this computer' : `this computer, ${m.host}`;
+  else if (loc === 'cloud') where = 'cloud';
+  else if (loc) where = m.host || 'remote';
+  const tip = `${m.modelId}${label ? ` via ${label}` : ' (provider not recorded)'}${m.host ? ` at ${m.host}` : ''}${loc ? ` (${loc})` : ''}`;
+  return h('span', { class: 'model', title: tip },
+    icon(loc === 'local' ? 'computer' : loc === 'cloud' ? 'cloud' : 'server'),
+    h('span', { class: 'mid' }, m.modelId),
+    h('span', { class: label ? 'prov' : 'prov faint' }, label || 'provider not recorded'),
+    // Non-breaking spaces keep "· this computer, host" together on one line.
+    where ? h('span', { class: 'where' }, `· ${where}`.replace(/ /g, '\u00a0')) : null);
+}
+
+function agentModel(agent) {
+  if (!agent) return null;
+  if (agent.lastModelId) return { modelId: agent.lastModelId, provider: agent.lastProvider, host: agent.lastHost };
+  // models[] is ordered most-called first (AB#822).
+  const models = Array.isArray(agent.models) ? agent.models : [];
+  return models.length ? models[0] : null;
+}
+
+function fig(value, small, label, tone) {
+  return h('div', { class: `fig${tone ? ` c-${tone}` : ''}` },
+    h('div', { class: 'v num' }, value, small ? h('small', {}, small) : null),
+    h('div', { class: 'l' }, label));
+}
+
+function copyButton(text, label, announceText) {
+  const button = h('button', { class: 'copy-btn', type: 'button', title: text }, icon('copy'), label);
+  button.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      button.dataset.copied = '';
+      announce(announceText || `Copied ${label.toLowerCase()}`);
+      setTimeout(() => { delete button.dataset.copied; }, 1500);
+    } catch {
+      announce('Copy failed');
+    }
+  });
+  return button;
+}
+
+function emptyState(iconName, title, text, action) {
+  return h('div', { class: 'empty' }, h('div', { class: 'ill' }, icon(iconName)), h('strong', {}, title), text ? h('p', {}, text) : null, action || null);
+}
+
+// Critic / Grader notes: backtick spans become <code> text nodes.
+function codeText(text) {
+  return String(text || '').split('`').map((part, i) => (i % 2 ? h('code', {}, part) : part));
+}
+
+// ---------- API ----------
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    cache: 'no-store',
     ...options,
   });
-  const body = await response.text();
+  const body = response.status === 204 ? '' : await response.text();
   let data = null;
   if (body) {
     try { data = JSON.parse(body); } catch { data = null; }
   }
   if (!response.ok) {
-    throw new Error(errorMessage(data) || `${response.status} ${response.statusText}`);
+    const error = new Error(errorMessage(data) || `${response.status} ${response.statusText}`);
+    error.status = response.status;
+    error.code = data && data.code ? String(data.code) : '';
+    throw error;
   }
-  return data;
+  return { status: response.status, data };
 }
 
 function errorMessage(data) {
@@ -47,6 +677,2077 @@ function errorMessage(data) {
   if (data.errors) return Object.values(data.errors).flat().join(' ');
   return data.title || '';
 }
+
+// One request per resource at a time: a slow endpoint never stacks polls behind it.
+const inFlight = new Map();
+
+function getOnce(path) {
+  if (inFlight.has(path)) return inFlight.get(path);
+  const promise = api(path).finally(() => inFlight.delete(path));
+  inFlight.set(path, promise);
+  return promise;
+}
+
+// Runs async jobs with at most `limit` in flight.
+async function runLimited(jobs, limit) {
+  const queue = [...jobs];
+  const workers = Array.from({ length: Math.min(limit, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const job = queue.shift();
+      try { await job(); } catch { /* side requests are best-effort */ }
+    }
+  });
+  await Promise.all(workers);
+}
+
+function runPath(id, suffix = '') {
+  return `/api/runs/${encodeURIComponent(id)}${suffix}`;
+}
+
+// ---------- app state ----------
+
+const app = {
+  runs: [],
+  runsLoaded: false,
+  projects: [],
+  projectsSupported: null, // null = unknown, false = 404 on this host
+  projectsCheckedAt: 0,
+  systemModel: null,
+  modelCheckedAt: 0,
+  scope: null, // project id, or null for "Now" (all projects)
+  taskId: null,
+  tab: 'overview',
+  progressById: new Map(), // last known /progress per task (never cleared by a 204)
+  agentsById: new Map(), // /agents rollup per task shown on Now (cost + current model)
+  agentsCheckedAt: 0,
+  contractById: new Map(), // sealed contracts for Now cards (cost budget); immutable once read
+  cancelRequested: new Map(), // task id → when the owner asked to stop it (until it reaches terminal)
+  answers: new Map(), // task id → the answer sent from this page, echoed until the task ends
+  acceptanceById: new Map(), // finished succeeded task → the judges' decision (null = none recorded)
+  projectsLoaded: false,
+  view: 'now', // 'now' (board) or 'all' (every task)
+  allFilter: 'all',
+  allProject: '',
+  allLimit: RECENT_PAGE,
+  driveStartById: new Map(), // first progress.history mark per task = start of its current drive
+  finalProgressFetched: new Set(), // finished tasks whose progress was read once for "took"
+  waitingIds: null, // tasks parked on a question at the last list poll (null before the first)
+};
+
+function projectById(id) {
+  return app.projects.find((p) => p.projectId === id) || null;
+}
+
+function visibleProjects() {
+  return app.projects.filter((p) => !p.archived);
+}
+
+function runProjectName(run) {
+  if (!run) return '';
+  if (run.projectName) return run.projectName;
+  const project = run.projectId ? projectById(run.projectId) : null;
+  return project ? project.name : '';
+}
+
+function scopedRuns() {
+  if (!app.scope || !app.projectsSupported) return app.runs;
+  return app.runs.filter((r) => r.projectId === app.scope);
+}
+
+function sortActive(runs) {
+  return [...runs].sort((a, b) => {
+    const ai = awaitingInput(a) ? 0 : 1;
+    const bi = awaitingInput(b) ? 0 : 1;
+    if (ai !== bi) return ai - bi;
+    return toMs(b.createdAt) - toMs(a.createdAt);
+  });
+}
+
+function sortRecent(runs) {
+  return [...runs].sort((a, b) => toMs(b.completedAt || b.createdAt) - toMs(a.completedAt || a.createdAt));
+}
+
+function agentsTotals(runId) {
+  if (detail && detail.runId === runId && detail.agents) return detail.agents.totals || null;
+  const agents = app.agentsById.get(runId);
+  return agents ? agents.totals || null : null;
+}
+
+function loadSession() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) || '{}');
+    Object.entries(saved.stops || {}).forEach(([id, at]) => { if (Number.isFinite(at)) app.cancelRequested.set(id, at); });
+    Object.entries(saved.answers || {}).forEach(([id, text]) => { if (typeof text === 'string') app.answers.set(id, text); });
+  } catch {
+    // Storage unavailable: these are per-tab conveniences only.
+  }
+}
+
+function saveSession() {
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+      stops: Object.fromEntries(app.cancelRequested), answers: Object.fromEntries(app.answers),
+    }));
+  } catch {
+    // Storage unavailable or full: keep going without persistence.
+  }
+}
+
+// Stop requests and answer echoes only matter while the task is active.
+function pruneSession() {
+  let changed = false;
+  [app.cancelRequested, app.answers].forEach((map) => {
+    [...map.keys()].forEach((id) => {
+      const run = app.runs.find((r) => r.runId === id);
+      if (run && !isActive(run)) { map.delete(id); changed = true; }
+    });
+  });
+  if (changed) saveSession();
+}
+
+// ---------- routing (hash: #project=<id>&task=<ULID>&tab=<tab>) ----------
+
+const TABS = ['overview', 'steps', 'changes', 'verdict'];
+
+function parseHash() {
+  const raw = (location.hash || '').replace(/^#\/?/, '');
+  const legacy = /^runs\/(.+)$/.exec(raw);
+  const params = new URLSearchParams(legacy ? `task=${legacy[1]}` : raw);
+  const task = params.get('task') || params.get('run');
+  const tab = params.get('tab');
+  return {
+    project: params.get('project') || null,
+    task: task || null,
+    tab: TABS.includes(tab) ? tab : 'overview',
+    view: params.get('view') === 'all' ? 'all' : 'now',
+  };
+}
+
+function hashFor({ project, task, tab, view }) {
+  const params = new URLSearchParams();
+  if (view === 'all' && !task) params.set('view', 'all');
+  if (project) params.set('project', project);
+  if (task) params.set('task', task);
+  if (task && tab && tab !== 'overview') params.set('tab', tab);
+  const text = params.toString();
+  return text ? `#${text}` : '#';
+}
+
+function navigate(target) {
+  const hash = hashFor(target);
+  if (location.hash === hash || (hash === '#' && !location.hash)) applyRoute();
+  else location.hash = hash;
+}
+
+function applyRoute() {
+  const route = parseHash();
+  const badId = route.task && !TASK_ID.test(route.task);
+  const taskId = badId ? null : route.task;
+  const changedTask = taskId !== app.taskId;
+  const enteringAll = route.view === 'all' && app.view !== 'all';
+  app.view = taskId ? app.view : route.view;
+  if (route.view === 'all' && !taskId) {
+    // The All tasks view filters by project itself; a project in its link presets it.
+    if (enteringAll) { app.allProject = route.project || ''; app.allLimit = RECENT_PAGE; }
+    app.scope = null;
+  } else {
+    app.scope = route.project;
+    if (!taskId) app.view = 'now';
+  }
+  app.tab = route.tab;
+  if (changedTask) selectTask(taskId);
+  showError($('route-error'), badId ? 'That link does not point to a task, so you are on Now instead.' : '');
+  renderAll();
+  if (narrowLayout.matches) setDrawer(false);
+  if ((changedTask || enteringAll) && routedOnce) $('main').focus({ preventScroll: true });
+  routedOnce = true;
+}
+
+let routedOnce = false;
+
+// ---------- list + projects + model polling ----------
+
+let listBusy = false;
+
+async function refreshList() {
+  if (document.hidden || listBusy) return;
+  listBusy = true;
+  try {
+    const now = Date.now();
+    const jobs = [refreshRuns()];
+    const projectsDue = app.projectsSupported === false ? MODEL_POLL_MS : PROJECTS_POLL_MS;
+    if (now - app.projectsCheckedAt >= projectsDue) jobs.push(refreshProjects());
+    if (now - app.modelCheckedAt >= MODEL_POLL_MS) jobs.push(refreshSystemModel());
+    await Promise.all(jobs);
+    await refreshSideData();
+    renderAll();
+  } finally {
+    listBusy = false;
+  }
+}
+
+let runsSeq = 0;
+let runsApplied = 0;
+
+async function refreshRuns() {
+  const seq = ++runsSeq;
+  try {
+    const { data } = await getOnce('/api/runs');
+    if (seq < runsApplied) return; // an older response that arrived after a newer one
+    runsApplied = seq;
+    showError($('list-error'), '');
+    app.runs = Array.isArray(data) ? data : [];
+    app.runsLoaded = true;
+    pruneSession();
+    announceNewQuestions();
+  } catch (err) {
+    showError($('list-error'), `Couldn't load tasks: ${err.message}`);
+  }
+}
+
+function announceNewQuestions() {
+  const waiting = app.runs.filter(awaitingInput);
+  const ids = new Set(waiting.map((r) => r.runId));
+  if (app.waitingIds) {
+    const fresh = waiting.find((r) => !app.waitingIds.has(r.runId));
+    if (fresh) {
+      const where = runProjectName(fresh);
+      announce(`Ant asks you a question${where ? ` in ${where}` : ''}.`);
+    }
+  }
+  app.waitingIds = ids;
+}
+
+async function refreshProjects() {
+  app.projectsCheckedAt = Date.now();
+  try {
+    const { data } = await getOnce('/api/projects');
+    app.projectsSupported = true;
+    app.projectsLoaded = true;
+    app.projects = Array.isArray(data) ? data : [];
+  } catch (err) {
+    if (err.status === 404) {
+      app.projectsSupported = false;
+      app.projects = [];
+    }
+    // Other failures keep the last known list.
+  }
+}
+
+async function refreshSystemModel() {
+  app.modelCheckedAt = Date.now();
+  try {
+    const { data } = await getOnce('/api/system/model');
+    app.systemModel = data && data.modelId ? data : null;
+  } catch (err) {
+    if (err.status === 404) app.systemModel = null;
+  }
+}
+
+// Side data for the Now board: the progress of each running task (its stage when the
+// server does not send currentPhase, and the start of its current drive for elapsed
+// time), its agents rollup (cost + model) and its cost budget, plus the final cost and
+// drive start of the recently finished rows (fetched once — they never change).
+// Side data for the Now board and the All tasks list: the progress of each running
+// task (its stage when the server does not send currentPhase, and the start of its
+// current drive for elapsed time), the agents rollup (cost + model) and cost budget of
+// the active tasks on screen, plus the final cost and drive start of the finished
+// tasks on screen (fetched once — they never change).
+async function refreshSideData() {
+  const active = app.runs.filter(isActive);
+  const activeIds = new Set(active.map((r) => r.runId));
+  [...app.progressById.keys()].forEach((id) => { if (!activeIds.has(id) && id !== app.taskId) app.progressById.delete(id); });
+
+  const jobs = [];
+  active.forEach((run) => {
+    // The sealed contract never changes: read it once per running task, in every view.
+    if (run.status === 'running' && !app.contractById.has(run.runId)) {
+      jobs.push(async () => {
+        const { status, data } = await getOnce(runPath(run.runId, '/contract'));
+        if (status === 200 && data) app.contractById.set(run.runId, data);
+      });
+    }
+    if (run.status !== 'running' || run.runId === app.taskId) return;
+    // /api/runs carries currentPhase: re-read progress only when the phase moves on.
+    const known = app.progressById.get(run.runId);
+    if (run.currentPhase && known && known.phase === run.currentPhase) return;
+    jobs.push(async () => {
+      const { status, data } = await getOnce(runPath(run.runId, '/progress'));
+      if (status === 200 && data) {
+        app.progressById.set(run.runId, data);
+        noteProgress(run.runId, data);
+      }
+    });
+  });
+
+  if (!app.taskId) {
+    const onAll = app.view === 'all';
+    const shown = onAll ? allVisible().slice(0, app.allLimit) : null;
+    const activeShown = onAll ? shown.filter(isActive) : scopedRuns().filter(isActive);
+    const finishedShown = onAll ? shown.filter((r) => !isActive(r))
+      : sortRecent(scopedRuns().filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX);
+    const agentsDue = Date.now() - app.agentsCheckedAt >= NOW_COST_POLL_MS;
+    if (agentsDue) app.agentsCheckedAt = Date.now();
+    activeShown.forEach((run) => {
+      if (agentsDue) {
+        jobs.push(async () => {
+          const { status, data } = await getOnce(runPath(run.runId, '/agents'));
+          if (status === 200 && data) app.agentsById.set(run.runId, data);
+        });
+      }
+    });
+    finishedShown.forEach((run) => {
+      const known = app.agentsById.get(run.runId);
+      if (!(known && known.final)) {
+        jobs.push(async () => {
+          const { status, data } = await getOnce(runPath(run.runId, '/agents'));
+          app.agentsById.set(run.runId, { ...(status === 200 && data ? data : { totals: null }), final: true });
+        });
+      }
+      if (!app.finalProgressFetched.has(run.runId)) {
+        jobs.push(async () => {
+          const { status, data } = await getOnce(runPath(run.runId, '/progress'));
+          if (status === 200 && data) noteProgress(run.runId, data);
+          app.finalProgressFetched.add(run.runId);
+        });
+      }
+    });
+  }
+  // The judges' decision for finished succeeded tasks the lists show, read once each:
+  // a task can succeed mechanically and still not be accepted ("Rejected").
+  const listed = new Map();
+  sortRecent(scopedRuns().filter((r) => !isActive(r))).slice(0, SIDEBAR_RECENT).forEach((r) => listed.set(r.runId, r));
+  if (!app.taskId && app.view !== 'all') sortRecent(scopedRuns().filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX).forEach((r) => listed.set(r.runId, r));
+  if (!app.taskId && app.view === 'all') allVisible().slice(0, app.allLimit).forEach((r) => listed.set(r.runId, r));
+  listed.forEach((run) => {
+    if (run.status !== 'succeeded' || isBaseline(run) || app.acceptanceById.has(run.runId)) return;
+    jobs.push(async () => {
+      const { status, data } = await getOnce(runPath(run.runId, '/acceptance'));
+      if (status === 200 && data) app.acceptanceById.set(run.runId, data);
+      else if (Date.now() - toMs(run.completedAt) > FINAL_AFTER_MS) app.acceptanceById.set(run.runId, null);
+    });
+  });
+  await runLimited(jobs, SIDE_REQUEST_CONCURRENCY);
+}
+
+// ---------- keyed list sync (rows update in place; clicks never hit a detached node) ----------
+
+const listNodes = new WeakMap();
+
+function syncList(container, items, keyOf, create, update) {
+  let nodes = listNodes.get(container);
+  if (!nodes) { nodes = new Map(); listNodes.set(container, nodes); }
+  const wanted = [];
+  const keep = new Set();
+  items.forEach((item) => {
+    const key = String(keyOf(item));
+    keep.add(key);
+    let node = nodes.get(key);
+    if (!node) { node = create(item); nodes.set(key, node); }
+    update(node, item);
+    wanted.push(node);
+  });
+  nodes.forEach((node, key) => {
+    if (!keep.has(key)) { node.remove(); nodes.delete(key); }
+  });
+  wanted.forEach((node, i) => {
+    if (container.children[i] !== node) container.insertBefore(node, container.children[i] || null);
+  });
+}
+
+function resetList(container) {
+  listNodes.delete(container);
+  container.replaceChildren();
+}
+
+// ---------- top bar: default model ----------
+
+function renderSystemModel() {
+  const m = app.systemModel;
+  const top = $('system-model');
+  const side = $('side-model');
+  setHidden(top, !m);
+  setHidden(side, !m);
+  if (!m) return;
+  const sig = JSON.stringify(m);
+  const tip = [];
+  if (m.fallback && m.fallback.modelId) {
+    const f = m.fallback;
+    tip.push(`Fallback: ${f.modelId}${f.provider ? ` via ${modelInfo(f.provider).label}` : ''}${f.host ? ` at ${f.host}` : ''}`);
+  }
+  if (m.escalation && m.escalation.enabled) {
+    tip.push(`Escalation: ${[m.escalation.modelId, modelInfo(m.escalation.provider).label].filter(Boolean).join(' via ')}`);
+  }
+  renderInto(top, sig, () => [h('span', { class: 'lbl' }, 'Default model (current setting)'), modelChip(m, true)]);
+  setAttr(top, 'title', tip.length ? tip.join('\n') : null);
+  renderInto(side, sig, () => [h('span', { class: 'lbl' }, 'Default model (current setting)'), h('div', {}, modelChip(m, false))]);
+}
+
+// ---------- sidebar: projects ----------
+
+function renderProjects() {
+  const supported = app.projectsSupported === true;
+  setHidden($('new-project-button'), !supported);
+  setHidden($('projects-label'), !supported);
+  const active = app.runs.filter(isActive);
+  const items = [
+    { key: '~now', name: 'Now', active: active.length, waiting: active.filter(awaitingInput).length, home: true },
+    { key: '~all', name: 'All tasks', active: 0, waiting: 0, all: true },
+  ];
+  if (supported) {
+    const runsKnowProjects = app.runs.some((r) => r.projectId);
+    visibleProjects().forEach((p) => {
+      const mine = active.filter((r) => r.projectId === p.projectId);
+      items.push({
+        ...p,
+        key: p.projectId,
+        active: runsKnowProjects ? mine.length : Number(p.activeTaskCount) || 0,
+        waiting: mine.filter(awaitingInput).length,
+      });
+    });
+  }
+  syncList($('project-list'), items, (p) => p.key, createProjectItem, updateProjectItem);
+}
+
+function createProjectItem() {
+  const link = h('a', { class: 'proj-link' });
+  const name = h('span', { class: 'name' });
+  const counts = h('span', { class: 'counts' });
+  link.append(name, counts);
+  link.addEventListener('click', () => { if (narrowLayout.matches) setDrawer(false); });
+  const li = h('li', {}, link);
+  li._refs = { link, name, counts };
+  return li;
+}
+
+function updateProjectItem(li, project) {
+  const { link, name, counts } = li._refs;
+  let selected;
+  let target;
+  if (project.all) { selected = app.view === 'all'; target = { view: 'all' }; }
+  else if (project.home) { selected = app.view !== 'all' && !app.scope; target = {}; }
+  else { selected = app.view !== 'all' && app.scope === project.projectId; target = { project: project.projectId }; }
+  setAttr(link, 'href', hashFor(target));
+  setAttr(link, 'aria-current', selected && !app.taskId ? 'page' : null);
+  setAttr(link, 'title', project.workingDir || null);
+  setClass(link, `proj-link${project.all ? ' proj-all' : ''}`);
+  setText(name, project.name);
+  renderInto(counts, `${project.active}:${project.waiting}`, () => (project.active ? [
+    h('span', { class: 'count', title: `${project.active} active` }, String(project.active), srOnly(' active')),
+    project.waiting ? h('span', { class: 'count wait', title: `${project.waiting} waiting for you` },
+      icon('question'), String(project.waiting), srOnly(' waiting for you')) : null,
+  ] : []));
+  setHidden(counts, !project.active);
+}
+
+// Where a task works: its project, or "Folder: <name>" for a task on a bare folder.
+function placeLabel(run) {
+  return runProjectName(run) || `Folder: ${baseName(run.workingDir)}`;
+}
+
+function contractFor(run) {
+  if (detail && detail.runId === run.runId && detail.contract) return detail.contract;
+  return app.contractById.get(run.runId) || null;
+}
+
+// ---------- sidebar: task list ----------
+
+function renderTaskList() {
+  setHidden($('list-loading'), app.runsLoaded);
+  const runs = scopedRuns();
+  const active = sortActive(runs.filter(isActive));
+  const recentAll = sortRecent(runs.filter((r) => !isActive(r)));
+  const recent = recentAll.slice(0, SIDEBAR_RECENT);
+  const showProject = !app.scope && app.projectsSupported === true;
+
+  syncList($('active-list'), active, (r) => r.runId, createTaskRow, (row, r) => updateTaskRow(row, r, showProject));
+  syncList($('recent-list'), recent, (r) => r.runId, createTaskRow, (row, r) => updateTaskRow(row, r, showProject));
+  setHidden($('active-empty'), !app.runsLoaded || active.length > 0);
+  setHidden($('recent-empty'), !app.runsLoaded || recent.length > 0);
+
+  const more = recentAll.length - recent.length;
+  setHidden($('more-button'), more <= 0);
+  setText($('more-button'), more > 0 ? `See all ${recentAll.length + active.length} tasks` : '');
+  setAttr($('more-button'), 'href', hashFor({ view: 'all', project: app.scope }));
+
+  const scopeProject = app.scope ? projectById(app.scope) : null;
+  setText($('tasks-scope'), `· ${scopeProject ? scopeProject.name : 'all projects'}`);
+  setAttr($('tasks-heading'), 'title', scopeProject ? `Tasks · ${scopeProject.name}` : null);
+}
+
+function createTaskRow() {
+  const st = h('span', { class: 'st' });
+  const goal = h('span', { class: 'goal' });
+  const meta = h('span', { class: 'meta' });
+  const link = h('a', { class: 'task-row' }, st, h('span', {}, goal, meta));
+  link.addEventListener('click', () => { if (narrowLayout.matches) setDrawer(false); });
+  const li = h('li', {}, link);
+  li._refs = { link, st, goal, meta };
+  return li;
+}
+
+function updateTaskRow(li, run, showProject) {
+  const r = li._refs;
+  const key = statusKey(run);
+  setAttr(r.link, 'href', hashFor({ project: app.scope, task: run.runId }));
+  setAttr(r.link, 'aria-current', run.runId === app.taskId ? 'page' : null);
+  renderInto(r.st, key, () => statusIcon(key));
+  setText(r.goal, run.goal || '(no goal)');
+  setAttr(r.goal, 'title', run.goal || null);
+
+  const parts = [];
+  if (showProject || !runProjectName(run)) parts.push(placeLabel(run));
+  if (key === 'waiting') parts.push(h('span', { class: 'wait-txt' }, 'Needs your answer'));
+  else if (run.status === 'pending') parts.push(`Queued for ${dur(queuedMs(run))}`);
+  else if (isActive(run)) {
+    const stage = currentStage(run, app.progressById.get(run.runId));
+    parts.push(`${stage ? phaseLabel(own(STAGES, stage).phase) : own(STATUS, key).label} · ${dur(runElapsedMs(run))}`);
+    if (overLimit(run, contractFor(run))) parts.push(h('span', { class: 'wait-txt' }, 'Over time limit'));
+  } else {
+    parts.push(`${own(STATUS, key).label} · ${when(run.completedAt || run.createdAt)}`);
+  }
+  const sig = parts.map((x) => (typeof x === 'string' ? x : `<${x.textContent}>`)).join('|');
+  renderInto(r.meta, sig, () => parts.flatMap((x, i) => (i ? [' · ', x] : [x])));
+}
+
+// ---------- Now board ----------
+
+function renderNow() {
+  const project = app.scope ? projectById(app.scope) : null;
+  const runs = scopedRuns();
+  const active = runs.filter(isActive);
+  const groups = {
+    waiting: sortActive(active.filter(awaitingInput)),
+    running: sortActive(active.filter((r) => r.status === 'running' && !awaitingInput(r))),
+    queued: sortActive(active.filter((r) => r.status === 'pending')),
+  };
+  const finished = sortRecent(runs.filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX);
+  const showProject = !app.scope && app.projectsSupported === true;
+
+  setText($('now-title'), project ? project.name : 'Now');
+  const sub = $('now-sub');
+  if (project) {
+    renderInto(sub, `p:${project.workingDir}`, () => [
+      h('span', { class: 'folder', title: displayPath(project.workingDir) }, icon('folder'), displayPath(project.workingDir)), ' ',
+      copyButton(project.workingDir, 'Copy path', 'Copied path')]);
+  } else {
+    let text = '';
+    if (app.runsLoaded) {
+      const parts = [];
+      if (groups.running.length) parts.push(`${groups.running.length} running`);
+      if (groups.queued.length) parts.push(`${groups.queued.length} queued`);
+      if (groups.waiting.length) parts.push(`${groups.waiting.length} waiting for you`);
+      text = parts.join(' · ') || 'Nothing is running';
+    }
+    renderInto(sub, `t:${text}`, () => text);
+  }
+
+  Object.entries(groups).forEach(([name, list]) => {
+    setHidden($(`now-group-${name}`), list.length === 0);
+    syncList($(`now-cards-${name}`), list, (r) => r.runId, createTaskCard, (card, r) => updateTaskCard(card, r, showProject));
+  });
+  const empty = app.runsLoaded && active.length === 0;
+  setHidden($('now-empty'), !empty);
+  if (empty) {
+    renderInto($('now-empty'), project ? `p:${project.name}` : 'all', () => emptyState('dot',
+      project ? `Nothing running in ${project.name}` : 'Nothing is running',
+      'Start a task with New task and the agent working on it shows up here.'));
+  }
+
+  syncList($('finished-list'), finished, (r) => r.runId, createAllRow, updateAllRow);
+  setHidden($('finished-empty'), !app.runsLoaded || finished.length > 0);
+  setAttr($('see-all'), 'href', hashFor({ view: 'all', project: app.scope }));
+}
+
+function stageDetail(run, stage, agents) {
+  if (awaitingInput(run)) return 'asking you';
+  if (!stage) return run.status === 'pending' ? 'waiting for a free runner' : 'starting';
+  const info = own(STAGES, stage);
+  if (info.phase === 'build') {
+    const ant = agents && Array.isArray(agents.agents)
+      ? agents.agents.find((a) => a.actorId === 'ide-ant' || a.actorId === 'baseline-ant') : null;
+    return ant && ant.lastStepNumber > 0 ? `step ${ant.lastStepNumber} in progress` : 'in progress';
+  }
+  return info.detail || '';
+}
+
+function miniPipe(run, stage, agents) {
+  const phases = isBaseline(run) ? BASELINE_PHASES : PHASES;
+  const current = stage ? phases.findIndex((p) => p.key === own(STAGES, stage).phase) : -1;
+  const waiting = awaitingInput(run);
+  const label = current >= 0 ? phases[current].label : run.status === 'pending' ? 'Queued' : 'Plan';
+  return h('div', { class: 'mini-pipe' },
+    h('ol', { 'aria-hidden': 'true' }, phases.map((p, i) => h('li', {
+      class: i < current ? 'done' : i === current ? `current${waiting ? ' wait' : ''}` : '',
+    }))),
+    h('span', {}, h('span', { class: 'stage' }, label), h('span', { class: 'muted' }, ` · ${stageDetail(run, stage, agents)}`),
+      current >= 0 ? srOnly(`, stage ${current + 1} of ${phases.length}`) : null));
+}
+
+function whoLine(run, stage, agents, progress) {
+  const info = stage ? own(STAGES, stage) : null;
+  const actor = actorIdFor(info, run);
+  if (run.status === 'pending') return h('div', { class: 'who' }, 'Queued - no agent working yet');
+  if (!actor) {
+    return h('div', { class: 'who' }, info ? `${humanize(info.detail)} - no agent working` : 'Starting - no agent working yet');
+  }
+  const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
+  const quiet = quietMs(run, progress, agent, null);
+  return h('div', { class: `who${quiet ? ' is-quiet' : ''}` },
+    h('span', {}, h('span', { class: 'agent' }, actorName(actor)), workingText(run, 0, quiet)),
+    modelChip(agentModel(agent), true));
+}
+
+function createTaskCard(run) {
+  const goalId = `tc-${run.runId}`;
+  const top = h('div', { class: 'tc-top' });
+  const goalLink = h('a', {});
+  const main = h('div', { class: 'tc-main' }, h('h3', { class: 'tc-goal', id: goalId }, goalLink));
+  const pipe = h('div', {});
+  const who = h('div', {});
+  main.append(pipe, who);
+  const figs = h('div', { class: 'tc-figs' });
+  const ask = askBox(run.runId, false);
+  const echo = h('p', { class: 'answer-echo', hidden: true });
+  const card = h('article', { class: 'card task-card', 'aria-labelledby': goalId }, top, main, figs, ask.section, echo);
+  card._refs = { top, goalLink, pipe, who, figs, ask, echo };
+  return card;
+}
+
+function updateTaskCard(card, run) {
+  const r = card._refs;
+  const key = statusKey(run);
+  setClass(card, `card task-card${key === 'waiting' ? ' is-waiting' : ''}`);
+  const projectName = runProjectName(run);
+  const contract = app.contractById.get(run.runId);
+  const over = overLimit(run, contract);
+  renderInto(r.top, `${projectName}|${run.projectId}|${run.workingDir}|${run.createdAt}|${key}|${over}`, () => [
+    projectName && run.projectId
+      ? h('a', { class: 'proj', href: hashFor({ project: run.projectId }) }, projectName)
+      : h('span', { class: 'proj', title: run.workingDir }, placeLabel(run)),
+    h('span', {}, `· started ${clock(run.createdAt)}`),
+    h('span', { class: 'tc-badges' }, over ? overLimitBadge() : null, statusBadge(key))]);
+  setAttr(r.goalLink, 'href', hashFor({ project: app.scope, task: run.runId }));
+  setText(r.goalLink, run.goal || '(no goal)');
+  setAttr(r.goalLink, 'title', run.goal || null);
+
+  const agents = app.agentsById.get(run.runId) || null;
+  const progress = app.progressById.get(run.runId);
+  const stage = currentStage(run, progress);
+  const pipeSig = `${stage}|${key}|${stageDetail(run, stage, agents)}|${run.mode}`;
+  renderInto(r.pipe, pipeSig, () => miniPipe(run, stage, agents));
+  const actor = actorIdFor(stage ? own(STAGES, stage) : null, run);
+  const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
+  const quiet = quietMs(run, progress, agent, null);
+  renderInto(r.who, `${stage}|${key}|${JSON.stringify(agentModel(agent))}|${dur(quiet)}`, () => whoLine(run, stage, agents, progress));
+
+  const totals = agents ? agents.totals : null;
+  const budget = contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '';
+  const spent = totals && totals.cost ? money(totals.cost) : money({ amount: 0, currency: 'USD' });
+  const queued = run.status === 'pending';
+  const time = dur(queued ? queuedMs(run) : runElapsedMs(run));
+  const limit = timeLimitMs(contract);
+  const timeSmall = !queued && Number.isFinite(limit) ? ` of ${limitDur(limit)}` : '';
+  renderInto(r.figs, `${queued}|${time}|${timeSmall}|${over}|${spent}|${budget}`, () => [
+    fig(time, timeSmall, queued ? 'queued' : 'elapsed', over ? 'wait' : ''), fig(spent, budget, 'cost')]);
+
+  updateAskBox(r.ask, run);
+  const answer = app.answers.get(run.runId);
+  const echo = answer && !awaitingInput(run) ? `You answered: “${snippet(answer, 160)}”` : '';
+  setText(r.echo, echo);
+  setHidden(r.echo, !echo);
+}
+
+// Question box: one per card / one banner on the task page. Created once and only its
+// text updated, so a half-typed answer survives every poll.
+function askBox(runId, banner) {
+  const fieldId = `ans-${runId}${banner ? '-b' : ''}`;
+  const who = h('span', {}, 'Ant asks');
+  const question = h('p', { class: 'ask-q' });
+  const textarea = h('textarea', { class: 'input', id: fieldId, rows: '1', placeholder: 'Your answer', maxlength: '4000' });
+  const button = h('button', { class: 'btn btn-primary', type: 'submit' }, icon('send'), 'Send answer');
+  const error = h('p', { class: 'field-error ask-error', hidden: true });
+  const form = h('form', { class: 'ask-form', novalidate: true },
+    h('label', { class: 'sr-only', for: fieldId }, 'Your answer'), textarea, button);
+  const hint = h('p', { class: 'hint ask-hint' }, 'Ctrl+Enter to send');
+  const section = h('section', { class: `ask${banner ? ' banner' : ''}`, 'aria-label': 'Ant asks you', hidden: true },
+    h('div', { class: 'ask-head' }, icon('question'), who), question, form, hint, error);
+  const box = { section, who, question, textarea, button, error, runId, banner };
+  form.addEventListener('submit', (event) => { event.preventDefault(); sendAnswer(box); });
+  textarea.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); sendAnswer(box); }
+  });
+  return box;
+}
+
+function updateAskBox(box, run) {
+  const waiting = awaitingInput(run);
+  setHidden(box.section, !waiting);
+  if (!waiting) return;
+  setText(box.who, 'Ant asks');
+  setText(box.question, run.pendingQuestion);
+}
+
+async function sendAnswer(box) {
+  if (box.button.disabled) return; // a send is already in flight
+  const runId = box.runId;
+  const answer = box.textarea.value.trim();
+  if (!answer) {
+    showError(box.error, 'Type an answer first.');
+    box.textarea.focus();
+    return;
+  }
+  box.button.disabled = true;
+  try {
+    await api(runPath(runId, '/answer'), { method: 'POST', body: JSON.stringify({ answer }) });
+    // The banner box is shared across task pages: only clear it if it still shows this task.
+    if (box.runId === runId) {
+      box.textarea.value = '';
+      showError(box.error, '');
+    }
+    app.answers.set(runId, answer);
+    saveSession();
+    announce('Answer sent to Ant');
+    // Optimistically clear the question; the next poll is authoritative.
+    const listed = app.runs.find((r) => r.runId === runId);
+    if (listed) delete listed.pendingQuestion;
+    if (detail && detail.runId === runId && detail.run) {
+      detail.run = { ...detail.run, pendingQuestion: null };
+      scheduleDetail(0);
+    }
+    const hadFocus = !box.banner && box.section.contains(document.activeElement);
+    renderAll();
+    if (!box.banner && (hadFocus || document.activeElement === document.body)) {
+      // The card moved from "Waiting for you" to "Running": keep the owner's place on it.
+      const link = document.querySelector(`#now-cards .tc-goal a[href*="${CSS.escape(runId)}"]`);
+      if (link) link.focus();
+      else $('main').focus({ preventScroll: true }); // the task already finished: keep focus in the page
+    }
+  } catch (err) {
+    if (box.runId === runId) showError(box.error, `Couldn't send the answer: ${err.message}`);
+  } finally {
+    box.button.disabled = false;
+  }
+}
+
+
+
+function outcomeChecks(run) {
+  const criteria = run.outcome && Array.isArray(run.outcome.successCriteria) ? run.outcome.successCriteria : [];
+  if (!criteria.length) return null;
+  return { passed: criteria.filter((c) => String(c.status).toLowerCase() === 'pass').length, total: criteria.length };
+}
+
+
+
+// A finished task that never got a runner: stopped while still queued.
+function stoppedBeforeStart(run, progressKnown) {
+  const outcomeSteps = run.outcome ? Number(run.outcome.totalSteps) || 0 : 0;
+  return run.status === 'stopped' && progressKnown && !app.driveStartById.has(run.runId) && outcomeSteps === 0;
+}
+
+
+
+// ---------- page frame ----------
+
+// A #project link to a project that does not exist (or is archived) must not show an
+// empty "Now" as if it were that project: drop it and say so, like a bad task link.
+function validateScope() {
+  if (!app.scope) return;
+  let unknown = false;
+  if (app.projectsSupported === false) unknown = true;
+  else if (app.projectsSupported === true && app.projectsLoaded) unknown = !visibleProjects().some((p) => p.projectId === app.scope);
+  if (!unknown) return;
+  app.scope = null;
+  history.replaceState(null, '', hashFor({ task: app.taskId, tab: app.tab }));
+  showError($('route-error'), "That link points to a project that doesn't exist or was archived, so you are on Now instead.");
+}
+
+function renderAll() {
+  validateScope();
+  renderSystemModel();
+  renderProjects();
+  renderTaskList();
+  const showDetail = Boolean(app.taskId);
+  const showAll = !showDetail && app.view === 'all';
+  setHidden($('now-view'), showDetail || showAll);
+  setHidden($('all-view'), !showAll);
+  setHidden($('detail'), !showDetail);
+  if (showAll) renderAllTasks();
+  else if (!showDetail) renderNow();
+  if (detail && detail.run) renderDetail(detail);
+  renderTitles();
+}
+
+// ---------- All tasks ----------
+
+const ALL_FILTERS = [
+  ['all', 'All'], ['running', 'Running'], ['queued', 'Queued'], ['succeeded', 'Succeeded'],
+  ['rejected', 'Rejected'], ['failed', 'Failed'], ['stopped', 'Stopped'],
+];
+
+function filterKey(run) {
+  const key = statusKey(run);
+  return key === 'waiting' ? 'running' : key;
+}
+
+function allRuns() {
+  if (app.allProject === '~none') return app.runs.filter((r) => !r.projectId);
+  if (app.allProject) return app.runs.filter((r) => r.projectId === app.allProject);
+  return app.runs;
+}
+
+function allVisible() {
+  const runs = allRuns().filter((r) => app.allFilter === 'all' || filterKey(r) === app.allFilter);
+  return [...sortActive(runs.filter(isActive)), ...sortRecent(runs.filter((r) => !isActive(r)))];
+}
+
+function renderAllTasks() {
+  const base = allRuns();
+  const counts = { all: base.length };
+  base.forEach((r) => { const k = filterKey(r); counts[k] = (counts[k] || 0) + 1; });
+  syncList($('status-filters'), ALL_FILTERS, (f) => f[0],
+    (f) => h('button', { type: 'button', class: 'filter-chip', 'data-filter': f[0] }),
+    (button, [value, label]) => {
+      const n = counts[value] || 0;
+      renderInto(button, `${label}|${n}`, () => [label, h('span', { class: 'n' }, String(n))]);
+      setAttr(button, 'aria-pressed', app.allFilter === value ? 'true' : 'false');
+      setHidden(button, value !== 'all' && n === 0 && app.allFilter !== value);
+    });
+
+  const select = $('project-filter');
+  const projects = visibleProjects();
+  const sig = JSON.stringify([app.projectsSupported, projects.map((p) => [p.projectId, p.name])]);
+  if (select.dataset.sig !== sig) {
+    select.dataset.sig = sig;
+    select.replaceChildren(h('option', { value: '' }, 'All projects'),
+      ...projects.map((p) => h('option', { value: p.projectId }, p.name)),
+      h('option', { value: '~none' }, 'Not in a project'));
+  }
+  if (select.value !== app.allProject) select.value = app.allProject;
+  setHidden($('project-filter-wrap'), app.projectsSupported !== true);
+
+  const rows = allVisible();
+  const shown = rows.slice(0, app.allLimit);
+  syncList($('all-list'), shown, (r) => r.runId, createAllRow, updateAllRow);
+  const empty = app.runsLoaded && rows.length === 0;
+  setHidden($('all-empty'), !empty);
+  if (empty) renderInto($('all-empty'), `${app.allFilter}|${app.allProject}`, () => emptyState('dash', 'No tasks here', 'Try another filter.'));
+  const more = rows.length - shown.length;
+  setHidden($('all-more'), more <= 0);
+  setText($('all-more'), more > 0 ? `Show ${Math.min(more, RECENT_PAGE)} more` : '');
+  setText($('all-sub'), app.runsLoaded ? `${plural(rows.length, 'task')}${more > 0 ? `, showing ${shown.length}` : ''}` : 'Loading tasks…');
+}
+
+function createAllRow() {
+  const s = h('span', { class: 's' });
+  const g = h('span', { class: 'g' });
+  const p = h('span', { class: 'p' });
+  const w = h('span', { class: 'w' });
+  const k = h('span', { class: 'k num' });
+  const c = h('span', { class: 'c num' });
+  const d = h('span', { class: 'd num' });
+  const link = h('a', { class: 'rrow arow' }, s, g, p, w, h('span', { class: 'nums' }, k, c, d));
+  const li = h('li', {}, link);
+  li._refs = { link, s, g, p, w, k, c, d };
+  return li;
+}
+
+function updateAllRow(li, run) {
+  const r = li._refs;
+  const key = statusKey(run);
+  setAttr(r.link, 'href', hashFor({ project: app.view === 'all' ? null : app.scope, task: run.runId }));
+  setAttr(r.link, 'title', run.completedAt ? `Finished ${fullDate(run.completedAt)}` : null);
+  renderInto(r.s, key, () => statusBadge(key));
+  setText(r.g, run.goal || '(no goal)');
+  setAttr(r.g, 'title', run.goal || null);
+  setText(r.p, app.view !== 'all' && app.scope && runProjectName(run) ? '' : placeLabel(run));
+  setText(r.w, isActive(run) ? `started ${when(run.createdAt)}` : when(run.completedAt || run.createdAt));
+  const checks = outcomeChecks(run);
+  setText(r.k, checks ? `${checks.passed}/${checks.total} checks` : isActive(run) ? 'checks pending' : 'no checks');
+  const totals = agentsTotals(run.runId);
+  setText(r.c, totals && totals.cost ? money(totals.cost) : '—');
+  setAttr(r.c, 'title', 'Cost');
+  let duration;
+  if (run.status === 'pending') duration = `queued ${dur(queuedMs(run))}`;
+  else if (stoppedBeforeStart(run, app.finalProgressFetched.has(run.runId))) duration = 'did not start';
+  else duration = dur(runElapsedMs(run));
+  setText(r.d, duration);
+  setAttr(r.d, 'title', isActive(run) ? 'Elapsed' : 'Duration');
+}
+
+function renderTitles() {
+  const run = detail && detail.run;
+  const project = app.scope ? projectById(app.scope) : null;
+  let title = app.view === 'all' ? 'All tasks' : project ? project.name : 'Now';
+  if (app.taskId) title = run ? snippet(run.goal, 60) || 'Task' : 'Task';
+  // Derived on every render from current state, so it clears as soon as no task is
+  // parked on a question (including right after answering in this page).
+  const waiting = (run && awaitingInput(run))
+    || app.runs.some((r) => awaitingInput(r) && !(run && r.runId === run.runId));
+  const full = `${waiting ? 'Input needed · ' : ''}${title} · ${BASE_TITLE}`;
+  if (document.title !== full) document.title = full;
+}
+
+// ---------- detail state + polling ----------
+
+let detail = null;
+let detailTimer = null;
+let generation = 0;
+
+function newDetailState(runId) {
+  return {
+    runId,
+    run: null,
+    progress: null,
+    ledger: [],
+    agents: null,
+    contract: null,
+    acceptance: null,
+    diff: null,
+    contractTries: 0,
+    acceptanceTries: 0,
+    diffTries: 0,
+    terminalSeen: false,
+    finalRefreshDone: false,
+    done: false,
+    busy: false,
+    renderedLedgerKey: '',
+    renderedDiff: undefined,
+    lastStatusKey: '',
+    ask: null,
+  };
+}
+
+function stopDetailPolling() {
+  if (detailTimer) clearTimeout(detailTimer);
+  detailTimer = null;
+  generation += 1;
+}
+
+function scheduleDetail(delay = DETAIL_POLL_MS) {
+  if (detailTimer) clearTimeout(detailTimer);
+  const gen = generation;
+  detailTimer = setTimeout(() => pollDetail(gen), delay);
+}
+
+async function pollDetail(gen) {
+  detailTimer = null;
+  const state = detail;
+  if (gen !== generation || !state || state.busy || state.done) return;
+  if (document.hidden) return; // resumed by visibilitychange
+  state.busy = true;
+  try {
+    await pollDetailOnce(state, gen);
+  } finally {
+    state.busy = false;
+  }
+}
+
+function lateArtifactsPending(state) {
+  const acceptance = !state.acceptance && !isBaseline(state.run) && state.acceptanceTries < LATE_ARTIFACT_ATTEMPTS;
+  const diff = !state.diff && state.diffTries < LATE_ARTIFACT_ATTEMPTS;
+  return { acceptance, diff };
+}
+
+async function pollDetailOnce(state, gen) {
+  const id = state.runId;
+  const firstLook = !state.run;
+  const terminal = state.run && !isActive(state.run);
+  // Live (or the one final refresh after reaching terminal): everything. After that,
+  // only the late artifacts (acceptance / diff) until they arrive or retries run out.
+  const coreWanted = !terminal || !state.finalRefreshDone;
+
+  const wants = {};
+  if (coreWanted) {
+    wants.run = getOnce(runPath(id));
+    wants.progress = getOnce(runPath(id, '/progress'));
+    wants.ledger = getOnce(runPath(id, '/ledger'));
+    wants.agents = getOnce(runPath(id, '/agents'));
+  }
+  if (!state.contract && state.contractTries < LATE_ARTIFACT_ATTEMPTS) wants.contract = getOnce(runPath(id, '/contract'));
+  const late = firstLook ? { acceptance: true, diff: true } : terminal ? lateArtifactsPending(state) : {};
+  if (!terminal && !firstLook && !state.diff) {
+    const stage = currentStage(state.run, state.progress);
+    if (stage && DIFF_READY_STAGES.has(stage)) late.diff = true;
+  }
+  if (late.acceptance) wants.acceptance = getOnce(runPath(id, '/acceptance'));
+  if (late.diff) wants.diff = getOnce(runPath(id, '/diff'));
+
+  const keys = Object.keys(wants);
+  const settled = await Promise.allSettled(keys.map((k) => wants[k]));
+  if (gen !== generation || detail !== state) return; // a different task is selected now
+
+  let failure = null;
+  keys.forEach((key, i) => {
+    const result = settled[i];
+    if (result.status === 'fulfilled') {
+      const value = result.value.data;
+      const empty = result.value.status === 204 || value === null;
+      if (key === 'contract' && empty && terminal) state.contractTries += 1;
+      if (!empty) {
+        if (key === 'ledger') state.ledger = Array.isArray(value) ? value : [];
+        else state[key] = value;
+      }
+      // 204 for progress/agents/ledger keeps the last known value: the engine's
+      // atomic swap can make a document briefly unreadable; it never disappears.
+    } else if (key === 'contract' && result.reason && result.reason.status === 404) {
+      if (terminal) state.contractTries += 1; // not sealed yet: keep asking while live
+    } else if (!failure) {
+      failure = { key, error: result.reason };
+    }
+  });
+  if (!firstLook && terminal) {
+    if (late.acceptance && !state.acceptance) state.acceptanceTries += 1;
+    if (late.diff && !state.diff) state.diffTries += 1;
+  }
+
+  if (failure && failure.key === 'run') {
+    const notFound = failure.error.status === 404;
+    showError($('detail-error'), notFound ? 'This task does not exist on this host.' : `Couldn't load the task: ${failure.error.message}`);
+    if (notFound) { setHidden($('detail-body'), true); state.done = true; return; }
+  } else if (failure) {
+    showError($('detail-error'), `Couldn't load ${failure.key === 'ledger' ? 'steps' : failure.key}: ${failure.error.message}`);
+  } else {
+    showError($('detail-error'), '');
+  }
+
+  if (state.run) {
+    if (state.progress) {
+      app.progressById.set(state.runId, state.progress);
+      noteProgress(state.runId, state.progress);
+    }
+    if (!isActive(state.run)) {
+      if (firstLook && Date.now() - toMs(state.run.completedAt) > FINAL_AFTER_MS) {
+        // Finished long before we looked: everything it will ever write is on disk.
+        state.finalRefreshDone = true;
+        state.acceptanceTries = LATE_ARTIFACT_ATTEMPTS;
+        state.diffTries = LATE_ARTIFACT_ATTEMPTS;
+        state.contractTries = LATE_ARTIFACT_ATTEMPTS;
+      } else if (state.terminalSeen && coreWanted) {
+        state.finalRefreshDone = true;
+      }
+      state.terminalSeen = true;
+    }
+    replaceRunInList(state.run);
+    renderDetail(state);
+    renderTaskList();
+    renderProjects();
+    renderTitles();
+  }
+
+  if (state.run && !isActive(state.run) && state.finalRefreshDone) {
+    const pending = lateArtifactsPending(state);
+    const contractPending = !state.contract && state.contractTries < LATE_ARTIFACT_ATTEMPTS;
+    if (!pending.acceptance && !pending.diff && !contractPending) {
+      state.done = true;
+      renderDetail(state); // settle "checking…" texts into their final empty states
+      return;
+    }
+  }
+  scheduleDetail();
+}
+
+function replaceRunInList(run) {
+  const index = app.runs.findIndex((r) => r.runId === run.runId);
+  if (index >= 0) app.runs[index] = { ...app.runs[index], ...run };
+}
+
+function selectTask(taskId) {
+  stopDetailPolling();
+  app.taskId = taskId;
+  resetList($('agents'));
+  resetList($('checks'));
+  resetList($('timeline'));
+  resetList($('pipeline'));
+  ['changes', 'verdict', 'detail-figs', 'crumbs', 'about', 'detail-status', 'detail-activity',
+    'steps-empty', 'changes-empty'].forEach((id) => { $(id).replaceChildren(); delete $(id).dataset.sig; });
+  showError($('answer-error'), '');
+  showError($('detail-error'), '');
+  $('answer').value = '';
+  setCancelConfirm(false);
+  resetGoalClamp();
+  setHidden($('answer-echo'), true);
+  setHidden($('detail-body'), true);
+  detail = taskId ? newDetailState(taskId) : null;
+  if (taskId) pollDetail(generation);
+}
+
+// ---------- task view ----------
+
+function renderDetail(state) {
+  if (!state.run || detail !== state) return;
+  setHidden($('detail-body'), false);
+  renderHeader(state);
+  renderQuestion(state);
+  renderPipeline(state);
+  renderTabs(state);
+  renderAgents(state);
+  renderChecks(state);
+  renderAbout(state);
+  renderTimeline(state);
+  renderChanges(state);
+  renderVerdict(state);
+  announceStatus(state);
+}
+
+function announceStatus(state) {
+  const key = statusKey(state.run);
+  if (state.lastStatusKey && state.lastStatusKey !== key) {
+    announce(key === 'waiting' ? 'Ant asks you a question.' : `Task ${own(STATUS, key).label.toLowerCase()}.`);
+  }
+  state.lastStatusKey = key;
+}
+
+// Steps the page can show (the ledger) — the one source for the Steps tab, its count
+// and the steps figure.
+function stepCount(state) {
+  return state.ledger.length;
+}
+
+// Steps the engine says ran; more than the ledger when details were not recorded.
+function stepsRan(state) {
+  const outcomeSteps = state.run.outcome ? Number(state.run.outcome.totalSteps) || 0 : 0;
+  return Math.max(state.ledger.length, outcomeSteps);
+}
+
+function renderHeader(state) {
+  const { run, contract } = state;
+  const projectId = run.projectId || null;
+  const projectName = runProjectName(run);
+  const canSave = !projectId && app.projectsSupported === true;
+  renderInto($('crumbs'), `${projectName}|${projectId}|${run.workingDir}|${canSave}`, () => [
+    projectName
+      ? (projectId ? h('a', { href: hashFor({ project: projectId }) }, projectName) : h('span', {}, projectName))
+      : h('span', { class: 'crumb-label' }, 'Folder:'),
+    h('span', { class: 'folder', title: displayPath(run.workingDir) }, icon('folder'), baseName(run.workingDir)),
+    copyButton(run.workingDir, 'Copy path', 'Copied path'),
+    canSave ? h('button', {
+      type: 'button', class: 'copy-btn save-project',
+      onclick: () => openProjectDialog({ name: baseName(run.workingDir), folder: run.workingDir }),
+    }, icon('plus'), 'Save as project') : null]);
+  setText($('detail-title'), run.goal || '(no goal)');
+  updateGoalClamp();
+
+  const key = statusKey(run);
+  const active = isActive(run);
+  const over = overLimit(run, contract);
+  renderInto($('detail-status'), `${key}|${over}`, () => (key === 'rejected'
+    ? [statusBadge('succeeded', true), h('span', { class: 'status s-rej lg' }, icon('x'), 'Not accepted by the judges')]
+    : [statusBadge(key, true), over ? overLimitBadge() : null]));
+
+  if (!active && app.cancelRequested.delete(run.runId)) saveSession();
+  const stopping = active && app.cancelRequested.has(run.runId);
+  const confirmOpen = !$('cancel-confirm').hidden;
+  setHidden($('cancel-button'), !active || confirmOpen || stopping);
+  if (!active && confirmOpen) setCancelConfirm(false);
+
+  const stage = currentStage(run, state.progress);
+  const ran = stepsRan(state);
+  const agent = liveAgent(state);
+  const waitMs = modelWaitMs(run, state.progress, agent, state.ledger);
+  const stopAt = app.cancelRequested.get(run.runId);
+  const stopAge = stopping && stopAt ? Date.now() - stopAt : 0;
+  const nowSig = [key, stage, stopping, stopAge > STOP_STALE_MS ? dur(stopAge) : '', run.completedAt, ran,
+    JSON.stringify(agentModel(agent)), stopReasonText(run), dur(waitMs), dur(quietMs(run, state.progress, agent, state.ledger)),
+    run.status === 'pending' ? waitingBehindText(run) : '', app.driveStartById.has(run.runId)].join('|');
+  renderInto($('detail-activity'), nowSig, () => nowLine(state, stage, stopping, ran, waitMs));
+
+  const problem = run.status === 'failed' && run.error ? String(run.error) : '';
+  const plain = problem ? friendlyFailure(problem) : '';
+  renderInto($('run-problem'), problem, () => (problem ? [icon('alert'), h('div', { class: 'problem-text' },
+    h('span', {}, plain),
+    plain !== problem ? h('details', { class: 'problem-raw' }, h('summary', {}, 'Details'), h('pre', { class: 'pre' }, problem)) : null)] : []));
+  setHidden($('run-problem'), !problem);
+
+  // Figures: checks, cost of budget, time of limit, steps of max.
+  const checks = checkSummary(state);
+  let checkFig;
+  if (!contract) checkFig = ['—', null, active ? 'checks appear when the task is planned' : 'no checks recorded'];
+  else if (!checks.total) checkFig = ['No checks', null, 'set for this task'];
+  else if (checks.judged) checkFig = [`${checks.passed} / ${checks.total}`, null, 'checks passed', !active && checks.failed ? 'fail' : ''];
+  else if (active) checkFig = [plural(checks.total, 'check'), null, 'verdict after the task finishes'];
+  else checkFig = ['Not checked', null, plural(checks.total, 'check')];
+  const totals = state.agents && state.agents.totals;
+  const spent = totals && totals.cost ? totals.cost : { amount: 0, currency: contract && contract.costBudget ? contract.costBudget.currency : 'USD' };
+  const limitMs = timeLimitMs(contract);
+  const neverStarted = stoppedBeforeStart(run, true) && ran === 0;
+  const timeFig = run.status === 'pending'
+    ? [dur(queuedMs(run)), '', 'queued']
+    : neverStarted ? [dur(toMs(run.completedAt) - toMs(run.createdAt)), '', 'in the queue, never started']
+    : [dur(runElapsedMs(run)), Number.isFinite(limitMs) ? ` of ${limitDur(limitMs)}` : '',
+      over ? 'elapsed · over time limit' : active ? 'elapsed' : 'time', over ? 'wait' : ''];
+  const maxSteps = contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '';
+  const recorded = stepCount(state);
+  // A Baseline task keeps its steps in memory: no step log means "not recorded", not 0.
+  let stepFig;
+  if (ran > recorded && recorded === 0) stepFig = [String(ran), maxSteps, 'steps ran (details not recorded)'];
+  else if (ran > recorded) stepFig = [String(recorded), maxSteps, `steps recorded · the engine counted ${ran}`];
+  else stepFig = isBaseline(run) && recorded === 0
+    ? ['—', '', 'steps not recorded (Baseline)']
+    : [String(recorded), maxSteps, 'steps'];
+  const figs = [
+    checkFig,
+    [money(spent), contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '', 'cost'],
+    timeFig,
+    stepFig,
+  ];
+  renderInto($('detail-figs'), JSON.stringify(figs), () => figs.map((f) => fig(...f)));
+}
+
+// Long goals clamp to three lines with a "Show full goal" toggle.
+function updateGoalClamp() {
+  const title = $('detail-title');
+  const toggle = $('goal-toggle');
+  if (title.dataset.expanded === 'true') { setHidden(toggle, false); return; }
+  title.classList.add('is-clamped');
+  requestAnimationFrame(() => setHidden(toggle, !(title.scrollHeight > title.clientHeight + 2)));
+}
+
+function toggleGoal() {
+  const title = $('detail-title');
+  const expanded = title.dataset.expanded !== 'true';
+  title.dataset.expanded = String(expanded);
+  title.classList.toggle('is-clamped', !expanded);
+  setText($('goal-toggle'), expanded ? 'Show less' : 'Show full goal');
+  $('goal-toggle').setAttribute('aria-expanded', String(expanded));
+}
+
+function resetGoalClamp() {
+  const title = $('detail-title');
+  delete title.dataset.expanded;
+  title.classList.add('is-clamped');
+  setText($('goal-toggle'), 'Show full goal');
+  $('goal-toggle').setAttribute('aria-expanded', 'false');
+  setHidden($('goal-toggle'), true);
+}
+
+// "Waiting behind: <task> (<project>)" — the running task most recently started.
+function waitingBehindText(run) {
+  const running = app.runs.filter((r) => r.status === 'running' && r.runId !== run.runId)
+    .sort((a, b) => driveStartMs(b) - driveStartMs(a));
+  if (!running.length) return 'Queued - waiting for a free runner.';
+  return `Queued - waiting behind: ${snippet(running[0].goal, 60)} (${placeLabel(running[0])}).`;
+}
+
+function liveAgent(state) {
+  if (!isActive(state.run)) return null;
+  const stage = currentStage(state.run, state.progress);
+  const actor = actorIdFor(stage ? own(STAGES, stage) : null, state.run);
+  if (!actor) return null;
+  const agents = state.agents && Array.isArray(state.agents.agents) ? state.agents.agents : [];
+  return agents.find((a) => a.actorId === actor) || { actorId: actor };
+}
+
+// "Build · Ant is working · model" / "Finished at… · took…" / "Stopped at… after…".
+// "Build · Ant is working · model" / "Finished at… · took…" / "Stopped at… after…".
+// "Build · Ant is working · model" / "Finished at… · took…" / "Stopped at… after…".
+function nowLine(state, stage, stopping, steps, waitMs) {
+  const { run } = state;
+  if (stopping) {
+    const at = app.cancelRequested.get(run.runId);
+    const age = at ? Date.now() - at : 0;
+    if (age > STOP_STALE_MS) {
+      return h('span', { class: 'outcome-note c-wait' }, `Stop requested ${dur(age)} ago — the task hasn't responded.`);
+    }
+    return h('span', { class: 'outcome-note' }, run.status === 'pending'
+      ? 'Stop requested - it stops as soon as a runner picks it up.'
+      : 'Stopping - stop requested.');
+  }
+  if (run.status === 'pending') return h('span', { class: 'outcome-note' }, waitingBehindText(run));
+  if (isActive(run)) {
+    const info = stage ? own(STAGES, stage) : null;
+    const agent = liveAgent(state);
+    const parts = [h('b', {}, info ? phaseLabel(info.phase) : 'Plan'), '·'];
+    if (agent) {
+      const quiet = quietMs(run, state.progress, agent, state.ledger);
+      parts.push(h('span', { class: waitMs || quiet ? 'c-wait' : '' }, h('b', {}, actorName(agent.actorId)), workingText(run, waitMs, quiet)));
+      parts.push(modelChip(agentModel(agent), true));
+    } else {
+      parts.push(h('span', {}, info ? info.detail : 'starting'));
+    }
+    return parts;
+  }
+  const at = when(run.completedAt);
+  const reason = stopReasonText(run);
+  if (run.status === 'stopped') {
+    if (stoppedBeforeStart(run, true) && steps === 0) {
+      return h('span', { class: 'outcome-note' },
+        `Stopped at ${at} before it started (it waited ${dur(toMs(run.completedAt) - toMs(run.createdAt))} in the queue).`);
+    }
+    const why = reason ? ` — ${reason}` : '';
+    const tail = steps === 0 && !isBaseline(run) ? `, before the first step. ${noStepsFilesText(run)}`
+      : steps === 0 ? `. ${noStepsFilesText(run)}` : '.';
+    return h('span', { class: 'outcome-note' }, `Stopped at ${at} after ${dur(runElapsedMs(run))}${why}${tail}`);
+  }
+  const why = reason && run.status === 'failed' ? ` — ${reason}` : '';
+  return h('span', { class: 'outcome-note' }, `Finished at ${at} · took ${dur(runElapsedMs(run))}${why}`);
+}
+
+function renderQuestion(state) {
+  const { run } = state;
+  if (!state.ask) {
+    // The banner reuses the static #question-panel markup.
+    state.ask = {
+      section: $('question-panel'), who: $('question-title'), question: $('question-text'),
+      textarea: $('answer'), button: $('answer-button'), error: $('answer-error'), runId: state.runId,
+    };
+  }
+  state.ask.runId = state.runId;
+  updateAskBox(state.ask, run);
+  const answer = app.answers.get(run.runId);
+  const echo = answer && !awaitingInput(run) && isActive(run) ? `You answered: “${snippet(answer, 240)}”` : '';
+  setText($('answer-echo'), echo);
+  setHidden($('answer-echo'), !echo);
+}
+
+// ---- pipeline (4 phases + end) ----
+
+function phaseMarks(progress) {
+  const history = progress && Array.isArray(progress.history) ? progress.history : [];
+  return history.filter((m) => m && typeof m.phase === 'string');
+}
+
+// Terminal authority is the TASK STATUS, not progress.json — progress can be stale
+// (a refused resume leaves the last pre-crash stage).
+function computePipeline(state) {
+  const { run } = state;
+  const phases = isBaseline(run) ? BASELINE_PHASES : PHASES;
+  const marks = phaseMarks(state.progress);
+  const active = isActive(run);
+  const finishedMark = marks.find((m) => m.phase === 'finished');
+  const rejected = !active && !isBaseline(run) && Boolean(state.acceptance)
+    && String(state.acceptance.verdict) !== 'accepted';
+
+  const firstStart = new Map();
+  marks.forEach((m) => {
+    const key = own(STAGES, m.phase) ? own(STAGES, m.phase).phase : null;
+    if (key && !firstStart.has(key)) firstStart.set(key, toMs(m.startedAt));
+  });
+
+  let reached = -1;
+  phases.forEach((p, i) => { if (firstStart.has(p.key)) reached = i; });
+  const liveStage = currentStage(run, state.progress);
+  if (active && liveStage) {
+    const idx = phases.findIndex((p) => p.key === own(STAGES, liveStage).phase);
+    if (idx > reached) reached = idx;
+  }
+  if (reached === -1 && run.status === 'running') reached = 0;
+
+  const endOfPhase = (i) => {
+    for (let k = i + 1; k < phases.length; k += 1) {
+      if (firstStart.has(phases[k].key)) return firstStart.get(phases[k].key);
+    }
+    const terminalMark = marks.find((m) => TERMINAL_PHASES.has(m.phase));
+    if (terminalMark) return toMs(terminalMark.startedAt);
+    if (!active && run.completedAt) return toMs(run.completedAt);
+    return active ? Date.now() : NaN;
+  };
+
+  const items = phases.map((p, i) => {
+    const start = firstStart.get(p.key);
+    let ms = start !== undefined ? endOfPhase(i) - start : NaN;
+    let status;
+    if (run.status === 'pending') status = 'todo';
+    else if (active) {
+      if (i < reached) status = firstStart.has(p.key) ? 'done' : 'skipped';
+      else if (i === reached) status = 'current';
+      else status = 'todo';
+      if (i === reached && start === undefined) ms = runElapsedMs(run);
+    } else if (run.status === 'succeeded') {
+      status = firstStart.has(p.key) || reached === -1 ? 'done' : 'skipped';
+    } else if (reached === -1) {
+      status = 'unreached';
+    } else if (i < reached) {
+      status = firstStart.has(p.key) ? 'done' : 'skipped';
+    } else if (i === reached) {
+      status = finishedMark ? 'done' : run.status === 'failed' ? 'failed' : 'stopped';
+    } else {
+      status = 'unreached';
+    }
+    return { ...p, status, ms };
+  });
+  // The judges' decision belongs to the Judge phase, whatever the mechanical result.
+  if (rejected) {
+    const judge = items.find((p) => p.key === 'judge');
+    if (judge) judge.status = 'failed';
+  }
+
+  let end;
+  if (active) end = { cls: 'faint', icon: null, label: 'Done' };
+  else if (run.status === 'succeeded') end = rejected ? { cls: 'c-rej', icon: 'x', label: 'Not accepted' } : { cls: 'c-ok', icon: 'check', label: 'Done' };
+  else if (run.status === 'failed') end = { cls: 'c-fail', icon: 'alert', label: 'Failed' };
+  else end = { cls: 'c-stop', icon: 'stop', label: 'Stopped' };
+  return { items, end, liveStage, rejected };
+}
+
+const PHASE_SPOKEN = {
+  done: 'done', current: 'in progress', todo: 'not started', failed: 'not accepted',
+  unreached: 'not reached', skipped: 'skipped', stopped: 'stopped here',
+};
+
+function renderPipeline(state) {
+  const { run } = state;
+  const { items, end, liveStage, rejected } = computePipeline(state);
+  const waiting = awaitingInput(run);
+  const all = items.map((p) => {
+    let sub;
+    let glyph = null;
+    let tone = 'faint';
+    if (p.status === 'done') { glyph = 'check'; tone = 'c-ok'; sub = Number.isFinite(p.ms) ? dur(p.ms) : 'done'; }
+    else if (p.status === 'current') {
+      glyph = 'dot'; tone = waiting ? 'c-wait' : 'c-run';
+      const actor = actorIdFor(liveStage ? own(STAGES, liveStage) : null, run);
+      sub = `${waiting ? 'waiting for you' : actor ? `${actorName(actor)} now` : 'now'} · ${dur(p.ms)}`;
+    } else if (p.status === 'failed') { glyph = 'x'; tone = 'c-fail'; sub = rejected && p.key === 'judge' ? 'not accepted' : 'failed here'; }
+    else if (p.status === 'stopped') { glyph = 'stop'; tone = 'c-stop'; sub = 'stopped here'; }
+    else if (p.status === 'unreached') { glyph = 'dash'; sub = 'not reached'; }
+    else if (p.status === 'skipped') { glyph = 'dash'; sub = 'skipped'; }
+    else sub = 'next';
+    const spoken = p.status === 'failed' && !(rejected && p.key === 'judge') ? 'failed here' : PHASE_SPOKEN[p.status];
+    return { key: p.key, label: p.label, cls: `${p.status}${p.status === 'current' && waiting ? ' wait' : ''}`, glyph, tone, sub, spoken };
+  });
+  all.push({ key: 'end', end });
+  setClass($('pipeline'), `pipe${isBaseline(run) ? ' pipe-3' : ''}`);
+  syncList($('pipeline'), all, (p) => p.key, () => h('li', {}), (li, p) => {
+    if (p.end) {
+      setClass(li, 'end');
+      renderInto(li, JSON.stringify(p.end), () => h('span', { class: `end-txt ${p.end.cls}` },
+        p.end.icon ? icon(p.end.icon) : null, p.end.label));
+      return;
+    }
+    setClass(li, p.cls);
+    setAttr(li, 'aria-label', `${p.label}: ${p.spoken}`);
+    setAttr(li, 'aria-current', p.status === 'current' || p.cls.startsWith('current') ? 'step' : null);
+    renderInto(li, `${p.cls}|${p.glyph}|${p.sub}`, () => [
+      h('span', { class: 'bar' }),
+      h('span', { class: 'ph' }, p.glyph ? h('span', { class: `st-icon ${p.tone}` },
+        icon(p.glyph, p.glyph === 'dot' && !waiting ? 'pulse' : '')) : null, p.label),
+      h('span', { class: 'sub' }, p.sub)]);
+  });
+}
+
+// ---- tabs ----
+
+function renderTabs(state) {
+  TABS.forEach((name) => {
+    const button = $(`tab-${name}`);
+    const selected = name === app.tab;
+    setAttr(button, 'aria-selected', selected ? 'true' : 'false');
+    setAttr(button, 'tabindex', selected ? '0' : '-1');
+    setHidden($(`panel-${name}`), !selected);
+  });
+  // A Baseline task records no step log: no count rather than a misleading 0.
+  const noStepLog = isBaseline(state.run) && stepCount(state) === 0;
+  setText($('steps-count'), noStepLog ? '' : String(stepCount(state)));
+  setHidden($('steps-count'), noStepLog);
+  const files = state.diff && Array.isArray(state.diff.entries) ? state.diff.entries.length : null;
+  // Count only from a diff document: "0" without one would claim no files changed.
+  const filesKnown = files !== null;
+  setText($('changes-count'), String(files || 0));
+  setHidden($('changes-count'), !filesKnown);
+}
+
+function selectTab(name, { focus = false } = {}) {
+  if (!detail || !detail.run || !TABS.includes(name)) return;
+  app.tab = name;
+  history.replaceState(null, '', hashFor({ project: app.scope, task: app.taskId, tab: name }));
+  renderTabs(detail);
+  if (name === 'changes') fillDiffs();
+  if (focus) $(`tab-${name}`).focus();
+}
+
+function onTabKey(event) {
+  const current = TABS.indexOf(app.tab);
+  let next = null;
+  if (event.key === 'ArrowRight') next = TABS[(current + 1) % TABS.length];
+  else if (event.key === 'ArrowLeft') next = TABS[(current - 1 + TABS.length) % TABS.length];
+  else if (event.key === 'Home') next = TABS[0];
+  else if (event.key === 'End') next = TABS[TABS.length - 1];
+  if (next) { event.preventDefault(); selectTab(next, { focus: true }); }
+}
+
+// ---- overview: agents ----
+
+function renderAgents(state) {
+  const { run } = state;
+  const agents = state.agents && Array.isArray(state.agents.agents) ? [...state.agents.agents] : [];
+  const live = liveAgent(state);
+  if (live && !agents.some((a) => a.actorId === live.actorId)) agents.push({ actorId: live.actorId, placeholder: true });
+  syncList($('agents'), agents, (a) => a.actorId, createAgentRow, (li, agent) => updateAgentRow(li, agent, run, live));
+
+  const empty = agents.length === 0;
+  const emptyNode = $('agents-empty');
+  setHidden(emptyNode, !empty);
+  setText(emptyNode.firstChild, empty
+    ? (isActive(run) ? 'No agent has started yet.' : 'No model calls were recorded for this task.')
+    : '');
+  const totals = state.agents && state.agents.totals;
+  setText($('agents-totals'), totals && totals.calls ? `${plural(totals.calls, 'call')} · ${money(totals.cost)}` : '');
+}
+
+// Built once per agent and updated in place, so an opened "+n more models" stays open.
+function createAgentRow() {
+  const avatar = h('span', { class: 'avatar', 'aria-hidden': 'true' });
+  const name = h('b', {});
+  const badge = h('span', {});
+  const role = h('div', { class: 'role' });
+  const model = h('div', { class: 'agent-model' });
+  const moreSummary = h('summary', {});
+  const moreList = h('ul', {});
+  const more = h('details', { class: 'more-models', hidden: true }, moreSummary, moreList);
+  const cost = h('div', { class: 'v num' });
+  const li = h('li', { class: 'agent-row' }, avatar,
+    h('div', {}, h('div', { class: 'nm' }, name, badge), role, model, more),
+    h('div', { class: 'cost' }, cost, h('div', { class: 'l' }, 'cost')));
+  li._refs = { avatar, name, badge, role, model, more, moreSummary, moreList, cost };
+  return li;
+}
+
+function updateAgentRow(li, agent, run, live) {
+  const r = li._refs;
+  const known = own(ACTORS, agent.actorId) || { name: agent.actorId, role: '', av: '?' };
+  const isLive = Boolean(live) && live.actorId === agent.actorId;
+  setClass(li, `agent-row${isLive ? ' active' : ''}`);
+  setText(r.avatar, known.av || '?');
+  setText(r.name, known.name);
+  const badgeKey = isLive ? (awaitingInput(run) ? 'waiting' : 'running') : '';
+  renderInto(r.badge, badgeKey, () => (badgeKey ? statusBadge(badgeKey) : []));
+  setText(r.role, [known.role,
+    agent.calls ? plural(agent.calls, 'call') : isLive ? 'first call in progress' : '',
+    agent.totalDurationMs ? dur(agent.totalDurationMs) : ''].filter(Boolean).join(' · '));
+  setAttr(r.role, 'title', agent.placeholder ? null : `${formatTokens(agent.inputTokens)} in · ${formatTokens(agent.outputTokens)} out`
+    + `${agent.cacheReadTokens || agent.cacheCreationTokens ? ` · cache ${formatTokens(agent.cacheReadTokens)} read, ${formatTokens(agent.cacheCreationTokens)} written` : ''}`);
+  const model = agentModel(agent);
+  renderInto(r.model, JSON.stringify(model), () => modelChip(model, false) || []);
+  const others = Array.isArray(agent.models) && agent.models.length > 1 ? agent.models.slice(1) : [];
+  setHidden(r.more, others.length === 0);
+  setText(r.moreSummary, others.length ? `+${plural(others.length, 'more model')}` : '');
+  renderInto(r.moreList, JSON.stringify(others), () => others.map((m) => h('li', {}, modelChip(m, false),
+    ` · ${plural(Number(m.calls) || 0, 'call')}${m.cost ? ` · ${money(m.cost)}` : ''}`)));
+  setText(r.cost, agent.cost ? money(agent.cost) : money({ amount: 0 }));
+}
+
+// ---- overview: checks ----
+
+function criterionStatuses(state) {
+  const statuses = new Map();
+  const outcome = state.run.outcome;
+  if (outcome && Array.isArray(outcome.successCriteria) && outcome.successCriteria.length > 0) {
+    outcome.successCriteria.forEach((c) => statuses.set(c.criterionId, String(c.status).toLowerCase()));
+    return statuses;
+  }
+  for (let i = state.ledger.length - 1; i >= 0; i -= 1) {
+    const verification = state.ledger[i].verificationResult;
+    const results = verification && Array.isArray(verification.criteriaResults) ? verification.criteriaResults : [];
+    if (results.length > 0) {
+      results.forEach((c) => statuses.set(c.criterionId, String(c.status).toLowerCase()));
+      break;
+    }
+  }
+  return statuses;
+}
+
+function checkSummary(state) {
+  const criteria = state.contract && Array.isArray(state.contract.criteria) ? state.contract.criteria : [];
+  const statuses = criterionStatuses(state);
+  let passed = 0;
+  let failed = 0;
+  criteria.forEach((c) => {
+    const s = statuses.get(c.id);
+    if (s === 'pass') passed += 1;
+    else if (s === 'fail') failed += 1;
+  });
+  return { total: criteria.length, passed, failed, judged: passed + failed > 0, statuses, criteria };
+}
+
+function renderChecks(state) {
+  const summary = checkSummary(state);
+  const active = isActive(state.run);
+  setText($('checks-count'), summary.total && summary.judged ? `${summary.passed} of ${summary.total} passed` : '');
+  syncList($('checks'), summary.criteria, (c) => c.id, () => h('li', { class: 'check' }), (li, c) => {
+    const result = summary.statuses.get(c.id);
+    let glyph;
+    let text;
+    let cls;
+    if (result === 'pass') { glyph = 'check'; text = 'Passed'; cls = 'c-ok'; }
+    else if (result === 'fail') { glyph = 'x'; text = 'Failed'; cls = 'c-fail'; }
+    else if (active) { glyph = 'clock'; text = 'Checked after Build'; cls = 'faint'; }
+    else { glyph = 'dash'; text = 'Not checked'; cls = 'faint'; }
+    const kind = own(CHECK_KINDS, c.checkKind) || humanize(c.checkKind);
+    renderInto(li, JSON.stringify([glyph, c.description, kind, c.holdout]), () => [
+      h('span', { class: cls }, icon(glyph)),
+      h('div', {}, h('div', { class: 'd' }, c.description || c.id),
+        h('div', { class: 'k' }, h('span', { class: `r ${cls}` }, text), ` · ${kind}`,
+          c.holdout ? h('span', { title: 'Withheld from the agent; only the Critic evaluates it.' }, ' · hidden from the agent') : null))]);
+  });
+  let empty = '';
+  if (summary.total === 0) {
+    empty = state.contract ? 'No checks were set for this task.'
+      : active ? 'Checks appear once planning is done.' : 'No checks were recorded for this task.';
+  }
+  setText($('checks-empty'), empty);
+  setHidden($('checks-empty'), !empty);
+}
+
+function renderAbout(state) {
+  const { run, contract } = state;
+  const projectName = runProjectName(run);
+  const rows = [
+    projectName ? ['Project', projectName] : null,
+    ['Folder', 'folder'],
+    ['Started', fullDate(run.createdAt)],
+    run.completedAt ? ['Finished', fullDate(run.completedAt)] : null,
+    ['Mode', modeLabel(run.mode)],
+    contract && contract.tokenBudget ? ['Token limit', integerFormat.format(contract.tokenBudget)] : null,
+    ['Task ID', 'id'],
+  ].filter(Boolean);
+  renderInto($('about'), JSON.stringify([rows, run.workingDir, run.runId]), () => rows.flatMap(([term, value]) => {
+    let dd;
+    if (value === 'folder') dd = h('dd', {}, h('span', { class: 'mono' }, displayPath(run.workingDir)), copyButton(displayPath(run.workingDir), 'Copy', 'Copied path'));
+    else if (value === 'id') dd = h('dd', {}, copyButton(run.runId, 'Copy task ID', 'Copied task ID'));
+    else dd = h('dd', {}, value);
+    return [h('dt', {}, term), dd];
+  }));
+}
+
+// ---- steps ----
+
+function stringify(value) {
+  if (value === undefined || value === null) return '';
+  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  return text.length > OUTPUT_MAX_CHARS ? `${text.slice(0, OUTPUT_MAX_CHARS)}\n… (${text.length - OUTPUT_MAX_CHARS} more characters)` : text;
+}
+
+function stepTarget(action) {
+  const input = action && action.input && typeof action.input === 'object' ? action.input : {};
+  if (typeof input.path === 'string' && input.path) return input.path;
+  if (typeof input.directory === 'string' && input.directory) return input.directory;
+  if (action && action.kind === 'list_files') return 'project root';
+  if (typeof input.question === 'string') return snippet(input.question, 80);
+  if (typeof input.command === 'string') return snippet(input.command, 60);
+  return '';
+}
+
+function testSummary(observed) {
+  if (!observed || observed.lastTestExitCode === undefined || observed.lastTestExitCode === null) return '';
+  const match = /Failed:\s+(\d+), Passed:\s+(\d+)/.exec(observed.lastTestOutput || '');
+  if (match) return `Tests failing - ${match[1]} of ${Number(match[1]) + Number(match[2])} fail (exit ${observed.lastTestExitCode})`;
+  return `Last test run exited ${observed.lastTestExitCode}`;
+}
+
+function stepTags(entry) {
+  const tags = [];
+  const output = entry.actualResult && entry.actualResult.output && typeof entry.actualResult.output === 'object'
+    ? entry.actualResult.output : {};
+  if (Array.isArray(output.entries)) tags.push(plural(output.entries.length, 'entry', 'entries'));
+  if (typeof output.bytesRead === 'number') tags.push(`${output.bytesRead} bytes read`);
+  if (typeof output.occurrencesReplaced === 'number') tags.push(plural(output.occurrencesReplaced, 'replacement'));
+  const results = entry.verificationResult && Array.isArray(entry.verificationResult.criteriaResults)
+    ? entry.verificationResult.criteriaResults : [];
+  if (results.length) {
+    const pass = results.filter((c) => String(c.status).toLowerCase() === 'pass').length;
+    tags.push(h('span', { class: pass === results.length ? 'gate' : 'c-fail' }, `Checks ${pass}/${results.length} pass after this`));
+  }
+  if (entry.gate1Verdict && entry.gate1Verdict.verdict) {
+    const verdict = String(entry.gate1Verdict.verdict).toLowerCase();
+    tags.push(h('span', { class: verdict === 'proceed' || verdict === 'pass' ? 'gate' : 'c-wait' }, `Gate 1: ${verdict}`));
+  }
+  return tags;
+}
+
+function renderTimeline(state) {
+  const { run } = state;
+  const entries = state.ledger;
+  const active = isActive(run);
+  let emptyTitle = '';
+  let emptyText = '';
+  if (entries.length === 0 && (!active || isBaseline(run))) {
+    emptyTitle = 'No steps';
+    const ran = stepsRan(state);
+    if (ran > 0) { emptyTitle = 'No step details'; emptyText = `${plural(ran, 'step')} ran (details not recorded).`; }
+    else if (isBaseline(run)) emptyText = "Steps aren't recorded for Baseline tasks.";
+    else if (stoppedBeforeStart(run, true)) emptyText = 'The task was stopped before it started.';
+    else if (run.status === 'stopped') emptyText = 'The task stopped before the first step.';
+    else emptyText = 'Steps were not recorded for this task.';
+  }
+  const emptyNode = $('steps-empty');
+  setHidden(emptyNode, !emptyTitle);
+  setHidden($('steps-panel'), Boolean(emptyTitle));
+  if (emptyTitle) renderInto(emptyNode, emptyText, () => emptyState('dash', emptyTitle, emptyText));
+
+  const quiet = `${dur(modelWaitMs(run, state.progress, liveAgent(state), entries))}/${dur(quietMs(run, state.progress, liveAgent(state), entries))}`;
+  const key = `${entries.length}:${entries.length ? entries[entries.length - 1].finishedAt : ''}:${statusKey(run)}:${quiet}`;
+  if (key === state.renderedLedgerKey) return;
+  state.renderedLedgerKey = key;
+  const items = entries.map((e) => ({ kind: 'step', entry: e }));
+  if (active && run.status === 'running' && !isBaseline(run)) items.push({ kind: 'live' });
+  const lastStep = entries.length ? entries[entries.length - 1].stepNumber : null;
+  // Keyed by step number: an expanded step stays expanded across polls.
+  syncList($('timeline'), items, (it) => (it.kind === 'live' ? 'live' : it.entry.stepNumber),
+    (it) => (it.kind === 'live' ? h('li', { class: 'step' }) : createStepRow(it.entry, !active && it.entry.stepNumber === lastStep)),
+    (li, it) => (it.kind === 'live' ? updateLiveStep(li, state) : updateStepRow(li, it.entry)));
+}
+
+function updateLiveStep(li, state) {
+  const { run } = state;
+  const waiting = awaitingInput(run);
+  const n = stepCount(state) + 1;
+  const agent = liveAgent(state);
+  const waitMs = modelWaitMs(run, state.progress, agent, state.ledger);
+  const quiet = quietMs(run, state.progress, agent, state.ledger);
+  const name = agent ? actorName(agent.actorId) : 'The agent';
+  let text = `${name} is working on this step`;
+  if (waiting) text = 'Waiting for your answer';
+  else if (waitMs) text = `${name} is waiting for the model for ${dur(waitMs)}`;
+  else if (quiet) text = `${name} is working on this step · no new activity for ${dur(quiet)}`;
+  renderInto(li, `${n}|${text}`, () => h('div', { class: 'step-live' },
+    h('span', { class: 'n' }, `#${n}`),
+    h('span', { class: waiting || waitMs || quiet ? 'c-wait' : 'c-run' }, icon(waiting ? 'question' : 'dot', waiting ? '' : 'pulse')),
+    h('span', {}, h('span', { class: 'act' }, text),
+      waiting ? null : h('span', { class: 'tags' }, h('span', { class: 'skel skel-line' })))));
+}
+
+function createStepRow(entry, open) {
+  const details = h('details', {});
+  if (open) details.open = true;
+  const summary = h('summary', {});
+  const body = h('div', { class: 'step-body' });
+  details.append(summary, body);
+  const li = h('li', { class: 'step' }, details);
+  li.value = entry.stepNumber;
+  li._refs = { summary, body };
+  return li;
+}
+
+function updateStepRow(li, entry) {
+  const sig = `${entry.finishedAt}:${entry.actualResult && entry.actualResult.status}`;
+  if (li.dataset.sig === sig) return;
+  li.dataset.sig = sig;
+  const action = entry.chosenAction || {};
+  const result = entry.actualResult || {};
+  const verification = entry.verificationResult || null;
+  const ok = String(result.status || 'ok').toLowerCase() !== 'error';
+  const wall = toMs(entry.finishedAt) - toMs(entry.startedAt);
+  const cost = entry.usage && entry.usage.cost ? money(entry.usage.cost) : '';
+  const target = stepTarget(action);
+  const tags = stepTags(entry);
+
+  li._refs.summary.replaceChildren(
+    h('span', { class: 'n' }, `#${entry.stepNumber}`),
+    h('span', { class: ok ? 'c-ok' : 'c-fail' }, icon(ok ? 'check' : 'x'), srOnly(ok ? 'ok' : 'failed')),
+    h('span', {}, h('span', { class: 'act' }, own(ACTIONS, action.kind) || humanize(action.kind) || 'Step'),
+      target ? h('span', { class: 'tgt' }, target) : null,
+      tags.length ? h('span', { class: 'tags' }, tags.flatMap((t, i) => (i ? [' · ', t] : [t]))) : null),
+    h('span', { class: 'right' }, h('span', { class: 'num' }, dur(wall)), cost ? h('span', { class: 'num' }, cost) : null, icon('chev', 'chev')));
+
+  const input = action.input && typeof action.input === 'object' ? action.input : {};
+  const output = result.output && typeof result.output === 'object' ? result.output : null;
+  const observed = entry.observedState && entry.observedState.payload ? entry.observedState.payload : null;
+  const kv = [];
+  const add = (term, value) => { if (value) kv.push(h('dt', {}, term), h('dd', {}, value)); };
+  add('Before', testSummary(observed));
+  if (typeof input.oldString === 'string' || typeof input.newString === 'string') {
+    add('Replaced', h('code', {}, String(input.oldString || '')));
+    add('With', h('code', {}, String(input.newString || '')));
+  }
+  if (output && Array.isArray(output.entries)) {
+    add('Found', output.entries.map((e) => `${e.name || e.path || ''}${e.kind === 'dir' ? '/' : ''}`).join(', '));
+  }
+  if (action.kind === 'ask_owner') {
+    add('Question', typeof input.question === 'string' ? input.question : '');
+    add('Answer', output && typeof output.answer === 'string' ? output.answer : '');
+  }
+  if (verification) add('Verified', verification.details);
+  if (result.error) add('Error', h('span', { class: 'c-fail' }, stringify(result.error)));
+  add('Agent', [actorName(entry.actorId), dur(wall), cost].filter(Boolean).join(' · '));
+
+  const blocks = [h('dl', { class: 'kv' }, kv)];
+  if (entry.gate1Verdict && entry.gate1Verdict.reason) {
+    blocks.push(h('p', { class: 'gate-note' }, h('b', {}, `Gate 1 - ${entry.gate1Verdict.verdict}. `), entry.gate1Verdict.reason));
+  }
+  if (output && typeof output.content === 'string') {
+    blocks.push(h('details', { class: 'raw' }, h('summary', { class: 'muted' }, 'File content'), h('pre', { class: 'pre' }, stringify(output.content))));
+  }
+  if (observed && typeof observed.lastTestOutput === 'string' && observed.lastTestOutput.length > 200) {
+    blocks.push(h('details', { class: 'raw' }, h('summary', { class: 'muted' }, 'Test output'), h('pre', { class: 'pre' }, stringify(observed.lastTestOutput))));
+  }
+  const handled = output && (Array.isArray(output.entries) || typeof output.content === 'string'
+    || typeof output.occurrencesReplaced === 'number' || action.kind === 'ask_owner');
+  if (result.output !== undefined && result.output !== null && !handled) {
+    blocks.push(h('details', { class: 'raw' }, h('summary', { class: 'muted' }, 'Output'), h('pre', { class: 'pre' }, stringify(result.output))));
+  }
+  li._refs.body.replaceChildren(...blocks);
+}
+
+// ---- changes (diff) ----
+
+function splitLines(text) {
+  if (text === undefined || text === null || text === '') return [];
+  const lines = String(text).split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+
+// Line diff via LCS on the region between the common prefix and suffix. Returns ops
+// [{type:'ctx'|'add'|'del', text, oldNo?, newNo?}], or null when too large for LCS.
+function lineDiff(before, after) {
+  const a = splitLines(before);
+  const b = splitLines(after);
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < a.length - prefix && suffix < b.length - prefix
+    && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix += 1;
+
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+  if (midA.length > DIFF_LCS_MAX_LINES || midB.length > DIFF_LCS_MAX_LINES) return null;
+
+  const n = midA.length;
+  const m = midB.length;
+  const width = m + 1;
+  const table = new Uint32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      table[i * width + j] = midA[i] === midB[j]
+        ? table[(i + 1) * width + j + 1] + 1
+        : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+    }
+  }
+
+  const ops = [];
+  for (let k = 0; k < prefix; k += 1) ops.push({ type: 'ctx', text: a[k], oldNo: k + 1, newNo: k + 1 });
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && midA[i] === midB[j]) {
+      ops.push({ type: 'ctx', text: midA[i], oldNo: prefix + i + 1, newNo: prefix + j + 1 });
+      i += 1; j += 1;
+    } else if (i < n && (j === m || table[(i + 1) * width + j] >= table[i * width + j + 1])) {
+      ops.push({ type: 'del', text: midA[i], oldNo: prefix + i + 1 });
+      i += 1;
+    } else {
+      ops.push({ type: 'add', text: midB[j], newNo: prefix + j + 1 });
+      j += 1;
+    }
+  }
+  for (let k = 0; k < suffix; k += 1) {
+    const oldIndex = a.length - suffix + k;
+    const newIndex = b.length - suffix + k;
+    ops.push({ type: 'ctx', text: a[oldIndex], oldNo: oldIndex + 1, newNo: newIndex + 1 });
+  }
+  return ops;
+}
+
+function renderChanges(state) {
+  const { run, diff } = state;
+  const entries = diff && Array.isArray(diff.entries) ? diff.entries : [];
+  let empty = null;
+  if (!diff) {
+    if (isActive(run)) {
+      const stage = currentStage(run, state.progress);
+      const pastBuild = stage && ['verify', 'judge'].includes(own(STAGES, stage).phase);
+      empty = ['clock', 'No changes yet', `Changes show up once ${pastBuild ? 'Verify has compared the files' : 'Build finishes'}.`];
+    } else if (lateArtifactsPending(state).diff) {
+      empty = ['clock', 'Checking for changes…', 'This takes a few seconds after a task finishes.'];
+    } else if (isBaseline(run)) {
+      empty = ['dash', 'No changes captured', noStepsFilesText(run)];
+    } else if (run.status === 'stopped' && stepCount(state) === 0) {
+      empty = ['dash', 'No changes', 'The task stopped before any file was edited.'];
+    } else {
+      empty = ['dash', 'No changes', 'No file changes were captured for this task.'];
+    }
+  } else if (entries.length === 0) {
+    empty = ['dash', 'No changes', run.status === 'stopped' && !isBaseline(run) && stepCount(state) === 0
+      ? 'The task stopped before any file was edited.' : 'This task did not change any files.'];
+  }
+  const emptyNode = $('changes-empty');
+  setHidden(emptyNode, !empty);
+  if (empty) renderInto(emptyNode, empty.join('|'), () => emptyState(...empty));
+  setHidden($('changes-truncated'), !(diff && diff.truncated));
+
+  // File headers render on arrival; each line diff is computed once, and only when
+  // the Changes tab is open — never on every poll.
+  if (state.renderedDiff !== diff) {
+    state.renderedDiff = diff;
+    setHidden($('changes-capped'), true);
+    $('changes').replaceChildren(...entries.map(diffShell));
+  }
+  if (app.tab === 'changes') fillDiffs();
+}
+
+function diffShell(entry) {
+  const status = String(entry.status || 'modified');
+  const head = h('div', { class: 'files' },
+    h('span', { class: `chip${status === 'added' ? ' s-ok' : status === 'deleted' ? ' s-fail' : ''}` }, humanize(status)),
+    h('span', { class: 'path' }, entry.path));
+  const section = h('section', { class: 'panel diff-panel' }, head);
+  section._entry = entry;
+  section._head = head;
+  return section;
+}
+
+let fillingDiffs = false;
+
+async function fillDiffs() {
+  if (fillingDiffs) return;
+  fillingDiffs = true;
+  let budget = DIFF_CELL_BUDGET;
+  let capped = false;
+  try {
+    for (const section of [...$('changes').children]) {
+      if (section._filled || !section._entry) continue;
+      section._filled = true;
+      const cells = (splitLines(section._entry.beforeContent).length + 1) * (splitLines(section._entry.afterContent).length + 1);
+      const allowed = cells <= budget;
+      if (allowed) budget -= cells;
+      else capped = true;
+      fillDiff(section, allowed);
+      // Let the page paint and stay responsive between files.
+      await new Promise((resolve) => { requestAnimationFrame(() => resolve()); });
+    }
+  } finally {
+    fillingDiffs = false;
+  }
+  if (capped) setHidden($('changes-capped'), false);
+}
+
+function fillDiff(section, allowLineDiff) {
+  const entry = section._entry;
+  const head = section._head;
+  const ops = allowLineDiff ? lineDiff(entry.beforeContent, entry.afterContent) : null;
+  if (!ops) {
+    section.append(h('div', { class: 'diff-side' },
+      h('div', {}, h('p', { class: 'faint' }, 'Before'), h('pre', { class: 'pre' }, stringify(entry.beforeContent || '(empty)'))),
+      h('div', {}, h('p', { class: 'faint' }, 'After'), h('pre', { class: 'pre' }, stringify(entry.afterContent || '(empty)')))));
+    return;
+  }
+  const added = ops.filter((o) => o.type === 'add').length;
+  const removed = ops.filter((o) => o.type === 'del').length;
+  head.append(h('span', { class: 'delta' }, h('span', { class: 'a' }, `+${added}`), ' ', h('span', { class: 'd' }, `-${removed}`),
+    srOnly(` (${plural(added, 'line')} added, ${removed} removed)`)));
+
+  const keep = ops.map((op, i) => op.type !== 'ctx'
+    || ops.slice(Math.max(0, i - DIFF_CONTEXT), i + DIFF_CONTEXT + 1).some((x) => x.type !== 'ctx'));
+  const tbody = h('tbody', {});
+  const row = (op) => h('tr', { class: op.type === 'ctx' ? '' : op.type },
+    h('td', { class: 'ln' }, op.oldNo ? String(op.oldNo) : ''), h('td', { class: 'ln' }, op.newNo ? String(op.newNo) : ''),
+    h('td', { class: 'mk' }, op.type === 'add' ? '+' : op.type === 'del' ? '-' : ''),
+    h('td', {}, op.text, op.type !== 'ctx' ? srOnly(op.type === 'add' ? ' (added)' : ' (removed)') : null));
+  let hidden = [];
+  const flush = () => {
+    if (!hidden.length) return;
+    const rows = hidden;
+    hidden = [];
+    const button = h('button', { type: 'button' }, `Show ${plural(rows.length, 'unchanged line')}`);
+    const fold = h('tr', { class: 'fold' }, h('td', { colspan: '4' }, button));
+    button.addEventListener('click', () => fold.replaceWith(...rows.map(row)));
+    tbody.append(fold);
+  };
+  if (!ops.some((op) => op.type !== 'ctx')) {
+    tbody.append(h('tr', { class: 'fold' }, h('td', { colspan: '4' }, 'No line changes (identical content or line endings only).')));
+  } else {
+    ops.forEach((op, i) => {
+      if (!keep[i]) { hidden.push(op); return; }
+      flush();
+      tbody.append(row(op));
+    });
+    flush();
+  }
+  section.append(h('table', { class: 'diff' }, h('caption', { class: 'sr-only' }, `Changes to ${entry.path}`), tbody));
+}
+
+// ---- verdict ----
+
+function renderVerdict(state) {
+  const { acceptance, run } = state;
+  const outcome = run.outcome;
+  const stage = currentStage(run, state.progress);
+  const sig = JSON.stringify([acceptance, outcome, run.status, run.mode, stage, run.error,
+    state.contract && state.contract.criteria && state.contract.criteria.length]);
+  renderInto($('verdict'), sig, () => {
+    const panel = (...kids) => h('div', { class: 'panel' }, ...kids);
+    if (isActive(run)) {
+      const judging = stage && own(STAGES, stage).phase === 'judge';
+      return panel(emptyState('clock', judging ? 'Being judged now' : 'No verdict yet',
+        judging ? 'The Critic is reviewing the change. The verdict appears here when it finishes.'
+          : isBaseline(run) ? 'Baseline tasks are not judged.' : 'Judging starts after Verify.'));
+    }
+    if (isBaseline(run)) {
+      // A baseline outcome carries a placeholder critic "pass": nothing was reviewed.
+      return h('div', { class: 'panel verdict-hero' },
+        h('span', { class: 'big s-stop' }, icon('dash')),
+        h('div', {}, h('h2', {}, 'Not reviewed (baseline)'),
+          h('p', {}, 'Baseline tasks run without the Critic and Grader, so there is no verdict.')));
+    }
+    if (!acceptance && !outcome) {
+      if (run.status === 'stopped') return panel(emptyState('dash', 'No verdict', 'The task was stopped before it was judged.'));
+      if (run.status === 'failed') return panel(emptyState('x', 'No verdict', 'The task failed before it was judged.'));
+      return panel(emptyState('dash', 'No verdict', 'No verdict was recorded for this task.'));
+    }
+    const blocks = [];
+    const verdict = acceptance ? String(acceptance.verdict) : '';
+    const accepted = verdict === 'accepted' || (!acceptance && run.status === 'succeeded');
+    const review = verdict === 'review_queue';
+    const l1 = acceptance && acceptance.gateL1;
+    const l2 = acceptance && acceptance.gateL2;
+    let sentence;
+    const scored = Boolean(l2) && typeof l2.score === 'number';
+    if (accepted) sentence = scored ? 'All checks passed and the judges scored it above the bar. The task is complete.' : 'All checks passed. The task is complete.';
+    else if (review) sentence = 'The judges could not decide, so it waits for a person to review.';
+    else if (l1 && l2 && typeof l2.score === 'number') {
+      sentence = `${l1.criteriaPassed} of ${l1.criteriaTotal} checks passed and the judges scored ${l2.score.toFixed(2)} (needs ${Number(l2.threshold).toFixed(2)}).`;
+    } else sentence = 'The change did not meet the bar.';
+    blocks.push(h('div', { class: 'panel verdict-hero' },
+      h('span', { class: `big ${accepted ? 's-ok' : review ? 's-wait' : 's-fail'}` }, icon(accepted ? 'check' : review ? 'question' : 'x')),
+      h('div', {}, h('h2', {}, accepted ? 'Accepted' : review ? 'Needs review' : 'Not accepted by the judges'), h('p', {}, sentence))));
+
+    const gates = [];
+    if (l1) gates.push(gateCard('Checks', `${l1.criteriaPassed} of ${l1.criteriaTotal}`, 'passed', String(l1.status) === 'pass'));
+    if (l2 && typeof l2.score === 'number') gates.push(scoreCard(l2.score, Number(l2.threshold), l2.judges || []));
+    else if (l2) gates.push(gateCard('Judges', humanize(l2.status), '', String(l2.status) === 'pass'));
+    if (gates.length) blocks.push(h('div', { class: 'gates gates-flush' }, gates));
+
+    const notes = [];
+    if (outcome && outcome.criticNotes) notes.push(noteCard('Critic', outcome.criticVerdict, outcome.criticNotes));
+    if (outcome && outcome.semanticGradeNotes) notes.push(noteCard('Grader', outcome.semanticGrade, outcome.semanticGradeNotes));
+    if (notes.length) blocks.push(h('div', { class: 'notes' }, notes));
+    return blocks;
+  });
+}
+
+function gateCard(title, value, small, pass) {
+  return h('section', { class: 'panel gate' }, h('div', { class: 'gh' }, h('h3', {}, title), passBadge(pass)),
+    h('div', { class: 'gv num' }, value, ' ', small ? h('small', {}, small) : null));
+}
+
+function scoreCard(score, threshold, judges) {
+  const pass = score >= threshold;
+  const pct = (v) => `${Math.round(Math.min(1, Math.max(0, v)) * 100)}%`;
+  const bar = h('div', {
+    class: `score${pass ? '' : ' low'}`, role: 'img',
+    'aria-label': `Score ${score.toFixed(2)} of 1, threshold ${threshold.toFixed(2)}`,
+  }, h('span', {}), h('span', { class: 'th' }));
+  bar.style.setProperty('--score', pct(score));
+  bar.style.setProperty('--bar', pct(threshold));
+  return h('section', { class: 'panel gate' },
+    h('div', { class: 'gh' }, h('h3', {}, 'Judges'), passBadge(pass)),
+    h('div', { class: 'gv num' }, score.toFixed(2), ' ', h('small', {}, `score, needs ${threshold.toFixed(2)}`)),
+    bar,
+    h('div', { class: 'score-legend' }, h('span', {}, '0'), h('span', {}, `bar ${threshold.toFixed(2)}`), h('span', {}, '1')),
+    judges.length ? h('p', { class: 'faint judges' }, judges
+      .map((j) => `${j.judgeId === 'critic-primary' ? 'Critic' : j.judgeId} ${Number(j.score).toFixed(2)}`).join(' · ')) : null);
+}
+
+function noteCard(title, verdict, text) {
+  const v = String(verdict || '').toLowerCase();
+  return h('section', { class: 'panel note' },
+    h('h3', {}, `${title} says`, v ? passBadge(v === 'pass') : null),
+    h('p', {}, codeText(text)));
+}
+
+// ---------- recent working folders (per-browser convenience only) ----------
 
 function readRecentDirs() {
   try {
@@ -62,230 +2763,365 @@ function rememberDir(dir) {
   try {
     localStorage.setItem(RECENT_DIRS_KEY, JSON.stringify(dirs));
   } catch {
-    // Storage unavailable (private mode / quota): the datalist is a convenience only.
+    // Storage unavailable (private mode / quota): the suggestions are a convenience only.
   }
   renderRecentDirs();
 }
 
 function renderRecentDirs() {
-  const list = $('recent-dirs');
-  list.replaceChildren(...readRecentDirs().map((dir) => {
-    const option = document.createElement('option');
-    option.value = dir;
-    return option;
-  }));
+  $('recent-dirs').replaceChildren(...readRecentDirs().map((dir) => h('option', { value: dir })));
 }
 
-function formatTime(value) {
-  if (!value) return '';
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
+// ---------- dialogs ----------
+
+let dialogReturnFocus = null;
+
+function openDialog(dialog, focusTarget) {
+  dialogReturnFocus = document.activeElement;
+  if (typeof dialog.showModal === 'function') dialog.showModal();
+  else dialog.setAttribute('open', '');
+  if (focusTarget) focusTarget.focus();
 }
 
-function snippet(text, max = 80) {
-  const value = String(text || '').replace(/\s+/g, ' ').trim();
-  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
-}
-
-function displayStatus(run) {
-  return run.status === 'running' && run.pendingQuestion ? 'awaiting input' : run.status;
-}
-
-function statusBadge(run) {
-  const label = displayStatus(run);
-  return el('span', label, `badge status-${label.replace(/\s+/g, '-')}`);
-}
-
-function resultText(run) {
-  if (run.outcome && run.outcome.result) return run.outcome.result;
-  return run.error || '';
-}
-
-async function refreshList() {
-  try {
-    const runs = await api('/api/runs');
-    showError($('list-error'), '');
-    renderList(Array.isArray(runs) ? runs : []);
-  } catch (err) {
-    showError($('list-error'), `Could not load runs: ${err.message}`);
+function closeDialog(dialog) {
+  if (dialog.open) {
+    if (typeof dialog.close === 'function') dialog.close();
+    else dialog.removeAttribute('open');
   }
 }
 
-function renderList(runs) {
-  const list = $('run-list');
-  if (runs.length === 0) {
-    list.replaceChildren(el('li', 'No runs yet.', 'muted'));
-    return;
+function restoreFocus() {
+  if (dialogReturnFocus && document.contains(dialogReturnFocus)) dialogReturnFocus.focus();
+  dialogReturnFocus = null;
+}
+
+function selectedProjectValue() {
+  const checked = $('task-project').querySelector('input[name="project"]:checked');
+  return checked ? checked.value : '';
+}
+
+// New task: Project (radio cards) + Goal, with mode / Telegram under "Limits and mode".
+// Falls back to a folder field when the host has no projects API, or when the owner
+// picks "Another folder".
+function openTaskDialog() {
+  showError($('start-error'), '');
+  const supported = app.projectsSupported === true;
+  const projects = visibleProjects();
+  const picker = $('task-project');
+  setHidden(picker, !supported);
+  if (supported) {
+    // Preselect only inside a project scope; from "all projects" the owner chooses.
+    const preferred = app.scope && projects.some((p) => p.projectId === app.scope) ? app.scope
+      : projects.length ? '' : OTHER_FOLDER;
+    const option = (value, name, folderText, folderTitle, activity) => h('label', { class: 'pick-opt' },
+      h('input', { type: 'radio', name: 'project', value, checked: value === preferred }),
+      h('span', { class: 'n' }, name),
+      h('span', { class: 'd', title: folderTitle ? displayPath(folderTitle) : null }, folderText),
+      activity);
+    picker.replaceChildren(
+      h('legend', {}, 'Project'),
+      ...projects.map((p) => {
+        const active = app.runs.some((r) => r.projectId) ? app.runs.filter((r) => r.projectId === p.projectId && isActive(r)).length
+          : Number(p.activeTaskCount) || 0;
+        return option(p.projectId, p.name, baseName(p.workingDir), p.workingDir,
+          active ? h('span', { class: 'a' }, `${active} active`) : h('span', { class: 'd' }, 'idle'));
+      }),
+      option(OTHER_FOLDER, 'Another folder', 'for this task only', null, null));
   }
-  list.replaceChildren(...runs.map((run) => {
-    const item = el('li');
-    const button = el('button', null, 'run-item');
-    button.type = 'button';
-    if (run.runId === selectedRunId) button.classList.add('selected');
-    button.addEventListener('click', () => { location.hash = `#/runs/${encodeURIComponent(run.runId)}`; });
-
-    const top = el('div', null, 'run-top');
-    top.append(statusBadge(run), el('span', formatTime(run.createdAt), 'muted'));
-    button.append(top, el('div', snippet(run.goal), 'run-goal'));
-    const result = resultText(run);
-    if (result) button.append(el('div', result, 'muted'));
-    item.append(button);
-    return item;
-  }));
+  syncTaskDialog();
+  const chosen = selectedProjectValue();
+  const first = supported && !chosen ? picker.querySelector('input[name="project"]')
+    : supported && chosen !== OTHER_FOLDER ? $('goal') : $('working-dir');
+  openDialog($('task-dialog'), first);
 }
 
-function addSummaryRow(list, term, value, className) {
-  if (value === undefined || value === null || value === '') return;
-  const dd = value instanceof Node ? el('dd') : el('dd', value, className);
-  if (value instanceof Node) dd.append(value);
-  list.append(el('dt', term), dd);
-}
+const MODE_HINTS = {
+  governed: 'Governed: checked by the Critic and Grader.',
+  a_prime: 'Baseline: no review — for comparison.',
+};
 
-function renderDetail(run, ledger) {
-  $('detail-title').textContent = `Run ${run.runId}`;
-  const summary = $('detail-summary');
-  summary.replaceChildren();
-  addSummaryRow(summary, 'Status', statusBadge(run));
-  addSummaryRow(summary, 'Goal', run.goal, 'pre');
-  addSummaryRow(summary, 'Working dir', run.workingDir, 'mono');
-  addSummaryRow(summary, 'Mode', run.mode);
-  addSummaryRow(summary, 'Started', formatTime(run.createdAt));
-  if (run.outcome) {
-    addSummaryRow(summary, 'Result', run.outcome.result);
-    addSummaryRow(summary, 'Critic verdict', run.outcome.criticVerdict);
-    addSummaryRow(summary, 'Critic notes', run.outcome.criticNotes, 'pre');
-  }
-  addSummaryRow(summary, 'Error', run.error, 'pre');
-
-  $('cancel-button').hidden = !ACTIVE.has(run.status);
-
-  const hasQuestion = run.status === 'running' && Boolean(run.pendingQuestion);
-  $('question-panel').hidden = !hasQuestion;
-  $('question-text').textContent = hasQuestion ? run.pendingQuestion : '';
-
-  renderSteps(Array.isArray(ledger) ? ledger : []);
-}
-
-function renderSteps(entries) {
-  $('no-steps').hidden = entries.length > 0;
-  $('steps').replaceChildren(...entries.map((entry) => {
-    const action = entry.chosenAction || {};
-    const input = action.input && typeof action.input === 'object' ? action.input : {};
-    const row = el('tr');
-    row.append(
-      el('td', entry.stepNumber),
-      el('td', action.kind || ''),
-      el('td', typeof input.path === 'string' ? input.path : '', 'mono'),
-      el('td', entry.actualResult ? entry.actualResult.status : ''),
-      el('td', entry.verificationResult ? entry.verificationResult.status : ''),
-    );
-    return row;
-  }));
-}
-
-function stopDetailPolling() {
-  if (detailTimer) clearTimeout(detailTimer);
-  detailTimer = null;
-  detailGeneration += 1;
-}
-
-async function pollDetail(runId, generation) {
-  try {
-    const id = encodeURIComponent(runId);
-    const [run, ledger] = await Promise.all([api(`/api/runs/${id}`), api(`/api/runs/${id}/ledger`)]);
-    if (generation !== detailGeneration) return;
-    showError($('detail-error'), '');
-    renderDetail(run, ledger);
-    if (!ACTIVE.has(run.status)) return;
-  } catch (err) {
-    if (generation !== detailGeneration) return;
-    showError($('detail-error'), `Could not load run: ${err.message}`);
-  }
-  detailTimer = setTimeout(() => pollDetail(runId, generation), DETAIL_POLL_MS);
-}
-
-function selectRun(runId) {
-  stopDetailPolling();
-  selectedRunId = runId;
-  $('detail').hidden = !runId;
-  showError($('answer-error'), '');
-  $('answer').value = '';
-  if (runId) pollDetail(runId, detailGeneration);
-  refreshList();
-}
-
-function runIdFromHash() {
-  const match = /^#\/runs\/(.+)$/.exec(location.hash);
-  return match ? decodeURIComponent(match[1]) : null;
+function syncTaskDialog() {
+  const supported = app.projectsSupported === true;
+  const value = selectedProjectValue();
+  const project = supported && value !== OTHER_FOLDER ? projectById(value) : null;
+  // With projects available, the folder field is only for "Another folder".
+  setHidden($('folder-field'), supported ? value !== OTHER_FOLDER : false);
+  if (project) { showError($('working-dir-error'), ''); setAttr($('working-dir'), 'aria-invalid', null); }
+  setText($('run-mode-default'), project
+    ? `Project default (${modeLabel(project.defaultRunMode)})`
+    : 'Governed (default)');
+  const mode = $('run-mode').value || (project ? project.defaultRunMode : 'governed');
+  setText($('run-mode-hint'), own(MODE_HINTS, mode) || MODE_HINTS.governed);
+  $('channel-id').placeholder = project && project.channelId ? project.channelId : '';
+  setText($('channel-hint'), project && project.channelId
+    ? `Where progress and questions go. Leave empty to use the project's chat (${project.channelId}).`
+    : 'Where progress and questions go: the task gets its own Telegram topic.');
 }
 
 async function onStart(event) {
   event.preventDefault();
+  const supported = app.projectsSupported === true;
+  const projectValue = selectedProjectValue();
+  const useProject = supported && projectValue && projectValue !== OTHER_FOLDER;
   const goal = $('goal').value.trim();
   const workingDir = $('working-dir').value.trim();
-  if (!goal || !workingDir) {
-    showError($('start-error'), 'Goal and working directory are required.');
+  showError($('start-error'), '');
+  showError($('working-dir-error'), '');
+  setAttr($('working-dir'), 'aria-invalid', null);
+  if (supported && !projectValue) {
+    showError($('start-error'), 'Choose a project, or Another folder.');
+    const firstOption = $('task-project').querySelector('input[name="project"]');
+    if (firstOption) firstOption.focus();
     return;
   }
-  const request = { goal, workingDir, runMode: $('run-mode').value };
+  if (!useProject && !workingDir) {
+    fieldError($('working-dir-error'), $('working-dir'), 'Choose the folder to work in.');
+    $('working-dir').focus();
+    return;
+  }
+  if (!goal) { showError($('start-error'), 'Describe the goal.'); $('goal').focus(); return; }
+
+  const request = { goal };
+  if (useProject) request.projectId = projectValue;
+  else request.workingDir = workingDir;
+  const mode = $('run-mode').value;
+  if (mode) request.runMode = mode;
+  else if (!useProject) request.runMode = 'governed';
   const channelId = $('channel-id').value.trim();
   if (channelId) request.channelId = channelId;
 
   $('start-button').disabled = true;
   try {
-    const accepted = await api('/api/runs', { method: 'POST', body: JSON.stringify(request) });
-    showError($('start-error'), '');
-    rememberDir(workingDir);
+    const { data: accepted } = await api('/api/runs', { method: 'POST', body: JSON.stringify(request) });
+    if (!useProject) rememberDir(workingDir);
     $('goal').value = '';
-    location.hash = `#/runs/${encodeURIComponent(accepted.runId)}`;
+    $('channel-id').value = '';
+    $('run-mode').value = '';
+    closeDialog($('task-dialog'));
+    dialogReturnFocus = null;
+    announce('Task started');
+    await refreshList();
+    if (accepted && accepted.runId) navigate({ project: useProject ? projectValue : app.scope, task: accepted.runId });
   } catch (err) {
-    showError($('start-error'), `Could not start run: ${err.message}`);
+    const friendly = friendlyApiError(err);
+    if (friendly.field === 'folder' && !useProject) {
+      fieldError($('working-dir-error'), $('working-dir'), friendly.text);
+      $('working-dir').focus();
+    } else {
+      showError($('start-error'), `Couldn't start the task: ${friendly.text}`);
+    }
   } finally {
     $('start-button').disabled = false;
   }
 }
 
-async function onCancel() {
-  if (!selectedRunId || !confirm('Cancel this run?')) return;
-  $('cancel-button').disabled = true;
+function clearProjectErrors() {
+  ['project-error', 'project-name-error', 'project-folder-error', 'project-channel-error'].forEach((id) => showError($(id), ''));
+  ['project-name', 'project-folder', 'project-channel'].forEach((id) => setAttr($(id), 'aria-invalid', null));
+}
+
+// Optional prefill ({ name, folder }) for "Save as project" on a folder task.
+function openProjectDialog(prefill) {
+  clearProjectErrors();
+  const pre = prefill && typeof prefill.folder === 'string' ? prefill : null;
+  if (pre) {
+    $('project-name').value = pre.name || '';
+    $('project-folder').value = pre.folder;
+  }
+  syncProjectDialog();
+  openDialog($('project-dialog'), $('project-name'));
+}
+
+function syncProjectDialog() {
+  setText($('project-mode-hint'), own(MODE_HINTS, $('project-mode').value) || MODE_HINTS.governed);
+}
+
+function fieldError(node, input, message) {
+  showError(node, message);
+  if (!node.querySelector('svg')) node.prepend(icon('alert'));
+  setAttr(input, 'aria-invalid', 'true');
+}
+
+// ERRRUN004 reads "workingDir is outside the allowed roots: <dir> (allowed: A; B)".
+function outsideRootsText(message) {
+  const match = /\(allowed:\s*([^)]*)\)/.exec(String(message || ''));
+  const roots = match ? match[1].split(';').map((r) => r.trim()).filter(Boolean) : [];
+  return roots.length
+    ? `This folder is outside the allowed roots. Pick a folder inside ${roots.join(' or ')}.`
+    : 'This folder is outside the allowed roots.';
+}
+
+
+
+async function onCreateProject(event) {
+  event.preventDefault();
+  clearProjectErrors();
+  const name = $('project-name').value.trim();
+  const workingDir = $('project-folder').value.trim();
+  if (!name) fieldError($('project-name-error'), $('project-name'), 'Give the project a name.');
+  if (!workingDir) fieldError($('project-folder-error'), $('project-folder'), 'Choose the project folder.');
+  if (!name || !workingDir) { (name ? $('project-folder') : $('project-name')).focus(); return; }
+
+  const request = { name, workingDir, defaultRunMode: $('project-mode').value };
+  const channelId = $('project-channel').value.trim();
+  if (channelId) request.channelId = channelId;
+
+  $('project-button').disabled = true;
   try {
-    await api(`/api/runs/${encodeURIComponent(selectedRunId)}/cancel`, { method: 'POST' });
-    showError($('detail-error'), '');
+    const { data } = await api('/api/projects', { method: 'POST', body: JSON.stringify(request) });
+    ['project-name', 'project-folder', 'project-channel'].forEach((id) => { $(id).value = ''; });
+    $('project-mode').value = 'governed';
+    closeDialog($('project-dialog'));
+    dialogReturnFocus = null;
+    app.projectsCheckedAt = 0;
+    await refreshProjects();
+    renderAll();
+    announce('Project added');
+    if (data && data.projectId) navigate({ project: data.projectId });
   } catch (err) {
-    showError($('detail-error'), `Could not cancel run: ${err.message}`);
+    const friendly = friendlyApiError(err);
+    const targets = {
+      folder: ['project-folder-error', 'project-folder'],
+      name: ['project-name-error', 'project-name'],
+      channel: ['project-channel-error', 'project-channel'],
+    }[friendly.field];
+    if (targets) {
+      fieldError($(targets[0]), $(targets[1]), friendly.text);
+      $(targets[1]).focus();
+    } else {
+      showError($('project-error'), `Couldn't add the project: ${friendly.text}`);
+    }
   } finally {
-    $('cancel-button').disabled = false;
+    $('project-button').disabled = false;
   }
 }
 
-async function onAnswer(event) {
-  event.preventDefault();
-  const answer = $('answer').value.trim();
-  if (!selectedRunId || !answer) {
-    showError($('answer-error'), 'An answer is required.');
-    return;
-  }
-  $('answer-button').disabled = true;
+// ---------- task actions ----------
+
+let cancelArmedAt = 0;
+
+// The confirming "Stop task" sits exactly where "Stop task" was; clicks in the first
+// 400 ms after opening are ignored so a double click cannot confirm by accident.
+function setCancelConfirm(open) {
+  setHidden($('cancel-confirm'), !open);
+  if (open) cancelArmedAt = Date.now();
+  const cancellable = detail && isActive(detail.run) && !app.cancelRequested.has(detail.runId);
+  setHidden($('cancel-button'), open || !cancellable);
+}
+
+async function onCancelConfirmed() {
+  const id = app.taskId;
+  if (!id || Date.now() - cancelArmedAt < CONFIRM_GUARD_MS) return;
+  $('cancel-yes').disabled = true;
   try {
-    await api(`/api/runs/${encodeURIComponent(selectedRunId)}/answer`, {
-      method: 'POST',
-      body: JSON.stringify({ answer }),
-    });
-    $('answer').value = '';
-    showError($('answer-error'), '');
-    $('question-panel').hidden = true;
+    await api(runPath(id, '/cancel'), { method: 'POST' });
+    app.cancelRequested.set(id, Date.now());
+    saveSession();
+    showError($('detail-error'), '');
+    setCancelConfirm(false);
+    if (detail && detail.runId === id && detail.run) renderHeader(detail);
+    $('main').focus({ preventScroll: true });
+    if (detail && detail.runId === id) scheduleDetail(0);
   } catch (err) {
-    showError($('answer-error'), `Could not send answer: ${err.message}`);
+    showError($('detail-error'), `Couldn't stop the task: ${err.message}`);
   } finally {
-    $('answer-button').disabled = false;
+    $('cancel-yes').disabled = false;
   }
 }
+
+// ---------- responsive drawer ----------
+
+function setDrawer(open) {
+  document.body.classList.toggle('drawer-open', open);
+  $('drawer-button').setAttribute('aria-expanded', String(open));
+  setHidden($('scrim'), !open);
+  syncDrawerInert();
+  if (open) {
+    const target = $('sidebar').querySelector('[aria-current="page"]') || $('drawer-close');
+    if (target) target.focus();
+  }
+}
+
+function syncDrawerInert() {
+  const open = document.body.classList.contains('drawer-open');
+  const closedDrawer = narrowLayout.matches && !open;
+  $('sidebar').inert = closedDrawer;
+  $('main').inert = narrowLayout.matches && open;
+}
+
+// ---------- wiring ----------
+
+document.querySelectorAll('[data-icon-before]').forEach((node) => node.prepend(icon(node.dataset.iconBefore)));
 
 $('start-form').addEventListener('submit', onStart);
-$('answer-form').addEventListener('submit', onAnswer);
-$('cancel-button').addEventListener('click', onCancel);
-window.addEventListener('hashchange', () => selectRun(runIdFromHash()));
+$('project-form').addEventListener('submit', onCreateProject);
+$('task-project').addEventListener('change', syncTaskDialog);
+$('run-mode').addEventListener('change', syncTaskDialog);
+$('project-mode').addEventListener('change', syncProjectDialog);
+$('goal-toggle').addEventListener('click', toggleGoal);
+$('status-filters').addEventListener('click', (event) => {
+  const chip = event.target.closest('[data-filter]');
+  if (!chip) return;
+  app.allFilter = chip.dataset.filter;
+  app.allLimit = RECENT_PAGE;
+  renderAllTasks();
+  refreshSideData().then(renderAllTasks);
+});
+$('project-filter').addEventListener('change', () => {
+  app.allProject = $('project-filter').value;
+  app.allLimit = RECENT_PAGE;
+  renderAllTasks();
+  refreshSideData().then(renderAllTasks);
+});
+$('all-more').addEventListener('click', () => {
+  app.allLimit += RECENT_PAGE;
+  renderAllTasks();
+  refreshSideData().then(renderAllTasks);
+});
+$('new-task-button').addEventListener('click', openTaskDialog);
+$('now-new-task').addEventListener('click', openTaskDialog);
+$('new-project-button').addEventListener('click', () => openProjectDialog());
+$('start-cancel').addEventListener('click', () => closeDialog($('task-dialog')));
+$('task-dialog-close').addEventListener('click', () => closeDialog($('task-dialog')));
+$('project-cancel').addEventListener('click', () => closeDialog($('project-dialog')));
+$('project-dialog-close').addEventListener('click', () => closeDialog($('project-dialog')));
+$('task-dialog').addEventListener('close', restoreFocus);
+$('project-dialog').addEventListener('close', restoreFocus);
+$('answer').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && detail && detail.ask) { event.preventDefault(); sendAnswer(detail.ask); }
+});
+$('answer-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (detail && detail.ask) sendAnswer(detail.ask);
+});
+$('cancel-button').addEventListener('click', () => { setCancelConfirm(true); $('cancel-no').focus(); });
+$('cancel-no').addEventListener('click', () => { setCancelConfirm(false); $('cancel-button').focus(); });
+$('cancel-yes').addEventListener('click', onCancelConfirmed);
+$('tablist').addEventListener('click', (event) => {
+  const tab = event.target.closest('[role="tab"]');
+  if (tab) selectTab(tab.dataset.tab);
+});
+$('tablist').addEventListener('keydown', onTabKey);
+$('drawer-button').addEventListener('click', () => setDrawer(!document.body.classList.contains('drawer-open')));
+$('drawer-close').addEventListener('click', () => { setDrawer(false); $('drawer-button').focus(); });
+$('scrim').addEventListener('click', () => { setDrawer(false); $('drawer-button').focus(); });
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && document.body.classList.contains('drawer-open')) {
+    setDrawer(false);
+    $('drawer-button').focus();
+  }
+});
+narrowLayout.addEventListener('change', () => setDrawer(false));
+window.addEventListener('hashchange', applyRoute);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  refreshList();
+  if (detail && !detail.done && !detailTimer && !detail.busy) scheduleDetail(0);
+});
 
+loadSession();
 renderRecentDirs();
-selectRun(runIdFromHash());
+syncDrawerInert();
+applyRoute();
+refreshList();
 setInterval(refreshList, LIST_POLL_MS);

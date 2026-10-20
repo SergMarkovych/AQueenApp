@@ -4,6 +4,8 @@ using AQueen.App.Data;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Helper;
+using AQueen.Types;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
@@ -49,6 +51,7 @@ namespace AQueen.Tests.Integration
         [DataRow("contract")]
         [DataRow("acceptance")]
         [DataRow("diff")]
+        [DataRow("progress")]
         public async Task GetArtifact_NotWrittenYet_Returns204(string artifact)
         {
             // Arrange
@@ -66,6 +69,7 @@ namespace AQueen.Tests.Integration
         [DataRow("acceptance")]
         [DataRow("agents")]
         [DataRow("diff")]
+        [DataRow("progress")]
         public async Task GetArtifact_UnknownRun_Returns404(string artifact)
         {
             // Act
@@ -127,6 +131,58 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task GetProgress_RecordedStages_SerializesPhasesAsSnakeCase()
+        {
+            // Arrange
+            var runId = RegisterRun();
+            var start = new DateTimeOffset(2026, 10, 19, 4, 45, 0, TimeSpan.Zero);
+            WriteProgress(runId, new RunProgress(
+                runId, RunPhase.ReferenceTests, start.AddSeconds(30),
+                [
+                    new RunPhaseMark(RunPhase.Planning, start),
+                    new RunPhaseMark(RunPhase.Acting, start.AddSeconds(1)),
+                    new RunPhaseMark(RunPhase.ReferenceTests, start.AddSeconds(30)),
+                ]));
+
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/progress", UriKind.Relative));
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+            // Assert - the wire strings the dashboard keys its pipeline lanes on.
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            var root = body.RootElement;
+            Assert.AreEqual(runId, root.GetProperty("runId").GetString());
+            Assert.AreEqual("reference_tests", root.GetProperty("phase").GetString());
+            Assert.IsTrue(root.GetProperty("phaseStartedAt").TryGetDateTimeOffset(out _));
+            CollectionAssert.AreEqual(
+                new[] { "planning", "acting", "reference_tests" },
+                root.GetProperty("history").EnumerateArray().Select(m => m.GetProperty("phase").GetString()).ToArray());
+            Assert.IsTrue(root.GetProperty("history")[0].GetProperty("startedAt").TryGetDateTimeOffset(out _));
+        }
+
+        [TestMethod]
+        public async Task RunHelperGetProgress_RoundTripsAndReturnsNullWhenAbsent()
+        {
+            // Arrange
+            var helper = new RunHelper(_client);
+            var absent = RegisterRun();
+            var runId = RegisterRun();
+            var start = new DateTimeOffset(2026, 10, 19, 4, 45, 0, TimeSpan.Zero);
+            WriteProgress(runId, new RunProgress(runId, RunPhase.DomainChecks, start, [new RunPhaseMark(RunPhase.DomainChecks, start)]));
+
+            // Act
+            var none = await helper.GetProgressAsync(absent);
+            var progress = await helper.GetProgressAsync(runId);
+
+            // Assert
+            Assert.IsNull(none);
+            Assert.IsNotNull(progress);
+            Assert.AreEqual(RunPhase.DomainChecks, progress.Phase);
+            Assert.AreEqual(start, progress.PhaseStartedAt);
+            Assert.AreEqual(1, progress.History.Count);
+        }
+
+        [TestMethod]
         public async Task RunHelperGetContract_SealedContract_ReturnsTheProjection()
         {
             // Arrange
@@ -178,6 +234,13 @@ namespace AQueen.Tests.Integration
 
         private string RegisterRun()
             => _factory.Services.GetRequiredService<IRunIndex>().Register("detail goal", "wd").RunId;
+
+        private void WriteProgress(string runId, RunProgress progress)
+        {
+            var store = _factory.Services.GetRequiredService<RunStore>();
+            _runDirectories.Add(store.RunDirectory(Ulid.Parse(runId)));
+            store.WriteProgress(progress);
+        }
 
         private void CopyFixtureIntoRunDirectory(string runId, string fileName)
         {

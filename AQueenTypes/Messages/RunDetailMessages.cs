@@ -208,6 +208,28 @@ namespace AQueen.Messages
         public string AfterContent { get; set; }
     }
 
+    // AB#814: GET /api/runs/{runId}/progress body: the pipeline stage the run is in
+    // (progress.json, written by the engine since AB#812). Phase is the stage last
+    // entered; History is every stage entered so far, in order. Advisory only: the
+    // run's own Status is the authority on whether it is still live.
+    public class RunProgressMessage
+    {
+        public string RunId { get; set; }
+
+        public RunPhase Phase { get; set; }
+
+        public DateTimeOffset PhaseStartedAt { get; set; }
+
+        public IReadOnlyList<RunPhaseMarkMessage> History { get; set; }
+    }
+
+    public class RunPhaseMarkMessage
+    {
+        public RunPhase Phase { get; set; }
+
+        public DateTimeOffset StartedAt { get; set; }
+    }
+
     // Wire form of a diff entry's change kind. Separate from the engine's
     // DiffStatus, which diff.json persists numerically and the SemanticGrader reads.
     [JsonConverter(typeof(SnakeCaseLowerEnumConverter<RunDiffEntryStatus>))]

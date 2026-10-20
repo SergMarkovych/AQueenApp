@@ -9,6 +9,7 @@ using AQueen.Dto;
 using AQueen.Messages;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -726,6 +727,128 @@ namespace AQueen.Tests.Business.Run
             // Assert
             Assert.IsFalse(result.IsSuccess);
             Assert.AreEqual(RunErrorCodes.NotAvailable, result.Error.Code);
+        }
+
+        // ---- progress (AB#814) ----
+
+        [TestMethod]
+        public async Task GetProgressAsync_RecordedStages_ProjectsPhaseAndHistory()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            var planning = new DateTimeOffset(2026, 10, 19, 4, 45, 0, TimeSpan.Zero);
+            var acting = planning.AddSeconds(2);
+            _runStore.WriteProgress(new RunProgress(
+                runId, RunPhase.Acting, acting,
+                [new RunPhaseMark(RunPhase.Planning, planning), new RunPhaseMark(RunPhase.Acting, acting)]));
+
+            // Act
+            var result = await _facade.GetProgressAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(runId, result.Value.RunId);
+            Assert.AreEqual(RunPhase.Acting, result.Value.Phase);
+            Assert.AreEqual(acting, result.Value.PhaseStartedAt);
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting },
+                result.Value.History.Select(m => m.Phase).ToArray());
+            CollectionAssert.AreEqual(
+                new[] { planning, acting },
+                result.Value.History.Select(m => m.StartedAt).ToArray());
+        }
+
+        [TestMethod]
+        public async Task GetProgressAsync_NullHistoryMark_IsSkipped()
+        {
+            // Arrange - a hand-edited or torn document can carry "history":[null];
+            // the projection drops the hole instead of throwing.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "progress.json",
+                $"{{\"runId\":\"{runId}\",\"phase\":\"acting\",\"phaseStartedAt\":\"2026-10-19T04:45:02+00:00\","
+                + "\"history\":[null,{\"phase\":\"acting\",\"startedAt\":\"2026-10-19T04:45:02+00:00\"}]}")
+                .ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetProgressAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.IsSuccess ? string.Empty : result.Error.Message);
+            CollectionAssert.AreEqual(new[] { RunPhase.Acting }, result.Value.History.Select(m => m.Phase).ToArray());
+        }
+
+        [TestMethod]
+        public async Task GetProgressAsync_UnknownRun_FailsNotFound()
+        {
+            // Act
+            var result = await _facade.GetProgressAsync(UnknownRunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotFound, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task GetProgressAsync_NoStageRecordedYet_FailsNotAvailable()
+        {
+            // Arrange - a registered run with no run directory at all.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetProgressAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotAvailable, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task GetProgressAsync_UnparseableDocument_FailsNotAvailable()
+        {
+            // Arrange - progress is illumination: a torn or corrupt document reads as
+            // "no stage yet", never as a server error.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "progress.json", "{ not json").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetProgressAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.NotAvailable, result.Error.Code);
+        }
+
+        [TestMethod]
+        public async Task GetProgressAsync_WhileTheDashboardPolls_EngineSwapStillSucceeds()
+        {
+            // Arrange - the dashboard polls progress while the engine replaces it; the
+            // facade must read through the share-tolerant reader, never block the swap.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            var start = new DateTimeOffset(2026, 10, 19, 4, 45, 0, TimeSpan.Zero);
+            _runStore.WriteProgress(new RunProgress(runId, RunPhase.Planning, start, [new RunPhaseMark(RunPhase.Planning, start)]));
+            using var cts = new CancellationTokenSource();
+            var reader = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    await _facade.GetProgressAsync(runId).ConfigureAwait(false);
+                }
+            });
+
+            // Act
+            for (var i = 1; i <= 50; i++)
+            {
+                var at = start.AddSeconds(i);
+                _runStore.WriteProgress(new RunProgress(runId, RunPhase.Acting, at, [new RunPhaseMark(RunPhase.Acting, at)]));
+            }
+
+            await cts.CancelAsync().ConfigureAwait(false);
+            await reader.ConfigureAwait(false);
+            var result = await _facade.GetProgressAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(start.AddSeconds(50), result.Value.PhaseStartedAt);
         }
 
         // ---- completedAt ----

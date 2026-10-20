@@ -306,6 +306,28 @@ namespace AQueen.App.Business.Run
             return Result<RunDiffMessage>.Ok(RunDetailProjection.ToDiffMessage(snapshot));
         }
 
+        public Task<Result<RunProgressMessage>> GetProgressAsync(string runId, CancellationToken ct = default)
+        {
+            var record = runIndex.Get(runId);
+            if (record is null)
+            {
+                return Task.FromResult(
+                    Result<RunProgressMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
+            }
+
+            // Only through RunStore.TryReadProgress: it opens with FileShare.ReadWrite |
+            // FileShare.Delete, so this read never blocks the engine's atomic swap of
+            // progress.json — any other reader can make that swap throw on Windows.
+            var progress = runStore.TryReadProgress(Ulid.Parse(runId));
+            if (progress is null)
+            {
+                return Task.FromResult(Result<RunProgressMessage>.Fail(
+                    RunErrorCodes.NotAvailable, $"run {runId} has recorded no stage yet."));
+            }
+
+            return Task.FromResult(Result<RunProgressMessage>.Ok(RunDetailProjection.ToProgressMessage(progress)));
+        }
+
         private RunMessage ToMessage(RunRecord record, RunProjectAttribution attribution)
         {
             inputAwaiter.TryGetPendingQuestion(record.RunId, out var pendingQuestion);

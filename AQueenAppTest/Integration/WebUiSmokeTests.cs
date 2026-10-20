@@ -54,6 +54,102 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task GetRoot_ServesTheDashboardSections()
+        {
+            // Act
+            var body = await _client.GetStringAsync(new Uri("/", UriKind.Relative));
+
+            // Assert — AB#814: every container app.js renders into is in the shell
+            // (Projects nav, task list, Now view, task detail with tabs, both dialogs).
+            foreach (var id in new[]
+            {
+                "project-list", "new-project-button", "project-form", "active-list", "recent-list",
+                "new-task-button", "start-form", "task-project", "working-dir", "now-view", "now-cards",
+                "finished-list", "detail", "pipeline", "tablist", "agents", "checks", "timeline", "changes",
+                "verdict", "question-panel", "answer-form", "cancel-button", "announcer", "about", "system-model", "all-view", "all-list", "status-filters", "project-filter",
+                "now-cards-waiting", "now-cards-running", "now-cards-queued", "see-all", "goal-toggle", "answer-echo",
+                "working-dir-error", "project-channel-error",
+            })
+            {
+                StringAssert.Contains(body, $"id=\"{id}\"", $"index.html is missing #{id}");
+            }
+        }
+
+        [TestMethod]
+        [DataRow("/app.js", "javascript")]
+        [DataRow("/app.css", "text/css")]
+        public async Task GetStaticAsset_IsServedWithItsContentType(string path, string mediaTypeFragment)
+        {
+            // Act
+            var response = await _client.GetAsync(new Uri(path, UriKind.Relative));
+            var body = await response.Content.ReadAsStringAsync();
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            StringAssert.Contains(response.Content.Headers.ContentType?.MediaType ?? string.Empty, mediaTypeFragment);
+            Assert.IsTrue(body.Length > 0, $"{path} is empty");
+        }
+
+        [TestMethod]
+        public async Task GetAppJs_NeverRendersThroughInnerHtml()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert — the UI's XSS discipline: server text only via textContent / DOM APIs.
+            Assert.IsFalse(script.Contains("innerHTML", StringComparison.Ordinal), "app.js must not use innerHTML");
+            Assert.IsFalse(script.Contains("insertAdjacentHTML", StringComparison.Ordinal), "app.js must not use insertAdjacentHTML");
+            Assert.IsFalse(script.Contains("outerHTML", StringComparison.Ordinal), "app.js must not use outerHTML");
+            Assert.IsFalse(script.Contains("document.write", StringComparison.Ordinal), "app.js must not use document.write");
+            Assert.IsFalse(script.Contains("DOMParser", StringComparison.Ordinal), "app.js must not use DOMParser");
+            Assert.IsFalse(script.Contains("srcdoc", StringComparison.Ordinal), "app.js must not use srcdoc");
+            Assert.IsFalse(script.Contains("createContextualFragment", StringComparison.Ordinal), "app.js must not use createContextualFragment");
+            Assert.IsFalse(script.Contains("setHTMLUnsafe", StringComparison.Ordinal), "app.js must not use setHTMLUnsafe");
+            Assert.IsFalse(script.Contains("parseHTMLUnsafe", StringComparison.Ordinal), "app.js must not use parseHTMLUnsafe");
+            Assert.IsFalse(
+                System.Text.RegularExpressions.Regex.IsMatch(script, @"setAttribute\(\s*['""](href|src)['""]\s*,\s*[^'""\s]"),
+                "app.js must not set href/src from a non-literal value via setAttribute");
+        }
+
+        [TestMethod]
+        public async Task GetAppJs_BuildsEveryHrefWithHashFor()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert — AB#814: links only point inside the app (hash routes built by
+            // hashFor), so a future `href: data.url` cannot slip in.
+            Assert.IsFalse(
+                System.Text.RegularExpressions.Regex.IsMatch(script, @"setAttr\([^;]*?'href',(?>\s*)(?!hashFor\()"),
+                "setAttr(…, 'href', …) must use hashFor(…)");
+            Assert.IsFalse(
+                System.Text.RegularExpressions.Regex.IsMatch(script, @"\bhref:(?>\s*)(?!hashFor\()"),
+                "h(…, { href: … }) must use hashFor(…)");
+            Assert.IsFalse(
+                System.Text.RegularExpressions.Regex.IsMatch(script, @"\.(href|src)\s*=[^=]"),
+                "app.js must not assign .href / .src directly");
+        }
+
+        [TestMethod]
+        [DataRow("/")]
+        [DataRow("/app.js")]
+        [DataRow("/api/runs")]
+        public async Task Responses_CarryTheSecurityHeaders(string path)
+        {
+            // Act
+            var response = await _client.GetAsync(new Uri(path, UriKind.Relative));
+
+            // Assert — AB#814: no framing, no foreign script, no sniffing, no referrer.
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual(
+                "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+                string.Join(",", response.Headers.GetValues("Content-Security-Policy")));
+            Assert.AreEqual("DENY", string.Join(",", response.Headers.GetValues("X-Frame-Options")));
+            Assert.AreEqual("nosniff", string.Join(",", response.Headers.GetValues("X-Content-Type-Options")));
+            Assert.AreEqual("no-referrer", string.Join(",", response.Headers.GetValues("Referrer-Policy")));
+        }
+
+        [TestMethod]
         public async Task GetHealth_StillServed()
         {
             // Act
