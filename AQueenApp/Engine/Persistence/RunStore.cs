@@ -340,6 +340,24 @@ public sealed class RunStore
     public bool HasOutcome(Ulid runId)
         => File.Exists(Path.Combine(RunDirectory(runId), "outcome.json"));
 
+    // AB#770: the recorded outcome and sealed contract a memory claim is reconciled
+    // against. Throws on a missing, unreadable or null document; callers fail closed.
+    public async Task<Outcome> ReadOutcomeAsync(Ulid runId, CancellationToken ct)
+    {
+        var json = await File.ReadAllTextAsync(Path.Combine(RunDirectory(runId), "outcome.json"), ct)
+            .ConfigureAwait(false);
+        return JsonSerializer.Deserialize<Outcome>(json, AQueenJson.Options)
+            ?? throw new InvalidDataException($"outcome.json for run {runId.Value} deserialized to null.");
+    }
+
+    public async Task<ExecutionContract> ReadContractAsync(Ulid runId, CancellationToken ct)
+    {
+        var json = await File.ReadAllTextAsync(Path.Combine(RunDirectory(runId), "contract.json"), ct)
+            .ConfigureAwait(false);
+        return JsonSerializer.Deserialize<ExecutionContract>(json, AQueenJson.Options)
+            ?? throw new InvalidDataException($"contract.json for run {runId.Value} deserialized to null.");
+    }
+
     // AB#575 sub-item 1: durable compensation-recovery markers. The Compensator
     // restores in REVERSE, so a process killed partway through rollback restores the
     // failure-trigger file FIRST — leaving the live (non-journaled) trigger looking
