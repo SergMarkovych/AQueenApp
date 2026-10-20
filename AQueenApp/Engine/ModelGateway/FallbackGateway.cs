@@ -18,6 +18,9 @@ namespace AQueen.App.Engine.ModelGateway;
 // AllProvidersUnavailableException carrying the per-provider reasons. Registered as
 // IModelGateway only when a fallback chain is configured; otherwise the legacy
 // single-provider registration stands and this type is never constructed.
+// Model provenance (AB#822): this composite writes no audit rows itself — each
+// per-provider gateway audits its own attempts, stamping its own Provider/Host, so
+// a call served after failover is attributed to the backup that actually served it.
 public sealed class FallbackGateway : IModelGateway
 {
     private readonly IReadOnlyList<GatewayProvider> _chain;

@@ -84,12 +84,14 @@ public sealed class LlamaCppModelGateway : IModelGateway
         {
             var attemptStart = _clock.GetUtcNow();
             var callId = Ulid.New();
+            string? host = null;
 
             try
             {
+                using var client = _httpFactory.CreateClient(HttpClientName);
+                host = ModelProviders.HostOf(client.BaseAddress);
                 var openAiRequest = BuildOpenAiRequest(request);
                 var requestJson = JsonSerializer.Serialize(openAiRequest, Json);
-                using var client = _httpFactory.CreateClient(HttpClientName);
                 using var requestContent = new StringContent(requestJson, Encoding.UTF8, "application/json");
                 using var httpResponse = await client
                     .PostAsync(new Uri("v1/chat/completions", UriKind.Relative), requestContent, ct)
@@ -108,7 +110,7 @@ public sealed class LlamaCppModelGateway : IModelGateway
                 var attemptEnd = _clock.GetUtcNow();
                 var content = MapResponseContent(openAiResponse);
                 var stopReason = MapStopReason(openAiResponse, content);
-                var modelId = string.IsNullOrEmpty(openAiResponse.Model) ? _settings.ModelLabel : openAiResponse.Model;
+                var modelId = ModelProviders.SanitizeServerModelId(openAiResponse.Model) ?? _settings.ModelLabel;
 
                 var usage = new ModelUsage(
                     InputTokens: openAiResponse.Usage?.PromptTokens ?? 0,
@@ -133,7 +135,8 @@ public sealed class LlamaCppModelGateway : IModelGateway
                     outcome: "success",
                     errorClass: null,
                     requestHash: requestHash,
-                    responseHash: HashJson(response)), ct).ConfigureAwait(false);
+                    responseHash: HashJson(response),
+                    host: host), ct).ConfigureAwait(false);
 
                 return response;
             }
@@ -148,7 +151,8 @@ public sealed class LlamaCppModelGateway : IModelGateway
                     outcome: "retried",
                     errorClass: ex.GetType().Name,
                     requestHash: requestHash,
-                    responseHash: null), ct).ConfigureAwait(false);
+                    responseHash: null,
+                    host: host), ct).ConfigureAwait(false);
                 await Task.Delay(RetryPolicy.ComputeBackoff(attempt, _jitter), ct).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -160,7 +164,8 @@ public sealed class LlamaCppModelGateway : IModelGateway
                     outcome: "failed",
                     errorClass: ex.GetType().Name,
                     requestHash: requestHash,
-                    responseHash: null), ct).ConfigureAwait(false);
+                    responseHash: null,
+                    host: host), ct).ConfigureAwait(false);
                 throw;
             }
         }
@@ -492,7 +497,8 @@ public sealed class LlamaCppModelGateway : IModelGateway
         string outcome,
         string? errorClass,
         string requestHash,
-        string? responseHash)
+        string? responseHash,
+        string? host)
         => new(
             CallId: callId,
             RunId: request.RunId,
@@ -514,7 +520,9 @@ public sealed class LlamaCppModelGateway : IModelGateway
             Outcome: outcome,
             ErrorClass: errorClass,
             RequestHash: requestHash,
-            ResponseHash: responseHash);
+            ResponseHash: responseHash,
+            Provider: ModelProviders.LlamaCpp,
+            Host: host);
 
     // --- OpenAI-compat wire types -----------------------------------------
 

@@ -26,10 +26,11 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `GET /api/runs/{runId}/ledger` | The run's ExecutionLedger entries. |
 | `GET /api/runs/{runId}/contract` | Criteria (`id`, `description`, `holdout`, `checkKind`) and budgets (`maxSteps`, ISO 8601 `timeout`, `tokenBudget`, `costBudget`) → `200`; `204` not sealed yet, `404` unknown. |
 | `GET /api/runs/{runId}/acceptance` | Verdict, next action, L1/L2 gate scores → `200`; `204` no decision (not judged yet, or an APrime run), `404` unknown. |
-| `GET /api/runs/{runId}/agents` | Per-actor model-call activity (calls, tokens, USD cost, duration, first/last call) + totals, live during a run → `200` (empty before the first call); `404` unknown. |
+| `GET /api/runs/{runId}/agents` | Per-actor model-call activity (calls, tokens, USD cost, duration, first/last call, `models[modelId, provider, host, calls, cost]`, `lastModelId`/`lastProvider`/`lastHost`) + totals (incl. `models`), live during a run → `200` (empty before the first call); `404` unknown. |
 | `GET /api/runs/{runId}/diff` | The run's file changes (`truncated`, `entries[path, status, beforeContent, afterContent]`) → `200`; `204` not captured yet, `404` unknown. |
 | `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running run → `202`; `404` unknown, `409` already terminal. |
 | `POST /api/runs/{runId}/answer` | `{ answer }` for a run awaiting input (`pendingQuestion` set) → `200`; `400` blank, `404` unknown, `409` no pending question. |
+| `GET /api/system/model` | The configured model: `provider`, default `modelId`, `host`, `location` (`local` / `cloud` / `remote`), the `fallback` provider (when a fallback chain is set) and the claude-cli `escalation` delegate → `200`. No secrets. |
 | `GET /health` | Liveness. |
 | `GET /` | The web UI (`AQueenApp/wwwroot`, static — no Node build): start runs, watch status + steps, answer questions, cancel. |
 

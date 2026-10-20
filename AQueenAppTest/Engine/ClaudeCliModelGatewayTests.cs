@@ -84,6 +84,56 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual("success", auditor.Rows[0].Outcome);
         }
 
+        // AB#822: the CLI is a local process with no endpoint — provider only, no host.
+        [TestMethod]
+        public async Task AuditRow_RecordsClaudeCliProviderAndNoHost()
+        {
+            // Arrange
+            var envelope = """
+            {"type":"result","subtype":"success","is_error":false,"num_turns":1,
+             "result":"{\"name\":\"run_tests\",\"arguments\":{}}",
+             "stop_reason":"end_turn",
+             "usage":{"input_tokens":10,"output_tokens":5},
+             "total_cost_usd":0.001}
+            """;
+            var auditor = new CollectingAuditor();
+            var sut = Build(new FakeClaudeCliRunner(envelope), auditor);
+
+            // Act
+            await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var row = auditor.Rows.Single();
+            Assert.AreEqual("claude-cli", row.Provider);
+            Assert.IsNull(row.Host);
+        }
+
+        [TestMethod]
+        public async Task AuditRow_HostileReportedModel_IsCappedAndStrippedOfControlChars()
+        {
+            // Arrange
+            var hostileModel = "evil\\nmodel" + new string('x', 10_000);
+            var envelope = $$$"""
+            {"type":"result","subtype":"success","is_error":false,"num_turns":1,
+             "model":"{{{hostileModel}}}",
+             "result":"{\"name\":\"run_tests\",\"arguments\":{}}",
+             "stop_reason":"end_turn",
+             "usage":{"input_tokens":10,"output_tokens":5},
+             "total_cost_usd":0.001}
+            """;
+            var auditor = new CollectingAuditor();
+            var sut = Build(new FakeClaudeCliRunner(envelope), auditor);
+
+            // Act
+            await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var row = auditor.Rows.Single();
+            Assert.AreEqual(ModelProviders.MaxServerModelIdLength, row.ModelId.Length);
+            Assert.IsFalse(row.ModelId.Any(char.IsControl), "A reported model id must not carry control characters.");
+            StringAssert.StartsWith(row.ModelId, "evilmodel");
+        }
+
         [TestMethod]
         public async Task ResultWrappedInJsonFences_StillParsed()
         {

@@ -293,6 +293,161 @@ namespace AQueen.Tests.Business.Run
             Assert.AreEqual(33195L, totals.TotalDurationMs);
         }
 
+        // AB#822: rows recorded before the provenance fields existed still roll up —
+        // under one model entry with a null provider and host.
+        [TestMethod]
+        public async Task GetAgentsAsync_PreProvenanceRows_RollUpUnderNullProviderAndHost()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            CopyFixture(runId, "model-calls.jsonl");
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            var ant = result.Value.Agents.Single(a => a.ActorId == "ide-ant");
+            var antModel = ant.Models.Single();
+            Assert.AreEqual("sonnet", antModel.ModelId);
+            Assert.IsNull(antModel.Provider);
+            Assert.IsNull(antModel.Host);
+            Assert.AreEqual(4, antModel.Calls);
+            Assert.AreEqual(new Money("USD", "0.386163"), antModel.Cost);
+            Assert.AreEqual("sonnet", ant.LastModelId);
+            Assert.IsNull(ant.LastProvider);
+            Assert.IsNull(ant.LastHost);
+            var totalModel = result.Value.Totals.Models.Single();
+            Assert.AreEqual(7, totalModel.Calls);
+            Assert.AreEqual(new Money("USD", "0.597821"), totalModel.Cost);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_Models_GroupByModelProviderAndHost_OrderedByCallsThenModelId()
+        {
+            // Arrange — ide-ant: qwen3 on ollama twice, then one claude-sonnet-4-6 call
+            // on anthropic and one a-model call on llama.cpp (the 1-call tie is broken
+            // by model id).
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl", string.Join("\n",
+                CallLine(runId, "ide-ant", 1, "0.000000", modelId: "qwen3", provider: "ollama", host: "localhost:11434"),
+                CallLine(runId, "ide-ant", 2, "0.000000", modelId: "qwen3", provider: "ollama", host: "localhost:11434"),
+                CallLine(runId, "ide-ant", 3, "0.1234567", modelId: "claude-sonnet-4-6", provider: "anthropic", host: "api.anthropic.com"),
+                CallLine(runId, "ide-ant", 4, "0.000001", modelId: "a-model", provider: "llamacpp", host: "gpu-box:8080"))
+                + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            CollectionAssert.AreEqual(
+                new[]
+                {
+                    "qwen3|ollama|localhost:11434|2|0.000000",
+                    "a-model|llamacpp|gpu-box:8080|1|0.000001",
+                    "claude-sonnet-4-6|anthropic|api.anthropic.com|1|0.1234567",
+                },
+                Describe(result.Value.Agents.Single().Models));
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_SameModelFromTwoProviders_IsTwoEntries()
+        {
+            // Arrange — after a failover the same model id was served by a second provider.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl", string.Join("\n",
+                CallLine(runId, "ide-ant", 1, "0.100000", modelId: "sonnet", provider: "anthropic", host: "api.anthropic.com"),
+                CallLine(runId, "ide-ant", 2, "0.200000", modelId: "sonnet", provider: "claude-cli"))
+                + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            CollectionAssert.AreEqual(
+                new[] { "sonnet|anthropic|api.anthropic.com|1|0.100000", "sonnet|claude-cli||1|0.200000" },
+                Describe(result.Value.Agents.Single().Models));
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_LastModel_IsTheLatestStartNotTheLastLine()
+        {
+            // Arrange — the llama.cpp call starts last but is written first.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl", string.Join("\n",
+                CallLine(runId, "ide-ant", 2, "0.000000", startSecond: 30, modelId: "a-model", provider: "llamacpp", host: "gpu-box:8080"),
+                CallLine(runId, "ide-ant", 1, "0.000000", startSecond: 10, modelId: "qwen3", provider: "ollama", host: "localhost:11434"))
+                + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            var ant = result.Value.Agents.Single();
+            Assert.AreEqual("a-model", ant.LastModelId);
+            Assert.AreEqual("llamacpp", ant.LastProvider);
+            Assert.AreEqual("gpu-box:8080", ant.LastHost);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_LastModel_OnAStartedAtTie_IsTheLaterLine()
+        {
+            // Arrange — both calls start at the same instant; the later line wins.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl", string.Join("\n",
+                CallLine(runId, "ide-ant", 1, "0.000000", startSecond: 20, modelId: "qwen3", provider: "ollama", host: "localhost:11434"),
+                CallLine(runId, "ide-ant", 1, "0.000000", startSecond: 20, modelId: "a-model", provider: "llamacpp", host: "gpu-box:8080"))
+                + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            var ant = result.Value.Agents.Single();
+            Assert.AreEqual("a-model", ant.LastModelId);
+            Assert.AreEqual("llamacpp", ant.LastProvider);
+            Assert.AreEqual("gpu-box:8080", ant.LastHost);
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_TotalsModels_SpanEveryActorWithExactDecimals()
+        {
+            // Arrange — two actors share the anthropic model; the critic adds a CLI call.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteRunFileAsync(runId, "model-calls.jsonl", string.Join("\n",
+                CallLine(runId, "ide-ant", 1, "0.1", modelId: "claude-sonnet-4-6", provider: "anthropic", host: "api.anthropic.com"),
+                CallLine(runId, "gate1", 2, "0.2", modelId: "claude-sonnet-4-6", provider: "anthropic", host: "api.anthropic.com"),
+                CallLine(runId, "critic", 3, "0.0000005", modelId: "claude-opus-4", provider: "claude-cli"))
+                + "\n").ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            CollectionAssert.AreEqual(
+                new[] { "claude-sonnet-4-6|anthropic|api.anthropic.com|2|0.300000", "claude-opus-4|claude-cli||1|0.0000005" },
+                Describe(result.Value.Totals.Models));
+        }
+
+        [TestMethod]
+        public async Task GetAgentsAsync_NoCallsYet_TotalsHaveNoModels()
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAgentsAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(0, result.Value.Totals.Models.Count);
+        }
+
         [TestMethod]
         public async Task GetAgentsAsync_CostSum_IsExactDecimalNotFloatingPoint()
         {
@@ -668,7 +823,12 @@ namespace AQueen.Tests.Business.Run
                 [new DiffEntry("src/Big.cs", DiffStatus.Modified, "BEFORE", "AFTER", new string('a', 250_000), new string(fill, 250_000))],
                 Truncated: false);
 
-        private static string CallLine(string runId, string actorId, int stepNumber, string costAmount, string currency = "USD", int? startSecond = null)
+        private static string[] Describe(IEnumerable<RunAgentModelMessage> models)
+            => models.Select(m => $"{m.ModelId}|{m.Provider}|{m.Host}|{m.Calls}|{m.Cost.Amount}").ToArray();
+
+        private static string CallLine(
+            string runId, string actorId, int stepNumber, string costAmount, string currency = "USD", int? startSecond = null,
+            string modelId = "sonnet", string provider = null, string host = null)
         {
             var startedAt = new DateTimeOffset(2026, 10, 19, 4, 45, startSecond ?? stepNumber, TimeSpan.Zero);
             var row = new AQueen.Types.Gateway.ModelCallAuditRow(
@@ -678,7 +838,7 @@ namespace AQueen.Tests.Business.Run
                 TaskId: Ulid.New(),
                 StepNumber: stepNumber,
                 CallerActorId: actorId,
-                ModelId: "sonnet",
+                ModelId: modelId,
                 Attempt: 1,
                 StartedAt: startedAt,
                 FinishedAt: startedAt.AddMilliseconds(500),
@@ -692,7 +852,9 @@ namespace AQueen.Tests.Business.Run
                 Outcome: "success",
                 ErrorClass: null,
                 RequestHash: "REQ",
-                ResponseHash: "RESP");
+                ResponseHash: "RESP",
+                Provider: provider,
+                Host: host);
             return JsonSerializer.Serialize(row, AQueen.Types.Serialization.AQueenJson.Options);
         }
     }

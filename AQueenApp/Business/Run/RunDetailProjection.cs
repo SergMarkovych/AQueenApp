@@ -84,6 +84,8 @@ namespace AQueen.App.Business.Run
         // One entry per CallerActorId, ordered by the actor's first call (ties by
         // id, so the order is deterministic), plus run-wide totals. Costs are summed
         // as decimal from Money's decimal-string amounts — never through double.
+        // AB#822: each entry and the totals also break the calls down per model /
+        // provider / host; rows written before AB#822 group under a null provider/host.
         public static RunAgentsMessage ToAgentsMessage(IReadOnlyList<ModelCallAuditRow> calls)
         {
             var byActor = new Dictionary<string, AgentAccumulator>(StringComparer.Ordinal);
@@ -119,6 +121,10 @@ namespace AQueen.App.Business.Run
                         FirstCallAt = kv.Value.FirstCallAt,
                         LastCallAt = kv.Value.LastCallAt,
                         LastStepNumber = kv.Value.LastStepNumber,
+                        Models = kv.Value.Models(),
+                        LastModelId = kv.Value.LastCall?.ModelId,
+                        LastProvider = kv.Value.LastCall?.Provider,
+                        LastHost = kv.Value.LastCall?.Host,
                     })
                     .ToList(),
                 Totals = new RunAgentTotalsMessage
@@ -130,6 +136,7 @@ namespace AQueen.App.Business.Run
                     CacheCreationTokens = totals.CacheCreationTokens,
                     Cost = totals.Cost,
                     TotalDurationMs = totals.TotalDurationMs,
+                    Models = totals.Models(),
                 },
             };
         }
@@ -155,8 +162,15 @@ namespace AQueen.App.Business.Run
             return decimal.Parse(call.Cost.Amount, NumberStyles.Number, CultureInfo.InvariantCulture);
         }
 
+        // Six decimals like every gateway's amounts ("0.000000"), but never rounded:
+        // a sum carrying more precision keeps it.
+        private static Money ToUsd(decimal amount)
+            => new(Usd, amount.ToString("0.000000############################", CultureInfo.InvariantCulture));
+
         private sealed class AgentAccumulator
         {
+            private readonly Dictionary<ModelKey, ModelAccumulator> _models = [];
+
             private decimal _costUsd;
 
             public int Calls { get; private set; }
@@ -177,9 +191,25 @@ namespace AQueen.App.Business.Run
 
             public int LastStepNumber { get; private set; }
 
-            // Six decimals like every gateway's amounts ("0.000000"), but never rounded:
-            // a sum carrying more precision keeps it.
-            public Money Cost => new(Usd, _costUsd.ToString("0.000000############################", CultureInfo.InvariantCulture));
+            // The call with the latest start; on a tie the later row in the file wins.
+            public ModelCallAuditRow LastCall { get; private set; }
+
+            public Money Cost => ToUsd(_costUsd);
+
+            public List<RunAgentModelMessage> Models() => _models
+                .OrderByDescending(kv => kv.Value.Calls)
+                .ThenBy(kv => kv.Key.ModelId, StringComparer.Ordinal)
+                .ThenBy(kv => kv.Key.Provider, StringComparer.Ordinal)
+                .ThenBy(kv => kv.Key.Host, StringComparer.Ordinal)
+                .Select(kv => new RunAgentModelMessage
+                {
+                    ModelId = kv.Key.ModelId,
+                    Provider = kv.Key.Provider,
+                    Host = kv.Key.Host,
+                    Calls = kv.Value.Calls,
+                    Cost = ToUsd(kv.Value.CostUsd),
+                })
+                .ToList();
 
             public void Add(ModelCallAuditRow call, decimal costUsd)
             {
@@ -201,7 +231,31 @@ namespace AQueen.App.Business.Run
                 }
 
                 LastStepNumber = Math.Max(LastStepNumber, call.StepNumber);
+
+                if (LastCall is null || call.StartedAt >= LastCall.StartedAt)
+                {
+                    LastCall = call;
+                }
+
+                var key = new ModelKey(call.ModelId, call.Provider, call.Host);
+                if (!_models.TryGetValue(key, out var model))
+                {
+                    model = new ModelAccumulator();
+                    _models.Add(key, model);
+                }
+
+                model.Calls++;
+                model.CostUsd += costUsd;
             }
+        }
+
+        private readonly record struct ModelKey(string ModelId, string Provider, string Host);
+
+        private sealed class ModelAccumulator
+        {
+            public int Calls { get; set; }
+
+            public decimal CostUsd { get; set; }
         }
     }
 }

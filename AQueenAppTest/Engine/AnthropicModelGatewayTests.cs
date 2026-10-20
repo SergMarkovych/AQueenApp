@@ -50,6 +50,26 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(auditor.Rows[0].ErrorClass);
         }
 
+        // AB#822: every attempt row names the provider and the SDK's endpoint host.
+        [TestMethod]
+        public async Task AuditRows_RecordAnthropicProviderAndApiHost_OnRetryAndSuccess()
+        {
+            // Arrange
+            var fake = new FakeAnthropicClient()
+                .EnqueueThrow(new HttpRequestException("503", inner: null, statusCode: HttpStatusCode.ServiceUnavailable))
+                .EnqueueSuccess();
+            var auditor = new CollectingAuditor();
+            var sut = Build(fake, auditor);
+
+            // Act
+            await sut.CallAsync(ModelRequestFactory.Minimal(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(2, auditor.Rows.Count);
+            Assert.IsTrue(auditor.Rows.All(r => r.Provider == "anthropic"));
+            Assert.IsTrue(auditor.Rows.All(r => r.Host == "api.anthropic.com"));
+        }
+
         [TestMethod]
         public async Task TransientErrorThenSuccess_RetriesAndAuditsBoth()
         {

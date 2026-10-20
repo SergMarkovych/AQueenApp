@@ -92,7 +92,7 @@ public static partial class ServicesExtensions
         }
         else
         {
-            var provider = configuration["ModelGateway:Provider"] ?? "anthropic";
+            var provider = configuration["ModelGateway:Provider"]?.Trim() ?? "anthropic";
             if (string.Equals(provider, "ollama", StringComparison.OrdinalIgnoreCase))
             {
                 var baseUrl = configuration["OllamaSettings:BaseUrl"] ?? "http://localhost:11434";

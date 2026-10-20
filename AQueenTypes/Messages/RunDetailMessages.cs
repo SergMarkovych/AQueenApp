@@ -133,6 +133,38 @@ namespace AQueen.Messages
         // Highest ledger step the actor made a call on (0 for post-loop roles
         // such as the critic).
         public int LastStepNumber { get; set; }
+
+        // AB#822: the models the actor called, by provider and host, most-called first.
+        public IReadOnlyList<RunAgentModelMessage> Models { get; set; }
+
+        // Model / provider / host of the actor's most recent call (latest start).
+        // Provider and Host are null for a call recorded before AB#822, and Host is
+        // null for the claude-cli provider.
+        public string LastModelId { get; set; }
+
+        public string LastProvider { get; set; }
+
+        public string LastHost { get; set; }
+    }
+
+    // One model as served by one provider at one host, with the calls and cost it
+    // accounts for. Ordered by calls descending, then model id.
+    public class RunAgentModelMessage
+    {
+        public string ModelId { get; set; }
+
+        // The ModelGateway:Provider identifier (anthropic | claude-cli | ollama |
+        // llamacpp) of the gateway that served the calls. Null for calls recorded
+        // before AB#822.
+        public string Provider { get; set; }
+
+        // The serving endpoint's host[:port] (e.g. localhost:11434). Null for the
+        // claude-cli provider and for calls recorded before AB#822.
+        public string Host { get; set; }
+
+        public int Calls { get; set; }
+
+        public Money Cost { get; set; }
     }
 
     public class RunAgentTotalsMessage
@@ -150,6 +182,10 @@ namespace AQueen.Messages
         public Money Cost { get; set; }
 
         public long TotalDurationMs { get; set; }
+
+        // AB#822: the run's models across every actor, same shape and order as an
+        // agent's Models.
+        public IReadOnlyList<RunAgentModelMessage> Models { get; set; }
     }
 
     // GET /api/runs/{runId}/diff body: the run's file changes (diff.json).

@@ -203,5 +203,7 @@ public sealed class AnthropicModelGateway : IModelGateway
             Outcome:             outcome,
             ErrorClass:          errorClass,
             RequestHash:         requestHash,
-            ResponseHash:        responseHash);
+            ResponseHash:        responseHash,
+            Provider:            ModelProviders.Anthropic,
+            Host:                ModelProviders.AnthropicHost);
 }
