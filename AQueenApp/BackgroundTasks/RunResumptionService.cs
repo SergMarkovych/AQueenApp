@@ -29,15 +29,26 @@ namespace AQueen.App.BackgroundTasks
     // the ledger is why): nothing will ever drive it again, so it must not read as
     // Running. Resume is decided first, so the two never disagree.
     // Pending rows are left alone: this pass neither re-enqueues nor closes them.
+    //
+    // ADR-0021 D1: before the scan, the channel / topic / owner-bound caches are rebuilt
+    // from the bindings of every live run still owed its completion notice. After the
+    // close pass, a bound run that ended within MissedNoticeLookback without its notice
+    // (the host died first), or an interrupted run this pass did not resume, gets it now.
     public sealed class RunResumptionService(
         IRunIndex runIndex,
         RunStore runStore,
         RunQueue queue,
         IRunChannelMap channelMap,
+        IRunTopicMap topicMap,
+        IRunBindingStore bindingStore,
+        IRunCompletionNotifier completionNotifier,
         IServiceScopeFactory scopeFactory,
         IOptions<InboxConsumerOptions> inboxOptions,
+        TimeProvider clock,
         ILogger<RunResumptionService> logger) : IHostedService
     {
+        internal static readonly TimeSpan MissedNoticeLookback = TimeSpan.FromHours(24);
+
         private readonly InboxConsumerOptions _inboxOptions = inboxOptions.Value;
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
@@ -63,17 +74,19 @@ namespace AQueen.App.BackgroundTasks
 
         private async Task ResumeInterruptedRunsAsync(CancellationToken ct)
         {
-            var resumed = 0;
+            var records = runIndex.GetAll();
+            var awaitingNotice = RehydrateBindings(records);
+            var resumed = new HashSet<string>(StringComparer.Ordinal);
             var notResumed = new List<(RunRecord Record, string Reason)>();
-            foreach (var record in runIndex.GetAll())
+            foreach (var record in records)
             {
                 ct.ThrowIfCancellationRequested();
 
                 try
                 {
-                    if (await TryResumeAsync(record, notResumed, ct).ConfigureAwait(false))
+                    if (await TryResumeAsync(record, awaitingNotice.ContainsKey(record.RunId), notResumed, ct).ConfigureAwait(false))
                     {
-                        resumed++;
+                        resumed.Add(record.RunId);
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -88,15 +101,91 @@ namespace AQueen.App.BackgroundTasks
                 }
             }
 
-            if (resumed > 0)
+            if (resumed.Count > 0)
             {
-                logger.LogInformation("Startup resumption re-enqueued {Count} interrupted run(s).", resumed);
+                logger.LogInformation("Startup resumption re-enqueued {Count} interrupted run(s).", resumed.Count);
             }
 
             await CloseNotResumedRunsAsync(notResumed, ct).ConfigureAwait(false);
+            await SendMissedCompletionNoticesAsync(awaitingNotice.Values, resumed, ct).ConfigureAwait(false);
         }
 
-        private async Task<bool> TryResumeAsync(RunRecord record, List<(RunRecord Record, string Reason)> notResumed, CancellationToken ct)
+        // The bindings still owed a completion notice, by run id. Those of live runs are
+        // restored into the caches so their controls, answers and notices route again.
+        private Dictionary<string, RunBinding> RehydrateBindings(IReadOnlyList<RunRecord> records)
+        {
+            var byRun = records.ToDictionary(r => r.RunId, StringComparer.Ordinal);
+            var awaiting = new Dictionary<string, RunBinding>(StringComparer.Ordinal);
+            var restored = 0;
+            foreach (var binding in bindingStore.GetAwaitingCompletionNotice())
+            {
+                if (!byRun.TryGetValue(binding.RunId, out var record))
+                {
+                    continue;
+                }
+
+                awaiting[binding.RunId] = binding;
+                if (RunInterruption.IsLive(record.Status, record.Error))
+                {
+                    Restore(binding, record.Goal);
+                    restored++;
+                }
+            }
+
+            if (restored > 0)
+            {
+                logger.LogInformation("Restored the channel binding of {Count} live run(s).", restored);
+            }
+
+            return awaiting;
+        }
+
+        private void Restore(RunBinding binding, string goal)
+        {
+            channelMap.Set(binding.RunId, binding.ChannelId);
+            if (binding.ThreadId is int threadId)
+            {
+                topicMap.Set(binding.RunId, binding.ChannelId, threadId);
+            }
+
+            completionNotifier.Register(binding.RunId, goal);
+        }
+
+        // Read after the close pass, so a run it just closed is announced with its final
+        // status. A notice that times out is logged and the rest still go out.
+        private async Task SendMissedCompletionNoticesAsync(IEnumerable<RunBinding> awaiting, HashSet<string> resumed, CancellationToken ct)
+        {
+            var since = clock.GetUtcNow() - MissedNoticeLookback;
+            foreach (var binding in awaiting)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (resumed.Contains(binding.RunId)
+                    || runIndex.Get(binding.RunId) is not { CompletedAt: { } completedAt } record
+                    || completedAt < since)
+                {
+                    continue;
+                }
+
+                var (status, verdict) = RunInterruption.IsLive(record.Status, record.Error)
+                    ? (RunInterruption.NotResumableReason, null)
+                    : RunCompletionReport.For(record);
+                Restore(binding, record.Goal);
+                using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                bounded.CancelAfter(RunChannelBinder.CommsCallTimeout);
+                try
+                {
+                    await completionNotifier.NotifyCompletedAsync(binding.RunId, status, verdict, bounded.Token).ConfigureAwait(false);
+                    logger.LogInformation("Sent the missed completion notice of run {RunId} ({Status}).", binding.RunId, status);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogWarning("The missed completion notice of run {RunId} timed out.", binding.RunId);
+                }
+            }
+        }
+
+        private async Task<bool> TryResumeAsync(
+            RunRecord record, bool bound, List<(RunRecord Record, string Reason)> notResumed, CancellationToken ct)
         {
             if (!IsResumable(record))
             {
@@ -123,7 +212,11 @@ namespace AQueen.App.BackgroundTasks
             // Re-bind the run to its project channel by reverse-mapping the PERSISTED
             // WorkingDir (the inverse of ResolveWorkingDir). No/ambiguous match =>
             // skip (Set ignores null), keeping the current single-channel fallback.
-            RebindChannel(record);
+            // ADR-0021: a bound run's channel was already restored from its binding.
+            if (!bound)
+            {
+                RebindChannel(record);
+            }
 
             await queue.EnqueueAsync(record.RunId, ct).ConfigureAwait(false);
             logger.LogInformation(

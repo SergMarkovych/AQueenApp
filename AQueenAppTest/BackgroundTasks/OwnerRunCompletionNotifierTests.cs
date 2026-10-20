@@ -152,6 +152,7 @@ namespace AQueen.Tests.BackgroundTasks
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 topicMap ?? new RunTopicMap(),
                 channelMap ?? new RunChannelMap(),
+                new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System),
                 Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
                 NullLogger<OwnerRunCompletionNotifier>.Instance);
         }

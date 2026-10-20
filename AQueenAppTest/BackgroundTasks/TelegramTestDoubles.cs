@@ -28,6 +28,11 @@ namespace AQueen.Tests.BackgroundTasks
 
         public List<(string RunId, string Name, string ChannelId)> CreatedTopics { get; } = [];
 
+        public List<(int ThreadId, string ChannelId)> ClosedTopics { get; } = [];
+
+        // When set, every created topic gets this thread id (0 = a non-forum chat).
+        public int? FixedThreadId { get; set; }
+
         public CancellationToken DrainToken => _drain.Token;
 
         public Task<InboxPollResult> PollInboxAsync(string after, CancellationToken ct)
@@ -59,14 +64,17 @@ namespace AQueen.Tests.BackgroundTasks
         public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
         {
             CreatedTopics.Add((runId, name, channelId));
-            return Task.FromResult(Comms.Messages.Result<int>.Ok(++_nextThreadId));
+            return Task.FromResult(Comms.Messages.Result<int>.Ok(FixedThreadId ?? ++_nextThreadId));
         }
 
         public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
             => CloseTopicAsync(messageThreadId, null, ct);
 
         public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, string channelId, CancellationToken ct)
-            => Task.FromResult(Comms.Messages.Result.Ok());
+        {
+            ClosedTopics.Add((messageThreadId, channelId));
+            return Task.FromResult(Comms.Messages.Result.Ok());
+        }
 
         public static InboxPollResult Poll(string nextCursor, params InboundMessage[] messages)
             => new() { Messages = messages, NextCursor = nextCursor };

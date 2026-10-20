@@ -20,6 +20,7 @@ namespace AQueen.App.BackgroundTasks
         IRunChannelMap channelMap,
         IRunCompletionNotifier completionNotifier,
         IRunIndex runIndex,
+        IRunBindingStore bindingStore,
         IOptions<InboxConsumerOptions> options,
         ILogger<RunChannelBinder> logger) : IRunChannelBinder
     {
@@ -40,6 +41,10 @@ namespace AQueen.App.BackgroundTasks
             // blank channel is recorded as the configured default so "bound" and
             // "channel" are one fact for /control filtering and progress pings.
             var boundChannelId = RunChannel.Resolve(channelId, _options.ChannelId);
+
+            // ADR-0021 D1: the binding row is the source of truth; the maps are caches
+            // rebuilt from it at startup.
+            bindingStore.Bind(aqueenRunId, boundChannelId);
             channelMap.Set(aqueenRunId, boundChannelId);
 
             // AB#455: register for completion reporting BEFORE any awaited Comms call. The
@@ -73,13 +78,7 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
-            // Same status/verdict shape the executor reports for each terminal state.
-            var (status, verdict) = record.Status switch
-            {
-                RunStatus.Stopped => (record.Error ?? RunInterruption.StoppedReason, (string)null),
-                RunStatus.Failed => (nameof(RunStatus.Failed), record.Error),
-                _ => (record.Status.ToString(), record.Outcome?.CriticNotes),
-            };
+            var (status, verdict) = RunCompletionReport.For(record);
 
             try
             {
@@ -94,6 +93,10 @@ namespace AQueen.App.BackgroundTasks
                     {
                         logger.LogWarning("Could not close late topic {ThreadId} for finished run {RunId} ({Code} {Message}).",
                             lateThreadId, aqueenRunId, result.Error?.Code, result.Error?.Message);
+                    }
+                    else
+                    {
+                        bindingStore.MarkTopicClosed(aqueenRunId);
                     }
                 }
             }
@@ -126,9 +129,15 @@ namespace AQueen.App.BackgroundTasks
                 var result = await comms.CreateTopicAsync(aqueenRunId, TopicName(aqueenRunId, goal), channelId, bounded.Token)
                     .ConfigureAwait(false);
 
-                if (result.IsSuccess)
+                if (result.IsSuccess && result.Value == 0)
+                {
+                    // A chat that is not a forum has no topics; Comms reports thread 0.
+                    logger.LogInformation("Channel '{ChannelId}' is not a forum; run {RunId} has no topic.", boundChannelId, aqueenRunId);
+                }
+                else if (result.IsSuccess)
                 {
                     topicMap.Set(aqueenRunId, boundChannelId, result.Value);
+                    bindingStore.SetTopic(aqueenRunId, result.Value);
                     logger.LogInformation("Created Telegram topic {ThreadId} for run {RunId}.", result.Value, aqueenRunId);
                 }
                 else
