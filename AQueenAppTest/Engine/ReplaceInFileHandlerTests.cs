@@ -271,5 +271,19 @@ namespace AQueen.Tests.Engine
                 System.Text.Encoding.UTF8.GetByteCount(replayed.Content),
                 res.Output.GetProperty("bytesWritten").GetInt32());
         }
+
+        [TestMethod]
+        public async Task ReportsSha256OfWrittenBytes()
+        {
+            var file = Path.Combine(_root, "src", "hash.cs");
+            await File.WriteAllTextAsync(file, "a = 1;\r\nxyz\r\n");
+
+            var res = await Replace("src/hash.cs", "a = 1;", "a = 2;");
+
+            Assert.IsTrue(res.Ok, res.Error);
+            Assert.AreEqual(
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(file))),
+                res.Output.GetProperty("sha256").GetString());
+        }
     }
 }

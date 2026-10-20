@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AQueen.App.Engine.Ants.Ide;
@@ -28,7 +27,7 @@ namespace AQueen.App.Engine.Persistence;
 // over a fabricated one.
 public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
 {
-    private static readonly StringComparer PathKeyComparer =
+    internal static readonly StringComparer PathKeyComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     public DiffSnapshot Compute(Ulid runId, IReadOnlyList<ExecutionLedgerEntry> ledger)
@@ -131,7 +130,7 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
 
     // Only lexical aliases are folded; ".." never reaches here because the
     // dispatcher rejects traversal before a handler runs.
-    private static string NormalizePathKey(string path)
+    internal static string NormalizePathKey(string path)
     {
         var segments = path.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
         var kept = new List<string>(segments.Length);
@@ -176,8 +175,8 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
 
     // Reconstructs what EditFileHandler wrote: newContent re-shaped to the
     // on-disk formatting. The CAS only guarantees oldContent canonically equals
-    // disk, so a known base is preferred as the formatting source; bytesWritten
-    // confirms the result.
+    // disk, so a known base is preferred as the formatting source; the handler's
+    // sha256 confirms the result.
     private static string? WrittenEditContent(
         Dictionary<string, string> knownContent,
         string key,
@@ -193,7 +192,7 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
         }
 
         var written = FileEditing.ReapplyFormatting(formatSource, newContent);
-        return MatchesBytesWritten(output, written) ? written : null;
+        return MatchesWritten(output, written) ? written : null;
     }
 
     private static string? ReplayReplace(string before, JsonElement input, JsonElement output)
@@ -205,11 +204,22 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
         var replace = FileEditing.ReplaceExactlyOnce(before, oldString, newString);
         if (replace.MatchCount != 1 || replace.Content is null) { return null; }
         if (string.Equals(replace.Content, before, StringComparison.Ordinal)) { return null; }
-        return MatchesBytesWritten(output, replace.Content) ? replace.Content : null;
+        return MatchesWritten(output, replace.Content) ? replace.Content : null;
     }
 
-    private static bool MatchesBytesWritten(JsonElement output, string content)
-        => TryGetInt32(output, "bytesWritten") == Encoding.UTF8.GetByteCount(content);
+    // A same-length change made outside the ledger between the base and the write
+    // passes a byte-count check, so a reported hash is authoritative. Outputs
+    // recorded before handlers reported sha256 (replayed from the journal on resume)
+    // fall back to the byte count.
+    private static bool MatchesWritten(JsonElement output, string content)
+    {
+        if (output.ValueKind == JsonValueKind.Object && output.TryGetProperty("sha256", out _))
+        {
+            return TryGetString(output, "sha256") is { } sha256
+                && string.Equals(sha256, FileEditing.ContentSha256(Encoding.UTF8.GetBytes(content)), StringComparison.Ordinal);
+        }
+        return TryGetInt32(output, "bytesWritten") == Encoding.UTF8.GetByteCount(content);
+    }
 
     private static DiffStatus ClassifyStatus(string before, string after)
     {
@@ -220,12 +230,10 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
         return DiffStatus.Modified;
     }
 
-    private static string HashContent(string content)
+    internal static string HashContent(string content)
     {
         if (string.IsNullOrEmpty(content)) { return string.Empty; }
-        var bytes = Encoding.UTF8.GetBytes(content);
-        var hash = SHA256.HashData(bytes);
-        return Convert.ToHexString(hash);
+        return FileEditing.ContentSha256(Encoding.UTF8.GetBytes(content));
     }
 
     private static string? TryGetString(JsonElement input, string name)
