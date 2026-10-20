@@ -60,5 +60,15 @@ namespace AQueen.Messages
         // since RunStatus is persisted. Null (and omitted from the wire) otherwise.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string PendingQuestion { get; set; }
+
+        // AB#821: the project the run belongs to — the one it was started for, or
+        // else the project whose working directory it ran in. Null when neither.
+        public string ProjectId { get; set; }
+
+        public string ProjectName { get; set; }
+
+        // AB#821: the pipeline stage a Pending / Running run is in (from its
+        // progress.json). Null for terminal runs and before the first stage.
+        public RunPhase? CurrentPhase { get; set; }
     }
 }

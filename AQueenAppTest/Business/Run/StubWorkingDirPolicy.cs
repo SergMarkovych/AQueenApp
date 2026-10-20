@@ -21,5 +21,8 @@ namespace AQueen.Tests.Business.Run
         public WorkingDirVerdict Evaluate(string workingDir) => verdict;
 
         public bool IsAllowed(string workingDir) => verdict == WorkingDirVerdict.Allowed;
+
+        // Path identity is not part of the stubbed verdict: the real resolution.
+        public string ResolveRealPath(string workingDir) => Unconfigured.ResolveRealPath(workingDir);
     }
 }

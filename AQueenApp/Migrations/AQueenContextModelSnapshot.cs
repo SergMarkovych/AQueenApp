@@ -17,6 +17,47 @@ namespace AQueen.App.Migrations
 #pragma warning disable 612, 618
             modelBuilder.HasAnnotation("ProductVersion", "10.0.3");
 
+            modelBuilder.Entity("AQueen.App.Data.Projects.ProjectEntity", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(26)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("Archived")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ChannelId")
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DefaultRunMode")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("NormalizedWorkingDir")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("WorkingDir")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("Project", (string)null);
+                });
+
             modelBuilder.Entity("AQueen.App.Data.Runs.RunEntity", b =>
                 {
                     b.Property<string>("RunId")
@@ -50,6 +91,10 @@ namespace AQueen.App.Migrations
                     b.Property<string>("OutcomeJson")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ProjectId")
+                        .HasMaxLength(26)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(20)
@@ -62,6 +107,8 @@ namespace AQueen.App.Migrations
                     b.HasKey("RunId");
 
                     b.HasIndex("CreatedAt");
+
+                    b.HasIndex("ProjectId");
 
                     b.HasIndex("Status");
 

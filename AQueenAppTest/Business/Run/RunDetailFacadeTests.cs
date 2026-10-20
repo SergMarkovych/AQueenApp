@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
+using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
@@ -39,7 +40,7 @@ namespace AQueen.Tests.Business.Run
             _runStore = new RunStore(_runsRoot);
             _facade = new RunFacade(
                 _index, new RunQueue(), _runStore, new RunCancellationRegistry(_index), new StubRunInputAwaiter(),
-                StubWorkingDirPolicy.Unconfigured, NullLogger<RunFacade>.Instance);
+                StubWorkingDirPolicy.Unconfigured, new InMemoryProjectStore(TimeProvider.System), NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]

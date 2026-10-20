@@ -1,6 +1,7 @@
 using System.Linq;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
+using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
@@ -30,7 +31,7 @@ namespace AQueen.Tests.Business.Run
             _index = new InMemoryRunIndex(TimeProvider.System);
             _facade = new RunFacade(
                 _index, _queue, new RunStore(_runsRoot), new RunCancellationRegistry(_index), new StubRunInputAwaiter(), StubWorkingDirPolicy.Unconfigured,
-                NullLogger<RunFacade>.Instance);
+                new InMemoryProjectStore(TimeProvider.System), NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]

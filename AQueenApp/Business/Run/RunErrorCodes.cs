@@ -8,12 +8,17 @@ namespace AQueen.App.Business.Run
 
         public const string Conflict = "ERRRUN409";
 
+        public const string WorkingDirNotFound = "ERRRUN002";
+
         public const string AnswerRequired = "ERRRUN003";
 
         // AB#809: workingDir exists but is outside RunWorkspace:AllowedWorkingRoots.
         public const string WorkingDirNotAllowed = "ERRRUN004";
 
         public const string UnknownRunMode = "ERRRUN005";
+
+        // AB#821: GET /api/runs?status= names a filter other than "active".
+        public const string UnknownStatusFilter = "ERRRUN006";
 
         // AB#813: the run exists but the requested artifact is not written yet
         // (or never is for its mode) — surfaces as 204 No Content.

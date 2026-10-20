@@ -14,6 +14,10 @@ namespace AQueen.Helper
 
         Task<IReadOnlyList<RunMessage>> GetRunsAsync(CancellationToken ct = default);
 
+        // AB#821: GET /api/runs?projectId=&status=active. A null projectId does not
+        // filter by project; activeOnly keeps Pending / Running runs.
+        Task<IReadOnlyList<RunMessage>> GetRunsAsync(string projectId, bool activeOnly, CancellationToken ct = default);
+
         Task<IReadOnlyList<ExecutionLedgerEntry>> GetLedgerAsync(string runId, CancellationToken ct = default);
 
         // AB#813 run detail. The single-document reads return null on 204 (artifact

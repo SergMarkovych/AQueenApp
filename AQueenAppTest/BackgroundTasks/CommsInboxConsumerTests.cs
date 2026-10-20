@@ -847,8 +847,10 @@ namespace AQueen.Tests.BackgroundTasks
                     Status = _statuses.GetValueOrDefault(runId, RunStatus.Running),
                 }));
 
-            public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync()
+            public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false)
                 => Task.FromResult(Result<IReadOnlyList<RunMessage>>.Ok([]));
+
+            public Task<string> GetChannelIdAsync(string runId) => Task.FromResult<string>(null);
 
             public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
                 => Task.FromResult(Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>.Ok([]));

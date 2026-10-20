@@ -21,7 +21,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null)
         {
             var record = new RunRecord
             {
@@ -33,6 +33,7 @@ namespace AQueen.App.Data.Runs
                 Status = RunStatus.Pending,
                 Domain = domain,
                 Mode = mode,
+                ProjectId = projectId,
             };
             _runs[record.RunId] = record;
             return record;
@@ -42,6 +43,16 @@ namespace AQueen.App.Data.Runs
             => _runs.TryGetValue(runId, out var record) ? record : null;
 
         public IReadOnlyList<RunRecord> GetAll() => _runs.Values.OrderByDescending(r => r.CreatedAt).ToList();
+
+        // AB#821: InMemoryProjectStore's half of archive pinning — sets the project only
+        // on a run that has none, as EfProjectStore.Archive does.
+        internal void PinProject(string runId, string projectId)
+        {
+            if (_runs.TryGetValue(runId, out var record) && record.ProjectId is null)
+            {
+                record.ProjectId = projectId;
+            }
+        }
 
         public void MarkRunning(string runId)
         {

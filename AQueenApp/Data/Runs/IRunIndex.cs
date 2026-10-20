@@ -51,6 +51,10 @@ namespace AQueen.App.Data.Runs
         // not started via the inbox, and for pre-existing rows (column added later)
         // — resume falls back to reverse-mapping WorkingDir in those cases.
         public string ChannelId { get; init; }
+
+        // AB#821: the project the run was started for; null when started without one.
+        // Settable because archiving a project pins its folder-attributed runs to it.
+        public string ProjectId { get; set; }
     }
 
     // The run index: a queryable record of every run and its status. Phase D
@@ -59,7 +63,7 @@ namespace AQueen.App.Data.Runs
     public interface IRunIndex
     {
         // Creates a new run record (status Pending) with a freshly generated id.
-        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed);
+        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null);
 
         // Returns the record, or null if no run has that id.
         RunRecord Get(string runId);

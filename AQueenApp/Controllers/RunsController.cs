@@ -12,6 +12,8 @@ namespace AQueen.App.Controllers
     [Route("api/[controller]")]
     public class RunsController(IRunFacade runFacade, IRunChannelBinder channelBinder) : ControllerBase
     {
+        private const string ActiveStatusFilter = "active";
+
         // POST /api/runs — register a run and return 202 + the run id.
         // Execution happens off-thread; poll GET /api/runs/{runId} for status.
         [HttpPost]
@@ -25,10 +27,13 @@ namespace AQueen.App.Controllers
 
             // AB#806: a run started with a ChannelId reports to that Telegram channel
             // (topic, progress, completion) exactly like a /goal run. Not tied to the
-            // request: a client disconnect must not leave the run half-bound.
-            if (!string.IsNullOrWhiteSpace(request.ChannelId))
+            // request: a client disconnect must not leave the run half-bound. AB#821: the
+            // channel is the one the run was registered with, which a run started for a
+            // project may have taken from the project.
+            var channelId = await runFacade.GetChannelIdAsync(result.Value.RunId).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(channelId))
             {
-                await channelBinder.BindAsync(result.Value.RunId, request.Goal, request.ChannelId, CancellationToken.None)
+                await channelBinder.BindAsync(result.Value.RunId, request.Goal, channelId, CancellationToken.None)
                     .ConfigureAwait(false);
             }
 
@@ -38,11 +43,24 @@ namespace AQueen.App.Controllers
                 result.Value);
         }
 
-        // GET /api/runs — all registered runs, most-recent-first.
+        // GET /api/runs — registered runs, most-recent-first. AB#821: ?projectId= keeps
+        // the project's runs (empty for an unknown id); ?status=active keeps Pending /
+        // Running runs. Any other status is 400.
         [HttpGet]
-        public async Task<IActionResult> GetRuns()
+        public async Task<IActionResult> GetRuns([FromQuery] string projectId = null, [FromQuery] string status = null)
         {
-            var result = await runFacade.GetRunsAsync().ConfigureAwait(false);
+            var activeOnly = string.Equals(status, ActiveStatusFilter, StringComparison.OrdinalIgnoreCase);
+            if (!activeOnly && !string.IsNullOrEmpty(status))
+            {
+                return BadRequest(new ResultError
+                {
+                    Code = RunErrorCodes.UnknownStatusFilter,
+                    Message = $"status filter must be \"{ActiveStatusFilter}\": {status}",
+                });
+            }
+
+            var projectFilter = string.IsNullOrWhiteSpace(projectId) ? null : projectId;
+            var result = await runFacade.GetRunsAsync(projectFilter, activeOnly).ConfigureAwait(false);
             return result.IsSuccess ? Ok(result.Value) : BadRequest(result.Error);
         }
 

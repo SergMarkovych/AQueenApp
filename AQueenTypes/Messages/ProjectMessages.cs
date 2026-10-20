@@ -1,0 +1,32 @@
+using AQueen.Types.Enums;
+
+namespace AQueen.Messages
+{
+    // AB#821: GET /api/projects[/{projectId}] body. A project names a working
+    // directory (and optionally an owner channel and a default run mode) so runs can
+    // be started "for a project" and the run list can say who is doing what.
+    public class ProjectMessage
+    {
+        // ULID canonical form, 26 chars.
+        public string ProjectId { get; set; }
+
+        public string Name { get; set; }
+
+        public string WorkingDir { get; set; }
+
+        public string ChannelId { get; set; }
+
+        public RunMode DefaultRunMode { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+
+        // Archived projects keep their run history but cannot start new runs.
+        public bool Archived { get; set; }
+
+        // Runs attributed to the project that are Pending or Running.
+        public int ActiveTaskCount { get; set; }
+
+        // CreatedAt of the project's most recent run; null when it has none.
+        public DateTimeOffset? LastTaskAt { get; set; }
+    }
+}
