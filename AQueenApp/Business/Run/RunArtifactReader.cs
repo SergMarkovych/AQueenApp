@@ -94,15 +94,17 @@ namespace AQueen.App.Business.Run
         // On Windows, a reader opening during RunStore's File.Replace swap sees one of two
         // brief windows instead of either document: a sharing violation (the swap holds
         // the destination unshared) or no file at all (the old one is moved away before
-        // the new one lands). A missing file is retried MissingRetryAttempts times, then
-        // means "not written yet". A sharing violation is retried until SharingRetryBudget
-        // has elapsed — a time bound, since back-to-back swaps on a slow host can outlast
-        // any fixed attempt count — and one that outlasts it fails loud: a file held that
-        // long is a real problem, not a swap.
+        // the new one lands). Both are retried against a time bound, not an attempt count,
+        // since back-to-back swaps on a slow host can outlast any fixed number of tries.
+        // A missing file is retried until MissingRetryBudget has elapsed — long enough to
+        // cover a swap on a slow host, short enough that a file genuinely not written yet
+        // still answers quickly — then means "not written yet" (null). A sharing violation
+        // is retried until SharingRetryBudget has elapsed, and one that outlasts it fails
+        // loud: a file held that long is a real problem, not a swap.
         internal static async Task<FileStream> OpenSharedAsync(string path, CancellationToken ct)
         {
             var started = Stopwatch.GetTimestamp();
-            for (var attempt = 1; ; attempt++)
+            while (true)
             {
                 try
                 {
@@ -119,14 +121,14 @@ namespace AQueen.App.Business.Run
                     // No run tree yet (run still Pending).
                     return null;
                 }
-                catch (FileNotFoundException) when (attempt >= MissingRetryAttempts)
+                catch (FileNotFoundException) when (Stopwatch.GetElapsedTime(started) < MissingRetryBudget)
                 {
-                    // Not written yet (or the run stopped before producing it).
-                    return null;
+                    // Possibly mid-swap: look again after the delay below.
                 }
                 catch (FileNotFoundException)
                 {
-                    // Possibly mid-swap: look again after the delay below.
+                    // Not written yet (or the run stopped before producing it).
+                    return null;
                 }
                 catch (IOException ex) when (IsSharingViolation(ex) && Stopwatch.GetElapsedTime(started) < SharingRetryBudget)
                 {
@@ -137,7 +139,7 @@ namespace AQueen.App.Business.Run
             }
         }
 
-        private const int MissingRetryAttempts = 3;
+        private static readonly TimeSpan MissingRetryBudget = TimeSpan.FromMilliseconds(250);
 
         private static readonly TimeSpan SharingRetryBudget = TimeSpan.FromSeconds(1);
 
