@@ -94,9 +94,10 @@ the working dir nor contains it. The `referenceTestsCommand` must start with an 
 `ReferenceTests:AllowedCommands` (default `dotnet test`; executable then verb, exact, no
 path-qualified executable), and every further argument is refused if it has a shell
 character, `..`, `:`, or a rooted / network path. It is run without a shell. Unset
-`HoldoutRoots` refuses every fixture's reference tests. A refused fixture is logged and
-the run gets the standard contract (`dotnet test` must pass, `tests/` untouched), the
-same as a run without a fixture. `appsettings.Development.json` sets
+`HoldoutRoots` refuses every fixture's reference tests. A refused `ambiguous-goal`
+fixture fails the run before it starts (`reference-tests-refused`, with the reason logged
+and recorded as the run's failure): such a fixture ships no failing test, so nothing else
+could verify the run. `appsettings.Development.json` sets
 `HoldoutRoots` to the bench fixtures tree (`D:\git\AQueenApp\tests\Fixtures`, the
 `tools/bench/run-bench.ps1` `-FixturesRoot` default). Roots must be absolute local paths
 and both settings must be lists, or the host fails at startup; a root that does not exist

@@ -85,6 +85,7 @@ namespace AQueen.Tests.Engine
                 ["ANTHROPIC_BASE_URL"] = "https://example.invalid",
                 ["ANTHROPIC_MODEL"] = "m",
                 ["NUGET_AUTH_TOKEN"] = "feed-token",
+                ["NuGetPackageSourceCredentials_myfeed"] = "Username=u;Password=p",
             };
 
             // Capture
@@ -94,6 +95,7 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(env.ContainsKey("ANTHROPIC_BASE_URL"));
             Assert.IsTrue(env.ContainsKey("ANTHROPIC_MODEL"));
             Assert.IsFalse(env.ContainsKey("NUGET_AUTH_TOKEN"));
+            Assert.IsFalse(env.ContainsKey("NuGetPackageSourceCredentials_myfeed"), "the repo-code NuGet exemption must not reach the delegate");
         }
 
         [TestMethod]

@@ -1,5 +1,8 @@
+using AQueen.App.Engine.Repair;
 using AQueen.Types.Configurations;
 using AQueen.Types.Enums;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.DependencyInjection;
 
@@ -52,12 +55,9 @@ public static partial class ServicesExtensions
         // AB#818: what an aqueen-fixture.json may copy and run. Same fail-loud shape
         // rules as RunWorkspace; empty HoldoutRoots refuses fixture reference tests.
         ValidateReferenceTestsShape(configuration);
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<ReferenceTestsOptions>, ReferenceTestsOptionsValidator>());
         services.AddOptions<ReferenceTestsOptions>()
             .Bind(configuration.GetSection(ReferenceTestsOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
-            .Validate(
-                options => ReferenceTestsOptions.Validate(options) is null,
-                $"{ReferenceTestsOptions.SectionName}: every {nameof(ReferenceTestsOptions.HoldoutRoots)} entry must be an absolute local path, " +
-                $"and every {nameof(ReferenceTestsOptions.AllowedCommands)} entry exactly '<executable> <verb>'.")
             .ValidateOnStart();
     }
 

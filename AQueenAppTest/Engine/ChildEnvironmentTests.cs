@@ -30,6 +30,12 @@ namespace AQueen.Tests.Engine
         [DataRow("DOTNET_CommsClient__ApiKey")]
         [DataRow("ASPNETCORE_Comms__ChannelId")]
         [DataRow("DOTNET_AQUEEN_LEDGER_HMAC_KEY")]
+        [DataRow("AZURE_DEVOPS_EXT_PAT")]
+        [DataRow("AZURE_DEVOPS_EXT_GITHUB_PAT")]
+        [DataRow("GH_PAT")]
+        [DataRow("gh_pat")]
+        [DataRow("MY_PASSWD")]
+        [DataRow("AZURE_CREDENTIAL_FILE")]
         public void Scrub_SecretName_Removed(string name)
         {
             // Retrieve
@@ -58,6 +64,11 @@ namespace AQueen.Tests.Engine
         [DataRow("VSS_NUGET_EXTERNAL_FEED_ENDPOINTS")]
         [DataRow("ASPNETCORE_ENVIRONMENT")]
         [DataRow("MSBuildExtensionsPath")]
+        [DataRow("PSModulePath")]
+        [DataRow("MY_PATH")]
+        [DataRow("LD_LIBRARY_PATH")]
+        [DataRow("NuGetPackageSourceCredentials_myfeed")]
+        [DataRow("NUGETPACKAGESOURCECREDENTIALS_MYFEED")]
         public void Scrub_ToolchainName_Kept(string name)
         {
             // Retrieve

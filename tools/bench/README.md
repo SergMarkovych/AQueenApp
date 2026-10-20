@@ -109,7 +109,7 @@ across spaces and tokens leak into other positional parameters.
   root to `D:\git\AQueenApp\tests\Fixtures` (this script's `-FixturesRoot`
   default). With a different `-FixturesRoot`, start the host with
   `ReferenceTests__HoldoutRoots__0=<that path>`, or the fixture is refused and
-  the run is scored on the standard contract instead.
+  the run fails before it starts (`reference-tests-refused`).
 - **Per-fixture goal override (AB#44).** `aqueen-fixture.json` may
   carry an optional `goal` field. When present, the bench POSTs that
   goal instead of the `-Goal` parameter default. Required for

@@ -30,6 +30,7 @@ public sealed class Planner
     private const int DefaultMaxSteps = 30;
     private const int DefaultTokenBudget = 200_000;
     internal const string DefaultModelProfileRef = "claude-sonnet-4-6";
+    internal const string ReferenceTestsRefusedViolation = "reference-tests-refused";
 
     private readonly TimeProvider _clock;
     private readonly Dictionary<string, IDomainPack> _packsByDomainId;
@@ -375,9 +376,13 @@ public sealed class Planner
         }
     }
 
-    // AB#818: an ambiguous-goal marker whose reference tests the policy refuses is
-    // dropped, so the run plans the standard contract (the same outcome as an absent
-    // or malformed marker) and never copies or runs what the marker named.
+    // AB#818: an ambiguous-goal marker whose reference tests the policy refuses fails
+    // the run here, before anything is copied, run or sealed. Its fixture ships no
+    // failing test, so the standard contract would pass without any fix; the AB#530
+    // validate-before-execute path (ContractValidationException -> run Failed with the
+    // violation as its reason) is how a contract that cannot be verified is refused.
+    // Markers of any other type never reach the reference-tests runner, so they keep
+    // shaping the standard contract as before.
     private FixtureMarker? ReadAdmittedFixtureMarker(string workingDir, Ulid runId)
     {
         var marker = TryReadFixtureMarker(workingDir);
@@ -392,10 +397,14 @@ public sealed class Planner
             return marker;
         }
 
+        var reason = LogText.Escape(verdict.Refusal);
         _logger.LogWarning(
-            "Run {RunId}: {FixtureMarker} reference tests refused, planning the standard contract without them: {Reason}",
-            runId, ProtectedPaths.FixtureMarkerFileName, LogText.Escape(verdict.Refusal));
-        return null;
+            "Run {RunId}: {FixtureMarker} reference tests refused, the run cannot be verified: {Reason}",
+            runId, ProtectedPaths.FixtureMarkerFileName, reason);
+        throw new ContractValidationException(
+        [
+            $"{ReferenceTestsRefusedViolation}: {ProtectedPaths.FixtureMarkerFileName} declares an ambiguous-goal fixture whose reference tests were refused ({reason}); without them the run cannot be verified",
+        ]);
     }
 
     internal sealed record FixtureMarker(

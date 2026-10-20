@@ -134,7 +134,32 @@ namespace AQueen.Tests.Types
                 () => provider.GetRequiredService<IOptions<ReferenceTestsOptions>>().Value);
 
             // Assert
-            StringAssert.Contains(thrown.Message, "HoldoutRoots");
+            StringAssert.Contains(thrown.Message, "ReferenceTests:HoldoutRoots entry 'relative/dir' is not an absolute path");
+        }
+
+        // The startup message names the bad entry, escaped: a newline in configuration
+        // text cannot forge a log line.
+        [TestMethod]
+        public void AddConfigurations_BadEntryWithNewline_MessageIsEscaped()
+        {
+            // Retrieve
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["ReferenceTests:HoldoutRoots:0"] = "rel\nFORGED",
+                })
+                .Build();
+            var services = new ServiceCollection();
+            services.AddConfigurations(configuration);
+            using var provider = services.BuildServiceProvider();
+
+            // Capture
+            var thrown = Assert.ThrowsExactly<OptionsValidationException>(
+                () => provider.GetRequiredService<IOptions<ReferenceTestsOptions>>().Value);
+
+            // Assert
+            StringAssert.Contains(thrown.Message, @"'rel\nFORGED'");
+            Assert.IsFalse(thrown.Message.Contains('\n', StringComparison.Ordinal));
         }
 
         [TestMethod]
@@ -156,7 +181,7 @@ namespace AQueen.Tests.Types
                 () => provider.GetRequiredService<IOptions<ReferenceTestsOptions>>().Value);
 
             // Assert
-            StringAssert.Contains(thrown.Message, "AllowedCommands");
+            StringAssert.Contains(thrown.Message, "ReferenceTests:AllowedCommands entry 'curl'");
         }
 
         [TestMethod]

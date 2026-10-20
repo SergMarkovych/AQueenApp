@@ -8,11 +8,14 @@ namespace AQueen.App.Engine.Runtime;
 // Removed (names compared case-insensitively):
 //   - ANTHROPIC_* and AQUEEN_LEDGER_HMAC_KEY;
 //   - configuration sections CommsClient / Comms / Telegram ("__" or ":" form);
-//   - any name containing ApiKey, BotToken, HmacKey, Secret, Password or Token,
-//     matched with '_' and ':' ignored, so COMMS_API_KEY and BOT_TOKEN count too.
+//   - any name containing ApiKey, BotToken, HmacKey, Secret, Password, Passwd,
+//     Credential or Token, matched with '_' and ':' ignored, so COMMS_API_KEY and
+//     BOT_TOKEN count too;
+//   - any name ending in _PAT (AZURE_DEVOPS_EXT_PAT, GH_PAT; *_PATH is unaffected).
 // A DOTNET_ / ASPNETCORE_ prefix is host configuration (DOTNET_CommsClient__ApiKey
 // binds CommsClient:ApiKey), so the rules also run on the name without it.
-// Kept: NUGET_* and VSS_NUGET_* are never removed (restore and feed credentials);
+// Kept: NUGET_*, VSS_NUGET_* and NuGetPackageSourceCredentials_* are never removed
+// (restore and its private-feed credentials), checked before every rule;
 // DOTNET_* is removed only when the name after "DOTNET_" matches a rule above.
 //
 // IsHostCredential is the AQueen-specific subset (ledger key, Comms / Telegram
@@ -20,7 +23,9 @@ namespace AQueen.App.Engine.Runtime;
 // child processes that keep their own broader scrub (ClaudeCliProcess).
 internal static class ChildEnvironment
 {
-    private static readonly string[] ExemptPrefixes = ["NUGET_", "VSS_NUGET_"];
+    private const string PersonalAccessTokenSuffix = "_PAT";
+
+    private static readonly string[] ExemptPrefixes = ["NUGET_", "VSS_NUGET_", "NuGetPackageSourceCredentials_"];
 
     private static readonly string[] HostConfigurationPrefixes = ["DOTNET_", "ASPNETCORE_"];
 
@@ -33,7 +38,7 @@ internal static class ChildEnvironment
 
     private static readonly string[] SecretPrefixes = ["ANTHROPIC_"];
 
-    private static readonly string[] SecretFragments = ["APIKEY", "SECRET", "PASSWORD", "TOKEN"];
+    private static readonly string[] SecretFragments = ["APIKEY", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "TOKEN"];
 
     // Removes every secret-shaped variable in place; returns the removed names.
     internal static IReadOnlyList<string> Scrub(IDictionary<string, string> environment)
@@ -58,7 +63,8 @@ internal static class ChildEnvironment
         return MatchesInAnyForm(name, candidate =>
             MatchesHostCredential(candidate)
             || SecretPrefixes.Any(prefix => candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            || ContainsFragment(candidate, SecretFragments));
+            || ContainsFragment(candidate, SecretFragments)
+            || candidate.EndsWith(PersonalAccessTokenSuffix, StringComparison.OrdinalIgnoreCase));
     }
 
     internal static bool IsHostCredential(string name)
