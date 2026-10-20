@@ -135,13 +135,13 @@ namespace AQueen.Tests.Engine
                 0.95, OutcomeResult.Success, CriticTestBuilders.AllPassCriteria(),
                 provenance:
                 [
-                    new ProvenanceCheckResult(Ulid.New(), Ulid.New(), Resolved: false, "no completed run for that id"),
-                    new ProvenanceCheckResult(Ulid.New(), Ulid.New(), Resolved: true, "chains to a completed run tree"),
+                    new ProvenanceCheckResult(Ulid.New(), Ulid.New(), ProvenanceStatus.SourceMissing, "no completed run for that id"),
+                    new ProvenanceCheckResult(Ulid.New(), Ulid.New(), ProvenanceStatus.Resolved, "chains to a completed run tree"),
                 ]);
 
             Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
             Assert.AreEqual(
-                "Floor: concerns - 1 recalled memory claim(s) with no source run. "
+                "Floor: concerns - 1 recalled memory claim(s) not reconciled with a source run. "
                 + "Judge (score 0.95, not decisive): " + Confabulated,
                 review.Notes);
         }

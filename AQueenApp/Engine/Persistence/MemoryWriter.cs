@@ -82,7 +82,7 @@ public sealed class MemoryWriter : IMemoryWriter
     // Canonical form: object keys sorted recursively (ordinal), so two semantically
     // equal payloads that differ only in key order are NOT read as a conflict. Array
     // order is significant and preserved.
-    private static string Canonical(JsonElement content)
+    internal static string Canonical(JsonElement content)
     {
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer))

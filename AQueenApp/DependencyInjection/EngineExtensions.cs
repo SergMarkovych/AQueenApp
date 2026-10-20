@@ -56,7 +56,7 @@ public static partial class ServicesExtensions
 
         // AB#747: re-resolves a recalled claim's SourceRunId label against the run
         // store's ground truth (don't trust the label). Deterministic. The resolver
-        // depends on the narrow IRunOutcomeProbe seam (delegates to RunStore.HasOutcome)
+        // depends on the narrow IRunOutcomeProbe seam (delegates to RunStore)
         // so its per-claim fail-closed guarantee is testable.
         services.AddSingleton<IRunOutcomeProbe, RunStoreOutcomeProbe>();
         services.AddSingleton<IMemoryProvenanceResolver, MemoryProvenanceResolver>();
