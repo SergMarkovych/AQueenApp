@@ -20,7 +20,8 @@ namespace AQueen.App.Business.Run
         // trimmed, and every symlink / junction in the chain chased to its target (the
         // resolution Evaluate checks containment on). Independent of the roots. Null
         // for a blank path or one that cannot be resolved. Does not unify aliases a
-        // path string cannot reveal (a loopback UNC share, an 8.3 short name).
+        // path string cannot reveal (a loopback UNC share, an 8.3 short name); projects
+        // refuse network paths (WorkingDirPolicy.IsNetworkPath) for that reason.
         string ResolveRealPath(string workingDir);
     }
 

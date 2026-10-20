@@ -174,6 +174,15 @@ namespace AQueen.App.Business.Project
                     ProjectErrorCodes.Invalid, $"workingDir must be an absolute path: {workingDir}");
             }
 
+            // Projects are local folders. A share can alias a local directory in ways no
+            // path string reveals (\\localhost\c$\x is C:\x), which would defeat the
+            // one-project-per-directory rule; refused before any probe of the share.
+            if (WorkingDirPolicy.IsNetworkPath(workingDir))
+            {
+                return Result<ProjectDraft>.Fail(
+                    ProjectErrorCodes.Invalid, "Network paths are not supported for projects; use a local folder.");
+            }
+
             var verdict = workingDirPolicy.Evaluate(workingDir);
             if (verdict == WorkingDirVerdict.OutsideRoots)
             {

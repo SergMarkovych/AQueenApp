@@ -13,9 +13,10 @@ namespace AQueen.Dto
         // non-archived projects.
         public string Name { get; set; }
 
-        // Required; an absolute path that passes the run working-dir policy and is
-        // unique among non-archived projects (a junction / symlink and its target are
-        // the same directory).
+        // Required; an absolute path to a local folder (network / UNC paths are
+        // refused) that passes the run working-dir policy and is unique among
+        // non-archived projects (a junction / symlink and its target are the same
+        // directory).
         public string WorkingDir { get; set; }
 
         // Optional owner Comms channel (at most 100 characters) runs default to.

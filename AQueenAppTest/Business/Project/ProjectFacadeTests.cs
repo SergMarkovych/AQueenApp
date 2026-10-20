@@ -477,6 +477,42 @@ namespace AQueen.Tests.Business.Project
         }
 
         [TestMethod]
+        [DataRow(@"\\localhost\")]
+        [DataRow(@"\\?\UNC\localhost\")]
+        [DataRow("//localhost/")]
+        public async Task CreateProjectAsync_NetworkPathToALocalDir_FailsInvalid(string sharePrefix)
+        {
+            // Arrange — the admin share of the drive _dirA is on: the same directory
+            // under a name no path string can tie back to it.
+            var networkPath = AdminSharePath(sharePrefix, _dirA);
+
+            // Act
+            var result = await _facade.CreateProjectAsync(Request("Alpha", networkPath)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess, $"a network workingDir must be refused: {networkPath}");
+            Assert.AreEqual(ProjectErrorCodes.Invalid, result.Error.Code);
+            Assert.AreEqual("Network paths are not supported for projects; use a local folder.", result.Error.Message);
+            Assert.AreEqual(0, _store.GetAll().Count);
+        }
+
+        [TestMethod]
+        public async Task UpdateProjectAsync_ToANetworkPath_FailsInvalidAndKeepsTheLocalDir()
+        {
+            // Arrange
+            var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var networkPath = AdminSharePath(@"\\localhost\", _dirA);
+
+            // Act
+            var result = await _facade.UpdateProjectAsync(alpha.ProjectId, Request("Alpha", networkPath)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(ProjectErrorCodes.Invalid, result.Error.Code);
+            Assert.AreEqual(_dirA, _store.Get(alpha.ProjectId).WorkingDir);
+        }
+
+        [TestMethod]
         [DataRow(".")]
         [DataRow("relative")]
         [DataRow("sub/dir")]
@@ -575,6 +611,17 @@ namespace AQueen.Tests.Business.Project
             // Assert
             Assert.IsTrue(result.IsSuccess, result.Error?.Message);
             Assert.AreEqual("Caf\u00E9", result.Value.Name);
+        }
+
+        // C:\x as <prefix>c$\x. Inconclusive off Windows, where UNC paths do not exist.
+        private static string AdminSharePath(string sharePrefix, string localDir)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("UNC paths exist only on Windows.");
+            }
+
+            return $"{sharePrefix}{char.ToLowerInvariant(localDir[0])}${localDir[2..]}";
         }
 
         // Symbolic links need Developer Mode/admin on Windows; a directory junction does

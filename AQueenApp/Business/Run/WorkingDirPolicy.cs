@@ -101,6 +101,27 @@ namespace AQueen.App.Business.Run
             return ResolveLinks(fullPath);
         }
 
+        // AB#821: true for a path that is not on a local drive once the device prefix is
+        // stripped — a UNC share (\\server\share, //server/share, \\?\UNC\...,
+        // \\localhost\c$ included) or any other \\-rooted device path. Decided from the
+        // string alone, so a network path is never probed.
+        public static bool IsNetworkPath(string path)
+        {
+            if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+
+            try
+            {
+                return StripDevicePrefix(Path.GetFullPath(path)).StartsWith(@"\\", StringComparison.Ordinal);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return false;
+            }
+        }
+
         // \\?\C:\x and \\.\C:\x name C:\x, and \\?\UNC\host\share names \\host\share.
         // Any other device path is left as is.
         private static string StripDevicePrefix(string path)
