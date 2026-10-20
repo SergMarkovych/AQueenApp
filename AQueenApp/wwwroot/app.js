@@ -18,6 +18,8 @@ const RECENT_DIRS_KEY = 'aqueen.recentDirs';
 const RECENT_DIRS_MAX = 10;
 const DIFF_LCS_MAX_LINES = 2000;
 const DIFF_CONTEXT = 3;
+// LCS table cells a Changes render may spend across all files; the rest show side by side.
+const DIFF_CELL_BUDGET = 8000000;
 const OUTPUT_MAX_CHARS = 20000;
 const OTHER_FOLDER = '__folder';
 const SESSION_KEY = 'aqueen.session';
@@ -156,6 +158,11 @@ function srOnly(text) {
 
 
 
+// Lookup tables are keyed by values that come from the server: only own keys count.
+function own(map, key) {
+  return key !== undefined && key !== null && Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
 function announce(text) {
   if (!text) return;
   const node = $('announcer');
@@ -190,7 +197,7 @@ function icon(name, className) {
   svg.setAttribute('viewBox', '0 0 20 20');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('focusable', 'false');
-  const paths = ICONS[name] || [];
+  const paths = own(ICONS, name) || [];
   const fill = paths.some((d) => d.startsWith('FILL:'));
   svg.setAttribute('class', `icon${fill ? ' fill' : ''}${className ? ` ${className}` : ''}`);
   paths.forEach((d) => {
@@ -314,7 +321,7 @@ function humanize(value) {
 }
 
 function modeLabel(mode) {
-  return MODES[mode] || MODES.governed;
+  return own(MODES, mode) || MODES.governed;
 }
 
 // ---------- task (run) semantics ----------
@@ -345,7 +352,7 @@ function statusKey(run) {
   if (awaitingInput(run)) return 'waiting';
   if (run && run.status === 'pending') return 'queued';
   if (judgesRejected(run)) return 'rejected';
-  return STATUS[run && run.status] ? run.status : 'stopped';
+  return own(STATUS, run && run.status) ? run.status : 'stopped';
 }
 
 // The run status is mechanical (the outcome's result). The judges' acceptance is a
@@ -367,12 +374,12 @@ function judgesRejected(run) {
 
 
 function statusBadge(key, large) {
-  const s = STATUS[key];
+  const s = own(STATUS, key);
   return h('span', { class: `status s-${s.cls}${large ? ' lg' : ''}` }, icon(s.icon, key === 'running' ? 'pulse' : ''), s.label);
 }
 
 function statusIcon(key) {
-  const s = STATUS[key];
+  const s = own(STATUS, key);
   return h('span', { class: `st-icon c-${s.cls}`, title: s.label }, icon(s.icon, key === 'running' ? 'pulse' : ''), srOnly(s.label));
 }
 
@@ -445,7 +452,7 @@ function overLimitBadge() {
 function quietMs(run, progress, agent, ledger) {
   if (!isActive(run) || run.status !== 'running' || awaitingInput(run)) return 0;
   const stage = currentStage(run, progress);
-  if (!stage || !STAGES[stage].actor) return 0;
+  if (!stage || !own(STAGES, stage).actor) return 0;
   const lastStep = Array.isArray(ledger) && ledger.length ? ledger[ledger.length - 1].finishedAt : null;
   const marks = [progress && progress.phaseStartedAt, agent && agent.lastCallAt, lastStep]
     .map(toMs).filter(Number.isFinite);
@@ -491,7 +498,7 @@ const STOP_REASONS = {
 function stopReasonText(run) {
   const handling = run && run.outcome && run.outcome.failureHandling;
   const condition = handling && handling.stopCondition;
-  if (condition) return STOP_REASONS[String(condition).toLowerCase().replace(/[_-]/g, '')] || humanize(condition);
+  if (condition) return own(STOP_REASONS, String(condition).toLowerCase().replace(/[_-]/g, '')) || humanize(condition);
   return run && run.stopReason ? humanize(run.stopReason) : '';
 }
 
@@ -563,16 +570,16 @@ function actorIdFor(stageInfo, run) {
 }
 
 function actorName(actorId) {
-  return ACTORS[actorId] ? ACTORS[actorId].name : actorId;
+  return own(ACTORS, actorId) ? own(ACTORS, actorId).name : actorId;
 }
 
 // The live stage of an active task: RunMessage.currentPhase when the server sends it,
 // else the last /progress we saw. Null when queued, finished, or unknown.
 function currentStage(run, progress) {
   if (!isActive(run) || run.status === 'pending') return null;
-  if (run.currentPhase && STAGES[run.currentPhase]) return run.currentPhase;
+  if (run.currentPhase && own(STAGES, run.currentPhase)) return run.currentPhase;
   const fromProgress = progress && progress.phase;
-  return fromProgress && STAGES[fromProgress] ? fromProgress : null;
+  return fromProgress && own(STAGES, fromProgress) ? fromProgress : null;
 }
 
 function phaseLabel(key) {
@@ -583,7 +590,7 @@ function phaseLabel(key) {
 // ---------- model chip ----------
 
 function modelInfo(provider, host, location) {
-  const known = PROVIDERS[String(provider || '').toLowerCase()];
+  const known = own(PROVIDERS, String(provider || '').toLowerCase());
   const loc = location || (known ? known.loc : (host ? 'remote' : ''));
   return { label: known ? known.label : (provider || ''), loc };
 }
@@ -1116,11 +1123,11 @@ function createProjectItem() {
 function updateProjectItem(li, project) {
   const { link, name, counts } = li._refs;
   let selected;
-  let href;
-  if (project.all) { selected = app.view === 'all'; href = hashFor({ view: 'all' }); }
-  else if (project.home) { selected = app.view !== 'all' && !app.scope; href = '#'; }
-  else { selected = app.view !== 'all' && app.scope === project.projectId; href = hashFor({ project: project.projectId }); }
-  setAttr(link, 'href', href);
+  let target;
+  if (project.all) { selected = app.view === 'all'; target = { view: 'all' }; }
+  else if (project.home) { selected = app.view !== 'all' && !app.scope; target = {}; }
+  else { selected = app.view !== 'all' && app.scope === project.projectId; target = { project: project.projectId }; }
+  setAttr(link, 'href', hashFor(target));
   setAttr(link, 'aria-current', selected && !app.taskId ? 'page' : null);
   setAttr(link, 'title', project.workingDir || null);
   setClass(link, `proj-link${project.all ? ' proj-all' : ''}`);
@@ -1194,10 +1201,10 @@ function updateTaskRow(li, run, showProject) {
   else if (run.status === 'pending') parts.push(`Queued for ${dur(queuedMs(run))}`);
   else if (isActive(run)) {
     const stage = currentStage(run, app.progressById.get(run.runId));
-    parts.push(`${stage ? phaseLabel(STAGES[stage].phase) : STATUS[key].label} · ${dur(runElapsedMs(run))}`);
+    parts.push(`${stage ? phaseLabel(own(STAGES, stage).phase) : own(STATUS, key).label} · ${dur(runElapsedMs(run))}`);
     if (overLimit(run, contractFor(run))) parts.push(h('span', { class: 'wait-txt' }, 'Over time limit'));
   } else {
-    parts.push(`${STATUS[key].label} · ${when(run.completedAt || run.createdAt)}`);
+    parts.push(`${own(STATUS, key).label} · ${when(run.completedAt || run.createdAt)}`);
   }
   const sig = parts.map((x) => (typeof x === 'string' ? x : `<${x.textContent}>`)).join('|');
   renderInto(r.meta, sig, () => parts.flatMap((x, i) => (i ? [' · ', x] : [x])));
@@ -1255,7 +1262,7 @@ function renderNow() {
 function stageDetail(run, stage, agents) {
   if (awaitingInput(run)) return 'asking you';
   if (!stage) return run.status === 'pending' ? 'waiting for a free runner' : 'starting';
-  const info = STAGES[stage];
+  const info = own(STAGES, stage);
   if (info.phase === 'build') {
     const ant = agents && Array.isArray(agents.agents)
       ? agents.agents.find((a) => a.actorId === 'ide-ant' || a.actorId === 'baseline-ant') : null;
@@ -1266,7 +1273,7 @@ function stageDetail(run, stage, agents) {
 
 function miniPipe(run, stage, agents) {
   const phases = isBaseline(run) ? BASELINE_PHASES : PHASES;
-  const current = stage ? phases.findIndex((p) => p.key === STAGES[stage].phase) : -1;
+  const current = stage ? phases.findIndex((p) => p.key === own(STAGES, stage).phase) : -1;
   const waiting = awaitingInput(run);
   const label = current >= 0 ? phases[current].label : run.status === 'pending' ? 'Queued' : 'Plan';
   return h('div', { class: 'mini-pipe' },
@@ -1278,7 +1285,7 @@ function miniPipe(run, stage, agents) {
 }
 
 function whoLine(run, stage, agents, progress) {
-  const info = stage ? STAGES[stage] : null;
+  const info = stage ? own(STAGES, stage) : null;
   const actor = actorIdFor(info, run);
   if (run.status === 'pending') return h('div', { class: 'who' }, 'Queued - no agent working yet');
   if (!actor) {
@@ -1329,7 +1336,7 @@ function updateTaskCard(card, run) {
   const stage = currentStage(run, progress);
   const pipeSig = `${stage}|${key}|${stageDetail(run, stage, agents)}|${run.mode}`;
   renderInto(r.pipe, pipeSig, () => miniPipe(run, stage, agents));
-  const actor = actorIdFor(stage ? STAGES[stage] : null, run);
+  const actor = actorIdFor(stage ? own(STAGES, stage) : null, run);
   const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
   const quiet = quietMs(run, progress, agent, null);
   renderInto(r.who, `${stage}|${key}|${JSON.stringify(agentModel(agent))}|${dur(quiet)}`, () => whoLine(run, stage, agents, progress));
@@ -1382,6 +1389,7 @@ function updateAskBox(box, run) {
 }
 
 async function sendAnswer(box) {
+  if (box.button.disabled) return; // a send is already in flight
   const runId = box.runId;
   const answer = box.textarea.value.trim();
   if (!answer) {
@@ -1786,7 +1794,7 @@ function renderDetail(state) {
 function announceStatus(state) {
   const key = statusKey(state.run);
   if (state.lastStatusKey && state.lastStatusKey !== key) {
-    announce(key === 'waiting' ? 'Ant asks you a question.' : `Task ${STATUS[key].label.toLowerCase()}.`);
+    announce(key === 'waiting' ? 'Ant asks you a question.' : `Task ${own(STATUS, key).label.toLowerCase()}.`);
   }
   state.lastStatusKey = key;
 }
@@ -1925,7 +1933,7 @@ function waitingBehindText(run) {
 function liveAgent(state) {
   if (!isActive(state.run)) return null;
   const stage = currentStage(state.run, state.progress);
-  const actor = actorIdFor(stage ? STAGES[stage] : null, state.run);
+  const actor = actorIdFor(stage ? own(STAGES, stage) : null, state.run);
   if (!actor) return null;
   const agents = state.agents && Array.isArray(state.agents.agents) ? state.agents.agents : [];
   return agents.find((a) => a.actorId === actor) || { actorId: actor };
@@ -1948,7 +1956,7 @@ function nowLine(state, stage, stopping, steps, waitMs) {
   }
   if (run.status === 'pending') return h('span', { class: 'outcome-note' }, waitingBehindText(run));
   if (isActive(run)) {
-    const info = stage ? STAGES[stage] : null;
+    const info = stage ? own(STAGES, stage) : null;
     const agent = liveAgent(state);
     const parts = [h('b', {}, info ? phaseLabel(info.phase) : 'Plan'), '·'];
     if (agent) {
@@ -2013,7 +2021,7 @@ function computePipeline(state) {
 
   const firstStart = new Map();
   marks.forEach((m) => {
-    const key = STAGES[m.phase] ? STAGES[m.phase].phase : null;
+    const key = own(STAGES, m.phase) ? own(STAGES, m.phase).phase : null;
     if (key && !firstStart.has(key)) firstStart.set(key, toMs(m.startedAt));
   });
 
@@ -2021,7 +2029,7 @@ function computePipeline(state) {
   phases.forEach((p, i) => { if (firstStart.has(p.key)) reached = i; });
   const liveStage = currentStage(run, state.progress);
   if (active && liveStage) {
-    const idx = phases.findIndex((p) => p.key === STAGES[liveStage].phase);
+    const idx = phases.findIndex((p) => p.key === own(STAGES, liveStage).phase);
     if (idx > reached) reached = idx;
   }
   if (reached === -1 && run.status === 'running') reached = 0;
@@ -2089,7 +2097,7 @@ function renderPipeline(state) {
     if (p.status === 'done') { glyph = 'check'; tone = 'c-ok'; sub = Number.isFinite(p.ms) ? dur(p.ms) : 'done'; }
     else if (p.status === 'current') {
       glyph = 'dot'; tone = waiting ? 'c-wait' : 'c-run';
-      const actor = actorIdFor(liveStage ? STAGES[liveStage] : null, run);
+      const actor = actorIdFor(liveStage ? own(STAGES, liveStage) : null, run);
       sub = `${waiting ? 'waiting for you' : actor ? `${actorName(actor)} now` : 'now'} · ${dur(p.ms)}`;
     } else if (p.status === 'failed') { glyph = 'x'; tone = 'c-fail'; sub = rejected && p.key === 'judge' ? 'not accepted' : 'failed here'; }
     else if (p.status === 'stopped') { glyph = 'stop'; tone = 'c-stop'; sub = 'stopped here'; }
@@ -2198,7 +2206,7 @@ function createAgentRow() {
 
 function updateAgentRow(li, agent, run, live) {
   const r = li._refs;
-  const known = ACTORS[agent.actorId] || { name: agent.actorId, role: '', av: '?' };
+  const known = own(ACTORS, agent.actorId) || { name: agent.actorId, role: '', av: '?' };
   const isLive = Boolean(live) && live.actorId === agent.actorId;
   setClass(li, `agent-row${isLive ? ' active' : ''}`);
   setText(r.avatar, known.av || '?');
@@ -2266,7 +2274,7 @@ function renderChecks(state) {
     else if (result === 'fail') { glyph = 'x'; text = 'Failed'; cls = 'c-fail'; }
     else if (active) { glyph = 'clock'; text = 'Checked after Build'; cls = 'faint'; }
     else { glyph = 'dash'; text = 'Not checked'; cls = 'faint'; }
-    const kind = CHECK_KINDS[c.checkKind] || humanize(c.checkKind);
+    const kind = own(CHECK_KINDS, c.checkKind) || humanize(c.checkKind);
     renderInto(li, JSON.stringify([glyph, c.description, kind, c.holdout]), () => [
       h('span', { class: cls }, icon(glyph)),
       h('div', {}, h('div', { class: 'd' }, c.description || c.id),
@@ -2428,7 +2436,7 @@ function updateStepRow(li, entry) {
   li._refs.summary.replaceChildren(
     h('span', { class: 'n' }, `#${entry.stepNumber}`),
     h('span', { class: ok ? 'c-ok' : 'c-fail' }, icon(ok ? 'check' : 'x'), srOnly(ok ? 'ok' : 'failed')),
-    h('span', {}, h('span', { class: 'act' }, ACTIONS[action.kind] || humanize(action.kind) || 'Step'),
+    h('span', {}, h('span', { class: 'act' }, own(ACTIONS, action.kind) || humanize(action.kind) || 'Step'),
       target ? h('span', { class: 'tgt' }, target) : null,
       tags.length ? h('span', { class: 'tags' }, tags.flatMap((t, i) => (i ? [' · ', t] : [t]))) : null),
     h('span', { class: 'right' }, h('span', { class: 'num' }, dur(wall)), cost ? h('span', { class: 'num' }, cost) : null, icon('chev', 'chev')));
@@ -2539,7 +2547,7 @@ function renderChanges(state) {
   if (!diff) {
     if (isActive(run)) {
       const stage = currentStage(run, state.progress);
-      const pastBuild = stage && ['verify', 'judge'].includes(STAGES[stage].phase);
+      const pastBuild = stage && ['verify', 'judge'].includes(own(STAGES, stage).phase);
       empty = ['clock', 'No changes yet', `Changes show up once ${pastBuild ? 'Verify has compared the files' : 'Build finishes'}.`];
     } else if (lateArtifactsPending(state).diff) {
       empty = ['clock', 'Checking for changes…', 'This takes a few seconds after a task finishes.'];
@@ -2563,6 +2571,7 @@ function renderChanges(state) {
   // the Changes tab is open — never on every poll.
   if (state.renderedDiff !== diff) {
     state.renderedDiff = diff;
+    setHidden($('changes-capped'), true);
     $('changes').replaceChildren(...entries.map(diffShell));
   }
   if (app.tab === 'changes') fillDiffs();
@@ -2579,18 +2588,35 @@ function diffShell(entry) {
   return section;
 }
 
-function fillDiffs() {
-  [...$('changes').children].forEach((section) => {
-    if (section._filled || !section._entry) return;
-    section._filled = true;
-    fillDiff(section);
-  });
+let fillingDiffs = false;
+
+async function fillDiffs() {
+  if (fillingDiffs) return;
+  fillingDiffs = true;
+  let budget = DIFF_CELL_BUDGET;
+  let capped = false;
+  try {
+    for (const section of [...$('changes').children]) {
+      if (section._filled || !section._entry) continue;
+      section._filled = true;
+      const cells = (splitLines(section._entry.beforeContent).length + 1) * (splitLines(section._entry.afterContent).length + 1);
+      const allowed = cells <= budget;
+      if (allowed) budget -= cells;
+      else capped = true;
+      fillDiff(section, allowed);
+      // Let the page paint and stay responsive between files.
+      await new Promise((resolve) => { requestAnimationFrame(() => resolve()); });
+    }
+  } finally {
+    fillingDiffs = false;
+  }
+  if (capped) setHidden($('changes-capped'), false);
 }
 
-function fillDiff(section) {
+function fillDiff(section, allowLineDiff) {
   const entry = section._entry;
   const head = section._head;
-  const ops = lineDiff(entry.beforeContent, entry.afterContent);
+  const ops = allowLineDiff ? lineDiff(entry.beforeContent, entry.afterContent) : null;
   if (!ops) {
     section.append(h('div', { class: 'diff-side' },
       h('div', {}, h('p', { class: 'faint' }, 'Before'), h('pre', { class: 'pre' }, stringify(entry.beforeContent || '(empty)'))),
@@ -2643,7 +2669,7 @@ function renderVerdict(state) {
   renderInto($('verdict'), sig, () => {
     const panel = (...kids) => h('div', { class: 'panel' }, ...kids);
     if (isActive(run)) {
-      const judging = stage && STAGES[stage].phase === 'judge';
+      const judging = stage && own(STAGES, stage).phase === 'judge';
       return panel(emptyState('clock', judging ? 'Being judged now' : 'No verdict yet',
         judging ? 'The Critic is reviewing the change. The verdict appears here when it finishes.'
           : isBaseline(run) ? 'Baseline tasks are not judged.' : 'Judging starts after Verify.'));
@@ -2825,7 +2851,7 @@ function syncTaskDialog() {
     ? `Project default (${modeLabel(project.defaultRunMode)})`
     : 'Governed (default)');
   const mode = $('run-mode').value || (project ? project.defaultRunMode : 'governed');
-  setText($('run-mode-hint'), MODE_HINTS[mode] || MODE_HINTS.governed);
+  setText($('run-mode-hint'), own(MODE_HINTS, mode) || MODE_HINTS.governed);
   $('channel-id').placeholder = project && project.channelId ? project.channelId : '';
   setText($('channel-hint'), project && project.channelId
     ? `Where progress and questions go. Leave empty to use the project's chat (${project.channelId}).`
@@ -2907,7 +2933,7 @@ function openProjectDialog(prefill) {
 }
 
 function syncProjectDialog() {
-  setText($('project-mode-hint'), MODE_HINTS[$('project-mode').value] || MODE_HINTS.governed);
+  setText($('project-mode-hint'), own(MODE_HINTS, $('project-mode').value) || MODE_HINTS.governed);
 }
 
 function fieldError(node, input, message) {
