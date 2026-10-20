@@ -1,6 +1,6 @@
-// AQueen dashboard (AB#814). Plain ES module, no build step, no framework.
-// Every piece of server-supplied text reaches the page through textContent / DOM
-// APIs only — never parsed as markup (WebUiSmokeTests guards the HTML sinks).
+// AQueen dashboard (AB#814), "Calm" design. Plain ES module, no build step, no framework.
+// Every piece of server-supplied text reaches the page through textContent / DOM APIs
+// only — never parsed as markup (WebUiSmokeTests guards the HTML sinks).
 //
 // Vocabulary on screen: Tasks (runs), Checks (success criteria), Projects, Agents.
 
@@ -35,73 +35,80 @@ const PHASES = [
 const BASELINE_PHASES = PHASES.filter((p) => p.key !== 'judge');
 
 const STAGES = {
-  planning: { phase: 'plan', doing: 'Planning' },
-  recall: { phase: 'plan', doing: 'Recalling similar tasks' },
-  acting: { phase: 'build', actor: 'ant', verb: 'editing' },
-  reference_tests: { phase: 'verify', doing: 'Running reference tests' },
-  domain_checks: { phase: 'verify', doing: 'Running domain checks' },
-  diff: { phase: 'verify', doing: 'Collecting changes' },
-  critic: { phase: 'judge', actor: 'critic', verb: 'reviewing' },
-  grading: { phase: 'judge', actor: 'semantic-grader', verb: 'scoring' },
-  healing: { phase: 'judge', doing: 'Healing' },
-  memory: { phase: 'judge', doing: 'Saving to memory' },
+  planning: { phase: 'plan', detail: 'planning' },
+  recall: { phase: 'plan', detail: 'recalling similar tasks' },
+  acting: { phase: 'build', actor: 'ant' },
+  reference_tests: { phase: 'verify', detail: 'running reference tests' },
+  domain_checks: { phase: 'verify', detail: 'running checks' },
+  diff: { phase: 'verify', detail: 'comparing files' },
+  critic: { phase: 'judge', actor: 'critic', detail: 'reviewing the change' },
+  grading: { phase: 'judge', actor: 'semantic-grader', detail: 'scoring the change' },
+  healing: { phase: 'judge', detail: 'healing' },
+  memory: { phase: 'judge', detail: 'saving to memory' },
 };
 
 const ACTORS = {
-  'ide-ant': { name: 'Ant', role: 'Edits files and runs tools', phase: 'build' },
-  'baseline-ant': { name: 'Baseline ant', role: 'Works without review', phase: 'build' },
-  gate1: { name: 'Inline critic', role: 'Checks risky steps before they run', phase: 'build' },
-  critic: { name: 'Critic', role: 'Judges the result', phase: 'judge' },
-  'semantic-grader': { name: 'Grader', role: 'Scores the quality of the change', phase: 'judge' },
+  planner: { name: 'Planner', role: 'Plans the work and sets the checks', av: 'P', phase: 'plan' },
+  'ide-ant': { name: 'Ant', role: 'Edits files and runs tools', av: 'A', phase: 'build' },
+  'baseline-ant': { name: 'Ant', role: 'Edits files and runs tools, without review', av: 'A', phase: 'build' },
+  gate1: { name: 'Inline critic', role: 'Gate 1 - checks each risky step before it runs', av: 'G1', phase: 'build' },
+  critic: { name: 'Critic', role: 'Judges the result', av: 'C', phase: 'judge' },
+  'semantic-grader': { name: 'Grader', role: 'Grades the quality of the change', av: 'Gr', phase: 'judge' },
 };
 
 const PROVIDERS = {
-  anthropic: 'Anthropic API',
-  'claude-cli': 'Claude CLI',
-  claude_cli: 'Claude CLI',
-  ollama: 'Ollama',
-  llamacpp: 'llama.cpp',
-  'llama-cpp': 'llama.cpp',
-  llama_cpp: 'llama.cpp',
-};
-const CLOUD_PROVIDERS = new Set(['anthropic', 'claude-cli', 'claude_cli']);
-
-const ACTION_LABELS = {
-  read_file: 'Read',
-  edit_file: 'Edited',
-  replace_in_file: 'Edited',
-  list_files: 'Listed',
-  run_tests: 'Ran tests',
-  ask_owner: 'Asked you',
+  anthropic: { label: 'Anthropic API', loc: 'cloud' },
+  'claude-cli': { label: 'Claude CLI', loc: 'cloud' },
+  claude_cli: { label: 'Claude CLI', loc: 'cloud' },
+  ollama: { label: 'Ollama', loc: 'local' },
+  llamacpp: { label: 'llama.cpp', loc: 'local' },
+  'llama-cpp': { label: 'llama.cpp', loc: 'local' },
+  llama_cpp: { label: 'llama.cpp', loc: 'local' },
 };
 
-const ACTION_LABELS_NO_TARGET = {
-  list_files: 'Listed files',
-  read_file: 'Read a file',
+const ACTIONS = {
+  list_files: 'List files',
+  read_file: 'Read file',
+  edit_file: 'Edit file',
+  replace_in_file: 'Edit file',
+  write_file: 'Write file',
+  run_tests: 'Run tests',
+  run_command: 'Run command',
+  ask_owner: 'Ask you',
 };
 
 const CHECK_KINDS = {
-  exitCode: 'Command exit code',
-  fileUnchanged: 'File left unchanged',
+  exitCode: 'Exit code',
+  fileUnchanged: 'File unchanged',
   referenceTests: 'Reference tests',
   domainCheck: 'Domain check',
 };
 
-const VERDICTS = {
-  accepted: { label: 'Accepted', tone: 'ok' },
-  rejected: { label: 'Rejected', tone: 'bad' },
-  review_queue: { label: 'Needs review', tone: 'warn' },
-};
+const MODES = { governed: 'Governed', a_prime: 'Baseline' };
 
 const $ = (id) => document.getElementById(id);
-const narrowLayout = window.matchMedia('(max-width: 899px)');
+const narrowLayout = window.matchMedia('(max-width: 860px)');
 
-// ---------- DOM + formatting helpers ----------
+// ---------- DOM helpers ----------
 
-function el(tag, text, className) {
+// h(tag, attrs, ...children): attributes via setAttribute, children as text nodes / nodes.
+function h(tag, attrs, ...kids) {
   const node = document.createElement(tag);
-  if (text !== undefined && text !== null && text !== '') node.textContent = String(text);
-  if (className) node.className = className;
+  Object.entries(attrs || {}).forEach(([k, v]) => {
+    if (v === null || v === undefined || v === false) return;
+    if (k === 'class') node.className = v;
+    else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v === true ? '' : String(v));
+  });
+  appendKids(node, kids);
+  return node;
+}
+
+function appendKids(node, kids) {
+  kids.flat(Infinity).forEach((kid) => {
+    if (kid === null || kid === undefined || kid === false || kid === '') return;
+    node.append(typeof kid === 'string' || typeof kid === 'number' ? document.createTextNode(String(kid)) : kid);
+  });
   return node;
 }
 
@@ -126,6 +133,13 @@ function setClass(node, className) {
   if (node.className !== className) node.className = className;
 }
 
+// Rebuild a node's children only when the content signature changed.
+function renderInto(node, sig, build) {
+  if (node.dataset.sig === sig) return;
+  node.dataset.sig = sig;
+  node.replaceChildren(...[build()].flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
+}
+
 // Errors are announced (role=alert) — so the text is written only when it changes.
 function showError(node, message) {
   if (!node.hasAttribute('role')) node.setAttribute('role', 'alert');
@@ -134,99 +148,102 @@ function showError(node, message) {
 }
 
 function srOnly(text) {
-  return el('span', text, 'sr-only');
+  return h('span', { class: 'sr-only' }, text);
+}
+
+let lastAnnounced = '';
+function announce(text) {
+  if (!text || text === lastAnnounced) return;
+  lastAnnounced = text;
+  $('announcer').textContent = text;
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
-  check: [['path', { d: 'M5 12.5l4.5 4.5L19 7.5' }]],
-  x: [['path', { d: 'M7 7l10 10M17 7L7 17' }]],
-  stop: [['rect', { x: '7', y: '7', width: '10', height: '10', rx: '1.5', class: 'icon-fill' }]],
-  clock: [['circle', { cx: '12', cy: '12', r: '8' }], ['path', { d: 'M12 8v4l2.5 2' }]],
-  question: [['circle', { cx: '12', cy: '12', r: '8.5' }], ['path', { d: 'M9.8 9.6a2.3 2.3 0 1 1 3.2 2.1c-.6.3-1 .8-1 1.5v.4M12 16.6v.1' }]],
-  live: [['circle', { cx: '12', cy: '12', r: '4.5', class: 'icon-fill' }]],
-  pending: [['circle', { cx: '12', cy: '12', r: '7' }]],
-  skip: [['path', { d: 'M7 12h10' }]],
-  flag: [['path', { d: 'M7 20V5m0 0h9l-1.8 3.5L16 12H7' }]],
+  check: ['M4.5 10.5l3.5 3.5 7.5-8'],
+  x: ['M5.5 5.5l9 9', 'M14.5 5.5l-9 9'],
+  stop: ['FILL:M5.5 5.5h9v9h-9z'],
+  dot: ['FILL:M10 5.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z'],
+  question: ['M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M7.8 7.7a2.3 2.3 0 0 1 4.4.8c0 1.6-2.2 2-2.2 3.3', 'M10 14.6h.01'],
+  clock: ['M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M10 6v4l2.5 1.5'],
+  cloud: ['M6 15.5h8.2a3.3 3.3 0 0 0 .5-6.6A4.8 4.8 0 0 0 5.4 9.6 3 3 0 0 0 6 15.5z'],
+  computer: ['M3 4.5h14v9H3z', 'M7 17h6', 'M10 13.5V17'],
+  server: ['M3.5 4h13v5h-13z', 'M3.5 11h13v5h-13z', 'M6.5 6.5h.01', 'M6.5 13.5h.01'],
+  plus: ['M10 4.5v11', 'M4.5 10h11'],
+  menu: ['M3.5 6h13', 'M3.5 10h13', 'M3.5 14h13'],
+  copy: ['M7.5 7.5h8v8h-8z', 'M4.5 12.5v-8h8'],
+  chev: ['M8 5l5 5-5 5'],
+  folder: ['M3 6.2c0-.7.5-1.2 1.2-1.2h3.6l1.8 2h6.2c.7 0 1.2.5 1.2 1.2v6.6c0 .7-.5 1.2-1.2 1.2H4.2c-.7 0-1.2-.5-1.2-1.2z'],
+  alert: ['M10 3.5l7.5 13h-15z', 'M10 8.5v3.5', 'M10 14.3h.01'],
+  close: ['M5.5 5.5l9 9', 'M14.5 5.5l-9 9'],
+  dash: ['M6 10h8'],
+  send: ['M3.5 10l13-6-4.5 13-2.5-5.5z'],
 };
 
 function icon(name, className) {
   const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('viewBox', '0 0 20 20');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('focusable', 'false');
-  svg.setAttribute('class', `icon icon-${name}${className ? ` ${className}` : ''}`);
-  (ICONS[name] || []).forEach(([tag, attrs]) => {
-    const shape = document.createElementNS(SVG_NS, tag);
-    Object.entries(attrs).forEach(([k, v]) => shape.setAttribute(k, v));
-    svg.append(shape);
+  const paths = ICONS[name] || [];
+  const fill = paths.some((d) => d.startsWith('FILL:'));
+  svg.setAttribute('class', `icon${fill ? ' fill' : ''}${className ? ` ${className}` : ''}`);
+  paths.forEach((d) => {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', d.replace('FILL:', ''));
+    svg.append(path);
   });
   return svg;
 }
 
-function setIcon(holder, name) {
-  if (holder.dataset.icon === name) return;
-  holder.dataset.icon = name;
-  holder.replaceChildren(icon(name));
-}
-
-function humanize(value) {
-  if (value === undefined || value === null || value === '') return '';
-  const text = String(value).replace(/_/g, ' ');
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
+// ---------- formatting ----------
 
 function toMs(value) {
   if (!value) return NaN;
   return new Date(value).getTime();
 }
 
-function formatTime(value) {
+function clock(value) {
   const ms = toMs(value);
-  if (Number.isNaN(ms)) return value ? String(value) : '';
-  return new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+  if (Number.isNaN(ms)) return '';
+  return new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }
 
-function formatShortTime(value) {
+function when(value) {
   const ms = toMs(value);
   if (Number.isNaN(ms)) return '';
   const date = new Date(ms);
   return date.toDateString() === new Date().toDateString()
-    ? date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-    : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    ? clock(value)
+    : `${date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${clock(value)}`;
 }
 
-function formatDuration(ms) {
+function fullDate(value) {
+  const ms = toMs(value);
+  if (Number.isNaN(ms)) return value ? String(value) : '';
+  return new Date(ms).toLocaleString(undefined, {
+    month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
+  });
+}
+
+function dur(ms) {
   if (!Number.isFinite(ms) || ms < 0) return '';
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  const totalSeconds = Math.round(ms / 1000);
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, '0')}m`;
-  return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
+  if (ms < 1000) return ms < 100 ? `${Math.round(ms)} ms` : '<1s';
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
 }
 
-// Budget-style duration: "15m", "1h 30m" — no seconds noise.
-function formatLimit(ms) {
+// Budget-style duration: "15m", "1h 30m".
+function limitDur(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return '';
   const minutes = Math.round(ms / 60000);
-  if (minutes < 1) return formatDuration(ms);
+  if (minutes < 1) return dur(ms);
   if (minutes < 60) return `${minutes}m`;
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  return m ? `${h}h ${m}m` : `${h}h`;
-}
-
-function formatAgo(value) {
-  const ms = toMs(value);
-  if (Number.isNaN(ms)) return '';
-  const delta = Date.now() - ms;
-  if (delta < 45000) return 'just now';
-  if (delta < 3600 * 1000) return `${Math.round(delta / 60000)}m ago`;
-  if (delta < 24 * 3600 * 1000) return `${Math.round(delta / 3600000)}h ago`;
-  return formatShortTime(value);
+  const hours = Math.floor(minutes / 60);
+  return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
 }
 
 const integerFormat = new Intl.NumberFormat();
@@ -242,17 +259,18 @@ function moneyAmount(money) {
   return Number(money.amount);
 }
 
-function formatMoney(money) {
-  const amount = moneyAmount(money);
+function money(value) {
+  const amount = moneyAmount(value);
   if (Number.isNaN(amount)) return '';
-  const currency = money.currency || 'USD';
+  const currency = value.currency || 'USD';
+  let format;
   try {
-    return new Intl.NumberFormat(undefined, {
-      style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: amount > 0 && amount < 0.01 ? 4 : 2,
-    }).format(amount);
+    format = new Intl.NumberFormat(undefined, { style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2 });
   } catch {
     return `${amount} ${currency}`;
   }
+  if (amount > 0 && amount < 0.01) return `<${format.format(0.01)}`;
+  return format.format(amount);
 }
 
 // ISO 8601 duration ("PT15M", "P1DT2H", "PT90.5S") → milliseconds; NaN if unparseable.
@@ -260,8 +278,8 @@ function parseIsoDuration(value) {
   const match = /^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/
     .exec(String(value || ''));
   if (!match || match[0] === 'P' || match[0] === 'PT') return NaN;
-  const [, d, h, m, s] = match.map((part) => (part === undefined ? 0 : Number(part)));
-  return (((d * 24 + h) * 60 + m) * 60 + s) * 1000;
+  const [, d, hh, m, s] = match.map((part) => (part === undefined ? 0 : Number(part)));
+  return (((d * 24 + hh) * 60 + m) * 60 + s) * 1000;
 }
 
 function snippet(text, max = 90) {
@@ -269,13 +287,23 @@ function snippet(text, max = 90) {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
-// "C:\Users\me\AppData\Local\Temp\...\work\demo" → "work\demo" (full path goes in a tooltip).
-function shortFolder(path) {
-  const value = String(path || '');
-  const parts = value.split(/[\\/]+/).filter(Boolean);
-  if (parts.length <= 2) return value;
-  const sep = value.includes('\\') ? '\\' : '/';
-  return `…${sep}${parts.slice(-2).join(sep)}`;
+function baseName(path) {
+  const parts = String(path || '').split(/[\\/]+/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(path || '');
+}
+
+function plural(n, word, many) {
+  return `${n} ${n === 1 ? word : (many || `${word}s`)}`;
+}
+
+function humanize(value) {
+  if (value === undefined || value === null || value === '') return '';
+  const text = String(value).replace(/_/g, ' ');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function modeLabel(mode) {
+  return MODES[mode] || MODES.governed;
 }
 
 // ---------- task (run) semantics ----------
@@ -292,40 +320,33 @@ function isBaseline(run) {
   return Boolean(run) && run.mode === 'a_prime';
 }
 
-function statusInfo(run) {
-  if (awaitingInput(run)) return { key: 'input', label: 'Needs your answer', tone: 'warn', icon: 'question' };
-  switch (run && run.status) {
-    case 'pending': return { key: 'pending', label: 'Queued', tone: 'neutral', icon: 'clock' };
-    case 'running': return { key: 'running', label: 'Working', tone: 'accent', icon: 'live' };
-    case 'succeeded': return { key: 'succeeded', label: 'Done', tone: 'ok', icon: 'check' };
-    case 'failed': return { key: 'failed', label: 'Failed', tone: 'bad', icon: 'x' };
-    case 'stopped': return { key: 'stopped', label: 'Stopped', tone: 'neutral', icon: 'stop' };
-    default: return { key: 'unknown', label: humanize(run && run.status) || 'Unknown', tone: 'neutral', icon: 'pending' };
-  }
+const STATUS = {
+  running: { label: 'Running', icon: 'dot', cls: 'run' },
+  waiting: { label: 'Waiting for you', icon: 'question', cls: 'wait' },
+  succeeded: { label: 'Succeeded', icon: 'check', cls: 'ok' },
+  failed: { label: 'Failed', icon: 'x', cls: 'fail' },
+  stopped: { label: 'Stopped', icon: 'stop', cls: 'stop' },
+  queued: { label: 'Queued', icon: 'clock', cls: 'stop' },
+};
+
+function statusKey(run) {
+  if (awaitingInput(run)) return 'waiting';
+  if (run && run.status === 'pending') return 'queued';
+  return STATUS[run && run.status] ? run.status : 'stopped';
 }
 
-function statusBadge(className) {
-  const node = el('span', null, `status ${className || ''}`.trim());
-  const glyph = el('span', null, 'status-icon');
-  const label = el('span', null, 'status-label');
-  node.append(glyph, label);
-  node._refs = { glyph, label };
-  return node;
+function statusBadge(key, large) {
+  const s = STATUS[key];
+  return h('span', { class: `status s-${s.cls}${large ? ' lg' : ''}` }, icon(s.icon, key === 'running' ? 'pulse' : ''), s.label);
 }
 
-function updateStatusBadge(node, run, base) {
-  const info = statusInfo(run);
-  setClass(node, `status ${base || ''} tone-${info.tone} status-${info.key}`.replace(/\s+/g, ' ').trim());
-  setIcon(node._refs.glyph, info.icon);
-  setText(node._refs.label, info.label);
+function statusIcon(key) {
+  const s = STATUS[key];
+  return h('span', { class: `st-icon c-${s.cls}`, title: s.label }, icon(s.icon, key === 'running' ? 'pulse' : ''), srOnly(s.label));
 }
 
-// Stopped by the owner is neutral, not an error: only failures show as problems.
-function runProblem(run) {
-  if (!run || !run.error) return null;
-  if (run.status === 'failed') return { tone: 'bad', text: run.error };
-  if (run.status === 'stopped' && run.error.trim().toLowerCase() === 'stopped') return null;
-  return { tone: 'neutral', text: `${run.status === 'stopped' ? 'Stopped' : 'Note'}: ${run.error}` };
+function passBadge(pass) {
+  return h('span', { class: `status ${pass ? 's-ok' : 's-fail'}` }, icon(pass ? 'check' : 'x'), pass ? 'Pass' : 'Fail');
 }
 
 function runElapsedMs(run) {
@@ -348,11 +369,9 @@ function actorName(actorId) {
 // else the last /progress we saw. Null when queued, finished, or unknown.
 function currentStage(run, progress) {
   if (!isActive(run) || run.status === 'pending') return null;
-  const fromRun = run.currentPhase;
-  if (fromRun && STAGES[fromRun]) return fromRun;
+  if (run.currentPhase && STAGES[run.currentPhase]) return run.currentPhase;
   const fromProgress = progress && progress.phase;
-  if (fromProgress && STAGES[fromProgress]) return fromProgress;
-  return null;
+  return fromProgress && STAGES[fromProgress] ? fromProgress : null;
 }
 
 function phaseLabel(key) {
@@ -360,33 +379,64 @@ function phaseLabel(key) {
   return phase ? phase.label : '';
 }
 
-// "Build · Ant editing" / "Verify · Running reference tests" / "Waiting for your answer".
-function activityText(run, stage) {
-  if (!isActive(run)) return '';
-  if (awaitingInput(run)) return 'Waiting for your answer';
-  if (run.status === 'pending') return 'Queued';
-  if (!stage) return 'Starting';
-  const info = STAGES[stage];
-  const actor = actorIdFor(info, run);
-  const doing = actor ? `${actorName(actor)} ${info.verb}` : info.doing;
-  return `${phaseLabel(info.phase)} · ${doing}`;
+// ---------- model chip ----------
+
+function modelInfo(provider, host, location) {
+  const known = PROVIDERS[String(provider || '').toLowerCase()];
+  const loc = location || (known ? known.loc : (host ? 'remote' : ''));
+  return { label: known ? known.label : (provider || ''), loc };
 }
 
-// ---------- model / provider ----------
-
-function providerName(provider) {
-  if (!provider) return '';
-  return PROVIDERS[String(provider).toLowerCase()] || String(provider);
+function modelChip(m, compact) {
+  if (!m || !m.modelId) return null;
+  const { label, loc } = modelInfo(m.provider, m.host, m.location);
+  let where = '';
+  if (loc === 'local') where = compact || !m.host ? 'this computer' : `this computer, ${m.host}`;
+  else if (loc === 'cloud') where = 'cloud';
+  else if (loc) where = m.host || 'remote';
+  const tip = `${m.modelId}${label ? ` via ${label}` : ''}${m.host ? ` at ${m.host}` : ''}${loc ? ` (${loc})` : ''}`;
+  return h('span', { class: 'model', title: tip },
+    icon(loc === 'local' ? 'computer' : loc === 'cloud' ? 'cloud' : 'server'),
+    h('span', { class: 'mid' }, m.modelId),
+    label ? h('span', { class: 'prov' }, label) : null,
+    where ? h('span', {}, `· ${where}`) : null);
 }
 
-function modelWhere(provider, host, location) {
-  if (host) return String(host).replace(/^https?:\/\//, '').replace(/\/+$/, '');
-  if (location) return String(location);
-  return CLOUD_PROVIDERS.has(String(provider || '').toLowerCase()) ? 'cloud' : '';
+function agentModel(agent) {
+  if (!agent) return null;
+  if (agent.lastModelId) return { modelId: agent.lastModelId, provider: agent.lastProvider, host: agent.lastHost };
+  const models = Array.isArray(agent.models) ? agent.models : [];
+  return models.length ? models[models.length - 1] : null;
 }
 
-function modelLine(modelId, provider, host, location) {
-  return [modelId, providerName(provider), modelWhere(provider, host, location)].filter(Boolean).join(' · ');
+function fig(value, small, label, tone) {
+  return h('div', { class: `fig${tone ? ` c-${tone}` : ''}` },
+    h('div', { class: 'v num' }, value, small ? h('small', {}, small) : null),
+    h('div', { class: 'l' }, label));
+}
+
+function copyButton(text, label, announceText) {
+  const button = h('button', { class: 'copy-btn', type: 'button', title: text }, icon('copy'), label);
+  button.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      button.dataset.copied = '';
+      announce(announceText || `Copied ${label.toLowerCase()}`);
+      setTimeout(() => { delete button.dataset.copied; }, 1500);
+    } catch {
+      announce('Copy failed');
+    }
+  });
+  return button;
+}
+
+function emptyState(iconName, title, text, action) {
+  return h('div', { class: 'empty' }, h('div', { class: 'ill' }, icon(iconName)), h('strong', {}, title), text ? h('p', {}, text) : null, action || null);
+}
+
+// Critic / Grader notes: backtick spans become <code> text nodes.
+function codeText(text) {
+  return String(text || '').split('`').map((part, i) => (i % 2 ? h('code', {}, part) : part));
 }
 
 // ---------- API ----------
@@ -459,9 +509,11 @@ const app = {
   tab: 'overview',
   recentLimit: RECENT_PAGE,
   progressById: new Map(), // last known /progress per task (never cleared by a 204)
-  costById: new Map(), // agents totals per active task (for Now cards)
-  costCheckedAt: 0,
-  cancelRequested: new Set(), // tasks the owner cancelled that have not reached terminal yet
+  agentsById: new Map(), // /agents rollup per task shown on Now (cost + current model)
+  agentsCheckedAt: 0,
+  contractById: new Map(), // sealed contracts for Now cards (cost budget); immutable once read
+  cancelRequested: new Set(), // tasks the owner stopped that have not reached terminal yet
+  waitingIds: null, // tasks parked on a question at the last list poll (null before the first)
 };
 
 function projectById(id) {
@@ -497,6 +549,12 @@ function sortRecent(runs) {
   return [...runs].sort((a, b) => toMs(b.completedAt || b.createdAt) - toMs(a.completedAt || a.createdAt));
 }
 
+function agentsTotals(runId) {
+  if (detail && detail.runId === runId && detail.agents) return detail.agents.totals || null;
+  const agents = app.agentsById.get(runId);
+  return agents ? agents.totals || null : null;
+}
+
 // ---------- routing (hash: #project=<id>&task=<ULID>&tab=<tab>) ----------
 
 const TABS = ['overview', 'steps', 'changes', 'verdict'];
@@ -523,33 +581,30 @@ function hashFor({ project, task, tab }) {
   return text ? `#${text}` : '#';
 }
 
-function navigate(target, { replace = false } = {}) {
+function navigate(target) {
   const hash = hashFor(target);
-  if (replace) {
-    history.replaceState(null, '', hash === '#' ? location.pathname + location.search : hash);
-    applyRoute();
-  } else if (location.hash === hash || (hash === '#' && !location.hash)) {
-    applyRoute();
-  } else {
-    location.hash = hash;
-  }
+  if (location.hash === hash || (hash === '#' && !location.hash)) applyRoute();
+  else location.hash = hash;
 }
 
 function applyRoute() {
   const route = parseHash();
   const badId = route.task && !TASK_ID.test(route.task);
   const taskId = badId ? null : route.task;
+  const changedTask = taskId !== app.taskId;
   app.scope = route.project;
   app.tab = route.tab;
-  if (taskId !== app.taskId) selectTask(taskId);
+  if (changedTask) selectTask(taskId);
   showError($('route-error'), badId ? 'That link does not point to a task, so you are on Now instead.' : '');
   renderAll();
   if (narrowLayout.matches) setDrawer(false);
+  if (changedTask && routedOnce) $('main').focus({ preventScroll: true });
+  routedOnce = true;
 }
+let routedOnce = false;
 
 // ---------- list + projects + model polling ----------
 
-let listTimer = null;
 let listBusy = false;
 
 async function refreshList() {
@@ -558,11 +613,11 @@ async function refreshList() {
   try {
     const now = Date.now();
     const jobs = [refreshRuns()];
-    if (app.projectsSupported !== false ? now - app.projectsCheckedAt >= PROJECTS_POLL_MS
-      : now - app.projectsCheckedAt >= MODEL_POLL_MS) jobs.push(refreshProjects());
+    const projectsDue = app.projectsSupported === false ? MODEL_POLL_MS : PROJECTS_POLL_MS;
+    if (now - app.projectsCheckedAt >= projectsDue) jobs.push(refreshProjects());
     if (now - app.modelCheckedAt >= MODEL_POLL_MS) jobs.push(refreshSystemModel());
     await Promise.all(jobs);
-    await refreshActiveExtras();
+    await refreshSideData();
     renderAll();
   } finally {
     listBusy = false;
@@ -575,9 +630,23 @@ async function refreshRuns() {
     showError($('list-error'), '');
     app.runs = Array.isArray(data) ? data : [];
     app.runsLoaded = true;
+    announceNewQuestions();
   } catch (err) {
-    showError($('list-error'), `Could not load tasks: ${err.message}`);
+    showError($('list-error'), `Couldn't load tasks: ${err.message}`);
   }
+}
+
+function announceNewQuestions() {
+  const waiting = app.runs.filter(awaitingInput);
+  const ids = new Set(waiting.map((r) => r.runId));
+  if (app.waitingIds) {
+    const fresh = waiting.find((r) => !app.waitingIds.has(r.runId));
+    if (fresh) {
+      const where = runProjectName(fresh);
+      announce(`Ant asks you a question${where ? ` in ${where}` : ''}.`);
+    }
+  }
+  app.waitingIds = ids;
 }
 
 async function refreshProjects() {
@@ -605,13 +674,13 @@ async function refreshSystemModel() {
   }
 }
 
-// Per-active-task side data: the stage (only when the server does not send
-// currentPhase) and, while the Now view is on screen, the cost so far.
-async function refreshActiveExtras() {
+// Side data for the Now board: the stage of each active task (only when the server
+// does not send currentPhase), its agents rollup (cost + model) and its cost budget,
+// plus the final cost of the recently finished rows (fetched once — it never changes).
+async function refreshSideData() {
   const active = app.runs.filter(isActive);
   const activeIds = new Set(active.map((r) => r.runId));
   [...app.progressById.keys()].forEach((id) => { if (!activeIds.has(id) && id !== app.taskId) app.progressById.delete(id); });
-  [...app.costById.keys()].forEach((id) => { if (!activeIds.has(id)) app.costById.delete(id); });
 
   const jobs = [];
   active.forEach((run) => {
@@ -622,23 +691,34 @@ async function refreshActiveExtras() {
     });
   });
 
-  const nowVisible = !app.taskId;
-  if (nowVisible && Date.now() - app.costCheckedAt >= NOW_COST_POLL_MS) {
-    app.costCheckedAt = Date.now();
-    scopedRuns().filter(isActive).forEach((run) => {
-      if (run.runId === app.taskId) return;
+  if (!app.taskId) {
+    const scoped = scopedRuns();
+    const agentsDue = Date.now() - app.agentsCheckedAt >= NOW_COST_POLL_MS;
+    if (agentsDue) app.agentsCheckedAt = Date.now();
+    scoped.filter(isActive).forEach((run) => {
+      if (agentsDue) {
+        jobs.push(async () => {
+          const { status, data } = await getOnce(runPath(run.runId, '/agents'));
+          if (status === 200 && data) app.agentsById.set(run.runId, data);
+        });
+      }
+      if (!app.contractById.has(run.runId) && run.status === 'running') {
+        jobs.push(async () => {
+          const { status, data } = await getOnce(runPath(run.runId, '/contract'));
+          if (status === 200 && data) app.contractById.set(run.runId, data);
+        });
+      }
+    });
+    sortRecent(scoped.filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX).forEach((run) => {
+      const known = app.agentsById.get(run.runId);
+      if (known && known.final) return;
       jobs.push(async () => {
         const { status, data } = await getOnce(runPath(run.runId, '/agents'));
-        if (status === 200 && data && data.totals) app.costById.set(run.runId, data.totals);
+        app.agentsById.set(run.runId, { ...(status === 200 && data ? data : { totals: null }), final: true });
       });
     });
   }
   await runLimited(jobs, SIDE_REQUEST_CONCURRENCY);
-}
-
-function scheduleList() {
-  if (listTimer) clearInterval(listTimer);
-  listTimer = setInterval(refreshList, LIST_POLL_MS);
 }
 
 // ---------- keyed list sync (rows update in place; clicks never hit a detached node) ----------
@@ -671,114 +751,134 @@ function resetList(container) {
   container.replaceChildren();
 }
 
-// ---------- sidebar: projects nav ----------
+// ---------- top bar: default model ----------
+
+function renderSystemModel() {
+  const m = app.systemModel;
+  const top = $('system-model');
+  const side = $('side-model');
+  setHidden(top, !m);
+  setHidden(side, !m);
+  if (!m) return;
+  const sig = JSON.stringify(m);
+  const tip = [];
+  if (m.fallback && m.fallback.modelId) {
+    const f = m.fallback;
+    tip.push(`Fallback: ${f.modelId}${f.provider ? ` via ${modelInfo(f.provider).label}` : ''}${f.host ? ` at ${f.host}` : ''}`);
+  }
+  if (m.escalation && m.escalation.enabled) {
+    tip.push(`Escalation: ${[m.escalation.modelId, modelInfo(m.escalation.provider).label].filter(Boolean).join(' via ')}`);
+  }
+  renderInto(top, sig, () => [h('span', { class: 'lbl' }, 'Default model'), modelChip(m, true)]);
+  setAttr(top, 'title', tip.length ? tip.join('\n') : null);
+  renderInto(side, sig, () => ['Default model', h('div', {}, modelChip(m, true))]);
+}
+
+// ---------- sidebar: projects ----------
 
 function renderProjects() {
   const supported = app.projectsSupported === true;
   setHidden($('new-project-button'), !supported);
-  const allActive = app.runs.filter(isActive).length;
-  const items = [{ projectId: '', name: 'Now', activeTaskCount: allActive, home: true }];
+  setHidden($('projects-label'), !supported);
+  const active = app.runs.filter(isActive);
+  const items = [{ projectId: '', name: 'Now', active: active.length, waiting: active.filter(awaitingInput).length, home: true }];
   if (supported) {
+    const runsKnowProjects = app.runs.some((r) => r.projectId);
     visibleProjects().forEach((p) => {
-      const count = app.runsLoaded && app.runs.some((r) => r.projectId !== undefined)
-        ? app.runs.filter((r) => r.projectId === p.projectId && isActive(r)).length
-        : Number(p.activeTaskCount) || 0;
-      items.push({ ...p, activeTaskCount: count });
+      const mine = active.filter((r) => r.projectId === p.projectId);
+      items.push({
+        ...p,
+        active: runsKnowProjects ? mine.length : Number(p.activeTaskCount) || 0,
+        waiting: mine.filter(awaitingInput).length,
+      });
     });
   }
   syncList($('project-list'), items, (p) => p.projectId || '~now', createProjectItem, updateProjectItem);
 }
 
 function createProjectItem() {
-  const li = el('li', null, 'project-item');
-  const link = el('a', null, 'project-link');
-  const name = el('span', null, 'project-name');
-  const count = el('span', null, 'project-count');
-  link.append(name, count);
+  const link = h('a', { class: 'proj-link' });
+  const name = h('span', { class: 'name' });
+  const counts = h('span', { class: 'counts' });
+  link.append(name, counts);
   link.addEventListener('click', () => { if (narrowLayout.matches) setDrawer(false); });
-  li.append(link);
-  li._refs = { link, name, count };
+  const li = h('li', {}, link);
+  li._refs = { link, name, counts };
   return li;
 }
 
 function updateProjectItem(li, project) {
-  const { link, name, count } = li._refs;
+  const { link, name, counts } = li._refs;
   const selected = project.home ? !app.scope : app.scope === project.projectId;
   setAttr(link, 'href', project.home ? '#' : hashFor({ project: project.projectId }));
-  setAttr(link, 'aria-current', selected && !app.taskId ? 'page' : selected ? 'true' : null);
-  setClass(link, `project-link${selected ? ' is-selected' : ''}${project.home ? ' project-home' : ''}`);
-  setText(name, project.name);
+  setAttr(link, 'aria-current', selected && !app.taskId ? 'page' : null);
   setAttr(link, 'title', project.workingDir || null);
-  const n = Number(project.activeTaskCount) || 0;
-  setText(count, n > 0 ? String(n) : '');
-  setHidden(count, n === 0);
-  setAttr(count, 'aria-label', n > 0 ? `${n} active` : null);
+  setText(name, project.name);
+  renderInto(counts, `${project.active}:${project.waiting}`, () => (project.active ? [
+    h('span', { class: 'count', title: `${project.active} active` }, String(project.active), srOnly(' active')),
+    project.waiting ? h('span', { class: 'count wait', title: `${project.waiting} waiting for you` },
+      icon('question'), String(project.waiting), srOnly(' waiting for you')) : null,
+  ] : []));
+  setHidden(counts, !project.active);
 }
 
 // ---------- sidebar: task list ----------
 
 function renderTaskList() {
   setHidden($('list-loading'), app.runsLoaded);
-  if (!app.runsLoaded) return;
   const runs = scopedRuns();
   const active = sortActive(runs.filter(isActive));
   const recentAll = sortRecent(runs.filter((r) => !isActive(r)));
   const recent = recentAll.slice(0, app.recentLimit);
   const showProject = !app.scope && app.projectsSupported === true;
 
-  setHidden($('active-group'), active.length === 0);
-  setHidden($('recent-group'), recent.length === 0);
   syncList($('active-list'), active, (r) => r.runId, createTaskRow, (row, r) => updateTaskRow(row, r, showProject));
   syncList($('recent-list'), recent, (r) => r.runId, createTaskRow, (row, r) => updateTaskRow(row, r, showProject));
+  setHidden($('active-empty'), !app.runsLoaded || active.length > 0);
+  setHidden($('recent-empty'), !app.runsLoaded || recent.length > 0);
 
   const more = recentAll.length - recent.length;
   setHidden($('more-button'), more <= 0);
   setText($('more-button'), more > 0 ? `Show ${Math.min(more, RECENT_PAGE)} more` : '');
 
-  const empty = runs.length === 0;
-  setHidden($('list-empty'), !empty);
-  setText($('list-empty'), empty ? (app.scope ? 'No tasks in this project yet.' : 'No tasks yet.') : '');
   const scopeProject = app.scope ? projectById(app.scope) : null;
-  setText($('tasks-heading'), scopeProject ? `Tasks in ${scopeProject.name}` : 'Tasks');
+  setText($('tasks-scope'), `· ${scopeProject ? scopeProject.name : 'all projects'}`);
 }
 
 function createTaskRow() {
-  const li = el('li', null, 'task-item');
-  const link = el('a', null, 'task-row');
-  const top = el('span', null, 'task-row-top');
-  const status = statusBadge('task-row-status');
-  const when = el('span', null, 'task-row-when');
-  top.append(status, when);
-  const goal = el('span', null, 'task-row-goal');
-  const meta = el('span', null, 'task-row-meta');
-  link.append(top, goal, meta);
+  const st = h('span', { class: 'st' });
+  const goal = h('span', { class: 'goal' });
+  const meta = h('span', { class: 'meta' });
+  const link = h('a', { class: 'task-row' }, st, h('span', {}, goal, meta));
   link.addEventListener('click', () => { if (narrowLayout.matches) setDrawer(false); });
-  li.append(link);
-  li._refs = { link, status, when, goal, meta };
+  const li = h('li', {}, link);
+  li._refs = { link, st, goal, meta };
   return li;
 }
 
 function updateTaskRow(li, run, showProject) {
-  const { link, status, when, goal, meta } = li._refs;
-  const selected = run.runId === app.taskId;
-  setAttr(link, 'href', hashFor({ project: app.scope, task: run.runId }));
-  setAttr(link, 'aria-current', selected ? 'page' : null);
-  setClass(link, `task-row${selected ? ' is-selected' : ''}`);
-  updateStatusBadge(status, run, 'task-row-status');
-  const active = isActive(run);
-  setText(when, active ? formatDuration(runElapsedMs(run)) : formatAgo(run.completedAt || run.createdAt));
-  setAttr(when, 'title', formatTime(run.createdAt));
-  setText(goal, snippet(run.goal, 120) || '(no goal)');
-  setAttr(goal, 'title', run.goal || null);
+  const r = li._refs;
+  const key = statusKey(run);
+  setAttr(r.link, 'href', hashFor({ project: app.scope, task: run.runId }));
+  setAttr(r.link, 'aria-current', run.runId === app.taskId ? 'page' : null);
+  renderInto(r.st, key, () => statusIcon(key));
+  setText(r.goal, run.goal || '(no goal)');
+  setAttr(r.goal, 'title', run.goal || null);
+
   const parts = [];
-  if (showProject) parts.push(runProjectName(run));
-  if (active && run.status !== 'pending') parts.push(activityText(run, currentStage(run, app.progressById.get(run.runId))));
-  const text = parts.filter(Boolean).join(' · ');
-  setText(meta, text);
-  setHidden(meta, !text);
+  if (showProject) parts.push(runProjectName(run) || baseName(run.workingDir));
+  if (key === 'waiting') parts.push(h('span', { class: 'wait-txt' }, 'Needs your answer'));
+  else if (isActive(run)) {
+    const stage = currentStage(run, app.progressById.get(run.runId));
+    parts.push(`${stage ? phaseLabel(STAGES[stage].phase) : STATUS[key].label} · ${dur(runElapsedMs(run))}`);
+  } else {
+    parts.push(`${STATUS[key].label} · ${when(run.completedAt || run.createdAt)}`);
+  }
+  const sig = parts.map((p) => (typeof p === 'string' ? p : `<${p.textContent}>`)).join('|');
+  renderInto(r.meta, sig, () => parts.flatMap((p, i) => (i ? [' · ', p] : [p])));
 }
 
-// ---------- Now view ----------
+// ---------- Now board ----------
 
 function renderNow() {
   const project = app.scope ? projectById(app.scope) : null;
@@ -788,147 +888,211 @@ function renderNow() {
   const showProject = !app.scope && app.projectsSupported === true;
 
   setText($('now-title'), project ? project.name : 'Now');
-  setHidden($('now-eyebrow'), !project);
-  setText($('now-eyebrow'), project ? 'Project' : '');
-  const meta = $('project-meta');
+  const sub = $('now-sub');
   if (project) {
-    const bits = [shortFolder(project.workingDir)];
-    if (project.channelId) bits.push(`Telegram: ${project.channelId}`);
-    bits.push(project.defaultRunMode === 'a_prime' ? 'Baseline mode' : 'Governed');
-    setText(meta, bits.join(' · '));
-    setAttr(meta, 'title', project.workingDir || null);
-  }
-  setHidden(meta, !project);
-
-  let sub = '';
-  if (app.runsLoaded) {
-    if (active.length === 0) sub = '';
-    else {
-      const projects = new Set(active.map((r) => r.projectId || r.workingDir));
-      const waiting = active.filter(awaitingInput).length;
-      sub = `${active.length} task${active.length === 1 ? '' : 's'} in progress`;
-      if (!app.scope && app.projectsSupported && projects.size > 1) sub += ` across ${projects.size} projects`;
-      if (waiting) sub += ` · ${waiting} need${waiting === 1 ? 's' : ''} your answer`;
+    renderInto(sub, `p:${project.workingDir}`, () => [
+      h('span', { class: 'folder', title: project.workingDir }, icon('folder'), project.workingDir), ' ',
+      copyButton(project.workingDir, 'Copy path', 'Copied path')]);
+  } else {
+    let text = '';
+    if (app.runsLoaded) {
+      if (active.length === 0) text = 'Nothing is running';
+      else {
+        const places = new Set(active.map((r) => r.projectId || r.workingDir)).size;
+        const waiting = active.filter(awaitingInput).length;
+        text = `${plural(active.length, 'task')} working${app.projectsSupported ? ` in ${plural(places, 'project')}` : ''}`
+          + `${waiting ? ` · ${waiting} waiting for you` : ''}`;
+      }
     }
+    renderInto(sub, `t:${text}`, () => text);
   }
-  setText($('now-sub'), sub);
-  setHidden($('now-sub'), !sub);
 
-  syncList($('now-cards'), active, (r) => r.runId, createNowCard, (card, r) => updateNowCard(card, r, showProject));
+  syncList($('now-cards'), active, (r) => r.runId, createTaskCard, (card, r) => updateTaskCard(card, r, showProject));
   const empty = app.runsLoaded && active.length === 0;
   setHidden($('now-empty'), !empty);
-  setText($('now-empty-text'), empty
-    ? (project ? `Nothing is running in ${project.name}.` : 'Nothing is running right now.')
-    : '');
+  if (empty) {
+    renderInto($('now-empty'), project ? `p:${project.name}` : 'all', () => emptyState('dot',
+      project ? `Nothing running in ${project.name}` : 'Nothing is running',
+      'Start a task and the agent working on it shows up here.',
+      h('button', { class: 'btn btn-primary', type: 'button', onclick: openTaskDialog }, icon('plus'),
+        project ? `New task for ${project.name}` : 'New task')));
+  }
 
-  setHidden($('finished-section'), finished.length === 0);
-  syncList($('finished-list'), finished, (r) => r.runId, createFinishedRow, (row, r) => updateFinishedRow(row, r, showProject));
+  syncList($('finished-list'), finished, (r) => r.runId, createRecentRow, (row, r) => updateRecentRow(row, r, showProject));
+  setHidden($('finished-empty'), !app.runsLoaded || finished.length > 0);
 }
 
-function createNowCard() {
-  const li = el('li', null, 'now-card');
-  const link = el('a', null, 'now-card-link');
-  const top = el('span', null, 'now-card-top');
-  const project = el('span', null, 'now-card-project');
-  const status = statusBadge('now-card-status');
-  top.append(project, status);
-  const goal = el('span', null, 'now-card-goal');
-  const doing = el('span', null, 'now-card-doing');
-  const who = el('span', null, 'now-card-who');
-  const what = el('span', null, 'now-card-what');
-  doing.append(who, what);
-  const phases = el('span', null, 'mini-phases');
-  phases.setAttribute('aria-hidden', 'true');
-  const foot = el('span', null, 'now-card-foot');
-  const elapsed = el('span', null, 'now-card-elapsed');
-  const cost = el('span', null, 'now-card-cost');
-  foot.append(elapsed, cost);
-  link.append(top, goal, doing, phases, foot);
-  li.append(link);
-  li._refs = { link, project, status, goal, who, what, phases, elapsed, cost };
-  return li;
+function stageDetail(run, stage, agents) {
+  if (awaitingInput(run)) return 'asking you';
+  if (!stage) return run.status === 'pending' ? 'waiting for a free runner' : 'starting';
+  const info = STAGES[stage];
+  if (info.phase === 'build') {
+    const ant = agents && Array.isArray(agents.agents)
+      ? agents.agents.find((a) => a.actorId === 'ide-ant' || a.actorId === 'baseline-ant') : null;
+    return ant && ant.lastStepNumber > 0 ? `step ${ant.lastStepNumber} in progress` : 'in progress';
+  }
+  return info.detail || '';
 }
 
-function updateNowCard(li, run, showProject) {
-  const r = li._refs;
-  setAttr(r.link, 'href', hashFor({ project: app.scope, task: run.runId }));
-  const projectName = showProject ? runProjectName(run) : '';
-  setText(r.project, projectName || shortFolder(run.workingDir));
-  setClass(r.project, `now-card-project${projectName ? '' : ' is-folder'}`);
-  setAttr(r.project, 'title', run.workingDir || null);
-  updateStatusBadge(r.status, run, 'now-card-status');
-  setText(r.goal, snippet(run.goal, 160) || '(no goal)');
+function miniPipe(run, stage, agents) {
+  const phases = isBaseline(run) ? BASELINE_PHASES : PHASES;
+  const current = stage ? phases.findIndex((p) => p.key === STAGES[stage].phase) : -1;
+  const waiting = awaitingInput(run);
+  const label = current >= 0 ? phases[current].label : run.status === 'pending' ? 'Queued' : 'Plan';
+  return h('div', { class: 'mini-pipe' },
+    h('ol', { 'aria-hidden': 'true' }, phases.map((p, i) => h('li', {
+      class: i < current ? 'done' : i === current ? `current${waiting ? ' wait' : ''}` : '',
+    }))),
+    h('span', {}, h('span', { class: 'stage' }, label), h('span', { class: 'muted' }, ` · ${stageDetail(run, stage, agents)}`),
+      current >= 0 ? srOnly(`, stage ${current + 1} of ${phases.length}`) : null));
+}
 
-  const stage = currentStage(run, app.progressById.get(run.runId));
+function whoLine(run, stage, agents) {
   const info = stage ? STAGES[stage] : null;
   const actor = actorIdFor(info, run);
-  let who = 'No agent active';
-  let what = activityText(run, stage);
-  if (awaitingInput(run)) { who = 'You'; what = 'The agent is waiting for your answer'; }
-  else if (run.status === 'pending') { who = 'Queued'; what = 'Waiting for a free runner'; }
-  else if (actor) { who = actorName(actor); what = `${phaseLabel(info.phase)} · ${info.verb}`; }
-  else if (info) { who = phaseLabel(info.phase); what = info.doing; }
-  setText(r.who, who);
-  setText(r.what, what);
-  setClass(li, `now-card${actor ? ' has-agent' : ''}${awaitingInput(run) ? ' needs-input' : ''}`);
-
-  const phases = isBaseline(run) ? BASELINE_PHASES : PHASES;
-  const reached = info ? phases.findIndex((p) => p.key === info.phase) : -1;
-  const sig = `${phases.length}:${reached}`;
-  if (r.phases.dataset.sig !== sig) {
-    r.phases.dataset.sig = sig;
-    r.phases.replaceChildren(...phases.map((p, i) => el('span', null,
-      `mini-phase ${i < reached ? 'is-done' : i === reached ? 'is-current' : 'is-upcoming'}`)));
+  if (run.status === 'pending') return h('div', { class: 'who' }, 'Queued - no agent working yet');
+  if (!actor) {
+    return h('div', { class: 'who' }, info ? `${humanize(info.detail)} - no agent working` : 'Starting - no agent working yet');
   }
-
-  setText(r.elapsed, formatDuration(runElapsedMs(run)));
-  setAttr(r.elapsed, 'title', `Started ${formatTime(run.createdAt)}`);
-  const totals = app.costById.get(run.runId) || (detail && detail.runId === run.runId && detail.agents ? detail.agents.totals : null);
-  setText(r.cost, totals ? `${formatMoney(totals.cost)} so far` : '');
+  const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
+  return h('div', { class: 'who' },
+    h('span', {}, h('span', { class: 'agent' }, actorName(actor)), awaitingInput(run) ? ' is waiting for your answer' : ' is working'),
+    modelChip(agentModel(agent), true));
 }
 
-function createFinishedRow() {
-  const li = el('li', null, 'finished-item');
-  const link = el('a', null, 'finished-row');
-  const status = statusBadge('finished-status');
-  const goal = el('span', null, 'finished-goal');
-  const meta = el('span', null, 'finished-meta');
-  link.append(status, goal, meta);
-  li.append(link);
-  li._refs = { link, status, goal, meta };
+function createTaskCard(run) {
+  const goalId = `tc-${run.runId}`;
+  const top = h('div', { class: 'tc-top' });
+  const goalLink = h('a', {});
+  const main = h('div', { class: 'tc-main' }, h('h3', { class: 'tc-goal', id: goalId }, goalLink));
+  const pipe = h('div', {});
+  const who = h('div', {});
+  main.append(pipe, who);
+  const figs = h('div', { class: 'tc-figs' });
+  const ask = askBox(run.runId, false);
+  const card = h('article', { class: 'card task-card', 'aria-labelledby': goalId }, top, main, figs, ask.section);
+  card._refs = { top, goalLink, pipe, who, figs, ask };
+  return card;
+}
+
+function updateTaskCard(card, run, showProject) {
+  const r = card._refs;
+  const key = statusKey(run);
+  setClass(card, `card task-card${key === 'waiting' ? ' is-waiting' : ''}`);
+  const projectName = showProject ? runProjectName(run) : '';
+  renderInto(r.top, `${projectName}|${run.projectId}|${run.workingDir}|${run.createdAt}|${key}`, () => [
+    projectName && run.projectId
+      ? h('a', { class: 'proj', href: hashFor({ project: run.projectId }) }, projectName)
+      : h('span', { class: 'proj', title: run.workingDir }, projectName || baseName(run.workingDir)),
+    h('span', {}, `· started ${clock(run.createdAt)}`),
+    statusBadge(key)]);
+  setAttr(r.goalLink, 'href', hashFor({ project: app.scope, task: run.runId }));
+  setText(r.goalLink, run.goal || '(no goal)');
+
+  const agents = app.agentsById.get(run.runId) || null;
+  const stage = currentStage(run, app.progressById.get(run.runId));
+  const pipeSig = `${stage}|${key}|${stageDetail(run, stage, agents)}|${run.mode}`;
+  renderInto(r.pipe, pipeSig, () => miniPipe(run, stage, agents));
+  const actor = actorIdFor(stage ? STAGES[stage] : null, run);
+  const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
+  renderInto(r.who, `${stage}|${key}|${JSON.stringify(agentModel(agent))}`, () => whoLine(run, stage, agents));
+
+  const totals = agents ? agents.totals : null;
+  const contract = app.contractById.get(run.runId);
+  const budget = contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '';
+  const spent = totals && totals.cost ? money(totals.cost) : money({ amount: 0, currency: 'USD' });
+  renderInto(r.figs, `${dur(runElapsedMs(run))}|${spent}|${budget}`, () => [
+    fig(dur(runElapsedMs(run)), null, 'elapsed'), fig(spent, budget, 'cost')]);
+
+  updateAskBox(r.ask, run);
+}
+
+// Question box: one per card / one banner on the task page. Created once and only its
+// text updated, so a half-typed answer survives every poll.
+function askBox(runId, banner) {
+  const fieldId = `ans-${runId}${banner ? '-b' : ''}`;
+  const who = h('span', {}, 'Ant asks');
+  const question = h('p', { class: 'ask-q' });
+  const textarea = h('textarea', { class: 'input', id: fieldId, rows: '1', placeholder: 'Your answer', maxlength: '4000' });
+  const button = h('button', { class: 'btn btn-primary', type: 'submit' }, icon('send'), 'Send answer');
+  const error = h('p', { class: 'field-error ask-error', hidden: true });
+  const form = h('form', { class: 'ask-form', novalidate: true },
+    h('label', { class: 'sr-only', for: fieldId }, 'Your answer'), textarea, button);
+  const section = h('section', { class: `ask${banner ? ' banner' : ''}`, 'aria-label': 'Ant asks you', hidden: true },
+    h('div', { class: 'ask-head' }, icon('question'), who), question, form, error);
+  const box = { section, who, question, textarea, button, error, runId };
+  form.addEventListener('submit', (event) => { event.preventDefault(); sendAnswer(box); });
+  return box;
+}
+
+function updateAskBox(box, run) {
+  const waiting = awaitingInput(run);
+  setHidden(box.section, !waiting);
+  if (!waiting) return;
+  setText(box.who, 'Ant asks');
+  setText(box.question, run.pendingQuestion);
+}
+
+async function sendAnswer(box) {
+  const answer = box.textarea.value.trim();
+  if (!answer) {
+    showError(box.error, 'Type an answer first.');
+    box.textarea.focus();
+    return;
+  }
+  box.button.disabled = true;
+  try {
+    await api(runPath(box.runId, '/answer'), { method: 'POST', body: JSON.stringify({ answer }) });
+    box.textarea.value = '';
+    showError(box.error, '');
+    announce('Answer sent to Ant');
+    // Optimistically clear the question; the next poll is authoritative.
+    const listed = app.runs.find((r) => r.runId === box.runId);
+    if (listed) delete listed.pendingQuestion;
+    if (detail && detail.runId === box.runId && detail.run) {
+      detail.run = { ...detail.run, pendingQuestion: null };
+      scheduleDetail(0);
+    }
+    renderAll();
+  } catch (err) {
+    showError(box.error, `Couldn't send the answer: ${err.message}`);
+  } finally {
+    box.button.disabled = false;
+  }
+}
+
+function createRecentRow() {
+  const s = h('span', { class: 's' });
+  const g = h('span', { class: 'g' });
+  const p = h('span', { class: 'p' });
+  const w = h('span', { class: 'w' });
+  const o = h('span', { class: 'o' });
+  const c = h('span', { class: 'c num' });
+  const link = h('a', { class: 'rrow' }, s, g, p, w, o, c);
+  const li = h('li', {}, link);
+  li._refs = { link, s, g, p, w, o, c };
   return li;
 }
 
-function updateFinishedRow(li, run, showProject) {
-  const r = li._refs;
-  setAttr(r.link, 'href', hashFor({ project: app.scope, task: run.runId }));
-  updateStatusBadge(r.status, run, 'finished-status');
-  setText(r.goal, snippet(run.goal, 110) || '(no goal)');
-  const bits = [];
-  if (showProject) bits.push(runProjectName(run));
-  bits.push(formatAgo(run.completedAt || run.createdAt));
-  const took = run.completedAt ? formatDuration(runElapsedMs(run)) : '';
-  if (took) bits.push(`took ${took}`);
-  setText(r.meta, bits.filter(Boolean).join(' · '));
+function outcomeChecks(run) {
+  const criteria = run.outcome && Array.isArray(run.outcome.successCriteria) ? run.outcome.successCriteria : [];
+  if (!criteria.length) return null;
+  return { passed: criteria.filter((c) => String(c.status).toLowerCase() === 'pass').length, total: criteria.length };
 }
 
-// ---------- system model (sidebar header) ----------
-
-function renderSystemModel() {
-  const node = $('system-model');
-  const m = app.systemModel;
-  if (!m) { setHidden(node, true); return; }
-  const where = m.location || modelWhere(m.provider, m.host);
-  setText(node, `Model: ${m.modelId}${m.provider ? ` via ${providerName(m.provider)}` : ''}${where ? ` (${where})` : ''}`);
-  const tip = [modelLine(m.modelId, m.provider, m.host, m.location)];
-  if (m.fallback && m.fallback.modelId) {
-    tip.push(`Fallback: ${modelLine(m.fallback.modelId, m.fallback.provider, m.fallback.host, m.fallback.location)}`);
-  }
-  if (m.escalation && m.escalation.enabled) {
-    tip.push(`Escalation: ${[m.escalation.modelId, providerName(m.escalation.provider)].filter(Boolean).join(' via ')}`);
-  }
-  setAttr(node, 'title', tip.join('\n'));
-  setHidden(node, false);
+function updateRecentRow(li, run, showProject) {
+  const r = li._refs;
+  const key = statusKey(run);
+  setAttr(r.link, 'href', hashFor({ project: app.scope, task: run.runId }));
+  setAttr(r.link, 'title', run.completedAt ? `Finished ${fullDate(run.completedAt)}` : null);
+  renderInto(r.s, key, () => statusBadge(key));
+  setText(r.g, run.goal || '(no goal)');
+  setText(r.p, showProject ? runProjectName(run) : '');
+  setText(r.w, when(run.completedAt || run.createdAt));
+  const checks = outcomeChecks(run);
+  setText(r.o, run.status === 'stopped' || !checks ? `after ${dur(runElapsedMs(run))}` : `${checks.passed}/${checks.total} checks`);
+  const totals = agentsTotals(run.runId);
+  setText(r.c, totals && totals.cost ? money(totals.cost) : '');
 }
 
 // ---------- page frame ----------
@@ -954,10 +1118,8 @@ function renderTitles() {
   // parked on a question (including right after answering in this page).
   const waiting = (run && awaitingInput(run))
     || app.runs.some((r) => awaitingInput(r) && !(run && r.runId === run.runId));
-  const prefix = waiting ? 'Input needed · ' : '';
-  const full = `${prefix}${title} · ${BASE_TITLE}`;
+  const full = `${waiting ? 'Input needed · ' : ''}${title} · ${BASE_TITLE}`;
   if (document.title !== full) document.title = full;
-  setText($('topbar-title'), app.taskId ? 'Task' : title);
 }
 
 // ---------- detail state + polling ----------
@@ -965,7 +1127,6 @@ function renderTitles() {
 let detail = null;
 let detailTimer = null;
 let generation = 0;
-let lastAnnounced = '';
 
 function newDetailState(runId) {
   return {
@@ -987,6 +1148,7 @@ function newDetailState(runId) {
     renderedLedgerKey: '',
     renderedDiff: undefined,
     lastStatusKey: '',
+    ask: null,
   };
 }
 
@@ -1071,10 +1233,10 @@ async function pollDetailOnce(state, gen) {
 
   if (failure && failure.key === 'run') {
     const notFound = failure.error.status === 404;
-    showError($('detail-error'), notFound ? 'This task does not exist on this host.' : `Could not load the task: ${failure.error.message}`);
+    showError($('detail-error'), notFound ? 'This task does not exist on this host.' : `Couldn't load the task: ${failure.error.message}`);
     if (notFound) { setHidden($('detail-body'), true); state.done = true; return; }
   } else if (failure) {
-    showError($('detail-error'), `Could not load ${failure.key}: ${failure.error.message}`);
+    showError($('detail-error'), `Couldn't load ${failure.key === 'ledger' ? 'steps' : failure.key}: ${failure.error.message}`);
   } else {
     showError($('detail-error'), '');
   }
@@ -1120,155 +1282,158 @@ function replaceRunInList(run) {
 function selectTask(taskId) {
   stopDetailPolling();
   app.taskId = taskId;
-  lastAnnounced = '';
   resetList($('agents'));
   resetList($('checks'));
   resetList($('timeline'));
-  $('changes').replaceChildren();
-  $('verdict').replaceChildren();
-  $('pipeline').replaceChildren();
-  $('detail-facts').replaceChildren();
-  $('crumbs').replaceChildren();
+  resetList($('pipeline'));
+  ['changes', 'verdict', 'detail-figs', 'crumbs', 'about', 'detail-status', 'detail-activity',
+    'steps-empty', 'changes-empty'].forEach((id) => { $(id).replaceChildren(); delete $(id).dataset.sig; });
   showError($('answer-error'), '');
   showError($('detail-error'), '');
   $('answer').value = '';
   setCancelConfirm(false);
   setHidden($('detail-body'), true);
   detail = taskId ? newDetailState(taskId) : null;
-  if (taskId) {
-    pollDetail(generation);
-    if (narrowLayout.matches) $('detail').focus({ preventScroll: true });
-  }
+  if (taskId) pollDetail(generation);
 }
 
-// ---------- detail rendering ----------
+// ---------- task view ----------
 
 function renderDetail(state) {
   if (!state.run || detail !== state) return;
   setHidden($('detail-body'), false);
-  renderCrumbs(state);
-  renderSummary(state);
+  renderHeader(state);
   renderQuestion(state);
   renderPipeline(state);
   renderTabs(state);
   renderAgents(state);
   renderChecks(state);
-  renderLimits(state);
+  renderAbout(state);
   renderTimeline(state);
   renderChanges(state);
   renderVerdict(state);
-  announce(state);
+  announceStatus(state);
 }
 
-function announce(state) {
-  const info = statusInfo(state.run);
-  const key = info.key;
+function announceStatus(state) {
+  const key = statusKey(state.run);
   if (state.lastStatusKey && state.lastStatusKey !== key) {
-    const text = key === 'input' ? 'The agent is asking you a question.' : `Task status: ${info.label}.`;
-    if (text !== lastAnnounced) { $('announcer').textContent = text; lastAnnounced = text; }
+    announce(key === 'waiting' ? 'Ant asks you a question.' : `Task ${STATUS[key].label.toLowerCase()}.`);
   }
   state.lastStatusKey = key;
 }
 
-function renderCrumbs(state) {
-  const run = state.run;
-  const crumbs = [{ label: 'Now', href: '#' }];
-  const projectId = run.projectId || app.scope;
-  const project = projectId && app.projectsSupported ? projectById(projectId) : null;
-  if (project || run.projectName) {
-    crumbs.push({ label: project ? project.name : run.projectName, href: project ? hashFor({ project: project.projectId }) : null });
-  }
-  crumbs.push({ label: 'Task', current: true });
-  const sig = JSON.stringify(crumbs);
-  const list = $('crumbs');
-  if (list.dataset.sig === sig) return;
-  list.dataset.sig = sig;
-  list.replaceChildren(...crumbs.map((c) => {
-    const li = el('li', null, 'crumb');
-    if (c.current) {
-      li.append(el('span', c.label, 'crumb-current'));
-      li.lastChild.setAttribute('aria-current', 'page');
-    } else if (c.href) {
-      const a = el('a', c.label, 'crumb-link');
-      a.href = c.href;
-      li.append(a);
-    } else {
-      li.append(el('span', c.label));
-    }
-    return li;
-  }));
+function stepCount(state) {
+  const outcomeSteps = state.run.outcome ? Number(state.run.outcome.totalSteps) || 0 : 0;
+  return Math.max(state.ledger.length, outcomeSteps);
 }
 
-function renderSummary(state) {
+function renderHeader(state) {
   const { run, contract } = state;
-  const holder = $('detail-status');
-  if (!holder.firstChild) holder.append(statusBadge('summary-status-badge'));
-  updateStatusBadge(holder.firstChild, run, 'summary-status-badge');
-
+  const projectId = run.projectId || null;
+  const project = projectId && app.projectsSupported ? projectById(projectId) : null;
+  const projectName = runProjectName(run);
+  renderInto($('crumbs'), `${projectName}|${projectId}|${run.workingDir}`, () => [
+    projectName ? (project || projectId
+      ? h('a', { href: hashFor({ project: projectId }) }, projectName)
+      : h('span', {}, projectName)) : null,
+    h('span', { class: 'folder', title: run.workingDir }, icon('folder'), baseName(run.workingDir)),
+    copyButton(run.workingDir, 'Copy path', 'Copied path')]);
   setText($('detail-title'), run.goal || '(no goal)');
-  const stage = currentStage(run, state.progress);
+
+  const key = statusKey(run);
+  renderInto($('detail-status'), key, () => statusBadge(key, true));
+
   const active = isActive(run);
   if (!active) app.cancelRequested.delete(run.runId);
   const stopping = active && app.cancelRequested.has(run.runId);
-  const activity = stopping
-    ? (run.status === 'pending' ? 'Cancel requested — it stops as soon as a runner picks it up' : 'Stopping — cancel requested')
-    : activityText(run, stage);
-  setText($('detail-activity'), activity);
-  setClass($('detail-activity'), `summary-activity${awaitingInput(run) ? ' tone-warn' : ''}`);
-  setHidden($('detail-activity'), !activity);
-
   const confirmOpen = !$('cancel-confirm').hidden;
   setHidden($('cancel-button'), !active || confirmOpen || stopping);
   if (!active && confirmOpen) setCancelConfirm(false);
-  setAttr($('copy-id'), 'title', `Task ID ${run.runId} — click to copy`);
 
-  const facts = [];
-  const projectName = runProjectName(run);
-  if (projectName || run.workingDir) {
-    facts.push({ key: 'project', text: [projectName, shortFolder(run.workingDir)].filter(Boolean).join(' · '), title: run.workingDir });
-  }
+  const stage = currentStage(run, state.progress);
+  const steps = stepCount(state);
+  const nowSig = `${key}|${stage}|${stopping}|${run.completedAt}|${steps}|${JSON.stringify(agentModel(liveAgent(state)))}|${run.stopReason || ''}`;
+  renderInto($('detail-activity'), nowSig, () => nowLine(state, stage, stopping, steps));
+
+  const problem = run.status === 'failed' && run.error ? run.error : '';
+  renderInto($('run-problem'), problem, () => (problem ? [icon('alert'), h('span', {}, problem)] : []));
+  setHidden($('run-problem'), !problem);
+
+  // Figures: checks, cost of budget, time of limit, steps of max.
   const checks = checkSummary(state);
-  if (checks.total > 0) {
-    facts.push({ key: 'checks', text: `${checks.passed} of ${checks.total} checks ${active ? 'passing' : 'passed'}`, tone: checks.failed > 0 && !active ? 'bad' : '' });
-  }
-  const spentMoney = state.agents && state.agents.totals ? state.agents.totals.cost : null;
-  if (contract && contract.costBudget) {
-    const spent = spentMoney || { amount: 0, currency: contract.costBudget.currency };
-    const ratio = moneyAmount(spent) / moneyAmount(contract.costBudget);
-    facts.push({ key: 'cost', text: `${formatMoney(spent)} of ${formatMoney(contract.costBudget)}`, title: 'Cost so far of the cost budget', tone: ratio >= 0.8 ? 'warn' : '' });
-  } else if (spentMoney) {
-    facts.push({ key: 'cost', text: `${formatMoney(spentMoney)} spent` });
-  }
+  let checkFig;
+  if (!checks.total) checkFig = ['None', null, contract ? 'checks set' : 'checks'];
+  else if (checks.judged) checkFig = [`${checks.passed} / ${checks.total}`, null, 'checks passed', !active && checks.failed ? 'fail' : ''];
+  else checkFig = [active ? 'Not yet' : 'Not checked', null, plural(checks.total, 'check')];
+  const totals = state.agents && state.agents.totals;
+  const spent = totals && totals.cost ? totals.cost : { amount: 0, currency: contract && contract.costBudget ? contract.costBudget.currency : 'USD' };
   const timeoutMs = contract ? parseIsoDuration(contract.timeout) : NaN;
-  const elapsed = runElapsedMs(run);
-  if (Number.isFinite(timeoutMs)) {
-    facts.push({ key: 'time', text: `${formatDuration(elapsed)} of ${formatLimit(timeoutMs)}`, title: active ? 'Elapsed of the time limit' : 'Took, of the time limit', tone: active && elapsed / timeoutMs >= 0.8 ? 'warn' : '' });
-  } else {
-    facts.push({ key: 'time', text: `${active ? '' : 'Took '}${formatDuration(elapsed)}` });
+  const figs = [
+    checkFig,
+    [money(spent), contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '', 'cost'],
+    [dur(runElapsedMs(run)), Number.isFinite(timeoutMs) ? ` of ${limitDur(timeoutMs)}` : '', active ? 'elapsed' : 'time'],
+    [String(steps), contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '', 'steps'],
+  ];
+  renderInto($('detail-figs'), JSON.stringify(figs), () => figs.map((f) => fig(...f)));
+}
+
+function liveAgent(state) {
+  if (!isActive(state.run)) return null;
+  const stage = currentStage(state.run, state.progress);
+  const actor = actorIdFor(stage ? STAGES[stage] : null, state.run);
+  if (!actor) return null;
+  const agents = state.agents && Array.isArray(state.agents.agents) ? state.agents.agents : [];
+  return agents.find((a) => a.actorId === actor) || { actorId: actor };
+}
+
+// "Build · Ant is working · model" / "Finished at… · took…" / "Stopped at… after…".
+function nowLine(state, stage, stopping, steps) {
+  const { run } = state;
+  if (stopping) {
+    return h('span', { class: 'outcome-note' }, run.status === 'pending'
+      ? 'Stop requested - it stops as soon as a runner picks it up.'
+      : 'Stopping - stop requested.');
   }
-  if (isBaseline(run)) facts.push({ key: 'mode', text: 'Baseline (ungoverned)', title: 'Runs without the Critic and Grader' });
-  facts.push({ key: 'started', text: `Started ${formatShortTime(run.createdAt)}`, title: formatTime(run.createdAt) });
-
-  syncList($('detail-facts'), facts, (f) => f.key, (f) => el('li', null, `fact fact-${f.key}`), (li, f) => {
-    setText(li, f.text);
-    setAttr(li, 'title', f.title || null);
-    setClass(li, `fact fact-${f.key}${f.tone ? ` tone-${f.tone}` : ''}`);
-  });
-
-  const problem = runProblem(run);
-  const node = $('run-problem');
-  setText(node, problem ? problem.text : '');
-  setClass(node, `problem tone-${problem ? problem.tone : 'neutral'}`);
-  setHidden(node, !problem);
+  if (run.status === 'pending') return h('span', { class: 'outcome-note' }, 'Queued - waiting for a free runner.');
+  if (isActive(run)) {
+    const info = stage ? STAGES[stage] : null;
+    const agent = liveAgent(state);
+    const parts = [h('b', {}, info ? phaseLabel(info.phase) : 'Plan'), '·'];
+    if (agent) {
+      parts.push(h('span', {}, h('b', {}, actorName(agent.actorId)),
+        awaitingInput(run) ? ' is waiting for your answer' : ' is working'));
+      parts.push(modelChip(agentModel(agent), true));
+    } else {
+      parts.push(h('span', {}, info ? info.detail : 'starting'));
+    }
+    return parts;
+  }
+  const at = clock(run.completedAt);
+  const took = dur(runElapsedMs(run));
+  if (run.status === 'stopped') {
+    // Who stopped it is not recorded yet; a future stopReason fills this slot.
+    const by = run.stopReason ? ` (${humanize(run.stopReason)})` : '';
+    const tail = steps === 0 ? ', before the first step. No files were changed.' : '.';
+    return h('span', { class: 'outcome-note' }, `Stopped${by} at ${at} after ${took}${tail}`);
+  }
+  return h('span', { class: 'outcome-note' }, `Finished at ${at} · took ${took}`);
 }
 
 function renderQuestion(state) {
-  const hasQuestion = awaitingInput(state.run);
-  setHidden($('question-panel'), !hasQuestion);
-  setText($('question-text'), hasQuestion ? state.run.pendingQuestion : '');
+  const { run } = state;
+  if (!state.ask) {
+    // The banner reuses the static #question-panel markup.
+    state.ask = {
+      section: $('question-panel'), who: $('question-title'), question: $('question-text'),
+      textarea: $('answer'), button: $('answer-button'), error: $('answer-error'), runId: state.runId,
+    };
+  }
+  state.ask.runId = state.runId;
+  updateAskBox(state.ask, run);
 }
 
-// ---- pipeline (4 phases + end marker) ----
+// ---- pipeline (4 phases + end) ----
 
 function phaseMarks(progress) {
   const history = progress && Array.isArray(progress.history) ? progress.history : [];
@@ -1283,15 +1448,12 @@ function computePipeline(state) {
   const marks = phaseMarks(state.progress);
   const active = isActive(run);
   const finishedMark = marks.find((m) => m.phase === 'finished');
+  const rejected = run.status === 'failed' && Boolean(run.outcome);
 
   const firstStart = new Map();
-  const lastStage = new Map();
-  const markPhase = (m) => (STAGES[m.phase] ? STAGES[m.phase].phase : null);
   marks.forEach((m) => {
-    const key = markPhase(m);
-    if (!key) return;
-    if (!firstStart.has(key)) firstStart.set(key, toMs(m.startedAt));
-    lastStage.set(key, m.phase);
+    const key = STAGES[m.phase] ? STAGES[m.phase].phase : null;
+    if (key && !firstStart.has(key)) firstStart.set(key, toMs(m.startedAt));
   });
 
   let reached = -1;
@@ -1307,7 +1469,6 @@ function computePipeline(state) {
     for (let k = i + 1; k < phases.length; k += 1) {
       if (firstStart.has(phases[k].key)) return firstStart.get(phases[k].key);
     }
-    if (finishedMark) return toMs(finishedMark.startedAt);
     const terminalMark = marks.find((m) => TERMINAL_PHASES.has(m.phase));
     if (terminalMark) return toMs(terminalMark.startedAt);
     if (!active && run.completedAt) return toMs(run.completedAt);
@@ -1316,124 +1477,105 @@ function computePipeline(state) {
 
   const items = phases.map((p, i) => {
     const start = firstStart.get(p.key);
-    let duration = start !== undefined ? endOfPhase(i) - start : NaN;
+    let ms = start !== undefined ? endOfPhase(i) - start : NaN;
     let status;
-    if (run.status === 'pending') status = 'upcoming';
+    if (run.status === 'pending') status = 'todo';
     else if (active) {
       if (i < reached) status = firstStart.has(p.key) ? 'done' : 'skipped';
-      else if (i === reached) status = awaitingInput(run) ? 'paused' : 'current';
-      else status = 'upcoming';
-      if (i === reached && start === undefined) duration = runElapsedMs(run);
+      else if (i === reached) status = 'current';
+      else status = 'todo';
+      if (i === reached && start === undefined) ms = runElapsedMs(run);
+    } else if (run.status === 'succeeded') {
+      status = firstStart.has(p.key) || reached === -1 ? 'done' : 'skipped';
+    } else if (rejected) {
+      // A governed task the judges did not accept: everything ran, the verdict failed.
+      status = i === phases.length - 1 ? 'failed' : 'done';
     } else if (reached === -1) {
-      status = run.status === 'succeeded' ? 'done' : i === 0 ? (run.status === 'failed' ? 'failed' : 'stopped') : 'not-reached';
+      status = 'unreached';
     } else if (i < reached) {
       status = firstStart.has(p.key) ? 'done' : 'skipped';
     } else if (i === reached) {
-      if (finishedMark || run.status === 'succeeded') status = 'done';
-      else status = run.status === 'failed' ? 'failed' : 'stopped';
+      status = finishedMark ? 'done' : run.status === 'failed' ? 'failed' : 'stopped';
     } else {
-      status = finishedMark || run.status === 'succeeded' ? 'skipped' : 'not-reached';
+      status = 'unreached';
     }
-    return { ...p, status, duration, stage: lastStage.get(p.key) };
+    return { ...p, status, ms };
   });
 
   let end;
-  if (active) end = { status: 'upcoming', label: 'Finish' };
-  else if (run.status === 'succeeded') end = { status: 'done', label: 'Done' };
-  else if (run.status === 'failed') end = { status: 'failed', label: 'Failed' };
-  else end = { status: 'stopped', label: 'Stopped' };
-  return { items, end, liveStage };
+  if (active) end = { cls: 'faint', icon: null, label: 'Done' };
+  else if (run.status === 'succeeded') end = { cls: 'c-ok', icon: 'check', label: 'Done' };
+  else if (run.status === 'failed') end = { cls: 'c-fail', icon: 'x', label: rejected ? 'Not accepted' : 'Failed' };
+  else end = { cls: 'c-stop', icon: 'stop', label: 'Stopped' };
+  return { items, end, liveStage, rejected };
 }
 
-const PHASE_ICON = {
-  done: 'check', current: 'live', paused: 'question', upcoming: 'pending',
-  failed: 'x', stopped: 'stop', skipped: 'skip', 'not-reached': 'pending',
+const PHASE_SPOKEN = {
+  done: 'done', current: 'in progress', todo: 'not started', failed: 'not accepted',
+  unreached: 'not reached', skipped: 'skipped', stopped: 'stopped here',
 };
-const PHASE_STATE_TEXT = {
-  done: 'done', current: 'in progress', paused: 'waiting for you', upcoming: 'not started',
-  failed: 'failed here', stopped: 'stopped here', skipped: 'skipped', 'not-reached': 'not reached',
-};
-
-function phaseSub(item, state) {
-  if (item.status === 'current') {
-    const info = STAGES[state.liveStage || item.stage];
-    const actor = actorIdFor(info, state.run);
-    const who = actor ? actorName(actor) : info ? info.doing : '';
-    return [who, formatDuration(item.duration)].filter(Boolean).join(' · ');
-  }
-  if (item.status === 'paused') return 'Waiting for you';
-  if (item.status === 'done') return formatDuration(item.duration);
-  if (item.status === 'skipped') return 'Skipped';
-  if (item.status === 'failed') return 'Failed here';
-  if (item.status === 'stopped') return 'Stopped here';
-  return '';
-}
 
 function renderPipeline(state) {
-  const { items, end, liveStage } = computePipeline(state);
-  const ctx = { run: state.run, liveStage };
-  const all = [...items.map((item) => ({ ...item, sub: phaseSub(item, ctx) })),
-    { key: 'end', label: end.label, status: end.status, sub: '', end: true }];
-  syncList($('pipeline'), all, (p) => p.key, createPhaseItem, updatePhaseItem);
-}
-
-function createPhaseItem() {
-  const li = el('li', null, 'phase');
-  const marker = el('span', null, 'phase-marker');
-  const text = el('span', null, 'phase-text');
-  const label = el('span', null, 'phase-label');
-  const state = srOnly('');
-  const sub = el('span', null, 'phase-sub');
-  text.append(label, state, sub);
-  li.append(marker, text);
-  li._refs = { marker, label, state, sub };
-  return li;
-}
-
-function updatePhaseItem(li, item) {
-  const r = li._refs;
-  setClass(li, `phase phase-${item.status}${item.end ? ' phase-end' : ''}`);
-  setAttr(li, 'aria-current', item.status === 'current' || item.status === 'paused' ? 'step' : null);
-  setIcon(r.marker, item.end ? (item.status === 'upcoming' ? 'flag' : PHASE_ICON[item.status]) : PHASE_ICON[item.status]);
-  setText(r.label, item.label);
-  // The visible sub already says "Failed here" / "Waiting for you" / "Skipped".
-  const spoken = item.end || ['failed', 'stopped', 'paused', 'skipped'].includes(item.status) ? '' : `: ${PHASE_STATE_TEXT[item.status]}`;
-  setText(r.state, spoken);
-  setText(r.sub, item.sub);
-  setHidden(r.sub, !item.sub);
+  const { run } = state;
+  const { items, end, liveStage, rejected } = computePipeline(state);
+  const waiting = awaitingInput(run);
+  const all = items.map((p) => {
+    let sub;
+    let glyph = null;
+    let tone = 'faint';
+    if (p.status === 'done') { glyph = 'check'; tone = 'c-ok'; sub = Number.isFinite(p.ms) ? dur(p.ms) : 'done'; }
+    else if (p.status === 'current') {
+      glyph = 'dot'; tone = waiting ? 'c-wait' : 'c-run';
+      const actor = actorIdFor(liveStage ? STAGES[liveStage] : null, run);
+      sub = `${waiting ? 'waiting for you' : actor ? `${actorName(actor)} now` : 'now'} · ${dur(p.ms)}`;
+    } else if (p.status === 'failed') { glyph = 'x'; tone = 'c-fail'; sub = rejected ? 'not accepted' : 'failed here'; }
+    else if (p.status === 'stopped') { glyph = 'stop'; tone = 'c-stop'; sub = 'stopped here'; }
+    else if (p.status === 'unreached') { glyph = 'dash'; sub = 'not reached'; }
+    else if (p.status === 'skipped') { glyph = 'dash'; sub = 'skipped'; }
+    else sub = 'next';
+    const spoken = p.status === 'failed' && !rejected ? 'failed here' : PHASE_SPOKEN[p.status];
+    return { key: p.key, label: p.label, cls: `${p.status}${p.status === 'current' && waiting ? ' wait' : ''}`, glyph, tone, sub, spoken };
+  });
+  all.push({ key: 'end', end });
+  setClass($('pipeline'), `pipe${isBaseline(run) ? ' pipe-3' : ''}`);
+  syncList($('pipeline'), all, (p) => p.key, () => h('li', {}), (li, p) => {
+    if (p.end) {
+      setClass(li, 'end');
+      renderInto(li, JSON.stringify(p.end), () => h('span', { class: `end-txt ${p.end.cls}` },
+        p.end.icon ? icon(p.end.icon) : null, p.end.label));
+      return;
+    }
+    setClass(li, p.cls);
+    setAttr(li, 'aria-label', `${p.label}: ${p.spoken}`);
+    setAttr(li, 'aria-current', p.status === 'current' || p.cls.startsWith('current') ? 'step' : null);
+    renderInto(li, `${p.cls}|${p.glyph}|${p.sub}`, () => [
+      h('span', { class: 'bar' }),
+      h('span', { class: 'ph' }, p.glyph ? h('span', { class: `st-icon ${p.tone}` },
+        icon(p.glyph, p.glyph === 'dot' && !waiting ? 'pulse' : '')) : null, p.label),
+      h('span', { class: 'sub' }, p.sub)]);
+  });
 }
 
 // ---- tabs ----
 
-function tabAvailability(state) {
-  const verdictReady = Boolean(state.acceptance || state.run.outcome);
-  return { overview: true, steps: true, changes: true, verdict: verdictReady };
-}
-
 function renderTabs(state) {
-  const available = tabAvailability(state);
-  let tab = app.tab;
-  if (!available[tab]) tab = 'overview';
   TABS.forEach((name) => {
     const button = $(`tab-${name}`);
-    const selected = name === tab;
+    const selected = name === app.tab;
     setAttr(button, 'aria-selected', selected ? 'true' : 'false');
     setAttr(button, 'tabindex', selected ? '0' : '-1');
-    setAttr(button, 'aria-disabled', available[name] ? null : 'true');
-    setAttr(button, 'title', available[name] ? null : 'Available once the task has a result');
-    setClass(button, `tab${selected ? ' is-selected' : ''}${available[name] ? '' : ' is-disabled'}`);
     setHidden($(`panel-${name}`), !selected);
   });
-
-  const steps = state.ledger.length;
-  setText($('steps-count'), steps > 0 ? ` (${steps})` : '');
-  const files = state.diff && Array.isArray(state.diff.entries) ? state.diff.entries.length : 0;
-  setText($('changes-count'), files > 0 ? ` (${files})` : '');
+  setText($('steps-count'), String(stepCount(state)));
+  setHidden($('steps-count'), false);
+  const files = state.diff && Array.isArray(state.diff.entries) ? state.diff.entries.length : null;
+  const filesKnown = files !== null || (!isActive(state.run) && !lateArtifactsPending(state).diff);
+  setText($('changes-count'), String(files || 0));
+  setHidden($('changes-count'), !filesKnown);
 }
 
 function selectTab(name, { focus = false } = {}) {
-  if (!detail || !detail.run) return;
-  if (!tabAvailability(detail)[name]) return;
+  if (!detail || !detail.run || !TABS.includes(name)) return;
   app.tab = name;
   history.replaceState(null, '', hashFor({ project: app.scope, task: app.taskId, tab: name }));
   renderTabs(detail);
@@ -1441,131 +1583,53 @@ function selectTab(name, { focus = false } = {}) {
 }
 
 function onTabKey(event) {
-  const order = TABS.filter((t) => detail && detail.run && tabAvailability(detail)[t]);
-  const current = order.indexOf(app.tab);
+  const current = TABS.indexOf(app.tab);
   let next = null;
-  if (event.key === 'ArrowRight') next = order[(current + 1) % order.length];
-  else if (event.key === 'ArrowLeft') next = order[(current - 1 + order.length) % order.length];
-  else if (event.key === 'Home') next = order[0];
-  else if (event.key === 'End') next = order[order.length - 1];
+  if (event.key === 'ArrowRight') next = TABS[(current + 1) % TABS.length];
+  else if (event.key === 'ArrowLeft') next = TABS[(current - 1 + TABS.length) % TABS.length];
+  else if (event.key === 'Home') next = TABS[0];
+  else if (event.key === 'End') next = TABS[TABS.length - 1];
   if (next) { event.preventDefault(); selectTab(next, { focus: true }); }
 }
 
 // ---- overview: agents ----
 
-function actorPhaseIndex(actorId) {
-  const actor = ACTORS[actorId];
-  return actor ? PHASES.findIndex((p) => p.key === actor.phase) : -1;
-}
-
-function agentState(agent, state, liveActor) {
-  const { run } = state;
-  if (!isActive(run)) return 'done';
-  if (agent.actorId === liveActor) return 'working';
-  const stage = currentStage(run, state.progress);
-  const current = stage ? PHASES.findIndex((p) => p.key === STAGES[stage].phase) : -1;
-  const mine = actorPhaseIndex(agent.actorId);
-  if (mine >= 0 && current > mine) return 'done';
-  return 'waiting';
-}
-
 function renderAgents(state) {
+  const { run } = state;
   const agents = state.agents && Array.isArray(state.agents.agents) ? [...state.agents.agents] : [];
-  const stage = awaitingInput(state.run) ? null : currentStage(state.run, state.progress);
-  const live = stage ? actorIdFor(STAGES[stage], state.run) : null;
-  if (live && !agents.some((a) => a.actorId === live)) agents.push({ actorId: live, placeholder: true });
+  const live = liveAgent(state);
+  if (live && !agents.some((a) => a.actorId === live.actorId)) agents.push({ actorId: live.actorId, placeholder: true });
 
-  syncList($('agents'), agents, (a) => a.actorId, createAgentRow, (row, a) => updateAgentRow(row, a, agentState(a, state, live)));
+  syncList($('agents'), agents, (a) => a.actorId, () => h('li', {}), (li, agent) => {
+    const known = ACTORS[agent.actorId] || { name: agent.actorId, role: '', av: '?' };
+    const isLive = Boolean(live) && live.actorId === agent.actorId;
+    const model = agentModel(agent);
+    const extraModels = Array.isArray(agent.models) && agent.models.length > 1 ? agent.models.length - 1 : 0;
+    const role = [known.role,
+      agent.calls ? plural(agent.calls, 'call') : isLive ? 'first call in progress' : '',
+      agent.totalDurationMs ? dur(agent.totalDurationMs) : ''].filter(Boolean).join(' · ');
+    const tokens = agent.placeholder ? '' : `${formatTokens(agent.inputTokens)} in · ${formatTokens(agent.outputTokens)} out`
+      + `${agent.cacheReadTokens || agent.cacheCreationTokens ? ` · cache ${formatTokens(agent.cacheReadTokens)} read, ${formatTokens(agent.cacheCreationTokens)} written` : ''}`;
+    setClass(li, `agent-row${isLive ? ' active' : ''}`);
+    renderInto(li, JSON.stringify([isLive, awaitingInput(run), role, model, extraModels, agent.cost, tokens]), () => [
+      h('span', { class: 'avatar', 'aria-hidden': 'true' }, known.av || '?'),
+      h('div', {},
+        h('div', { class: 'nm' }, h('b', {}, known.name), isLive ? statusBadge(awaitingInput(run) ? 'waiting' : 'running') : null),
+        h('div', { class: 'role', title: tokens || null }, role),
+        modelChip(model, false),
+        extraModels ? h('span', { class: 'faint', title: agent.models.map((m) => m.modelId).join(', ') }, ` +${plural(extraModels, 'more model')}`) : null),
+      h('div', { class: 'cost' }, h('div', { class: 'v num' }, agent.cost ? money(agent.cost) : money({ amount: 0 })), h('div', { class: 'l' }, 'cost'))]);
+  });
+
   const empty = agents.length === 0;
-  setHidden($('agents-empty'), !empty);
-  setText($('agents-empty'), empty ? (isActive(state.run) ? 'No agent has started yet.' : 'No agent activity was recorded.') : '');
-
-  const totals = state.agents && state.agents.totals;
-  setText($('agents-totals'), totals && totals.calls > 0
-    ? `${formatMoney(totals.cost)} · ${formatDuration(totals.totalDurationMs)} model time`
+  const emptyNode = $('agents-empty');
+  setHidden(emptyNode, !empty);
+  setText(emptyNode.firstChild, empty
+    ? (run.status === 'stopped' ? 'No agent ran before the task stopped.'
+      : isActive(run) ? 'No agent has started yet.' : 'No agent activity was recorded.')
     : '');
-}
-
-function createAgentRow() {
-  const li = el('li', null, 'agent');
-  const details = el('details', null, 'agent-details');
-  const summary = el('summary', null, 'agent-row');
-  const who = el('span', null, 'agent-who');
-  const name = el('span', null, 'agent-name');
-  const role = el('span', null, 'agent-role');
-  const model = el('span', null, 'agent-model');
-  who.append(name, role, model);
-  const stateNode = el('span', null, 'agent-state');
-  const stateIcon = el('span', null, 'agent-state-icon');
-  const stateText = el('span', null, 'agent-state-text');
-  stateNode.append(stateIcon, stateText);
-  const cost = el('span', null, 'agent-cost');
-  const time = el('span', null, 'agent-time');
-  summary.append(who, stateNode, cost, time);
-  const more = el('dl', null, 'agent-more');
-  details.append(summary, more);
-  li.append(details);
-  li._refs = { name, role, model, stateNode, stateIcon, stateText, cost, time, more };
-  return li;
-}
-
-const AGENT_STATE = {
-  working: { label: 'Working', icon: 'live' },
-  waiting: { label: 'Waiting', icon: 'pending' },
-  done: { label: 'Done', icon: 'check' },
-};
-
-function updateAgentRow(li, agent, agentStatus) {
-  const r = li._refs;
-  const known = ACTORS[agent.actorId] || { name: agent.actorId, role: 'Agent' };
-  setClass(li, `agent agent-${agentStatus}`);
-  setText(r.name, known.name);
-  setText(r.role, known.role);
-  const shown = AGENT_STATE[agentStatus];
-  setClass(r.stateNode, `agent-state agent-state-${agentStatus}`);
-  setIcon(r.stateIcon, shown.icon);
-  setText(r.stateText, shown.label);
-
-  // Which model this agent uses (AB#822; hidden when the server does not report it).
-  const lastModel = agent.lastModelId
-    ? modelLine(agent.lastModelId, agent.lastProvider, agent.lastHost)
-    : Array.isArray(agent.models) && agent.models.length > 0
-      ? modelLine(agent.models[agent.models.length - 1].modelId, agent.models[agent.models.length - 1].provider, agent.models[agent.models.length - 1].host)
-      : '';
-  setText(r.model, lastModel ? `${agentStatus === 'working' ? 'Using ' : ''}${lastModel}` : '');
-  setHidden(r.model, !lastModel);
-
-  if (agent.placeholder) {
-    setText(r.cost, '');
-    setText(r.time, 'starting');
-    if (r.more.dataset.sig !== 'placeholder') {
-      r.more.dataset.sig = 'placeholder';
-      r.more.replaceChildren(el('dt', 'Activity'), el('dd', 'No finished model call yet.'));
-    }
-    return;
-  }
-  setText(r.cost, formatMoney(agent.cost));
-  setText(r.time, formatDuration(agent.totalDurationMs));
-  setAttr(r.time, 'title', 'Model time');
-
-  const sig = JSON.stringify([agent.calls, agent.inputTokens, agent.outputTokens, agent.cacheReadTokens,
-    agent.cacheCreationTokens, agent.lastCallAt, agent.lastStepNumber, agent.models]);
-  if (r.more.dataset.sig === sig) return;
-  r.more.dataset.sig = sig;
-  const rows = [];
-  const add = (term, value) => { if (value) rows.push(el('dt', term), el('dd', value)); };
-  add('Attempts', `${integerFormat.format(agent.calls)} (including retries)`);
-  add('Tokens', `${formatTokens(agent.inputTokens)} in · ${formatTokens(agent.outputTokens)} out`);
-  if (agent.cacheReadTokens || agent.cacheCreationTokens) {
-    add('Cache', `${formatTokens(agent.cacheReadTokens)} read · ${formatTokens(agent.cacheCreationTokens)} written`);
-  }
-  add('Last active', `${formatAgo(agent.lastCallAt)}${agent.lastStepNumber > 0 ? ` · step ${agent.lastStepNumber}` : ''}`);
-  if (Array.isArray(agent.models) && agent.models.length > 0) {
-    agent.models.forEach((m) => {
-      add('Model', `${modelLine(m.modelId, m.provider, m.host)} — ${integerFormat.format(m.calls || 0)} attempt${m.calls === 1 ? '' : 's'}${m.cost ? `, ${formatMoney(m.cost)}` : ''}`);
-    });
-  }
-  r.more.replaceChildren(...rows);
+  const totals = state.agents && state.agents.totals;
+  setText($('agents-totals'), totals && totals.calls ? `${plural(totals.calls, 'call')} · ${money(totals.cost)}` : '');
 }
 
 // ---- overview: checks ----
@@ -1598,68 +1662,60 @@ function checkSummary(state) {
     if (s === 'pass') passed += 1;
     else if (s === 'fail') failed += 1;
   });
-  return { total: criteria.length, passed, failed, statuses, criteria };
+  return { total: criteria.length, passed, failed, judged: passed + failed > 0, statuses, criteria };
 }
 
 function renderChecks(state) {
   const summary = checkSummary(state);
-  setText($('checks-count'), summary.total > 0 ? `${summary.passed} of ${summary.total} passed` : '');
-  syncList($('checks'), summary.criteria, (c) => c.id, createCheckRow, (row, c) => updateCheckRow(row, c, summary.statuses.get(c.id)));
+  const active = isActive(state.run);
+  setText($('checks-count'), summary.total && summary.judged ? `${summary.passed} of ${summary.total} passed` : '');
+  syncList($('checks'), summary.criteria, (c) => c.id, () => h('li', { class: 'check' }), (li, c) => {
+    const result = summary.statuses.get(c.id);
+    let glyph;
+    let text;
+    let cls;
+    if (result === 'pass') { glyph = 'check'; text = 'Passed'; cls = 'c-ok'; }
+    else if (result === 'fail') { glyph = 'x'; text = 'Failed'; cls = 'c-fail'; }
+    else if (active) { glyph = 'clock'; text = 'Checked after Build'; cls = 'faint'; }
+    else { glyph = 'dash'; text = 'Not checked'; cls = 'faint'; }
+    const kind = CHECK_KINDS[c.checkKind] || humanize(c.checkKind);
+    renderInto(li, JSON.stringify([glyph, c.description, kind, c.holdout]), () => [
+      h('span', { class: cls }, icon(glyph)),
+      h('div', {}, h('div', { class: 'd' }, c.description || c.id),
+        h('div', { class: 'k' }, h('span', { class: `r ${cls}` }, text), ` · ${kind}`,
+          c.holdout ? h('span', { title: 'Withheld from the agent; only the Critic evaluates it.' }, ' · hidden from the agent') : null))]);
+  });
   let empty = '';
   if (summary.total === 0) {
-    empty = state.contract ? 'This task has no checks.' : isActive(state.run) ? 'Checks appear once planning is done.' : 'No checks were recorded.';
+    empty = state.contract ? 'No checks were set for this task.'
+      : active ? 'Checks appear once planning is done.' : 'No checks were recorded for this task.';
   }
   setText($('checks-empty'), empty);
   setHidden($('checks-empty'), !empty);
 }
 
-function createCheckRow() {
-  const li = el('li', null, 'check');
-  const mark = el('span', null, 'check-icon');
-  const body = el('span', null, 'check-body');
-  const title = el('span', null, 'check-title');
-  const meta = el('span', null, 'check-meta');
-  body.append(title, meta);
-  const status = el('span', null, 'check-status');
-  li.append(mark, body, status);
-  li._refs = { mark, title, meta, status };
-  return li;
+function renderAbout(state) {
+  const { run, contract } = state;
+  const projectName = runProjectName(run);
+  const rows = [
+    projectName ? ['Project', projectName] : null,
+    ['Folder', 'folder'],
+    ['Started', fullDate(run.createdAt)],
+    run.completedAt ? ['Finished', fullDate(run.completedAt)] : null,
+    ['Mode', modeLabel(run.mode)],
+    contract && contract.tokenBudget ? ['Token limit', integerFormat.format(contract.tokenBudget)] : null,
+    ['Task ID', 'id'],
+  ].filter(Boolean);
+  renderInto($('about'), JSON.stringify([rows, run.workingDir, run.runId]), () => rows.flatMap(([term, value]) => {
+    let dd;
+    if (value === 'folder') dd = h('dd', {}, h('span', { class: 'mono' }, run.workingDir), copyButton(run.workingDir, 'Copy', 'Copied path'));
+    else if (value === 'id') dd = h('dd', {}, copyButton(run.runId, 'Copy task ID', 'Copied task ID'));
+    else dd = h('dd', {}, value);
+    return [h('dt', {}, term), dd];
+  }));
 }
 
-function updateCheckRow(li, criterion, status) {
-  const r = li._refs;
-  const key = status === 'pass' ? 'passed' : status === 'fail' ? 'failed' : 'open';
-  setClass(li, `check check-${key}`);
-  setIcon(r.mark, key === 'passed' ? 'check' : key === 'failed' ? 'x' : 'pending');
-  setText(r.title, criterion.description || criterion.id);
-  const meta = [CHECK_KINDS[criterion.checkKind] || humanize(criterion.checkKind)];
-  if (criterion.holdout) meta.push('hidden from the agent');
-  setText(r.meta, meta.filter(Boolean).join(' · '));
-  setAttr(r.meta, 'title', criterion.holdout ? 'Withheld from the agent; only the Critic evaluates it.' : null);
-  setText(r.status, key === 'passed' ? 'Passed' : key === 'failed' ? 'Failed' : 'Not checked yet');
-}
-
-function renderLimits(state) {
-  const { contract, run } = state;
-  const node = $('limits');
-  if (!contract) { setText(node, ''); setHidden(node, true); return; }
-  const steps = Math.max(state.ledger.length, run.outcome ? Number(run.outcome.totalSteps) || 0 : 0);
-  const parts = [];
-  if (!isBaseline(run)) parts.push(`${steps} of ${contract.maxSteps} steps used`);
-  if (contract.tokenBudget) parts.push(`token budget ${integerFormat.format(contract.tokenBudget)}`);
-  setText(node, parts.join(' · '));
-  setHidden(node, parts.length === 0);
-}
-
-// ---- steps (timeline) ----
-
-function actionTarget(action) {
-  const input = action && action.input && typeof action.input === 'object' ? action.input : {};
-  if (typeof input.path === 'string') return input.path;
-  if (typeof input.directory === 'string') return input.directory;
-  if (typeof input.question === 'string') return snippet(input.question, 80);
-  return '';
-}
+// ---- steps ----
 
 function stringify(value) {
   if (value === undefined || value === null) return '';
@@ -1667,30 +1723,93 @@ function stringify(value) {
   return text.length > OUTPUT_MAX_CHARS ? `${text.slice(0, OUTPUT_MAX_CHARS)}\n… (${text.length - OUTPUT_MAX_CHARS} more characters)` : text;
 }
 
-function renderTimeline(state) {
-  const entries = state.ledger;
-  let empty = '';
-  if (entries.length === 0) {
-    if (isBaseline(state.run)) empty = 'Baseline tasks do not record steps.';
-    else empty = isActive(state.run) ? 'No steps yet.' : 'No steps were recorded.';
-  }
-  setText($('steps-empty'), empty);
-  setHidden($('steps-empty'), !empty);
-  const key = `${entries.length}:${entries.length ? entries[entries.length - 1].finishedAt : ''}`;
-  if (key === state.renderedLedgerKey) return;
-  state.renderedLedgerKey = key;
-  // Keyed by step number: an expanded step stays expanded across polls.
-  syncList($('timeline'), [...entries].reverse(), (e) => e.stepNumber, createStepRow, updateStepRow);
+function stepTarget(action) {
+  const input = action && action.input && typeof action.input === 'object' ? action.input : {};
+  if (typeof input.path === 'string' && input.path) return input.path;
+  if (typeof input.directory === 'string' && input.directory) return input.directory;
+  if (action && action.kind === 'list_files') return 'project root';
+  if (typeof input.command === 'string') return snippet(input.command, 60);
+  return '';
 }
 
-function createStepRow(entry) {
-  const li = el('li', null, 'step');
+function testSummary(observed) {
+  if (!observed || observed.lastTestExitCode === undefined || observed.lastTestExitCode === null) return '';
+  const match = /Failed:\s+(\d+), Passed:\s+(\d+)/.exec(observed.lastTestOutput || '');
+  if (match) return `Tests failing - ${match[1]} of ${Number(match[1]) + Number(match[2])} fail (exit ${observed.lastTestExitCode})`;
+  return `Last test run exited ${observed.lastTestExitCode}`;
+}
+
+function stepTags(entry) {
+  const tags = [];
+  const output = entry.actualResult && entry.actualResult.output && typeof entry.actualResult.output === 'object'
+    ? entry.actualResult.output : {};
+  if (Array.isArray(output.entries)) tags.push(plural(output.entries.length, 'entry', 'entries'));
+  if (typeof output.bytesRead === 'number') tags.push(`${output.bytesRead} bytes read`);
+  if (typeof output.occurrencesReplaced === 'number') tags.push(plural(output.occurrencesReplaced, 'replacement'));
+  const results = entry.verificationResult && Array.isArray(entry.verificationResult.criteriaResults)
+    ? entry.verificationResult.criteriaResults : [];
+  if (results.length) {
+    const pass = results.filter((c) => String(c.status).toLowerCase() === 'pass').length;
+    tags.push(h('span', { class: pass === results.length ? 'gate' : 'c-fail' }, `Checks ${pass}/${results.length} pass after this`));
+  }
+  if (entry.gate1Verdict && entry.gate1Verdict.verdict) {
+    const verdict = String(entry.gate1Verdict.verdict).toLowerCase();
+    tags.push(h('span', { class: verdict === 'proceed' || verdict === 'pass' ? 'gate' : 'c-wait' }, `Gate 1: ${verdict}`));
+  }
+  return tags;
+}
+
+function renderTimeline(state) {
+  const { run } = state;
+  const entries = state.ledger;
+  const active = isActive(run);
+  let emptyTitle = '';
+  let emptyText = '';
+  if (entries.length === 0 && !active) {
+    emptyTitle = 'No steps';
+    if (isBaseline(run)) emptyText = 'Baseline tasks do not record steps.';
+    else if (run.status === 'stopped') emptyText = 'The task stopped before the first step.';
+    else emptyText = 'Steps were not recorded for this task.';
+  }
+  const emptyNode = $('steps-empty');
+  setHidden(emptyNode, !emptyTitle);
+  setHidden($('steps-panel'), Boolean(emptyTitle));
+  if (emptyTitle) renderInto(emptyNode, emptyText, () => emptyState('dash', emptyTitle, emptyText));
+
+  const key = `${entries.length}:${entries.length ? entries[entries.length - 1].finishedAt : ''}:${statusKey(run)}`;
+  if (key === state.renderedLedgerKey) return;
+  state.renderedLedgerKey = key;
+  const items = entries.map((e) => ({ kind: 'step', entry: e }));
+  if (active && run.status === 'running' && !isBaseline(run)) items.push({ kind: 'live' });
+  const lastStep = entries.length ? entries[entries.length - 1].stepNumber : null;
+  // Keyed by step number: an expanded step stays expanded across polls.
+  syncList($('timeline'), items, (it) => (it.kind === 'live' ? 'live' : it.entry.stepNumber),
+    (it) => (it.kind === 'live' ? h('li', { class: 'step' }) : createStepRow(it.entry, !active && it.entry.stepNumber === lastStep)),
+    (li, it) => (it.kind === 'live' ? updateLiveStep(li, state) : updateStepRow(li, it.entry)));
+}
+
+function updateLiveStep(li, state) {
+  const { run } = state;
+  const waiting = awaitingInput(run);
+  const n = stepCount(state) + 1;
+  const agent = liveAgent(state);
+  renderInto(li, `${n}|${waiting}|${agent ? agent.actorId : ''}`, () => h('div', { class: 'step-live' },
+    h('span', { class: 'n' }, `#${n}`),
+    h('span', { class: waiting ? 'c-wait' : 'c-run' }, icon(waiting ? 'question' : 'dot', waiting ? '' : 'pulse')),
+    h('span', {}, h('span', { class: 'act' }, waiting ? 'Waiting for your answer'
+      : `${agent ? actorName(agent.actorId) : 'The agent'} is working on this step`),
+    waiting ? null : h('span', { class: 'tags' }, h('span', { class: 'skel skel-line' })))));
+}
+
+function createStepRow(entry, open) {
+  const details = h('details', {});
+  if (open) details.open = true;
+  const summary = h('summary', {});
+  const body = h('div', { class: 'step-body' });
+  details.append(summary, body);
+  const li = h('li', { class: 'step' }, details);
   li.value = entry.stepNumber;
-  const details = el('details', null, 'step-details');
-  const summary = el('summary', null, 'step-row');
-  details.append(summary, el('div', null, 'step-body'));
-  li.append(details);
-  li._refs = { summary, body: details.lastChild };
+  li._refs = { summary, body };
   return li;
 }
 
@@ -1700,61 +1819,54 @@ function updateStepRow(li, entry) {
   li.dataset.sig = sig;
   const action = entry.chosenAction || {};
   const result = entry.actualResult || {};
-  const verification = entry.verificationResult || {};
-  const failed = String(result.status || '').toLowerCase() === 'error';
-
-  const { summary, body } = li._refs;
-  setClass(li, `step${failed ? ' step-failed' : ''}`);
-  const no = el('span', `${entry.stepNumber}`, 'step-no');
-  const what = el('span', null, 'step-what');
-  const target = actionTarget(action);
-  const label = (!target && ACTION_LABELS_NO_TARGET[action.kind]) || ACTION_LABELS[action.kind] || humanize(action.kind) || 'Action';
-  what.append(el('span', label, 'step-action'));
-  if (target) what.append(el('span', target, 'step-target'));
-  const flags = el('span', null, 'step-flags');
-  if (failed) {
-    const flag = el('span', null, 'step-flag tone-bad');
-    flag.append(icon('x'), el('span', 'Failed'));
-    flags.append(flag);
-  }
-  const vStatus = String(verification.status || '').toLowerCase();
-  if (vStatus === 'fail' || vStatus === 'partial') {
-    flags.append(el('span', vStatus === 'fail' ? 'Checks failing' : 'Some checks failing', 'step-flag tone-warn'));
-  }
-  const g1 = entry.gate1Verdict && String(entry.gate1Verdict.verdict || '').toLowerCase();
-  if (g1 && g1 !== 'proceed' && g1 !== 'pass') {
-    const flag = el('span', `Inline critic: ${humanize(g1)}`, 'step-flag tone-warn');
-    if (entry.gate1Verdict.reason) flag.title = entry.gate1Verdict.reason;
-    flags.append(flag);
-  }
-  const meta = el('span', null, 'step-meta');
+  const verification = entry.verificationResult || null;
+  const ok = String(result.status || 'ok').toLowerCase() !== 'error';
   const wall = toMs(entry.finishedAt) - toMs(entry.startedAt);
-  const metaBits = [actorName(entry.actorId), Number.isFinite(wall) ? formatDuration(wall) : '',
-    entry.usage && entry.usage.cost ? formatMoney(entry.usage.cost) : ''];
-  meta.textContent = metaBits.filter(Boolean).join(' · ');
-  summary.replaceChildren(no, what, flags, meta);
+  const cost = entry.usage && entry.usage.cost ? money(entry.usage.cost) : '';
+  const target = stepTarget(action);
+  const tags = stepTags(entry);
 
-  const facts = el('dl', null, 'step-facts');
-  const fact = (term, value) => { if (value) facts.append(el('dt', term), el('dd', value)); };
-  fact('Started', formatTime(entry.startedAt));
-  fact('Tool time', Number.isFinite(result.durationMs) ? formatDuration(result.durationMs) : '');
-  if (entry.usage) {
-    fact('Tokens', `${formatTokens(entry.usage.inputTokens)} in · ${formatTokens(entry.usage.outputTokens)} out`);
+  li._refs.summary.replaceChildren(
+    h('span', { class: 'n' }, `#${entry.stepNumber}`),
+    h('span', { class: ok ? 'c-ok' : 'c-fail' }, icon(ok ? 'check' : 'x'), srOnly(ok ? 'ok' : 'failed')),
+    h('span', {}, h('span', { class: 'act' }, ACTIONS[action.kind] || humanize(action.kind) || 'Step'),
+      target ? h('span', { class: 'tgt' }, target) : null,
+      tags.length ? h('span', { class: 'tags' }, tags.flatMap((t, i) => (i ? [' · ', t] : [t]))) : null),
+    h('span', { class: 'right' }, h('span', { class: 'num' }, dur(wall)), cost ? h('span', { class: 'num' }, cost) : null, icon('chev', 'chev')));
+
+  const input = action.input && typeof action.input === 'object' ? action.input : {};
+  const output = result.output && typeof result.output === 'object' ? result.output : null;
+  const observed = entry.observedState && entry.observedState.payload ? entry.observedState.payload : null;
+  const kv = [];
+  const add = (term, value) => { if (value) kv.push(h('dt', {}, term), h('dd', {}, value)); };
+  add('Before', testSummary(observed));
+  if (typeof input.oldString === 'string' || typeof input.newString === 'string') {
+    add('Replaced', h('code', {}, String(input.oldString || '')));
+    add('With', h('code', {}, String(input.newString || '')));
   }
-  fact('Verification', verification.details);
-  if (Array.isArray(verification.criteriaResults) && verification.criteriaResults.length > 0) {
-    fact('Checks', verification.criteriaResults.map((c) => `${c.criterionId}: ${c.status}`).join(', '));
+  if (output && Array.isArray(output.entries)) {
+    add('Found', output.entries.map((e) => `${e.name || e.path || ''}${e.kind === 'dir' ? '/' : ''}`).join(', '));
   }
-  if (entry.gate1Verdict && entry.gate1Verdict.reason) fact('Inline critic', entry.gate1Verdict.reason);
-  const blocks = [facts];
-  if (action.input && Object.keys(action.input).length > 0) {
-    blocks.push(el('h4', 'Input', 'step-block-title'), el('pre', stringify(action.input), 'code'));
+  if (verification) add('Verified', verification.details);
+  if (result.error) add('Error', h('span', { class: 'c-fail' }, stringify(result.error)));
+  add('Agent', [actorName(entry.actorId), dur(wall), cost].filter(Boolean).join(' · '));
+
+  const blocks = [h('dl', { class: 'kv' }, kv)];
+  if (entry.gate1Verdict && entry.gate1Verdict.reason) {
+    blocks.push(h('p', { class: 'gate-note' }, h('b', {}, `Gate 1 - ${entry.gate1Verdict.verdict}. `), entry.gate1Verdict.reason));
   }
-  if (result.error) blocks.push(el('h4', 'Error', 'step-block-title'), el('pre', stringify(result.error), 'code code-error'));
-  if (result.output !== undefined && result.output !== null) {
-    blocks.push(el('h4', 'Output', 'step-block-title'), el('pre', stringify(result.output), 'code'));
+  if (output && typeof output.content === 'string') {
+    blocks.push(h('details', { class: 'raw' }, h('summary', { class: 'muted' }, 'File content'), h('pre', { class: 'pre' }, stringify(output.content))));
   }
-  body.replaceChildren(...blocks);
+  if (observed && typeof observed.lastTestOutput === 'string' && observed.lastTestOutput.length > 200) {
+    blocks.push(h('details', { class: 'raw' }, h('summary', { class: 'muted' }, 'Test output'), h('pre', { class: 'pre' }, stringify(observed.lastTestOutput))));
+  }
+  const handled = output && (Array.isArray(output.entries) || typeof output.content === 'string'
+    || typeof output.occurrencesReplaced === 'number');
+  if (result.output !== undefined && result.output !== null && !handled) {
+    blocks.push(h('details', { class: 'raw' }, h('summary', { class: 'muted' }, 'Output'), h('pre', { class: 'pre' }, stringify(result.output))));
+  }
+  li._refs.body.replaceChildren(...blocks);
 }
 
 // ---- changes (diff) ----
@@ -1818,199 +1930,168 @@ function lineDiff(before, after) {
 }
 
 function renderChanges(state) {
-  const { diff } = state;
+  const { run, diff } = state;
   const entries = diff && Array.isArray(diff.entries) ? diff.entries : [];
-  let empty = '';
+  let empty = null;
   if (!diff) {
-    if (isActive(state.run)) empty = 'Changes appear once the agent has finished building.';
-    else if (lateArtifactsPending(state).diff) empty = 'Checking for changes…';
-    else empty = 'No file changes.';
+    if (isActive(run)) {
+      const stage = currentStage(run, state.progress);
+      const pastBuild = stage && ['verify', 'judge'].includes(STAGES[stage].phase);
+      empty = ['clock', 'No changes yet', `Changes show up once ${pastBuild ? 'Verify has compared the files' : 'Build finishes'}.`];
+    } else if (lateArtifactsPending(state).diff) {
+      empty = ['clock', 'Checking for changes…', 'This takes a few seconds after a task finishes.'];
+    } else if (run.status === 'stopped' && stepCount(state) === 0) {
+      empty = ['dash', 'No changes', 'The task stopped before any file was edited.'];
+    } else {
+      empty = ['dash', 'No changes', 'No file changes were captured for this task.'];
+    }
   } else if (entries.length === 0) {
-    empty = 'No file changes.';
+    empty = ['dash', 'No changes', run.status === 'stopped' ? 'The task stopped before any file was edited.' : 'This task did not change any files.'];
   }
-  setText($('changes-empty'), empty);
-  setHidden($('changes-empty'), !empty);
+  const emptyNode = $('changes-empty');
+  setHidden(emptyNode, !empty);
+  if (empty) renderInto(emptyNode, empty.join('|'), () => emptyState(...empty));
   setHidden($('changes-truncated'), !(diff && diff.truncated));
 
   // The diff is computed once per diff document, not on every poll.
   if (state.renderedDiff === diff) return;
   state.renderedDiff = diff;
-  $('changes').replaceChildren(...entries.map((entry, index) => diffFile(entry, index < 5)));
+  $('changes').replaceChildren(...entries.map(diffFile));
 }
 
-function diffFile(entry, open) {
-  const details = el('details', null, 'diff-file');
-  details.open = open;
-  const summary = el('summary', null, 'diff-head');
+function diffFile(entry) {
   const status = String(entry.status || 'modified');
-  summary.append(el('span', humanize(status), `diff-kind diff-kind-${status}`));
-  summary.append(el('span', entry.path, 'diff-path'));
-
   const ops = lineDiff(entry.beforeContent, entry.afterContent);
-  if (ops) {
-    const added = ops.filter((o) => o.type === 'add').length;
-    const removed = ops.filter((o) => o.type === 'del').length;
-    const stats = el('span', null, 'diff-stats');
-    stats.append(el('span', `+${added}`, 'diff-plus'), el('span', `−${removed}`, 'diff-minus'));
-    stats.append(srOnly(` (${added} line${added === 1 ? '' : 's'} added, ${removed} removed)`));
-    summary.append(stats);
+  const head = h('div', { class: 'files' },
+    h('span', { class: `chip${status === 'added' ? ' s-ok' : status === 'deleted' ? ' s-fail' : ''}` }, humanize(status)),
+    h('span', { class: 'path' }, entry.path));
+  if (!ops) {
+    return h('section', { class: 'panel' }, head, h('div', { class: 'diff-side' },
+      h('div', {}, h('p', { class: 'faint' }, 'Before'), h('pre', { class: 'pre' }, stringify(entry.beforeContent || '(empty)'))),
+      h('div', {}, h('p', { class: 'faint' }, 'After'), h('pre', { class: 'pre' }, stringify(entry.afterContent || '(empty)')))));
   }
-  details.append(summary);
-  details.append(ops ? diffLines(ops) : sideBySide(entry));
-  return details;
-}
+  const added = ops.filter((o) => o.type === 'add').length;
+  const removed = ops.filter((o) => o.type === 'del').length;
+  head.append(h('span', { class: 'delta' }, h('span', { class: 'a' }, `+${added}`), ' ', h('span', { class: 'd' }, `-${removed}`),
+    srOnly(` (${plural(added, 'line')} added, ${removed} removed)`)));
 
-function diffLines(ops) {
-  const block = el('div', null, 'diff-lines');
-  block.setAttribute('role', 'table');
-  block.setAttribute('aria-label', 'Line changes');
-  if (!ops.some((op) => op.type !== 'ctx')) {
-    block.append(el('div', 'No line changes (identical content or line-ending only).', 'diff-gap'));
-    return block;
-  }
-  const keep = new Array(ops.length).fill(false);
-  ops.forEach((op, i) => {
-    if (op.type === 'ctx') return;
-    for (let k = Math.max(0, i - DIFF_CONTEXT); k <= Math.min(ops.length - 1, i + DIFF_CONTEXT); k += 1) keep[k] = true;
-  });
-  let skipped = 0;
+  const keep = ops.map((op, i) => op.type !== 'ctx'
+    || ops.slice(Math.max(0, i - DIFF_CONTEXT), i + DIFF_CONTEXT + 1).some((x) => x.type !== 'ctx'));
+  const tbody = h('tbody', {});
+  const row = (op) => h('tr', { class: op.type === 'ctx' ? '' : op.type },
+    h('td', { class: 'ln' }, op.oldNo ? String(op.oldNo) : ''), h('td', { class: 'ln' }, op.newNo ? String(op.newNo) : ''),
+    h('td', { class: 'mk' }, op.type === 'add' ? '+' : op.type === 'del' ? '-' : ''),
+    h('td', {}, op.text, op.type !== 'ctx' ? srOnly(op.type === 'add' ? ' (added)' : ' (removed)') : null));
+  let hidden = [];
   const flush = () => {
-    if (skipped > 0) block.append(el('div', `⋯ ${skipped} unchanged line${skipped === 1 ? '' : 's'}`, 'diff-gap'));
-    skipped = 0;
+    if (!hidden.length) return;
+    const rows = hidden;
+    hidden = [];
+    const button = h('button', { type: 'button' }, `Show ${plural(rows.length, 'unchanged line')}`);
+    const fold = h('tr', { class: 'fold' }, h('td', { colspan: '4' }, button));
+    button.addEventListener('click', () => fold.replaceWith(...rows.map(row)));
+    tbody.append(fold);
   };
-  ops.forEach((op, i) => {
-    if (!keep[i]) { skipped += 1; return; }
+  if (!ops.some((op) => op.type !== 'ctx')) {
+    tbody.append(h('tr', { class: 'fold' }, h('td', { colspan: '4' }, 'No line changes (identical content or line endings only).')));
+  } else {
+    ops.forEach((op, i) => {
+      if (!keep[i]) { hidden.push(op); return; }
+      flush();
+      tbody.append(row(op));
+    });
     flush();
-    const row = el('div', null, `diff-line diff-${op.type}`);
-    row.setAttribute('role', 'row');
-    const oldNo = el('span', op.oldNo ?? '', 'diff-no');
-    const newNo = el('span', op.newNo ?? '', 'diff-no');
-    const sign = el('span', op.type === 'add' ? '+' : op.type === 'del' ? '−' : ' ', 'diff-sign');
-    const text = el('span', op.text, 'diff-text');
-    [oldNo, newNo, sign, text].forEach((cell) => cell.setAttribute('role', 'cell'));
-    if (op.type !== 'ctx') text.prepend(srOnly(op.type === 'add' ? 'added: ' : 'removed: '));
-    row.append(oldNo, newNo, sign, text);
-    block.append(row);
-  });
-  flush();
-  return block;
-}
-
-function sideBySide(entry) {
-  const wrap = el('div', null, 'diff-side');
-  wrap.append(el('p', 'Too large for a line diff — showing both versions.', 'quiet'));
-  const grid = el('div', null, 'diff-side-grid');
-  const before = el('div');
-  before.append(el('h4', 'Before', 'step-block-title'), el('pre', stringify(entry.beforeContent || '(empty)'), 'code'));
-  const after = el('div');
-  after.append(el('h4', 'After', 'step-block-title'), el('pre', stringify(entry.afterContent || '(empty)'), 'code'));
-  grid.append(before, after);
-  wrap.append(grid);
-  return wrap;
+  }
+  return h('section', { class: 'panel diff-panel' }, head,
+    h('table', { class: 'diff' }, h('caption', { class: 'sr-only' }, `Changes to ${entry.path}`), tbody));
 }
 
 // ---- verdict ----
 
-function verdictTone(value) {
-  switch (String(value || '').toLowerCase()) {
-    case 'pass': case 'accepted': case 'success': case 'emit_completed': return 'ok';
-    case 'fail': case 'failure': case 'error': case 'rejected': return 'bad';
-    case 'concerns': case 'partial': case 'review_queue': case 'return_to_producer': case 'escalate_human': return 'warn';
-    default: return 'neutral';
-  }
-}
-
-function pill(text, tone) {
-  return el('span', text, `pill tone-${tone || 'neutral'}`);
-}
-
 function renderVerdict(state) {
   const { acceptance, run } = state;
   const outcome = run.outcome;
-  const sig = JSON.stringify([acceptance, outcome, state.contract && state.contract.criteria && state.contract.criteria.length]);
-  const container = $('verdict');
-  if (container.dataset.sig === sig) return;
-  container.dataset.sig = sig;
-  if (!acceptance && !outcome) { container.replaceChildren(); return; }
-
-  const blocks = [];
-  const head = el('div', null, 'verdict-head');
-  if (isBaseline(run)) {
-    // A baseline outcome carries a placeholder critic "pass": nothing was reviewed.
-    head.append(el('p', 'Not reviewed (baseline)', 'verdict-title tone-neutral'));
-    head.append(el('p', 'Baseline tasks run without the Critic and Grader, so there is no verdict.', 'quiet'));
-  } else if (acceptance) {
-    const v = VERDICTS[acceptance.verdict] || { label: humanize(acceptance.verdict), tone: verdictTone(acceptance.verdict) };
-    head.append(el('p', v.label, `verdict-title tone-${v.tone}`));
-    head.append(el('p', `Next: ${humanize(acceptance.nextAction)}`, 'verdict-next'));
-  } else if (outcome) {
-    head.append(el('p', humanize(outcome.result), `verdict-title tone-${verdictTone(outcome.result)}`));
-  }
-  const notes = [];
-  if (outcome && acceptance && !isBaseline(run)) notes.push(`Result: ${humanize(outcome.result)}`);
-  if (outcome && isBaseline(run)) notes.push(`Result: ${humanize(outcome.result)}`);
-  if (outcome && outcome.escalated) notes.push('Escalated to a stronger model');
-  if (outcome && outcome.failureHandling && outcome.failureHandling.stopCondition) {
-    notes.push(`Ended on: ${humanize(outcome.failureHandling.stopCondition)}`);
-  }
-  if (notes.length) head.append(el('p', notes.join(' · '), 'verdict-notes'));
-  blocks.push(head);
-
-  if (!isBaseline(run) && acceptance && acceptance.gateL1) {
-    const l1 = acceptance.gateL1;
-    const card = el('section', null, 'verdict-block');
-    const title = el('div', null, 'verdict-block-head');
-    title.append(el('h3', 'Checks', 'verdict-block-title'), pill(humanize(l1.status), verdictTone(l1.status)));
-    card.append(title, el('p', `${l1.criteriaPassed} of ${l1.criteriaTotal} passed`));
-    if (Array.isArray(l1.failures) && l1.failures.length > 0) {
-      const byId = new Map(((state.contract && state.contract.criteria) || []).map((c) => [c.id, c.description]));
-      const list = el('ul', null, 'verdict-failures');
-      l1.failures.forEach((f) => list.append(el('li', `${byId.get(f.criterionId) || f.criterionId}${f.message ? ` — ${f.message}` : ''}`)));
-      card.append(list);
+  const stage = currentStage(run, state.progress);
+  const sig = JSON.stringify([acceptance, outcome, run.status, run.mode, stage, run.error,
+    state.contract && state.contract.criteria && state.contract.criteria.length]);
+  renderInto($('verdict'), sig, () => {
+    const panel = (...kids) => h('div', { class: 'panel' }, ...kids);
+    if (isActive(run)) {
+      const judging = stage && STAGES[stage].phase === 'judge';
+      return panel(emptyState('clock', judging ? 'Being judged now' : 'No verdict yet',
+        judging ? 'The Critic is reviewing the change. The verdict appears here when it finishes.'
+          : isBaseline(run) ? 'Baseline tasks are not judged.' : 'Judging starts after Verify.'));
     }
-    blocks.push(card);
-  }
-
-  if (!isBaseline(run) && acceptance && acceptance.gateL2) {
-    const l2 = acceptance.gateL2;
-    const card = el('section', null, 'verdict-block');
-    const title = el('div', null, 'verdict-block-head');
-    title.append(el('h3', 'Quality', 'verdict-block-title'), pill(humanize(l2.status), verdictTone(l2.status)));
-    card.append(title);
-    const score = typeof l2.score === 'number' ? l2.score.toFixed(2) : '—';
-    card.append(el('p', `Score ${score}, needs ${Number(l2.threshold).toFixed(2)}${l2.holdoutApplied ? ' · hidden checks applied' : ''}`));
-    if (typeof l2.score === 'number') {
-      const meter = el('meter', null, 'score-meter');
-      meter.min = 0; meter.max = 1; meter.value = Math.min(1, Math.max(0, l2.score));
-      meter.low = Number(l2.threshold) || 0; meter.optimum = 1;
-      meter.setAttribute('aria-label', `Quality score ${score} of 1`);
-      card.append(meter);
+    if (isBaseline(run)) {
+      // A baseline outcome carries a placeholder critic "pass": nothing was reviewed.
+      return h('div', { class: 'panel verdict-hero' },
+        h('span', { class: 'big s-stop' }, icon('dash')),
+        h('div', {}, h('h2', {}, 'Not reviewed (baseline)'),
+          h('p', {}, 'Baseline tasks run without the Critic and Grader, so there is no verdict.')));
     }
-    if (Array.isArray(l2.judges) && l2.judges.length > 0) {
-      const list = el('ul', null, 'verdict-judges');
-      l2.judges.forEach((j) => list.append(el('li', `${j.judgeId}: ${Number(j.score).toFixed(2)}`)));
-      card.append(list);
+    if (!acceptance && !outcome) {
+      if (run.status === 'stopped') return panel(emptyState('dash', 'No verdict', 'The task was stopped before it was judged.'));
+      if (run.status === 'failed') return panel(emptyState('x', 'No verdict', 'The task failed before it was judged.'));
+      return panel(emptyState('dash', 'No verdict', 'No verdict was recorded for this task.'));
     }
-    blocks.push(card);
-  }
+    const blocks = [];
+    const verdict = acceptance ? String(acceptance.verdict) : '';
+    const accepted = verdict === 'accepted' || (!acceptance && run.status === 'succeeded');
+    const review = verdict === 'review_queue';
+    const l1 = acceptance && acceptance.gateL1;
+    const l2 = acceptance && acceptance.gateL2;
+    let sentence;
+    if (accepted) sentence = 'All checks passed and the judges scored it above the bar. The task is complete.';
+    else if (review) sentence = 'The judges could not decide, so it waits for a person to review.';
+    else if (l1 && l2 && typeof l2.score === 'number') {
+      sentence = `${l1.criteriaPassed} of ${l1.criteriaTotal} checks passed and the judges scored ${l2.score.toFixed(2)} (needs ${Number(l2.threshold).toFixed(2)}).`;
+    } else sentence = 'The change did not meet the bar.';
+    blocks.push(h('div', { class: 'panel verdict-hero' },
+      h('span', { class: `big ${accepted ? 's-ok' : review ? 's-wait' : 's-fail'}` }, icon(accepted ? 'check' : review ? 'question' : 'x')),
+      h('div', {}, h('h2', {}, accepted ? 'Accepted' : review ? 'Needs review' : 'Rejected'), h('p', {}, sentence))));
 
-  if (!isBaseline(run) && outcome && (outcome.criticVerdict || outcome.criticNotes)) {
-    blocks.push(noteBlock('Critic', outcome.criticVerdict, outcome.criticNotes));
-  }
-  if (!isBaseline(run) && outcome && (outcome.semanticGrade || outcome.semanticGradeNotes)) {
-    blocks.push(noteBlock('Grader', outcome.semanticGrade, outcome.semanticGradeNotes));
-  }
-  container.replaceChildren(...blocks);
+    const gates = [];
+    if (l1) gates.push(gateCard('Checks', `${l1.criteriaPassed} of ${l1.criteriaTotal}`, 'passed', String(l1.status) === 'pass'));
+    if (l2 && typeof l2.score === 'number') gates.push(scoreCard(l2.score, Number(l2.threshold), l2.judges || []));
+    else if (l2) gates.push(gateCard('Judges', humanize(l2.status), '', String(l2.status) === 'pass'));
+    if (gates.length) blocks.push(h('div', { class: 'gates gates-flush' }, gates));
+
+    const notes = [];
+    if (outcome && outcome.criticNotes) notes.push(noteCard('Critic', outcome.criticVerdict, outcome.criticNotes));
+    if (outcome && outcome.semanticGradeNotes) notes.push(noteCard('Grader', outcome.semanticGrade, outcome.semanticGradeNotes));
+    if (notes.length) blocks.push(h('div', { class: 'notes' }, notes));
+    return blocks;
+  });
 }
 
-function noteBlock(title, verdict, notes) {
-  const card = el('section', null, 'verdict-block');
-  const head = el('div', null, 'verdict-block-head');
-  head.append(el('h3', title, 'verdict-block-title'));
-  if (verdict) head.append(pill(humanize(verdict), verdictTone(verdict)));
-  card.append(head);
-  if (notes) card.append(el('p', notes, 'verdict-text'));
-  return card;
+function gateCard(title, value, small, pass) {
+  return h('section', { class: 'panel gate' }, h('div', { class: 'gh' }, h('h3', {}, title), passBadge(pass)),
+    h('div', { class: 'gv num' }, value, ' ', small ? h('small', {}, small) : null));
+}
+
+function scoreCard(score, threshold, judges) {
+  const pass = score >= threshold;
+  const pct = (v) => `${Math.round(Math.min(1, Math.max(0, v)) * 100)}%`;
+  const bar = h('div', {
+    class: `score${pass ? '' : ' low'}`, role: 'img',
+    'aria-label': `Score ${score.toFixed(2)} of 1, threshold ${threshold.toFixed(2)}`,
+  }, h('span', {}), h('span', { class: 'th' }));
+  bar.style.setProperty('--score', pct(score));
+  bar.style.setProperty('--bar', pct(threshold));
+  return h('section', { class: 'panel gate' },
+    h('div', { class: 'gh' }, h('h3', {}, 'Judges'), passBadge(pass)),
+    h('div', { class: 'gv num' }, score.toFixed(2), ' ', h('small', {}, `score, needs ${threshold.toFixed(2)}`)),
+    bar,
+    h('div', { class: 'score-legend' }, h('span', {}, '0'), h('span', {}, `bar ${threshold.toFixed(2)}`), h('span', {}, '1')),
+    judges.length ? h('p', { class: 'faint judges' }, judges
+      .map((j) => `${j.judgeId === 'critic-primary' ? 'Critic' : j.judgeId} ${Number(j.score).toFixed(2)}`).join(' · ')) : null);
+}
+
+function noteCard(title, verdict, text) {
+  const v = String(verdict || '').toLowerCase();
+  return h('section', { class: 'panel note' },
+    h('h3', {}, `${title} says`, v ? passBadge(v === 'pass') : null),
+    h('p', {}, codeText(text)));
 }
 
 // ---------- recent working folders (per-browser convenience only) ----------
@@ -2035,11 +2116,7 @@ function rememberDir(dir) {
 }
 
 function renderRecentDirs() {
-  $('recent-dirs').replaceChildren(...readRecentDirs().map((dir) => {
-    const option = document.createElement('option');
-    option.value = dir;
-    return option;
-  }));
+  $('recent-dirs').replaceChildren(...readRecentDirs().map((dir) => h('option', { value: dir })));
 }
 
 // ---------- dialogs ----------
@@ -2065,60 +2142,67 @@ function restoreFocus() {
   dialogReturnFocus = null;
 }
 
-// New task: Project + Goal (+ advanced). Falls back to a folder field when the host
-// has no projects API, or when the owner picks "Another folder…".
+function selectedProjectValue() {
+  const checked = $('task-project').querySelector('input[name="project"]:checked');
+  return checked ? checked.value : '';
+}
+
+// New task: Project (radio cards) + Goal, with mode / Telegram under "Limits and mode".
+// Falls back to a folder field when the host has no projects API, or when the owner
+// picks "Another folder".
 function openTaskDialog() {
   showError($('start-error'), '');
   const supported = app.projectsSupported === true;
   const projects = visibleProjects();
-  const select = $('task-project');
-  setHidden($('project-field'), !supported);
+  const picker = $('task-project');
+  setHidden(picker, !supported);
   if (supported) {
-    const options = projects.map((p) => {
-      const option = document.createElement('option');
-      option.value = p.projectId;
-      option.textContent = p.name;
-      return option;
-    });
-    const other = document.createElement('option');
-    other.value = OTHER_FOLDER;
-    other.textContent = 'Another folder…';
-    select.replaceChildren(...options, other);
-    const preferred = app.scope && projects.some((p) => p.projectId === app.scope)
-      ? app.scope
-      : (detail && detail.run && detail.run.projectId && projects.some((p) => p.projectId === detail.run.projectId)
-        ? detail.run.projectId : (projects[0] ? projects[0].projectId : OTHER_FOLDER));
-    select.value = preferred;
+    const preferred = app.scope && projects.some((p) => p.projectId === app.scope) ? app.scope
+      : detail && detail.run && detail.run.projectId && projects.some((p) => p.projectId === detail.run.projectId)
+        ? detail.run.projectId : (projects[0] ? projects[0].projectId : OTHER_FOLDER);
+    const option = (value, name, folderText, folderTitle, activity) => h('label', { class: 'pick-opt' },
+      h('input', { type: 'radio', name: 'project', value, checked: value === preferred }),
+      h('span', { class: 'n' }, name),
+      h('span', { class: 'd', title: folderTitle || null }, folderText),
+      activity);
+    picker.replaceChildren(
+      h('legend', {}, 'Project'),
+      ...projects.map((p) => {
+        const active = app.runs.some((r) => r.projectId) ? app.runs.filter((r) => r.projectId === p.projectId && isActive(r)).length
+          : Number(p.activeTaskCount) || 0;
+        return option(p.projectId, p.name, baseName(p.workingDir), p.workingDir,
+          active ? h('span', { class: 'a' }, `${active} active`) : h('span', { class: 'd' }, 'idle'));
+      }),
+      option(OTHER_FOLDER, 'Another folder', 'type a path', null, h('span', { class: 'o' }, 'not saved as a project')));
   }
   syncTaskDialog();
-  openDialog($('task-dialog'), supported && select.value !== OTHER_FOLDER ? $('goal') : (supported ? select : $('working-dir')));
+  const goalFirst = supported && selectedProjectValue() !== OTHER_FOLDER;
+  openDialog($('task-dialog'), goalFirst ? $('goal') : $('working-dir'));
 }
 
 function syncTaskDialog() {
   const supported = app.projectsSupported === true;
-  const value = $('task-project').value;
+  const value = selectedProjectValue();
   const project = supported && value !== OTHER_FOLDER ? projectById(value) : null;
   setHidden($('folder-field'), Boolean(project));
-  setText($('task-project-hint'), project ? `Works in ${project.workingDir}` : '');
-  setHidden($('task-project-hint'), !project);
   setText($('run-mode-default'), project
-    ? `Project default (${project.defaultRunMode === 'a_prime' ? 'Baseline' : 'Governed'})`
+    ? `Project default (${modeLabel(project.defaultRunMode)})`
     : 'Governed (default)');
-  $('channel-id').placeholder = project && project.channelId ? project.channelId : 'approvals';
+  $('channel-id').placeholder = project && project.channelId ? project.channelId : '';
   setText($('channel-hint'), project && project.channelId
-    ? `Leave empty to use the project's channel (${project.channelId}).`
+    ? `Leave empty to use the project's chat (${project.channelId}).`
     : 'The task gets its own Telegram topic with progress, questions and the result.');
 }
 
 async function onStart(event) {
   event.preventDefault();
   const supported = app.projectsSupported === true;
-  const projectValue = $('task-project').value;
+  const projectValue = selectedProjectValue();
   const useProject = supported && projectValue && projectValue !== OTHER_FOLDER;
   const goal = $('goal').value.trim();
   const workingDir = $('working-dir').value.trim();
+  if (!useProject && !workingDir) { showError($('start-error'), 'Choose the folder to work in.'); $('working-dir').focus(); return; }
   if (!goal) { showError($('start-error'), 'Describe the goal.'); $('goal').focus(); return; }
-  if (!useProject && !workingDir) { showError($('start-error'), 'Choose the working folder.'); $('working-dir').focus(); return; }
 
   const request = { goal };
   if (useProject) request.projectId = projectValue;
@@ -2139,36 +2223,53 @@ async function onStart(event) {
     $('run-mode').value = '';
     closeDialog($('task-dialog'));
     dialogReturnFocus = null;
+    announce('Task started');
     await refreshList();
     if (accepted && accepted.runId) navigate({ project: useProject ? projectValue : app.scope, task: accepted.runId });
   } catch (err) {
-    showError($('start-error'), `Could not start the task: ${err.message}`);
+    showError($('start-error'), `Couldn't start the task: ${err.message}`);
   } finally {
     $('start-button').disabled = false;
   }
 }
 
-function openProjectDialog() {
+function clearProjectErrors() {
   ['project-error', 'project-name-error', 'project-folder-error'].forEach((id) => showError($(id), ''));
   setAttr($('project-name'), 'aria-invalid', null);
   setAttr($('project-folder'), 'aria-invalid', null);
+}
+
+function openProjectDialog() {
+  clearProjectErrors();
   openDialog($('project-dialog'), $('project-name'));
 }
 
+function fieldError(node, input, message) {
+  showError(node, message);
+  if (!node.querySelector('svg')) node.prepend(icon('alert'));
+  setAttr(input, 'aria-invalid', 'true');
+}
+
+// ERRRUN004 reads "workingDir is outside the allowed roots: <dir> (allowed: A; B)".
+function outsideRootsText(message) {
+  const match = /\(allowed:\s*([^)]*)\)/.exec(String(message || ''));
+  const roots = match ? match[1].split(';').map((r) => r.trim()).filter(Boolean) : [];
+  return roots.length
+    ? `This folder is outside the allowed roots. Pick a folder inside ${roots.join(' or ')}.`
+    : 'This folder is outside the allowed roots.';
+}
+
 const FOLDER_CODES = new Set(['ERRRUN004', 'ERRRUN002']);
-const NAME_CODES = new Set(['ERRPRJ409']);
+const NAME_CODES = new Set(['ERRPRJ409', 'ERRPRJ001']);
 
 async function onCreateProject(event) {
   event.preventDefault();
-  ['project-error', 'project-name-error', 'project-folder-error'].forEach((id) => showError($(id), ''));
-  setAttr($('project-name'), 'aria-invalid', null);
-  setAttr($('project-folder'), 'aria-invalid', null);
+  clearProjectErrors();
   const name = $('project-name').value.trim();
   const workingDir = $('project-folder').value.trim();
-  let invalid = false;
-  if (!name) { showError($('project-name-error'), 'Give the project a name.'); setAttr($('project-name'), 'aria-invalid', 'true'); invalid = true; }
-  if (!workingDir) { showError($('project-folder-error'), 'Choose the project folder.'); setAttr($('project-folder'), 'aria-invalid', 'true'); invalid = true; }
-  if (invalid) { (name ? $('project-folder') : $('project-name')).focus(); return; }
+  if (!name) fieldError($('project-name-error'), $('project-name'), 'Give the project a name.');
+  if (!workingDir) fieldError($('project-folder-error'), $('project-folder'), 'Choose the project folder.');
+  if (!name || !workingDir) { (name ? $('project-folder') : $('project-name')).focus(); return; }
 
   const request = { name, workingDir, defaultRunMode: $('project-mode').value };
   const channelId = $('project-channel').value.trim();
@@ -2184,18 +2285,17 @@ async function onCreateProject(event) {
     app.projectsCheckedAt = 0;
     await refreshProjects();
     renderAll();
+    announce('Project added');
     if (data && data.projectId) navigate({ project: data.projectId });
   } catch (err) {
     if (FOLDER_CODES.has(err.code)) {
-      showError($('project-folder-error'), err.message);
-      setAttr($('project-folder'), 'aria-invalid', 'true');
+      fieldError($('project-folder-error'), $('project-folder'), err.code === 'ERRRUN004' ? outsideRootsText(err.message) : err.message);
       $('project-folder').focus();
     } else if (NAME_CODES.has(err.code) || err.status === 409) {
-      showError($('project-name-error'), err.message);
-      setAttr($('project-name'), 'aria-invalid', 'true');
+      fieldError($('project-name-error'), $('project-name'), err.message);
       $('project-name').focus();
     } else {
-      showError($('project-error'), `Could not create the project: ${err.message}`);
+      showError($('project-error'), `Couldn't add the project: ${err.message}`);
     }
   } finally {
     $('project-button').disabled = false;
@@ -2219,105 +2319,70 @@ async function onCancelConfirmed() {
     app.cancelRequested.add(id);
     showError($('detail-error'), '');
     setCancelConfirm(false);
-    if (detail && detail.runId === id && detail.run) renderSummary(detail);
+    if (detail && detail.runId === id && detail.run) renderHeader(detail);
+    $('main').focus({ preventScroll: true });
     if (detail && detail.runId === id) scheduleDetail(0);
   } catch (err) {
-    showError($('detail-error'), `Could not cancel the task: ${err.message}`);
+    showError($('detail-error'), `Couldn't stop the task: ${err.message}`);
   } finally {
     $('cancel-yes').disabled = false;
   }
 }
 
-async function onAnswer(event) {
-  event.preventDefault();
-  const id = app.taskId;
-  const answer = $('answer').value.trim();
-  if (!id || !answer) {
-    showError($('answer-error'), 'Type an answer first.');
-    return;
-  }
-  $('answer-button').disabled = true;
-  try {
-    await api(runPath(id, '/answer'), { method: 'POST', body: JSON.stringify({ answer }) });
-    $('answer').value = '';
-    showError($('answer-error'), '');
-    if (detail && detail.runId === id && detail.run) {
-      // Optimistically clear the question; the next poll is authoritative.
-      detail.run = { ...detail.run, pendingQuestion: null };
-      replaceRunInList(detail.run);
-      const listed = app.runs.find((r) => r.runId === id);
-      if (listed) delete listed.pendingQuestion;
-      renderDetail(detail);
-      renderTitles();
-      scheduleDetail(0);
-    }
-  } catch (err) {
-    showError($('answer-error'), `Could not send the answer: ${err.message}`);
-  } finally {
-    $('answer-button').disabled = false;
-  }
-}
-
-async function onCopyId() {
-  const id = app.taskId;
-  if (!id) return;
-  const button = $('copy-id');
-  try {
-    await navigator.clipboard.writeText(id);
-    button.textContent = 'Copied';
-  } catch {
-    button.textContent = 'Copy failed';
-  }
-  setTimeout(() => { button.textContent = 'Copy ID'; }, 1500);
-}
-
 // ---------- responsive drawer ----------
 
 function setDrawer(open) {
-  const shell = $('app-shell');
-  shell.classList.toggle('drawer-open', open);
+  document.body.classList.toggle('drawer-open', open);
   $('drawer-button').setAttribute('aria-expanded', String(open));
   setHidden($('scrim'), !open);
   syncDrawerInert();
   if (open) {
-    const target = $('sidebar').querySelector('[aria-current="page"]') || $('sidebar').querySelector('a, button');
+    const target = $('sidebar').querySelector('[aria-current="page"]') || $('drawer-close');
     if (target) target.focus();
   }
 }
 
 function syncDrawerInert() {
-  const closedDrawer = narrowLayout.matches && !$('app-shell').classList.contains('drawer-open');
+  const open = document.body.classList.contains('drawer-open');
+  const closedDrawer = narrowLayout.matches && !open;
   $('sidebar').inert = closedDrawer;
-  $('main').inert = narrowLayout.matches && !closedDrawer;
+  $('main').inert = narrowLayout.matches && open;
 }
 
 // ---------- wiring ----------
 
+document.querySelectorAll('[data-icon-before]').forEach((node) => node.prepend(icon(node.dataset.iconBefore)));
+
 $('start-form').addEventListener('submit', onStart);
 $('project-form').addEventListener('submit', onCreateProject);
-$('answer-form').addEventListener('submit', onAnswer);
 $('task-project').addEventListener('change', syncTaskDialog);
 $('new-task-button').addEventListener('click', openTaskDialog);
 $('now-new-task').addEventListener('click', openTaskDialog);
 $('new-project-button').addEventListener('click', openProjectDialog);
 $('start-cancel').addEventListener('click', () => closeDialog($('task-dialog')));
+$('task-dialog-close').addEventListener('click', () => closeDialog($('task-dialog')));
 $('project-cancel').addEventListener('click', () => closeDialog($('project-dialog')));
+$('project-dialog-close').addEventListener('click', () => closeDialog($('project-dialog')));
 $('task-dialog').addEventListener('close', restoreFocus);
 $('project-dialog').addEventListener('close', restoreFocus);
+$('answer-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (detail && detail.ask) sendAnswer(detail.ask);
+});
 $('cancel-button').addEventListener('click', () => { setCancelConfirm(true); $('cancel-no').focus(); });
 $('cancel-no').addEventListener('click', () => { setCancelConfirm(false); $('cancel-button').focus(); });
 $('cancel-yes').addEventListener('click', onCancelConfirmed);
-$('copy-id').addEventListener('click', onCopyId);
 $('more-button').addEventListener('click', () => { app.recentLimit += RECENT_PAGE; renderTaskList(); });
 $('tablist').addEventListener('click', (event) => {
   const tab = event.target.closest('[role="tab"]');
   if (tab) selectTab(tab.dataset.tab);
 });
 $('tablist').addEventListener('keydown', onTabKey);
-$('drawer-button').addEventListener('click', () => setDrawer(!$('app-shell').classList.contains('drawer-open')));
+$('drawer-button').addEventListener('click', () => setDrawer(!document.body.classList.contains('drawer-open')));
+$('drawer-close').addEventListener('click', () => { setDrawer(false); $('drawer-button').focus(); });
 $('scrim').addEventListener('click', () => { setDrawer(false); $('drawer-button').focus(); });
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && $('app-shell').classList.contains('drawer-open')) {
+  if (event.key === 'Escape' && document.body.classList.contains('drawer-open')) {
     setDrawer(false);
     $('drawer-button').focus();
   }
@@ -2334,4 +2399,4 @@ renderRecentDirs();
 syncDrawerInert();
 applyRoute();
 refreshList();
-scheduleList();
+setInterval(refreshList, LIST_POLL_MS);

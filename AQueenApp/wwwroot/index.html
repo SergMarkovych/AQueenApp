@@ -10,244 +10,259 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to content</a>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <button type="button" id="drawer-button" class="btn btn-ghost btn-sm menu-btn"
+            aria-controls="sidebar" aria-expanded="false" data-icon-before="menu">Projects</button>
+    <a class="brand" href="#"><span class="brand-mark" aria-hidden="true">Q</span>AQueen</a>
+    <span class="spacer"></span>
+    <div id="system-model" class="default-model" hidden></div>
+    <span class="local-note">localhost · no sign-in</span>
+  </header>
 
   <div id="app-shell" class="shell">
-    <header class="topbar">
-      <button type="button" id="drawer-button" class="btn btn-ghost topbar-menu"
-              aria-controls="sidebar" aria-expanded="false">Tasks</button>
-      <span id="topbar-title" class="topbar-title">Now</span>
-    </header>
-
     <aside id="sidebar" class="sidebar" aria-label="Projects and tasks">
-      <div class="brand">
-        <a class="brand-name" href="#">AQueen</a>
-        <p id="system-model" class="system-model" hidden></p>
+      <div class="drawer-head">
+        <span class="brand"><span class="brand-mark" aria-hidden="true">Q</span>AQueen</span>
+        <button type="button" id="drawer-close" class="icon-btn" aria-label="Close projects" data-icon-before="close"></button>
       </div>
 
-      <nav class="project-nav" aria-label="Projects">
-        <ul id="project-list" class="project-list"></ul>
-        <button type="button" id="new-project-button" class="btn btn-link project-new" hidden>+ New project</button>
-      </nav>
+      <div id="projects-section">
+        <h2 id="projects-label" class="side-label">Projects</h2>
+        <nav aria-labelledby="projects-label">
+          <ul id="project-list" class="proj-nav"></ul>
+          <button type="button" id="new-project-button" class="add-link" data-icon-before="plus" hidden>New project</button>
+        </nav>
+        <div class="side-sep" role="presentation"></div>
+      </div>
 
-      <section class="task-nav" aria-labelledby="tasks-heading">
-        <div class="task-nav-head">
-          <h2 id="tasks-heading" class="task-nav-title">Tasks</h2>
-          <button type="button" id="new-task-button" class="btn btn-primary btn-small">+ New task</button>
-        </div>
-        <p id="list-error" class="inline-error" hidden></p>
-        <p id="list-loading" class="quiet">Loading tasks…</p>
+      <div class="tasks-head">
+        <h2 id="tasks-heading">Tasks <span id="tasks-scope" class="scope">· all projects</span></h2>
+        <button type="button" id="new-task-button" class="btn btn-primary btn-sm" data-icon-before="plus">New task</button>
+      </div>
+      <p id="list-error" class="field-error side-empty" hidden></p>
+      <p id="list-loading" class="side-empty">Loading tasks…</p>
 
-        <div id="active-group" class="task-group" hidden>
-          <h3 id="active-label" class="task-group-label">Active</h3>
-          <ul id="active-list" class="task-list" aria-labelledby="active-label"></ul>
-        </div>
-        <div id="recent-group" class="task-group" hidden>
-          <h3 id="recent-label" class="task-group-label">Recent</h3>
-          <ul id="recent-list" class="task-list" aria-labelledby="recent-label"></ul>
-          <button type="button" id="more-button" class="btn btn-link task-more" hidden>Show more</button>
-        </div>
-        <p id="list-empty" class="quiet" hidden></p>
-      </section>
+      <h3 id="active-label" class="group-label">Active</h3>
+      <ul id="active-list" class="task-list" aria-labelledby="active-label"></ul>
+      <p id="active-empty" class="side-empty" hidden>Nothing running</p>
+
+      <h3 id="recent-label" class="group-label">Recent</h3>
+      <ul id="recent-list" class="task-list" aria-labelledby="recent-label"></ul>
+      <p id="recent-empty" class="side-empty" hidden>No finished tasks yet</p>
+      <button type="button" id="more-button" class="add-link side-more" hidden></button>
+
+      <div id="side-model" class="side-model" hidden></div>
     </aside>
     <div id="scrim" class="scrim" hidden></div>
 
-    <main id="main" class="main" tabindex="-1">
-      <p id="route-error" class="inline-error route-error" hidden></p>
-      <!-- Home: who is doing what, across every project (or one project when scoped). -->
-      <section id="now-view" class="now" aria-labelledby="now-title">
-        <header class="view-head">
-          <p id="now-eyebrow" class="view-eyebrow" hidden></p>
-          <h1 id="now-title" class="view-title">Now</h1>
-          <p id="now-sub" class="view-sub"></p>
-          <p id="project-meta" class="project-meta" hidden></p>
-        </header>
+    <main id="main" tabindex="-1">
+      <div class="content">
+        <p id="route-error" class="field-error route-error" hidden></p>
 
-        <ul id="now-cards" class="now-cards"></ul>
-        <div id="now-empty" class="now-empty" hidden>
-          <p id="now-empty-text" class="quiet"></p>
-          <button type="button" id="now-new-task" class="btn btn-secondary btn-small">+ New task</button>
-        </div>
-
-        <section id="finished-section" class="finished" aria-labelledby="finished-title" hidden>
-          <h2 id="finished-title" class="section-title">Recently finished</h2>
-          <ul id="finished-list" class="finished-list"></ul>
+        <!-- Home: who is doing what, across every project (or one project when scoped). -->
+        <section id="now-view" aria-labelledby="now-title">
+          <div class="page-head">
+            <div>
+              <h1 id="now-title">Now</h1>
+              <p id="now-sub" class="sub"></p>
+            </div>
+            <button type="button" id="now-new-task" class="btn btn-secondary" data-icon-before="plus">New task</button>
+          </div>
+          <div id="now-cards" class="cards"></div>
+          <div id="now-empty" class="card" hidden></div>
+          <h2 class="section-title">Recently finished</h2>
+          <ul id="finished-list" class="rlist"></ul>
+          <p id="finished-empty" class="muted" hidden>No finished tasks yet.</p>
         </section>
-      </section>
 
-      <!-- One task. -->
-      <section id="detail" class="detail" aria-labelledby="detail-title" tabindex="-1" hidden>
-        <nav class="crumbs" aria-label="Breadcrumb"><ol id="crumbs" class="crumbs-list"></ol></nav>
-        <p id="detail-error" class="inline-error" hidden></p>
+        <!-- One task. -->
+        <section id="detail" aria-labelledby="detail-title" tabindex="-1" hidden>
+          <p id="detail-error" class="field-error" hidden></p>
+          <div id="detail-body" hidden>
+            <header class="th">
+              <div id="crumbs" class="crumbs"></div>
+              <div class="th-title">
+                <h1 id="detail-title"></h1>
+                <div id="task-actions">
+                  <button type="button" id="cancel-button" class="btn btn-secondary" data-icon-before="stop" hidden>Stop task</button>
+                  <div id="cancel-confirm" class="confirm" role="group" aria-label="Confirm stop" hidden>
+                    <span>Stop this task?</span>
+                    <button type="button" id="cancel-yes" class="btn btn-danger btn-sm">Stop task</button>
+                    <button type="button" id="cancel-no" class="btn btn-ghost btn-sm">Keep running</button>
+                  </div>
+                </div>
+              </div>
+              <div class="th-status">
+                <span id="detail-status"></span>
+                <span id="detail-activity" class="now"></span>
+              </div>
+              <p id="run-problem" class="problem" hidden></p>
+              <div id="detail-figs" class="figs"></div>
+            </header>
 
-        <div id="detail-body" hidden>
-          <header class="summary">
-            <div class="summary-head">
-              <div id="detail-status" class="summary-status"></div>
-              <div class="summary-actions">
-                <button type="button" id="cancel-button" class="btn btn-secondary btn-small" hidden>Cancel task</button>
-                <span id="cancel-confirm" class="cancel-confirm" hidden>
-                  <span class="cancel-confirm-text">Stop this task?</span>
-                  <button type="button" id="cancel-yes" class="btn btn-danger btn-small">Stop task</button>
-                  <button type="button" id="cancel-no" class="btn btn-ghost btn-small">Keep running</button>
-                </span>
-                <button type="button" id="copy-id" class="btn btn-ghost btn-small">Copy ID</button>
+            <section id="question-panel" class="ask banner" aria-labelledby="question-title" hidden>
+              <div class="ask-head"><span data-icon-before="question"></span><span id="question-title">Ant asks</span></div>
+              <p id="question-text" class="ask-q"></p>
+              <form id="answer-form" class="ask-form" novalidate>
+                <label for="answer" class="sr-only">Your answer</label>
+                <textarea id="answer" class="input" name="answer" rows="1" maxlength="4000" placeholder="Your answer" required></textarea>
+                <button type="submit" id="answer-button" class="btn btn-primary" data-icon-before="send">Send answer</button>
+              </form>
+              <p id="answer-error" class="field-error" hidden></p>
+            </section>
+
+            <ol id="pipeline" class="pipe" aria-label="Progress"></ol>
+
+            <div id="tablist" class="tabs" role="tablist" aria-label="Task details">
+              <button type="button" role="tab" id="tab-overview" class="tab" data-tab="overview"
+                      aria-controls="panel-overview" aria-selected="true">Overview</button>
+              <button type="button" role="tab" id="tab-steps" class="tab" data-tab="steps"
+                      aria-controls="panel-steps" aria-selected="false" tabindex="-1">Steps<span id="steps-count" class="pill" hidden></span></button>
+              <button type="button" role="tab" id="tab-changes" class="tab" data-tab="changes"
+                      aria-controls="panel-changes" aria-selected="false" tabindex="-1">Changes<span id="changes-count" class="pill" hidden></span></button>
+              <button type="button" role="tab" id="tab-verdict" class="tab" data-tab="verdict"
+                      aria-controls="panel-verdict" aria-selected="false" tabindex="-1">Verdict</button>
+            </div>
+
+            <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+              <div class="ov">
+                <section class="panel" aria-labelledby="agents-title">
+                  <div class="panel-h"><h2 id="agents-title">Agents</h2><span id="agents-totals" class="faint"></span></div>
+                  <div class="panel-b">
+                    <ul id="agents" class="agents"></ul>
+                    <div id="agents-empty" class="empty inline" hidden><span class="muted"></span></div>
+                  </div>
+                </section>
+                <div class="stack">
+                  <section class="panel" aria-labelledby="checks-title">
+                    <div class="panel-h"><h2 id="checks-title">Checks</h2><span id="checks-count" class="faint"></span></div>
+                    <div class="panel-b">
+                      <ul id="checks" class="checks"></ul>
+                      <p id="checks-empty" class="muted" hidden></p>
+                    </div>
+                  </section>
+                  <section class="panel" aria-labelledby="about-title">
+                    <div class="panel-h"><h2 id="about-title">About this task</h2></div>
+                    <div class="panel-b"><dl id="about" class="about"></dl></div>
+                  </section>
+                </div>
               </div>
             </div>
-            <h1 id="detail-title" class="summary-title"></h1>
-            <p id="detail-activity" class="summary-activity"></p>
-            <ul id="detail-facts" class="summary-facts"></ul>
-            <p id="run-problem" class="problem" hidden></p>
-          </header>
 
-          <ol id="pipeline" class="pipeline" aria-label="Progress"></ol>
+            <div id="panel-steps" role="tabpanel" aria-labelledby="tab-steps" tabindex="0" hidden>
+              <div id="steps-empty" class="panel" hidden></div>
+              <div id="steps-panel" class="panel"><ol id="timeline" class="steps" aria-label="Steps"></ol></div>
+            </div>
 
-          <section id="question-panel" class="question" aria-labelledby="question-title" hidden>
-            <h2 id="question-title" class="question-title">The agent is asking you</h2>
-            <p id="question-text" class="question-text"></p>
-            <form id="answer-form" class="question-form" novalidate>
-              <label for="answer" class="sr-only">Your answer</label>
-              <textarea id="answer" name="answer" rows="3" maxlength="4000" required></textarea>
-              <div class="form-actions">
-                <button type="submit" id="answer-button" class="btn btn-primary">Send answer</button>
-              </div>
-              <p id="answer-error" class="form-error" hidden></p>
-            </form>
-          </section>
+            <div id="panel-changes" role="tabpanel" aria-labelledby="tab-changes" tabindex="0" hidden>
+              <div id="changes-empty" class="panel" hidden></div>
+              <p id="changes-truncated" class="notice" hidden>Some changes were left out: the snapshot hit its size limit.</p>
+              <div id="changes" class="stack"></div>
+            </div>
 
-          <div id="tablist" class="tabs" role="tablist" aria-label="Task details">
-            <button type="button" role="tab" id="tab-overview" class="tab" data-tab="overview"
-                    aria-controls="panel-overview" aria-selected="true">Overview</button>
-            <button type="button" role="tab" id="tab-steps" class="tab" data-tab="steps"
-                    aria-controls="panel-steps" aria-selected="false" tabindex="-1">Steps<span id="steps-count" class="tab-count"></span></button>
-            <button type="button" role="tab" id="tab-changes" class="tab" data-tab="changes"
-                    aria-controls="panel-changes" aria-selected="false" tabindex="-1">Changes<span id="changes-count" class="tab-count"></span></button>
-            <button type="button" role="tab" id="tab-verdict" class="tab" data-tab="verdict"
-                    aria-controls="panel-verdict" aria-selected="false" tabindex="-1">Verdict</button>
+            <div id="panel-verdict" role="tabpanel" aria-labelledby="tab-verdict" tabindex="0" hidden>
+              <div id="verdict" class="stack"></div>
+            </div>
           </div>
-
-          <div id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
-            <section class="block" aria-labelledby="agents-title">
-              <div class="block-head">
-                <h2 id="agents-title" class="block-title">Agents</h2>
-                <span id="agents-totals" class="block-aside"></span>
-              </div>
-              <ul id="agents" class="agent-list"></ul>
-              <p id="agents-empty" class="quiet" hidden></p>
-            </section>
-            <section class="block" aria-labelledby="checks-title">
-              <div class="block-head">
-                <h2 id="checks-title" class="block-title">Checks</h2>
-                <span id="checks-count" class="block-aside"></span>
-              </div>
-              <ul id="checks" class="check-list"></ul>
-              <p id="checks-empty" class="quiet" hidden></p>
-            </section>
-            <p id="limits" class="limits"></p>
-          </div>
-
-          <div id="panel-steps" class="tab-panel" role="tabpanel" aria-labelledby="tab-steps" tabindex="0" hidden>
-            <p id="steps-empty" class="quiet" hidden></p>
-            <ol id="timeline" class="step-list" reversed></ol>
-          </div>
-
-          <div id="panel-changes" class="tab-panel" role="tabpanel" aria-labelledby="tab-changes" tabindex="0" hidden>
-            <p id="changes-empty" class="quiet" hidden></p>
-            <p id="changes-truncated" class="notice" hidden>Some changes were left out: the snapshot hit its size limit.</p>
-            <div id="changes" class="diff-files"></div>
-          </div>
-
-          <div id="panel-verdict" class="tab-panel" role="tabpanel" aria-labelledby="tab-verdict" tabindex="0" hidden>
-            <div id="verdict" class="verdict"></div>
-          </div>
-        </div>
-      </section>
+        </section>
+      </div>
     </main>
   </div>
 
   <div id="announcer" class="sr-only" aria-live="polite"></div>
 
-  <dialog id="task-dialog" class="dialog" aria-labelledby="task-dialog-title">
-    <form id="start-form" class="dialog-form" novalidate>
-      <h2 id="task-dialog-title" class="dialog-title">New task</h2>
-
-      <div id="project-field" class="field" hidden>
-        <label for="task-project">Project</label>
-        <select id="task-project" name="projectId"></select>
-        <p id="task-project-hint" class="hint"></p>
+  <dialog id="task-dialog" class="modal" aria-labelledby="task-dialog-title">
+    <form id="start-form" novalidate>
+      <div class="modal-head">
+        <h2 id="task-dialog-title">New task</h2>
+        <button type="button" id="task-dialog-close" class="icon-btn" aria-label="Close" data-icon-before="close"></button>
       </div>
+      <div class="modal-body">
+        <fieldset id="task-project" class="pick" hidden>
+          <legend>Project</legend>
+        </fieldset>
 
-      <div id="folder-field" class="field">
-        <label for="working-dir">Working folder</label>
-        <input id="working-dir" name="workingDir" maxlength="1000" list="recent-dirs"
-               autocomplete="off" spellcheck="false" placeholder="D:\Git\my-project">
-        <datalist id="recent-dirs"></datalist>
-      </div>
-
-      <div class="field">
-        <label for="goal">Goal</label>
-        <textarea id="goal" name="goal" rows="5" maxlength="2000" required
-                  placeholder="Make the failing tests pass"></textarea>
-        <p class="hint">Describe the result you want; the agents work out the steps.</p>
-      </div>
-
-      <details class="advanced">
-        <summary>Advanced</summary>
-        <div class="field">
-          <label for="run-mode">Mode</label>
-          <select id="run-mode" name="runMode">
-            <option value="" id="run-mode-default">Project default</option>
-            <option value="governed">Governed</option>
-            <option value="a_prime">Baseline (ungoverned)</option>
-          </select>
+        <div id="folder-field" class="field">
+          <label for="working-dir">Folder</label>
+          <input id="working-dir" class="input mono-input" name="workingDir" maxlength="1000" list="recent-dirs"
+                 autocomplete="off" spellcheck="false" aria-describedby="working-dir-hint">
+          <datalist id="recent-dirs"></datalist>
+          <p id="working-dir-hint" class="hint">Agents can only read and change files inside this folder.</p>
         </div>
-        <div class="field">
-          <label for="channel-id">Telegram channel <span class="optional">(optional)</span></label>
-          <input id="channel-id" name="channelId" autocomplete="off" spellcheck="false">
-          <p id="channel-hint" class="hint">The task gets its own Telegram topic with progress, questions and the result.</p>
-        </div>
-      </details>
 
-      <p id="start-error" class="form-error" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" id="start-cancel" class="btn btn-secondary">Cancel</button>
+        <div class="field spaced">
+          <label for="goal">Goal</label>
+          <textarea id="goal" class="input" name="goal" rows="3" maxlength="2000" required></textarea>
+        </div>
+
+        <details class="more">
+          <summary><span data-icon-before="chev" class="chev"></span>Limits and mode</summary>
+          <div class="more-grid">
+            <div class="field">
+              <label for="run-mode">Mode</label>
+              <select id="run-mode" class="input" name="runMode">
+                <option value="" id="run-mode-default">Project default</option>
+                <option value="governed">Governed</option>
+                <option value="a_prime">Baseline</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="channel-id">Telegram chat <span class="faint">(optional)</span></label>
+              <input id="channel-id" class="input" name="channelId" autocomplete="off" spellcheck="false"
+                     aria-describedby="channel-hint">
+              <p id="channel-hint" class="hint"></p>
+            </div>
+          </div>
+        </details>
+        <p id="start-error" class="field-error spaced" hidden></p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="start-cancel" class="btn btn-ghost">Cancel</button>
         <button type="submit" id="start-button" class="btn btn-primary">Start task</button>
       </div>
     </form>
   </dialog>
 
-  <dialog id="project-dialog" class="dialog" aria-labelledby="project-dialog-title">
-    <form id="project-form" class="dialog-form" novalidate>
-      <h2 id="project-dialog-title" class="dialog-title">New project</h2>
-
-      <div class="field">
-        <label for="project-name">Name</label>
-        <input id="project-name" name="name" maxlength="200" required autocomplete="off"
-               aria-describedby="project-name-error">
-        <p id="project-name-error" class="field-error" hidden></p>
+  <dialog id="project-dialog" class="modal" aria-labelledby="project-dialog-title">
+    <form id="project-form" novalidate>
+      <div class="modal-head">
+        <h2 id="project-dialog-title">New project</h2>
+        <button type="button" id="project-dialog-close" class="icon-btn" aria-label="Close" data-icon-before="close"></button>
       </div>
-      <div class="field">
-        <label for="project-folder">Folder</label>
-        <input id="project-folder" name="workingDir" maxlength="1000" required autocomplete="off"
-               spellcheck="false" placeholder="D:\Git\my-project" aria-describedby="project-folder-error">
-        <p id="project-folder-error" class="field-error" hidden></p>
+      <div class="modal-body">
+        <div class="field">
+          <label for="project-name">Name</label>
+          <input id="project-name" class="input" name="name" maxlength="200" required autocomplete="off"
+                 aria-describedby="project-name-error">
+          <p id="project-name-error" class="field-error" hidden></p>
+        </div>
+        <div class="field">
+          <label for="project-folder">Folder</label>
+          <input id="project-folder" class="input mono-input" name="workingDir" maxlength="1000" required
+                 autocomplete="off" spellcheck="false" aria-describedby="project-folder-error project-folder-hint">
+          <p id="project-folder-error" class="field-error" hidden></p>
+          <p id="project-folder-hint" class="hint">Agents can only read and change files inside this folder.</p>
+        </div>
+        <div class="field">
+          <label for="project-mode">Default mode</label>
+          <select id="project-mode" class="input" name="defaultRunMode">
+            <option value="governed" selected>Governed</option>
+            <option value="a_prime">Baseline</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="project-channel">Telegram chat <span class="faint">(optional)</span></label>
+          <input id="project-channel" class="input" name="channelId" autocomplete="off" spellcheck="false"
+                 aria-describedby="project-channel-hint">
+          <p id="project-channel-hint" class="hint">Tasks sent from this chat go to this project.</p>
+        </div>
+        <p id="project-error" class="field-error spaced" hidden></p>
       </div>
-      <div class="field">
-        <label for="project-channel">Telegram channel <span class="optional">(optional)</span></label>
-        <input id="project-channel" name="channelId" autocomplete="off" spellcheck="false">
-      </div>
-      <div class="field">
-        <label for="project-mode">Default mode</label>
-        <select id="project-mode" name="defaultRunMode">
-          <option value="governed" selected>Governed</option>
-          <option value="a_prime">Baseline (ungoverned)</option>
-        </select>
-      </div>
-
-      <p id="project-error" class="form-error" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" id="project-cancel" class="btn btn-secondary">Cancel</button>
-        <button type="submit" id="project-button" class="btn btn-primary">Create project</button>
+      <div class="modal-foot">
+        <button type="button" id="project-cancel" class="btn btn-ghost">Cancel</button>
+        <button type="submit" id="project-button" class="btn btn-primary">Add project</button>
       </div>
     </form>
   </dialog>
