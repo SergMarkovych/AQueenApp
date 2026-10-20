@@ -31,8 +31,8 @@ namespace AQueen.Tests.Business.Project
         {
             _dirA = Directory.CreateTempSubdirectory("aqueen-prj-a-").FullName;
             _dirB = Directory.CreateTempSubdirectory("aqueen-prj-b-").FullName;
-            _store = new InMemoryProjectStore(TimeProvider.System);
             _index = new InMemoryRunIndex(TimeProvider.System);
+            _store = new InMemoryProjectStore(TimeProvider.System, _index);
             _facade = FacadeWith(StubWorkingDirPolicy.Unconfigured);
         }
 
@@ -218,9 +218,47 @@ namespace AQueen.Tests.Business.Project
             // Act
             var result = await _facade.CreateProjectAsync(Request("Beta", sameDir)).ConfigureAwait(false);
 
-            // Assert
+            // Assert — the owning project is named; the caller's path is not echoed.
             Assert.IsFalse(result.IsSuccess);
             Assert.AreEqual(ProjectErrorCodes.Conflict, result.Error.Code);
+            Assert.AreEqual("workingDir is already used by project \"Alpha\".", result.Error.Message);
+        }
+
+        [TestMethod]
+        public async Task ArchiveProjectAsync_PinsItsFolderAttributedRuns_SoANewProjectForTheFolderStartsEmpty()
+        {
+            // Arrange — a project-less run attributed to Alpha only by its folder.
+            var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var run = _index.Register("g", _dirA);
+            _index.Fail(run.RunId, "boom");
+
+            // Act
+            var archived = await _facade.ArchiveProjectAsync(alpha.ProjectId).ConfigureAwait(false);
+            var bravo = await CreateAsync("Bravo", _dirA).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(archived.IsSuccess, archived.Error?.Message);
+            Assert.AreEqual(alpha.ProjectId, _index.Get(run.RunId).ProjectId, "archiving pins the run to Alpha");
+            Assert.IsNull(bravo.LastTaskAt, "Bravo must not inherit Alpha's history");
+            Assert.AreEqual(0, bravo.ActiveTaskCount);
+            var alphaNow = await _facade.GetProjectAsync(alpha.ProjectId).ConfigureAwait(false);
+            Assert.AreEqual(run.CreatedAt, alphaNow.Value.LastTaskAt);
+        }
+
+        [TestMethod]
+        public async Task ArchiveProjectAsync_RunStartedForAnotherProject_IsNotPinned()
+        {
+            // Arrange — Bravo's run sits in Alpha's folder but belongs to Bravo.
+            var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var bravo = await CreateAsync("Bravo", _dirB).ConfigureAwait(false);
+            var run = _index.Register("g", _dirA, projectId: bravo.ProjectId);
+            _index.Fail(run.RunId, "boom");
+
+            // Act
+            await _facade.ArchiveProjectAsync(alpha.ProjectId).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(bravo.ProjectId, _index.Get(run.RunId).ProjectId);
         }
 
         [TestMethod]
@@ -583,9 +621,10 @@ namespace AQueen.Tests.Business.Project
             // Act
             var result = await _facade.CreateProjectAsync(Request(name, _dirA)).ConfigureAwait(false);
 
-            // Assert
+            // Assert — reported as a bad character, not as a missing name.
             Assert.IsFalse(result.IsSuccess);
             Assert.AreEqual(ProjectErrorCodes.Invalid, result.Error.Code);
+            Assert.AreEqual("name must not contain control, invisible formatting or invalid characters.", result.Error.Message);
         }
 
         [TestMethod]

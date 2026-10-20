@@ -53,7 +53,8 @@ namespace AQueen.App.Data.Runs
         public string ChannelId { get; init; }
 
         // AB#821: the project the run was started for; null when started without one.
-        public string ProjectId { get; init; }
+        // Settable because archiving a project pins its folder-attributed runs to it.
+        public string ProjectId { get; set; }
     }
 
     // The run index: a queryable record of every run and its status. Phase D

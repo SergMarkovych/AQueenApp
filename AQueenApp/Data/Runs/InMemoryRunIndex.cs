@@ -44,6 +44,16 @@ namespace AQueen.App.Data.Runs
 
         public IReadOnlyList<RunRecord> GetAll() => _runs.Values.OrderByDescending(r => r.CreatedAt).ToList();
 
+        // AB#821: InMemoryProjectStore's half of archive pinning — sets the project only
+        // on a run that has none, as EfProjectStore.Archive does.
+        internal void PinProject(string runId, string projectId)
+        {
+            if (_runs.TryGetValue(runId, out var record) && record.ProjectId is null)
+            {
+                record.ProjectId = projectId;
+            }
+        }
+
         public void MarkRunning(string runId)
         {
             if (_runs.TryGetValue(runId, out var record))

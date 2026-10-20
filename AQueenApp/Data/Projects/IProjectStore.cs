@@ -40,9 +40,11 @@ namespace AQueen.App.Data.Projects
         WorkingDirTaken,
     }
 
-    // Project is the saved record when Status is Saved, else null.
+    // Project is the saved record when Status is Saved, else null. Holder is the
+    // non-archived project that already has the name / working dir when Status is
+    // NameTaken / WorkingDirTaken, else null.
     [StructLayout(LayoutKind.Auto)]
-    public readonly record struct ProjectWriteResult(ProjectWriteStatus Status, ProjectRecord Project);
+    public readonly record struct ProjectWriteResult(ProjectWriteStatus Status, ProjectRecord Project, ProjectRecord Holder = null);
 
     // The project store. Name and working-dir uniqueness hold only among
     // non-archived projects, so they are enforced here — the uniqueness check and
@@ -64,15 +66,20 @@ namespace AQueen.App.Data.Projects
         // archived project being edited is not checked — it holds no claim).
         ProjectWriteResult Update(string projectId, ProjectDraft draft);
 
-        // Marks the project archived (idempotent). False for an unknown id.
-        bool Archive(string projectId);
+        // Marks the project archived (idempotent) and, in the same write, pins each of
+        // `pinRunIds` that has no project yet to it, so runs attributed to it by folder
+        // stay its history once a new project claims that folder. False for an
+        // unknown id (nothing written).
+        bool Archive(string projectId, IReadOnlyCollection<string> pinRunIds = null);
     }
 
     public static class ProjectUniqueness
     {
         // The claim a draft would collide with among `projects`, ignoring archived
-        // ones and the project being updated (`exceptProjectId`). Saved = no collision.
-        public static ProjectWriteStatus Check(IEnumerable<ProjectRecord> projects, ProjectDraft draft, string exceptProjectId)
+        // ones and the project being updated (`exceptProjectId`): Saved with no holder
+        // when there is none, else the status and the project holding the claim.
+        public static (ProjectWriteStatus Status, ProjectRecord Holder) Check(
+            IEnumerable<ProjectRecord> projects, ProjectDraft draft, string exceptProjectId)
         {
             ArgumentNullException.ThrowIfNull(projects);
             ArgumentNullException.ThrowIfNull(draft);
@@ -81,14 +88,16 @@ namespace AQueen.App.Data.Projects
                 .Where(p => !p.Archived && !string.Equals(p.ProjectId, exceptProjectId, StringComparison.Ordinal))
                 .ToList();
 
-            if (claims.Exists(p => string.Equals(p.Name, draft.Name, StringComparison.OrdinalIgnoreCase)))
+            var nameHolder = claims.Find(p => string.Equals(p.Name, draft.Name, StringComparison.OrdinalIgnoreCase));
+            if (nameHolder is not null)
             {
-                return ProjectWriteStatus.NameTaken;
+                return (ProjectWriteStatus.NameTaken, nameHolder);
             }
 
-            return claims.Exists(p => ProjectWorkingDir.AreSame(p.NormalizedWorkingDir, draft.NormalizedWorkingDir))
-                ? ProjectWriteStatus.WorkingDirTaken
-                : ProjectWriteStatus.Saved;
+            var dirHolder = claims.Find(p => ProjectWorkingDir.AreSame(p.NormalizedWorkingDir, draft.NormalizedWorkingDir));
+            return dirHolder is null
+                ? (ProjectWriteStatus.Saved, null)
+                : (ProjectWriteStatus.WorkingDirTaken, dirHolder);
         }
     }
 }

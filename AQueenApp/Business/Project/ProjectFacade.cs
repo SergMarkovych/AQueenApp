@@ -20,6 +20,7 @@ namespace AQueen.App.Business.Project
         private const int MaxNameLength = 100;
         private const int MaxChannelIdLength = 100;
         private const int MaxWorkingDirLength = 1000;
+        private const string InvalidNameCharactersMessage = "name must not contain control, invisible formatting or invalid characters.";
 
         public Task<Result<IReadOnlyList<ProjectMessage>>> GetProjectsAsync(bool includeArchived)
         {
@@ -58,7 +59,7 @@ namespace AQueen.App.Business.Project
             var write = projectStore.Create(draft.Value);
             if (write.Status != ProjectWriteStatus.Saved)
             {
-                return Task.FromResult(WriteFailure(write.Status, null, draft.Value));
+                return Task.FromResult(WriteFailure(write, null, draft.Value));
             }
 
             logger.LogInformation("Project {ProjectId} created: {ProjectName}.", write.Project.ProjectId, LogText.Escape(write.Project.Name));
@@ -84,7 +85,7 @@ namespace AQueen.App.Business.Project
             var write = projectStore.Update(projectId, draft.Value);
             if (write.Status != ProjectWriteStatus.Saved)
             {
-                return Task.FromResult(WriteFailure(write.Status, projectId, draft.Value));
+                return Task.FromResult(WriteFailure(write, projectId, draft.Value));
             }
 
             logger.LogInformation("Project {ProjectId} updated.", projectId);
@@ -100,15 +101,37 @@ namespace AQueen.App.Business.Project
                 return Task.FromResult(Result.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}"));
             }
 
-            var stats = TaskStats(projectStore.GetAll());
-            if (stats.TryGetValue(project.ProjectId, out var projectStats) && projectStats.Active > 0)
+            // The project's runs: any still active blocks the archive; the ones it owns
+            // only by folder are pinned to it, so a project created later for the same
+            // folder does not take over its history.
+            var attribution = new RunProjectAttribution(projectStore.GetAll(), workingDirPolicy);
+            var active = 0;
+            var pinRunIds = new List<string>();
+            foreach (var run in runIndex.GetAll())
+            {
+                if (!string.Equals(attribution.ProjectIdOf(run), project.ProjectId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (run.Status is RunStatus.Pending or RunStatus.Running)
+                {
+                    active++;
+                }
+                else if (string.IsNullOrEmpty(run.ProjectId))
+                {
+                    pinRunIds.Add(run.RunId);
+                }
+            }
+
+            if (active > 0)
             {
                 return Task.FromResult(Result.Fail(
                     ProjectErrorCodes.Conflict,
-                    $"project {projectId} has {projectStats.Active} pending or running task(s); stop them before archiving."));
+                    $"project {projectId} has {active} pending or running task(s); stop them before archiving."));
             }
 
-            if (!projectStore.Archive(projectId))
+            if (!projectStore.Archive(projectId, pinRunIds))
             {
                 return Task.FromResult(Result.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}"));
             }
@@ -126,7 +149,11 @@ namespace AQueen.App.Business.Project
                 return Result<ProjectDraft>.Fail(ProjectErrorCodes.Invalid, "name and workingDir are required.");
             }
 
-            var name = NormalizeName(request.Name);
+            if (!TryNormalizeName(request.Name, out var name))
+            {
+                return Result<ProjectDraft>.Fail(ProjectErrorCodes.Invalid, InvalidNameCharactersMessage);
+            }
+
             if (string.IsNullOrEmpty(name) || name.Length > MaxNameLength)
             {
                 return Result<ProjectDraft>.Fail(
@@ -137,8 +164,7 @@ namespace AQueen.App.Business.Project
             // names look identical, or a name rewrite the text around it.
             if (name.EnumerateRunes().Any(r => Rune.GetUnicodeCategory(r) is UnicodeCategory.Control or UnicodeCategory.Format))
             {
-                return Result<ProjectDraft>.Fail(
-                    ProjectErrorCodes.Invalid, "name must not contain control or invisible formatting characters.");
+                return Result<ProjectDraft>.Fail(ProjectErrorCodes.Invalid, InvalidNameCharactersMessage);
             }
 
             var channelId = string.IsNullOrWhiteSpace(request.ChannelId) ? null : request.ChannelId.Trim();
@@ -205,33 +231,36 @@ namespace AQueen.App.Business.Project
         }
 
         // Trimmed and NFC-normalized, so composed and decomposed spellings of a name are
-        // one name for the uniqueness check. Null for text that is not valid Unicode
-        // (a lone surrogate), which then fails as a missing name.
-        private static string NormalizeName(string name)
+        // one name for the uniqueness check. False for text that is not valid Unicode
+        // (a lone surrogate).
+        private static bool TryNormalizeName(string name, out string normalized)
         {
-            var trimmed = name?.Trim();
-            if (string.IsNullOrEmpty(trimmed))
+            normalized = name?.Trim();
+            if (string.IsNullOrEmpty(normalized))
             {
-                return trimmed;
+                return true;
             }
 
             try
             {
-                return trimmed.Normalize(NormalizationForm.FormC);
+                normalized = normalized.Normalize(NormalizationForm.FormC);
+                return true;
             }
             catch (ArgumentException)
             {
-                return null;
+                normalized = null;
+                return false;
             }
         }
 
-        private static Result<ProjectMessage> WriteFailure(ProjectWriteStatus status, string projectId, ProjectDraft draft) => status switch
+        // The caller's own path is not echoed back; the project holding it is named.
+        private static Result<ProjectMessage> WriteFailure(ProjectWriteResult write, string projectId, ProjectDraft draft) => write.Status switch
         {
             ProjectWriteStatus.NotFound => NotFound<ProjectMessage>(projectId),
             ProjectWriteStatus.NameTaken => Result<ProjectMessage>.Fail(
                 ProjectErrorCodes.Conflict, $"a project named \"{draft.Name}\" already exists."),
             _ => Result<ProjectMessage>.Fail(
-                ProjectErrorCodes.Conflict, $"another project already uses workingDir: {draft.WorkingDir}"),
+                ProjectErrorCodes.Conflict, $"workingDir is already used by project \"{write.Holder.Name}\"."),
         };
 
         private static Result<T> NotFound<T>(string projectId)

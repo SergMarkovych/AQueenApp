@@ -7,7 +7,8 @@ namespace AQueen.App.Data.Projects
     // AQueenContext per operation via IDbContextFactory. Each create / update reads
     // the competing claims and writes inside one context and transaction, and writes
     // are serialized in-process so two concurrent requests cannot both pass the
-    // uniqueness check (the host is the only writer of the database).
+    // uniqueness check (the host is the only writer of the database). Archive also
+    // writes Run.ProjectId (pinning), in the same transaction as the archived flag.
     public sealed class EfProjectStore : IProjectStore
     {
         private readonly IDbContextFactory<AQueenContext> _contextFactory;
@@ -47,10 +48,10 @@ namespace AQueen.App.Data.Projects
                 using var context = _contextFactory.CreateDbContext();
                 using var transaction = context.Database.BeginTransaction();
 
-                var status = ProjectUniqueness.Check(ActiveClaims(context), draft, exceptProjectId: null);
+                var (status, holder) = ProjectUniqueness.Check(ActiveClaims(context), draft, exceptProjectId: null);
                 if (status != ProjectWriteStatus.Saved)
                 {
-                    return new ProjectWriteResult(status, null);
+                    return new ProjectWriteResult(status, null, holder);
                 }
 
                 var entity = new ProjectEntity
@@ -85,10 +86,10 @@ namespace AQueen.App.Data.Projects
 
                 if (!entity.Archived)
                 {
-                    var status = ProjectUniqueness.Check(ActiveClaims(context), draft, projectId);
+                    var (status, holder) = ProjectUniqueness.Check(ActiveClaims(context), draft, projectId);
                     if (status != ProjectWriteStatus.Saved)
                     {
-                        return new ProjectWriteResult(status, null);
+                        return new ProjectWriteResult(status, null, holder);
                     }
                 }
 
@@ -100,11 +101,13 @@ namespace AQueen.App.Data.Projects
             }
         }
 
-        public bool Archive(string projectId)
+        public bool Archive(string projectId, IReadOnlyCollection<string> pinRunIds = null)
         {
             lock (_writeGate)
             {
                 using var context = _contextFactory.CreateDbContext();
+                using var transaction = context.Database.BeginTransaction();
+
                 var entity = context.Projects.FirstOrDefault(x => x.Id == projectId);
                 if (entity is null)
                 {
@@ -112,7 +115,20 @@ namespace AQueen.App.Data.Projects
                 }
 
                 entity.Archived = true;
+
+                // Only runs with no project yet: a run started for (or already pinned
+                // to) another project keeps it.
+                if (pinRunIds is { Count: > 0 })
+                {
+                    var runIds = pinRunIds.ToArray();
+                    foreach (var run in context.Runs.Where(r => runIds.Contains(r.RunId) && r.ProjectId == null).ToList())
+                    {
+                        run.ProjectId = projectId;
+                    }
+                }
+
                 context.SaveChanges();
+                transaction.Commit();
                 return true;
             }
         }

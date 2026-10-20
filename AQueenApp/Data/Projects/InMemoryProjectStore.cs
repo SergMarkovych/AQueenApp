@@ -1,19 +1,23 @@
+using AQueen.App.Data.Runs;
 using AQueen.Types.Ids;
 
 namespace AQueen.App.Data.Projects
 {
     // AB#821: in-memory project store for tests. Same uniqueness rules as
-    // EfProjectStore; every operation runs under one lock.
+    // EfProjectStore; every operation runs under one lock. Archive pins runs in
+    // `runIndex` when one is given; without one there are no runs to pin.
     public sealed class InMemoryProjectStore : IProjectStore
     {
         private readonly Dictionary<string, ProjectRecord> _projects = new(StringComparer.Ordinal);
         private readonly Lock _gate = new();
         private readonly TimeProvider _clock;
+        private readonly InMemoryRunIndex _runIndex;
 
-        public InMemoryProjectStore(TimeProvider clock)
+        public InMemoryProjectStore(TimeProvider clock, InMemoryRunIndex runIndex = null)
         {
             ArgumentNullException.ThrowIfNull(clock);
             _clock = clock;
+            _runIndex = runIndex;
         }
 
         public ProjectRecord Get(string projectId)
@@ -38,10 +42,10 @@ namespace AQueen.App.Data.Projects
 
             lock (_gate)
             {
-                var status = ProjectUniqueness.Check(_projects.Values, draft, exceptProjectId: null);
+                var (status, holder) = ProjectUniqueness.Check(_projects.Values, draft, exceptProjectId: null);
                 if (status != ProjectWriteStatus.Saved)
                 {
-                    return new ProjectWriteResult(status, null);
+                    return new ProjectWriteResult(status, null, holder);
                 }
 
                 var project = ToRecord(Ulid.New().Value, draft, _clock.GetUtcNow(), archived: false);
@@ -63,10 +67,10 @@ namespace AQueen.App.Data.Projects
 
                 if (!existing.Archived)
                 {
-                    var status = ProjectUniqueness.Check(_projects.Values, draft, projectId);
+                    var (status, holder) = ProjectUniqueness.Check(_projects.Values, draft, projectId);
                     if (status != ProjectWriteStatus.Saved)
                     {
-                        return new ProjectWriteResult(status, null);
+                        return new ProjectWriteResult(status, null, holder);
                     }
                 }
 
@@ -76,13 +80,18 @@ namespace AQueen.App.Data.Projects
             }
         }
 
-        public bool Archive(string projectId)
+        public bool Archive(string projectId, IReadOnlyCollection<string> pinRunIds = null)
         {
             lock (_gate)
             {
                 if (projectId is null || !_projects.TryGetValue(projectId, out var existing))
                 {
                     return false;
+                }
+
+                foreach (var runId in pinRunIds ?? [])
+                {
+                    _runIndex?.PinProject(runId, projectId);
                 }
 
                 _projects[projectId] = new ProjectRecord

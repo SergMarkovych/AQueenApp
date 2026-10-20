@@ -152,6 +152,28 @@ namespace AQueen.Tests.Data.Projects
         }
 
         [TestMethod]
+        public void Archive_WithPinRunIds_PinsOnlyRunsThatHaveNoProject()
+        {
+            // Arrange
+            var store = new EfProjectStore(Factory, SteppingClockFrom(Start));
+            var index = new EfRunIndex(Factory, SteppingClockFrom(Start));
+            var alpha = store.Create(Draft("Alpha", Dir("alpha"))).Project;
+            var loose = index.Register("loose", Dir("alpha")).RunId;
+            var otherProjects = index.Register("other", Dir("alpha"), projectId: "01HV0M5W2K7Z3PXY7ZB9C0NTR1").RunId;
+            var unlisted = index.Register("unlisted", Dir("alpha")).RunId;
+
+            // Act
+            var archived = store.Archive(alpha.ProjectId, [loose, otherProjects]);
+
+            // Assert
+            Assert.IsTrue(archived);
+            Assert.IsTrue(store.Get(alpha.ProjectId).Archived);
+            Assert.AreEqual(alpha.ProjectId, index.Get(loose).ProjectId);
+            Assert.AreEqual("01HV0M5W2K7Z3PXY7ZB9C0NTR1", index.Get(otherProjects).ProjectId, "a run with a project keeps it");
+            Assert.IsNull(index.Get(unlisted).ProjectId, "only the listed runs are pinned");
+        }
+
+        [TestMethod]
         public void Archive_UnknownId_ReturnsFalse()
         {
             // Arrange

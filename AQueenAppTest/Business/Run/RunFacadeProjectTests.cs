@@ -34,7 +34,7 @@ namespace AQueen.Tests.Business.Run
             _dirB = Directory.CreateTempSubdirectory("aqueen-runprj-b-").FullName;
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runprj-runs-{Guid.NewGuid():N}");
             _index = new InMemoryRunIndex(TimeProvider.System);
-            _store = new InMemoryProjectStore(TimeProvider.System);
+            _store = new InMemoryProjectStore(TimeProvider.System, _index);
             _runStore = new RunStore(_runsRoot);
             _facade = FacadeWith(StubWorkingDirPolicy.Unconfigured);
         }
@@ -258,6 +258,28 @@ namespace AQueen.Tests.Business.Run
 
             // Assert
             Assert.AreEqual(current.ProjectId, result.Value.ProjectId);
+        }
+
+        [TestMethod]
+        public async Task GetRunAsync_AfterItsFolderProjectIsArchivedAndReplaced_StillReportsTheArchivedProject()
+        {
+            // Arrange — a project-less run in Alpha's folder; Alpha is archived and Bravo
+            // created for the same folder.
+            var projects = new ProjectFacade(_store, _index, StubWorkingDirPolicy.Unconfigured, NullLogger<ProjectFacade>.Instance);
+            var alpha = (await projects.CreateProjectAsync(new ProjectRequestDto { Name = "Alpha", WorkingDir = _dirA }).ConfigureAwait(false)).Value;
+            var run = _index.Register("g", _dirA);
+            _index.Fail(run.RunId, "boom");
+            await projects.ArchiveProjectAsync(alpha.ProjectId).ConfigureAwait(false);
+            var bravo = (await projects.CreateProjectAsync(new ProjectRequestDto { Name = "Bravo", WorkingDir = _dirA }).ConfigureAwait(false)).Value;
+
+            // Act
+            var result = await _facade.GetRunAsync(run.RunId).ConfigureAwait(false);
+            var bravoNow = await projects.GetProjectAsync(bravo.ProjectId).ConfigureAwait(false);
+
+            // Assert — run history keeps its project.
+            Assert.AreEqual(alpha.ProjectId, result.Value.ProjectId);
+            Assert.AreEqual("Alpha", result.Value.ProjectName);
+            Assert.IsNull(bravoNow.Value.LastTaskAt);
         }
 
         [TestMethod]
