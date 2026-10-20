@@ -219,6 +219,16 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriticVerdict.Fail, floor.Verdict);
         }
 
+        [TestMethod]
+        public void CapsEscalation_OnlyInfrastructureCaps()
+        {
+            Assert.IsTrue(Critic.CapsEscalation(Critic.FloorCauseClass.Infrastructure));
+            Assert.IsFalse(Critic.CapsEscalation(Critic.FloorCauseClass.Mechanical));
+            Assert.IsFalse(Critic.CapsEscalation(Critic.FloorCauseClass.Governance));
+            Assert.IsFalse(Critic.CapsEscalation(Critic.FloorCauseClass.Visibility));
+            Assert.AreEqual(4, Enum.GetValues<Critic.FloorCauseClass>().Length);
+        }
+
         private static Critic.TypedFloor Passing()
             => Critic.ComputeTypedFloor(OutcomeResult.Success, CriticTestBuilders.AllPassCriteria());
 

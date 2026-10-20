@@ -414,6 +414,12 @@ public sealed class Critic
         FloorCauseKind.EditUnseen or FloorCauseKind.TestsIncomplete => FloorCauseClass.Visibility,
     };
 
+    internal static bool CapsEscalation(FloorCauseClass causeClass) => causeClass switch
+    {
+        FloorCauseClass.Infrastructure => true,
+        FloorCauseClass.Mechanical or FloorCauseClass.Governance or FloorCauseClass.Visibility => false,
+    };
+
     private static FloorCauseKind? ProvenanceCause(ProvenanceStatus status) => status switch
     {
         ProvenanceStatus.Resolved => null,

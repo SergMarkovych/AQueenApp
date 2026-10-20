@@ -333,8 +333,10 @@ namespace AQueen.Tests.Engine
                 $"AB#776: a memory outage must not escalate to Fail on the production path. Notes: {outcome.CriticNotes}");
         }
 
-        // AB#776 / ADR-0020 Phase 0, owner decision 4: an AB#804 visibility gap (an edited
-        // file the judge was never shown) caps escalation exactly like an outage. Recall is
+        // AB#776 / ADR-0020 Phase 0: an AB#804 visibility gap (an edited file the judge was
+        // never shown) cannot reach Fail on the production score path. Owner decision 4, revised:
+        // visibility does not cap escalation on the discrete path, so this pins only the score
+        // path, which escalates to Fail only from a Fail floor (ADR-0015). Recall is
         // disarmed, so the evidence floor is the only governance signal. The edit is a new
         // secret-pattern file: its content is never shown and an Added diff shows only the
         // path, so the real RubricEvidence + LedgerDiffSnapshotter count it as Unseen.
