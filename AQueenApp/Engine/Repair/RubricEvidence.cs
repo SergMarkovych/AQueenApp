@@ -19,7 +19,8 @@ namespace AQueen.App.Engine.Repair;
 // reason, so the judge is never silently shown less than every changed file. A
 // secret-looking file is never shown (the prompt is captured to model-bodies.jsonl), and a
 // symlink or junction under the test glob is never followed; each is shown as a placeholder
-// instead (AB#804).
+// instead (AB#804). TestsIncomplete: the working tree was over the walk limit, so no visible
+// test was listed (AB#835).
 public sealed record EvidenceFile(string Path, string Content);
 
 // CanonicalHash is set only for a secret-pattern file: its content is never shown, but the
@@ -30,7 +31,8 @@ public sealed record RubricEvidence(
     IReadOnlyList<EvidenceFile> Tests,
     bool TestsTruncated,
     IReadOnlyList<EvidenceFile> ChangedFiles,
-    IReadOnlyList<OmittedFile>? OmittedChangedFiles = null)
+    IReadOnlyList<OmittedFile>? OmittedChangedFiles = null,
+    bool TestsIncomplete = false)
 {
     internal const int MaxTestChars = 12000;
 
@@ -55,7 +57,8 @@ public sealed record RubricEvidence(
 
     // Null when the contract protects no test glob (no FileUnchangedCheck criterion):
     // there is no visible test set, and the Critic keeps its pre-AB#800 prompt.
-    internal static RubricEvidence? Capture(ExecutionContract contract, IReadOnlyList<ExecutionLedgerEntry> ledger)
+    internal static RubricEvidence? Capture(
+        ExecutionContract contract, IReadOnlyList<ExecutionLedgerEntry> ledger, int maxTreeEntries = WorkingTree.MaxEntries)
     {
         ArgumentNullException.ThrowIfNull(contract);
         ArgumentNullException.ThrowIfNull(ledger);
@@ -77,14 +80,16 @@ public sealed record RubricEvidence(
         }
 
         var root = Path.GetFullPath(workingDir);
-        var (tests, truncated) = CaptureTests(root, glob);
+        var listed = WorkingTree.TryEnumerate(root, out var tree, maxTreeEntries);
+        var (tests, truncated) = listed ? CaptureTests(tree, glob) : ([], true);
         var (changed, omitted) = CaptureChangedFiles(root, ledger);
-        return new RubricEvidence(tests, truncated, changed, omitted);
+        return new RubricEvidence(tests, truncated, changed, omitted, TestsIncomplete: !listed);
     }
 
-    private static (IReadOnlyList<EvidenceFile> Files, bool Truncated) CaptureTests(string root, string glob)
+    private static (IReadOnlyList<EvidenceFile> Files, bool Truncated) CaptureTests(
+        IReadOnlyList<WorkingTree.Entry> tree, string glob)
     {
-        var entries = WorkingTree.Enumerate(root)
+        var entries = tree
             .Where(e => !e.RelativePath.Split('/').Any(segment => BuildArtifactDirs.Names.Contains(segment)))
             .Where(e => e.LinkTarget is null
                 ? GlobMatcher.Matches(e.RelativePath, glob)
