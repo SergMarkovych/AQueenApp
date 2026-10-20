@@ -644,25 +644,59 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(RunPhase.Finished, runStore.TryReadProgress(runId)!.Phase, "the run still completes");
         }
 
+        // The dispatch token stays live, so only the write path's exception filter can keep
+        // this OperationCanceledException from being recorded as a write failure.
         [TestMethod]
         public async Task RunModeDispatcher_Governed_MemoryWriteCancelled_Propagates()
         {
             // Retrieve
-            using var cts = new CancellationTokenSource();
             var ant = new ScriptedAnt(new AntRunResult(
                 OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
             var (dispatcher, provider, runStore) = BuildGovernedDispatch(
-                ant, new ThrowingMemoryRecall(isArmed: false), new CancellingMemoryWriter(cts));
+                ant, new ThrowingMemoryRecall(isArmed: false), new FaultingMemoryWriter(new OperationCanceledException("shutdown")));
             using var _ = provider;
             var runId = Ulid.New();
 
             // Capture
-            await Assert.ThrowsAsync<OperationCanceledException>(
-                () => DispatchGovernedAsync(dispatcher, provider, runId, cts.Token)).ConfigureAwait(false);
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+                () => DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None)).ConfigureAwait(false);
             var persisted = await ReadPersistedOutcomeAsync(runStore, runId).ConfigureAwait(false);
 
             // Assert
             Assert.IsNull(persisted.MemoryWriteFailure, "cancellation is not a write failure");
+        }
+
+        // The returned outcome feeds the run index; when the outcome.json rewrite fails it must
+        // not claim a MemoryWriteFailure that the canon on disk does not carry.
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_FailureRewriteFails_ReturnsOutcomeMatchingDisk()
+        {
+            // Retrieve
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+            var runId = Ulid.New();
+            var outcomePath = Path.Combine(new RunStore(_runsRoot).RunDirectory(runId), "outcome.json");
+            var writer = new OutcomeLockingFaultingMemoryWriter(outcomePath);
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(ant, new ThrowingMemoryRecall(isArmed: false), writer);
+            using var _ = provider;
+
+            // Capture
+            Outcome outcome;
+            try
+            {
+                outcome = await DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                writer.ReleaseLock();
+            }
+            var persisted = await ReadPersistedOutcomeAsync(runStore, runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(writer.Held, "precondition: the writer held outcome.json open during the rewrite");
+            Assert.IsNull(persisted.MemoryWriteFailure, "precondition: the held reader blocked the rewrite");
+            Assert.IsNull(outcome.MemoryWriteFailure, "the returned outcome must match outcome.json");
+            Assert.AreEqual(persisted.CriticVerdict, outcome.CriticVerdict);
         }
 
         // Absence over fallback: a disarmed run whose memory write succeeds writes neither
@@ -785,15 +819,22 @@ namespace AQueen.Tests.Engine
                 => Task.FromException<MemoryWriteResult>(exception);
         }
 
-        private sealed class CancellingMemoryWriter(CancellationTokenSource cts) : IMemoryWriter
+        // Fails the write while holding outcome.json open with FileShare.Read, which makes the
+        // RunStore swap (File.Replace) throw, as a concurrent reader without FileShare.Delete would.
+        private sealed class OutcomeLockingFaultingMemoryWriter(string outcomePath) : IMemoryWriter
         {
+            private FileStream _held;
+
+            public bool Held => _held is not null;
+
             public Task<MemoryWriteResult> RecordAsync(
                 Ulid sourceRunId, MemoryEventKind kind, string subject, string reason, JsonElement content, CancellationToken ct)
             {
-                cts.Cancel();
-                ct.ThrowIfCancellationRequested();
-                return Task.FromResult<MemoryWriteResult>(null);
+                _held = new FileStream(outcomePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                return Task.FromException<MemoryWriteResult>(new IOException("disk full"));
             }
+
+            public void ReleaseLock() => _held?.Dispose();
         }
 
         private Task<Outcome> DispatchGovernedAsync(RunModeDispatcher dispatcher, IServiceProvider provider, Ulid runId, CancellationToken ct)

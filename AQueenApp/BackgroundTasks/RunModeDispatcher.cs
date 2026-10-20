@@ -59,8 +59,11 @@ namespace AQueen.App.BackgroundTasks
                             scope.GetRequiredService<IMemoryWriter>(), runId, goal, outcome, ct).ConfigureAwait(false);
                         if (writeFailure is not null)
                         {
-                            outcome = outcome with { MemoryWriteFailure = writeFailure };
-                            await PersistMemoryWriteFailureAsync(scope, outcome, ct).ConfigureAwait(false);
+                            var amended = outcome with { MemoryWriteFailure = writeFailure };
+                            if (await PersistMemoryWriteFailureAsync(scope, amended, ct).ConfigureAwait(false))
+                            {
+                                outcome = amended;
+                            }
                         }
                         phaseRecorder.Enter(runId, RunPhase.Finished);
                         return outcome;
@@ -129,18 +132,21 @@ namespace AQueen.App.BackgroundTasks
         }
 
         // AB#775: the write runs after the Critic verdict, so its failure is recorded on
-        // outcome.json as a post-verdict fact and never moves the verdict.
-        private async Task PersistMemoryWriteFailureAsync(IServiceProvider scope, Outcome outcome, CancellationToken ct)
+        // outcome.json as a post-verdict fact and never moves the verdict. False when the
+        // rewrite failed, so the caller keeps the outcome that matches the canon on disk.
+        private async Task<bool> PersistMemoryWriteFailureAsync(IServiceProvider scope, Outcome outcome, CancellationToken ct)
         {
             try
             {
                 await scope.GetRequiredService<RunStore>().WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
+                return true;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger.LogError(ex,
                     "Recording the memory-write failure on outcome.json failed for run {RunId}; the run outcome is unaffected.",
                     outcome.RunId);
+                return false;
             }
         }
 
