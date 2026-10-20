@@ -32,6 +32,9 @@ public sealed class RunStore
     // treated as unreadable rather than parsed.
     internal const int MaxProgressBytes = 64 * 1024;
 
+    // AB#828: outcome.json is read back only by the startup scan; a real one is a few KB.
+    internal const int MaxOutcomeBytes = 1024 * 1024;
+
     private readonly string _runsRoot;
 
     // AB#754: when present, ledger appends are HMAC hash-chained and reads/resume
@@ -101,6 +104,9 @@ public sealed class RunStore
         var line = JsonSerializer.Serialize(toWrite, AQueenJson.Options) + "\n";
         await File.AppendAllTextAsync(path, line, Utf8NoBom, ct).ConfigureAwait(false);
     }
+
+    // AB#828: true when ReadLedgerAsync verifies signed entries (a chain signer is set).
+    public bool HasLedgerSigner => _chainSigner is not null;
 
     // AB#754: read the full ledger for a run and VERIFY its HMAC hash-chain. A recompute
     // mismatch or a broken PrevHash link throws LedgerChainVerificationException (tamper).
@@ -334,6 +340,24 @@ public sealed class RunStore
     public bool HasOutcome(Ulid runId)
         => File.Exists(Path.Combine(RunDirectory(runId), "outcome.json"));
 
+    // AB#770: the recorded outcome and sealed contract a memory claim is reconciled
+    // against. Throws on a missing, unreadable or null document; callers fail closed.
+    public async Task<Outcome> ReadOutcomeAsync(Ulid runId, CancellationToken ct)
+    {
+        var json = await File.ReadAllTextAsync(Path.Combine(RunDirectory(runId), "outcome.json"), ct)
+            .ConfigureAwait(false);
+        return JsonSerializer.Deserialize<Outcome>(json, AQueenJson.Options)
+            ?? throw new InvalidDataException($"outcome.json for run {runId.Value} deserialized to null.");
+    }
+
+    public async Task<ExecutionContract> ReadContractAsync(Ulid runId, CancellationToken ct)
+    {
+        var json = await File.ReadAllTextAsync(Path.Combine(RunDirectory(runId), "contract.json"), ct)
+            .ConfigureAwait(false);
+        return JsonSerializer.Deserialize<ExecutionContract>(json, AQueenJson.Options)
+            ?? throw new InvalidDataException($"contract.json for run {runId.Value} deserialized to null.");
+    }
+
     // AB#575 sub-item 1: durable compensation-recovery markers. The Compensator
     // restores in REVERSE, so a process killed partway through rollback restores the
     // failure-trigger file FIRST — leaving the live (non-journaled) trigger looking
@@ -542,6 +566,34 @@ public sealed class RunStore
                 return null;
             }
             return JsonSerializer.Deserialize<RunProgress>(stream, AQueenJson.Options);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    // AB#828: the run's recorded Outcome, or null when outcome.json is missing, empty,
+    // larger than MaxOutcomeBytes, unreadable, or not this run's outcome. WriteOutcomeAsync writes in place, so a
+    // kill mid-write can leave a torn document; that reads as no outcome.
+    public Outcome? TryReadOutcome(Ulid runId)
+    {
+        var path = Path.Combine(RunDirectory(runId), "outcome.json");
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var stream = OpenProgressForRead(path);
+            if (stream.Length == 0 || stream.Length > MaxOutcomeBytes)
+            {
+                return null;
+            }
+
+            var outcome = JsonSerializer.Deserialize<Outcome>(stream, AQueenJson.Options);
+            return outcome is not null && outcome.RunId == runId && Enum.IsDefined(outcome.Result) ? outcome : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {

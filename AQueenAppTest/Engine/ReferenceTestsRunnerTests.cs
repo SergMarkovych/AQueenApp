@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using AQueen.App.Engine.Repair;
 using AQueen.Types;
@@ -7,6 +8,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Time;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -15,7 +17,8 @@ namespace AQueen.Tests.Engine
     [TestClass]
     public class ReferenceTestsRunnerTests
     {
-        private readonly ReferenceTestsRunner _sut = new(Options.Create(new ContractCompilerOptions()));
+        private readonly List<string> _links = [];
+        private ReferenceTestsRunner _sut;
         private string _tempRoot = string.Empty;
 
         [TestInitialize]
@@ -23,11 +26,20 @@ namespace AQueen.Tests.Engine
         {
             _tempRoot = Path.Combine(Path.GetTempPath(), "aqueen-reftests-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_tempRoot);
+
+            // AB#818: the runner copies only from a holdout root and runs only an
+            // allowlisted command. These tests drive the exit code through cmd.
+            _sut = RunnerFor(holdoutRoots: [_tempRoot], allowedCommands: ["cmd /c"]);
         }
 
         [TestCleanup]
         public void Cleanup()
         {
+            foreach (var link in _links)
+            {
+                try { Directory.Delete(link); } catch (IOException) { }
+            }
+
             if (Directory.Exists(_tempRoot))
             {
                 try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -164,18 +176,21 @@ namespace AQueen.Tests.Engine
             // stderr in parallel with the wait.
             //
             // We pick a Command that emits substantially more than 4 KB of stdout
-            // (`cmd /c for /L %i in (1,1,1000) do @echo line %i ...`) and then
-            // exits 0. Without the drain, this test would hit the [Timeout]
+            // and then exits 0. Without the drain, this test would hit the [Timeout]
             // deadline. With the drain, it completes in well under a second.
+            // AB#818: the command used to be a `cmd /c for /L %i in (...) do @echo`
+            // loop; the reference-tests policy now refuses `%`, `(`, `)` and `@`, so
+            // the same ~80 KB is produced by typing a mirrored file instead.
             var workingDir = Path.Combine(_tempRoot, "working");
             Directory.CreateDirectory(workingDir);
             var refSource = Path.Combine(_tempRoot, "reference", "tests");
             Directory.CreateDirectory(refSource);
-            await File.WriteAllTextAsync(Path.Combine(refSource, "marker.txt"), "x");
 
             // Emit ~80 KB of stdout (1000 lines × ~80 chars each). Well past the
             // ~4 KB pipe buffer threshold that triggers the deadlock without the fix.
-            var floodCommand = "cmd /c for /L %i in (1,1,1000) do @echo line %i AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            var floodLines = Enumerable.Range(1, 1000).Select(i => $"line {i} AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+            await File.WriteAllLinesAsync(Path.Combine(refSource, "flood.txt"), floodLines);
+            var floodCommand = @"cmd /c type tests\flood.txt";
 
             var contract = MinimalContract(workingDir, successCriteria:
             [
@@ -220,6 +235,213 @@ namespace AQueen.Tests.Engine
             var byId = result.ToDictionary(r => r.CriterionId);
             Assert.AreEqual(CriterionStatus.Pass, byId["tests-untouched"].Status, "Non-reference criterion preserved");
             Assert.AreEqual(CriterionStatus.Pass, byId["ref-tests"].Status, "Reference criterion overridden by runner result");
+        }
+
+        // AB#818: a contract naming a source outside every holdout root (an attacker's
+        // fixture pointing at ~/.ssh) fails the criterion before anything is copied.
+        [TestMethod]
+        public async Task RunAsync_SourceOutsideHoldoutRoots_FailsWithoutCopying()
+        {
+            // Retrieve
+            var workingDir = Path.Combine(_tempRoot, "working");
+            Directory.CreateDirectory(workingDir);
+            var holdout = Path.Combine(_tempRoot, "holdout");
+            Directory.CreateDirectory(holdout);
+            var secrets = Path.Combine(_tempRoot, ".ssh");
+            Directory.CreateDirectory(secrets);
+            await File.WriteAllTextAsync(Path.Combine(secrets, "id_ed25519"), "secret");
+            var sut = RunnerFor(holdoutRoots: [holdout], allowedCommands: ["cmd /c"]);
+            var contract = MinimalContract(workingDir, successCriteria:
+            [
+                new SuccessCriterion("ref-tests", "hidden reference tests pass", new ReferenceTestsCheck(secrets, "cmd /c exit 0", 0)),
+            ]);
+
+            // Capture
+            var result = await sut.RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Pass)], CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
+            Assert.IsFalse(File.Exists(Path.Combine(workingDir, "tests", "id_ed25519")), "a refused source must not be copied");
+        }
+
+        // A command that is not allowlisted never starts: `cmd /c exit 0` would
+        // report Pass if it ran, so Fail proves refusal happened before Process.Start.
+        [TestMethod]
+        public async Task RunAsync_CommandNotAllowlisted_FailsBeforeStartingOrCopying()
+        {
+            // Retrieve
+            var workingDir = Path.Combine(_tempRoot, "working");
+            Directory.CreateDirectory(workingDir);
+            var refSource = Path.Combine(_tempRoot, "reference", "tests");
+            Directory.CreateDirectory(refSource);
+            await File.WriteAllTextAsync(Path.Combine(refSource, "marker.txt"), "x");
+            var sut = RunnerFor(holdoutRoots: [_tempRoot], allowedCommands: []);
+            var contract = MinimalContract(workingDir, successCriteria:
+            [
+                new SuccessCriterion("ref-tests", "hidden reference tests pass", new ReferenceTestsCheck(refSource, "cmd /c exit 0", 0)),
+            ]);
+
+            // Capture
+            var result = await sut.RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Pass)], CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
+            Assert.IsFalse(File.Exists(Path.Combine(workingDir, "tests", "marker.txt")), "a refused command must not mirror the source either");
+        }
+
+        // No holdout roots configured (and the parameterless ctor): fail closed.
+        [TestMethod]
+        public async Task RunAsync_NoHoldoutRootsConfigured_FailsWithoutCopying()
+        {
+            // Retrieve
+            var workingDir = Path.Combine(_tempRoot, "working");
+            Directory.CreateDirectory(workingDir);
+            var refSource = Path.Combine(_tempRoot, "reference", "tests");
+            Directory.CreateDirectory(refSource);
+            await File.WriteAllTextAsync(Path.Combine(refSource, "marker.txt"), "x");
+            var sut = new ReferenceTestsRunner();
+            var contract = MinimalContract(workingDir, successCriteria:
+            [
+                new SuccessCriterion("ref-tests", "hidden reference tests pass", new ReferenceTestsCheck(refSource, "dotnet test", 0)),
+            ]);
+
+            // Capture
+            var result = await sut.RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Pass)], CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
+            Assert.IsFalse(Directory.Exists(Path.Combine(workingDir, "tests")), "nothing is mirrored when reference tests are disabled");
+        }
+
+        // A junction inside an admitted source is skipped, not followed, so it cannot
+        // pull a directory from outside the holdout root into the working dir.
+        [TestMethod]
+        public async Task RunAsync_JunctionInsideSource_IsNotFollowed()
+        {
+            // Retrieve
+            var workingDir = Path.Combine(_tempRoot, "working");
+            Directory.CreateDirectory(workingDir);
+            var holdout = Path.Combine(_tempRoot, "holdout");
+            var refSource = Path.Combine(holdout, "tests");
+            Directory.CreateDirectory(refSource);
+            await File.WriteAllTextAsync(Path.Combine(refSource, "marker.txt"), "x");
+            var outside = Path.Combine(_tempRoot, "outside");
+            Directory.CreateDirectory(outside);
+            await File.WriteAllTextAsync(Path.Combine(outside, "id_ed25519"), "secret");
+            CreateDirectoryLinkOrInconclusive(Path.Combine(refSource, "linked"), outside);
+            var sut = RunnerFor(holdoutRoots: [holdout], allowedCommands: ["cmd /c"]);
+            var contract = MinimalContract(workingDir, successCriteria:
+            [
+                new SuccessCriterion("ref-tests", "hidden reference tests pass", new ReferenceTestsCheck(refSource, "cmd /c exit 0", 0)),
+            ]);
+
+            // Capture
+            var result = await sut.RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Fail)], CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(CriterionStatus.Pass, result[0].Status);
+            Assert.IsTrue(File.Exists(Path.Combine(workingDir, "tests", "marker.txt")));
+            Assert.IsFalse(File.Exists(Path.Combine(workingDir, "tests", "linked", "id_ed25519")), "a junction inside the source must not be followed");
+        }
+
+        // A tests/ junction in the working dir pointing outside it is not written through.
+        [TestMethod]
+        public async Task RunAsync_TestsDirJunctionOutsideWorkingDir_FailsWithoutCopying()
+        {
+            // Retrieve
+            var workingDir = Path.Combine(_tempRoot, "working");
+            Directory.CreateDirectory(workingDir);
+            var refSource = Path.Combine(_tempRoot, "reference", "tests");
+            Directory.CreateDirectory(refSource);
+            await File.WriteAllTextAsync(Path.Combine(refSource, "marker.txt"), "x");
+            var elsewhere = Path.Combine(_tempRoot, "elsewhere");
+            Directory.CreateDirectory(elsewhere);
+            CreateDirectoryLinkOrInconclusive(Path.Combine(workingDir, "tests"), elsewhere);
+            var contract = MinimalContract(workingDir, successCriteria:
+            [
+                new SuccessCriterion("ref-tests", "hidden reference tests pass", new ReferenceTestsCheck(refSource, "cmd /c exit 0", 0)),
+            ]);
+
+            // Capture
+            var result = await _sut.RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Pass)], CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
+            Assert.IsFalse(File.Exists(Path.Combine(elsewhere, "marker.txt")), "the mirror must not write through a junction leaving the working dir");
+        }
+
+        // A target file that is a symlink out of the working dir is not written through.
+        [TestMethod]
+        public async Task RunAsync_TargetFileSymlinkOutsideWorkingDir_FailsWithoutWritingThrough()
+        {
+            // Retrieve
+            var workingDir = Path.Combine(_tempRoot, "working");
+            Directory.CreateDirectory(Path.Combine(workingDir, "tests"));
+            var refSource = Path.Combine(_tempRoot, "reference", "tests");
+            Directory.CreateDirectory(refSource);
+            await File.WriteAllTextAsync(Path.Combine(refSource, "marker.txt"), "reference");
+            var victim = Path.Combine(_tempRoot, "victim.txt");
+            await File.WriteAllTextAsync(victim, "original");
+            try
+            {
+                File.CreateSymbolicLink(Path.Combine(workingDir, "tests", "marker.txt"), victim);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                Assert.Inconclusive($"file symlink could not be created here: {ex.GetType().Name}");
+            }
+
+            var contract = MinimalContract(workingDir, successCriteria:
+            [
+                new SuccessCriterion("ref-tests", "hidden reference tests pass", new ReferenceTestsCheck(refSource, "cmd /c exit 0", 0)),
+            ]);
+
+            // Capture
+            var result = await _sut.RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Pass)], CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
+            Assert.AreEqual("original", await File.ReadAllTextAsync(victim));
+        }
+
+        private static ReferenceTestsRunner RunnerFor(IEnumerable<string> holdoutRoots, IEnumerable<string> allowedCommands)
+            => new(
+                new ReferenceTestsPolicy(Options.Create(new ReferenceTestsOptions { HoldoutRoots = [.. holdoutRoots], AllowedCommands = [.. allowedCommands] })),
+                Options.Create(new ContractCompilerOptions()),
+                NullLogger<ReferenceTestsRunner>.Instance);
+
+        // Symbolic links need Developer Mode/admin on Windows; a directory junction does
+        // not, so fall back to `mklink /J` (as WorkingDirPolicyTests does). Inconclusive
+        // (never a silent pass) when neither can be created here.
+        private void CreateDirectoryLinkOrInconclusive(string link, string target)
+        {
+            _links.Add(link);
+            try
+            {
+                Directory.CreateSymbolicLink(link, target);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    Assert.Inconclusive($"symlink could not be created here: {ex.GetType().Name}");
+                }
+
+                var psi = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                using var process = Process.Start(psi);
+                process.WaitForExit();
+            }
+
+            if (new DirectoryInfo(link).LinkTarget is null)
+            {
+                Assert.Inconclusive("neither a symlink nor a junction could be created here.");
+            }
         }
 
         private static ExecutionContract MinimalContract(string workingDir, IReadOnlyList<SuccessCriterion> successCriteria)

@@ -1,8 +1,12 @@
 using System.Text.Json.Nodes;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Repair;
 using AQueen.Tests.Mocks;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -13,17 +17,62 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public void PlannerContract_ForEveryRepoFixture_HasZeroUnverifiableUnflaggedCriteria()
         {
-            var fixtureDirs = FixtureWorkingDirs();
+            var fixturesRoot = FixturesRoot();
+            var fixtureDirs = FixtureWorkingDirs(fixturesRoot);
             Assert.IsTrue(fixtureDirs.Count >= 10, $"fixture discovery found only {fixtureDirs.Count} working dirs");
-            var planner = new Planner();
+            var planner = new Planner(
+                TimeProvider.System,
+                [],
+                null,
+                null,
+                new ReferenceTestsPolicy(Options.Create(new ReferenceTestsOptions { HoldoutRoots = [fixturesRoot] })),
+                NullLogger<Planner>.Instance);
+            var staging = Path.Combine(Path.GetTempPath(), "aqueen-gate-" + Guid.NewGuid().ToString("N"));
 
-            var offenders = fixtureDirs
-                .SelectMany(dir => CriterionVerifiability
-                    .UnverifiableUnflagged(planner.Plan("make the failing tests pass", dir, Ulid.New()).SuccessCriteria)
-                    .Select(c => $"{Path.GetFileName(dir)}:{c.Id}"))
-                .ToList();
+            try
+            {
+                var offenders = fixtureDirs
+                    .SelectMany(dir => CriterionVerifiability
+                        .UnverifiableUnflagged(planner.Plan("make the failing tests pass", Materialize(dir, staging), Ulid.New()).SuccessCriteria)
+                        .Select(c => $"{Path.GetFileName(dir)}:{c.Id}"))
+                    .ToList();
 
-            Assert.AreEqual(0, offenders.Count, "Unverifiable-unflagged criteria emitted: " + string.Join(", ", offenders));
+                Assert.AreEqual(0, offenders.Count, "Unverifiable-unflagged criteria emitted: " + string.Join(", ", offenders));
+            }
+            finally
+            {
+                if (Directory.Exists(staging))
+                {
+                    Directory.Delete(staging, recursive: true);
+                }
+            }
+        }
+
+        private static string Materialize(string fixtureDir, string staging)
+        {
+            var marker = Path.Combine(fixtureDir, "aqueen-fixture.json");
+            if (!File.Exists(marker) || !File.ReadAllText(marker).Contains("{FIXTURE_ROOT}", StringComparison.Ordinal))
+            {
+                return fixtureDir;
+            }
+
+            var target = Path.Combine(staging, Path.GetFileName(fixtureDir));
+            foreach (var file in Directory.EnumerateFiles(fixtureDir, "*", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(fixtureDir, file);
+                var top = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+                if (top is "reference" or "bin" or "obj")
+                {
+                    continue;
+                }
+                var destination = Path.Combine(target, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                File.Copy(file, destination);
+            }
+
+            var json = File.ReadAllText(marker).Replace("{FIXTURE_ROOT}", fixtureDir.Replace('\\', '/'), StringComparison.Ordinal);
+            File.WriteAllText(Path.Combine(target, "aqueen-fixture.json"), json);
+            return target;
         }
 
         [TestMethod]
@@ -77,7 +126,13 @@ namespace AQueen.Tests.Engine
             return new JsonObject { ["goal"] = "fix the parser", ["successCriteria"] = array };
         }
 
-        private static List<string> FixtureWorkingDirs()
+        private static List<string> FixtureWorkingDirs(string fixturesRoot)
+            => Directory.GetDirectories(fixturesRoot)
+                .Where(d => Directory.EnumerateFiles(d, "*.csproj").Any())
+                .Order(StringComparer.Ordinal)
+                .ToList();
+
+        private static string FixturesRoot()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);
             while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AQueenApp.slnx")))
@@ -88,10 +143,7 @@ namespace AQueen.Tests.Engine
             {
                 throw new InvalidOperationException("Could not locate repo root from test base directory.");
             }
-            return Directory.GetDirectories(Path.Combine(dir.FullName, "tests", "Fixtures"))
-                .Where(d => Directory.EnumerateFiles(d, "*.csproj").Any())
-                .Order(StringComparer.Ordinal)
-                .ToList();
+            return Path.Combine(dir.FullName, "tests", "Fixtures");
         }
     }
 }

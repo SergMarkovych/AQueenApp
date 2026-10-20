@@ -9,6 +9,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Time;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -78,7 +79,7 @@ namespace AQueen.Tests.Engine
 
             // Step 1: ReferenceTestsRunner runs the hidden Command (exit 1) and
             // returns Fail for the ref-tests criterion.
-            var runner = new ReferenceTestsRunner(Options.Create(new ContractCompilerOptions()));
+            var runner = RunnerAllowingCmd();
             var augmented = await runner.RunAsync(contract, antCriteria, CancellationToken.None);
 
             Assert.AreEqual(CriterionStatus.Fail, augmented[0].Status,
@@ -145,7 +146,7 @@ namespace AQueen.Tests.Engine
                 new CriterionResult("ref-tests", CriterionStatus.Pass),
             };
 
-            var runner = new ReferenceTestsRunner(Options.Create(new ContractCompilerOptions()));
+            var runner = RunnerAllowingCmd();
             var augmented = await runner.RunAsync(contract, antCriteria, CancellationToken.None);
 
             Assert.AreEqual(CriterionStatus.Pass, augmented[0].Status);
@@ -160,6 +161,13 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(File.Exists(artifactPath),
                 "Healer must not write failure.json on the Pass path");
         }
+
+        // AB#818: the runner copies only from a holdout root and runs only an allowlisted
+        // command. These tests drive the exit code through cmd, so they allow it here.
+        private ReferenceTestsRunner RunnerAllowingCmd() => new(
+            new ReferenceTestsPolicy(Options.Create(new ReferenceTestsOptions { HoldoutRoots = [_tempRoot], AllowedCommands = ["cmd /c"] })),
+            Options.Create(new ContractCompilerOptions()),
+            NullLogger<ReferenceTestsRunner>.Instance);
 
         private static ExecutionContract BuildContractWithReferenceTests(
             string workingDir,

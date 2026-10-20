@@ -29,7 +29,7 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `GET /api/runs/{runId}/acceptance` | Verdict, next action, L1/L2 gate scores → `200`; `204` no decision (not judged yet, or an APrime run), `404` unknown. |
 | `GET /api/runs/{runId}/agents` | Per-actor model-call activity (calls, tokens, USD cost, duration, first/last call, `models[modelId, provider, host, calls, cost]`, `lastModelId`/`lastProvider`/`lastHost`) + totals (incl. `models`), live during a run → `200` (empty before the first call); `404` unknown. |
 | `GET /api/runs/{runId}/diff` | The run's file changes (`truncated`, `entries[path, status, beforeContent, afterContent]`) → `200`; `204` not captured yet, `404` unknown. |
-| `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running run → `202`; `404` unknown, `409` already terminal. |
+| `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running run (or one interrupted by a restart and waiting to resume) → `202` with `status` `stopped` when nothing was executing it (stopped at once), or `running` when its executor was signalled (poll for `stopped`); `404` unknown, `409` already terminal. |
 | `POST /api/runs/{runId}/answer` | `{ answer }` for a run awaiting input (`pendingQuestion` set) → `200`; `400` blank, `404` unknown, `409` no pending question. |
 | `GET /api/projects` | Projects ordered by name, with `activeTaskCount` / `lastTaskAt`; `?includeArchived=true` adds archived ones. |
 | `GET /api/projects/{projectId}` | One project → `200`; `404` unknown. |
@@ -83,6 +83,26 @@ absolute path to an existing directory, and the setting must be a list (`__0`, `
 a single value or a misspelled key is rejected), or the host fails at startup. Unset, the guard is off and a startup warning says runs may target any existing
 directory. `scripts/run-local.ps1` always sets it (`-AllowedWorkingRoots`, default the
 `-DefaultWorkingDir`).
+
+An `aqueen-fixture.json` in a working dir can name hidden reference tests that are
+copied into `<workingDir>/tests` and run at the end of the run. Only these are honoured:
+the `referenceTestsSource` must be an absolute local path (relative, UNC and `\\?\` /
+`\\.\` device paths are refused) whose real path, symlinks and junctions resolved, is
+inside one of `ReferenceTests:HoldoutRoots` (e.g. env
+`ReferenceTests__HoldoutRoots__0=D:\git\AQueenApp\tests\Fixtures`) and is neither inside
+the working dir nor contains it. The `referenceTestsCommand` must start with an entry of
+`ReferenceTests:AllowedCommands` (default `dotnet test`; executable then verb, exact, no
+path-qualified executable), and every further argument is refused if it has a shell
+character, `..`, `:`, or a rooted / network path. It is run without a shell. Unset
+`HoldoutRoots` refuses every fixture's reference tests. A refused `ambiguous-goal`
+fixture fails the run before it starts (`reference-tests-refused`, with the reason logged
+and recorded as the run's failure): such a fixture ships no failing test, so nothing else
+could verify the run. `appsettings.Development.json` sets
+`HoldoutRoots` to the bench fixtures tree (`D:\git\AQueenApp\tests\Fixtures`, the
+`tools/bench/run-bench.ps1` `-FixturesRoot` default). Roots must be absolute local paths
+and both settings must be lists, or the host fails at startup; a root that does not exist
+is only a startup warning (it admits nothing). Agent write tools can never modify the
+working dir's `aqueen-fixture.json`, whatever the editable glob.
 
 The repo ships `tests/Fixtures/SampleProject` — a standalone project with one
 deliberately buggy method — as the v1 demo target.

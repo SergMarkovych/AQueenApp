@@ -1,3 +1,6 @@
+using System.Text.Json;
+using AQueen.Types;
+using AQueen.Types.Contracts;
 using AQueen.Types.Memory;
 
 namespace AQueen.App.Engine.Persistence;
@@ -6,16 +9,28 @@ namespace AQueen.App.Engine.Persistence;
 // "chains to a real completed run" is a written outcome in the run tree for the
 // claim's SourceRunId (the file WriteOutcomeAsync writes; probed via IRunOutcomeProbe
 // so the outcome.json path convention lives in one place). Fail-closed per claim: any
-// IO/exception while checking one claim yields Resolved=false with the exception type in
-// Reason, so a poisoned or unreadable source never propagates as a throw — only
+// IO/exception while checking one claim yields an unresolved result with the exception
+// type in Reason, so a poisoned or unreadable source never propagates as a throw — only
 // OperationCanceledException escapes.
+//
+// AB#770: a run that exists is not enough. The claim must equal, exactly, the memory
+// event RunModeDispatcher would write from that run: Kind and Content recomputed from
+// outcome.json via OutcomeMemoryProjection, Subject equal to contract.json's Goal. That is
+// all a claim records, so this verifies the claim against the run's recorded outcome
+// SUMMARY — not against the ledger, and not that the outcome itself is true.
 public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IMemoryProvenanceResolver
 {
     internal const string NoCompletedRunReason = "no completed run tree for source run id";
+    internal const string ReconciledReason = "kind, subject and content reconcile with the source run's recorded outcome";
+    internal const string RunIdMismatchReason = "source run tree records a different run id";
+    internal const string NoGoalReason = "source contract has no goal";
+    internal const string KindMismatchReason = "claim kind does not match the source run's outcome";
+    internal const string SubjectMismatchReason = "claim subject does not match the source run's goal";
+    internal const string ContentMismatchReason = "claim content does not match the source run's outcome";
 
     private readonly IRunOutcomeProbe _outcomeProbe = outcomeProbe ?? throw new ArgumentNullException(nameof(outcomeProbe));
 
-    public Task<IReadOnlyList<ProvenanceCheckResult>> ResolveAsync(RecallContext recall, CancellationToken ct)
+    public async Task<IReadOnlyList<ProvenanceCheckResult>> ResolveAsync(RecallContext recall, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(recall);
         ct.ThrowIfCancellationRequested();
@@ -24,26 +39,62 @@ public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IM
         foreach (var claim in recall.Claims)
         {
             ct.ThrowIfCancellationRequested();
-            results.Add(Resolve(claim));
+            results.Add(await ResolveClaimAsync(claim, ct).ConfigureAwait(false));
         }
 
-        return Task.FromResult<IReadOnlyList<ProvenanceCheckResult>>(results);
+        return results;
     }
 
-    private ProvenanceCheckResult Resolve(RecalledClaim claim)
+    private async Task<ProvenanceCheckResult> ResolveClaimAsync(RecalledClaim claim, CancellationToken ct)
     {
         try
         {
-            var resolved = _outcomeProbe.HasOutcome(claim.SourceRunId);
-            return new ProvenanceCheckResult(
-                claim.EventId,
-                claim.SourceRunId,
-                resolved,
-                resolved ? "chains to a completed run tree" : NoCompletedRunReason);
+            if (!_outcomeProbe.HasOutcome(claim.SourceRunId))
+            {
+                return Result(claim, ProvenanceStatus.SourceMissing, NoCompletedRunReason);
+            }
+
+            var outcome = await _outcomeProbe.ReadOutcomeAsync(claim.SourceRunId, ct).ConfigureAwait(false);
+            var contract = await _outcomeProbe.ReadContractAsync(claim.SourceRunId, ct).ConfigureAwait(false);
+            var (status, reason) = Reconcile(claim, outcome, contract);
+            return Result(claim, status, reason);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new ProvenanceCheckResult(claim.EventId, claim.SourceRunId, Resolved: false, ex.GetType().Name);
+            return Result(claim, ProvenanceStatus.SourceUnreadable, ex.GetType().Name);
         }
     }
+
+    internal static (ProvenanceStatus Status, string Reason) Reconcile(
+        RecalledClaim claim, Outcome outcome, ExecutionContract contract)
+    {
+        if (outcome.RunId != claim.SourceRunId || contract.RunId != claim.SourceRunId)
+        {
+            return (ProvenanceStatus.SourceUnreadable, RunIdMismatchReason);
+        }
+        if (string.IsNullOrWhiteSpace(contract.Goal))
+        {
+            return (ProvenanceStatus.SourceUnreadable, NoGoalReason);
+        }
+        if (claim.Kind != OutcomeMemoryProjection.KindFor(outcome))
+        {
+            return (ProvenanceStatus.ContentMismatch, KindMismatchReason);
+        }
+        if (!string.Equals(claim.Subject?.Trim(), contract.Goal.Trim(), StringComparison.Ordinal))
+        {
+            return (ProvenanceStatus.ContentMismatch, SubjectMismatchReason);
+        }
+        if (claim.Content.ValueKind == JsonValueKind.Undefined
+            || !string.Equals(
+                MemoryWriter.Canonical(claim.Content),
+                MemoryWriter.Canonical(OutcomeMemoryProjection.ContentFor(outcome)),
+                StringComparison.Ordinal))
+        {
+            return (ProvenanceStatus.ContentMismatch, ContentMismatchReason);
+        }
+        return (ProvenanceStatus.Resolved, ReconciledReason);
+    }
+
+    private static ProvenanceCheckResult Result(RecalledClaim claim, ProvenanceStatus status, string reason)
+        => new(claim.EventId, claim.SourceRunId, status, reason);
 }

@@ -1,10 +1,14 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
+using AQueen.Types;
 using AQueen.Types.Configurations;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -18,11 +22,19 @@ namespace AQueen.App.BackgroundTasks
     //
     // Runs once at startup (StartAsync) — a fresh queue each restart means no
     // cross-restart duplicate enqueue, and each candidate is enqueued exactly once.
+    //
+    // AB#828: the same pass then closes every Running row it did NOT re-enqueue —
+    // completed from its outcome.json when the run had recorded one its ledger backs,
+    // else Failed / "Interrupted (not resumable)" (or "Ledger failed verification" when
+    // the ledger is why): nothing will ever drive it again, so it must not read as
+    // Running. Resume is decided first, so the two never disagree.
+    // Pending rows are left alone: this pass neither re-enqueues nor closes them.
     public sealed class RunResumptionService(
         IRunIndex runIndex,
         RunStore runStore,
         RunQueue queue,
         IRunChannelMap channelMap,
+        IServiceScopeFactory scopeFactory,
         IOptions<InboxConsumerOptions> inboxOptions,
         ILogger<RunResumptionService> logger) : IHostedService
     {
@@ -52,54 +64,242 @@ namespace AQueen.App.BackgroundTasks
         private async Task ResumeInterruptedRunsAsync(CancellationToken ct)
         {
             var resumed = 0;
+            var notResumed = new List<(RunRecord Record, string Reason)>();
             foreach (var record in runIndex.GetAll())
             {
                 ct.ThrowIfCancellationRequested();
 
-                if (!IsResumable(record))
+                try
                 {
-                    continue;
-                }
-
-                // AB#754: re-verify the ledger's HMAC hash-chain before re-driving a
-                // resumed run. A tamper (mismatch) means the durable execution truth was
-                // altered while the host was down — flag it and DO NOT resume, rather than
-                // continue a run on top of a corrupted ledger. Torn-final-line and legacy
-                // null-chain ledgers verify clean (handled in RunStore).
-                if (Ulid.TryParse(record.RunId, out var verifyRunId))
-                {
-                    try
+                    if (await TryResumeAsync(record, notResumed, ct).ConfigureAwait(false))
                     {
-                        await runStore.ReadLedgerAsync(verifyRunId, ct).ConfigureAwait(false);
-                    }
-                    catch (LedgerChainVerificationException ex)
-                    {
-                        logger.LogError(ex,
-                            "Ledger chain verification failed for run {RunId}; refusing to resume a tampered run.",
-                            record.RunId);
-                        continue;
+                        resumed++;
                     }
                 }
-
-                // AB#729: RunChannelMap is in-memory and lost on restart, so a resumed
-                // run would otherwise fall back to the single configured channel — the
-                // human watching the project channel would never see its approval gate.
-                // Re-bind the run to its project channel by reverse-mapping the PERSISTED
-                // WorkingDir (the inverse of ResolveWorkingDir). No/ambiguous match =>
-                // skip (Set ignores null), keeping the current single-channel fallback.
-                RebindChannel(record);
-
-                await queue.EnqueueAsync(record.RunId, ct).ConfigureAwait(false);
-                resumed++;
-                logger.LogInformation(
-                    "Resuming interrupted run {RunId} (status {Status}); re-enqueued for journal replay.",
-                    record.RunId, record.Status);
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    // One bad row must not cost the rest of the scan (or the close pass).
+                    logger.LogError(ex, "Resumption scan failed for run {RunId}; it is not resumed.", record.RunId);
+                    AddIfRunning(notResumed, record, RunInterruption.NotResumableReason);
+                }
             }
 
             if (resumed > 0)
             {
                 logger.LogInformation("Startup resumption re-enqueued {Count} interrupted run(s).", resumed);
             }
+
+            await CloseNotResumedRunsAsync(notResumed, ct).ConfigureAwait(false);
+        }
+
+        private async Task<bool> TryResumeAsync(RunRecord record, List<(RunRecord Record, string Reason)> notResumed, CancellationToken ct)
+        {
+            if (!IsResumable(record))
+            {
+                AddIfRunning(notResumed, record, RunInterruption.NotResumableReason);
+                return false;
+            }
+
+            // AB#754: re-verify the ledger's HMAC hash-chain before re-driving a
+            // resumed run. A tamper (mismatch) means the durable execution truth was
+            // altered while the host was down — flag it and DO NOT resume, rather than
+            // continue a run on top of a corrupted ledger. Torn-final-line and legacy
+            // null-chain ledgers verify clean (handled in RunStore). A ledger that cannot
+            // be read at all (a corrupt line mid-file) is treated the same way.
+            if (Ulid.TryParse(record.RunId, out var verifyRunId)
+                && !await LedgerVerifiesAsync(record.RunId, verifyRunId, ct).ConfigureAwait(false))
+            {
+                AddIfRunning(notResumed, record, RunInterruption.LedgerFailedReason);
+                return false;
+            }
+
+            // AB#729: RunChannelMap is in-memory and lost on restart, so a resumed
+            // run would otherwise fall back to the single configured channel — the
+            // human watching the project channel would never see its approval gate.
+            // Re-bind the run to its project channel by reverse-mapping the PERSISTED
+            // WorkingDir (the inverse of ResolveWorkingDir). No/ambiguous match =>
+            // skip (Set ignores null), keeping the current single-channel fallback.
+            RebindChannel(record);
+
+            await queue.EnqueueAsync(record.RunId, ct).ConfigureAwait(false);
+            logger.LogInformation(
+                "Resuming interrupted run {RunId} (status {Status}); re-enqueued for journal replay.",
+                record.RunId, record.Status);
+            return true;
+        }
+
+        // False when the ledger fails its chain check or cannot be read; logged here.
+        private async Task<bool> LedgerVerifiesAsync(string runId, Ulid runUlid, CancellationToken ct)
+        {
+            try
+            {
+                await runStore.ReadLedgerAsync(runUlid, ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (LedgerChainVerificationException ex)
+            {
+                logger.LogError(ex,
+                    "Ledger chain verification failed for run {RunId}; refusing to resume a tampered run.", runId);
+                return false;
+            }
+            catch (Exception ex) when (IsLedgerUnverifiable(ex))
+            {
+                logger.LogError(ex, "Ledger of run {RunId} could not be read or verified; refusing to trust it.", runId);
+                return false;
+            }
+        }
+
+        // Unreadable (corrupt line, IO) or unverifiable: HmacLedgerChainSigner throws
+        // InvalidOperationException when its key is not configured.
+        private static bool IsLedgerUnverifiable(Exception ex)
+            => ex is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException;
+
+        private static void AddIfRunning(List<(RunRecord Record, string Reason)> notResumed, RunRecord record, string reason)
+        {
+            if (record.Status == RunStatus.Running)
+            {
+                notResumed.Add((record, reason));
+            }
+        }
+
+        // A run whose outcome.json was written before the kill DID finish: it is completed
+        // from that outcome (the same status mapping as the executor's Complete) — but only
+        // when its ledger backs it (see OutcomeIsBackedAsync). Every other run is Failed
+        // with the reason the scan found. Both are conditioned on a live / Running row, so a
+        // row anything else moved meanwhile is left as it is. The progress document gets
+        // the terminal mark the executor would have written. One row's failure is logged
+        // and the pass moves on.
+        private async Task CloseNotResumedRunsAsync(List<(RunRecord Record, string Reason)> runs, CancellationToken ct)
+        {
+            if (runs.Count == 0)
+            {
+                return;
+            }
+
+            using var scope = scopeFactory.CreateScope();
+            var phaseRecorder = scope.ServiceProvider.GetRequiredService<IRunPhaseRecorder>();
+            foreach (var (record, reason) in runs)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await CloseNotResumedRunAsync(record, reason, phaseRecorder, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Closing not-resumed run {RunId} failed; failing it with its reason.", record.RunId);
+                    FailBestEffort(record.RunId, reason);
+                }
+            }
+        }
+
+        // Last resort after a close threw: the row must not stay Running undriven.
+        private void FailBestEffort(string runId, string reason)
+        {
+            try
+            {
+                runIndex.Fail(runId, reason, RunStatus.Running);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Run {RunId} could not be failed; it stays Running.", runId);
+            }
+        }
+
+        private async Task CloseNotResumedRunAsync(RunRecord record, string reason, IRunPhaseRecorder phaseRecorder, CancellationToken ct)
+        {
+            var runId = record.RunId;
+            var hasId = Ulid.TryParse(runId, out var runUlid);
+            if (hasId && reason == RunInterruption.NotResumableReason && runStore.HasOutcome(runUlid))
+            {
+                var outcome = runStore.TryReadOutcome(runUlid);
+                if (outcome is null)
+                {
+                    logger.LogWarning(
+                        "Run {RunId} has an outcome.json that is unreadable, oversized or not its own; not trusted.", runId);
+                }
+                else if (await OutcomeDistrustReasonAsync(record, runUlid, outcome, ct).ConfigureAwait(false) is { } distrust)
+                {
+                    reason = distrust;
+                }
+                else
+                {
+                    if (runIndex.Complete(runId, outcome))
+                    {
+                        phaseRecorder.AppendIfRunStarted(runUlid, RunPhase.Finished);
+                        logger.LogWarning(
+                            "Run {RunId} was Running but had recorded its outcome; completed as {Result}.",
+                            runId, outcome.Result);
+                    }
+
+                    return;
+                }
+            }
+
+            if (!runIndex.Fail(runId, reason, RunStatus.Running))
+            {
+                return;
+            }
+
+            if (hasId)
+            {
+                phaseRecorder.AppendIfRunStarted(runUlid, RunPhase.Failed);
+            }
+
+            logger.LogWarning(
+                "Run {RunId} was Running with nothing to resume it; marked Failed ({Reason}).", runId, reason);
+        }
+
+        // outcome.json is not signed (AB#832), so a governed run's outcome — its steps are
+        // recorded in the HMAC-chained ledger — is trusted only when that ledger verifies
+        // end to end: with a signer configured every entry must be signed (the resume
+        // path's tolerance of unsigned legacy entries does not apply here). An empty ledger
+        // can back a run that ended without a step, but never a Success. A-prime keeps no
+        // ledger, so there is nothing to check. Null when the outcome may be trusted.
+        private async Task<string> OutcomeDistrustReasonAsync(RunRecord record, Ulid runUlid, Outcome outcome, CancellationToken ct)
+        {
+            if (record.Mode != RunMode.Governed)
+            {
+                return null;
+            }
+
+            IReadOnlyList<ExecutionLedgerEntry> entries;
+            try
+            {
+                entries = await runStore.ReadLedgerAsync(runUlid, ct).ConfigureAwait(false);
+            }
+            catch (LedgerChainVerificationException ex)
+            {
+                logger.LogError(ex, "Ledger chain verification failed for run {RunId}; its outcome is not trusted.", record.RunId);
+                return RunInterruption.LedgerFailedReason;
+            }
+            catch (Exception ex) when (IsLedgerUnverifiable(ex))
+            {
+                logger.LogError(ex, "Ledger of run {RunId} could not be read or verified; its outcome is not trusted.", record.RunId);
+                return RunInterruption.LedgerFailedReason;
+            }
+
+            if (runStore.HasLedgerSigner && entries.Any(e => e.EntryHmac is null))
+            {
+                logger.LogError("Ledger of run {RunId} has unsigned entries; its outcome is not trusted.", record.RunId);
+                return RunInterruption.LedgerFailedReason;
+            }
+
+            if (entries.Count == 0 && outcome.Result == OutcomeResult.Success)
+            {
+                logger.LogError("Run {RunId} has a Success outcome but no ledger entries; the outcome is not trusted.", record.RunId);
+                return RunInterruption.OutcomeUnbackedReason;
+            }
+
+            return null;
         }
 
         // AB#729: re-bind a resumed run to its project channel by reverse-mapping its

@@ -146,6 +146,131 @@ namespace AQueen.Tests.EnginePersistence
         }
 
         [TestMethod]
+        public async Task Resume_TamperedRunningRun_IsClosedAsFailedNotResumable()
+        {
+            // Arrange — AB#828: a refused resume leaves nothing to drive the run.
+            var tamperedId = await SeedResumableRun(tamper: true).ConfigureAwait(false);
+            var index = new StubIndex();
+            index.Add(tamperedId);
+            var runStore = new RunStore(_runsRoot, Signer());
+            var service = new RunResumptionService(
+                index,
+                runStore,
+                new RunQueue(),
+                new RunChannelMap(),
+                AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
+                Options.Create(new InboxConsumerOptions()),
+                NullLogger<RunResumptionService>.Instance);
+
+            // Act
+            await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, index.Get(tamperedId).Status);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, index.Get(tamperedId).Error);
+        }
+
+        [TestMethod]
+        public async Task Close_UnsignedLedgerBehindASuccessOutcome_IsNotTrusted()
+        {
+            // Arrange — every entry's chain fields stripped (they read as "legacy"), plus a
+            // planted Success outcome.
+            var runId = await SeedResumableRun(tamper: false).ConfigureAwait(false);
+            var runStore = new RunStore(_runsRoot, Signer());
+            var path = Path.Combine(runStore.RunDirectory(Ulid.Parse(runId)), "ledger.jsonl");
+            var lines = await File.ReadAllLinesAsync(path).ConfigureAwait(false);
+            var stripped = lines.Select(line => JsonSerializer.Serialize(
+                JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueenJson.Options)! with { EntryHmac = null, PrevHash = null },
+                AQueenJson.Options));
+            await File.WriteAllLinesAsync(path, stripped).ConfigureAwait(false);
+            await runStore.WriteOutcomeAsync(
+                AQueen.Tests.TestBase.LedgerEntries.Outcome(Ulid.Parse(runId), OutcomeResult.Success), CancellationToken.None)
+                .ConfigureAwait(false);
+            var index = new StubIndex();
+            index.Add(runId);
+
+            // Act
+            await Resumption(index, runStore).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task Close_LedgerKeyMissingAtRestart_ClosesTheRunAsLedgerFailed(bool withOutcome)
+        {
+            // Arrange — written with the key; the restarted host has none configured.
+            var runId = await SeedResumableRun(tamper: false).ConfigureAwait(false);
+            var keyless = new RunStore(_runsRoot, Signer(key: string.Empty));
+            if (withOutcome)
+            {
+                await keyless.WriteOutcomeAsync(
+                    AQueen.Tests.TestBase.LedgerEntries.Outcome(Ulid.Parse(runId), OutcomeResult.Success), CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+
+            var index = new StubIndex();
+            index.Add(runId);
+            var queue = new RunQueue();
+
+            // Act
+            await Resumption(index, keyless, queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert — nothing stays Running undriven.
+            Assert.AreEqual(0, enqueued.Count);
+            Assert.AreEqual(RunStatus.Failed, index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, index.Get(runId).Error);
+        }
+
+        private static RunResumptionService Resumption(StubIndex index, RunStore runStore, RunQueue queue = null)
+            => new(
+                index,
+                runStore,
+                queue ?? new RunQueue(),
+                new RunChannelMap(),
+                AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
+                Options.Create(new InboxConsumerOptions()),
+                NullLogger<RunResumptionService>.Instance);
+
+        [TestMethod]
+        [DataRow(true, RunStatus.Failed)]
+        [DataRow(false, RunStatus.Succeeded)]
+        public async Task Close_RunningRunWithOutcome_TrustsTheOutcomeOnlyWhenItsLedgerVerifies(bool tamper, RunStatus expected)
+        {
+            // Arrange — the run recorded a Success outcome; its ledger is clean or tampered.
+            var runId = await SeedResumableRun(tamper).ConfigureAwait(false);
+            var runStore = new RunStore(_runsRoot, Signer());
+            await runStore.WriteOutcomeAsync(
+                AQueen.Tests.TestBase.LedgerEntries.Outcome(Ulid.Parse(runId), OutcomeResult.Success), CancellationToken.None)
+                .ConfigureAwait(false);
+            var index = new StubIndex();
+            index.Add(runId);
+            var service = new RunResumptionService(
+                index,
+                runStore,
+                new RunQueue(),
+                new RunChannelMap(),
+                AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
+                Options.Create(new InboxConsumerOptions()),
+                NullLogger<RunResumptionService>.Instance);
+
+            // Act
+            await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var record = index.Get(runId);
+            Assert.AreEqual(expected, record.Status);
+            if (tamper)
+            {
+                Assert.AreEqual(RunInterruption.LedgerFailedReason, record.Error, "a tampered ledger voids the outcome");
+            }
+        }
+
+        [TestMethod]
         public async Task Resume_RefusesTamperedRun_ButResumesCleanRun()
         {
             // Clean run: chained ledger verifies -> resumed.
@@ -157,11 +282,13 @@ namespace AQueen.Tests.EnginePersistence
             index.Add(cleanId);
             index.Add(tamperedId);
             var queue = new RunQueue();
+            var runStore = new RunStore(_runsRoot, Signer());
             var service = new RunResumptionService(
                 index,
-                new RunStore(_runsRoot, Signer()),
+                runStore,
                 queue,
                 new RunChannelMap(),
+                AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
                 NullLogger<RunResumptionService>.Instance);
 
@@ -280,13 +407,35 @@ namespace AQueen.Tests.EnginePersistence
             public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null)
                 => throw new NotSupportedException();
 
-            public void MarkRunning(string runId) => throw new NotSupportedException();
+            public bool MarkRunning(string runId) => throw new NotSupportedException();
 
-            public void Complete(string runId, Outcome outcome) => throw new NotSupportedException();
+            public bool Complete(string runId, Outcome outcome)
+            {
+                var record = Get(runId);
+                if (record is null || record.Status != RunStatus.Running)
+                {
+                    return false;
+                }
 
-            public void Fail(string runId, string error) => throw new NotSupportedException();
+                record.Outcome = outcome;
+                record.Status = outcome.Result == OutcomeResult.Success ? RunStatus.Succeeded : RunStatus.Failed;
+                return true;
+            }
 
-            public void MarkStopped(string runId, string reason) => throw new NotSupportedException();
+            public bool Fail(string runId, string error, RunStatus? expected = null)
+            {
+                var record = Get(runId);
+                if (record is null || (expected is { } status && record.Status != status))
+                {
+                    return false;
+                }
+
+                record.Status = RunStatus.Failed;
+                record.Error = error;
+                return true;
+            }
+
+            public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
         }
     }
 }
