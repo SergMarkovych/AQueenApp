@@ -51,8 +51,16 @@ namespace AQueen.App.BackgroundTasks
                         // write learned memory (its results must stay uncontaminated by the
                         // governed path's accumulated knowledge).
                         phaseRecorder.Enter(runId, RunPhase.Memory);
-                        await RecordMemoryAsync(scope.GetRequiredService<IMemoryWriter>(), runId, goal, outcome, ct)
-                            .ConfigureAwait(false);
+                        var writeFailure = await RecordMemoryAsync(
+                            scope.GetRequiredService<IMemoryWriter>(), runId, goal, outcome, ct).ConfigureAwait(false);
+                        if (writeFailure is not null)
+                        {
+                            var amended = outcome with { MemoryWriteFailure = writeFailure };
+                            if (await PersistMemoryWriteFailureAsync(scope, amended, ct).ConfigureAwait(false))
+                            {
+                                outcome = amended;
+                            }
+                        }
                         phaseRecorder.Enter(runId, RunPhase.Finished);
                         return outcome;
                     }, ct).ConfigureAwait(false);
@@ -119,7 +127,27 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        internal async Task RecordMemoryAsync(
+        // AB#775: the write runs after the Critic verdict, so its failure is recorded on
+        // outcome.json as a post-verdict fact and never moves the verdict. False when the
+        // rewrite failed, so the caller keeps the outcome that matches the canon on disk.
+        private async Task<bool> PersistMemoryWriteFailureAsync(IServiceProvider scope, Outcome outcome, CancellationToken ct)
+        {
+            try
+            {
+                await scope.GetRequiredService<RunStore>().WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogError(ex,
+                    "Recording the memory-write failure on outcome.json failed for run {RunId}; the run outcome is unaffected.",
+                    outcome.RunId);
+                return false;
+            }
+        }
+
+        // Returns the exception type of a failed write, or null when the write succeeded.
+        internal async Task<string?> RecordMemoryAsync(
             IMemoryWriter writer,
             Ulid runId,
             string goal,
@@ -155,12 +183,15 @@ namespace AQueen.App.BackgroundTasks
                         "Governed run {RunId} recorded a decision for goal \"{Goal}\" that conflicts with {Count} prior memory event(s): {Prior}",
                         runId, goal, result.ConflictsWith.Count, string.Join(",", result.ConflictsWith));
                 }
+
+                return null;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger.LogError(ex,
                     "Post-verify memory write failed for run {RunId} (task {TaskId}); the run outcome is unaffected.",
                     runId, outcome.TaskId);
+                return ex.GetType().Name;
             }
         }
     }
