@@ -1,6 +1,6 @@
 # ADR 0020 — Infrastructure degradation never escalates a verdict to Fail (typed lift causes)
 
-- Status: **Proposed**
+- Status: **Accepted** (2026-10-20)
 - Date: 2026-10-20
 - Deciders: Serg
 - Tracking: AB#776
@@ -45,7 +45,7 @@ Two consequences follow.
 2. **The request "governance concerns can still escalate to Fail" is true only
    on the discrete path.** In production, no governance signal can reach Fail
    today, whether it is forged provenance or a disk/diff mismatch. Whether it
-   *should* is a separate decision (open question 1). This ADR does not make it.
+   *should* is a separate decision. The owner ruled no for now (owner decision 1).
 
 The cause information is already being lost in three places, and AB#770 adds a
 fourth:
@@ -177,9 +177,8 @@ judge.** *Runner-up.*
   gold-set relabel or re-baseline.
 - Why it lost: it moves the control back into model output, which is the move
   ADR-0015 exists to undo. It buys back an event that is rare and safe-direction
-  in exchange for a gate that can be gamed. Choose it instead of A only if the
-  owner rules that escalation during an outage on a Stopped run matters
-  (open question 2).
+  in exchange for a gate that can be gamed. The owner chose A
+  (owner decision 2).
 
 **Option C — cap only when the lift is infrastructure-only, or do not lift a
 floor that is already at Concerns** (AB#776 options (a) and (b); "cap escalation
@@ -255,7 +254,7 @@ Each phase ships alone and can be reverted alone.
    runs. Verifiable: an outage-injected bench batch reports its rejections
    separately.
 4. **Out of scope.** Governance-driven Fail on the production score path. It
-   would inherit this ceiling rule, but needs its own ADR (open question 1).
+   would inherit this ceiling rule, but needs its own ADR (owner decision 1).
 
 **Sequencing.** AB#770 and AB#774 both edit the Critic's memory-governance
 section. Phases 1-2 should land after them, or rebase onto them, so that the
@@ -290,15 +289,21 @@ Low cost. The ceiling rule is a single deterministic step after the clamp.
 Removing it restores today's discrete behaviour, and the residual test flips
 back. The cause channel can stay as an attribution-only improvement.
 
-## Open questions for the owner
+## Owner decisions (2026-10-20)
 
-1. Should a **governance** cause ever reach Fail on the **production** score
-   path? Today ADR-0015 forbids any L2-to-Fail, so "governance still escalates"
-   holds only on the oracle harness path. A yes needs a follow-up ADR.
-2. Is a lost genuine escalation during an outage acceptable (Option A), or must
-   it survive, accepting a model-declared basis (Option B)?
-3. Given that the discrete path's only caller passes null memory reasons, is
-   Phase 0 plus a documented closure enough for now, with Phases 1-3 scheduled
-   behind AB#770 and AB#774?
-4. Should **visibility** gaps (AB#804 `Unseen`) cap escalation the way
-   infrastructure does (proposed), or license it like governance?
+1. **Production stays without governance-driven Fail.** A governance cause does
+   NOT escalate a verdict to Fail on the production score path for now. Changing
+   that requires a separate ADR, and that ADR inherits this ceiling rule.
+2. **Option A is adopted.** An infrastructure or visibility cause caps the
+   verdict at Concerns (`max(mechanical floor, Concerns)`). A genuine escalation
+   lost during an outage is an accepted cost. Option B is not pursued.
+3. **Phase 0 ships now.** Phases 1-3 are scheduled after AB#770 and
+   AB#774/AB#775 merge.
+4. **Visibility gaps cap escalation the same way outages do.** AB#804 `Unseen`
+   is classed with infrastructure for the ceiling rule, as the class table
+   proposes.
+
+## Open questions
+
+None open. All four questions raised in the proposal were resolved by the
+owner decisions above.
