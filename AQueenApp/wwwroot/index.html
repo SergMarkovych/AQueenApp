@@ -27,6 +27,7 @@
         <span class="brand"><span class="brand-mark" aria-hidden="true">Q</span>AQueen</span>
         <button type="button" id="drawer-close" class="icon-btn" aria-label="Close projects" data-icon-before="close"></button>
       </div>
+      <div id="side-model" class="side-model" hidden></div>
 
       <div id="projects-section">
         <h2 id="projects-label" class="side-label">Projects</h2>
@@ -53,7 +54,6 @@
       <p id="recent-empty" class="side-empty" hidden>No finished tasks yet</p>
       <button type="button" id="more-button" class="add-link side-more" hidden></button>
 
-      <div id="side-model" class="side-model" hidden></div>
     </aside>
     <div id="scrim" class="scrim" hidden></div>
 
@@ -70,11 +70,47 @@
             </div>
             <button type="button" id="now-new-task" class="btn btn-secondary" data-icon-before="plus">New task</button>
           </div>
-          <div id="now-cards" class="cards"></div>
+          <div id="now-cards" class="now-groups">
+            <section id="now-group-waiting" class="now-group" aria-labelledby="now-g-waiting" hidden>
+              <h2 id="now-g-waiting" class="group-title">Waiting for you</h2>
+              <div id="now-cards-waiting" class="cards"></div>
+            </section>
+            <section id="now-group-running" class="now-group" aria-labelledby="now-g-running" hidden>
+              <h2 id="now-g-running" class="group-title">Running</h2>
+              <div id="now-cards-running" class="cards"></div>
+            </section>
+            <section id="now-group-queued" class="now-group" aria-labelledby="now-g-queued" hidden>
+              <h2 id="now-g-queued" class="group-title">Queued</h2>
+              <div id="now-cards-queued" class="cards"></div>
+            </section>
+          </div>
           <div id="now-empty" class="card" hidden></div>
-          <h2 class="section-title">Recently finished</h2>
+          <div class="section-head">
+            <h2 class="section-title">Recently finished</h2>
+            <a id="see-all" class="see-all" href="#view=all">See all tasks</a>
+          </div>
           <ul id="finished-list" class="rlist"></ul>
           <p id="finished-empty" class="muted" hidden>No finished tasks yet.</p>
+        </section>
+
+        <!-- Every task, filterable by status and project. -->
+        <section id="all-view" aria-labelledby="all-title" hidden>
+          <div class="page-head">
+            <div>
+              <h1 id="all-title">All tasks</h1>
+              <p id="all-sub" class="sub"></p>
+            </div>
+          </div>
+          <div class="filters">
+            <div id="status-filters" class="filter-chips" role="group" aria-label="Filter by status"></div>
+            <div id="project-filter-wrap" class="project-filter">
+              <label for="project-filter" class="sr-only">Project</label>
+              <select id="project-filter" class="input"></select>
+            </div>
+          </div>
+          <ul id="all-list" class="rlist alist"></ul>
+          <div id="all-empty" class="card" hidden></div>
+          <button type="button" id="all-more" class="btn btn-secondary all-more" hidden></button>
         </section>
 
         <!-- One task. -->
@@ -84,13 +120,17 @@
             <header class="th">
               <div id="crumbs" class="crumbs"></div>
               <div class="th-title">
-                <h1 id="detail-title"></h1>
+                <div class="th-goal">
+                  <h1 id="detail-title" class="is-clamped"></h1>
+                  <button type="button" id="goal-toggle" class="copy-btn goal-toggle" aria-controls="detail-title"
+                          aria-expanded="false" hidden>Show full goal</button>
+                </div>
                 <div id="task-actions">
                   <button type="button" id="cancel-button" class="btn btn-secondary" data-icon-before="stop" hidden>Stop task</button>
                   <div id="cancel-confirm" class="confirm" role="group" aria-label="Confirm stop" hidden>
                     <span>Stop this task?</span>
-                    <button type="button" id="cancel-yes" class="btn btn-danger btn-sm">Stop task</button>
                     <button type="button" id="cancel-no" class="btn btn-ghost btn-sm">Keep running</button>
+                    <button type="button" id="cancel-yes" class="btn btn-danger">Stop task</button>
                   </div>
                 </div>
               </div>
@@ -98,7 +138,7 @@
                 <span id="detail-status"></span>
                 <span id="detail-activity" class="now"></span>
               </div>
-              <p id="run-problem" class="problem" hidden></p>
+              <div id="run-problem" class="problem" hidden></div>
               <div id="detail-figs" class="figs"></div>
             </header>
 
@@ -112,6 +152,7 @@
               </form>
               <p id="answer-error" class="field-error" hidden></p>
             </section>
+            <p id="answer-echo" class="answer-echo banner-echo" hidden></p>
 
             <ol id="pipeline" class="pipe" aria-label="Progress"></ol>
 
@@ -187,8 +228,9 @@
         <div id="folder-field" class="field">
           <label for="working-dir">Folder</label>
           <input id="working-dir" class="input mono-input" name="workingDir" maxlength="1000" list="recent-dirs"
-                 autocomplete="off" spellcheck="false" aria-describedby="working-dir-hint">
+                 autocomplete="off" spellcheck="false" aria-describedby="working-dir-error working-dir-hint">
           <datalist id="recent-dirs"></datalist>
+          <p id="working-dir-error" class="field-error" hidden></p>
           <p id="working-dir-hint" class="hint">Agents can only read and change files inside this folder.</p>
         </div>
 
@@ -198,7 +240,7 @@
         </div>
 
         <details class="more">
-          <summary><span data-icon-before="chev" class="chev"></span>Limits and mode</summary>
+          <summary><span data-icon-before="chev" class="chev"></span>Mode and Telegram</summary>
           <div class="more-grid">
             <div class="field">
               <label for="run-mode">Mode</label>
@@ -207,6 +249,7 @@
                 <option value="governed">Governed</option>
                 <option value="a_prime">Baseline</option>
               </select>
+              <p id="run-mode-hint" class="hint"></p>
             </div>
             <div class="field">
               <label for="channel-id">Telegram chat <span class="faint">(optional)</span></label>
@@ -251,12 +294,14 @@
             <option value="governed" selected>Governed</option>
             <option value="a_prime">Baseline</option>
           </select>
+          <p id="project-mode-hint" class="hint"></p>
         </div>
         <div class="field">
           <label for="project-channel">Telegram chat <span class="faint">(optional)</span></label>
           <input id="project-channel" class="input" name="channelId" autocomplete="off" spellcheck="false"
-                 aria-describedby="project-channel-hint">
-          <p id="project-channel-hint" class="hint">Tasks sent from this chat go to this project.</p>
+                 aria-describedby="project-channel-error project-channel-hint">
+          <p id="project-channel-error" class="field-error" hidden></p>
+          <p id="project-channel-hint" class="hint">Where progress and questions go. Tasks sent from this chat go to this project.</p>
         </div>
         <p id="project-error" class="field-error spaced" hidden></p>
       </div>

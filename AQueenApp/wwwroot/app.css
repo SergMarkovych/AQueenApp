@@ -539,6 +539,100 @@ dialog.modal::backdrop { background: var(--scrim); }
   .default-model { display: none !important; }
 }
 
+/* ---------- 24. Usability-test fixes (AB#814) ---------- */
+/* Rejected (judges said no) is distinct from Failed (an error). */
+.s-rej { color: var(--fail); background: transparent; box-shadow: inset 0 0 0 1px var(--fail); }
+.c-rej { color: var(--fail); }
+.tc-badges { margin-left: auto; display: inline-flex; gap: var(--sp-2); flex-wrap: wrap; justify-content: flex-end; }
+.tc-top .tc-badges .status { margin-left: 0; }
+.who.is-quiet, .who.is-quiet .agent { color: var(--wait); }
+
+/* Now: grouped Waiting for you → Running → Queued. */
+.now-groups { display: grid; gap: var(--sp-5); }
+.now-group { display: grid; gap: var(--sp-3); }
+.group-title { font-size: var(--fs-12); font-weight: var(--fw-bold); letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-3); margin: var(--sp-7) 0 var(--sp-3); }
+.section-head .section-title { margin: 0; }
+.see-all { color: var(--primary-text); font-weight: var(--fw-medium); font-size: var(--fs-13); }
+#now-new-task { display: none; }
+
+/* All tasks. */
+.filters { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; justify-content: space-between; margin-bottom: var(--sp-4); }
+.filter-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.filter-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 var(--sp-3); border: 1px solid var(--border); border-radius: var(--r-full); background: var(--surface); color: var(--text-2); font-size: var(--fs-13); cursor: pointer; }
+.filter-chip:hover { border-color: var(--border-strong); color: var(--text); }
+.filter-chip[aria-pressed="true"] { border-color: var(--primary); background: var(--primary-tint); color: var(--primary-text); font-weight: var(--fw-bold); }
+.filter-chip .n { color: var(--text-3); font-weight: var(--fw-normal); }
+.project-filter .input { width: auto; max-width: 100%; min-height: 36px; }
+.rrow.arow { grid-template-columns: 120px minmax(0, 1fr) minmax(0, 150px) 112px 96px 64px 84px; }
+.arow .nums { display: contents; }
+.arow .k, .arow .c, .arow .d { font-size: var(--fs-13); color: var(--text-2); text-align: right; white-space: nowrap; }
+.all-more { margin-top: var(--sp-4); }
+
+/* Answer echo, folder tasks, failure details, more models. */
+.answer-echo { grid-column: 1 / -1; font-size: var(--fs-13); color: var(--text-2); padding: var(--sp-2) var(--sp-3); border-left: 3px solid var(--wait-border); background: var(--surface-2); border-radius: 0 var(--r-sm) var(--r-sm) 0; overflow-wrap: anywhere; }
+.banner-echo { margin-bottom: var(--sp-5); }
+.crumb-label { color: var(--text-3); }
+.save-project { color: var(--primary-text); }
+.problem { align-items: flex-start; }
+.problem-text { display: grid; gap: var(--sp-1); min-width: 0; }
+.problem-raw summary { cursor: pointer; color: var(--text-2); font-size: var(--fs-12); }
+.problem-raw .pre { margin-top: var(--sp-1); color: var(--text); }
+.more-models { margin-top: var(--sp-1); font-size: var(--fs-13); }
+.more-models summary { cursor: pointer; color: var(--primary-text); display: inline-flex; min-height: 24px; align-items: center; }
+.more-models ul { list-style: none; margin: var(--sp-1) 0 0; padding: 0; display: grid; gap: var(--sp-1); }
+.model .where { white-space: nowrap; }
+.gates { align-items: stretch; }
+.gate { display: flex; flex-direction: column; }
+
+/* Long text never widens the page. */
+.th-goal { display: grid; gap: var(--sp-1); flex: 1; min-width: 0; }
+.th-title h1.is-clamped { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.goal-toggle { justify-self: start; }
+.page-head h1, .th-title h1, .tc-goal, .task-row .goal, .empty strong, .empty p, .crumbs, .crumbs a, .crumbs span,
+.proj-link .name, .pick-opt .n, .ask-q, .check .d, .about dd, .page-head .sub, .tc-top .proj, .rrow .p, .arow .g,
+.verdict-hero h2, .note p, .field-error { overflow-wrap: anywhere; }
+.page-head > div, .tc-main, .task-row > span, .ov > *, .stack > *, .tc-top > *, .crumbs > *, .th-status > *, .figs .fig { min-width: 0; }
+.tc-top .proj { white-space: normal; }
+.folder { display: inline; overflow-wrap: anywhere; }
+.folder .icon { vertical-align: -2px; margin-right: 4px; }
+.btn { max-width: 100%; }
+.empty .btn { white-space: normal; overflow-wrap: anywhere; text-align: center; }
+
+.task-row .meta { overflow-wrap: anywhere; }
+.tasks-head h2 { min-width: 0; overflow-wrap: anywhere; }
+.task-row > span { min-width: 0; }
+.sidebar { overflow-x: hidden; }
+.rrow .p { min-width: 0; }
+
+/* Errors sit right under their field. */
+.field-error { margin: 0; }
+.field-error.spaced { margin-top: var(--sp-3); }
+
+/* Sidebar / drawer scrolling. */
+.sidebar { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; overscroll-behavior: contain; }
+
+@media (max-width: 860px) {
+  #now-new-task { display: inline-flex; }
+  .side-model { display: block; margin: 0 0 var(--sp-4); padding: 0 var(--sp-2) var(--sp-3); border-top: 0; border-bottom: 1px solid var(--border); }
+  .rrow, .rrow.arow { grid-template-columns: auto minmax(0, 1fr); }
+  .rrow .g { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+  .rrow .p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .arow .g { grid-column: 1 / -1; grid-row: 1; white-space: normal; }
+  .arow .s { grid-column: 1; grid-row: 2; }
+  .arow .p { grid-column: 2; grid-row: 2; text-align: right; font-size: var(--fs-13); }
+  .rrow.arow .w { display: none; }
+  .arow .nums { display: flex; gap: var(--sp-4); grid-column: 1 / -1; grid-row: 3; }
+  .rrow.arow .c { display: inline; }
+  .arow .k, .arow .c, .arow .d { text-align: left; }
+  .filters { flex-direction: column; align-items: stretch; }
+  .project-filter .input { width: 100%; }
+  dialog.modal { height: 100dvh; max-height: 100dvh; }
+  dialog.modal > form { display: flex; flex-direction: column; height: 100%; }
+  .modal-body { flex: 1; overflow-y: auto; }
+  .section-head { margin-top: var(--sp-6); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }

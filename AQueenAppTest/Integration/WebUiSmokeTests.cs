@@ -66,7 +66,9 @@ namespace AQueen.Tests.Integration
                 "project-list", "new-project-button", "project-form", "active-list", "recent-list",
                 "new-task-button", "start-form", "task-project", "working-dir", "now-view", "now-cards",
                 "finished-list", "detail", "pipeline", "tablist", "agents", "checks", "timeline", "changes",
-                "verdict", "question-panel", "answer-form", "cancel-button", "announcer", "about", "system-model",
+                "verdict", "question-panel", "answer-form", "cancel-button", "announcer", "about", "system-model", "all-view", "all-list", "status-filters", "project-filter",
+                "now-cards-waiting", "now-cards-running", "now-cards-queued", "see-all", "goal-toggle", "answer-echo",
+                "working-dir-error", "project-channel-error",
             })
             {
                 StringAssert.Contains(body, $"id=\"{id}\"", $"index.html is missing #{id}");

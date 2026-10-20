@@ -74,7 +74,7 @@ const ACTIONS = {
   write_file: 'Write file',
   run_tests: 'Run tests',
   run_command: 'Run command',
-  ask_owner: 'Ask you',
+  ask_owner: 'Asked you',
 };
 
 const CHECK_KINDS = {
@@ -324,7 +324,8 @@ const STATUS = {
   running: { label: 'Running', icon: 'dot', cls: 'run' },
   waiting: { label: 'Waiting for you', icon: 'question', cls: 'wait' },
   succeeded: { label: 'Succeeded', icon: 'check', cls: 'ok' },
-  failed: { label: 'Failed', icon: 'x', cls: 'fail' },
+  rejected: { label: 'Rejected', icon: 'x', cls: 'rej' },
+  failed: { label: 'Failed', icon: 'alert', cls: 'fail' },
   stopped: { label: 'Stopped', icon: 'stop', cls: 'stop' },
   queued: { label: 'Queued', icon: 'clock', cls: 'stop' },
 };
@@ -332,7 +333,15 @@ const STATUS = {
 function statusKey(run) {
   if (awaitingInput(run)) return 'waiting';
   if (run && run.status === 'pending') return 'queued';
+  if (isRejected(run)) return 'rejected';
   return STATUS[run && run.status] ? run.status : 'stopped';
+}
+
+// Rejected = the judges said no (a governed outcome that failed); Failed = an error
+// stopped the task before it produced an outcome.
+function isRejected(run) {
+  return Boolean(run) && run.status === 'failed' && !isBaseline(run) && Boolean(run.outcome)
+    && String(run.outcome.result || '').toLowerCase() === 'failure';
 }
 
 function statusBadge(key, large) {
@@ -376,6 +385,94 @@ function queuedMs(run) {
   return Date.now() - toMs(run.createdAt);
 }
 
+const MODEL_QUIET_MS = 60000;
+const STOP_STALE_MS = 60000;
+
+function timeLimitMs(contract) {
+  return contract ? parseIsoDuration(contract.timeout) : NaN;
+}
+
+// A running task past its time limit (the engine should have stopped it).
+function overLimit(run, contract) {
+  const limit = timeLimitMs(contract);
+  return Boolean(run) && run.status === 'running' && Number.isFinite(limit) && runElapsedMs(run) > limit;
+}
+
+function overLimitBadge() {
+  return h('span', { class: 'status s-wait over-limit' }, icon('alert'), 'Over time limit');
+}
+
+// How long the active agent has gone without a finished model call or a new step
+// (0 while under a minute): "waiting for the model" rather than "working".
+function modelWaitMs(run, progress, agent, ledger) {
+  if (!isActive(run) || run.status !== 'running' || awaitingInput(run)) return 0;
+  const stage = currentStage(run, progress);
+  if (!stage || !STAGES[stage].actor) return 0;
+  const lastStep = Array.isArray(ledger) && ledger.length ? ledger[ledger.length - 1].finishedAt : null;
+  const marks = [progress && progress.phaseStartedAt, agent && agent.lastCallAt, lastStep]
+    .map(toMs).filter(Number.isFinite);
+  marks.push(driveStartMs(run));
+  const quiet = Date.now() - Math.max(...marks);
+  return quiet > MODEL_QUIET_MS ? quiet : 0;
+}
+
+function workingText(run, waitMs) {
+  if (awaitingInput(run)) return ' is waiting for your answer';
+  return waitMs ? ` is waiting for the model for ${dur(waitMs)}` : ' is working';
+}
+
+// Known engine / transport errors in plain language; the raw text stays behind "Details".
+function friendlyFailure(text) {
+  const raw = String(text || '');
+  const timeout = /HttpClient\.Timeout of (\d+) seconds/i.exec(raw);
+  if (timeout) {
+    const seconds = Number(timeout[1]);
+    const span = seconds % 60 === 0 ? plural(seconds / 60, 'minute') : plural(seconds, 'second');
+    return `The model didn't answer within ${span}.`;
+  }
+  if (/actively refused|connection refused|No connection could be made|ECONNREFUSED/i.test(raw)) {
+    return "Couldn't reach the model server.";
+  }
+  if (/connection (was )?(reset|closed)|forcibly closed|unexpected end of/i.test(raw)) {
+    return 'The connection to the model server was lost.';
+  }
+  if (/budget|cost limit/i.test(raw)) return 'The task hit its cost limit.';
+  if (/timed? ?out|time limit|timeout/i.test(raw)) return 'The task hit its time limit.';
+  const sentence = raw.split(/(?<=[.!?])\s/)[0];
+  return humanize(sentence.replace(/workingDir/g, 'folder'));
+}
+
+// API errors for the two dialogs, in plain text and aimed at the field at fault.
+function friendlyApiError(err) {
+  const message = String(err && err.message ? err.message : '');
+  const quoted = /"([^"]+)"/.exec(message);
+  const code = err && err.code;
+  if (code === 'ERRRUN002') {
+    return { field: 'folder', text: /required/i.test(message) ? 'Choose a folder.' : "This folder doesn't exist." };
+  }
+  if (code === 'ERRRUN004') return { field: 'folder', text: outsideRootsText(message) };
+  if (code === 'ERRPRJ409' || (err && err.status === 409)) {
+    if (/already used by project/i.test(message)) {
+      return { field: 'folder', text: `This folder is already used by project ${quoted ? quoted[1] : 'another project'}.` };
+    }
+    return { field: 'name', text: `A project named ${quoted ? quoted[1] : 'like this'} already exists.` };
+  }
+  if (code === 'ERRPRJ001') {
+    const max = /at most (\d+)/.exec(message);
+    if (/^name and workingDir are required/i.test(message)) return { field: 'general', text: 'Give the project a name and a folder.' };
+    if (/^name must not contain/i.test(message)) return { field: 'name', text: "The name has characters that can't be used." };
+    if (/^name /i.test(message)) return { field: 'name', text: `Use a name of up to ${max ? max[1] : 'a few hundred'} characters.` };
+    if (/^channelId must be at most/i.test(message)) return { field: 'channel', text: `Use a Telegram chat id of up to ${max ? max[1] : 'a few hundred'} characters.` };
+    if (/^channelId/i.test(message)) return { field: 'channel', text: "The Telegram chat id has characters that can't be used." };
+    if (/^defaultRunMode/i.test(message)) return { field: 'general', text: 'Pick Governed or Baseline.' };
+    if (/^workingDir must be at most/i.test(message)) return { field: 'folder', text: 'This folder path is too long.' };
+    if (/absolute path/i.test(message)) return { field: 'folder', text: 'Use a full folder path, like D:\\Git\\my-project.' };
+    if (/network paths/i.test(message)) return { field: 'folder', text: "Network folders aren't supported. Use a folder on this computer." };
+  }
+  if (code === 'ERRRUN005') return { field: 'general', text: 'Pick Governed or Baseline.' };
+  return { field: 'general', text: humanize(message.replace(/workingDir/g, 'folder')) || 'Something went wrong.' };
+}
+
 function actorIdFor(stageInfo, run) {
   if (!stageInfo || !stageInfo.actor) return null;
   if (stageInfo.actor === 'ant') return isBaseline(run) ? 'baseline-ant' : 'ide-ant';
@@ -415,12 +512,13 @@ function modelChip(m, compact) {
   if (loc === 'local') where = compact || !m.host ? 'this computer' : `this computer, ${m.host}`;
   else if (loc === 'cloud') where = 'cloud';
   else if (loc) where = m.host || 'remote';
-  const tip = `${m.modelId}${label ? ` via ${label}` : ''}${m.host ? ` at ${m.host}` : ''}${loc ? ` (${loc})` : ''}`;
+  const tip = `${m.modelId}${label ? ` via ${label}` : ' (provider not recorded)'}${m.host ? ` at ${m.host}` : ''}${loc ? ` (${loc})` : ''}`;
   return h('span', { class: 'model', title: tip },
     icon(loc === 'local' ? 'computer' : loc === 'cloud' ? 'cloud' : 'server'),
     h('span', { class: 'mid' }, m.modelId),
-    label ? h('span', { class: 'prov' }, label) : null,
-    where ? h('span', {}, `· ${where}`) : null);
+    h('span', { class: label ? 'prov' : 'prov faint' }, label || 'provider not recorded'),
+    // Non-breaking spaces keep "· this computer, host" together on one line.
+    where ? h('span', { class: 'where' }, `· ${where}`.replace(/ /g, '\u00a0')) : null);
 }
 
 function agentModel(agent) {
@@ -534,7 +632,12 @@ const app = {
   agentsById: new Map(), // /agents rollup per task shown on Now (cost + current model)
   agentsCheckedAt: 0,
   contractById: new Map(), // sealed contracts for Now cards (cost budget); immutable once read
-  cancelRequested: new Set(), // tasks the owner stopped that have not reached terminal yet
+  cancelRequested: new Map(), // task id → when the owner asked to stop it (until it reaches terminal)
+  answers: new Map(), // task id → the answer sent from this page, echoed until the task ends
+  view: 'now', // 'now' (board) or 'all' (every task)
+  allFilter: 'all',
+  allProject: '',
+  allLimit: RECENT_PAGE,
   driveStartById: new Map(), // first progress.history mark per task = start of its current drive
   finalProgressFetched: new Set(), // finished tasks whose progress was read once for "took"
   waitingIds: null, // tasks parked on a question at the last list poll (null before the first)
@@ -593,11 +696,13 @@ function parseHash() {
     project: params.get('project') || null,
     task: task || null,
     tab: TABS.includes(tab) ? tab : 'overview',
+    view: params.get('view') === 'all' ? 'all' : 'now',
   };
 }
 
-function hashFor({ project, task, tab }) {
+function hashFor({ project, task, tab, view }) {
   const params = new URLSearchParams();
+  if (view === 'all' && !task) params.set('view', 'all');
   if (project) params.set('project', project);
   if (task) params.set('task', task);
   if (task && tab && tab !== 'overview') params.set('tab', tab);
@@ -616,15 +721,25 @@ function applyRoute() {
   const badId = route.task && !TASK_ID.test(route.task);
   const taskId = badId ? null : route.task;
   const changedTask = taskId !== app.taskId;
-  app.scope = route.project;
+  const enteringAll = route.view === 'all' && app.view !== 'all';
+  app.view = taskId ? app.view : route.view;
+  if (route.view === 'all' && !taskId) {
+    // The All tasks view filters by project itself; a project in its link presets it.
+    if (enteringAll) { app.allProject = route.project || ''; app.allLimit = RECENT_PAGE; }
+    app.scope = null;
+  } else {
+    app.scope = route.project;
+    if (!taskId) app.view = 'now';
+  }
   app.tab = route.tab;
   if (changedTask) selectTask(taskId);
   showError($('route-error'), badId ? 'That link does not point to a task, so you are on Now instead.' : '');
   renderAll();
   if (narrowLayout.matches) setDrawer(false);
-  if (changedTask && routedOnce) $('main').focus({ preventScroll: true });
+  if ((changedTask || enteringAll) && routedOnce) $('main').focus({ preventScroll: true });
   routedOnce = true;
 }
+
 let routedOnce = false;
 
 // ---------- list + projects + model polling ----------
@@ -702,6 +817,11 @@ async function refreshSystemModel() {
 // server does not send currentPhase, and the start of its current drive for elapsed
 // time), its agents rollup (cost + model) and its cost budget, plus the final cost and
 // drive start of the recently finished rows (fetched once — they never change).
+// Side data for the Now board and the All tasks list: the progress of each running
+// task (its stage when the server does not send currentPhase, and the start of its
+// current drive for elapsed time), the agents rollup (cost + model) and cost budget of
+// the active tasks on screen, plus the final cost and drive start of the finished
+// tasks on screen (fetched once — they never change).
 async function refreshSideData() {
   const active = app.runs.filter(isActive);
   const activeIds = new Set(active.map((r) => r.runId));
@@ -720,10 +840,14 @@ async function refreshSideData() {
   });
 
   if (!app.taskId) {
-    const scoped = scopedRuns();
+    const onAll = app.view === 'all';
+    const shown = onAll ? allVisible().slice(0, app.allLimit) : null;
+    const activeShown = onAll ? shown.filter(isActive) : scopedRuns().filter(isActive);
+    const finishedShown = onAll ? shown.filter((r) => !isActive(r))
+      : sortRecent(scopedRuns().filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX);
     const agentsDue = Date.now() - app.agentsCheckedAt >= NOW_COST_POLL_MS;
     if (agentsDue) app.agentsCheckedAt = Date.now();
-    scoped.filter(isActive).forEach((run) => {
+    activeShown.forEach((run) => {
       if (agentsDue) {
         jobs.push(async () => {
           const { status, data } = await getOnce(runPath(run.runId, '/agents'));
@@ -737,21 +861,21 @@ async function refreshSideData() {
         });
       }
     });
-    sortRecent(scoped.filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX).forEach((run) => {
+    finishedShown.forEach((run) => {
       const known = app.agentsById.get(run.runId);
-      if (known && known.final) return;
-      jobs.push(async () => {
-        const { status, data } = await getOnce(runPath(run.runId, '/agents'));
-        app.agentsById.set(run.runId, { ...(status === 200 && data ? data : { totals: null }), final: true });
-      });
-    });
-    sortRecent(scoped.filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX).forEach((run) => {
-      if (app.finalProgressFetched.has(run.runId)) return;
-      app.finalProgressFetched.add(run.runId);
-      jobs.push(async () => {
-        const { status, data } = await getOnce(runPath(run.runId, '/progress'));
-        if (status === 200 && data) noteProgress(run.runId, data);
-      });
+      if (!(known && known.final)) {
+        jobs.push(async () => {
+          const { status, data } = await getOnce(runPath(run.runId, '/agents'));
+          app.agentsById.set(run.runId, { ...(status === 200 && data ? data : { totals: null }), final: true });
+        });
+      }
+      if (!app.finalProgressFetched.has(run.runId)) {
+        jobs.push(async () => {
+          const { status, data } = await getOnce(runPath(run.runId, '/progress'));
+          if (status === 200 && data) noteProgress(run.runId, data);
+          app.finalProgressFetched.add(run.runId);
+        });
+      }
     });
   }
   await runLimited(jobs, SIDE_REQUEST_CONCURRENCY);
@@ -805,9 +929,9 @@ function renderSystemModel() {
   if (m.escalation && m.escalation.enabled) {
     tip.push(`Escalation: ${[m.escalation.modelId, modelInfo(m.escalation.provider).label].filter(Boolean).join(' via ')}`);
   }
-  renderInto(top, sig, () => [h('span', { class: 'lbl' }, 'Default model'), modelChip(m, true)]);
+  renderInto(top, sig, () => [h('span', { class: 'lbl' }, 'Default model (current setting)'), modelChip(m, true)]);
   setAttr(top, 'title', tip.length ? tip.join('\n') : null);
-  renderInto(side, sig, () => ['Default model', h('div', {}, modelChip(m, true))]);
+  renderInto(side, sig, () => [h('span', { class: 'lbl' }, 'Default model (current setting)'), h('div', {}, modelChip(m, false))]);
 }
 
 // ---------- sidebar: projects ----------
@@ -817,19 +941,23 @@ function renderProjects() {
   setHidden($('new-project-button'), !supported);
   setHidden($('projects-label'), !supported);
   const active = app.runs.filter(isActive);
-  const items = [{ projectId: '', name: 'Now', active: active.length, waiting: active.filter(awaitingInput).length, home: true }];
+  const items = [
+    { key: '~now', name: 'Now', active: active.length, waiting: active.filter(awaitingInput).length, home: true },
+    { key: '~all', name: 'All tasks', active: 0, waiting: 0, all: true },
+  ];
   if (supported) {
     const runsKnowProjects = app.runs.some((r) => r.projectId);
     visibleProjects().forEach((p) => {
       const mine = active.filter((r) => r.projectId === p.projectId);
       items.push({
         ...p,
+        key: p.projectId,
         active: runsKnowProjects ? mine.length : Number(p.activeTaskCount) || 0,
         waiting: mine.filter(awaitingInput).length,
       });
     });
   }
-  syncList($('project-list'), items, (p) => p.projectId || '~now', createProjectItem, updateProjectItem);
+  syncList($('project-list'), items, (p) => p.key, createProjectItem, updateProjectItem);
 }
 
 function createProjectItem() {
@@ -845,10 +973,15 @@ function createProjectItem() {
 
 function updateProjectItem(li, project) {
   const { link, name, counts } = li._refs;
-  const selected = project.home ? !app.scope : app.scope === project.projectId;
-  setAttr(link, 'href', project.home ? '#' : hashFor({ project: project.projectId }));
+  let selected;
+  let href;
+  if (project.all) { selected = app.view === 'all'; href = hashFor({ view: 'all' }); }
+  else if (project.home) { selected = app.view !== 'all' && !app.scope; href = '#'; }
+  else { selected = app.view !== 'all' && app.scope === project.projectId; href = hashFor({ project: project.projectId }); }
+  setAttr(link, 'href', href);
   setAttr(link, 'aria-current', selected && !app.taskId ? 'page' : null);
   setAttr(link, 'title', project.workingDir || null);
+  setClass(link, `proj-link${project.all ? ' proj-all' : ''}`);
   setText(name, project.name);
   renderInto(counts, `${project.active}:${project.waiting}`, () => (project.active ? [
     h('span', { class: 'count', title: `${project.active} active` }, String(project.active), srOnly(' active')),
@@ -856,6 +989,16 @@ function updateProjectItem(li, project) {
       icon('question'), String(project.waiting), srOnly(' waiting for you')) : null,
   ] : []));
   setHidden(counts, !project.active);
+}
+
+// Where a task works: its project, or "Folder: <name>" for a task on a bare folder.
+function placeLabel(run) {
+  return runProjectName(run) || `Folder: ${baseName(run.workingDir)}`;
+}
+
+function contractFor(run) {
+  if (detail && detail.runId === run.runId && detail.contract) return detail.contract;
+  return app.contractById.get(run.runId) || null;
 }
 
 // ---------- sidebar: task list ----------
@@ -902,18 +1045,18 @@ function updateTaskRow(li, run, showProject) {
   setAttr(r.goal, 'title', run.goal || null);
 
   const parts = [];
-  if (showProject) parts.push(runProjectName(run) || baseName(run.workingDir));
+  if (showProject || !runProjectName(run)) parts.push(placeLabel(run));
   if (key === 'waiting') parts.push(h('span', { class: 'wait-txt' }, 'Needs your answer'));
+  else if (run.status === 'pending') parts.push(`Queued for ${dur(queuedMs(run))}`);
   else if (isActive(run)) {
     const stage = currentStage(run, app.progressById.get(run.runId));
-    parts.push(run.status === 'pending'
-      ? `Queued for ${dur(queuedMs(run))}`
-      : `${stage ? phaseLabel(STAGES[stage].phase) : STATUS[key].label} · ${dur(runElapsedMs(run))}`);
+    parts.push(`${stage ? phaseLabel(STAGES[stage].phase) : STATUS[key].label} · ${dur(runElapsedMs(run))}`);
+    if (overLimit(run, contractFor(run))) parts.push(h('span', { class: 'wait-txt' }, 'Over time limit'));
   } else {
     parts.push(`${STATUS[key].label} · ${when(run.completedAt || run.createdAt)}`);
   }
-  const sig = parts.map((p) => (typeof p === 'string' ? p : `<${p.textContent}>`)).join('|');
-  renderInto(r.meta, sig, () => parts.flatMap((p, i) => (i ? [' · ', p] : [p])));
+  const sig = parts.map((x) => (typeof x === 'string' ? x : `<${x.textContent}>`)).join('|');
+  renderInto(r.meta, sig, () => parts.flatMap((x, i) => (i ? [' · ', x] : [x])));
 }
 
 // ---------- Now board ----------
@@ -921,7 +1064,12 @@ function updateTaskRow(li, run, showProject) {
 function renderNow() {
   const project = app.scope ? projectById(app.scope) : null;
   const runs = scopedRuns();
-  const active = sortActive(runs.filter(isActive));
+  const active = runs.filter(isActive);
+  const groups = {
+    waiting: sortActive(active.filter(awaitingInput)),
+    running: sortActive(active.filter((r) => r.status === 'running' && !awaitingInput(r))),
+    queued: sortActive(active.filter((r) => r.status === 'pending')),
+  };
   const finished = sortRecent(runs.filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX);
   const showProject = !app.scope && app.projectsSupported === true;
 
@@ -934,31 +1082,30 @@ function renderNow() {
   } else {
     let text = '';
     if (app.runsLoaded) {
-      if (active.length === 0) text = 'Nothing is running';
-      else {
-        // Only real projects count; a task started on a bare folder belongs to none.
-        const places = new Set(active.map((r) => r.projectId).filter(Boolean)).size;
-        const waiting = active.filter(awaitingInput).length;
-        text = `${plural(active.length, 'task')} working${app.projectsSupported && places ? ` in ${plural(places, 'project')}` : ''}`
-          + `${waiting ? ` · ${waiting} waiting for you` : ''}`;
-      }
+      const parts = [];
+      if (groups.running.length) parts.push(`${groups.running.length} running`);
+      if (groups.queued.length) parts.push(`${groups.queued.length} queued`);
+      if (groups.waiting.length) parts.push(`${groups.waiting.length} waiting for you`);
+      text = parts.join(' · ') || 'Nothing is running';
     }
     renderInto(sub, `t:${text}`, () => text);
   }
 
-  syncList($('now-cards'), active, (r) => r.runId, createTaskCard, (card, r) => updateTaskCard(card, r, showProject));
+  Object.entries(groups).forEach(([name, list]) => {
+    setHidden($(`now-group-${name}`), list.length === 0);
+    syncList($(`now-cards-${name}`), list, (r) => r.runId, createTaskCard, (card, r) => updateTaskCard(card, r, showProject));
+  });
   const empty = app.runsLoaded && active.length === 0;
   setHidden($('now-empty'), !empty);
   if (empty) {
     renderInto($('now-empty'), project ? `p:${project.name}` : 'all', () => emptyState('dot',
       project ? `Nothing running in ${project.name}` : 'Nothing is running',
-      'Start a task and the agent working on it shows up here.',
-      h('button', { class: 'btn btn-primary', type: 'button', onclick: openTaskDialog }, icon('plus'),
-        project ? `New task for ${project.name}` : 'New task')));
+      'Start a task with New task and the agent working on it shows up here.'));
   }
 
   syncList($('finished-list'), finished, (r) => r.runId, createRecentRow, (row, r) => updateRecentRow(row, r, showProject));
   setHidden($('finished-empty'), !app.runsLoaded || finished.length > 0);
+  setAttr($('see-all'), 'href', hashFor({ view: 'all', project: app.scope }));
 }
 
 function stageDetail(run, stage, agents) {
@@ -986,7 +1133,7 @@ function miniPipe(run, stage, agents) {
       current >= 0 ? srOnly(`, stage ${current + 1} of ${phases.length}`) : null));
 }
 
-function whoLine(run, stage, agents) {
+function whoLine(run, stage, agents, progress) {
   const info = stage ? STAGES[stage] : null;
   const actor = actorIdFor(info, run);
   if (run.status === 'pending') return h('div', { class: 'who' }, 'Queued - no agent working yet');
@@ -994,8 +1141,9 @@ function whoLine(run, stage, agents) {
     return h('div', { class: 'who' }, info ? `${humanize(info.detail)} - no agent working` : 'Starting - no agent working yet');
   }
   const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
-  return h('div', { class: 'who' },
-    h('span', {}, h('span', { class: 'agent' }, actorName(actor)), awaitingInput(run) ? ' is waiting for your answer' : ' is working'),
+  const waitMs = modelWaitMs(run, progress, agent, null);
+  return h('div', { class: `who${waitMs ? ' is-quiet' : ''}` },
+    h('span', {}, h('span', { class: 'agent' }, actorName(actor)), workingText(run, waitMs)),
     modelChip(agentModel(agent), true));
 }
 
@@ -1009,43 +1157,53 @@ function createTaskCard(run) {
   main.append(pipe, who);
   const figs = h('div', { class: 'tc-figs' });
   const ask = askBox(run.runId, false);
-  const card = h('article', { class: 'card task-card', 'aria-labelledby': goalId }, top, main, figs, ask.section);
-  card._refs = { top, goalLink, pipe, who, figs, ask };
+  const echo = h('p', { class: 'answer-echo', hidden: true });
+  const card = h('article', { class: 'card task-card', 'aria-labelledby': goalId }, top, main, figs, ask.section, echo);
+  card._refs = { top, goalLink, pipe, who, figs, ask, echo };
   return card;
 }
 
-function updateTaskCard(card, run, showProject) {
+function updateTaskCard(card, run) {
   const r = card._refs;
   const key = statusKey(run);
   setClass(card, `card task-card${key === 'waiting' ? ' is-waiting' : ''}`);
-  const projectName = showProject ? runProjectName(run) : '';
-  renderInto(r.top, `${projectName}|${run.projectId}|${run.workingDir}|${run.createdAt}|${key}`, () => [
+  const projectName = runProjectName(run);
+  const contract = app.contractById.get(run.runId);
+  const over = overLimit(run, contract);
+  renderInto(r.top, `${projectName}|${run.projectId}|${run.workingDir}|${run.createdAt}|${key}|${over}`, () => [
     projectName && run.projectId
       ? h('a', { class: 'proj', href: hashFor({ project: run.projectId }) }, projectName)
-      : h('span', { class: 'proj', title: run.workingDir }, projectName || baseName(run.workingDir)),
+      : h('span', { class: 'proj', title: run.workingDir }, placeLabel(run)),
     h('span', {}, `· started ${clock(run.createdAt)}`),
-    statusBadge(key)]);
+    h('span', { class: 'tc-badges' }, over ? overLimitBadge() : null, statusBadge(key))]);
   setAttr(r.goalLink, 'href', hashFor({ project: app.scope, task: run.runId }));
   setText(r.goalLink, run.goal || '(no goal)');
 
   const agents = app.agentsById.get(run.runId) || null;
-  const stage = currentStage(run, app.progressById.get(run.runId));
+  const progress = app.progressById.get(run.runId);
+  const stage = currentStage(run, progress);
   const pipeSig = `${stage}|${key}|${stageDetail(run, stage, agents)}|${run.mode}`;
   renderInto(r.pipe, pipeSig, () => miniPipe(run, stage, agents));
   const actor = actorIdFor(stage ? STAGES[stage] : null, run);
   const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
-  renderInto(r.who, `${stage}|${key}|${JSON.stringify(agentModel(agent))}`, () => whoLine(run, stage, agents));
+  const waitMs = modelWaitMs(run, progress, agent, null);
+  renderInto(r.who, `${stage}|${key}|${JSON.stringify(agentModel(agent))}|${dur(waitMs)}`, () => whoLine(run, stage, agents, progress));
 
   const totals = agents ? agents.totals : null;
-  const contract = app.contractById.get(run.runId);
   const budget = contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '';
   const spent = totals && totals.cost ? money(totals.cost) : money({ amount: 0, currency: 'USD' });
   const queued = run.status === 'pending';
   const time = dur(queued ? queuedMs(run) : runElapsedMs(run));
-  renderInto(r.figs, `${queued}|${time}|${spent}|${budget}`, () => [
-    fig(time, null, queued ? 'queued' : 'elapsed'), fig(spent, budget, 'cost')]);
+  const limit = timeLimitMs(contract);
+  const timeSmall = !queued && Number.isFinite(limit) ? ` of ${limitDur(limit)}` : '';
+  renderInto(r.figs, `${queued}|${time}|${timeSmall}|${over}|${spent}|${budget}`, () => [
+    fig(time, timeSmall, queued ? 'queued' : 'elapsed', over ? 'wait' : ''), fig(spent, budget, 'cost')]);
 
   updateAskBox(r.ask, run);
+  const answer = app.answers.get(run.runId);
+  const echo = answer && !awaitingInput(run) ? `You answered: “${snippet(answer, 160)}”` : '';
+  setText(r.echo, echo);
+  setHidden(r.echo, !echo);
 }
 
 // Question box: one per card / one banner on the task page. Created once and only its
@@ -1086,6 +1244,7 @@ async function sendAnswer(box) {
     await api(runPath(box.runId, '/answer'), { method: 'POST', body: JSON.stringify({ answer }) });
     box.textarea.value = '';
     showError(box.error, '');
+    app.answers.set(box.runId, answer);
     announce('Answer sent to Ant');
     // Optimistically clear the question; the next poll is authoritative.
     const listed = app.runs.find((r) => r.runId === box.runId);
@@ -1128,12 +1287,22 @@ function updateRecentRow(li, run, showProject) {
   setAttr(r.link, 'title', run.completedAt ? `Finished ${fullDate(run.completedAt)}` : null);
   renderInto(r.s, key, () => statusBadge(key));
   setText(r.g, run.goal || '(no goal)');
-  setText(r.p, showProject ? runProjectName(run) || baseName(run.workingDir) : '');
+  setText(r.p, showProject || !runProjectName(run) ? placeLabel(run) : '');
   setText(r.w, when(run.completedAt || run.createdAt));
-  const checks = outcomeChecks(run);
-  setText(r.o, run.status === 'stopped' || !checks ? `after ${dur(runElapsedMs(run))}` : `${checks.passed}/${checks.total} checks`);
+  setText(r.o, outcomeText(run));
   const totals = agentsTotals(run.runId);
   setText(r.c, totals && totals.cost ? money(totals.cost) : '');
+}
+
+// A finished task that never got a runner: stopped while still queued.
+function stoppedBeforeStart(run, progressKnown) {
+  return run.status === 'stopped' && progressKnown && !app.driveStartById.has(run.runId);
+}
+
+function outcomeText(run) {
+  if (stoppedBeforeStart(run, app.finalProgressFetched.has(run.runId))) return 'before it started';
+  const checks = outcomeChecks(run);
+  return run.status === 'stopped' || !checks ? `after ${dur(runElapsedMs(run))}` : `${checks.passed}/${checks.total} checks`;
 }
 
 // ---------- page frame ----------
@@ -1143,17 +1312,116 @@ function renderAll() {
   renderProjects();
   renderTaskList();
   const showDetail = Boolean(app.taskId);
-  setHidden($('now-view'), showDetail);
+  const showAll = !showDetail && app.view === 'all';
+  setHidden($('now-view'), showDetail || showAll);
+  setHidden($('all-view'), !showAll);
   setHidden($('detail'), !showDetail);
-  if (!showDetail) renderNow();
+  if (showAll) renderAllTasks();
+  else if (!showDetail) renderNow();
   if (detail && detail.run) renderDetail(detail);
   renderTitles();
+}
+
+// ---------- All tasks ----------
+
+const ALL_FILTERS = [
+  ['all', 'All'], ['running', 'Running'], ['queued', 'Queued'], ['succeeded', 'Succeeded'],
+  ['rejected', 'Rejected'], ['failed', 'Failed'], ['stopped', 'Stopped'],
+];
+
+function filterKey(run) {
+  const key = statusKey(run);
+  return key === 'waiting' ? 'running' : key;
+}
+
+function allRuns() {
+  if (app.allProject === '~none') return app.runs.filter((r) => !r.projectId);
+  if (app.allProject) return app.runs.filter((r) => r.projectId === app.allProject);
+  return app.runs;
+}
+
+function allVisible() {
+  const runs = allRuns().filter((r) => app.allFilter === 'all' || filterKey(r) === app.allFilter);
+  return [...sortActive(runs.filter(isActive)), ...sortRecent(runs.filter((r) => !isActive(r)))];
+}
+
+function renderAllTasks() {
+  const base = allRuns();
+  const counts = { all: base.length };
+  base.forEach((r) => { const k = filterKey(r); counts[k] = (counts[k] || 0) + 1; });
+  syncList($('status-filters'), ALL_FILTERS, (f) => f[0],
+    (f) => h('button', { type: 'button', class: 'filter-chip', 'data-filter': f[0] }),
+    (button, [value, label]) => {
+      const n = counts[value] || 0;
+      renderInto(button, `${label}|${n}`, () => [label, h('span', { class: 'n' }, String(n))]);
+      setAttr(button, 'aria-pressed', app.allFilter === value ? 'true' : 'false');
+      setHidden(button, value !== 'all' && n === 0 && app.allFilter !== value);
+    });
+
+  const select = $('project-filter');
+  const projects = visibleProjects();
+  const sig = JSON.stringify([app.projectsSupported, projects.map((p) => [p.projectId, p.name])]);
+  if (select.dataset.sig !== sig) {
+    select.dataset.sig = sig;
+    select.replaceChildren(h('option', { value: '' }, 'All projects'),
+      ...projects.map((p) => h('option', { value: p.projectId }, p.name)),
+      h('option', { value: '~none' }, 'Not in a project'));
+  }
+  if (select.value !== app.allProject) select.value = app.allProject;
+  setHidden($('project-filter-wrap'), app.projectsSupported !== true);
+
+  const rows = allVisible();
+  const shown = rows.slice(0, app.allLimit);
+  syncList($('all-list'), shown, (r) => r.runId, createAllRow, updateAllRow);
+  const empty = app.runsLoaded && rows.length === 0;
+  setHidden($('all-empty'), !empty);
+  if (empty) renderInto($('all-empty'), `${app.allFilter}|${app.allProject}`, () => emptyState('dash', 'No tasks here', 'Try another filter.'));
+  const more = rows.length - shown.length;
+  setHidden($('all-more'), more <= 0);
+  setText($('all-more'), more > 0 ? `Show ${Math.min(more, RECENT_PAGE)} more` : '');
+  setText($('all-sub'), app.runsLoaded ? `${plural(rows.length, 'task')}${more > 0 ? `, showing ${shown.length}` : ''}` : 'Loading tasks…');
+}
+
+function createAllRow() {
+  const s = h('span', { class: 's' });
+  const g = h('span', { class: 'g' });
+  const p = h('span', { class: 'p' });
+  const w = h('span', { class: 'w' });
+  const k = h('span', { class: 'k num' });
+  const c = h('span', { class: 'c num' });
+  const d = h('span', { class: 'd num' });
+  const link = h('a', { class: 'rrow arow' }, s, g, p, w, h('span', { class: 'nums' }, k, c, d));
+  const li = h('li', {}, link);
+  li._refs = { link, s, g, p, w, k, c, d };
+  return li;
+}
+
+function updateAllRow(li, run) {
+  const r = li._refs;
+  const key = statusKey(run);
+  setAttr(r.link, 'href', hashFor({ task: run.runId }));
+  renderInto(r.s, key, () => statusBadge(key));
+  setText(r.g, run.goal || '(no goal)');
+  setAttr(r.g, 'title', run.goal || null);
+  setText(r.p, placeLabel(run));
+  setText(r.w, isActive(run) ? `started ${when(run.createdAt)}` : when(run.completedAt || run.createdAt));
+  const checks = outcomeChecks(run);
+  setText(r.k, checks ? `${checks.passed}/${checks.total} checks` : isActive(run) ? 'checks pending' : 'no checks');
+  const totals = agentsTotals(run.runId);
+  setText(r.c, totals && totals.cost ? money(totals.cost) : '—');
+  setAttr(r.c, 'title', 'Cost');
+  let duration;
+  if (run.status === 'pending') duration = `queued ${dur(queuedMs(run))}`;
+  else if (stoppedBeforeStart(run, app.finalProgressFetched.has(run.runId))) duration = 'did not start';
+  else duration = dur(runElapsedMs(run));
+  setText(r.d, duration);
+  setAttr(r.d, 'title', isActive(run) ? 'Elapsed' : 'Duration');
 }
 
 function renderTitles() {
   const run = detail && detail.run;
   const project = app.scope ? projectById(app.scope) : null;
-  let title = project ? project.name : 'Now';
+  let title = app.view === 'all' ? 'All tasks' : project ? project.name : 'Now';
   if (app.taskId) title = run ? snippet(run.goal, 60) || 'Task' : 'Task';
   // Derived on every render from current state, so it clears as soon as no task is
   // parked on a question (including right after answering in this page).
@@ -1336,6 +1604,8 @@ function selectTask(taskId) {
   showError($('detail-error'), '');
   $('answer').value = '';
   setCancelConfirm(false);
+  resetGoalClamp();
+  setHidden($('answer-echo'), true);
   setHidden($('detail-body'), true);
   detail = taskId ? newDetailState(taskId) : null;
   if (taskId) pollDetail(generation);
@@ -1367,7 +1637,14 @@ function announceStatus(state) {
   state.lastStatusKey = key;
 }
 
+// Steps the page can show (the ledger) — the one source for the Steps tab, its count
+// and the steps figure.
 function stepCount(state) {
+  return state.ledger.length;
+}
+
+// Steps the engine says ran; more than the ledger when details were not recorded.
+function stepsRan(state) {
   const outcomeSteps = state.run.outcome ? Number(state.run.outcome.totalSteps) || 0 : 0;
   return Math.max(state.ledger.length, outcomeSteps);
 }
@@ -1375,20 +1652,26 @@ function stepCount(state) {
 function renderHeader(state) {
   const { run, contract } = state;
   const projectId = run.projectId || null;
-  const project = projectId && app.projectsSupported ? projectById(projectId) : null;
   const projectName = runProjectName(run);
-  renderInto($('crumbs'), `${projectName}|${projectId}|${run.workingDir}`, () => [
-    projectName ? (project || projectId
-      ? h('a', { href: hashFor({ project: projectId }) }, projectName)
-      : h('span', {}, projectName)) : null,
+  const canSave = !projectId && app.projectsSupported === true;
+  renderInto($('crumbs'), `${projectName}|${projectId}|${run.workingDir}|${canSave}`, () => [
+    projectName
+      ? (projectId ? h('a', { href: hashFor({ project: projectId }) }, projectName) : h('span', {}, projectName))
+      : h('span', { class: 'crumb-label' }, 'Folder:'),
     h('span', { class: 'folder', title: run.workingDir }, icon('folder'), baseName(run.workingDir)),
-    copyButton(run.workingDir, 'Copy path', 'Copied path')]);
+    copyButton(run.workingDir, 'Copy path', 'Copied path'),
+    canSave ? h('button', {
+      type: 'button', class: 'copy-btn save-project',
+      onclick: () => openProjectDialog({ name: baseName(run.workingDir), folder: run.workingDir }),
+    }, icon('plus'), 'Save as project') : null]);
   setText($('detail-title'), run.goal || '(no goal)');
+  updateGoalClamp();
 
   const key = statusKey(run);
-  renderInto($('detail-status'), key, () => statusBadge(key, true));
-
   const active = isActive(run);
+  const over = overLimit(run, contract);
+  renderInto($('detail-status'), `${key}|${over}`, () => [statusBadge(key, true), over ? overLimitBadge() : null]);
+
   if (!active) app.cancelRequested.delete(run.runId);
   const stopping = active && app.cancelRequested.has(run.runId);
   const confirmOpen = !$('cancel-confirm').hidden;
@@ -1396,32 +1679,87 @@ function renderHeader(state) {
   if (!active && confirmOpen) setCancelConfirm(false);
 
   const stage = currentStage(run, state.progress);
-  const steps = stepCount(state);
-  const nowSig = `${key}|${stage}|${stopping}|${run.completedAt}|${steps}|${JSON.stringify(agentModel(liveAgent(state)))}|${run.stopReason || ''}`;
-  renderInto($('detail-activity'), nowSig, () => nowLine(state, stage, stopping, steps));
+  const ran = stepsRan(state);
+  const agent = liveAgent(state);
+  const waitMs = modelWaitMs(run, state.progress, agent, state.ledger);
+  const stopAt = app.cancelRequested.get(run.runId);
+  const stopAge = stopping && stopAt ? Date.now() - stopAt : 0;
+  const nowSig = [key, stage, stopping, stopAge > STOP_STALE_MS ? dur(stopAge) : '', run.completedAt, ran,
+    JSON.stringify(agentModel(agent)), run.stopReason || '', dur(waitMs),
+    run.status === 'pending' ? waitingBehindText(run) : '', app.driveStartById.has(run.runId)].join('|');
+  renderInto($('detail-activity'), nowSig, () => nowLine(state, stage, stopping, ran, waitMs));
 
-  const problem = run.status === 'failed' && run.error ? run.error : '';
-  renderInto($('run-problem'), problem, () => (problem ? [icon('alert'), h('span', {}, problem)] : []));
+  const problem = run.status === 'failed' && run.error ? String(run.error) : '';
+  const plain = problem ? friendlyFailure(problem) : '';
+  renderInto($('run-problem'), problem, () => (problem ? [icon('alert'), h('div', { class: 'problem-text' },
+    h('span', {}, plain),
+    plain !== problem ? h('details', { class: 'problem-raw' }, h('summary', {}, 'Details'), h('pre', { class: 'pre' }, problem)) : null)] : []));
   setHidden($('run-problem'), !problem);
 
   // Figures: checks, cost of budget, time of limit, steps of max.
   const checks = checkSummary(state);
   let checkFig;
-  if (!checks.total) checkFig = ['None', null, contract ? 'checks set' : 'checks'];
+  if (!contract) checkFig = ['—', null, active ? 'checks appear when the task is planned' : 'no checks recorded'];
+  else if (!checks.total) checkFig = ['No checks', null, 'set for this task'];
   else if (checks.judged) checkFig = [`${checks.passed} / ${checks.total}`, null, 'checks passed', !active && checks.failed ? 'fail' : ''];
-  else checkFig = [active ? 'Not yet' : 'Not checked', null, plural(checks.total, 'check')];
+  else if (active) checkFig = [plural(checks.total, 'check'), null, 'verdict after the task finishes'];
+  else checkFig = ['Not checked', null, plural(checks.total, 'check')];
   const totals = state.agents && state.agents.totals;
   const spent = totals && totals.cost ? totals.cost : { amount: 0, currency: contract && contract.costBudget ? contract.costBudget.currency : 'USD' };
-  const timeoutMs = contract ? parseIsoDuration(contract.timeout) : NaN;
+  const limitMs = timeLimitMs(contract);
+  const neverStarted = stoppedBeforeStart(run, true) && ran === 0;
+  const timeFig = run.status === 'pending'
+    ? [dur(queuedMs(run)), '', 'queued']
+    : neverStarted ? [dur(toMs(run.completedAt) - toMs(run.createdAt)), '', 'in the queue, never started']
+    : [dur(runElapsedMs(run)), Number.isFinite(limitMs) ? ` of ${limitDur(limitMs)}` : '',
+      over ? 'elapsed · over time limit' : active ? 'elapsed' : 'time', over ? 'wait' : ''];
+  const maxSteps = contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '';
+  const recorded = stepCount(state);
+  const stepFig = ran > recorded
+    ? [String(ran), maxSteps, 'steps ran (details not recorded)']
+    : [String(recorded), maxSteps, 'steps'];
   const figs = [
     checkFig,
     [money(spent), contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '', 'cost'],
-    run.status === 'pending'
-      ? [dur(queuedMs(run)), '', 'queued']
-      : [dur(runElapsedMs(run)), Number.isFinite(timeoutMs) ? ` of ${limitDur(timeoutMs)}` : '', active ? 'elapsed' : 'time'],
-    [String(steps), contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '', 'steps'],
+    timeFig,
+    stepFig,
   ];
   renderInto($('detail-figs'), JSON.stringify(figs), () => figs.map((f) => fig(...f)));
+}
+
+// Long goals clamp to three lines with a "Show full goal" toggle.
+function updateGoalClamp() {
+  const title = $('detail-title');
+  const toggle = $('goal-toggle');
+  if (title.dataset.expanded === 'true') { setHidden(toggle, false); return; }
+  title.classList.add('is-clamped');
+  requestAnimationFrame(() => setHidden(toggle, !(title.scrollHeight > title.clientHeight + 2)));
+}
+
+function toggleGoal() {
+  const title = $('detail-title');
+  const expanded = title.dataset.expanded !== 'true';
+  title.dataset.expanded = String(expanded);
+  title.classList.toggle('is-clamped', !expanded);
+  setText($('goal-toggle'), expanded ? 'Show less' : 'Show full goal');
+  $('goal-toggle').setAttribute('aria-expanded', String(expanded));
+}
+
+function resetGoalClamp() {
+  const title = $('detail-title');
+  delete title.dataset.expanded;
+  title.classList.add('is-clamped');
+  setText($('goal-toggle'), 'Show full goal');
+  $('goal-toggle').setAttribute('aria-expanded', 'false');
+  setHidden($('goal-toggle'), true);
+}
+
+// "Waiting behind: <task> (<project>)" — the running task most recently started.
+function waitingBehindText(run) {
+  const running = app.runs.filter((r) => r.status === 'running' && r.runId !== run.runId)
+    .sort((a, b) => driveStartMs(b) - driveStartMs(a));
+  if (!running.length) return 'Queued - waiting for a free runner.';
+  return `Queued - waiting behind: ${snippet(running[0].goal, 60)} (${placeLabel(running[0])}).`;
 }
 
 function liveAgent(state) {
@@ -1434,21 +1772,26 @@ function liveAgent(state) {
 }
 
 // "Build · Ant is working · model" / "Finished at… · took…" / "Stopped at… after…".
-function nowLine(state, stage, stopping, steps) {
+// "Build · Ant is working · model" / "Finished at… · took…" / "Stopped at… after…".
+function nowLine(state, stage, stopping, steps, waitMs) {
   const { run } = state;
   if (stopping) {
+    const at = app.cancelRequested.get(run.runId);
+    const age = at ? Date.now() - at : 0;
+    if (age > STOP_STALE_MS) {
+      return h('span', { class: 'outcome-note c-wait' }, `Stop requested ${dur(age)} ago — the task hasn't responded.`);
+    }
     return h('span', { class: 'outcome-note' }, run.status === 'pending'
       ? 'Stop requested - it stops as soon as a runner picks it up.'
       : 'Stopping - stop requested.');
   }
-  if (run.status === 'pending') return h('span', { class: 'outcome-note' }, 'Queued - waiting for a free runner.');
+  if (run.status === 'pending') return h('span', { class: 'outcome-note' }, waitingBehindText(run));
   if (isActive(run)) {
     const info = stage ? STAGES[stage] : null;
     const agent = liveAgent(state);
     const parts = [h('b', {}, info ? phaseLabel(info.phase) : 'Plan'), '·'];
     if (agent) {
-      parts.push(h('span', {}, h('b', {}, actorName(agent.actorId)),
-        awaitingInput(run) ? ' is waiting for your answer' : ' is working'));
+      parts.push(h('span', { class: waitMs ? 'c-wait' : '' }, h('b', {}, actorName(agent.actorId)), workingText(run, waitMs)));
       parts.push(modelChip(agentModel(agent), true));
     } else {
       parts.push(h('span', {}, info ? info.detail : 'starting'));
@@ -1456,14 +1799,17 @@ function nowLine(state, stage, stopping, steps) {
     return parts;
   }
   const at = clock(run.completedAt);
-  const took = dur(runElapsedMs(run));
   if (run.status === 'stopped') {
+    if (stoppedBeforeStart(run, true) && steps === 0) {
+      return h('span', { class: 'outcome-note' },
+        `Stopped at ${at} before it started (it waited ${dur(toMs(run.completedAt) - toMs(run.createdAt))} in the queue).`);
+    }
     // Who stopped it is not recorded yet; a future stopReason fills this slot.
     const by = run.stopReason ? ` (${humanize(run.stopReason)})` : '';
     const tail = steps === 0 ? ', before the first step. No files were changed.' : '.';
-    return h('span', { class: 'outcome-note' }, `Stopped${by} at ${at} after ${took}${tail}`);
+    return h('span', { class: 'outcome-note' }, `Stopped${by} at ${at} after ${dur(runElapsedMs(run))}${tail}`);
   }
-  return h('span', { class: 'outcome-note' }, `Finished at ${at} · took ${took}`);
+  return h('span', { class: 'outcome-note' }, `Finished at ${at} · took ${dur(runElapsedMs(run))}`);
 }
 
 function renderQuestion(state) {
@@ -1477,6 +1823,10 @@ function renderQuestion(state) {
   }
   state.ask.runId = state.runId;
   updateAskBox(state.ask, run);
+  const answer = app.answers.get(run.runId);
+  const echo = answer && !awaitingInput(run) && isActive(run) ? `You answered: “${snippet(answer, 240)}”` : '';
+  setText($('answer-echo'), echo);
+  setHidden($('answer-echo'), !echo);
 }
 
 // ---- pipeline (4 phases + end) ----
@@ -1494,7 +1844,7 @@ function computePipeline(state) {
   const marks = phaseMarks(state.progress);
   const active = isActive(run);
   const finishedMark = marks.find((m) => m.phase === 'finished');
-  const rejected = run.status === 'failed' && Boolean(run.outcome);
+  const rejected = isRejected(run);
 
   const firstStart = new Map();
   marks.forEach((m) => {
@@ -1551,13 +1901,13 @@ function computePipeline(state) {
   let end;
   if (active) end = { cls: 'faint', icon: null, label: 'Done' };
   else if (run.status === 'succeeded') end = { cls: 'c-ok', icon: 'check', label: 'Done' };
-  else if (run.status === 'failed') end = { cls: 'c-fail', icon: 'x', label: rejected ? 'Not accepted' : 'Failed' };
+  else if (run.status === 'failed') end = { cls: rejected ? 'c-rej' : 'c-fail', icon: rejected ? 'x' : 'alert', label: rejected ? 'Rejected' : 'Failed' };
   else end = { cls: 'c-stop', icon: 'stop', label: 'Stopped' };
   return { items, end, liveStage, rejected };
 }
 
 const PHASE_SPOKEN = {
-  done: 'done', current: 'in progress', todo: 'not started', failed: 'not accepted',
+  done: 'done', current: 'in progress', todo: 'not started', failed: 'rejected',
   unreached: 'not reached', skipped: 'skipped', stopped: 'stopped here',
 };
 
@@ -1574,7 +1924,7 @@ function renderPipeline(state) {
       glyph = 'dot'; tone = waiting ? 'c-wait' : 'c-run';
       const actor = actorIdFor(liveStage ? STAGES[liveStage] : null, run);
       sub = `${waiting ? 'waiting for you' : actor ? `${actorName(actor)} now` : 'now'} · ${dur(p.ms)}`;
-    } else if (p.status === 'failed') { glyph = 'x'; tone = 'c-fail'; sub = rejected ? 'not accepted' : 'failed here'; }
+    } else if (p.status === 'failed') { glyph = 'x'; tone = 'c-fail'; sub = rejected ? 'rejected' : 'failed here'; }
     else if (p.status === 'stopped') { glyph = 'stop'; tone = 'c-stop'; sub = 'stopped here'; }
     else if (p.status === 'unreached') { glyph = 'dash'; sub = 'not reached'; }
     else if (p.status === 'skipped') { glyph = 'dash'; sub = 'skipped'; }
@@ -1663,7 +2013,10 @@ function renderAgents(state) {
         h('div', { class: 'nm' }, h('b', {}, known.name), isLive ? statusBadge(awaitingInput(run) ? 'waiting' : 'running') : null),
         h('div', { class: 'role', title: tokens || null }, role),
         modelChip(model, false),
-        extraModels ? h('span', { class: 'faint', title: agent.models.map((m) => m.modelId).join(', ') }, ` +${plural(extraModels, 'more model')}`) : null),
+        extraModels ? h('details', { class: 'more-models' },
+          h('summary', {}, `+${plural(extraModels, 'more model')}`),
+          h('ul', {}, agent.models.slice(1).map((m) => h('li', {}, modelChip(m, false),
+            ` · ${plural(Number(m.calls) || 0, 'call')}${m.cost ? ` · ${money(m.cost)}` : ''}`)))) : null),
       h('div', { class: 'cost' }, h('div', { class: 'v num' }, agent.cost ? money(agent.cost) : money({ amount: 0 })), h('div', { class: 'l' }, 'cost'))]);
   });
 
@@ -1774,6 +2127,7 @@ function stepTarget(action) {
   if (typeof input.path === 'string' && input.path) return input.path;
   if (typeof input.directory === 'string' && input.directory) return input.directory;
   if (action && action.kind === 'list_files') return 'project root';
+  if (typeof input.question === 'string') return snippet(input.question, 80);
   if (typeof input.command === 'string') return snippet(input.command, 60);
   return '';
 }
@@ -1813,7 +2167,10 @@ function renderTimeline(state) {
   let emptyText = '';
   if (entries.length === 0 && !active) {
     emptyTitle = 'No steps';
-    if (isBaseline(run)) emptyText = 'Baseline tasks do not record steps.';
+    const ran = stepsRan(state);
+    if (ran > 0) { emptyTitle = 'No step details'; emptyText = `${plural(ran, 'step')} ran (details not recorded).`; }
+    else if (isBaseline(run)) emptyText = 'Baseline tasks do not record steps.';
+    else if (stoppedBeforeStart(run, true)) emptyText = 'The task was stopped before it started.';
     else if (run.status === 'stopped') emptyText = 'The task stopped before the first step.';
     else emptyText = 'Steps were not recorded for this task.';
   }
@@ -1822,7 +2179,8 @@ function renderTimeline(state) {
   setHidden($('steps-panel'), Boolean(emptyTitle));
   if (emptyTitle) renderInto(emptyNode, emptyText, () => emptyState('dash', emptyTitle, emptyText));
 
-  const key = `${entries.length}:${entries.length ? entries[entries.length - 1].finishedAt : ''}:${statusKey(run)}`;
+  const quiet = dur(modelWaitMs(run, state.progress, liveAgent(state), entries));
+  const key = `${entries.length}:${entries.length ? entries[entries.length - 1].finishedAt : ''}:${statusKey(run)}:${quiet}`;
   if (key === state.renderedLedgerKey) return;
   state.renderedLedgerKey = key;
   const items = entries.map((e) => ({ kind: 'step', entry: e }));
@@ -1839,12 +2197,15 @@ function updateLiveStep(li, state) {
   const waiting = awaitingInput(run);
   const n = stepCount(state) + 1;
   const agent = liveAgent(state);
-  renderInto(li, `${n}|${waiting}|${agent ? agent.actorId : ''}`, () => h('div', { class: 'step-live' },
+  const waitMs = modelWaitMs(run, state.progress, agent, state.ledger);
+  const name = agent ? actorName(agent.actorId) : 'The agent';
+  const text = waiting ? 'Waiting for your answer'
+    : waitMs ? `${name} is waiting for the model for ${dur(waitMs)}` : `${name} is working on this step`;
+  renderInto(li, `${n}|${text}`, () => h('div', { class: 'step-live' },
     h('span', { class: 'n' }, `#${n}`),
-    h('span', { class: waiting ? 'c-wait' : 'c-run' }, icon(waiting ? 'question' : 'dot', waiting ? '' : 'pulse')),
-    h('span', {}, h('span', { class: 'act' }, waiting ? 'Waiting for your answer'
-      : `${agent ? actorName(agent.actorId) : 'The agent'} is working on this step`),
-    waiting ? null : h('span', { class: 'tags' }, h('span', { class: 'skel skel-line' })))));
+    h('span', { class: waiting || waitMs ? 'c-wait' : 'c-run' }, icon(waiting ? 'question' : 'dot', waiting ? '' : 'pulse')),
+    h('span', {}, h('span', { class: 'act' }, text),
+      waiting ? null : h('span', { class: 'tags' }, h('span', { class: 'skel skel-line' })))));
 }
 
 function createStepRow(entry, open) {
@@ -1893,6 +2254,10 @@ function updateStepRow(li, entry) {
   if (output && Array.isArray(output.entries)) {
     add('Found', output.entries.map((e) => `${e.name || e.path || ''}${e.kind === 'dir' ? '/' : ''}`).join(', '));
   }
+  if (action.kind === 'ask_owner') {
+    add('Question', typeof input.question === 'string' ? input.question : '');
+    add('Answer', output && typeof output.answer === 'string' ? output.answer : '');
+  }
   if (verification) add('Verified', verification.details);
   if (result.error) add('Error', h('span', { class: 'c-fail' }, stringify(result.error)));
   add('Agent', [actorName(entry.actorId), dur(wall), cost].filter(Boolean).join(' · '));
@@ -1908,7 +2273,7 @@ function updateStepRow(li, entry) {
     blocks.push(h('details', { class: 'raw' }, h('summary', { class: 'muted' }, 'Test output'), h('pre', { class: 'pre' }, stringify(observed.lastTestOutput))));
   }
   const handled = output && (Array.isArray(output.entries) || typeof output.content === 'string'
-    || typeof output.occurrencesReplaced === 'number');
+    || typeof output.occurrencesReplaced === 'number' || action.kind === 'ask_owner');
   if (result.output !== undefined && result.output !== null && !handled) {
     blocks.push(h('details', { class: 'raw' }, h('summary', { class: 'muted' }, 'Output'), h('pre', { class: 'pre' }, stringify(result.output))));
   }
@@ -2226,18 +2591,26 @@ function openTaskDialog() {
   openDialog($('task-dialog'), goalFirst ? $('goal') : $('working-dir'));
 }
 
+const MODE_HINTS = {
+  governed: 'Governed: checked by the Critic and Grader.',
+  a_prime: 'Baseline: no review — for comparison.',
+};
+
 function syncTaskDialog() {
   const supported = app.projectsSupported === true;
   const value = selectedProjectValue();
   const project = supported && value !== OTHER_FOLDER ? projectById(value) : null;
   setHidden($('folder-field'), Boolean(project));
+  if (project) { showError($('working-dir-error'), ''); setAttr($('working-dir'), 'aria-invalid', null); }
   setText($('run-mode-default'), project
     ? `Project default (${modeLabel(project.defaultRunMode)})`
     : 'Governed (default)');
+  const mode = $('run-mode').value || (project ? project.defaultRunMode : 'governed');
+  setText($('run-mode-hint'), MODE_HINTS[mode] || MODE_HINTS.governed);
   $('channel-id').placeholder = project && project.channelId ? project.channelId : '';
   setText($('channel-hint'), project && project.channelId
-    ? `Leave empty to use the project's chat (${project.channelId}).`
-    : 'The task gets its own Telegram topic with progress, questions and the result.');
+    ? `Where progress and questions go. Leave empty to use the project's chat (${project.channelId}).`
+    : 'Where progress and questions go: the task gets its own Telegram topic.');
 }
 
 async function onStart(event) {
@@ -2247,7 +2620,14 @@ async function onStart(event) {
   const useProject = supported && projectValue && projectValue !== OTHER_FOLDER;
   const goal = $('goal').value.trim();
   const workingDir = $('working-dir').value.trim();
-  if (!useProject && !workingDir) { showError($('start-error'), 'Choose the folder to work in.'); $('working-dir').focus(); return; }
+  showError($('start-error'), '');
+  showError($('working-dir-error'), '');
+  setAttr($('working-dir'), 'aria-invalid', null);
+  if (!useProject && !workingDir) {
+    fieldError($('working-dir-error'), $('working-dir'), 'Choose the folder to work in.');
+    $('working-dir').focus();
+    return;
+  }
   if (!goal) { showError($('start-error'), 'Describe the goal.'); $('goal').focus(); return; }
 
   const request = { goal };
@@ -2262,7 +2642,6 @@ async function onStart(event) {
   $('start-button').disabled = true;
   try {
     const { data: accepted } = await api('/api/runs', { method: 'POST', body: JSON.stringify(request) });
-    showError($('start-error'), '');
     if (!useProject) rememberDir(workingDir);
     $('goal').value = '';
     $('channel-id').value = '';
@@ -2273,21 +2652,37 @@ async function onStart(event) {
     await refreshList();
     if (accepted && accepted.runId) navigate({ project: useProject ? projectValue : app.scope, task: accepted.runId });
   } catch (err) {
-    showError($('start-error'), `Couldn't start the task: ${err.message}`);
+    const friendly = friendlyApiError(err);
+    if (friendly.field === 'folder' && !useProject) {
+      fieldError($('working-dir-error'), $('working-dir'), friendly.text);
+      $('working-dir').focus();
+    } else {
+      showError($('start-error'), `Couldn't start the task: ${friendly.text}`);
+    }
   } finally {
     $('start-button').disabled = false;
   }
 }
 
 function clearProjectErrors() {
-  ['project-error', 'project-name-error', 'project-folder-error'].forEach((id) => showError($(id), ''));
-  setAttr($('project-name'), 'aria-invalid', null);
-  setAttr($('project-folder'), 'aria-invalid', null);
+  ['project-error', 'project-name-error', 'project-folder-error', 'project-channel-error'].forEach((id) => showError($(id), ''));
+  ['project-name', 'project-folder', 'project-channel'].forEach((id) => setAttr($(id), 'aria-invalid', null));
 }
 
-function openProjectDialog() {
+// Optional prefill ({ name, folder }) for "Save as project" on a folder task.
+function openProjectDialog(prefill) {
   clearProjectErrors();
+  const pre = prefill && typeof prefill.folder === 'string' ? prefill : null;
+  if (pre) {
+    $('project-name').value = pre.name || '';
+    $('project-folder').value = pre.folder;
+  }
+  syncProjectDialog();
   openDialog($('project-dialog'), $('project-name'));
+}
+
+function syncProjectDialog() {
+  setText($('project-mode-hint'), MODE_HINTS[$('project-mode').value] || MODE_HINTS.governed);
 }
 
 function fieldError(node, input, message) {
@@ -2305,19 +2700,7 @@ function outsideRootsText(message) {
     : 'This folder is outside the allowed roots.';
 }
 
-const FOLDER_CODES = new Set(['ERRRUN004', 'ERRRUN002']);
 
-// ERRPRJ001 covers several fields; its message names the one at fault.
-function projectErrorField(err) {
-  if (FOLDER_CODES.has(err.code)) return 'folder';
-  if (err.code === 'ERRPRJ409' || err.status === 409) return 'name';
-  if (err.code === 'ERRPRJ001') {
-    const text = String(err.message || '').toLowerCase();
-    if (text.startsWith('workingdir') || text.includes('path') || text.includes('folder')) return 'folder';
-    if (text.startsWith('name')) return 'name';
-  }
-  return 'general';
-}
 
 async function onCreateProject(event) {
   event.preventDefault();
@@ -2345,15 +2728,17 @@ async function onCreateProject(event) {
     announce('Project added');
     if (data && data.projectId) navigate({ project: data.projectId });
   } catch (err) {
-    const field = projectErrorField(err);
-    if (field === 'folder') {
-      fieldError($('project-folder-error'), $('project-folder'), err.code === 'ERRRUN004' ? outsideRootsText(err.message) : err.message);
-      $('project-folder').focus();
-    } else if (field === 'name') {
-      fieldError($('project-name-error'), $('project-name'), err.message);
-      $('project-name').focus();
+    const friendly = friendlyApiError(err);
+    const targets = {
+      folder: ['project-folder-error', 'project-folder'],
+      name: ['project-name-error', 'project-name'],
+      channel: ['project-channel-error', 'project-channel'],
+    }[friendly.field];
+    if (targets) {
+      fieldError($(targets[0]), $(targets[1]), friendly.text);
+      $(targets[1]).focus();
     } else {
-      showError($('project-error'), `Couldn't add the project: ${err.message}`);
+      showError($('project-error'), `Couldn't add the project: ${friendly.text}`);
     }
   } finally {
     $('project-button').disabled = false;
@@ -2362,19 +2747,24 @@ async function onCreateProject(event) {
 
 // ---------- task actions ----------
 
+let cancelArmedAt = 0;
+
+// The confirming "Stop task" sits exactly where "Stop task" was; clicks in the first
+// 300 ms after opening are ignored so a double click cannot confirm by accident.
 function setCancelConfirm(open) {
   setHidden($('cancel-confirm'), !open);
+  if (open) cancelArmedAt = Date.now();
   const cancellable = detail && isActive(detail.run) && !app.cancelRequested.has(detail.runId);
   setHidden($('cancel-button'), open || !cancellable);
 }
 
 async function onCancelConfirmed() {
   const id = app.taskId;
-  if (!id) return;
+  if (!id || Date.now() - cancelArmedAt < 300) return;
   $('cancel-yes').disabled = true;
   try {
     await api(runPath(id, '/cancel'), { method: 'POST' });
-    app.cancelRequested.add(id);
+    app.cancelRequested.set(id, Date.now());
     showError($('detail-error'), '');
     setCancelConfirm(false);
     if (detail && detail.runId === id && detail.run) renderHeader(detail);
@@ -2414,9 +2804,31 @@ document.querySelectorAll('[data-icon-before]').forEach((node) => node.prepend(i
 $('start-form').addEventListener('submit', onStart);
 $('project-form').addEventListener('submit', onCreateProject);
 $('task-project').addEventListener('change', syncTaskDialog);
+$('run-mode').addEventListener('change', syncTaskDialog);
+$('project-mode').addEventListener('change', syncProjectDialog);
+$('goal-toggle').addEventListener('click', toggleGoal);
+$('status-filters').addEventListener('click', (event) => {
+  const chip = event.target.closest('[data-filter]');
+  if (!chip) return;
+  app.allFilter = chip.dataset.filter;
+  app.allLimit = RECENT_PAGE;
+  renderAllTasks();
+  refreshSideData().then(renderAllTasks);
+});
+$('project-filter').addEventListener('change', () => {
+  app.allProject = $('project-filter').value;
+  app.allLimit = RECENT_PAGE;
+  renderAllTasks();
+  refreshSideData().then(renderAllTasks);
+});
+$('all-more').addEventListener('click', () => {
+  app.allLimit += RECENT_PAGE;
+  renderAllTasks();
+  refreshSideData().then(renderAllTasks);
+});
 $('new-task-button').addEventListener('click', openTaskDialog);
 $('now-new-task').addEventListener('click', openTaskDialog);
-$('new-project-button').addEventListener('click', openProjectDialog);
+$('new-project-button').addEventListener('click', () => openProjectDialog());
 $('start-cancel').addEventListener('click', () => closeDialog($('task-dialog')));
 $('task-dialog-close').addEventListener('click', () => closeDialog($('task-dialog')));
 $('project-cancel').addEventListener('click', () => closeDialog($('project-dialog')));
