@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace AQueen.App.Engine.Ants.Ide;
 
 // Shared line-ending + trailing-newline handling for the file-mutation handlers
@@ -202,6 +204,10 @@ internal static class FileEditing
         var body = ApplyLineEndingConvention(StripTrailingNewlines(content), convention);
         return HasTrailingNewline(original) ? body + LineEnding(convention) : body;
     }
+
+    // Reported by the write handlers as "sha256" so the diff snapshotter verifies a
+    // replay by content identity, not just length.
+    internal static string ContentSha256(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
     internal readonly record struct ReplaceOutcome(int MatchCount, string? Content);
 

@@ -86,6 +86,7 @@ public sealed class EditFileHandler : IActionHandler
         {
             ["path"] = path,
             ["bytesWritten"] = bytes.Length,
+            ["sha256"] = FileEditing.ContentSha256(bytes),
             ["patchApplied"] = true,
         };
 

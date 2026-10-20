@@ -59,6 +59,19 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ReportsSha256OfWrittenBytes()
+        {
+            var file = Path.Combine(_root, "src", "h.cs");
+            await File.WriteAllTextAsync(file, "a\r\nb\r\n");
+            var res = await Edit("src/h.cs", "a\nb", "c\nd");
+
+            Assert.IsTrue(res.Ok, res.Error);
+            Assert.AreEqual(
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(file))),
+                res.Output.GetProperty("sha256").GetString());
+        }
+
+        [TestMethod]
         public async Task CasMismatch_DoesNotWrite()
         {
             var file = Path.Combine(_root, "src", "c.cs");

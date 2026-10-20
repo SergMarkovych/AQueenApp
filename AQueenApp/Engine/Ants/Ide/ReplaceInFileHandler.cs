@@ -104,6 +104,7 @@ public sealed class ReplaceInFileHandler : IActionHandler
             ["path"] = path,
             ["occurrencesReplaced"] = 1,
             ["bytesWritten"] = bytes.Length,
+            ["sha256"] = FileEditing.ContentSha256(bytes),
         };
 
         return new HandlerResult(
