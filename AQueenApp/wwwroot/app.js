@@ -349,10 +349,31 @@ function passBadge(pass) {
   return h('span', { class: `status ${pass ? 's-ok' : 's-fail'}` }, icon(pass ? 'check' : 'x'), pass ? 'Pass' : 'Fail');
 }
 
-function runElapsedMs(run) {
-  const start = toMs(run.createdAt);
+// Time is measured from the start of the CURRENT drive: the engine restarts
+// progress.history on resume, so its first mark is when this drive began. A resumed
+// or long-queued task therefore never compares its queue time to the time limit.
+function noteProgress(runId, progress) {
+  const marks = phaseMarks(progress);
+  const first = marks.length ? toMs(marks[0].startedAt) : NaN;
+  if (Number.isFinite(first)) app.driveStartById.set(runId, first);
+}
+
+function driveStartMs(run) {
+  const created = toMs(run.createdAt);
+  const start = app.driveStartById.get(run.runId);
   const end = run.completedAt ? toMs(run.completedAt) : Date.now();
-  return end - start;
+  return Number.isFinite(start) && start >= created && start <= end ? start : created;
+}
+
+// Working time of the current drive (active) or "took" (finished).
+function runElapsedMs(run) {
+  const end = run.completedAt ? toMs(run.completedAt) : Date.now();
+  return end - driveStartMs(run);
+}
+
+// How long a queued task has been waiting for a runner.
+function queuedMs(run) {
+  return Date.now() - toMs(run.createdAt);
 }
 
 function actorIdFor(stageInfo, run) {
@@ -513,6 +534,8 @@ const app = {
   agentsCheckedAt: 0,
   contractById: new Map(), // sealed contracts for Now cards (cost budget); immutable once read
   cancelRequested: new Set(), // tasks the owner stopped that have not reached terminal yet
+  driveStartById: new Map(), // first progress.history mark per task = start of its current drive
+  finalProgressFetched: new Set(), // finished tasks whose progress was read once for "took"
   waitingIds: null, // tasks parked on a question at the last list poll (null before the first)
 };
 
@@ -674,9 +697,10 @@ async function refreshSystemModel() {
   }
 }
 
-// Side data for the Now board: the stage of each active task (only when the server
-// does not send currentPhase), its agents rollup (cost + model) and its cost budget,
-// plus the final cost of the recently finished rows (fetched once — it never changes).
+// Side data for the Now board: the progress of each running task (its stage when the
+// server does not send currentPhase, and the start of its current drive for elapsed
+// time), its agents rollup (cost + model) and its cost budget, plus the final cost and
+// drive start of the recently finished rows (fetched once — they never change).
 async function refreshSideData() {
   const active = app.runs.filter(isActive);
   const activeIds = new Set(active.map((r) => r.runId));
@@ -684,10 +708,13 @@ async function refreshSideData() {
 
   const jobs = [];
   active.forEach((run) => {
-    if (run.status !== 'running' || run.currentPhase || run.runId === app.taskId) return;
+    if (run.status !== 'running' || run.runId === app.taskId) return;
     jobs.push(async () => {
       const { status, data } = await getOnce(runPath(run.runId, '/progress'));
-      if (status === 200 && data) app.progressById.set(run.runId, data);
+      if (status === 200 && data) {
+        app.progressById.set(run.runId, data);
+        noteProgress(run.runId, data);
+      }
     });
   });
 
@@ -715,6 +742,14 @@ async function refreshSideData() {
       jobs.push(async () => {
         const { status, data } = await getOnce(runPath(run.runId, '/agents'));
         app.agentsById.set(run.runId, { ...(status === 200 && data ? data : { totals: null }), final: true });
+      });
+    });
+    sortRecent(scoped.filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX).forEach((run) => {
+      if (app.finalProgressFetched.has(run.runId)) return;
+      app.finalProgressFetched.add(run.runId);
+      jobs.push(async () => {
+        const { status, data } = await getOnce(runPath(run.runId, '/progress'));
+        if (status === 200 && data) noteProgress(run.runId, data);
       });
     });
   }
@@ -870,7 +905,9 @@ function updateTaskRow(li, run, showProject) {
   if (key === 'waiting') parts.push(h('span', { class: 'wait-txt' }, 'Needs your answer'));
   else if (isActive(run)) {
     const stage = currentStage(run, app.progressById.get(run.runId));
-    parts.push(`${stage ? phaseLabel(STAGES[stage].phase) : STATUS[key].label} · ${dur(runElapsedMs(run))}`);
+    parts.push(run.status === 'pending'
+      ? `Queued for ${dur(queuedMs(run))}`
+      : `${stage ? phaseLabel(STAGES[stage].phase) : STATUS[key].label} · ${dur(runElapsedMs(run))}`);
   } else {
     parts.push(`${STATUS[key].label} · ${when(run.completedAt || run.createdAt)}`);
   }
@@ -1001,8 +1038,10 @@ function updateTaskCard(card, run, showProject) {
   const contract = app.contractById.get(run.runId);
   const budget = contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '';
   const spent = totals && totals.cost ? money(totals.cost) : money({ amount: 0, currency: 'USD' });
-  renderInto(r.figs, `${dur(runElapsedMs(run))}|${spent}|${budget}`, () => [
-    fig(dur(runElapsedMs(run)), null, 'elapsed'), fig(spent, budget, 'cost')]);
+  const queued = run.status === 'pending';
+  const time = dur(queued ? queuedMs(run) : runElapsedMs(run));
+  renderInto(r.figs, `${queued}|${time}|${spent}|${budget}`, () => [
+    fig(time, null, queued ? 'queued' : 'elapsed'), fig(spent, budget, 'cost')]);
 
   updateAskBox(r.ask, run);
 }
@@ -1242,7 +1281,10 @@ async function pollDetailOnce(state, gen) {
   }
 
   if (state.run) {
-    if (state.progress) app.progressById.set(state.runId, state.progress);
+    if (state.progress) {
+      app.progressById.set(state.runId, state.progress);
+      noteProgress(state.runId, state.progress);
+    }
     if (!isActive(state.run)) {
       if (firstLook && Date.now() - toMs(state.run.completedAt) > FINAL_AFTER_MS) {
         // Finished long before we looked: everything it will ever write is on disk.
@@ -1372,7 +1414,9 @@ function renderHeader(state) {
   const figs = [
     checkFig,
     [money(spent), contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '', 'cost'],
-    [dur(runElapsedMs(run)), Number.isFinite(timeoutMs) ? ` of ${limitDur(timeoutMs)}` : '', active ? 'elapsed' : 'time'],
+    run.status === 'pending'
+      ? [dur(queuedMs(run)), '', 'queued']
+      : [dur(runElapsedMs(run)), Number.isFinite(timeoutMs) ? ` of ${limitDur(timeoutMs)}` : '', active ? 'elapsed' : 'time'],
     [String(steps), contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '', 'steps'],
   ];
   renderInto($('detail-figs'), JSON.stringify(figs), () => figs.map((f) => fig(...f)));
