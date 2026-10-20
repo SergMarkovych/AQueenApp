@@ -426,8 +426,9 @@ function modelChip(m, compact) {
 function agentModel(agent) {
   if (!agent) return null;
   if (agent.lastModelId) return { modelId: agent.lastModelId, provider: agent.lastProvider, host: agent.lastHost };
+  // models[] is ordered most-called first (AB#822).
   const models = Array.isArray(agent.models) ? agent.models : [];
-  return models.length ? models[models.length - 1] : null;
+  return models.length ? models[0] : null;
 }
 
 function fig(value, small, label, tone) {
@@ -935,9 +936,10 @@ function renderNow() {
     if (app.runsLoaded) {
       if (active.length === 0) text = 'Nothing is running';
       else {
-        const places = new Set(active.map((r) => r.projectId || r.workingDir)).size;
+        // Only real projects count; a task started on a bare folder belongs to none.
+        const places = new Set(active.map((r) => r.projectId).filter(Boolean)).size;
         const waiting = active.filter(awaitingInput).length;
-        text = `${plural(active.length, 'task')} working${app.projectsSupported ? ` in ${plural(places, 'project')}` : ''}`
+        text = `${plural(active.length, 'task')} working${app.projectsSupported && places ? ` in ${plural(places, 'project')}` : ''}`
           + `${waiting ? ` · ${waiting} waiting for you` : ''}`;
       }
     }
@@ -1126,7 +1128,7 @@ function updateRecentRow(li, run, showProject) {
   setAttr(r.link, 'title', run.completedAt ? `Finished ${fullDate(run.completedAt)}` : null);
   renderInto(r.s, key, () => statusBadge(key));
   setText(r.g, run.goal || '(no goal)');
-  setText(r.p, showProject ? runProjectName(run) : '');
+  setText(r.p, showProject ? runProjectName(run) || baseName(run.workingDir) : '');
   setText(r.w, when(run.completedAt || run.createdAt));
   const checks = outcomeChecks(run);
   setText(r.o, run.status === 'stopped' || !checks ? `after ${dur(runElapsedMs(run))}` : `${checks.passed}/${checks.total} checks`);
@@ -2304,7 +2306,18 @@ function outsideRootsText(message) {
 }
 
 const FOLDER_CODES = new Set(['ERRRUN004', 'ERRRUN002']);
-const NAME_CODES = new Set(['ERRPRJ409', 'ERRPRJ001']);
+
+// ERRPRJ001 covers several fields; its message names the one at fault.
+function projectErrorField(err) {
+  if (FOLDER_CODES.has(err.code)) return 'folder';
+  if (err.code === 'ERRPRJ409' || err.status === 409) return 'name';
+  if (err.code === 'ERRPRJ001') {
+    const text = String(err.message || '').toLowerCase();
+    if (text.startsWith('workingdir') || text.includes('path') || text.includes('folder')) return 'folder';
+    if (text.startsWith('name')) return 'name';
+  }
+  return 'general';
+}
 
 async function onCreateProject(event) {
   event.preventDefault();
@@ -2332,10 +2345,11 @@ async function onCreateProject(event) {
     announce('Project added');
     if (data && data.projectId) navigate({ project: data.projectId });
   } catch (err) {
-    if (FOLDER_CODES.has(err.code)) {
+    const field = projectErrorField(err);
+    if (field === 'folder') {
       fieldError($('project-folder-error'), $('project-folder'), err.code === 'ERRRUN004' ? outsideRootsText(err.message) : err.message);
       $('project-folder').focus();
-    } else if (NAME_CODES.has(err.code) || err.status === 409) {
+    } else if (field === 'name') {
       fieldError($('project-name-error'), $('project-name'), err.message);
       $('project-name').focus();
     } else {
