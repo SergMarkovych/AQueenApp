@@ -33,7 +33,7 @@ namespace AQueen.App.Business.Run
         // engine (never deserialized here per ADR-0011).
         private static readonly JsonElement EmptyPayload = JsonDocument.Parse("{}").RootElement;
 
-        public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request)
+        public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, RunSource source = RunSource.Api)
         {
             var forProject = !string.IsNullOrWhiteSpace(request?.ProjectId);
             if (request is null
@@ -116,7 +116,7 @@ namespace AQueen.App.Business.Run
             }
 
             var record = runIndex.Register(
-                request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId);
+                request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source);
             await runQueue.EnqueueAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} registered and enqueued.", record.RunId);
 
@@ -401,6 +401,8 @@ namespace AQueen.App.Business.Run
                 ProjectId = projectId,
                 ProjectName = attribution.Find(projectId)?.Name,
                 CurrentPhase = currentPhase,
+                Source = record.Source,
+                ChannelId = string.IsNullOrWhiteSpace(record.ChannelId) ? null : record.ChannelId,
             };
         }
     }

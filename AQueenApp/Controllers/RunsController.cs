@@ -2,6 +2,7 @@ using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types.Enums;
 using Microsoft.AspNetCore.Mvc;
 
 namespace AQueen.App.Controllers
@@ -13,13 +14,14 @@ namespace AQueen.App.Controllers
     public class RunsController(IRunFacade runFacade, IRunChannelBinder channelBinder) : ControllerBase
     {
         private const string ActiveStatusFilter = "active";
+        private const string SecFetchSite = "Sec-Fetch-Site";
 
         // POST /api/runs — register a run and return 202 + the run id.
         // Execution happens off-thread; poll GET /api/runs/{runId} for status.
         [HttpPost]
         public async Task<IActionResult> StartRun([FromBody] RunRequestDto request)
         {
-            var result = await runFacade.StartRunAsync(request).ConfigureAwait(false);
+            var result = await runFacade.StartRunAsync(request, SourceOf(Request)).ConfigureAwait(false);
             if (!result.IsSuccess)
             {
                 return BadRequest(result.Error);
@@ -143,6 +145,16 @@ namespace AQueen.App.Controllers
             var result = await runFacade.AnswerAsync(runId, request?.Answer).ConfigureAwait(false);
             return result.IsSuccess ? Ok() : ToErrorResult(result.Error);
         }
+
+        // AB#836: browsers stamp every fetch with Sec-Fetch-Site, and the dashboard is the
+        // only same-origin page; a request without it (curl, Helper, scripts) is an API caller.
+        // Display only: CrossSiteApiRequestGuard has already refused cross-site writes.
+        internal static RunSource SourceOf(HttpRequest request)
+            => request is not null
+                && request.Headers.TryGetValue(SecFetchSite, out var site)
+                && string.Equals(site.ToString(), "same-origin", StringComparison.OrdinalIgnoreCase)
+                    ? RunSource.Dashboard
+                    : RunSource.Api;
 
         private IActionResult ToErrorResult(ResultError error) => error.Code switch
         {
