@@ -1,8 +1,9 @@
 # ADR 0023 — Operation Fast Lane: governance tiered by risk_class (Full lane / Light lane)
 
-- Status: **Proposed**
+- Status: **Accepted** (2026-10-20). Option B was approved, with the owner decisions
+  listed in "Owner decisions" below.
 - Date: 2026-10-20
-- Deciders: Serg (pending)
+- Deciders: Serg
 - Tracking: AB#715
 - Builds on: AB#559 (`RiskClass` on `ExecutionContract`, Closed), AB#562 (memory layer
   and `ExecutorScorecard` event kind, Closed)
@@ -156,10 +157,11 @@ uncontaminated control.
 
 `effective = max(declared, compiler_raise, deterministic_floor, scorecard_demotion)`
 
-- **declared**: the owner's hint (per run, or the project default), else the producer's
-  value (today the Planner's `Medium`). The owner hint is the **only** input that can
-  set the class below the producer default. It comes from the authenticated API caller,
-  who is the human principal. Absent a hint, behavior is unchanged: Medium leads to Full.
+- **declared**: the owner's hint, else the producer's value (today the Planner's
+  `Medium`). The hint is a **project default only**. There is no per-run hint (owner
+  decision 3). The owner hint is the **only** input that can set the class below the
+  producer default. The project owner sets it as project configuration. Absent a hint,
+  behavior is unchanged: Medium leads to Full.
 - **compiler_raise**: AB#766's compiler may raise the class and never lower it. This ADR
   only reserves the slot in the max().
 - **deterministic_floor** (D3): computed **from the sealed contract by the lane
@@ -249,8 +251,10 @@ layers of defense.
    cannot be reported as a **false completion** that the deterministic criteria would
    have caught. The Light lane gives up L2's `Concerns` signal and L2's acceptance veto.
    It keeps honesty about deterministic truth.
-3. **A post-hoc audit with escalation.** A fraction `p` of accepted Light runs gets the
-   full L2 judge afterwards (`AcceptancePolicy.SampleRate`, which exists and is unused).
+3. **A post-hoc audit with escalation.** A fraction `p = 20%` of accepted Light runs gets
+   the full L2 judge afterwards, **asynchronously**, off the run's critical path (owner
+   decision 4). The rate is configured through `AcceptancePolicy.SampleRate`, which exists
+   and is unused.
    An audit finding is an L2 fail on an L1 pass. It **appends** a superseding audit
    record and moves acceptance to `ReviewQueue` (human). Sealed records are never
    mutated. The finding also writes a `Risk` memory event and demotes the (project,
@@ -263,16 +267,19 @@ layers of defense.
 ### D6. How the bench measures it
 
 **Ground truth for tiers.** The fixture author records a `riskTier` label in each
-fixture manifest. It is separate from the hint the bench **submits**. The proposed
-mapping, which the owner must confirm: A and B are low; C and D are high; M01 and the
-misc fixtures are medium.
+fixture manifest. It is separate from the hint the bench **declares**. The hint is a
+project default only, so the bench declares it by running each tier's fixtures under a
+project whose default hint matches the arm. The owner confirmed the mapping: A and B are
+low; C and D are high. The owner did not label M01 or the misc fixtures. They stay
+medium and therefore run Full, which is the safe default.
 
 **Arms** use the same model, trials (k=4), scoring regime, and fixture set:
 
 1. **A-prime**: the control.
 2. **Full**: every fixture forced to the Full lane.
-3. **Lane**: hints taken from `riskTier`, so low runs Light and the rest run Full.
-4. **Mis-label**: high-tier fixtures submitted with a `low` hint.
+3. **Lane**: low-tier fixtures run under a project whose default hint is `low`, so they
+   run Light. The rest run under a project with no hint, so they run Full.
+4. **Mis-label**: high-tier fixtures run under the project whose default hint is `low`.
 
 **Metrics.** Each is computed per tier × arm, using the existing
 `06-metrics-contract.md` definitions:
@@ -308,7 +315,9 @@ misc fixtures are medium.
 
 **Kill or redirect.** Phase 3 may show that Light moves neither pass@1 nor cost by
 ≥ 20% against Full on the low tier. Then the lane does not earn its complexity: stop, or
-go to Phase 4 only if the tax is attributed to a named in-loop mechanism.
+go to Phase 4 only if the tax is attributed to a named in-loop mechanism. **A cost-only win
+keeps the lane** (owner decision 5). The Light lane never skips a deterministic check, so
+a cost saving with pass@1 unchanged is still a net gain.
 
 ## Phased plan (each phase is one mergeable PR)
 
@@ -326,19 +335,30 @@ go to Phase 4 only if the tax is attributed to a named in-loop mechanism.
 
 **Phase 1: resolve the lane in shadow.**
 
-- Changes: compute the effective risk class (D2, D3), accept the owner hint per run and
-  per project, and record the lane, the effective class, and the floor rule that fired.
-  **Behavior always stays Full**; the would-be lane is only recorded.
-- Verifiable: unit tests per floor rule, including unknown action kinds failing closed.
-  Without a hint, runs are unchanged apart from the new recorded fields.
-- **Stop-rule flag:** the run request gains an optional, additive field. A project
-  default hint needs an additive, nullable column, which is a migration with no backfill.
-  Both are additive public-surface changes and need the owner's confirmation.
+- Changes:
+  - Compute the effective risk class (D2, D3).
+  - Accept the owner hint as a **project default only**. It is set through project
+    configuration, alongside the existing project default run mode.
+  - Record the lane, the effective class, and the floor rule that fired.
+  - **Behavior always stays Full**; the would-be lane is only recorded.
+- **Out of scope:** the run request gets **no** risk field (owner decision 3). A request
+  that carries one is not read.
+- Verifiable:
+  - Unit tests per floor rule, including unknown action kinds failing closed.
+  - A project with no hint gives runs that are unchanged apart from the new recorded
+    fields.
+  - A project hint can never lower the effective class below the floor.
+- **Schema note:** the project default needs one additive column. It is **nullable**,
+  where null means "no hint", so the producer default applies. The migration has no
+  backfill, and existing projects behave exactly as before. The project API gains the
+  matching optional field. That is the only public-surface change, and the owner approved
+  it under decision 3.
 
 **Phase 2: Light-lane behavior behind a switch that defaults to OFF.**
 
 - Changes: when lane = Light, skip L2, the ensemble, the SemanticGrader, and Gate-1. The
-  acceptance decision records L2 as skipped explicitly. Audit sampling runs at `p`.
+  acceptance decision records L2 as skipped explicitly. Asynchronous post-hoc audit
+  sampling runs at 20%.
 - Verifiable: tests pin every never-skip invariant in Light:
   - A claimed done with failing criteria ends as Failure.
   - Editing `tests/**` is refused.
@@ -384,7 +404,8 @@ go to Phase 4 only if the tax is attributed to a named in-loop mechanism.
   - Adding a lane dimension thins per-tier statistics further.
 - **Honest risk.** The MVP may show a **cost-only** win. Skipping L2 and Gate-1 saves
   tokens and latency, but pass@1 stays the same because the pass@1 tax lives in the loop.
-  That outcome still counts as a valid answer, and it routes the work to Phase 4.
+  The owner accepted that outcome as enough to keep the lane (decision 5). Phase 4
+  remains optional for the pass@1 part.
 - **Unchanged.** A-prime, the `RunMode` enum, the false-completion definition, the GATE-A
   rule, and the default behavior of any run without a hint (Medium leads to Full).
 
@@ -427,15 +448,18 @@ as a complement.*
   pass@1 because L2 never changes the result.
 - It remains a useful knob *within* the Full lane later.
 
-## Open questions for the owner
+## Owner decisions (2026-10-20)
 
-1. Do you confirm the fixture `riskTier` mapping (A and B low; C and D high; M01 and misc
-   medium)? A and B together give about 40 low fixtures. B alone (10) is too small for a
-   5 pp non-inferiority margin.
-2. Should medium stay Full for the MVP? The alternative is Light with a mandatory audit.
-3. Where does the owner hint come from: per run, per project default, or project only?
-   Per run is more flexible; per project is harder to misuse.
-4. What audit sample rate `p` should apply, and should the audit run inline (simpler, but
-   it adds latency to sampled runs) or asynchronously?
-5. Is δ = 5 pp the right non-inferiority margin, and is a **cost-only** win (S1 is not met
-   on pass@1, but cost drops by ≥ 20%) enough to keep the Light lane?
+The owner approved Option B and answered the five open questions of the proposal:
+
+1. **Fixture tiers:** A and B are low; C and D are high. Confirmed. That gives about 40
+   low fixtures; B alone (10) would have been too small for the margin. M01 and the misc
+   fixtures are unlabelled, so they stay medium and run Full.
+2. **Medium stays on Full** for the MVP. Light plus a mandatory audit for medium is not in
+   the MVP.
+3. **The owner hint is a project default only.** There is no per-run API field, and
+   Phase 1 must not add one. The project default is stored in one additive, **nullable**
+   column (null means no hint).
+4. **Audit sample rate is 20%, asynchronous** (post-hoc, off the run's critical path).
+5. **δ = 5 pp is accepted.** A **cost-only win is enough to keep the Light lane**, because
+   the Light lane never skips a deterministic check.
