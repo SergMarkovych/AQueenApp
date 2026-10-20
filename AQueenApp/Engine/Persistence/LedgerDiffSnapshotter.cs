@@ -208,10 +208,18 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
     }
 
     // A same-length change made outside the ledger between the base and the write
-    // passes a byte-count check, so the replay must match the written content's hash.
+    // passes a byte-count check, so a reported hash is authoritative. Outputs
+    // recorded before handlers reported sha256 (replayed from the journal on resume)
+    // fall back to the byte count.
     private static bool MatchesWritten(JsonElement output, string content)
-        => TryGetString(output, "sha256") is { } sha256
-            && string.Equals(sha256, FileEditing.ContentSha256(Encoding.UTF8.GetBytes(content)), StringComparison.Ordinal);
+    {
+        if (output.ValueKind == JsonValueKind.Object && output.TryGetProperty("sha256", out _))
+        {
+            return TryGetString(output, "sha256") is { } sha256
+                && string.Equals(sha256, FileEditing.ContentSha256(Encoding.UTF8.GetBytes(content)), StringComparison.Ordinal);
+        }
+        return TryGetInt32(output, "bytesWritten") == Encoding.UTF8.GetByteCount(content);
+    }
 
     private static DiffStatus ClassifyStatus(string before, string after)
     {

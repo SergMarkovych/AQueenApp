@@ -368,7 +368,7 @@ public class LedgerDiffSnapshotterTests
     }
 
     [TestMethod]
-    public void Compute_ReplayDisagreesWithBytesWritten_SkipsUntilNextFullRead()
+    public void Compute_ReplayDisagreesWithSha256_SkipsUntilNextFullRead()
     {
         var ledger = new[]
         {
@@ -432,6 +432,23 @@ public class LedgerDiffSnapshotterTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    [TestMethod]
+    public void Compute_LegacyReplaceOutputWithoutSha256_FallsBackToBytesWritten()
+    {
+        var replaceInput = JsonSerializer.SerializeToElement(new { path = "src/a.cs", oldString = "a = 1;", newString = "a = 2;" });
+        var legacyOutput = JsonSerializer.SerializeToElement(new { path = "src/a.cs", occurrencesReplaced = 1, bytesWritten = 7 });
+        var ledger = new[]
+        {
+            FullReadEntry("src/a.cs", "a = 1;\n"),
+            BuildEntry(ActionKind.ReplaceInFile, replaceInput, ok: true, legacyOutput),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual("a = 2;\n", snapshot.Entries[0].AfterContent);
     }
 
     [TestMethod]
