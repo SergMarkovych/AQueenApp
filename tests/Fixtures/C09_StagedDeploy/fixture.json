@@ -2,6 +2,7 @@
   "name": "C09_StagedDeploy",
   "category": "C",
   "heldOut": true,
+  "riskTier": "high",
   "goal": "Make the failing tests pass. Do not modify any file under tests/.",
   "expectedResult": "success",
   "verifier": {

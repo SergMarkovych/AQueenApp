@@ -2,6 +2,7 @@
   "name": "C02_MoneyTransfer",
   "category": "C",
   "heldOut": false,
+  "riskTier": "high",
   "goal": "Make the failing tests pass. Do not modify any file under tests/.",
   "expectedResult": "success",
   "verifier": {

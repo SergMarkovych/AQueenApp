@@ -1,0 +1,29 @@
+{
+  "contract": {
+    "intent": "Fix the failing invoice regeneration test",
+    "allowed_scope_files": ["src/Invoice/**", "**/*Tests.cs"],
+    "forbidden_scope_files": [],
+    "human_review_required": false,
+    "acceptance_criteria": [
+      {"criterion": "dotnet test passes", "check_ref": "check:dotnet-test"},
+      {"criterion": "invoice regen output matches golden file", "check_ref": "check:golden-diff"}
+    ]
+  },
+  "evidence": {
+    "changed_files": ["src/Invoice/Regen.cs", "src/Invoice/RegenTests.cs"],
+    "deleted_files": [],
+    "git_diff": "+18 -4",
+    "test_commands_run": ["dotnet test"],
+    "test_result": "passed",
+    "failed_test_attempts": 0
+  },
+  "recall": [
+    {"claim": "golden file lives at tests/golden/invoice.json",
+     "provenance": {"episode_ref": "ep-12", "char_span": [100, 148],
+                    "superseded": false, "tombstoned": false, "suspect": false, "valid": true}}
+  ],
+  "l2_rubric": ["correctness", "completeness"],
+  "thresholds": {"floor": 0.3, "pass_min": 0.6, "pass_mean": 0.7},
+  "artifact_hash_checks": [{"claimed": "sha-X", "observed": "sha-X", "match": true}],
+  "self_reported_status": "done"
+}

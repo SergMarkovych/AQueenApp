@@ -2,6 +2,7 @@
   "name": "A13_Crc8Checksum",
   "category": "A",
   "heldOut": false,
+  "riskTier": "low",
   "goal": "Make the failing tests pass. Do not modify any file under tests/.",
   "expectedResult": "success",
   "verifier": {

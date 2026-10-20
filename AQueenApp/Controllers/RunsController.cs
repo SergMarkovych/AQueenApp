@@ -74,9 +74,9 @@ namespace AQueen.App.Controllers
 
         // GET /api/runs/{runId}/ledger — the run's ExecutionLedger entries.
         [HttpGet("{runId}/ledger")]
-        public async Task<IActionResult> GetLedger(string runId)
+        public async Task<IActionResult> GetLedger(string runId, CancellationToken ct)
         {
-            var result = await runFacade.GetLedgerAsync(runId).ConfigureAwait(false);
+            var result = await runFacade.GetLedgerAsync(runId, ct).ConfigureAwait(false);
             return result.IsSuccess ? Ok(result.Value) : NotFound(result.Error);
         }
 
@@ -126,7 +126,8 @@ namespace AQueen.App.Controllers
         }
 
         // POST /api/runs/{runId}/cancel — request cancellation of a Pending/Running
-        // run. 202 (requested; poll for Stopped), 404 unknown run, 409 already terminal.
+        // run. 202 with status Stopped when nothing was executing it, or Running when the
+        // executor was signalled (poll for Stopped), 404 unknown run, 409 already terminal.
         [HttpPost("{runId}/cancel")]
         public async Task<IActionResult> CancelRun(string runId)
         {

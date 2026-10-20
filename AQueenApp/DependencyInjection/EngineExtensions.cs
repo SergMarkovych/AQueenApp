@@ -56,7 +56,7 @@ public static partial class ServicesExtensions
 
         // AB#747: re-resolves a recalled claim's SourceRunId label against the run
         // store's ground truth (don't trust the label). Deterministic. The resolver
-        // depends on the narrow IRunOutcomeProbe seam (delegates to RunStore.HasOutcome)
+        // depends on the narrow IRunOutcomeProbe seam (delegates to RunStore)
         // so its per-claim fail-closed guarantee is testable.
         services.AddSingleton<IRunOutcomeProbe, RunStoreOutcomeProbe>();
         services.AddSingleton<IMemoryProvenanceResolver, MemoryProvenanceResolver>();
@@ -170,7 +170,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IOptions<InboxConsumerOptions>>(),
             sp.GetRequiredService<IClaudeCliDelegate>(),
             sp.GetRequiredService<IOptions<EscalationSettings>>(),
-            sp.GetRequiredService<ICompensator>()));
+            sp.GetRequiredService<ICompensator>(),
+            sp.GetRequiredService<IRunPhaseRecorder>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
@@ -197,6 +198,7 @@ public static partial class ServicesExtensions
 
         services.AddScoped<Critic>();
         services.AddScoped<SemanticGrader>();
+        services.AddSingleton<IReferenceTestsPolicy, ReferenceTestsPolicy>();
         services.AddScoped<IReferenceTestsRunner, ReferenceTestsRunner>();
         services.AddScoped<IDomainVerificationRunner, DomainVerificationRunner>();
         services.AddScoped<Healer>();

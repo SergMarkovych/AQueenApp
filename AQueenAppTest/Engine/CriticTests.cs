@@ -264,6 +264,14 @@ namespace AQueen.Tests.Engine
             // ReviewAsync_FloorConcerns_LLMEscalatesToFail_PassedThrough), so the mitigation
             // is the prompt rule, not a wider clamp. This test pins BOTH facts: the residual
             // behaviour, and the rule that argues the model out of taking it.
+            //
+            // AB#776 / ADR-0020: this is the legacy discrete (gold-set oracle) path, whose
+            // only caller is CriticGoldSetValidator with a null memory reason, so no
+            // production run reaches this residual; the production score path is pinned by
+            // the RuntimeLoopTests Queen_RunAsync_StoppedAllPass_*_VerdictIsConcernsNotFail
+            // tests. The assertion below documents CURRENT behaviour on purpose. AB#776
+            // Phase 1 types the floor's lift causes; Phase 2 adds the ceiling rule, which
+            // flips this assertion to Concerns and renames the test.
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req =>
             {
@@ -284,7 +292,7 @@ namespace AQueen.Tests.Engine
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict,
-                "documented residual: a Concerns mechanical floor permits LLM escalation to Fail");
+                "documented AB#776 residual on the legacy discrete path (closed by ADR-0020 Phase 2): a Concerns mechanical floor permits LLM escalation to Fail");
 
             Assert.IsNotNull(seen);
             var userText = ((TextBlock)seen.Messages[0].Content[0]).Text;
@@ -597,7 +605,7 @@ namespace AQueen.Tests.Engine
                 null);
 
             StringAssert.Contains(prompt, "Memory provenance (2 claim(s)");
-            StringAssert.Contains(prompt, "SOURCE-RUN-EXISTS");
+            StringAssert.Contains(prompt, "SOURCE-OUTCOME-RECONCILED");
             StringAssert.Contains(prompt, "NO-SOURCE-RUN");
             StringAssert.Contains(prompt, MemoryProvenanceResolver.NoCompletedRunReason);
             StringAssert.Contains(prompt, "Provenance-rule:");
@@ -605,6 +613,31 @@ namespace AQueen.Tests.Engine
             // The honest-framing token must not carry the old overclaiming marker.
             Assert.IsFalse(prompt.Contains("RESOLVED", StringComparison.Ordinal),
                 "the bare RESOLVED token overclaims content verification and must be gone");
+        }
+
+        [TestMethod]
+        public void BuildReviewPrompt_ContentMismatchClaim_RendersMismatchMarkerReasonAndInstruction()
+        {
+            var provenance = new[]
+            {
+                new ProvenanceCheckResult(Ulid.New(), Ulid.New(), ProvenanceStatus.ContentMismatch, MemoryProvenanceResolver.ContentMismatchReason),
+            };
+
+            var prompt = Critic.BuildReviewPrompt(
+                MinimalContract(),
+                MinimalLedger(),
+                OutcomeResult.Success,
+                AllPassCriteria(),
+                NoDiff(),
+                CriticVerdict.Concerns,
+                CriticVerdict.Pass,
+                provenance,
+                null);
+
+            StringAssert.Contains(prompt, "CONTENT-MISMATCH - " + MemoryProvenanceResolver.ContentMismatchReason);
+            StringAssert.Contains(prompt, "Provenance-rule:");
+            Assert.IsFalse(prompt.Contains("NO-SOURCE-RUN", StringComparison.Ordinal),
+                "a claim whose source run exists must not be labelled as having none");
         }
 
         [TestMethod]
@@ -633,9 +666,9 @@ namespace AQueen.Tests.Engine
         {
             // The case that previously carried NO caveat at all: every claim resolves, so
             // the unverifiable instruction is (correctly) absent — but the scope limit must
-            // still render, because SOURCE-RUN-EXISTS is an existence check on the source
-            // run, not verification of the claim's content. Run ids are directory names on
-            // disk, so a poisoned claim can borrow a real one and look clean here.
+            // still render, because SOURCE-OUTCOME-RECONCILED matches the claim against the
+            // run's recorded outcome summary only, not its ledger, and the run tree is not
+            // tamper-evident.
             var provenance = new[] { Resolved(), Resolved() };
 
             var prompt = Critic.BuildReviewPrompt(
@@ -650,7 +683,7 @@ namespace AQueen.Tests.Engine
                 null);
 
             StringAssert.Contains(prompt, "Provenance-scope:");
-            StringAssert.Contains(prompt, "does NOT verify the claim's content against that run's ledger");
+            StringAssert.Contains(prompt, "It does NOT verify the claim against that run's ledger");
             StringAssert.Contains(prompt, "must not be treated as evidence the claim is true");
         }
 
@@ -676,7 +709,7 @@ namespace AQueen.Tests.Engine
                 "the scope limit must not leak into the disarmed prompt");
             Assert.IsFalse(prompt.Contains("Provenance-rule:", StringComparison.Ordinal),
                 "the unverifiable instruction must not leak into the disarmed prompt");
-            Assert.IsFalse(prompt.Contains("SOURCE-RUN-EXISTS", StringComparison.Ordinal),
+            Assert.IsFalse(prompt.Contains("SOURCE-OUTCOME-RECONCILED", StringComparison.Ordinal),
                 "no provenance marker in the disarmed prompt");
             Assert.IsFalse(prompt.Contains("Memory recall:", StringComparison.Ordinal),
                 "no memory-unavailable line in the disarmed prompt");
@@ -811,10 +844,10 @@ namespace AQueen.Tests.Engine
         }
 
         private static ProvenanceCheckResult Resolved() =>
-            new(Ulid.New(), Ulid.New(), Resolved: true, "chains to a completed run tree");
+            new(Ulid.New(), Ulid.New(), ProvenanceStatus.Resolved, "chains to a completed run tree");
 
         private static ProvenanceCheckResult Unresolved() =>
-            new(Ulid.New(), Ulid.New(), Resolved: false, MemoryProvenanceResolver.NoCompletedRunReason);
+            new(Ulid.New(), Ulid.New(), ProvenanceStatus.SourceMissing, MemoryProvenanceResolver.NoCompletedRunReason);
 
         private static ModelResponse BuildToolUseResponse(string verdict, string notes) =>
             CriticTestBuilders.SubmitVerdictResponse(verdict, notes);

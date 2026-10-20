@@ -326,6 +326,8 @@ Outcome {
 
 `outcome.json` is the canonical form. `outcome.md` is a deterministic rendering of `outcome.json` for human reading; it MUST be regeneratable from the JSON alone (no hand-editing).
 
+`memoryUnavailableReason?` (AB#774) and `memoryWriteFailure?` (AB#775) are exception type names, omitted unless the governed memory layer degraded. `memoryWriteFailure` is a post-verdict fact: when the post-run memory write fails, the dispatcher rewrites `outcome.json` and `outcome.md` atomically with that field set and every other field, `criticVerdict` included, unchanged.
+
 ## 8. v1 concrete example — fixture run
 
 ExecutionContract for the fixture demo (abbreviated; bound details and observationSchema elided):

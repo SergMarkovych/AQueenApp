@@ -31,6 +31,9 @@ public sealed class RunPhaseRecorder : IRunPhaseRecorder
     private readonly Action<TimeSpan> _sleep;
     private readonly List<RunPhaseMark> _history = [];
     private Ulid? _runId;
+    private TimeSpan _ownerWait;
+    private DateTimeOffset? _awaitingAnswerSince;
+    private DateTimeOffset? _answerDeadline;
 
     public RunPhaseRecorder(RunStore runStore, TimeProvider clock, ILogger<RunPhaseRecorder> logger)
         : this(runStore, clock, logger, Thread.Sleep)
@@ -74,17 +77,95 @@ public sealed class RunPhaseRecorder : IRunPhaseRecorder
         }
     }
 
+    public void AppendIfRunStarted(Ulid runId, RunPhase phase)
+    {
+        try
+        {
+            if (!_runStore.RunDirectoryExists(runId))
+            {
+                return;
+            }
+
+            if (_runId != runId)
+            {
+                _history.Clear();
+                _history.AddRange(_runStore.TryReadProgress(runId)?.History ?? []);
+                _ownerWait = TimeSpan.Zero;
+                _runId = runId;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Reading the recorded phases of run {RunId} failed; the run is unaffected.", runId);
+            return;
+        }
+
+        Enter(runId, phase);
+    }
+
+    public void BeginOwnerWait(Ulid runId, DateTimeOffset since, DateTimeOffset deadline)
+    {
+        try
+        {
+            if (_runId != runId || _history.Count == 0)
+            {
+                return;
+            }
+
+            _awaitingAnswerSince = since;
+            _answerDeadline = deadline;
+            _runStore.WriteProgress(Snapshot(runId));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Recording the owner wait of run {RunId} failed; the run is unaffected.", runId);
+        }
+    }
+
+    public void EndOwnerWait(Ulid runId, TimeSpan waited)
+    {
+        try
+        {
+            if (_runId != runId || _history.Count == 0)
+            {
+                return;
+            }
+
+            if (waited > TimeSpan.Zero)
+            {
+                _ownerWait += waited;
+            }
+
+            _awaitingAnswerSince = null;
+            _answerDeadline = null;
+            _runStore.WriteProgress(Snapshot(runId));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Recording the end of the owner wait of run {RunId} failed; the run is unaffected.", runId);
+        }
+    }
+
     private void EnterCore(Ulid runId, RunPhase phase)
     {
         if (_runId != runId)
         {
             _history.Clear();
+            _ownerWait = TimeSpan.Zero;
             _runId = runId;
         }
 
-        var startedAt = _clock.GetUtcNow();
-        _history.Add(new RunPhaseMark(phase, startedAt));
-        var progress = new RunProgress(runId.Value, phase, startedAt, [.. _history]);
+        if (IsTerminal(phase))
+        {
+            _awaitingAnswerSince = null;
+            _answerDeadline = null;
+        }
+
+        _history.Add(new RunPhaseMark(phase, _clock.GetUtcNow()));
+        var progress = Snapshot(runId);
         var attempts = IsTerminal(phase) ? TerminalWriteAttempts : 1;
 
         for (var attempt = 1; ; attempt++)
@@ -99,6 +180,19 @@ public sealed class RunPhaseRecorder : IRunPhaseRecorder
                 _sleep(TerminalRetryDelay);
             }
         }
+    }
+
+    private RunProgress Snapshot(Ulid runId)
+    {
+        var current = _history[^1];
+        return new RunProgress(
+            runId.Value,
+            current.Phase,
+            current.StartedAt,
+            [.. _history],
+            _ownerWait > TimeSpan.Zero ? (long)_ownerWait.TotalMilliseconds : null,
+            _awaitingAnswerSince,
+            _answerDeadline);
     }
 
     private static bool IsTerminal(RunPhase phase)

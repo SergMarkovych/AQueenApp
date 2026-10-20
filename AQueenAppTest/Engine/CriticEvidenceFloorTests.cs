@@ -55,6 +55,23 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ReviewAsync_TestsIncomplete_LiftsToConcerns()
+        {
+            // Arrange: AB#835, the working tree was over the walk limit.
+            var evidence = new RubricEvidence([], true, [], TestsIncomplete: true);
+
+            // Act
+            var review = await Review(evidence, CriticTestBuilders.NoDiff()).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
+            Assert.AreEqual(
+                "Floor: concerns - working tree over the walk limit, visible tests not listed. "
+                + "Judge (score 0.95, not decisive): " + JudgeRationale,
+                review.Notes);
+        }
+
+        [TestMethod]
         public async Task ReviewAsync_DiffedFileNoLongerReadable_LiftsToConcerns()
         {
             // Arrange: appending a NUL after the build hides the rewrite as "binary".

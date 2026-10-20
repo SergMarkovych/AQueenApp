@@ -45,6 +45,59 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(env.ContainsKey("SOME_CREDENTIAL"));
         }
 
+        // AB#818: host credentials the AB#571 markers missed are stripped too.
+        [TestMethod]
+        [DataRow("AQUEEN_LEDGER_HMAC_KEY")]
+        [DataRow("aqueen_ledger_hmac_key")]
+        [DataRow("LEDGER_HMAC_KEY")]
+        [DataRow("Ledger__HmacKey")]
+        [DataRow("MY_BOTTOKEN")]
+        [DataRow("CommsClient__BaseAddress")]
+        [DataRow("CommsClient:BaseAddress")]
+        [DataRow("Comms__ChannelId")]
+        [DataRow("Comms:ChannelId")]
+        [DataRow("Telegram__ChatId")]
+        [DataRow("Telegram:ChatId")]
+        [DataRow("DOTNET_Comms__ChannelId")]
+        [DataRow("ASPNETCORE_Telegram__ChatId")]
+        [DataRow("DOTNET_AQUEEN_LEDGER_HMAC_KEY")]
+        public void ScrubSensitiveEnv_HostCredential_Removed(string name)
+        {
+            // Retrieve
+            var env = new StringDictionary { [name] = "secret", ["PATH"] = "C:\\bin" };
+
+            // Capture
+            ClaudeCliProcess.ScrubSensitiveEnv(env);
+
+            // Assert
+            Assert.IsFalse(env.ContainsKey(name), $"{name} must be stripped");
+            Assert.IsTrue(env.ContainsKey("PATH"));
+        }
+
+        // The CLI reads its own ANTHROPIC_* configuration, and the delegate has no
+        // NuGet exemption: AB#818 added neither rule here.
+        [TestMethod]
+        public void ScrubSensitiveEnv_AnthropicConfigKept_NuGetTokenStillStripped()
+        {
+            // Retrieve
+            var env = new StringDictionary
+            {
+                ["ANTHROPIC_BASE_URL"] = "https://example.invalid",
+                ["ANTHROPIC_MODEL"] = "m",
+                ["NUGET_AUTH_TOKEN"] = "feed-token",
+                ["NuGetPackageSourceCredentials_myfeed"] = "Username=u;Password=p",
+            };
+
+            // Capture
+            ClaudeCliProcess.ScrubSensitiveEnv(env);
+
+            // Assert
+            Assert.IsTrue(env.ContainsKey("ANTHROPIC_BASE_URL"));
+            Assert.IsTrue(env.ContainsKey("ANTHROPIC_MODEL"));
+            Assert.IsFalse(env.ContainsKey("NUGET_AUTH_TOKEN"));
+            Assert.IsFalse(env.ContainsKey("NuGetPackageSourceCredentials_myfeed"), "the repo-code NuGet exemption must not reach the delegate");
+        }
+
         [TestMethod]
         public void ScrubSensitiveEnv_NullSafe()
         {

@@ -53,5 +53,37 @@ namespace AQueen.Tests.Business.Run
             // Assert
             Assert.AreEqual(unchecked((int)0x80070020), thrown.HResult);
         }
+
+        [TestMethod]
+        public async Task OpenSharedAsync_FileMissingShorterThanTheBudget_OpensOnceRecreated()
+        {
+            // Arrange
+            File.Delete(_path);
+            var open = RunArtifactReader.OpenSharedAsync(_path, CancellationToken.None);
+            await Task.Delay(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+            await File.WriteAllTextAsync(_path, "{}").ConfigureAwait(false);
+
+            // Act
+            await using var stream = await open.ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNotNull(stream);
+        }
+
+        [TestMethod]
+        public async Task OpenSharedAsync_FileGenuinelyAbsent_ReturnsNullWithinTheBudget()
+        {
+            // Arrange
+            File.Delete(_path);
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            // Act
+            var stream = await RunArtifactReader.OpenSharedAsync(_path, CancellationToken.None).ConfigureAwait(false);
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+
+            // Assert
+            Assert.IsNull(stream);
+            Assert.IsTrue(elapsed < TimeSpan.FromSeconds(1), $"Absent file took {elapsed} to report not-written-yet.");
+        }
     }
 }

@@ -150,21 +150,13 @@ namespace AQueen.Tests.BackgroundTasks
 
             public IReadOnlyList<RunRecord> GetAll() => [_record];
 
-            public void MarkRunning(string id)
-            {
-            }
+            public bool MarkRunning(string id) => true;
 
-            public void Complete(string id, Outcome outcome)
-            {
-            }
+            public bool Complete(string id, Outcome outcome) => true;
 
-            public void Fail(string id, string error)
-            {
-            }
+            public bool Fail(string id, string error, RunStatus? expected = null) => true;
 
-            public void MarkStopped(string id, string reason)
-            {
-            }
+            public bool MarkStopped(string id, string reason, RunStatus? expected = null) => true;
         }
     }
 }

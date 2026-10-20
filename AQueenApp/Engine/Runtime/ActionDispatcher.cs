@@ -58,6 +58,17 @@ public sealed class ActionDispatcher : IActionDispatcher
             EnforceBound(action, bound, contract);
         }
 
+        // 3b. Protected-path gate (AB#818): holds even when the bound is "**".
+        if (descriptor.ToolClass == ToolClass.Write
+            && action.Input.TryGetProperty("path", out var writePathEl)
+            && writePathEl.ValueKind == JsonValueKind.String
+            && ProtectedPaths.IsProtected(contract.Environment.WorkingDir, writePathEl.GetString()))
+        {
+            throw new ContractViolationException(
+                "protected-path",
+                $"action input 'path' '{writePathEl.GetString()}' is a protected file and cannot be modified.");
+        }
+
         // 4. Forbidden-action gate.
         foreach (var forbidden in contract.ForbiddenActions)
         {

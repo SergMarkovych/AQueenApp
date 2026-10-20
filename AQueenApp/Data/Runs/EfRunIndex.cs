@@ -67,70 +67,74 @@ namespace AQueen.App.Data.Runs
                 .ToList();
         }
 
-        public void MarkRunning(string runId)
+        // A claimed run is live again: the stop reason and end time a resumed
+        // (Stopped/"Interrupted") run carried are cleared with the claim.
+        public bool MarkRunning(string runId)
         {
             using var context = _contextFactory.CreateDbContext();
-            var entity = context.Runs.FirstOrDefault(x => x.RunId == runId);
-            if (entity is null)
-            {
-                return;
-            }
-
-            entity.Status = RunStatus.Running;
-            context.SaveChanges();
+            return Live(context, runId, expected: null)
+                .ExecuteUpdate(s => s
+                    .SetProperty(x => x.Status, RunStatus.Running)
+                    .SetProperty(x => x.Error, (string)null)
+                    .SetProperty(x => x.CompletedAt, (DateTimeOffset?)null)) == 1;
         }
 
-        public void Complete(string runId, Outcome outcome)
+        public bool Complete(string runId, Outcome outcome)
         {
             ArgumentNullException.ThrowIfNull(outcome);
 
-            using var context = _contextFactory.CreateDbContext();
-            var entity = context.Runs.FirstOrDefault(x => x.RunId == runId);
-            if (entity is null)
-            {
-                return;
-            }
-
-            entity.Status = outcome.Result switch
+            var status = outcome.Result switch
             {
                 OutcomeResult.Success => RunStatus.Succeeded,
                 OutcomeResult.Failure => RunStatus.Failed,
                 OutcomeResult.Stopped => RunStatus.Stopped,
                 _ => RunStatus.Failed,
             };
-            entity.OutcomeJson = JsonSerializer.Serialize(outcome, AQueenJson.Options);
-            entity.CompletedAt = _clock.GetUtcNow();
-            context.SaveChanges();
+            var outcomeJson = JsonSerializer.Serialize(outcome, AQueenJson.Options);
+            var completedAt = _clock.GetUtcNow();
+
+            using var context = _contextFactory.CreateDbContext();
+            return Live(context, runId, expected: null)
+                .ExecuteUpdate(s => s
+                    .SetProperty(x => x.Status, status)
+                    .SetProperty(x => x.OutcomeJson, outcomeJson)
+                    .SetProperty(x => x.CompletedAt, completedAt)) == 1;
         }
 
-        public void Fail(string runId, string error)
-        {
-            using var context = _contextFactory.CreateDbContext();
-            var entity = context.Runs.FirstOrDefault(x => x.RunId == runId);
-            if (entity is null)
-            {
-                return;
-            }
+        public bool Fail(string runId, string error, RunStatus? expected = null)
+            => Finish(runId, RunStatus.Failed, error, expected);
 
-            entity.Status = RunStatus.Failed;
-            entity.Error = error;
-            entity.CompletedAt = _clock.GetUtcNow();
-            context.SaveChanges();
+        public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
+            => Finish(runId, RunStatus.Stopped, reason, expected);
+
+        private bool Finish(string runId, RunStatus status, string error, RunStatus? expected)
+        {
+            var completedAt = _clock.GetUtcNow();
+
+            using var context = _contextFactory.CreateDbContext();
+            return Live(context, runId, expected)
+                .ExecuteUpdate(s => s
+                    .SetProperty(x => x.Status, status)
+                    .SetProperty(x => x.Error, error)
+                    .SetProperty(x => x.CompletedAt, completedAt)) == 1;
         }
 
-        public void MarkStopped(string runId, string reason)
+        // The compare half of every compare-and-swap: the row, only while it is live
+        // (RunInterruption.IsLive), or only while it is exactly the expected live status.
+        private static IQueryable<RunEntity> Live(AQueenContext context, string runId, RunStatus? expected)
         {
-            using var context = _contextFactory.CreateDbContext();
-            var entity = context.Runs.FirstOrDefault(x => x.RunId == runId);
-            if (entity is null)
+            var row = context.Runs.Where(x => x.RunId == runId);
+            if (expected is { } status)
             {
-                return;
+                RunIndexTransitions.EnsureExpectable(status);
+                return status == RunStatus.Stopped
+                    ? row.Where(x => x.Status == RunStatus.Stopped && x.Error == RunInterruption.InterruptedReason)
+                    : row.Where(x => x.Status == status);
             }
 
-            entity.Status = RunStatus.Stopped;
-            entity.Error = reason;
-            entity.CompletedAt = _clock.GetUtcNow();
-            context.SaveChanges();
+            return row.Where(x => x.Status == RunStatus.Pending
+                || x.Status == RunStatus.Running
+                || (x.Status == RunStatus.Stopped && x.Error == RunInterruption.InterruptedReason));
         }
 
         private static RunRecord ToRecord(RunEntity entity)

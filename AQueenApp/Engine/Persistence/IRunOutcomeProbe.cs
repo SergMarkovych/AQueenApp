@@ -1,3 +1,5 @@
+using AQueen.Types;
+using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
 
 namespace AQueen.App.Engine.Persistence;
@@ -7,7 +9,13 @@ namespace AQueen.App.Engine.Persistence;
 // so the resolver's per-claim fail-closed guarantee is a TESTABLE property: a probe that
 // throws exercises the catch that a File.Exists on a well-formed typed path never would.
 // RunStoreOutcomeProbe is the production delegate.
+// AB#770: the same seam reads the recorded outcome and contract the claim's content is
+// reconciled against. The read methods throw on a missing or unreadable document.
 public interface IRunOutcomeProbe
 {
     bool HasOutcome(Ulid runId);
+
+    Task<Outcome> ReadOutcomeAsync(Ulid runId, CancellationToken ct);
+
+    Task<ExecutionContract> ReadContractAsync(Ulid runId, CancellationToken ct);
 }

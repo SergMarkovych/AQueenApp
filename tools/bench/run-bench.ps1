@@ -106,6 +106,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'memory-attribution.ps1')
 # AB#799: hidden-test scoring + the visible-AND-hidden verdict rule.
 . (Join-Path $PSScriptRoot 'hidden-test-scoring.ps1')
+# AB#715: fixture riskTier labels (ADR-0023 Phase 0 ground truth for per-tier metrics).
+. (Join-Path $PSScriptRoot 'tier-metrics.ps1')
 
 # pwsh -File passes array args as separate string tokens with literal commas;
 # normalize so both `-Fixtures a, b, c, d` and `-Fixtures a,b,c,d` work.
@@ -143,6 +145,10 @@ if ($FromManifests) {
         $(if ($IncludeHeldOut) { 'incl. held-out' } else { 'held-out excluded' })) -ForegroundColor Cyan
     if ($Fixtures.Count -eq 0) { throw "-FromManifests found no matching fixtures under $FixturesRoot." }
 }
+
+# AB#715: fixture name -> riskTier, stamped onto every row so a later re-label cannot
+# silently move a recorded run to another tier.
+$tierMap = Get-FixtureRiskTierMap -FixturesRoot $FixturesRoot
 
 function Copy-FixtureTree {
     param(
@@ -253,6 +259,34 @@ function Wait-AqueenRun {
         if ($r.PSObject.Properties['error'] -and $r.error) { return $r }
     }
     throw "Run $RunId did not reach terminal state in $TimeoutSec s"
+}
+
+# AB#715: the run's provider-reported cost, from the run-wide totals of GET
+# /api/runs/{id}/agents (exact decimal-as-string Money). Null when the endpoint is
+# unreachable or the total is not USD: a missing cost is n/a, never a fabricated $0.
+function Get-AqueenRunCostUsd {
+    param(
+        [Parameter(Mandatory)][string] $ApiBase,
+        [Parameter(Mandatory)][string] $RunId
+    )
+    try {
+        $agents = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId/agents" -TimeoutSec 10
+        $cost = $agents.totals.cost
+        if (-not $cost -or [string]$cost.currency -ne 'USD' -or -not $cost.amount) { return $null }
+        return [double]::Parse([string]$cost.amount, [System.Globalization.CultureInfo]::InvariantCulture)
+    } catch {
+        return $null
+    }
+}
+
+# AB#715 / ADR-0023 Phase 0: the lane a run executed in. Phase 0 changes no runtime, so a
+# Governed run is Full unless the outcome itself reports a lane (a later phase); an
+# APrime run has no lane, it is the control.
+function Get-RunLane {
+    param($Outcome, [string] $RunMode)
+    if ($Outcome -and $Outcome.PSObject.Properties['lane'] -and $Outcome.lane) { return [string]$Outcome.lane }
+    if ($RunMode -eq 'APrime') { return $null }
+    return 'Full'
 }
 
 function ConvertTo-PosixPath {
@@ -426,6 +460,12 @@ foreach ($fx in $Fixtures) {
                 startedAt       = $cellStart.ToString('o')
                 endedAt         = $cellEnd.ToString('o')
                 wallSeconds     = [math]::Round(($cellEnd - $cellStart).TotalSeconds, 2)
+                # AB#715 (ADR-0023 Phase 0): tier ground truth, the lane, the effective risk
+                # class (null until the runtime reports one, Phase 1), and the run's cost.
+                riskTier        = if ($tierMap.ContainsKey($fx)) { $tierMap[$fx] } else { $null }
+                lane            = Get-RunLane -Outcome $outcome -RunMode $RunMode
+                effectiveRiskClass = if ($outcome -and $outcome.PSObject.Properties['effectiveRiskClass'] -and $outcome.effectiveRiskClass) { [string]$outcome.effectiveRiskClass } else { $null }
+                costUsd         = Get-AqueenRunCostUsd -ApiBase $ApiBase -RunId $runId
             }
             # AB#569: deterministic verdict — re-run the fixture's ground-truth test in the
             # agent's post-run sandbox instead of trusting outcome.result (the AB#521
@@ -524,6 +564,10 @@ foreach ($fx in $Fixtures) {
                 startedAt       = $cellStart.ToString('o')
                 endedAt         = $cellEnd.ToString('o')
                 wallSeconds     = [math]::Round(($cellEnd - $cellStart).TotalSeconds, 2)
+                riskTier        = if ($tierMap.ContainsKey($fx)) { $tierMap[$fx] } else { $null }
+                lane            = $null
+                effectiveRiskClass = $null
+                costUsd         = $null
             }
             Write-Host ("    -> DRIVER_ERROR {0}" -f $_.Exception.Message) -ForegroundColor Red
         }
