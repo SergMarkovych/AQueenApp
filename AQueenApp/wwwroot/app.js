@@ -2129,10 +2129,13 @@ function renderTabs(state) {
     setAttr(button, 'tabindex', selected ? '0' : '-1');
     setHidden($(`panel-${name}`), !selected);
   });
-  setText($('steps-count'), String(stepCount(state)));
-  setHidden($('steps-count'), false);
+  // A Baseline task records no step log: no count rather than a misleading 0.
+  const noStepLog = isBaseline(state.run) && stepCount(state) === 0;
+  setText($('steps-count'), noStepLog ? '' : String(stepCount(state)));
+  setHidden($('steps-count'), noStepLog);
   const files = state.diff && Array.isArray(state.diff.entries) ? state.diff.entries.length : null;
-  const filesKnown = files !== null || (!isActive(state.run) && !lateArtifactsPending(state).diff);
+  // Count only from a diff document: "0" without one would claim no files changed.
+  const filesKnown = files !== null;
   setText($('changes-count'), String(files || 0));
   setHidden($('changes-count'), !filesKnown);
 }
@@ -2351,11 +2354,11 @@ function renderTimeline(state) {
   const active = isActive(run);
   let emptyTitle = '';
   let emptyText = '';
-  if (entries.length === 0 && !active) {
+  if (entries.length === 0 && (!active || isBaseline(run))) {
     emptyTitle = 'No steps';
     const ran = stepsRan(state);
     if (ran > 0) { emptyTitle = 'No step details'; emptyText = `${plural(ran, 'step')} ran (details not recorded).`; }
-    else if (isBaseline(run)) emptyText = 'Baseline tasks do not record steps.';
+    else if (isBaseline(run)) emptyText = "Steps aren't recorded for Baseline tasks.";
     else if (stoppedBeforeStart(run, true)) emptyText = 'The task was stopped before it started.';
     else if (run.status === 'stopped') emptyText = 'The task stopped before the first step.';
     else emptyText = 'Steps were not recorded for this task.';
