@@ -264,6 +264,14 @@ namespace AQueen.Tests.Engine
             // ReviewAsync_FloorConcerns_LLMEscalatesToFail_PassedThrough), so the mitigation
             // is the prompt rule, not a wider clamp. This test pins BOTH facts: the residual
             // behaviour, and the rule that argues the model out of taking it.
+            //
+            // AB#776 / ADR-0020: this is the legacy discrete (gold-set oracle) path, whose
+            // only caller is CriticGoldSetValidator with a null memory reason, so no
+            // production run reaches this residual; the production score path is pinned by
+            // the RuntimeLoopTests Queen_RunAsync_StoppedAllPass_*_VerdictIsConcernsNotFail
+            // tests. The assertion below documents CURRENT behaviour on purpose. AB#776
+            // Phase 1 types the floor's lift causes; Phase 2 adds the ceiling rule, which
+            // flips this assertion to Concerns and renames the test.
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req =>
             {
@@ -284,7 +292,7 @@ namespace AQueen.Tests.Engine
                 .ConfigureAwait(false);
 
             Assert.AreEqual(CriticVerdict.Fail, verdict,
-                "documented residual: a Concerns mechanical floor permits LLM escalation to Fail");
+                "documented AB#776 residual on the legacy discrete path (closed by ADR-0020 Phase 2): a Concerns mechanical floor permits LLM escalation to Fail");
 
             Assert.IsNotNull(seen);
             var userText = ((TextBlock)seen.Messages[0].Content[0]).Text;
