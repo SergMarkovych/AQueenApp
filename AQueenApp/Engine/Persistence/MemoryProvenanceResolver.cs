@@ -59,9 +59,15 @@ public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IM
             var (status, reason) = Reconcile(claim, outcome, contract);
             return Result(claim, status, reason);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return Result(claim, ProvenanceStatus.SourceUnreadable, ex.GetType().Name);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // AB#776: the source file exists and was read, so a parse failure or null
+            // document is corruption or tampering, not an outage.
+            return Result(claim, ProvenanceStatus.ContentMismatch, ex.GetType().Name);
         }
     }
 

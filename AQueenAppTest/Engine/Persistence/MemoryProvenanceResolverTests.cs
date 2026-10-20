@@ -353,7 +353,7 @@ public class MemoryProvenanceResolverTests
     }
 
     [TestMethod]
-    public async Task ResolveAsync_UnreadableSourceOutcome_SourceUnreadable()
+    public async Task ResolveAsync_UnparseableSourceOutcome_ContentMismatchGovernanceCause()
     {
         var store = Store();
         var sourceRunId = Ulid.New();
@@ -363,13 +363,14 @@ public class MemoryProvenanceResolverTests
         var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
 
         Assert.IsFalse(results[0].Resolved);
-        Assert.AreEqual(ProvenanceStatus.SourceUnreadable, results[0].Status);
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(nameof(JsonException), results[0].Reason);
         Assert.AreEqual(CriticVerdict.Concerns, Critic.ApplyMemoryFloor(CriticVerdict.Pass, results, null));
+        Assert.AreEqual(Critic.FloorCauseClass.Governance, FloorClassOf(results));
     }
 
     [TestMethod]
-    public async Task ResolveAsync_NullSourceOutcome_SourceUnreadable()
+    public async Task ResolveAsync_NullSourceOutcome_ContentMismatch()
     {
         var store = Store();
         var sourceRunId = Ulid.New();
@@ -378,9 +379,30 @@ public class MemoryProvenanceResolverTests
 
         var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
 
-        Assert.AreEqual(ProvenanceStatus.SourceUnreadable, results[0].Status);
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(nameof(InvalidDataException), results[0].Reason);
     }
+
+    [TestMethod]
+    public async Task ResolveAsync_NullSourceContractDocument_ContentMismatchGovernanceCause()
+    {
+        // Arrange
+        var store = Store();
+        var sourceRunId = Ulid.New();
+        await WriteSourceRunAsync(store, MinimalOutcome(sourceRunId));
+        await File.WriteAllTextAsync(Path.Combine(store.RunDirectory(sourceRunId), "contract.json"), "null");
+
+        // Act
+        var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
+        Assert.AreEqual(nameof(InvalidDataException), results[0].Reason);
+        Assert.AreEqual(Critic.FloorCauseClass.Governance, FloorClassOf(results));
+    }
+
+    private static Critic.FloorCauseClass FloorClassOf(IReadOnlyList<ProvenanceCheckResult> results)
+        => Critic.ApplyMemoryFloor(Critic.ComputeTypedFloor(OutcomeResult.Success, []), results, null).Causes.Single().Class;
 
     [TestMethod]
     public async Task ResolveAsync_OutcomeWithoutContract_SourceUnreadable()
