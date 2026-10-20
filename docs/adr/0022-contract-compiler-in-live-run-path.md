@@ -1,6 +1,6 @@
 # ADR 0022 — Intent compiler in the live run path: shadow first, then authoritative
 
-- Status: **Proposed** (design only, no code)
+- Status: **Accepted** (2026-10-20; Option B; owner decisions below)
 - Date: 2026-10-20
 - Deciders: Serg
 - Tracking: AB#766
@@ -103,7 +103,7 @@ registered.
 - **No new `RunStatus` value.** Parked-for-clarification shows as Running with a
   pending question, which is how a parked `ask_owner` shows today. A refused run shows
   as Failed with a reason code. Adding a status is a public API change and is not part
-  of this ADR (open question 4).
+  of this ADR. Durable pause and resume later builds on ADR-0021's Paused status (owner decision 4).
 - **Refusal reason codes form a closed catalogue:** `no_observable_signal`,
   `ambiguity_unresolved`, `tool_surface_forbidden`, `rule_of_two_violation`,
   `governance_weakening`, `budget_impossible`, `draft_invalid`. A code outside the
@@ -130,7 +130,7 @@ proposes. Its output is never the verdict on its own draft.
 ### 3. The 5 ambiguity triggers (spec §2), made concrete
 
 1. **Unverifiable criterion.** A criterion has no executable check and is not flagged
-   `prose_only`. AQueen interpretation, which needs owner sign-off (open question 2): a
+   `prose_only`. AQueen interpretation, accepted by the owner (owner decision 2; spec 06 §2 is amended later): a
    machine check that **already passes on the baseline working dir** cannot verify the
    work either. The compiler runs that check once at compile time. It reuses the
    run-start test baseline IdeAnt already captures, so this adds no new cost. If the
@@ -172,7 +172,8 @@ Refuse, and never silently narrow the task, when:
 
   A `governance_weakening` refusal is a ledger event and is also sent to the owner. Spec
   07 routes it to the Human Gate as `compiler_refusal_review`. That queue is not built
-  yet (AB#712), so until it is, the owner notification is the review path.
+  yet (AB#712), so until it is, the owner notification is the review path. The run
+  stays refused: no reply to that notification reopens it (owner decision 7).
 
 ### 5. Risk-class floor: the compiler may raise, never lower
 
@@ -223,8 +224,8 @@ Spec §7 says that "100% of ADR-0010 ambiguous fixtures → clarify or refuse". 
 reads it as **the fixture's intent, compiled without its pinned criteria**. On the
 visible workspace alone, no criterion binds the goal: trigger 1 (baseline-green) or
 trigger 3 fires. With the pinned criterion present, the same intent compiles to a
-contract, so the bench keeps its ambiguous-goal column. Open question 1 asks the owner
-to confirm this reading.
+contract, so the bench keeps its ambiguous-goal column. The owner confirmed this reading
+(owner decision 1).
 
 ### 8. AB#520 is subsumed
 
@@ -243,6 +244,8 @@ trigger 3 has matched a test deliverable, and never on lexically flagged weakeni
 
 ### 9. Migration: three modes, with shadow diffs
 
+- **Scope:** the modes apply to Governed runs only. APrime keeps its template contract
+  and is never compiled (owner decision 5).
 - **`Off`:** today's behaviour, byte-identical. This is the kill switch, and it stays
   after cutover.
 - **`Shadow`:** `Plan` stays authoritative. The compiler also runs and is never acted
@@ -280,8 +283,8 @@ unacceptable.
 **Option B — Shadow, then Live (`Off | Shadow | Live`).** Chosen. AB#767 already took
 this route for no-progress. Shadow measures how often the compiler would clarify or
 refuse, and where it would disagree with `Plan`, on real and bench traffic before any
-run is affected. That data also settles open question 4: if the clarify rate is low, the
-in-drive park is fine; if it is high, durable park-and-release is needed. *Trade-off:*
+run is affected. That data also shows when the v1 in-drive park (owner decision 4) needs
+to give way to durable pause and resume on ADR-0021's Paused status. *Trade-off:*
 one or more extra model calls per governed run while in Shadow (more for a high-risk
 divergence probe), extra latency before the Ant starts, and one more phase before Live.
 Shadow also cannot test the clarify round-trip itself, so that is covered by the Live
@@ -320,8 +323,9 @@ synchronously as a 4xx. **Ruled out** for four reasons:
 - (−) Step-0 ledger entries are new. Any consumer that assumes the ledger starts at
   step 1, such as bench metrics, progress views or step counts, must skip control-plane
   entries. This has not yet been audited (see Risks).
-- (−) Two AQueen interpretations of spec 06 are recorded here and need owner sign-off:
-  the baseline-green clause of trigger 1, and the pinned-criteria reading of §7.
+- (−) Two AQueen interpretations of spec 06 are recorded here, both accepted by the owner:
+  the baseline-green clause of trigger 1, and the pinned-criteria reading of §7. Spec 06
+  lags this ADR until it is amended.
 
 ## Phased plan (each phase is one mergeable PR)
 
@@ -341,6 +345,8 @@ synchronously as a 4xx. **Ruled out** for four reasons:
    - Pinned criteria in the compile context. AB#520's two VERIFY cases as tests.
    - An ADR-0010 ambiguous-intent corpus. It is seeded from the existing fixture plus
      new intents, because n=1 cannot support a "100%" claim.
+   - New A/B/C worked contract examples (owner decision 3), reproduced from their
+     intents as part of the §7 acceptance.
    - The deterministic semantic-identity comparator.
    - *Verifiable:* 100% of the corpus gives clarify or refuse with pinned criteria
      withheld; the same intents with pinned criteria give contracts.
@@ -385,29 +391,35 @@ synchronously as a 4xx. **Ruled out** for four reasons:
   fire for it. Shadow measures the residual rate.
 - **The round-trip property is a property of the model, not the code.** CI with a
   scripted gateway proves only the comparator. Mitigation: the live suite is an eval
-  gate before the default flip, not a per-PR CI job (open question 6).
+  gate before the default flip, not a per-PR CI job (owner decision 6).
 - **Compile latency or cost is unacceptable on local-model setups.** Mitigation: the
   compiler's model profile is config. `Off` stays supported.
 
-## Open questions
+## Owner decisions (2026-10-20)
 
-1. Confirm the §7 reading in Decision 7: ADR-0010 fixtures are compiled **with their
-   pinned reference criterion withheld**. Without it, the acceptance would remove the
-   ambiguous-goal column from the bench. Also confirm how large the ADR-0010 corpus
-   should be (n=1 today).
-2. Accept the baseline-green clause of trigger 1 as an AQueen interpretation, or amend
-   spec 06 §2 through AB#765 to add it.
-3. Spec 06 §7 cites "the three worked contract examples (A/B/C)". They are not in the
-   v8.0 bundle. Supply them, or drop that §7 bullet in AB#765.
-4. Clarify wait: the in-drive park (no API change, holds the serial executor) or a
-   durable park-and-release (a new run status, which is a public API change). The
-   recommendation is in-drive for v1, decided again with shadow clarify-rate data.
-5. APrime runs: keep the template baseline contract, so the A′ baseline is not moved by
-   the compiler, or compile it too, so the comparison uses identical contracts.
-6. Should the live-model round-trip suite be a nightly or manual gated eval
-   (recommended), or must it run in per-PR CI?
-7. Until the Human Gate queue (AB#712) ships, is an owner notification an acceptable
-   review path for `governance_weakening` refusals?
+The owner approved Option B and answered the open questions as follows. All seven are
+resolved; none remain open.
+
+1. **ADR-0010 acceptance.** The ambiguous ADR-0010 fixtures are compiled **without**
+   their hidden reference-test criterion, as Decision 7 proposed. The corpus grows past
+   n=1 in Phase 2.
+2. **Baseline-green clause.** Accepted: a test that is already green before any work is
+   not verification (trigger 1, Decision 3). Spec 06 §2 is amended to say so in a later
+   phase.
+3. **Worked examples A/B/C.** New A/B/C worked examples are written in Phase 2. They
+   become part of the §7 acceptance.
+4. **Clarify wait.** v1 holds the serial queue while a clarify is pending (the in-drive
+   park). Durable pause and resume comes later, and builds on the Paused status in
+   ADR-0021 (durable Telegram binding and resumable pause) rather than adding a run
+   status here.
+5. **APrime.** APrime keeps the template contract and is not compiled. The compiler
+   modes apply only to Governed runs.
+6. **Round-trip suite.** The live-model round-trip suite is a gated eval, not a per-PR
+   CI job. It is a precondition for the default flip in Phase 5.
+7. **Governance-weakening review.** Until AB#712 ships the Human Gate queue, an owner
+   notification is enough review for `governance_weakening` refusals, **provided the run
+   stays refused**. The notification is informational: no owner reply reopens or
+   resumes a refused run. A legitimate intent has to be submitted again as a new run.
 
 ## Reversal
 
