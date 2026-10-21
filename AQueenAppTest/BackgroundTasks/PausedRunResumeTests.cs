@@ -192,9 +192,9 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
-        public async Task PausedWithoutAFingerprint_AnswerIsRefused_BecauseTheTreeCannotBeShownUnchanged()
+        public async Task PausedWithoutAFingerprint_TheNoticeAndEveryReplySayItCannotBeResumed_StopAndRestart()
         {
-            // Arrange — the tree could not be read at the pause.
+            // Arrange — the tree was too large (or unreadable) to fingerprint at the pause.
             var host = StartProcess();
             var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
             _tree.Value = null;
@@ -205,9 +205,15 @@ namespace AQueen.Tests.BackgroundTasks
             // Act
             var result = await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
 
-            // Assert
+            // Assert — no answer can ever resume it, so neither message suggests one.
+            var notice = host.Comms.Notifications.Single();
+            StringAssert.Contains(notice.Text, "cannot be resumed");
+            StringAssert.Contains(notice.Text, "Stop the run and start it again");
+            Assert.IsFalse(notice.Text.Contains("to resume", StringComparison.Ordinal), notice.Text);
             Assert.AreEqual(RunErrorCodes.Conflict, result.Error.Code);
-            StringAssert.Contains(result.Error.Message, "too large to verify");
+            StringAssert.Contains(result.Error.Message, "cannot be resumed: its working tree was too large or unreadable to verify when it paused");
+            StringAssert.Contains(result.Error.Message, "Stop the run and start it again");
+            Assert.IsFalse(result.Error.Message.Contains("answer again", StringComparison.Ordinal), result.Error.Message);
             Assert.AreEqual(RunStatus.Paused, host.Index.Get(runId).Status);
         }
 

@@ -230,7 +230,13 @@ The table has an index on `(channel, thread)` for inbound routing.
   decisions). Gitignored files are outside the fingerprint: changing one never
   refuses a resume. The fingerprint is bounded (5,000 changed files, 50 MB of
   changed content); a tree past either cap cannot be verified, and the resume is
-  refused with that reason.
+  refused with that reason. A run paused without a fingerprint can never be
+  resumed: its pause notice and every reply say so and tell the owner to stop
+  and restart it.
+- **Notice delivery.** Pause and completion notices are at-least-once: a crash
+  between the send and the record of it, or the narrow window where a pause and
+  the sweeper's owed-notice retry both send, can deliver one twice; neither is
+  ever silently dropped.
 
 ### Who knows what (AQueen ↔ Comms ↔ Telegram)
 

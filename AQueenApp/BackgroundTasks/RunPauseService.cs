@@ -80,6 +80,14 @@ namespace AQueen.App.BackgroundTasks
     {
         internal const int MaxQuestionLength = 4000;
 
+        private static readonly string CapText =
+            $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} changed files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024)} MB of changed content";
+
+        // The pause notice and every resume reply of a run paused without a fingerprint.
+        internal static readonly string NotResumableText =
+            $"cannot be resumed: its working tree was too large or unreadable to verify when it paused ({CapText}; gitignored files are not counted). "
+                + "Stop the run and start it again.";
+
         private readonly SemaphoreSlim _gate = new(1, 1);
 
         // The drain and the sweeper never send the same owed notice twice at once.
@@ -233,7 +241,7 @@ namespace AQueen.App.BackgroundTasks
 
         private async Task<bool> SendPauseNoticeAsync(string runId, RunPause pause, CancellationToken ct)
         {
-            if (!await notifier.NotifyPausedAsync(runId, pause.Question, pause.ExpiresAt, ct).ConfigureAwait(false))
+            if (!await notifier.NotifyPausedAsync(runId, pause.Question, pause.ExpiresAt, resumable: pause.Fingerprint is not null, ct).ConfigureAwait(false))
             {
                 return false;
             }
@@ -299,14 +307,21 @@ namespace AQueen.App.BackgroundTasks
         private async Task<RunResumeResult?> TreeRefusalAsync(string runId, RunRecord record, RunPause pause, CancellationToken ct)
         {
             var shortId = RunText.ShortId(runId);
-            var tree = await fingerprint.ComputeAsync(record.WorkingDir, ct).ConfigureAwait(false);
-            if (pause.Fingerprint is null || tree is null)
+            // No fingerprint at the pause: nothing can ever show the tree unchanged, so no
+            // answer will resume the run; say so instead of inviting another answer.
+            if (pause.Fingerprint is null)
             {
-                logger.LogWarning("Run {RunId} not resumed: the working tree {WorkingDir} could not be fingerprinted, at the pause or now.", runId, record.WorkingDir);
+                logger.LogWarning("Run {RunId} not resumed: its working tree {WorkingDir} had no fingerprint at the pause.", runId, record.WorkingDir);
+                return new RunResumeResult(RunResumeStatus.WorkingTreeChanged, $"Run {shortId} {NotResumableText}");
+            }
+
+            var tree = await fingerprint.ComputeAsync(record.WorkingDir, ct).ConfigureAwait(false);
+            if (tree is null)
+            {
+                logger.LogWarning("Run {RunId} not resumed: the working tree {WorkingDir} could not be fingerprinted now.", runId, record.WorkingDir);
                 return new RunResumeResult(
                     RunResumeStatus.WorkingTreeChanged,
-                    $"Run {shortId} cannot resume: its working tree could not be verified, at the pause or now (unreadable, or too large to verify: "
-                        + $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} changed files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024)} MB of changed content), "
+                    $"Run {shortId} cannot resume now: its working tree could not be verified (unreadable, or too large to verify: {CapText}), "
                         + "so it cannot be shown to be unchanged since the pause. Shrink or commit the changes and answer again, or stop the run.");
             }
 
