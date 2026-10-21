@@ -7,7 +7,7 @@
 
 .DESCRIPTION
     * Test-InfraTainted     the row's outcome carried an infrastructure floor cause
-                            (memory outage, unreadable source run, unreadable disk).
+                            (memory outage, unreadable source run).
                             Rows that predate floorCauseClasses are not tainted.
     * Get-InfraTaintSplit   over the rows given (the caller passes pure-spine valid
                             rows): how many runs were tainted and how many of those the

@@ -325,7 +325,7 @@ if ($allCauses.Count) {
 # cause are reported apart, and AB#733 over-rejection is reported with and without them.
 $md += '## Infrastructure taint (AB#776)'
 $md += ''
-$md += 'infra-tainted = the outcome carried an infrastructure floor cause (memory outage, unreadable source run, unreadable disk); rows that predate floorCauseClasses count as clean. over-rejection = verifier PASS and critic fail (AB#733), over pure-spine valid runs.'
+$md += 'infra-tainted = the outcome carried an infrastructure floor cause (memory outage, unreadable source run); rows that predate floorCauseClasses count as clean. over-rejection = verifier PASS and critic fail (AB#733), over pure-spine valid runs.'
 $md += ''
 $md += '| Config | infra-tainted runs (critic not pass) | over-rejection all (n/verified) | over-rejection excl. infra-tainted (n/verified) |'
 $md += '|---|---:|---:|---:|'

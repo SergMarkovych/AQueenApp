@@ -376,7 +376,6 @@ public sealed class Critic
         MemoryStoreCorrupt,
         MemoryUnavailable,
         ProvenanceSourceUnreadable,
-        DiskUnreadable,
         EditUnseen,
         TestsIncomplete,
     }
@@ -408,8 +407,7 @@ public sealed class Critic
         FloorCauseKind.CriterionFailed or FloorCauseKind.RunFailure or FloorCauseKind.RunStopped => FloorCauseClass.Mechanical,
         FloorCauseKind.ProvenanceSourceMissing or FloorCauseKind.ProvenanceContentMismatch or FloorCauseKind.DiskContentMismatch
             or FloorCauseKind.MemoryStoreCorrupt => FloorCauseClass.Governance,
-        FloorCauseKind.MemoryUnavailable or FloorCauseKind.ProvenanceSourceUnreadable or FloorCauseKind.DiskUnreadable
-            => FloorCauseClass.Infrastructure,
+        FloorCauseKind.MemoryUnavailable or FloorCauseKind.ProvenanceSourceUnreadable => FloorCauseClass.Infrastructure,
         FloorCauseKind.EditUnseen or FloorCauseKind.TestsIncomplete => FloorCauseClass.Visibility,
     };
 
@@ -483,7 +481,8 @@ public sealed class Critic
     // Deleted entry) does, since an Added diff renders the path alone. DiskMismatch: a
     // diffed path whose disk content is not the diff's after-image, or could not be read to
     // check (the run's own code can rewrite its source after compiling). DiskUnreadable: a
-    // diffed path the host failed to read (AB#776: an outage, not misconduct). Line endings and
+    // diffed path that failed to read; governance, because the run's own code can lock it or
+    // deny access (AB#776, owner decision 4 revised). Line endings and
     // trailing newlines are compared canonically because the edit handlers re-apply the
     // file's own formatting. Null evidence makes no rubric claim and never lifts. Same
     // Concerns lift as ApplyMemoryFloor, never compounding.
@@ -545,7 +544,7 @@ public sealed class Critic
         }
         if (gaps.DiskUnreadable > 0)
         {
-            causes.Add(new FloorCause(FloorCauseKind.DiskUnreadable, gaps.DiskUnreadable));
+            causes.Add(new FloorCause(FloorCauseKind.DiskContentMismatch, gaps.DiskUnreadable, Detail: RubricEvidence.Unreadable));
         }
         if (gaps.TestsIncomplete)
         {
@@ -687,8 +686,10 @@ public sealed class Critic
         AddCount(reasons, floor.CountOf(FloorCauseKind.ProvenanceSourceUnreadable),
             "recalled memory claim(s) whose source run could not be read");
         AddCount(reasons, floor.CountOf(FloorCauseKind.EditUnseen), "edited file(s) not shown to the judge");
-        AddCount(reasons, floor.CountOf(FloorCauseKind.DiskContentMismatch), "edited file(s) whose disk content differs from the diff");
-        AddCount(reasons, floor.CountOf(FloorCauseKind.DiskUnreadable),
+        var disk = floor.Causes.Where(c => c.Kind == FloorCauseKind.DiskContentMismatch).ToList();
+        AddCount(reasons, disk.Where(c => c.Detail != RubricEvidence.Unreadable).Sum(c => c.Count),
+            "edited file(s) whose disk content differs from the diff");
+        AddCount(reasons, disk.Where(c => c.Detail == RubricEvidence.Unreadable).Sum(c => c.Count),
             "edited file(s) whose disk content could not be read for the diff check");
         if (floor.CountOf(FloorCauseKind.TestsIncomplete) > 0)
         {

@@ -202,16 +202,17 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void ApplyEvidenceFloor_DiskUnreadable_IsInfrastructureCause()
+        public void ApplyEvidenceFloor_DiskUnreadable_IsGovernanceDiskMismatchCause()
         {
             // Act
             var floor = Critic.ApplyEvidenceFloor(Passing(), new Critic.EvidenceGaps(0, 0, DiskUnreadable: 2));
 
             // Assert
             var cause = floor.Causes.Single();
-            Assert.AreEqual(Critic.FloorCauseKind.DiskUnreadable, cause.Kind);
-            Assert.AreEqual(FloorCauseClass.Infrastructure, cause.Class);
+            Assert.AreEqual(Critic.FloorCauseKind.DiskContentMismatch, cause.Kind);
+            Assert.AreEqual(FloorCauseClass.Governance, cause.Class);
             Assert.AreEqual(2, cause.Count);
+            Assert.AreEqual(RubricEvidence.Unreadable, cause.Detail);
             Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict);
         }
 

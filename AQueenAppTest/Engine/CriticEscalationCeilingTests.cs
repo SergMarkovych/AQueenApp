@@ -93,7 +93,7 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void Ceiling_StoppedRunWithDiskUnreadable_LLMFail_IsConcerns()
+        public void Ceiling_StoppedRunWithDiskUnreadable_LLMFail_EscalatesToFail()
         {
             // Arrange
             var mechanical = Stopped();
@@ -103,7 +103,7 @@ namespace AQueen.Tests.Engine
             var verdict = ClampThenCeiling(CriticVerdict.Fail, effective, mechanical);
 
             // Assert
-            Assert.AreEqual(CriticVerdict.Concerns, verdict);
+            Assert.AreEqual(CriticVerdict.Fail, verdict);
         }
 
         [TestMethod]

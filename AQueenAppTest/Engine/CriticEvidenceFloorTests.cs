@@ -104,6 +104,40 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void DiscreteClamp_StoppedRun_LockedDiffedFile_LLMFail_EscalatesToFail()
+        {
+            // Arrange: the run's own code can hold a lock on its file, so this is not an outage.
+            var root = Path.Combine(Path.GetTempPath(), "aqueen-evidence-floor-" + Guid.NewGuid().ToString("N"));
+            _roots.Add(root);
+            Directory.CreateDirectory(Path.Combine(root, "src"));
+            var full = Path.Combine(root, "src", "Calc.cs");
+            File.WriteAllText(full, "x + y");
+            var contract = CriticTestBuilders.ContractWithCriteria() with
+            {
+                Environment = new EnvironmentSpec(EnvironmentKind.Ide, root, "dotnet test"),
+            };
+            var ledger = new[] { EditEntry("src/Calc.cs", "x - y", "x + y") };
+            var diff = new LedgerDiffSnapshotter().Compute(Ulid.New(), ledger);
+            RubricEvidence evidence;
+            using (new FileStream(full, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                evidence = RubricEvidence.Capture(contract, ledger)!;
+            }
+            var mechanical = Critic.ComputeTypedFloor(OutcomeResult.Stopped, CriticTestBuilders.AllPassCriteria());
+
+            // Act
+            var effective = Critic.ApplyEvidenceFloor(mechanical, Critic.FindEvidenceGaps(evidence, diff));
+            var verdict = Critic.ApplyEscalationCeiling(
+                Critic.ClampToFloor(CriticVerdict.Fail, effective.Verdict, mechanical.Verdict), effective, mechanical.Verdict);
+
+            // Assert
+            var lift = effective.Causes.Single(c => c.Kind != Critic.FloorCauseKind.RunStopped);
+            Assert.AreEqual(RubricEvidence.Unreadable, lift.Detail);
+            Assert.AreEqual(FloorCauseClass.Governance, lift.Class);
+            Assert.AreEqual(CriticVerdict.Fail, verdict, "a lock the run can hold must not cap its own escalation");
+        }
+
+        [TestMethod]
         [DataRow(RubricEvidence.Unreadable, 0, 1)]
         [DataRow(RubricEvidence.NotAFile, 1, 0)]
         [DataRow("binary", 1, 0)]
