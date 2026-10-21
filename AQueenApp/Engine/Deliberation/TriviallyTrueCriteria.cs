@@ -54,7 +54,7 @@ internal static class TriviallyTrueCriteria
             return (FilterVerdict.NoFilter, null);
         }
         var arguments = FilterArgument.Matches(check.Command);
-        if (arguments.Count != 1 || FilterFlag.Matches(check.Command).Count != 1)
+        if (arguments.Count != 1 || FilterFlag.Count(check.Command) != 1)
         {
             return (FilterVerdict.Undecidable, check.Command);
         }
