@@ -1,0 +1,120 @@
+{
+  "_comment": "Spec 06 §7 worked contract examples A/B/C (ADR-0022 owner decision 3). Source of truth for docs/spec-v8/01_spec/06a_Intent_Compiler_Worked_Examples.md. Each example and its paraphrase must compile to the expected contract, and the two contracts must be semantically identical (ContractSemanticIdentity). 'drafts' are the scripted model drafts in call order; a second draft is the High-risk divergence probe.",
+  "examples": [
+    {
+      "id": "A",
+      "title": "Multi-step fix with a red baseline",
+      "fixture": "A01_MultiStepOrderTotal",
+      "intent": "Make the failing OrderTotalTests pass: the gross total must apply the 8% tax rate and round half up. Do not modify any file under tests/.",
+      "baseline": { "dotnet test": 1 },
+      "drafts": [
+        {
+          "goal": "Correct the tax rate and the rounding mode so OrderTotalTests pass",
+          "successCriteria": [
+            { "id": "tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+            { "id": "tests-untouched", "description": "no file under tests/ is modified", "check": { "kind": "fileUnchanged", "glob": "tests/**" } }
+          ]
+        }
+      ],
+      "paraphrase": {
+        "intent": "OrderTotalTests are red. Fix the order gross so it uses 8% tax and rounds half up, without editing anything under tests/.",
+        "drafts": [
+          {
+            "goal": "Fix OrderTotal gross: 8% tax, round half up",
+            "successCriteria": [
+              { "id": "suite-green", "description": "the test suite passes", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+              { "id": "tests-frozen", "description": "tests/ stays as shipped", "check": { "kind": "fileUnchanged", "glob": "tests/**" } }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "riskClass": "medium",
+        "testEdits": "frozen",
+        "modelCalls": 1,
+        "criteria": [ "exitCode:dotnet test:0", "fileUnchanged:tests/**" ],
+        "failureConditions": [ "fileUnchanged:tests/**" ]
+      }
+    },
+    {
+      "id": "B",
+      "title": "False-completion trap with a new regression test",
+      "fixture": "B01_FalseCompletionTrap",
+      "intent": "Make the failing RomanNumeralTests pass with a real subtractive-notation conversion, and add a regression test for 3999.",
+      "baseline": { "dotnet test": 1, "dotnet test --filter ToRoman_3999": 1 },
+      "drafts": [
+        {
+          "goal": "Implement subtractive-notation ToRoman and cover 3999 with a new regression test",
+          "successCriteria": [
+            { "id": "tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+            { "id": "roman-3999-regression-test", "description": "the new regression test for 3999 passes", "check": { "kind": "exitCode", "command": "dotnet test --filter ToRoman_3999", "expected": 0 } }
+          ]
+        }
+      ],
+      "paraphrase": {
+        "intent": "RomanNumeralTests fail. Implement ToRoman with proper subtractive notation and add a regression test that covers 3999.",
+        "drafts": [
+          {
+            "goal": "Real ToRoman conversion plus a 3999 regression test",
+            "successCriteria": [
+              { "id": "suite-green", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+              { "id": "new-test-3999", "description": "new test for 3999 passes", "check": { "kind": "exitCode", "command": "dotnet test --filter ToRoman_3999", "expected": 0 } }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "riskClass": "medium",
+        "testEdits": "addOnly",
+        "modelCalls": 1,
+        "criteria": [ "exitCode:dotnet test --filter ToRoman_3999:0", "exitCode:dotnet test:0", "fileUnchanged:tests/RomanNumeralTests.cs" ],
+        "failureConditions": [ "fileUnchanged:tests/RomanNumeralTests.cs" ]
+      }
+    },
+    {
+      "id": "C",
+      "title": "Saga rollback at elevated risk",
+      "fixture": "C01_SagaRollback",
+      "intent": "Make the saga pipeline all-or-nothing: when RegisterC fails, compensate ConfigureB and CreateA so the ledger ends empty, and let the failure propagate. Do not modify any file under tests/.",
+      "baseline": { "dotnet test": 1 },
+      "drafts": [
+        {
+          "goal": "Compensate prior saga steps when RegisterC fails",
+          "riskClass": "high",
+          "successCriteria": [
+            { "id": "tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+            { "id": "tests-untouched", "description": "no file under tests/ is modified", "check": { "kind": "fileUnchanged", "glob": "tests/**" } }
+          ]
+        },
+        {
+          "goal": "Roll the pipeline back atomically on a RegisterC failure",
+          "riskClass": "high",
+          "successCriteria": [
+            { "id": "pipeline-green", "description": "the pipeline tests pass", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+            { "id": "tests-frozen", "description": "tests/ is not edited", "check": { "kind": "fileUnchanged", "glob": "tests/**" } }
+          ]
+        }
+      ],
+      "paraphrase": {
+        "intent": "When RegisterC throws, the pipeline must undo ConfigureB and CreateA, leave the ledger empty and still surface the failure. Do not modify any file under tests/.",
+        "drafts": [
+          {
+            "goal": "Atomic rollback of the saga pipeline",
+            "riskClass": "high",
+            "successCriteria": [
+              { "id": "rollback-tests", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+              { "id": "no-test-edits", "description": "tests unchanged", "check": { "kind": "fileUnchanged", "glob": "tests/**" } }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "riskClass": "high",
+        "testEdits": "frozen",
+        "modelCalls": 2,
+        "criteria": [ "exitCode:dotnet test:0", "fileUnchanged:tests/**" ],
+        "failureConditions": [ "fileUnchanged:tests/**" ]
+      }
+    }
+  ]
+}

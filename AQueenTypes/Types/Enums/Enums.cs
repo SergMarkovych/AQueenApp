@@ -74,6 +74,16 @@ public enum CompileRefusalCode
     DraftInvalid,
 }
 
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<AmbiguityTrigger>))]
+public enum AmbiguityTrigger
+{
+    UnverifiableCriterion,
+    DivergenceProbe,
+    UnderspecifiedSurface,
+    BudgetConflict,
+    ScopeCollision,
+}
+
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<ToolClass>))]
 public enum ToolClass
 {

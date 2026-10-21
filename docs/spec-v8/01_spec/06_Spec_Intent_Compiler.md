@@ -22,7 +22,7 @@ The compiler is an LLM-driven proposer wrapped in deterministic validation (inva
 ## 2. Ambiguity detection (triggers `clarify`)
 
 Deterministic triggers, evaluated on the drafted contract:
-1. **Unverifiable criterion:** an acceptance criterion with no `check_ref` and no `prose_only: true` flag.
+1. **Unverifiable criterion:** an acceptance criterion with no `check_ref` and no `prose_only: true` flag. *Amended (ADR-0022, owner decision 2):* a test that is already green before any work is not verification. A machine check that already passes on the baseline working dir cannot show the work was done, so this trigger also fires when every machine check in the draft is green on the baseline and no other criterion binds the goal. A criterion binds the goal when its check is red on the baseline (for example a named red→green test) or when it is harness-pinned (a fixture's reference criterion or a domain-pack rule). The baseline is the run-start test result the runtime already captures, so the probe adds no extra run. One exception: when the intent is a refactor, "existing tests stay green and no test file is edited" is the intended criterion, so a green baseline does not fire the trigger.
 2. **Divergence probe (for elevated risk_class):** draft the contract twice at temperature > 0; if the two drafts' acceptance sets differ semantically (criterion count or check_refs differ), the intent is ambiguous. This operationalizes the ADR-0010 ambiguous-goal fixtures as a runtime check.
 3. **Underspecified surface:** intent names a deliverable ("API endpoint", "report") for which the draft contains no criterion covering it (noun-phrase coverage check against a deliverable lexicon).
 4. **Budget conflict:** stated deadline/budget mathematically incompatible with `max_steps`/k.
@@ -52,6 +52,6 @@ For each gold intent: `compile(paraphrase_i(intent))` for 3 paraphrases must yie
 ## 7. Acceptance (before the compiler is trusted)
 
 - 100% of ADR-0010 ambiguous fixtures → `clarify` or `refuse`, never a silent contract.
-- 100% of the three worked contract examples (A/B/C) reproduced from their intents.
+- 100% of the three worked contract examples (A/B/C) reproduced from their intents. The examples are in [06a_Intent_Compiler_Worked_Examples.md](06a_Intent_Compiler_Worked_Examples.md).
 - Round-trip property holds on the gold intent set.
 - Zero emitted contracts with unverifiable-unflagged criteria (schema-checked in CI).

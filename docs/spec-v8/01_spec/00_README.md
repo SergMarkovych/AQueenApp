@@ -10,6 +10,7 @@ Complete canon: system spec + three module specs + three Tier-1 detailed specs +
 | 04_Module_M3_Talent.md | Talent app: product structure, citation-first rules, M1+M2 consumption, stack, compliance gate. |
 | 05_Open_Items.md | Live register: 49 items with statuses (1,2,4,5,6 marked DONE/protocol-ready). |
 | 06_Spec_Intent_Compiler.md | Tier 1.1: compile interface, 5 ambiguity triggers, refusal criteria, round-trip property, acceptance. |
+| 06a_Intent_Compiler_Worked_Examples.md | Worked contract examples A/B/C for doc 06 §7 (ADR-0022 Phase 2), backed by `AQueenAppTest/Fixtures/Compiler/worked-examples.json`. |
 | 07_Spec_Human_Gate.md | Tier 1.2: routing table, queue schema, approve/reject/amend/defer semantics, timeout=reject, SLAs, CLI-first interface. |
 | 08_Spec_Termination_Progress.md | Tier 1.3: done-predicate, ledger-observable no-progress + tripwire, precedence order, guard placement, saga compensation. |
 | 09_Local_Model_Context_Pack.md | Regenerated ~3k-token context pack matching v7.3 (supersedes the v6-era pack). |

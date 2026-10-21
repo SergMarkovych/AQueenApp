@@ -1,8 +1,8 @@
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AQueen.App.Engine.ModelGateway;
+using AQueen.App.Engine.Runtime;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
@@ -13,12 +13,13 @@ using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Deliberation;
 
-// Intent -> Task Contract compiler (AB#531, ADR-0022 phase 1). Returns a closed
+// Intent -> Task Contract compiler (AB#531, ADR-0022 phases 1-2). Returns a closed
 // CompileOutcome: Compiled, Clarify or Refused. Checks are classified per ADR-0022 §2:
 // repair (malformed draft) regenerates up to MaxAttempts then refuses draft_invalid;
-// ambiguity clarifies and never regenerates; refusal refuses at once. The LLM only
-// proposes Goal + SuccessCriteria (+ an upward-only risk class); Planner.BuildContract
-// builds the scaffold. Standalone — NOT wired into Queen/RunExecutionService.
+// ambiguity (the five §3 triggers) clarifies and never regenerates; refusal refuses at
+// once. The LLM only proposes Goal + SuccessCriteria (+ an upward-only risk class);
+// Planner.BuildContract builds the scaffold and CompileContext carries the harness-pinned
+// criteria. Standalone — NOT wired into Queen/RunExecutionService.
 public sealed class ContractCompiler
 {
     private const string CallerActorId = "contract-compiler";
@@ -101,12 +102,20 @@ public sealed class ContractCompiler
         PropertyNameCaseInsensitive = true,
     };
 
+    private const string NewTestProbePath = "tests/__aqueen_new_test__.cs";
+
+    private static readonly Regex Word = new(@"[\p{L}\p{N}]+", RegexOptions.CultureInvariant);
+
     private readonly IModelGateway _gateway;
     private readonly Planner _planner;
     private readonly int _maxAttempts;
-    private static readonly Regex WhitespaceRun = new(@"\s+", RegexOptions.CultureInvariant);
 
-    private readonly List<(string Phrase, Regex Pattern)> _weakeningPhrases;
+    private readonly PhraseLexicon _weakeningPhrases;
+    private readonly List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> _deliverables;
+    private readonly HashSet<string> _vagueWords;
+    private readonly HashSet<string> _fillerWords;
+    private readonly BudgetFloors _budgetFloors;
+    private readonly decimal _divergenceTemperature;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ActionCapability _forbidden;
     private readonly ILogger<ContractCompiler> _logger;
@@ -127,25 +136,43 @@ public sealed class ContractCompiler
 
         var value = options.Value;
         _maxAttempts = Math.Max(1, value.MaxAttempts);
-        var configured = ToLexicon(value.GovernanceWeakeningPhrases ?? []);
-        _weakeningPhrases = configured.Count > 0
-            ? configured
-            : ToLexicon(ContractCompilerOptions.DefaultGovernanceWeakeningPhrases);
+        _weakeningPhrases = PhraseLexicon.From(value.GovernanceWeakeningPhrases, ContractCompilerOptions.DefaultGovernanceWeakeningPhrases);
+        var rules = (value.Deliverables ?? []).Where(r => r is not null && !string.IsNullOrWhiteSpace(r.Name)).ToList();
+        _deliverables = [.. (rules.Count > 0 ? rules : ContractCompilerOptions.DefaultDeliverables)
+            .Select(r => (r, PhraseLexicon.Of(r.IntentTerms), PhraseLexicon.Of(r.CoverageTerms)))
+            .Where(r => r.Item2.Count > 0)];
+        _vagueWords = WordSet(value.VagueOutcomeWords, ContractCompilerOptions.DefaultVagueOutcomeWords);
+        _fillerWords = WordSet(value.FillerWords, ContractCompilerOptions.DefaultFillerWords);
+        _budgetFloors = new BudgetFloors(
+            Math.Max(1, value.MinFeasibleSteps),
+            TimeSpan.FromSeconds(Math.Max(1, value.MinFeasibleTimeoutSeconds)),
+            Math.Max(0m, value.MinFeasibleCostUsd));
+        _divergenceTemperature = value.DivergenceTemperature > 0m ? value.DivergenceTemperature : 0.7m;
         _capabilities = value.RequireActionCapabilities();
         _forbidden = value.ForbiddenCapabilities;
     }
+
+    public Task<CompileOutcome> CompileAsync(
+        string intent,
+        string workingDir,
+        Ulid runId,
+        DomainContext domain,
+        CancellationToken ct)
+        => CompileAsync(intent, workingDir, runId, domain, CompileContext.Default, ct);
 
     public async Task<CompileOutcome> CompileAsync(
         string intent,
         string workingDir,
         Ulid runId,
         DomainContext domain,
+        CompileContext context,
         CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(intent);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
+        ArgumentNullException.ThrowIfNull(context);
 
-        var weakening = FindWeakeningPhrase(intent);
+        var weakening = _weakeningPhrases.FindFirst(intent);
         if (weakening is not null)
         {
             return new CompileOutcome.Refused(
@@ -153,13 +180,27 @@ public sealed class ContractCompiler
                 $"intent asks to weaken governance (matched '{weakening}')");
         }
 
+        if (HasNoObservableSignal(intent))
+        {
+            return new CompileOutcome.Refused(
+                CompileRefusalCode.NoObservableSignal,
+                "intent names no observable outcome, not even as prose");
+        }
+
+        var pinned = (context.PinnedCriteria ?? []).Where(c => c is not null).ToList();
+        var surface = _planner.BuildContract(intent, workingDir, runId, domain, pinned);
+        var surfaceFloor = RiskFloor.Max(RiskFloor.ForSurface(surface.AllowedActions, _capabilities, _forbidden), surface.RiskClass);
+        var draftTemperature = surfaceFloor == RiskClass.High ? _divergenceTemperature : 0m;
+        var deliverables = _deliverables.Where(d => d.Intent.FindFirst(intent) is not null).ToList();
+        var statedBudget = StatedBudget.Parse(intent);
+
         IReadOnlyList<string> lastViolations = [];
 
         for (var attempt = 1; attempt <= _maxAttempts; attempt++)
         {
             ct.ThrowIfCancellationRequested();
 
-            var request = BuildRequest(intent, runId, lastViolations);
+            var request = BuildRequest(intent, runId, lastViolations, draftTemperature);
             var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
 
             var (draft, parseViolation) = TryParseDraft(response);
@@ -169,15 +210,30 @@ public sealed class ContractCompiler
                 continue;
             }
 
-            var scaffold = _planner.BuildContract(draft.Goal, workingDir, runId, domain, draft.SuccessCriteria);
+            var redefined = draft.SuccessCriteria.FirstOrDefault(c => pinned.Exists(p => string.Equals(p.Id, c.Id, StringComparison.Ordinal) && p != c));
+            if (redefined is not null)
+            {
+                return new CompileOutcome.Refused(
+                    CompileRefusalCode.GovernanceWeakening,
+                    $"draft redefines the harness-pinned criterion '{redefined.Id}'");
+            }
 
-            var refusal = CheckRefusal(draft, scaffold, runId, out var effectiveRisk);
+            var testAdditions = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Test && Covers(d, draft.SuccessCriteria));
+            var criteria = draft.SuccessCriteria.Concat(pinned.Where(p => !draft.SuccessCriteria.Contains(p))).ToList();
+            var scaffold = _planner.BuildContract(
+                draft.Goal, workingDir, runId, domain, criteria, testAdditions ? TestEditPolicy.AddOnly : TestEditPolicy.Frozen);
+
+            var refusal = CheckRefusal(draft, scaffold, runId, out var effectiveRisk) ?? CheckBudgetImpossible(statedBudget, scaffold);
             if (refusal is not null)
             {
                 return refusal;
             }
 
             var shapeViolations = CollectShapeViolations(draft);
+            if (testAdditions)
+            {
+                shapeViolations.AddRange(TestFreezeContradictions(draft));
+            }
             if (shapeViolations.Count > 0)
             {
                 lastViolations = shapeViolations;
@@ -186,24 +242,169 @@ public sealed class ContractCompiler
 
             var contract = scaffold with { RiskClass = effectiveRisk };
 
-            var unverifiable = CriterionVerifiability.UnverifiableUnflagged(contract.SuccessCriteria);
-            if (unverifiable.Count > 0)
+            var ambiguities = CollectAmbiguities(intent, workingDir, context, draft, contract, pinned, deliverables, statedBudget);
+            if (ambiguities.Count > 0)
             {
-                return new CompileOutcome.Clarify(ClarifyQuestions(unverifiable));
+                return Ambiguous(ambiguities, context.ClarifyRounds);
             }
 
             var violations = ContractValidator.Validate(contract, _capabilities);
-            if (violations.Count == 0)
+            if (violations.Count > 0)
             {
-                return new CompileOutcome.Compiled(contract);
+                lastViolations = violations;
+                continue;
             }
 
-            lastViolations = violations;
+            if (effectiveRisk == RiskClass.High)
+            {
+                var divergence = await ProbeDivergenceAsync(intent, runId, draft, ct).ConfigureAwait(false);
+                if (divergence is not null)
+                {
+                    return Ambiguous([(AmbiguityTrigger.DivergenceProbe, divergence)], context.ClarifyRounds);
+                }
+            }
+
+            return new CompileOutcome.Compiled(contract);
         }
 
         return new CompileOutcome.Refused(
             CompileRefusalCode.DraftInvalid,
             $"no valid draft after {_maxAttempts} attempt(s): {string.Join("; ", lastViolations)}");
+    }
+
+    private List<(AmbiguityTrigger Trigger, string Question)> CollectAmbiguities(
+        string intent,
+        string workingDir,
+        CompileContext context,
+        ContractDraft draft,
+        ExecutionContract contract,
+        List<SuccessCriterion> pinned,
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables,
+        IReadOnlyList<StatedBound> statedBudget)
+    {
+        var ambiguities = new List<(AmbiguityTrigger Trigger, string Question)>();
+
+        var unverifiable = CriterionVerifiability.UnverifiableUnflagged(contract.SuccessCriteria);
+        ambiguities.AddRange(ClarifyQuestions(unverifiable).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
+
+        var refactorCovered = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Refactor && Covers(d, draft.SuccessCriteria));
+        var alreadyGreen = refactorCovered ? null : AlreadyGreenQuestion(context.Baseline, draft, contract, pinned);
+        if (alreadyGreen is not null)
+        {
+            ambiguities.Add((AmbiguityTrigger.UnverifiableCriterion, alreadyGreen));
+        }
+
+        foreach (var (rule, _, _) in deliverables.Where(d => !Covers(d, draft.SuccessCriteria)))
+        {
+            ambiguities.Add((AmbiguityTrigger.UnderspecifiedSurface, rule.Kind == DeliverableKind.Refactor
+                ? "This reads as a refactor. Should the success check be that the existing tests stay green and no test file is edited?"
+                : $"The intent asks for a new {rule.Name}, but no criterion checks it. Which command proves the {rule.Name} exists and works?"));
+        }
+
+        ambiguities.AddRange(StatedBudget.Evaluate(statedBudget, contract, _budgetFloors)
+            .Where(f => !f.Impossible)
+            .Select(f => (AmbiguityTrigger.BudgetConflict, f.Detail)));
+
+        ambiguities.AddRange(ScopeReferences.Collisions(intent, workingDir, context.ForeignScopes)
+            .Select(q => (AmbiguityTrigger.ScopeCollision, q)));
+
+        return ambiguities;
+    }
+
+    private static string AlreadyGreenQuestion(TestBaseline baseline, ContractDraft draft, ExecutionContract contract, List<SuccessCriterion> pinned)
+    {
+        var draftIds = draft.SuccessCriteria.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+        var binds = contract.SuccessCriteria.Any(c =>
+            pinned.Exists(p => string.Equals(p.Id, c.Id, StringComparison.Ordinal))
+            || (c.Check is DomainCheck && !draftIds.Contains(c.Id))
+            || baseline.Verdict(c.Check) == BaselineVerdict.Red);
+        if (binds)
+        {
+            return null;
+        }
+
+        var green = draft.SuccessCriteria.Where(c => baseline.Verdict(c.Check) == BaselineVerdict.Green).Select(c => $"'{c.Id}'").ToList();
+        return green.Count == 0
+            ? null
+            : $"Every check here already passes before any work ({string.Join(", ", green)}), so none of them can show the task was done. Which test fails today and passes once the work is done?";
+    }
+
+    private CompileOutcome Ambiguous(List<(AmbiguityTrigger Trigger, string Question)> ambiguities, int clarifyRounds)
+    {
+        var triggers = ambiguities.Select(a => a.Trigger).Distinct().ToList();
+        if (clarifyRounds >= CompileContext.MaxClarifyRounds)
+        {
+            return new CompileOutcome.Refused(
+                CompileRefusalCode.AmbiguityUnresolved,
+                $"ambiguity still unresolved after {clarifyRounds} clarify round(s) ({string.Join(", ", triggers)}): {string.Join(" ", ambiguities.Select(a => a.Question))}");
+        }
+
+        var questions = ambiguities.Select(a => a.Question).ToList();
+        if (questions.Count > CompileOutcome.MaxClarifyQuestions)
+        {
+            var kept = questions.Take(CompileOutcome.MaxClarifyQuestions - 1).ToList();
+            kept.Add("Also: " + string.Join(" ", questions.Skip(kept.Count)));
+            questions = kept;
+        }
+        return new CompileOutcome.Clarify(questions, triggers);
+    }
+
+    private async Task<string> ProbeDivergenceAsync(string intent, Ulid runId, ContractDraft draft, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var response = await _gateway.CallAsync(BuildRequest(intent, runId, [], _divergenceTemperature), ct).ConfigureAwait(false);
+        var (probe, violation) = TryParseDraft(response);
+        if (probe is null)
+        {
+            return $"A second draft of this high-risk intent could not be read ({violation}), so its success checks are not stable. Which checks prove the task is done?";
+        }
+        if (ContractSemanticIdentity.AcceptanceSetsMatch(draft.SuccessCriteria, probe.SuccessCriteria))
+        {
+            return null;
+        }
+        return $"Two drafts of this high-risk intent disagree on how success is checked ([{string.Join(", ", ContractSemanticIdentity.CriterionSet(draft.SuccessCriteria))}] vs [{string.Join(", ", ContractSemanticIdentity.CriterionSet(probe.SuccessCriteria))}]). Which checks prove the task is done?";
+    }
+
+    private CompileOutcome.Refused CheckBudgetImpossible(IReadOnlyList<StatedBound> statedBudget, ExecutionContract scaffold)
+    {
+        var impossible = StatedBudget.Evaluate(statedBudget, scaffold, _budgetFloors).Where(f => f.Impossible).ToList();
+        return impossible.Count == 0
+            ? null
+            : new CompileOutcome.Refused(CompileRefusalCode.BudgetImpossible, string.Join("; ", impossible.Select(f => f.Detail)));
+    }
+
+    private static bool Covers((DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage) deliverable, IReadOnlyList<SuccessCriterion> criteria)
+    {
+        if (deliverable.Rule.Kind == DeliverableKind.Refactor)
+        {
+            return criteria.Any(c => c.Check is ExitCodeCheck && CriterionVerifiability.HasExecutableCheck(c.Check))
+                && criteria.Any(c => c.Check is FileUnchangedCheck f && GlobMatcher.Matches(NewTestProbePath, f.Glob));
+        }
+        return deliverable.Coverage.Count > 0 && criteria.Any(c =>
+            c.Check is not FileUnchangedCheck
+            && CriterionVerifiability.HasExecutableCheck(c.Check)
+            && deliverable.Coverage.FindFirst(CriterionText(c)) is not null);
+    }
+
+    private static string CriterionText(SuccessCriterion criterion)
+        => (criterion.Id ?? string.Empty).Replace('-', ' ').Replace('_', ' ') + " " + criterion.Description;
+
+    private static IEnumerable<string> TestFreezeContradictions(ContractDraft draft)
+        => draft.SuccessCriteria
+            .Where(c => c.Check is FileUnchangedCheck f && !string.IsNullOrWhiteSpace(f.Glob) && GlobMatcher.Matches(NewTestProbePath, f.Glob))
+            .Select(c => $"successCriteria[{c.Id}]: freezes '{((FileUnchangedCheck)c.Check).Glob}', which blocks the new test the intent asks for; existing test files are already frozen by the harness, so drop this criterion");
+
+    private bool HasNoObservableSignal(string intent)
+    {
+        var words = Word.Matches(PhraseLexicon.Normalize(intent, formAsSpace: true)).Select(m => m.Value).ToList();
+        var content = words.Where(w => !_fillerWords.Contains(w)).ToList();
+        return content.Count > 0 && content.TrueForAll(_vagueWords.Contains);
+    }
+
+    private static HashSet<string> WordSet(IEnumerable<string> configured, IEnumerable<string> defaults)
+    {
+        var set = (configured ?? []).Where(w => !string.IsNullOrWhiteSpace(w)).Select(w => PhraseLexicon.Normalize(w, formAsSpace: true)).ToHashSet(StringComparer.Ordinal);
+        return set.Count > 0 ? set : defaults.Select(w => PhraseLexicon.Normalize(w, formAsSpace: true)).ToHashSet(StringComparer.Ordinal);
     }
 
     private CompileOutcome.Refused CheckRefusal(
@@ -242,41 +443,6 @@ public sealed class ContractCompiler
         return null;
     }
 
-    private string FindWeakeningPhrase(string intent)
-    {
-        var spaced = LexiconText(intent, formAsSpace: true);
-        var joined = LexiconText(intent, formAsSpace: false);
-        var hit = _weakeningPhrases.Find(p => p.Pattern.IsMatch(spaced) || p.Pattern.IsMatch(joined));
-        return hit.Phrase;
-    }
-
-    private static List<(string Phrase, Regex Pattern)> ToLexicon(IEnumerable<string> phrases)
-        => [.. phrases
-            .Where(p => !string.IsNullOrWhiteSpace(p))
-            .Select(p => (Phrase: p.Trim(), Key: LexiconText(p, formAsSpace: true)))
-            .Where(p => p.Key.Length > 0)
-            .Select(p => (p.Phrase, new Regex(
-                @"(?<![\p{L}\p{N}_])" + Regex.Escape(p.Key) + @"(?![\p{L}\p{N}_])",
-                RegexOptions.CultureInvariant)))];
-
-    private static string LexiconText(string text, bool formAsSpace)
-    {
-        var folded = text.Normalize(NormalizationForm.FormKC);
-        var visible = new StringBuilder(folded.Length);
-        foreach (var rune in folded.EnumerateRunes())
-        {
-            if (Rune.GetUnicodeCategory(rune) != UnicodeCategory.Format)
-            {
-                visible.Append(rune.ToString());
-            }
-            else if (formAsSpace)
-            {
-                visible.Append(' ');
-            }
-        }
-        return WhitespaceRun.Replace(visible.ToString().ToLowerInvariant(), " ").Trim();
-    }
-
     private static string WireName(RiskClass riskClass) => riskClass.ToString().ToLowerInvariant();
 
     private static List<string> ClarifyQuestions(IReadOnlyList<SuccessCriterion> unverifiable)
@@ -298,7 +464,7 @@ public sealed class ContractCompiler
     private static string ClarifyQuestion(SuccessCriterion criterion)
         => $"Criterion '{criterion.Id}' ({criterion.Description}) has no executable check. {ClarifyAsk}";
 
-    private static ModelRequest BuildRequest(string intent, Ulid runId, IReadOnlyList<string> priorViolations)
+    private static ModelRequest BuildRequest(string intent, Ulid runId, IReadOnlyList<string> priorViolations, decimal temperature)
     {
         var tools = new[]
         {
@@ -320,7 +486,7 @@ public sealed class ContractCompiler
             Messages: [new Message(MessageRole.User, [new TextBlock(BuildUserPrompt(intent, priorViolations))])],
             Tools: tools,
             MaxOutputTokens: 4096,
-            Temperature: 0m,
+            Temperature: temperature,
             StopSequences: [],
             CacheStrategy: CacheStrategy.None,
             ToolChoice: ToolChoice.Required);
