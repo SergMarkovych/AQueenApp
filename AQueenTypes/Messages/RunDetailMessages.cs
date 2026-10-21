@@ -50,6 +50,11 @@ namespace AQueen.Messages
 
         public NextAction NextAction { get; set; }
 
+        // AB#836: the false-completion guard's evidence rule — false when the run left no
+        // material evidence (no file changed), which alone keeps a run from 'accepted'
+        // even with both gates passing.
+        public bool EvidencePresent { get; set; }
+
         public RunGateL1Message GateL1 { get; set; }
 
         // Null when the L2 (semantic) gate never ran for the decision.

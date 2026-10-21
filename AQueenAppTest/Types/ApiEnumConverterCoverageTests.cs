@@ -25,8 +25,8 @@ namespace AQueen.Tests.Types
             // Arrange
             var enums = ReachableEnums(ApiRootTypes());
             Assert.IsTrue(
-                enums.Contains(typeof(RunMode)) && enums.Contains(typeof(ActionKind)),
-                "The walk must reach RunMode (RunRequestDto) and ActionKind (ledger) or it proves nothing.");
+                enums.Contains(typeof(RunMode)) && enums.Contains(typeof(ActionKind)) && enums.Contains(typeof(RunSource)),
+                "The walk must reach RunMode (RunRequestDto), ActionKind (ledger) and RunSource (RunMessage) or it proves nothing.");
 
             // Act
             var missing = enums

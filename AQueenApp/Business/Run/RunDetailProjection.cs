@@ -44,6 +44,7 @@ namespace AQueen.App.Business.Run
         {
             Verdict = decision.Verdict,
             NextAction = decision.NextAction,
+            EvidencePresent = decision.FalseCompletionGuard.EvidencePresent,
             GateL1 = new RunGateL1Message
             {
                 Status = decision.GateL1.Status,

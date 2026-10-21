@@ -205,6 +205,38 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task GetAcceptanceAsync_ProjectsTheEvidenceRule(bool evidencePresent)
+        {
+            // Arrange — AB#836: both gates pass, so only the evidence rule tells "no files
+            // changed" apart from a judged rejection.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            var now = DateTimeOffset.UtcNow;
+            var decision = new AcceptanceDecision(
+                DecisionId: "dec-task-a1",
+                TaskId: "task",
+                ContractRef: "sha256:c",
+                EvidenceRef: "sha256:e",
+                Verdict: evidencePresent ? AcceptanceVerdict.Accepted : AcceptanceVerdict.Rejected,
+                Attempt: 1,
+                MaxAttempts: 4,
+                GateL1: new GateL1Result(GateStatus.Pass, CriteriaTotal: 2, CriteriaPassed: 2, now),
+                FalseCompletionGuard: new FalseCompletionGuard(EvidencePresent: evidencePresent),
+                DecidedBy: new DecidedBy("acc-policy-1.0"),
+                NextAction: evidencePresent ? NextAction.EmitCompleted : NextAction.ReturnToProducer,
+                CreatedAt: now);
+            await _runStore.WriteAcceptanceAsync(decision, Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(evidencePresent, result.Value.EvidencePresent);
+        }
+
+        [TestMethod]
         public async Task GetAcceptanceAsync_UnknownRun_FailsNotFound()
         {
             // Act

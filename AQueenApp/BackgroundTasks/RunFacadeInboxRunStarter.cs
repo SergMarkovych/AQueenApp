@@ -2,6 +2,7 @@ using AQueen.App.Business.Run;
 using AQueen.Dto;
 using AQueen.Messages;
 using AQueen.Types.Configurations;
+using AQueen.Types.Enums;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -36,7 +37,7 @@ namespace AQueen.App.BackgroundTasks
                 Goal = goal,
                 WorkingDir = resolvedWorkingDir,
                 ChannelId = channelId,
-            }).ConfigureAwait(false);
+            }, RunSource.Telegram).ConfigureAwait(false);
 
             if (!result.IsSuccess)
             {
