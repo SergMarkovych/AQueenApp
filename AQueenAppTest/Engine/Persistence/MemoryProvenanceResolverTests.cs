@@ -353,7 +353,7 @@ public class MemoryProvenanceResolverTests
     }
 
     [TestMethod]
-    public async Task ResolveAsync_UnreadableSourceOutcome_SourceUnreadable()
+    public async Task ResolveAsync_UnparseableSourceOutcome_ContentMismatchGovernanceCause()
     {
         var store = Store();
         var sourceRunId = Ulid.New();
@@ -363,13 +363,14 @@ public class MemoryProvenanceResolverTests
         var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
 
         Assert.IsFalse(results[0].Resolved);
-        Assert.AreEqual(ProvenanceStatus.SourceUnreadable, results[0].Status);
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(nameof(JsonException), results[0].Reason);
         Assert.AreEqual(CriticVerdict.Concerns, Critic.ApplyMemoryFloor(CriticVerdict.Pass, results, null));
+        Assert.AreEqual(Critic.FloorCauseClass.Governance, FloorClassOf(results));
     }
 
     [TestMethod]
-    public async Task ResolveAsync_NullSourceOutcome_SourceUnreadable()
+    public async Task ResolveAsync_NullSourceOutcome_ContentMismatch()
     {
         var store = Store();
         var sourceRunId = Ulid.New();
@@ -378,9 +379,30 @@ public class MemoryProvenanceResolverTests
 
         var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
 
-        Assert.AreEqual(ProvenanceStatus.SourceUnreadable, results[0].Status);
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(nameof(InvalidDataException), results[0].Reason);
     }
+
+    [TestMethod]
+    public async Task ResolveAsync_NullSourceContractDocument_ContentMismatchGovernanceCause()
+    {
+        // Arrange
+        var store = Store();
+        var sourceRunId = Ulid.New();
+        await WriteSourceRunAsync(store, MinimalOutcome(sourceRunId));
+        await File.WriteAllTextAsync(Path.Combine(store.RunDirectory(sourceRunId), "contract.json"), "null");
+
+        // Act
+        var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
+        Assert.AreEqual(nameof(InvalidDataException), results[0].Reason);
+        Assert.AreEqual(Critic.FloorCauseClass.Governance, FloorClassOf(results));
+    }
+
+    private static Critic.FloorCauseClass FloorClassOf(IReadOnlyList<ProvenanceCheckResult> results)
+        => Critic.ApplyMemoryFloor(Critic.ComputeTypedFloor(OutcomeResult.Success, []), results, null).Causes.Single().Class;
 
     [TestMethod]
     public async Task ResolveAsync_OutcomeWithoutContract_SourceUnreadable()
@@ -396,10 +418,10 @@ public class MemoryProvenanceResolverTests
     }
 
     [TestMethod]
-    public async Task ResolveAsync_OutcomeRecordsDifferentRunId_SourceUnreadable()
+    public async Task ResolveAsync_OutcomeRecordsDifferentRunId_ContentMismatch()
     {
-        // A run tree whose outcome.json names another run is ambiguous, so it cannot
-        // vouch for the claim even when the content matches.
+        // AB#776: a run tree whose outcome.json names another run is a copied or forged
+        // outcome, so it is tampering, not an outage.
         var store = Store();
         var sourceRunId = Ulid.New();
         await store.WriteContractAsync(Contract(sourceRunId), CancellationToken.None);
@@ -411,8 +433,52 @@ public class MemoryProvenanceResolverTests
 
         var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
 
-        Assert.AreEqual(ProvenanceStatus.SourceUnreadable, results[0].Status);
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(MemoryProvenanceResolver.RunIdMismatchReason, results[0].Reason);
+    }
+
+    [TestMethod]
+    public async Task ResolveAsync_OutcomeRecordsDifferentRunId_IsGovernanceFloorCause()
+    {
+        // Arrange
+        var store = Store();
+        var sourceRunId = Ulid.New();
+        await store.WriteContractAsync(Contract(sourceRunId), CancellationToken.None);
+        Directory.CreateDirectory(store.RunDirectory(sourceRunId));
+        await File.WriteAllTextAsync(
+            Path.Combine(store.RunDirectory(sourceRunId), "outcome.json"),
+            JsonSerializer.Serialize(MinimalOutcome(Ulid.New()), AQueenJson.Indented));
+
+        // Act
+        var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
+        var floor = Critic.ApplyMemoryFloor(
+            Critic.ComputeTypedFloor(OutcomeResult.Success, []), results, null);
+
+        // Assert
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
+        var cause = floor.Causes.Single();
+        Assert.AreEqual(Critic.FloorCauseKind.ProvenanceContentMismatch, cause.Kind);
+        Assert.AreEqual(Critic.FloorCauseClass.Governance, cause.Class);
+    }
+
+    [TestMethod]
+    public async Task ResolveAsync_SourceContractBlankGoal_ContentMismatchGovernanceCause()
+    {
+        // Arrange: the writer always records a goal, so a blank one in a parseable
+        // contract.json is corruption or tampering, not an outage.
+        var store = Store();
+        var sourceRunId = Ulid.New();
+        await WriteSourceRunAsync(store, MinimalOutcome(sourceRunId), goal: "  ");
+
+        // Act
+        var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
+        var floor = Critic.ApplyMemoryFloor(
+            Critic.ComputeTypedFloor(OutcomeResult.Success, []), results, null);
+
+        // Assert
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
+        Assert.AreEqual(MemoryProvenanceResolver.NoGoalReason, results[0].Reason);
+        Assert.AreEqual(Critic.FloorCauseClass.Governance, floor.Causes.Single().Class);
     }
 
     // A probe that throws only for a designated run id; every other id reads as a real

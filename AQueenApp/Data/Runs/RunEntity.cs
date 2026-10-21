@@ -45,5 +45,9 @@ namespace AQueen.App.Data.Runs
         // AB#821: the project the run was started for. Null for runs started without
         // one and for rows created before the column existed.
         public string ProjectId { get; set; }
+
+        // AB#836: where the run was started from, persisted as the enum string. Null
+        // for rows created before the column existed.
+        public RunSource? Source { get; set; }
     }
 }

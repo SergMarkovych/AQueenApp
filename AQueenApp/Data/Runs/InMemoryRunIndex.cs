@@ -22,7 +22,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null)
         {
             var record = new RunRecord
             {
@@ -35,6 +35,7 @@ namespace AQueen.App.Data.Runs
                 Domain = domain,
                 Mode = mode,
                 ProjectId = projectId,
+                Source = source,
             };
             _runs[record.RunId] = record;
             return record;

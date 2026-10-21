@@ -52,6 +52,15 @@ public static partial class ServicesExtensions
                 $"{RunWorkspaceOptions.SectionName}:{nameof(RunWorkspaceOptions.AllowedWorkingRoots)}: every entry must be an absolute path to an existing directory.")
             .ValidateOnStart();
 
+        // AB#838: how old a run still Pending at boot may be and still be re-enqueued. A
+        // misspelled key would silently fall back to the default, so it crashes startup.
+        services.AddOptions<RunResumptionOptions>()
+            .Bind(configuration.GetSection(RunResumptionOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
+            .Validate(
+                options => RunResumptionOptions.Validate(options) is null,
+                $"{RunResumptionOptions.SectionName}:{nameof(RunResumptionOptions.PendingRequeueWindow)} must be between 0 and {RunResumptionOptions.MaxPendingRequeueWindow.TotalDays} days.")
+            .ValidateOnStart();
+
         // AB#818: what an aqueen-fixture.json may copy and run. Same fail-loud shape
         // rules as RunWorkspace; empty HoldoutRoots refuses fixture reference tests.
         ValidateReferenceTestsShape(configuration);
