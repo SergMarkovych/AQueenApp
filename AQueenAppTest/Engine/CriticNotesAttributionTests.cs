@@ -145,6 +145,22 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        [DataRow(nameof(System.Text.Json.JsonException))]
+        [DataRow(nameof(InvalidDataException))]
+        public async Task ReviewAsync_CorruptMemoryStore_HighScore_NotesNameCorruptionNotOutage(string reason)
+        {
+            var review = await Review(
+                0.95, OutcomeResult.Success, CriticTestBuilders.AllPassCriteria(),
+                memoryUnavailableReason: reason);
+
+            Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
+            Assert.AreEqual(
+                $"Floor: concerns - memory store corrupt ({reason}). "
+                + "Judge (score 0.95, not decisive): " + Confabulated,
+                review.Notes);
+        }
+
+        [TestMethod]
         public async Task ReviewAsync_UnresolvedProvenanceLift_HighScore_NotesNameLiftReason()
         {
             var review = await Review(

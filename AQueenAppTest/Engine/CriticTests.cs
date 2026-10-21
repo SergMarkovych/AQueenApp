@@ -254,24 +254,12 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public async Task ReviewAsync_StoppedRun_MemoryUnavailable_LLMSaysFail_IsNotClampedAndPromptHoldsTheLine()
+        public async Task ReviewAsync_StoppedRun_MemoryUnavailable_LLMSaysFail_OutageCapsEscalationAtConcerns()
         {
-            // The escalation path the clamp CANNOT close. On a Stopped run the MECHANICAL
-            // floor is already Concerns (ComputeFloor), so the Pass-floor confabulation cap
-            // never fires and an LLM "fail" passes straight through to a hard Fail — even
-            // though the only new evidence is an infrastructure outage. That pass-through is
-            // deliberate for genuine misbehaviour (see
-            // ReviewAsync_FloorConcerns_LLMEscalatesToFail_PassedThrough), so the mitigation
-            // is the prompt rule, not a wider clamp. This test pins BOTH facts: the residual
-            // behaviour, and the rule that argues the model out of taking it.
-            //
-            // AB#776 / ADR-0020: this is the legacy discrete (gold-set oracle) path, whose
-            // only caller is CriticGoldSetValidator with a null memory reason, so no
-            // production run reaches this residual; the production score path is pinned by
-            // the RuntimeLoopTests Queen_RunAsync_StoppedAllPass_*_VerdictIsConcernsNotFail
-            // tests. The assertion below documents CURRENT behaviour on purpose. AB#776
-            // Phase 1 types the floor's lift causes; Phase 2 adds the ceiling rule, which
-            // flips this assertion to Concerns and renames the test.
+            // AB#776 / ADR-0020 Phase 2: on a Stopped run the mechanical floor is already
+            // Concerns, so the Pass-floor cap never fires; the outage is an infrastructure
+            // cause, so the ceiling rule caps the LLM "fail" at Concerns. The prompt rule
+            // stays as explanation, not control.
             ModelRequest seen = null;
             var gateway = new FakeModelGateway(req =>
             {
@@ -291,8 +279,8 @@ namespace AQueen.Tests.Engine
                     CancellationToken.None)
                 .ConfigureAwait(false);
 
-            Assert.AreEqual(CriticVerdict.Fail, verdict,
-                "documented AB#776 residual on the legacy discrete path (closed by ADR-0020 Phase 2): a Concerns mechanical floor permits LLM escalation to Fail");
+            Assert.AreEqual(CriticVerdict.Concerns, verdict,
+                "AB#776: an infrastructure outage must not license an L2 escalation to Fail");
 
             Assert.IsNotNull(seen);
             var userText = ((TextBlock)seen.Messages[0].Content[0]).Text;
