@@ -175,6 +175,8 @@ namespace AQueen.Tests.Engine
                 new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore)),
                 new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance),
                 FixedRiskHint.None,
+                LightLanes.Off,
+                LightLanes.Queue(runStore),
                 Options.Create(new ContractCompilerOptions()),
                 NullLogger<Queen>.Instance);
             var runId = Ulid.New();

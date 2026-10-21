@@ -31,7 +31,7 @@ namespace AQueen.Tests.Engine
     // Planner -> IdeAnt loop -> Critic -> Outcome, and that the loop actually
     // turns the fixture's failing test green.
     [TestClass]
-    public class RuntimeLoopTests
+    public partial class RuntimeLoopTests
     {
         private string _fixtureDir;
         private string _calculatorPath;
@@ -82,7 +82,7 @@ namespace AQueen.Tests.Engine
                 new MemoryStore(Path.Combine(_runsRoot, "memory")),
                 Options.Create(new RecallOptions()));
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
-            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance), FixedRiskHint.None, Options.Create(new ContractCompilerOptions()), NullLogger<Queen>.Instance);
+            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance), FixedRiskHint.None, LightLanes.Off, LightLanes.Queue(runStore), Options.Create(new ContractCompilerOptions()), NullLogger<Queen>.Instance);
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
             var runId = Ulid.New();
@@ -576,7 +576,7 @@ namespace AQueen.Tests.Engine
                 await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "acceptance.json")).ConfigureAwait(false),
                 AQueen.Types.Serialization.AQueenJson.Options);
             Assert.AreEqual(OutcomeResult.Success, outcome.Result);
-            Assert.AreEqual(GovernanceLane.Full, outcome.Lane, "Phase 1 never executes Light");
+            Assert.AreEqual(GovernanceLane.Full, outcome.Lane, "the Light-lane switch is off");
             Assert.IsTrue(criticCalls > 0, "the L2 judge runs on every lane");
             Assert.IsNotNull(decision.GateL2, "the acceptance decision still carries the L2 gate");
             Assert.AreEqual(hint == RiskClass.Low ? GovernanceLane.Light : GovernanceLane.Full, outcome.ResolvedLane);
@@ -1253,7 +1253,7 @@ namespace AQueen.Tests.Engine
         // Instance, not static: it now needs _runsRoot for the content store. All five
         // callers are instance test methods, so this is a smaller change than threading
         // the path through every call site.
-        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null, IDiffSnapshotter diffSnapshotter = null, IRunPhaseRecorder phaseRecorder = null, IOptions<ContractCompilerOptions> compilerOptions = null, IRunRiskHintSource riskHints = null)
+        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null, IDiffSnapshotter diffSnapshotter = null, IRunPhaseRecorder phaseRecorder = null, IOptions<ContractCompilerOptions> compilerOptions = null, IRunRiskHintSource riskHints = null, bool lightLaneEnabled = false, ILightLaneAuditQueue audits = null)
         {
             ant ??= new IdeAnt(
                 gateway,
@@ -1268,7 +1268,7 @@ namespace AQueen.Tests.Engine
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
             phaseRecorder ??= new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
             compilerOptions ??= Options.Create(new ContractCompilerOptions());
-            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), diffSnapshotter ?? new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(ReferenceTestsPolicy.Disabled, compilerOptions, NullLogger<ReferenceTestsRunner>.Instance), new DomainVerificationRunner([], []), recall, provenanceResolver, phaseRecorder, riskHints ?? FixedRiskHint.None, compilerOptions, NullLogger<Queen>.Instance);
+            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), diffSnapshotter ?? new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(ReferenceTestsPolicy.Disabled, compilerOptions, NullLogger<ReferenceTestsRunner>.Instance), new DomainVerificationRunner([], []), recall, provenanceResolver, phaseRecorder, riskHints ?? FixedRiskHint.None, LightLanes.Switch(lightLaneEnabled), audits ?? LightLanes.Queue(runStore), compilerOptions, NullLogger<Queen>.Instance);
         }
 
         // Fault injection, not a behavior mock: a corrupt log or an IO error is the

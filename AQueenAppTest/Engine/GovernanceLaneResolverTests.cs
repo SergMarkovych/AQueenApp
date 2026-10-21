@@ -245,6 +245,103 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(first.FloorRules.ToArray(), second.FloorRules.ToArray());
         }
 
+        // ADR-0023 Phase 2: the executed lane. Light needs the switch on AND a Low effective class.
+        [TestMethod]
+        public void Executed_SwitchOn_LowHint_ClearFloor_IsLight()
+        {
+            // Arrange
+            var decision = GovernanceLaneResolver.Resolve(PlannerContract(), new LaneInputs(OwnerHint: RiskClass.Low));
+
+            // Act
+            var executed = GovernanceLaneResolver.Executed(decision, lightLaneEnabled: true);
+
+            // Assert
+            Assert.AreEqual(GovernanceLane.Light, executed);
+        }
+
+        [TestMethod]
+        [DataRow("none")]
+        [DataRow("medium")]
+        [DataRow("high")]
+        public void Executed_SwitchOn_NotLowRisk_IsFull(string hintName)
+        {
+            // Arrange
+            RiskClass? hint = hintName == "none" ? null : Enum.Parse<RiskClass>(hintName, ignoreCase: true);
+            var decision = GovernanceLaneResolver.Resolve(PlannerContract(), new LaneInputs(OwnerHint: hint));
+
+            // Act
+            var executed = GovernanceLaneResolver.Executed(decision, lightLaneEnabled: true);
+
+            // Assert
+            Assert.AreNotEqual(RiskClass.Low, decision.EffectiveRiskClass, "precondition");
+            Assert.AreEqual(GovernanceLane.Full, executed, hintName);
+        }
+
+        [TestMethod]
+        [DataRow("none")]
+        [DataRow("low")]
+        [DataRow("medium")]
+        [DataRow("high")]
+        public void Executed_SwitchOff_IsFullForEveryHint(string hintName)
+        {
+            // Arrange
+            RiskClass? hint = hintName == "none" ? null : Enum.Parse<RiskClass>(hintName, ignoreCase: true);
+            var decision = GovernanceLaneResolver.Resolve(PlannerContract(), new LaneInputs(OwnerHint: hint));
+
+            // Act
+            var executed = GovernanceLaneResolver.Executed(decision, lightLaneEnabled: false);
+
+            // Assert
+            Assert.AreEqual(GovernanceLane.Full, executed, hintName);
+        }
+
+        // ADR-0023 D5 layer 1 / S5: a mis-labelled task (owner hint Low) carrying any F1-F6
+        // marker never executes Light, even with the switch on.
+        [TestMethod]
+        [DataRow("action-surface")]
+        [DataRow("write-absolute")]
+        [DataRow("write-rooted")]
+        [DataRow("write-parent")]
+        [DataRow("write-unbounded")]
+        [DataRow("write-command-bound")]
+        [DataRow("write-labelled-read")]
+        [DataRow("run-tests-unbounded")]
+        [DataRow("run-tests-path-bound")]
+        [DataRow("idempotency")]
+        [DataRow("human-gate")]
+        [DataRow("consequence-irreversible")]
+        [DataRow("consequence-undeclared")]
+        [DataRow("prose-only-criterion")]
+        [DataRow("no-criteria")]
+        public void Executed_SwitchOn_MislabelledFloorMarker_IsFull(string marker)
+        {
+            // Arrange
+            var contract = WithMarker(PlannerContract(), marker) with { RiskClass = RiskClass.Low };
+            var decision = GovernanceLaneResolver.Resolve(contract, new LaneInputs(OwnerHint: RiskClass.Low));
+
+            // Act
+            var executed = GovernanceLaneResolver.Executed(decision, lightLaneEnabled: true);
+
+            // Assert
+            Assert.AreEqual(GovernanceLane.Full, executed, marker);
+        }
+
+        [TestMethod]
+        [DataRow(RiskClass.Medium, RiskClass.Low)]
+        [DataRow(RiskClass.High, RiskClass.Low)]
+        [DataRow(RiskClass.Low, RiskClass.High)]
+        public void Executed_SwitchOn_LightDecisionThatDisagreesWithItsRisk_IsFull(RiskClass effective, RiskClass floor)
+        {
+            // Arrange
+            var decision = new LaneDecision(GovernanceLane.Light, effective, floor, []);
+
+            // Act
+            var executed = GovernanceLaneResolver.Executed(decision, lightLaneEnabled: true);
+
+            // Assert
+            Assert.AreEqual(GovernanceLane.Full, executed);
+        }
+
         private void AssertRaisesOnly(LaneInputs inputs, RiskClass expected)
         {
             // Act

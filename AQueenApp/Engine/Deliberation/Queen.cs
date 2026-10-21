@@ -42,12 +42,14 @@ public sealed class Queen
     private readonly IMemoryProvenanceResolver _provenanceResolver;
     private readonly IRunPhaseRecorder _phaseRecorder;
     private readonly IRunRiskHintSource _riskHints;
+    private readonly bool _lightLaneEnabled;
+    private readonly ILightLaneAuditQueue _audits;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<ContractCompilerOptions> compilerOptions, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -63,6 +65,8 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(provenanceResolver);
         ArgumentNullException.ThrowIfNull(phaseRecorder);
         ArgumentNullException.ThrowIfNull(riskHints);
+        ArgumentNullException.ThrowIfNull(laneOptions);
+        ArgumentNullException.ThrowIfNull(audits);
         ArgumentNullException.ThrowIfNull(compilerOptions);
         ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
@@ -79,6 +83,8 @@ public sealed class Queen
         _provenanceResolver = provenanceResolver;
         _phaseRecorder = phaseRecorder;
         _riskHints = riskHints;
+        _lightLaneEnabled = laneOptions.Value.LightLaneEnabled;
+        _audits = audits;
         _capabilities = compilerOptions.Value.RequireActionCapabilities();
         _logger = logger;
     }
@@ -105,11 +111,14 @@ public sealed class Queen
             throw new ContractValidationException(violations);
         }
 
-        // ADR-0023 Phase 1: the lane is resolved and recorded in shadow; every run executes Full.
+        // ADR-0023: the lane is resolved once, here. Phase 2: the run executes Light only when
+        // the Light-lane switch is on and the resolved lane is Light at effective Low; with
+        // the switch off (the default) every run executes Full, exactly as in Phase 1.
         var lane = GovernanceLaneResolver.Resolve(contract, new LaneInputs(OwnerHint: OwnerHintFor(runId)));
+        var executedLane = GovernanceLaneResolver.Executed(lane, _lightLaneEnabled);
         _logger.LogInformation(
-            "Run {RunId} resolves to the {ResolvedLane} lane (effective risk {EffectiveRiskClass}); executing Full.",
-            runId, lane.Lane, lane.EffectiveRiskClass);
+            "Run {RunId} resolves to the {ResolvedLane} lane (effective risk {EffectiveRiskClass}); executing {ExecutedLane}.",
+            runId, lane.Lane, lane.EffectiveRiskClass, executedLane);
 
         // AB#812: each stage records itself as it starts (best-effort, never fails the
         // run); only stages that actually run are entered. Planning is entered AFTER the
@@ -168,7 +177,7 @@ public sealed class Queen
 
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.
         _phaseRecorder.Enter(runId, RunPhase.Acting);
-        var antResult = await _ant.RunAsync(contract, recall, ct).ConfigureAwait(false);
+        var antResult = await _ant.RunAsync(contract, recall, executedLane, ct).ConfigureAwait(false);
 
         // AB#800: snapshot the visible tests and changed files for the Critic NOW — the
         // reference runner below mirrors holdout tests into the same tests/ dir.
@@ -263,18 +272,23 @@ public sealed class Queen
             .ReviewAsync(
                 contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot,
                 new AcceptanceInputs(evidence, evidencePresent, AcceptanceAttempt, AcceptanceMaxAttempts),
-                provenance, memoryUnavailableReason, rubricEvidence, ct)
+                provenance, memoryUnavailableReason, rubricEvidence, executedLane, antResult.Escalated, ct)
             .ConfigureAwait(false);
         var verdict = review.Verdict;
+
+        // ADR-0023 D4: whether this review actually skipped the judge. A Light run whose floor
+        // was lifted, or that escalated, was reviewed on Full and is treated as Full below.
+        var reviewedLight = AcceptanceDecisionFactory.IsSkippedByLane(review.Decision.GateL2);
         var notes = review.Notes;
 
         // Phase 2 of ADR-0009: observational semantic grade. Runs only when
         // there's a diff to grade and the mechanical floor is Success — we
         // don't burn an LLM call grading a no-op or a confirmed-failed run.
         // Returns null when skipped; Outcome.SemanticGrade stays null in JSON.
+        // ADR-0023 D4: a Light review that skipped the judge skips this LLM layer too.
         SemanticGrade? semanticGrade = null;
         string? semanticGradeNotes = null;
-        if (diffSnapshot.Entries.Count > 0 && finalResult == OutcomeResult.Success)
+        if (!reviewedLight && diffSnapshot.Entries.Count > 0 && finalResult == OutcomeResult.Success)
         {
             _phaseRecorder.Enter(runId, RunPhase.Grading);
             var graded = await _semanticGrader.GradeAsync(contract, diffSnapshot, ct).ConfigureAwait(false);
@@ -305,7 +319,7 @@ public sealed class Queen
             PromotedFrom: ResolvePromotedFrom(antResult, finalResult),
             ClaimedDoneBeforeStop: ResolveClaimedDoneBeforeStop(antResult, finalResult),
             MemoryUnavailableReason: memoryUnavailableReason,
-            Lane: GovernanceLane.Full,
+            Lane: executedLane,
             ResolvedLane: lane.Lane,
             EffectiveRiskClass: lane.EffectiveRiskClass,
             RiskFloorRules: lane.FloorRules,
@@ -318,7 +332,7 @@ public sealed class Queen
         // populates LedgerEventRef, so the decision is tamper-evident alongside the
         // entries it judged (RunStore.cs SignAsync; covered by
         // LedgerChainTests.AcceptanceDecision_LedgerEventRef_IsPopulated_AndChainsToLedgerHead).
-        await _runStore.WriteAcceptanceAsync(review.Decision, runId, ct).ConfigureAwait(false);
+        var sealedDecision = await _runStore.WriteAcceptanceAsync(review.Decision, runId, ct).ConfigureAwait(false);
 
         if (finalFailureHandling is { } failure)
         {
@@ -326,7 +340,37 @@ public sealed class Queen
             await _healer.HandleAsync(failure, contract, ct).ConfigureAwait(false);
         }
 
+        // ADR-0023 D5: an accepted Light review that skipped the judge may be sampled for the
+        // post-hoc L2 audit. An acceptance-audit.json already in place was written by run code
+        // (the audit has not run yet): that is tampering, so the audit is forced. Submitting
+        // only samples and enqueues; the judge runs after the run, off this path.
+        if (executedLane == GovernanceLane.Light)
+        {
+            var planted = _runStore.HasAcceptanceAudit(runId);
+            if (reviewedLight || planted)
+            {
+                await SubmitAuditAsync(new LightLaneAuditRequest(
+                    runId, contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot,
+                    new AcceptanceInputs(evidence, evidencePresent, AcceptanceAttempt, AcceptanceMaxAttempts),
+                    provenance, memoryUnavailableReason, rubricEvidence, sealedDecision), planted, ct).ConfigureAwait(false);
+            }
+        }
+
         return outcome;
+    }
+
+    // The run's outcome and decision are already sealed, so a failure to queue its audit is
+    // logged loudly rather than failing a completed run.
+    private async Task SubmitAuditAsync(LightLaneAuditRequest request, bool force, CancellationToken ct)
+    {
+        try
+        {
+            await _audits.TrySubmitAsync(request, force, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex, "Queuing the Light-lane audit for run {RunId} failed (forced: {Forced}).", request.RunId, force);
+        }
     }
 
     // A failed lookup is recorded as no hint, which can only keep the run on Full.

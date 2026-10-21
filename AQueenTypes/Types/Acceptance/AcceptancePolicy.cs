@@ -13,7 +13,10 @@ public sealed record AcceptancePolicy
 
     public double L2Threshold { get; set; } = 0.8;
 
-    public double SampleRate { get; set; }
+    // ADR-0023 D5 (owner decision 4): the fraction of accepted Light-lane runs that get the
+    // full L2 judge post-hoc, off the run's critical path. Read only for Light-lane runs, so
+    // with the Light lane switched off it has no effect. Clamped to [0, 1] where read.
+    public double SampleRate { get; set; } = 0.2;
 
     public bool EnsembleForHighStakes { get; set; } = true;
 

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AQueen.Types;
@@ -444,7 +445,7 @@ public sealed class RunStore
     // ledgerEventRef = HMAC(key, ledgerHeadHmac || canonicalJson(decision without
     // ledgerEventRef)), anchoring the acceptance to the ledger's tamper-evident head.
     // Legacy (no signer): ledgerEventRef stays null.
-    public async Task WriteAcceptanceAsync(AcceptanceDecision decision, Ulid runId, CancellationToken ct)
+    public async Task<AcceptanceDecision> WriteAcceptanceAsync(AcceptanceDecision decision, Ulid runId, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(decision);
         var dir = RunDirectory(runId);
@@ -464,7 +465,145 @@ public sealed class RunStore
         var json = JsonSerializer.Serialize(sealed_, AQueenJson.Indented);
         await WriteAtomicAsync(Path.Combine(dir, "acceptance.json"), json, ct)
             .ConfigureAwait(false);
+        return sealed_;
     }
+
+    public const string AcceptanceAuditFileName = "acceptance-audit.json";
+
+    // ADR-0023 D5: the post-hoc Light-lane audit, beside the sealed acceptance.json and never
+    // replacing it. A record that already exists is never overwritten unless the caller has
+    // found it unverifiable (planted). With a chain signer, ledgerEventRef = HMAC(key,
+    // auditedDecision.ledgerEventRef || canonicalJson(record without ledgerEventRef)).
+    public async Task<AcceptanceAuditRecord> WriteAcceptanceAuditAsync(
+        Ulid runId, AcceptanceAuditRecord record, CancellationToken ct, bool replaceUnverified = false)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, AcceptanceAuditFileName);
+        if (File.Exists(path) && !replaceUnverified)
+        {
+            throw new IOException($"Run {runId.Value} already has an acceptance audit record; it is never overwritten.");
+        }
+
+        var sealed_ = record;
+        if (_chainSigner is not null)
+        {
+            var previous = record.AuditsLedgerEventRef
+                ?? LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false))
+                ?? _chainSigner.GenesisSeed;
+            sealed_ = record with { LedgerEventRef = await _chainSigner.SignAsync(previous, AuditPayload(record), ct).ConfigureAwait(false) };
+        }
+
+        await WriteAtomicAsync(path, JsonSerializer.Serialize(sealed_, AQueenJson.Indented), ct).ConfigureAwait(false);
+        return sealed_;
+    }
+
+    public bool HasAcceptanceAudit(Ulid runId) => File.Exists(Path.Combine(RunDirectory(runId), AcceptanceAuditFileName));
+
+    // Exists is true whenever the file is there; Record is null when it does not parse as a
+    // record (planted or torn), which callers treat as unverifiable.
+    public async Task<(bool Exists, AcceptanceAuditRecord? Record)> ReadAcceptanceAuditAsync(Ulid runId, CancellationToken ct)
+    {
+        var path = Path.Combine(RunDirectory(runId), AcceptanceAuditFileName);
+        if (!File.Exists(path))
+        {
+            return (false, null);
+        }
+
+        try
+        {
+            var json = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
+            return (true, JsonSerializer.Deserialize<AcceptanceAuditRecord>(json, AQueenJson.Options));
+        }
+        catch (JsonException)
+        {
+            return (true, null);
+        }
+    }
+
+    // ADR-0023 D5: an audit record is honoured only when it is chained to the sealed decision
+    // it claims to audit. Without a signer, or for an unsigned decision, nothing verifies.
+    public async Task<bool> VerifyAcceptanceAuditAsync(AcceptanceDecision sealedDecision, AcceptanceAuditRecord? record, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(sealedDecision);
+        if (_chainSigner is null
+            || record?.LedgerEventRef is not { } recorded
+            || sealedDecision.LedgerEventRef is not { } anchor
+            || !string.Equals(record.AuditsLedgerEventRef, anchor, StringComparison.Ordinal)
+            || !string.Equals(record.AuditsDecisionId, sealedDecision.DecisionId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var expected = await _chainSigner.SignAsync(anchor, AuditPayload(record), ct).ConfigureAwait(false);
+        return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(recorded));
+    }
+
+    // ADR-0023 D5: the sealed acceptance.json of a run, verified against its chain seal
+    // (HMAC over the ledger head). Null when absent, unparseable, unsigned or not verifying:
+    // a decision that does not verify is never used to derive an audit.
+    public async Task<AcceptanceDecision?> ReadVerifiedAcceptanceAsync(Ulid runId, CancellationToken ct)
+    {
+        var dir = RunDirectory(runId);
+        var path = Path.Combine(dir, "acceptance.json");
+        if (_chainSigner is null || !File.Exists(path))
+        {
+            return null;
+        }
+
+        AcceptanceDecision? decision;
+        try
+        {
+            decision = JsonSerializer.Deserialize<AcceptanceDecision>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false), AQueenJson.Options);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+        if (decision?.LedgerEventRef is not { } recorded)
+        {
+            return null;
+        }
+
+        var ledgerHead = LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false))
+            ?? _chainSigner.GenesisSeed;
+        var expected = await _chainSigner.SignAsync(
+            ledgerHead, JsonSerializer.SerializeToUtf8Bytes(decision with { LedgerEventRef = null }, AQueenJson.Options), ct)
+            .ConfigureAwait(false);
+        return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(recorded))
+            ? decision
+            : null;
+    }
+
+    public async Task<DiffSnapshot> ReadDiffSnapshotAsync(Ulid runId, CancellationToken ct)
+    {
+        var json = await File.ReadAllTextAsync(Path.Combine(RunDirectory(runId), "diff.json"), ct).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<DiffSnapshot>(json, AQueenJson.Options)
+            ?? throw new InvalidDataException($"diff.json for run {runId.Value} deserialized to null.");
+    }
+
+    // Every run directory under the runs root whose name is a run id.
+    public IReadOnlyList<Ulid> RunIds()
+    {
+        if (!Directory.Exists(_runsRoot))
+        {
+            return [];
+        }
+
+        var ids = new List<Ulid>();
+        foreach (var dir in Directory.EnumerateDirectories(_runsRoot))
+        {
+            if (Ulid.TryParse(Path.GetFileName(dir), out var runId))
+            {
+                ids.Add(runId);
+            }
+        }
+        return ids;
+    }
+
+    private static byte[] AuditPayload(AcceptanceAuditRecord record)
+        => JsonSerializer.SerializeToUtf8Bytes(record with { LedgerEventRef = null }, AQueenJson.Options);
 
     public async Task WriteDiffSnapshotAsync(DiffSnapshot snapshot, CancellationToken ct)
     {
