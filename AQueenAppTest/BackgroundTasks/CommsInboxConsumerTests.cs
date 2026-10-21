@@ -381,6 +381,348 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("lone answer", awaiter.SingleResolved[0]);
         }
 
+        private const string ShortIdRunA = "01K2ABCDEF0000000000000000";
+        private const string ShortIdRunB = "01K9ZZZZZZ0000000000000000";
+
+        // AB#840: out of topic, "/answer <shortId> <text>" whose hint prefixes exactly one
+        // run in the channel resolves THAT run with the short id stripped from the answer.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_ShortIdMatchesOneRun_ResolvesItWithStrippedText()
+        {
+            // Retrieve
+            var awaiter = new RecordingInputAwaiter();
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [ShortIdRunA, ShortIdRunB] };
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", AnswerWithShortId("owner-conv", "01k2abcd use option two", "01K2ABCD")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, awaiter.Resolved.Count, "Only the matched run's await may be resolved.");
+            Assert.AreEqual(ShortIdRunA, awaiter.Resolved[0].RunId);
+            Assert.AreEqual("use option two", awaiter.Resolved[0].Answer, "The short id must be stripped from the answer.");
+            Assert.AreEqual(0, awaiter.SingleResolved.Count, "A short-id match must never fall back to single-awaiter.");
+        }
+
+        // AB#840: the hint names a real run that is not awaiting — never guess via single-awaiter.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_ShortIdMatchesRunNotAwaiting_RepliesAndNeverFallsBackToSingle()
+        {
+            // Retrieve
+            var awaiter = new RecordingInputAwaiter(keyedResolves: false);
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [ShortIdRunA] };
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", AnswerWithShortId("owner-conv", "01k2abcd use option two", "01K2ABCD")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, awaiter.SingleResolved.Count, "A matched short id must never fall back to single-awaiter.");
+            StringAssert.Contains(comms.Notifications.Single().Text, "not waiting for an answer");
+        }
+
+        // AB#840: a hint that prefixes several runs replies with the candidates and resolves nothing.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_ShortIdMatchesSeveralRuns_RepliesWithCandidates_ResolvesNothing()
+        {
+            // Retrieve — both runs share the first 8 chars, so the reply must list longer ids.
+            const string twinA = "01K2ABCDAA0000000000000000";
+            const string twinB = "01K2ABCDBB0000000000000000";
+            var awaiter = new RecordingInputAwaiter();
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [twinA, twinB] };
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", AnswerWithShortId("owner-conv", "01K2AB use option two", "01K2AB")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, awaiter.Resolved.Count, "An ambiguous short id must resolve no run.");
+            Assert.AreEqual(0, awaiter.SingleResolved.Count, "An ambiguous short id must not fall back to single-awaiter.");
+            var reply = comms.Notifications.Single();
+            StringAssert.Contains(reply.Text, "01K2ABCDA");
+            StringAssert.Contains(reply.Text, "01K2ABCDB");
+        }
+
+        // AB#840: a hint naming no run in the channel is not an id; the answer takes today's
+        // path (keyed RunId, then single awaiter) with its text untouched.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_ShortIdMatchesNoRun_FallsBackToSingleAwaiter_TextUnstripped()
+        {
+            // Retrieve
+            var awaiter = new RecordingInputAwaiter(keyedResolves: false);
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [ShortIdRunB] };
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", AnswerWithShortId("owner-conv", "01k2abcd use option two", "01K2ABCD")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { "01k2abcd use option two" }, awaiter.SingleResolved);
+            Assert.AreEqual(0, comms.Notifications.Count, "A fallback that resolved must not also reply.");
+        }
+
+        // AB#840: the lone awaiting run is on channel B. An answer in channel A — by short
+        // id or plain — must NOT resolve it (the single-awaiter fallback used to be global);
+        // the same answer in channel B does. Real RunInputAwaiter, so a leak would complete
+        // the parked task.
+        [TestMethod]
+        [DataRow(null, DisplayName = "plain answer")]
+        [DataRow("01K2ABCD", DisplayName = "short id naming the channel-B run")]
+        public async Task HandleAnswer_InChannelA_NeverResolvesChannelBsLoneAwaiter(string shortIdHint)
+        {
+            // Retrieve — run A-prefixed id bound to chan-b, parked on the real awaiter.
+            var channelMap = new RunChannelMap();
+            channelMap.Set(ShortIdRunA, "chan-b");
+            var awaiter = BuildRealAwaiter(channelMap);
+            var parked = awaiter.AwaitAnswerAsync(ShortIdRunA, "Which env?", TimeSpan.FromSeconds(30), CancellationToken.None);
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [ShortIdRunA] };
+            var inA = ChannelAnswer("01k2abcd use option two", "chan-a", shortIdHint);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", inA), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier, channelMap: channelMap);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert — channel B's run is still parked, and channel A was told why.
+            Assert.IsFalse(parked.IsCompleted, "An answer in channel A must never resolve channel B's awaiting run.");
+            var reply = comms.Notifications.Single();
+            Assert.AreEqual("chan-a", reply.ChannelId);
+
+            // Positive control — the same answer in channel B resolves its lone awaiter.
+            var inB = ChannelAnswer("01k2abcd use option two", "chan-b", shortIdHint: null);
+            var commsB = new FakeCommsClient(Poll(NextCursor: "c2", inB), Poll(NextCursor: "c2"));
+            await Build(commsB, new RecordingRunStarter(), awaiter, notifier: notifier, channelMap: channelMap)
+                .PollLoopAsync(string.Empty, Stop(commsB)).ConfigureAwait(false);
+            Assert.AreEqual("01k2abcd use option two", await parked.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+        }
+
+        // AB#840: an unbound run (HTTP-started, no channel) belongs to no project, so it is
+        // in scope from ANY chat. With the shipped default ChannelId ("") and Comms always
+        // stamping a channel key, a strict channel match would strand it until timeout.
+        [TestMethod]
+        public async Task HandleAnswer_UnboundParkedRun_IsResolvedFromAnyChat()
+        {
+            // Retrieve — production-default options (ChannelId = ""), no channel mapping.
+            var channelMap = new RunChannelMap();
+            var awaiter = BuildRealAwaiter(channelMap);
+            var parked = awaiter.AwaitAnswerAsync(ShortIdRunA, "Which env?", TimeSpan.FromSeconds(30), CancellationToken.None);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer("yes", "aqueen", null)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, channelMap: channelMap,
+                options: new InboxConsumerOptions { Enabled = true });
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("yes", await parked.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+            Assert.AreEqual(0, comms.Notifications.Count, "A resolved answer must not also reply.");
+        }
+
+        // AB#840: a run bound to channel A and an unbound run are BOTH in scope for an
+        // answer in A — two candidates, so it refuses to guess and lists both.
+        [TestMethod]
+        public async Task HandleAnswer_BoundAndUnboundAwaitingInScope_RepliesWithBoth_ResolvesNothing()
+        {
+            // Retrieve
+            var channelMap = new RunChannelMap();
+            channelMap.Set(ShortIdRunA, "chan-a");
+            var awaiter = BuildRealAwaiter(channelMap);
+            using var parking = new CancellationTokenSource();
+            var parkedBound = awaiter.AwaitAnswerAsync(ShortIdRunA, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var parkedUnbound = awaiter.AwaitAnswerAsync(ShortIdRunB, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer("staging", "chan-a", null)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, channelMap: channelMap,
+                options: new InboxConsumerOptions { Enabled = true });
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(parkedBound.IsCompleted || parkedUnbound.IsCompleted, "Two in-scope awaiters: nothing may resolve.");
+            var reply = comms.Notifications.Single();
+            StringAssert.Contains(reply.Text, "2 runs are waiting");
+            StringAssert.Contains(reply.Text, RunText.ShortId(ShortIdRunA));
+            StringAssert.Contains(reply.Text, RunText.ShortId(ShortIdRunB));
+
+            await parking.CancelAsync().ConfigureAwait(false);
+            var cancelled = false;
+            try
+            {
+                await Task.WhenAll(parkedBound, parkedUnbound).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+
+            Assert.IsTrue(cancelled, "The parked runs must end by cancellation, not by an answer.");
+        }
+
+        // AB#840: a run bound to channel A stays out of scope for channel B, so an answer
+        // in B sees only the unbound run and resolves it.
+        [TestMethod]
+        public async Task HandleAnswer_InOtherChannel_BoundRunExcluded_UnboundRunResolved()
+        {
+            // Retrieve
+            var channelMap = new RunChannelMap();
+            channelMap.Set(ShortIdRunA, "chan-a");
+            var awaiter = BuildRealAwaiter(channelMap);
+            using var parking = new CancellationTokenSource();
+            var parkedBound = awaiter.AwaitAnswerAsync(ShortIdRunA, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var parkedUnbound = awaiter.AwaitAnswerAsync(ShortIdRunB, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer("staging", "chan-b", null)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, channelMap: channelMap,
+                options: new InboxConsumerOptions { Enabled = true });
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("staging", await parkedUnbound.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+            Assert.IsFalse(parkedBound.IsCompleted, "Channel A's run must never be resolved from channel B.");
+
+            await parking.CancelAsync().ConfigureAwait(false);
+            var cancelled = false;
+            try
+            {
+                await parkedBound.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+
+            Assert.IsTrue(cancelled, "The bound run must end by cancellation, not by an answer.");
+        }
+
+        // AB#840: two runs awaiting on the answer's channel — the scoped fallback refuses
+        // to guess and lists them; a third awaiting on another channel is not counted.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_TwoAwaitingInChannel_RepliesWithCandidates_ResolvesNothing()
+        {
+            // Retrieve
+            var channelMap = new RunChannelMap();
+            channelMap.Set(ShortIdRunA, "chan-a");
+            channelMap.Set(ShortIdRunB, "chan-a");
+            channelMap.Set("01K5OTHER00000000000000000", "chan-b");
+            var awaiter = BuildRealAwaiter(channelMap);
+            using var parking = new CancellationTokenSource();
+            var parkedA = awaiter.AwaitAnswerAsync(ShortIdRunA, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var parkedB = awaiter.AwaitAnswerAsync(ShortIdRunB, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var parkedOther = awaiter.AwaitAnswerAsync("01K5OTHER00000000000000000", "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer("staging", "chan-a", null)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, channelMap: channelMap);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(parkedA.IsCompleted || parkedB.IsCompleted || parkedOther.IsCompleted, "An ambiguous answer must resolve nothing.");
+            var reply = comms.Notifications.Single();
+            StringAssert.Contains(reply.Text, "2 runs are waiting");
+            StringAssert.Contains(reply.Text, RunText.ShortId(ShortIdRunA));
+            StringAssert.Contains(reply.Text, RunText.ShortId(ShortIdRunB));
+            Assert.IsFalse(reply.Text.Contains("01K5OTHER", StringComparison.Ordinal), "Another channel's run is not a candidate.");
+
+            // Release the parked runs; each ends cancelled, never answered.
+            await parking.CancelAsync().ConfigureAwait(false);
+            var cancelled = false;
+            try
+            {
+                await Task.WhenAll(parkedA, parkedB, parkedOther).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+
+            Assert.IsTrue(cancelled, "The parked runs must end by cancellation, not by an answer.");
+        }
+
+        // AB#840: no run matches AND the fallback resolves nothing — the owner is told.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_ShortIdMatchesNoRun_AndNothingAwaits_RepliesNoRunMatches()
+        {
+            // Retrieve
+            var awaiter = new RecordingInputAwaiter(keyedResolves: false, singleResolves: false);
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", AnswerWithShortId("owner-conv", "01k2abcd use option two", "01K2ABCD")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            StringAssert.Contains(comms.Notifications.Single().Text, "No run matches 01K2ABCD");
+        }
+
+        // AB#840: "/answer 123456 is the PIN" — an id-shaped answer with no such run reaches
+        // the lone awaiter whole; the hint never costs the owner part of the answer.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_PinShapedAnswerWithNoSuchRun_ReachesSingleAwaiterVerbatim()
+        {
+            // Retrieve
+            var awaiter = new RecordingInputAwaiter(keyedResolves: false);
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [ShortIdRunA] };
+            var comms = new FakeCommsClient(
+                Poll(NextCursor: "c1", AnswerWithShortId("owner-conv", "123456 is the PIN", "123456")),
+                Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { "123456 is the PIN" }, awaiter.SingleResolved);
+            Assert.IsFalse(awaiter.Resolved.Exists(r => r.RunId == ShortIdRunA), "The PIN must not be read as run A's id.");
+            Assert.AreEqual(0, comms.Notifications.Count);
+        }
+
+        // AB#840: inside a topic the thread pins the run; a short-id hint (which Comms never
+        // sets there) is ignored and the text is not stripped.
+        [TestMethod]
+        public async Task HandleAnswer_InTopic_WithShortIdHint_RoutesByTopic_TextUnstripped()
+        {
+            // Retrieve — the hint names run A, the topic names run B.
+            var awaiter = new RecordingInputAwaiter();
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [ShortIdRunA, ShortIdRunB] };
+            var topicMap = new RunTopicMap();
+            topicMap.Set(ShortIdRunB, "owner", 222);
+            var inTopic = new InboundMessage
+            {
+                RunId = "222",
+                Kind = InboundKind.Answer,
+                Text = "01k2abcd use option two",
+                MessageThreadId = 222,
+                RunShortId = "01K2ABCD",
+                ReceivedAtUtc = DateTimeOffset.UtcNow,
+            };
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", inTopic), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier, topicMap: topicMap);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, awaiter.Resolved.Count);
+            Assert.AreEqual(ShortIdRunB, awaiter.Resolved[0].RunId, "The topic, not the hint, pins an in-topic answer.");
+            Assert.AreEqual("01k2abcd use option two", awaiter.Resolved[0].Answer);
+            Assert.AreEqual(0, comms.Notifications.Count);
+        }
+
         // AB#728: a goal on a MAPPED channel starts the run in that channel's project
         // working dir, and every outbound (ack + per-run topic) is stamped with that
         // same channel — "the channel a message arrives on = the project".
@@ -703,6 +1045,37 @@ namespace AQueen.Tests.BackgroundTasks
         private static InboundMessage Answer(string runKey, string text)
             => new() { RunId = runKey, Kind = InboundKind.Answer, Text = text, ReceivedAtUtc = DateTimeOffset.UtcNow };
 
+        private static InboundMessage AnswerWithShortId(string runKey, string text, string runShortId)
+            => new() { RunId = runKey, Kind = InboundKind.Answer, Text = text, RunShortId = runShortId, ReceivedAtUtc = DateTimeOffset.UtcNow };
+
+        private static InboundMessage ChannelAnswer(string text, string channelId, string shortIdHint)
+            => new()
+            {
+                Id = Guid.NewGuid(),
+                RunId = Guid.NewGuid().ToString("N"),
+                Kind = InboundKind.Answer,
+                Text = text,
+                ChannelId = channelId,
+                RunShortId = shortIdHint,
+                ReceivedAtUtc = DateTimeOffset.UtcNow,
+            };
+
+        // The real awaiter, sharing the consumer's channel map so a run's question channel
+        // and the answer's channel scope agree.
+        private static RunInputAwaiter BuildRealAwaiter(IRunChannelMap channelMap)
+        {
+            var services = new ServiceCollection();
+            services.AddScoped<ICommsClient>(_ => new FakeCommsClient());
+            var provider = services.BuildServiceProvider();
+            return new RunInputAwaiter(
+                provider.GetRequiredService<IServiceScopeFactory>(),
+                TimeProvider.System,
+                new RunTopicMap(),
+                channelMap,
+                Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
+                NullLogger<RunInputAwaiter>.Instance);
+        }
+
         private static InboundMessage AnswerInTopic(string runKey, string text, int messageThreadId)
             => new()
             {
@@ -843,8 +1216,13 @@ namespace AQueen.Tests.BackgroundTasks
         private sealed class RecordingInputAwaiter : IRunInputAwaiter
         {
             private readonly bool _keyedResolves;
+            private readonly bool _singleResolves;
 
-            public RecordingInputAwaiter(bool keyedResolves = true) => _keyedResolves = keyedResolves;
+            public RecordingInputAwaiter(bool keyedResolves = true, bool singleResolves = true)
+            {
+                _keyedResolves = keyedResolves;
+                _singleResolves = singleResolves;
+            }
 
             public List<(string RunId, string Answer)> Resolved { get; } = [];
 
@@ -859,10 +1237,14 @@ namespace AQueen.Tests.BackgroundTasks
                 return _keyedResolves;
             }
 
-            public bool TryResolveSingle(string answer)
+            // Records the single-awaiter fallback. The fake tracks no parked runs, so
+            // cross-channel scoping is proven against the real RunInputAwaiter instead.
+            public bool TryResolveSingle(string answer, Func<string, bool> inScope, out string runId, out IReadOnlyList<string> awaitingRunIds)
             {
                 SingleResolved.Add(answer);
-                return true;
+                runId = null;
+                awaitingRunIds = [];
+                return _singleResolves;
             }
 
             public bool TryGetPendingQuestion(string runId, out string question)
@@ -880,7 +1262,13 @@ namespace AQueen.Tests.BackgroundTasks
 
             public List<(string RunId, string Status, string Verdict)> Completed { get; } = [];
 
+            // The active owner-bound run set the consumer scopes /control and short-id
+            // /answer to. Empty by default, so tests that never set it are unaffected.
+            public IReadOnlyCollection<string> ActiveRunIds { get; init; } = [];
+
             public void Register(string aqueenRunId, string goal) => Registered.Add((aqueenRunId, goal));
+
+            public IReadOnlyCollection<string> GetRegisteredRunIds() => ActiveRunIds;
 
             public Task NotifyCompletedAsync(string aqueenRunId, string status, string verdict, CancellationToken ct)
             {

@@ -285,6 +285,44 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        [DataRow("src/A.cs")]
+        [DataRow("config/.env")]
+        public void Capture_LockedChangedFile_IsOmittedAsUnreadable(string path)
+        {
+            // Arrange
+            Write(path, "class A {}");
+            var ledger = new[] { Entry(ActionKind.EditFile, path, ActionResultStatus.Ok) };
+            RubricEvidence? captured;
+
+            // Act
+            using (new FileStream(Path.Combine(_root, path), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                captured = RubricEvidence.Capture(ContractAt(_root), ledger);
+            }
+
+            // Assert
+            Assert.IsNotNull(captured);
+            var omitted = captured.OmittedChangedFiles!.Single();
+            Assert.AreEqual(path, omitted.Path);
+            Assert.AreEqual(RubricEvidence.Unreadable, omitted.Reason);
+        }
+
+        [TestMethod]
+        public void Capture_ChangedPathIsADirectory_IsOmittedAsNotAFile()
+        {
+            // Arrange
+            Write("src/A.cs", "class A {}");
+            var ledger = new[] { Entry(ActionKind.EditFile, "src", ActionResultStatus.Ok) };
+
+            // Act
+            var captured = RubricEvidence.Capture(ContractAt(_root), ledger);
+
+            // Assert
+            Assert.IsNotNull(captured);
+            Assert.AreEqual(RubricEvidence.NotAFile, captured.OmittedChangedFiles!.Single().Reason);
+        }
+
+        [TestMethod]
         public void Capture_LedgerInputWithoutAStringPath_IsSkipped()
         {
             // Arrange

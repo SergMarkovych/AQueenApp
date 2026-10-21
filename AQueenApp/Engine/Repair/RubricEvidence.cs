@@ -42,6 +42,8 @@ public sealed record RubricEvidence(
 
     private const string TooLarge = "too large";
     internal const string Missing = "missing";
+    internal const string Unreadable = "unreadable";
+    internal const string NotAFile = "not a file";
     internal const string SecretPattern = "secret-pattern";
     internal const string SecretPlaceholder = "... (content not shown: " + SecretPattern + ")";
 
@@ -169,7 +171,7 @@ public sealed record RubricEvidence(
 
             var rel = Path.GetRelativePath(root, full).Replace('\\', '/');
             var (text, omittedReason) = TryReadText(full);
-            if (IsSecretLooking(rel))
+            if (IsSecretLooking(rel) && omittedReason != Unreadable)
             {
                 omitted.Add(new OmittedFile(rel, SecretPattern,
                     text is null ? null : LedgerDiffSnapshotter.HashContent(FileEditing.Canonicalize(text))));
@@ -204,7 +206,7 @@ public sealed record RubricEvidence(
             var info = new FileInfo(path);
             if (!info.Exists)
             {
-                return (null, Directory.Exists(path) ? "unreadable" : Missing);
+                return (null, Directory.Exists(path) ? NotAFile : Missing);
             }
             if (info.Length > MaxFileBytes)
             {
@@ -215,7 +217,7 @@ public sealed record RubricEvidence(
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return (null, "unreadable");
+            return (null, Unreadable);
         }
     }
 }

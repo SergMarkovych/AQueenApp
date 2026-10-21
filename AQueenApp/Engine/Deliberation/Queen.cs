@@ -322,7 +322,8 @@ public sealed class Queen
             Lane: executedLane,
             ResolvedLane: lane.Lane,
             EffectiveRiskClass: lane.EffectiveRiskClass,
-            RiskFloorRules: lane.FloorRules);
+            RiskFloorRules: lane.FloorRules,
+            FloorCauseClasses: review.FloorCauseClasses);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 

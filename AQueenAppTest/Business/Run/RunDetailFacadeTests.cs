@@ -778,6 +778,7 @@ namespace AQueen.Tests.Business.Run
                 {
                     var fill = (char)('b' + (i % 20));
                     await _runStore.WriteDiffSnapshotAsync(LargeDiff(runId, fill), CancellationToken.None).ConfigureAwait(false);
+                    await Task.Delay(25).ConfigureAwait(false);
                 }
             });
 
