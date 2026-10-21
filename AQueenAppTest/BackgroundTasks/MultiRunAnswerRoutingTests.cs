@@ -245,7 +245,7 @@ namespace AQueen.Tests.BackgroundTasks
             public Task<string> GetChannelIdAsync(string runId)
                 => throw new NotSupportedException("Unused in the answer path.");
 
-            public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
+            public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId, CancellationToken ct = default)
                 => throw new NotSupportedException("Unused in the answer path.");
 
             public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)

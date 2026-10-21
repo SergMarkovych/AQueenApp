@@ -268,7 +268,7 @@ namespace AQueen.App.Business.Run
             return Task.FromResult(Result.Ok());
         }
 
-        public async Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
+        public async Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId, CancellationToken ct = default)
         {
             if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
             {
@@ -278,8 +278,7 @@ namespace AQueen.App.Business.Run
 
             // No ledger yet (run still Pending, or it stopped before any step) reads as [].
             var ledgerPath = Path.Combine(runStore.RunDirectory(runUlid), "ledger.jsonl");
-            var entries = await RunArtifactReader.ReadJsonLinesAsync<ExecutionLedgerEntry>(ledgerPath, CancellationToken.None)
-                .ConfigureAwait(false);
+            var entries = await RunArtifactReader.ReadJsonLinesAsync<ExecutionLedgerEntry>(ledgerPath, ct).ConfigureAwait(false);
 
             return Result<IReadOnlyList<ExecutionLedgerEntry>>.Ok(entries);
         }

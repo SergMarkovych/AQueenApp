@@ -129,7 +129,7 @@ namespace AQueen.Tests.BackgroundTasks
         public Task<Result> AnswerAsync(string runId, string answer)
             => throw new NotSupportedException("Telegram paths answer via IRunInputAwaiter, not the facade.");
 
-        public Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
+        public Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId, CancellationToken ct = default)
         {
             LedgerReads++;
             IReadOnlyList<ExecutionLedgerEntry> entries = _ledgers.TryGetValue(runId, out var list) ? [.. list] : [];
