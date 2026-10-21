@@ -4,9 +4,14 @@ using AQueen.App.Data;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
+using AQueen.Messages;
 using AQueen.Tests.Business.Run;
 using AQueen.Tests.TestBase;
+using AQueen.Types;
 using AQueen.Types.Configurations;
+using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Ids;
 using Comms.Dto;
 using Comms.Helper;
 using Comms.Models;
@@ -192,9 +197,10 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
-        public async Task ReplayedGoal_WhoseBindingFailedAfterTheRunWasSaved_IsReboundOnce()
+        public async Task ReplayedGoal_WhoseBindingFailedAfterTheRunWasSaved_IsReboundOnce_AndRunsOnce()
         {
-            // Arrange — process 1 saves the run and its receipt, then binding fails.
+            // Arrange — process 1 saves the run and its receipt, then binding fails, and the
+            // host dies before the executor claims the run.
             var goal = Goal("ship the feature");
             var first = StartProcessWithFailingBinding(RecordingCommsClient.Poll("c1", goal));
             await first.DrainAsync().ConfigureAwait(false);
@@ -202,11 +208,15 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsNull(first.Bindings.Get(runId), "precondition: the run was left unbound");
             Assert.AreEqual(0, StartAcks(first.Comms));
 
-            // Act — process 2 is handed the goal again; process 3 once more.
+            // Act — process 2 boots (the startup pass re-enqueues the Pending run), is
+            // handed the goal again, then executes its queue. Process 3 gets one more replay.
             var second = StartProcess(RecordingCommsClient.Poll("c1", goal));
+            await second.StartupAsync().ConfigureAwait(false);
             await second.DrainAsync().ConfigureAwait(false);
+            await second.ExecuteQueuedAsync().ConfigureAwait(false);
             var third = StartProcess(RecordingCommsClient.Poll("c1", goal));
             await third.DrainAsync().ConfigureAwait(false);
+            await third.ExecuteQueuedAsync().ConfigureAwait(false);
 
             // Assert
             Assert.AreEqual(1, second.Index.GetAll().Count, "a re-bind starts no second run");
@@ -214,11 +224,73 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsNotNull(binding, "the replay must bind the orphaned run");
             Assert.AreEqual(Channel, binding.ChannelId);
             Assert.AreEqual(1, second.Comms.CreatedTopics.Count);
-            Assert.AreEqual(binding.ThreadId, second.TopicMap.GetThreadId(runId));
             Assert.AreEqual(1, StartAcks(second.Comms));
-            CollectionAssert.Contains(second.Notifier.GetRegisteredRunIds().ToList(), runId, "a pending run is owner-bound");
+            CollectionAssert.AreEqual(new[] { runId }, second.Dequeued, "the startup pass and the re-bind must not both enqueue it");
+            CollectionAssert.AreEqual(new[] { runId }, second.Dispatcher.Executed);
+            Assert.AreEqual(RunStatus.Succeeded, second.Index.Get(runId).Status);
+            Assert.IsTrue(second.Comms.Notifications.Exists(n => n.Text.Contains("finished: Succeeded", StringComparison.Ordinal)));
             Assert.AreEqual(0, third.Comms.Notifications.Count, "a replay after the re-bind does nothing");
             Assert.AreEqual(0, third.Comms.CreatedTopics.Count);
+            Assert.AreEqual(0, third.Dispatcher.Executed.Count);
+        }
+
+        [TestMethod]
+        public async Task ReplayedGoal_OrphanTheStartupPassDidNotQueue_IsEnqueuedByTheRebind_AndRunsOnce()
+        {
+            // Arrange
+            var goal = Goal("ship the feature");
+            var first = StartProcessWithFailingBinding(RecordingCommsClient.Poll("c1", goal));
+            await first.DrainAsync().ConfigureAwait(false);
+            var runId = first.Index.GetAll().Single().RunId;
+
+            // Act — no startup pass queued the run (its step failed and it stayed Pending);
+            // the goal is replayed twice.
+            var second = StartProcess(RecordingCommsClient.Poll("c1", goal, goal));
+            await second.DrainAsync().ConfigureAwait(false);
+            await second.ExecuteQueuedAsync().ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { runId }, second.Dequeued, "the second replay must not queue it again");
+            CollectionAssert.AreEqual(new[] { runId }, second.Dispatcher.Executed);
+            Assert.AreEqual(1, StartAcks(second.Comms));
+        }
+
+        [TestMethod]
+        public async Task ReplayedGoal_WhoseRunIsAlreadyQueuedInThisProcess_IsNotEnqueuedAgain()
+        {
+            // Arrange — the binding failed in this same process; the run is still on its queue.
+            var goal = Goal("ship the feature");
+            var process = StartProcessWithFailingBinding(RecordingCommsClient.Poll("c1", goal), RecordingCommsClient.Poll("c2", goal));
+            await process.DrainAsync().ConfigureAwait(false);
+
+            // Act
+            await process.ExecuteQueuedAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, process.Dequeued.Count, "the facade already queued it; the replay must not queue it again");
+            Assert.AreEqual(1, process.Dispatcher.Executed.Count);
+        }
+
+        // Comms evicts a batch only when the next poll carries its cursor, so after an
+        // outage longer than the retention the first batch replays week-old messages. The
+        // prune must wait until that batch has been checked against the receipts.
+        [TestMethod]
+        public async Task HostStart_AfterAnOutageLongerThanTheRetention_PrunesOnlyAfterTheFirstBatch()
+        {
+            // Arrange
+            var clock = new MutableClock(DateTimeOffset.Parse("2026-10-01T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture));
+            var goal = Goal("ship the feature");
+            var first = StartProcess(clock, RecordingCommsClient.Poll("c1", goal));
+            await first.DrainAsync().ConfigureAwait(false);
+            clock.Now += TimeSpan.FromDays(8);
+
+            // Act — the host comes back after 8 days and is handed the goal again.
+            var second = StartProcess(clock, RecordingCommsClient.Poll("c1", goal));
+            await second.RunHostedConsumerAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, second.Index.GetAll().Count, "the replayed goal must not start a second run");
+            Assert.IsFalse(second.Receipts.Exists(goal.Id), "the old receipt is pruned once the first batch is handled");
         }
 
         [TestMethod]
@@ -271,8 +343,11 @@ namespace AQueen.Tests.BackgroundTasks
         private Process StartProcess(InboxPollResult poll, bool blindReceiptCheck)
             => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck, [poll]);
 
-        private Process StartProcessWithFailingBinding(InboxPollResult poll)
-            => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck: false, [poll], failBinding: true);
+        private Process StartProcessWithFailingBinding(params InboxPollResult[] polls)
+            => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck: false, polls, failBinding: true);
+
+        private Process StartProcess(TimeProvider clock, params InboxPollResult[] polls)
+            => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck: false, polls, clock: clock);
 
         // One host lifetime over the shared database file: the production run-start path
         // (starter -> facade -> run index) and receipt store, with Comms and the awaiter
@@ -281,12 +356,12 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly ServiceProvider _provider;
 
-            public Process(DbContextOptions<AQueenContext> options, RunStore runStore, string workingDir, bool blindReceiptCheck, InboxPollResult[] polls, bool failBinding = false)
+            public Process(DbContextOptions<AQueenContext> options, RunStore runStore, string workingDir, bool blindReceiptCheck, InboxPollResult[] polls, bool failBinding = false, TimeProvider clock = null)
             {
                 Comms = new RecordingCommsClient(polls);
                 var services = new ServiceCollection();
                 services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
-                services.AddSingleton(TimeProvider.System);
+                services.AddSingleton(clock ?? TimeProvider.System);
                 services.AddSingleton<IDbContextFactory<AQueenContext>>(new FileContextFactory(options));
                 services.AddSingleton<IRunIndex, EfRunIndex>();
                 services.AddSingleton<EfRunBindingStore>();
@@ -312,6 +387,10 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddScoped<IRunFacade, RunFacade>();
                 services.AddScoped<IInboxRunStarter, RunFacadeInboxRunStarter>();
                 services.AddScoped<IRunChannelBinder, RunChannelBinder>();
+                services.AddSingleton<IRunModeDispatcher>(Dispatcher);
+                services.AddSingleton(Options.Create(new RunResumptionOptions()));
+                services.AddSingleton<RunResumptionService>();
+                services.AddSingleton<RunExecutionService>();
                 services.AddSingleton<CommsInboxConsumer>();
                 _provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
             }
@@ -319,6 +398,10 @@ namespace AQueen.Tests.BackgroundTasks
             public RecordingCommsClient Comms { get; }
 
             public AnswerRecordingAwaiter Awaiter { get; } = new();
+
+            public RecordingDispatcher Dispatcher { get; } = new();
+
+            public List<string> Dequeued { get; } = [];
 
             public IRunIndex Index => _provider.GetRequiredService<IRunIndex>();
 
@@ -333,6 +416,38 @@ namespace AQueen.Tests.BackgroundTasks
             public Task DrainAsync()
                 => _provider.GetRequiredService<CommsInboxConsumer>().PollLoopAsync(string.Empty, Comms.DrainToken);
 
+            // The startup resumption pass and its notice drain, run to completion.
+            public async Task StartupAsync()
+            {
+                var resumption = _provider.GetRequiredService<RunResumptionService>();
+                await resumption.StartAsync(CancellationToken.None).ConfigureAwait(false);
+                await resumption.NoticeDrain.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            }
+
+            // The executor: runs every run id on the queue, in order, until it is empty.
+            public async Task ExecuteQueuedAsync()
+            {
+                var queue = _provider.GetRequiredService<RunQueue>();
+                var executor = _provider.GetRequiredService<RunExecutionService>();
+                while (queue.TryDequeue(out var runId))
+                {
+                    Dequeued.Add(runId);
+                    await executor.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+
+            // The consumer as the host runs it (ExecuteAsync), stopped once Comms has served
+            // every scripted poll.
+            public async Task RunHostedConsumerAsync()
+            {
+                var consumer = _provider.GetRequiredService<CommsInboxConsumer>();
+                var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var registration = Comms.DrainToken.Register(() => drained.TrySetResult());
+                await consumer.StartAsync(CancellationToken.None).ConfigureAwait(false);
+                await drained.Task.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                await consumer.StopAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             public async Task BindAsync(string runId)
             {
                 using var scope = _provider.CreateScope();
@@ -343,11 +458,21 @@ namespace AQueen.Tests.BackgroundTasks
             }
         }
 
-        // A binding store whose Bind fails: the host dying, or binding throwing, after the
-        // run and its receipt were saved.
+        // A binding store whose first Bind fails: the host dying, or binding throwing, after
+        // the run and its receipt were saved. Later binds succeed.
         private sealed class FailingBindStore(IRunBindingStore inner) : IRunBindingStore
         {
-            public void Bind(string runId, string channelId) => throw new InvalidOperationException("binding failed");
+            private int _binds;
+
+            public void Bind(string runId, string channelId)
+            {
+                if (Interlocked.Increment(ref _binds) == 1)
+                {
+                    throw new InvalidOperationException("binding failed");
+                }
+
+                inner.Bind(runId, channelId);
+            }
 
             public void SetTopic(string runId, int threadId) => inner.SetTopic(runId, threadId);
 
@@ -417,6 +542,54 @@ namespace AQueen.Tests.BackgroundTasks
         private sealed class FileContextFactory(DbContextOptions<AQueenContext> options) : IDbContextFactory<AQueenContext>
         {
             public AQueenContext CreateDbContext() => new(options);
+        }
+
+        // Records every run it drives and ends it as a success.
+        private sealed class RecordingDispatcher : IRunModeDispatcher
+        {
+            private readonly Lock _gate = new();
+            private readonly List<string> _executed = [];
+
+            public List<string> Executed
+            {
+                get
+                {
+                    lock (_gate)
+                    {
+                        return [.. _executed];
+                    }
+                }
+            }
+
+            public Task<Outcome> DispatchAsync(
+                RunMode mode, Ulid runId, string goal, string workingDir,
+                DomainContext domain, IServiceProvider scope, CancellationToken ct)
+            {
+                lock (_gate)
+                {
+                    _executed.Add(runId.Value);
+                }
+
+                return Task.FromResult(new Outcome(
+                    RunId: runId,
+                    ContractId: Ulid.New(),
+                    TaskId: Ulid.New(),
+                    Result: OutcomeResult.Success,
+                    TotalSteps: 0,
+                    TotalDurationMs: 0,
+                    TotalUsage: null,
+                    SuccessCriteria: [],
+                    CriticVerdict: CriticVerdict.Pass,
+                    CriticNotes: "ok",
+                    FailureHandling: null));
+            }
+        }
+
+        private sealed class MutableClock(DateTimeOffset now) : TimeProvider
+        {
+            public DateTimeOffset Now { get; set; } = now;
+
+            public override DateTimeOffset GetUtcNow() => Now;
         }
     }
 }

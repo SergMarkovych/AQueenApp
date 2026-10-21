@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
+using AQueen.Messages;
 using AQueen.Types.Configurations;
 using Comms.Dto;
 using Comms.Helper;
@@ -69,6 +70,11 @@ namespace AQueen.App.BackgroundTasks
 
         private long _lastReceiptPrune = Stopwatch.GetTimestamp();
 
+        // Comms evicts a batch only when the next poll carries its cursor, so the first
+        // batch after a start can replay messages older than the retention. The first
+        // prune waits until that batch has been checked against the receipts.
+        private bool _firstBatchHandled;
+
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             if (!_options.Enabled)
@@ -77,7 +83,6 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
-            PruneReceipts();
             logger.LogInformation("Comms inbox consumer started; polling from cursor '{Cursor}'.", _options.StartCursor);
             await PollLoopAsync(_options.StartCursor, stoppingToken).ConfigureAwait(false);
         }
@@ -117,15 +122,17 @@ namespace AQueen.App.BackgroundTasks
 
                 cursor = result.NextCursor;
 
-                if (Stopwatch.GetElapsedTime(_lastReceiptPrune) >= ReceiptPruneInterval)
+                if (!_firstBatchHandled || Stopwatch.GetElapsedTime(_lastReceiptPrune) >= ReceiptPruneInterval)
                 {
+                    _firstBatchHandled = true;
                     PruneReceipts();
                 }
             }
         }
 
-        // ADR-0021 D2: deletes receipts older than ReceiptRetentionDays. A failure is
-        // logged and retried at the next interval; it never stops the loop.
+        // ADR-0021 D2: deletes receipts older than ReceiptRetentionDays, after the first
+        // batch and then daily. A failure is logged and retried at the next interval; it
+        // never stops the loop.
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A failed prune only leaves old receipts in place; the inbox loop must keep running.")]
         internal void PruneReceipts()
@@ -175,7 +182,9 @@ namespace AQueen.App.BackgroundTasks
                         break;
                     case InboundKind.Control:
                         // At least once: the receipt follows the handling, so a crash in
-                        // between replays a stop or status, costing a second reply.
+                        // between replays a stop or status, costing a second reply. A refused
+                        // goal is recorded the same way (after the owner's reply; see
+                        // HandleGoalAsync): a crash in between replays the refusal.
                         var controlled = await HandleControlAsync(services, message, ct).ConfigureAwait(false);
                         Record(receipts, receiptKey, InboxReceiptKind.Control, controlled);
                         break;
@@ -231,7 +240,10 @@ namespace AQueen.App.BackgroundTasks
         // bind failed in between, the run has no binding: a replay of the goal binds it
         // now (topic, start ack, owner registration; an already-ended run gets its
         // completion notice instead of staying registered). Once bound, a replay is a
-        // no-op, so this runs at most once per successful bind.
+        // no-op, so this runs at most once per successful bind. A still-Pending run is put
+        // on the queue through RunQueue.TryRequeueAsync, the entry point the startup pass
+        // uses too, so a run that pass (or the original start) already queued is not
+        // queued twice.
         private async Task RebindOrphanedGoalAsync(IServiceProvider services, InboxReceipt receipt, InboundMessage message, CancellationToken ct)
         {
             if (receipt?.RunId is not { } runId
@@ -247,6 +259,12 @@ namespace AQueen.App.BackgroundTasks
             await services.GetRequiredService<IRunChannelBinder>()
                 .BindAsync(runId, message.Text, message.ChannelId, ct)
                 .ConfigureAwait(false);
+
+            if (services.GetRequiredService<IRunIndex>().Get(runId)?.Status == RunStatus.Pending
+                && await services.GetRequiredService<RunQueue>().TryRequeueAsync(runId, ct).ConfigureAwait(false))
+            {
+                logger.LogInformation("Re-enqueued the re-bound Pending run {AQueenRunId}.", runId);
+            }
         }
 
         private static void Record(IInboxReceiptStore receipts, Guid? receiptKey, InboxReceiptKind kind, string runId)

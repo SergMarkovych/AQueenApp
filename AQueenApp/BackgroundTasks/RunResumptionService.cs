@@ -205,8 +205,10 @@ namespace AQueen.App.BackgroundTasks
         private async Task RequeuePendingRunAsync(RunRecord record, RunBinding binding, CancellationToken ct)
         {
             RestoreOrRebind(record, binding);
-            await queue.EnqueueAsync(record.RunId, ct).ConfigureAwait(false);
-            logger.LogInformation("Re-enqueued run {RunId}, still Pending from {CreatedAt}.", record.RunId, record.CreatedAt);
+            if (await queue.TryRequeueAsync(record.RunId, ct).ConfigureAwait(false))
+            {
+                logger.LogInformation("Re-enqueued run {RunId}, still Pending from {CreatedAt}.", record.RunId, record.CreatedAt);
+            }
         }
 
         private void RestoreOrRebind(RunRecord record, RunBinding binding)
