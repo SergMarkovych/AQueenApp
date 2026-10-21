@@ -47,6 +47,11 @@ namespace AQueen.App.BackgroundTasks
 
         // Stops every Paused run past its expiry, with its completion notice. Returns how many.
         Task<int> ExpireDueAsync(CancellationToken ct);
+
+        // Startup: a Paused run whose answer is already journaled (the host died between the
+        // resume's journal write and its status write). The working tree is checked again as
+        // on any resume; a refusal keeps the run Paused and tells the owner in its topic.
+        Task<RunResumeResult> FinishInterruptedResumeAsync(string runId, CancellationToken ct);
     }
 
     // Singleton: one gate serializes every pause transition in this process, so two answers
@@ -158,6 +163,31 @@ namespace AQueen.App.BackgroundTasks
             return expired;
         }
 
+        public async Task<RunResumeResult> FinishInterruptedResumeAsync(string runId, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (runIndex.Get(runId) is not { Status: RunStatus.Paused, Pause: { } pause } record)
+                {
+                    return new RunResumeResult(RunResumeStatus.NotPaused, $"run {runId} is not paused.");
+                }
+
+                if (await TreeRefusalAsync(runId, record, pause, ct).ConfigureAwait(false) is { } refused)
+                {
+                    await notifier.NotifyOwnerAsync(runId, refused.Message, ct).ConfigureAwait(false);
+                    return refused;
+                }
+
+                await CommitResumeAsync(runId).ConfigureAwait(false);
+                return new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {RunText.ShortId(runId)} with your answer.");
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
         public void Dispose() => _gate.Dispose();
 
         private async Task<RunResumeResult> ResumeLockedAsync(string runId, string answer, CancellationToken ct)
@@ -175,15 +205,48 @@ namespace AQueen.App.BackgroundTasks
                 return new RunResumeResult(RunResumeStatus.Expired, $"Run {shortId}'s pause expired at {Utc(pause.ExpiresAt)}; it has stopped.");
             }
 
+            if (await TreeRefusalAsync(runId, record, pause, ct).ConfigureAwait(false) is { } refused)
+            {
+                return refused;
+            }
+
+            if (!await LedgerVerifiesAsync(runId, runUlid, ct).ConfigureAwait(false))
+            {
+                if (runIndex.Fail(runId, RunInterruption.LedgerFailedReason, RunStatus.Paused))
+                {
+                    await notifier.NotifyCompletedAsync(runId, nameof(RunStatus.Failed), RunInterruption.LedgerFailedReason, ct).ConfigureAwait(false);
+                }
+
+                return new RunResumeResult(RunResumeStatus.LedgerFailed, $"Run {shortId} cannot resume: its ledger failed verification.");
+            }
+
             var journal = await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
             if (journal.Any(e => e.StepNumber == pause.Step && string.Equals(e.Kind, IdeAnt.AskOwnerKind, StringComparison.Ordinal)))
             {
-                // An earlier resume journaled its answer and never reached the status write.
-                // The journaled answer stands; this one is a conflict. Finish that resume.
+                // An earlier resume journaled its answer and never reached the status write (or
+                // the startup scan refused it on a changed tree). The journaled answer stands;
+                // this one is not written. Finish that resume, past the same checks.
                 await CommitResumeAsync(runId).ConfigureAwait(false);
                 return new RunResumeResult(RunResumeStatus.AlreadyAnswered, $"Run {shortId} already has an answer to this question; it resumes with that one.");
             }
 
+            // The commit point: once the answer is in the journal it is the answer, and a crash
+            // before the status write is finished by the startup scan (RunResumptionService).
+            await runStore
+                .AppendActivityAsync(
+                    new ActivityJournalEntry(runUlid, pause.Step, IdeAnt.AskOwnerKind, JsonSerializer.Serialize(answer, AQueenJson.Options), clock.GetUtcNow()),
+                    ct)
+                .ConfigureAwait(false);
+            await CommitResumeAsync(runId).ConfigureAwait(false);
+            logger.LogInformation("Paused run {RunId} resumed with the owner's answer to step {Step}.", runId, pause.Step);
+            return new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {shortId} with your answer.");
+        }
+
+        // Owner decision 2: a resume is refused when the working tree changed since the pause,
+        // or when that cannot be shown (no fingerprint then or now). Null when it may resume.
+        private async Task<RunResumeResult?> TreeRefusalAsync(string runId, RunRecord record, RunPause pause, CancellationToken ct)
+        {
+            var shortId = RunText.ShortId(runId);
             var tree = await fingerprint.ComputeAsync(record.WorkingDir, ct).ConfigureAwait(false);
             if (pause.Fingerprint is null || tree is null)
             {
@@ -202,26 +265,7 @@ namespace AQueen.App.BackgroundTasks
                         + "so it would continue on files it has not seen. Restore the tree and answer again, or stop the run.");
             }
 
-            if (!await LedgerVerifiesAsync(runId, runUlid, ct).ConfigureAwait(false))
-            {
-                if (runIndex.Fail(runId, RunInterruption.LedgerFailedReason, RunStatus.Paused))
-                {
-                    await notifier.NotifyCompletedAsync(runId, nameof(RunStatus.Failed), RunInterruption.LedgerFailedReason, ct).ConfigureAwait(false);
-                }
-
-                return new RunResumeResult(RunResumeStatus.LedgerFailed, $"Run {shortId} cannot resume: its ledger failed verification.");
-            }
-
-            // The commit point: once the answer is in the journal it is the answer, and a crash
-            // before the status write is finished by the startup scan (RunResumptionService).
-            await runStore
-                .AppendActivityAsync(
-                    new ActivityJournalEntry(runUlid, pause.Step, IdeAnt.AskOwnerKind, JsonSerializer.Serialize(answer, AQueenJson.Options), clock.GetUtcNow()),
-                    ct)
-                .ConfigureAwait(false);
-            await CommitResumeAsync(runId).ConfigureAwait(false);
-            logger.LogInformation("Paused run {RunId} resumed with the owner's answer to step {Step}.", runId, pause.Step);
-            return new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {shortId} with your answer.");
+            return null;
         }
 
         // Past the commit point, so not cancellable: Paused -> Pending, then onto the queue.

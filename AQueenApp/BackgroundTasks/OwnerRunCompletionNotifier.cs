@@ -149,6 +149,39 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "An owner notice that fails to arrive must not fail the caller.")]
+        public async Task NotifyOwnerAsync(string aqueenRunId, string text, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(aqueenRunId) || !_ownerRuns.ContainsKey(aqueenRunId))
+            {
+                return;
+            }
+
+            var channelId = channelMap.Get(aqueenRunId);
+            if (string.IsNullOrEmpty(channelId))
+            {
+                channelId = _options.ChannelId;
+            }
+
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
+                await comms.NotifyAsync(
+                    new NotifyMessage { Text = text, ChannelId = channelId, Severity = Severity.Info, MessageThreadId = topicMap.GetThreadId(aqueenRunId) },
+                    ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to notify the owner of run {RunId}.", aqueenRunId);
+            }
+        }
+
         // The notice already went out, so the topic close and map cleanup still run. An
         // unrecorded notice is sent again by the next startup reconcile (at-least-once).
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",

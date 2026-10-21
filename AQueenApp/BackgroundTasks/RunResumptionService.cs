@@ -54,6 +54,7 @@ namespace AQueen.App.BackgroundTasks
         IRunTopicMap topicMap,
         IRunBindingStore bindingStore,
         IRunCompletionNotifier completionNotifier,
+        IRunPauseService pauses,
         IServiceScopeFactory scopeFactory,
         IOptions<InboxConsumerOptions> inboxOptions,
         IOptions<RunResumptionOptions> resumptionOptions,
@@ -210,12 +211,22 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
-            if (answered && runIndex.ResumePaused(record.RunId))
+            if (answered)
             {
+                // The binding first: a resume refused on a changed working tree tells the owner
+                // in the run's topic, and the run then waits for the owner like any paused run.
                 RestoreOrRebind(record, binding);
-                await queue.EnqueueAsync(record.RunId, ct).ConfigureAwait(false);
-                resumed.Add(record.RunId);
-                logger.LogInformation("Paused run {RunId} had its answer journaled before the restart; re-enqueued to finish the resume.", record.RunId);
+                var resume = await pauses.FinishInterruptedResumeAsync(record.RunId, ct).ConfigureAwait(false);
+                if (resume.Status == RunResumeStatus.Resumed)
+                {
+                    resumed.Add(record.RunId);
+                    logger.LogInformation("Paused run {RunId} had its answer journaled before the restart; re-enqueued to finish the resume.", record.RunId);
+                }
+                else
+                {
+                    logger.LogWarning("Paused run {RunId} had its answer journaled before the restart, but the resume was refused ({Status}).", record.RunId, resume.Status);
+                }
+
                 return;
             }
 

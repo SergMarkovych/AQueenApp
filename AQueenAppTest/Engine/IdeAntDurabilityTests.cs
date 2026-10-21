@@ -527,6 +527,7 @@ namespace AQueen.Tests.Engine
                 new RunTopicMap(),
                 new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System),
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
+                AQueen.Tests.TestBase.PauseServices.For(index, runStore),
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.InboxConsumerOptions()),
                 Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.RunResumptionOptions()),

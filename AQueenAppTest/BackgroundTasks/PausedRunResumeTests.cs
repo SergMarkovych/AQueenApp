@@ -332,6 +332,59 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task AnswerJournaledBeforeACrash_ButTheTreeChangedMeanwhile_IsRefusedAtStartup_AndTheOwnerIsToldInTheTopic()
+        {
+            // Arrange — the resume journaled its answer, the host died before the status write,
+            // and the working tree changed before the next start.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(Ulid.Parse(runId), PausedStep, IdeAnt.AskOwnerKind, "\"answered\"", _clock.Now),
+                CancellationToken.None).ConfigureAwait(false);
+            _tree.Value = "tree-after-a-commit";
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(second.TryDequeue(out _), "a drifted tree refuses the interrupted resume too");
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status);
+            var notice = second.Comms.Notifications.Single();
+            StringAssert.Contains(notice.Text, "cannot resume: its working tree changed while it was paused");
+            Assert.AreEqual(Thread, notice.MessageThreadId, "the refusal goes into the run's topic, as on the live path");
+        }
+
+        [TestMethod]
+        public async Task AfterAStartupRefusal_RestoringTheTreeAndAnsweringAgain_ResumesWithTheJournaledAnswer()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(Ulid.Parse(runId), PausedStep, IdeAnt.AskOwnerKind, "\"answered\"", _clock.Now),
+                CancellationToken.None).ConfigureAwait(false);
+            _tree.Value = "edited";
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+            _tree.Value = "tree-at-pause";
+
+            // Act
+            var result = await second.Facade.AnswerAsync(runId, "a second answer").ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+            var answers = (await ReadJournalAsync(runId).ConfigureAwait(false)).Where(e => e.Kind == IdeAnt.AskOwnerKind).ToList();
+            Assert.AreEqual("\"answered\"", answers.Single().ResultJson, "the journaled answer stands; the later one is not written");
+        }
+
+        [TestMethod]
         public async Task AnswerJournaledBeforeACrash_IsFinishedByTheStartupScan()
         {
             // Arrange — the resume wrote the answer, then the host died before the status write.

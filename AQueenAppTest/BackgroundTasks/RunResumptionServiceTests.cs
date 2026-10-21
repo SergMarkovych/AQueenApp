@@ -546,6 +546,7 @@ namespace AQueen.Tests.BackgroundTasks
                 new RunTopicMap(),
                 new InMemoryRunBindingStore(TimeProvider.System),
                 CompletionNotifiers.None,
+                AQueen.Tests.TestBase.PauseServices.For(_index, _store),
                 PhaseRecorders.ScopesFor(_store),
                 Options.Create(options ?? new InboxConsumerOptions()),
                 Options.Create(resumptionOptions ?? new RunResumptionOptions()),

@@ -306,7 +306,7 @@ namespace AQueen.App.Business.Run
             var resume = await pauses.ResumeAsync(runId, answer, CancellationToken.None).ConfigureAwait(false);
             switch (resume.Status)
             {
-                case RunResumeStatus.Resumed:
+                case RunResumeStatus.Resumed or RunResumeStatus.AlreadyAnswered:
                     logger.LogInformation("Paused run {RunId} resumed with an answer via the HTTP API.", runId);
                     return Result.Ok();
                 case RunResumeStatus.NotPaused:
