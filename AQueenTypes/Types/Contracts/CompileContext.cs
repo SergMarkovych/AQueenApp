@@ -13,6 +13,8 @@ public sealed record CompileContext
     public IReadOnlyList<CompileScope> ForeignScopes { get; init; } = [];
 
     public int ClarifyRounds { get; init; }
+
+    public IReadOnlyList<string> KnownTests { get; init; } = [];
 }
 
 public sealed record CompileScope(string Name, string WorkingDir, string ChannelId);

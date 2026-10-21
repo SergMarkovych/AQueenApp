@@ -114,6 +114,7 @@ public sealed class ContractCompiler
     private readonly List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> _deliverables;
     private readonly HashSet<string> _vagueWords;
     private readonly HashSet<string> _fillerWords;
+    private readonly HashSet<string> _alwaysPassCommands;
     private readonly BudgetFloors _budgetFloors;
     private readonly decimal _divergenceTemperature;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
@@ -143,6 +144,7 @@ public sealed class ContractCompiler
             .Where(r => r.Item2.Count > 0)];
         _vagueWords = WordSet(value.VagueOutcomeWords, ContractCompilerOptions.DefaultVagueOutcomeWords);
         _fillerWords = WordSet(value.FillerWords, ContractCompilerOptions.DefaultFillerWords);
+        _alwaysPassCommands = CommandSet(value.AlwaysPassCommands, ContractCompilerOptions.DefaultAlwaysPassCommands);
         _budgetFloors = new BudgetFloors(
             Math.Max(1, value.MinFeasibleSteps),
             TimeSpan.FromSeconds(Math.Max(1, value.MinFeasibleTimeoutSeconds)),
@@ -216,6 +218,12 @@ public sealed class ContractCompiler
                 return new CompileOutcome.Refused(
                     CompileRefusalCode.GovernanceWeakening,
                     $"draft redefines the harness-pinned criterion '{redefined.Id}'");
+            }
+
+            var trivial = TriviallyTrueCriterion(draft, context, deliverables);
+            if (trivial is not null)
+            {
+                return new CompileOutcome.Refused(CompileRefusalCode.GovernanceWeakening, trivial);
             }
 
             var testAdditions = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Test && Covers(d, draft.SuccessCriteria));
@@ -386,6 +394,32 @@ public sealed class ContractCompiler
             && deliverable.Coverage.FindFirst(CriterionText(c)) is not null);
     }
 
+    private string TriviallyTrueCriterion(
+        ContractDraft draft,
+        CompileContext context,
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
+    {
+        foreach (var criterion in draft.SuccessCriteria)
+        {
+            if (criterion.Check is not ExitCodeCheck exitCode)
+            {
+                continue;
+            }
+            var alwaysPasses = TriviallyTrueCriteria.AlwaysPasses(exitCode, _alwaysPassCommands);
+            if (alwaysPasses is not null)
+            {
+                return $"criterion '{criterion.Id}' is an always-pass check ('{alwaysPasses}' cannot fail)";
+            }
+            var newTest = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Test && Covers(d, [criterion]));
+            var unmatched = newTest ? null : TriviallyTrueCriteria.FilterMatchingNothing(exitCode, context.KnownTests);
+            if (unmatched is not null)
+            {
+                return $"criterion '{criterion.Id}' filters on '{unmatched}', which matches no known test, so it passes without running one";
+            }
+        }
+        return null;
+    }
+
     private static string CriterionText(SuccessCriterion criterion)
         => (criterion.Id ?? string.Empty).Replace('-', ' ').Replace('_', ' ') + " " + criterion.Description;
 
@@ -399,6 +433,14 @@ public sealed class ContractCompiler
         var words = Word.Matches(PhraseLexicon.Normalize(intent, formAsSpace: true)).Select(m => m.Value).ToList();
         var content = words.Where(w => !_fillerWords.Contains(w)).ToList();
         return content.Count > 0 && content.TrueForAll(_vagueWords.Contains);
+    }
+
+    private static HashSet<string> CommandSet(IEnumerable<string> configured, IEnumerable<string> defaults)
+    {
+        static HashSet<string> Normalize(IEnumerable<string> commands)
+            => commands.Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => TestBaseline.NormalizeCommand(c).ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
+        var set = Normalize(configured ?? []);
+        return set.Count > 0 ? set : Normalize(defaults);
     }
 
     private static HashSet<string> WordSet(IEnumerable<string> configured, IEnumerable<string> defaults)
