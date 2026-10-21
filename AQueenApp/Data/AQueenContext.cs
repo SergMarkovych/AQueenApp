@@ -34,6 +34,7 @@ namespace AQueen.App.Data
                 entity.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
                 entity.Property(x => x.Mode).HasConversion<string>().HasMaxLength(20);
                 entity.Property(x => x.ProjectId).HasMaxLength(26);
+                entity.Property(x => x.Source).HasConversion<string>().HasMaxLength(20);
                 entity.HasIndex(x => x.Status);
                 entity.HasIndex(x => x.CreatedAt);
                 entity.HasIndex(x => x.ProjectId);

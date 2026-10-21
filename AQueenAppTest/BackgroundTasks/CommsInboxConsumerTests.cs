@@ -834,7 +834,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly ConcurrentDictionary<string, RunStatus> _statuses = new();
 
-            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request)
+            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api)
                 => Task.FromResult(Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
                 {
                     RunId = Guid.NewGuid().ToString(),

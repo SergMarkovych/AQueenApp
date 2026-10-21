@@ -60,15 +60,16 @@ namespace AQueen.Tests.Integration
             var body = await _client.GetStringAsync(new Uri("/", UriKind.Relative));
 
             // Assert — AB#814: every container app.js renders into is in the shell
-            // (Projects nav, task list, Now view, task detail with tabs, both dialogs).
+            // (Projects nav, task list, Now view, task detail with tabs, both dialogs). AB#836: the
+            // sidebar's Recent list is gone (Recently finished on Now is the one list).
             foreach (var id in new[]
             {
-                "project-list", "new-project-button", "project-form", "active-list", "recent-list",
+                "project-list", "view-list", "new-project-button", "project-form", "active-list",
                 "new-task-button", "start-form", "task-project", "working-dir", "now-view", "now-cards",
                 "finished-list", "detail", "pipeline", "tablist", "agents", "checks", "timeline", "changes",
                 "verdict", "question-panel", "answer-form", "cancel-button", "announcer", "about", "system-model", "all-view", "all-list", "status-filters", "project-filter",
                 "now-cards-waiting", "now-cards-running", "now-cards-queued", "see-all", "goal-toggle", "answer-echo",
-                "working-dir-error", "project-channel-error",
+                "working-dir-error", "project-channel-error", "conn", "all-search", "run-again-button", "archive-button",
             })
             {
                 StringAssert.Contains(body, $"id=\"{id}\"", $"index.html is missing #{id}");

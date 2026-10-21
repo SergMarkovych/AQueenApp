@@ -92,6 +92,9 @@ namespace AQueen.App.Data.Runs
         // AB#821: the project the run was started for; null when started without one.
         // Settable because archiving a project pins its folder-attributed runs to it.
         public string ProjectId { get; set; }
+
+        // AB#836: where the run was started from; null for rows created before it was recorded.
+        public RunSource? Source { get; init; }
     }
 
     // The run index: a queryable record of every run and its status. Phase D
@@ -100,7 +103,7 @@ namespace AQueen.App.Data.Runs
     public interface IRunIndex
     {
         // Creates a new run record (status Pending) with a freshly generated id.
-        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null);
+        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null);
 
         // Returns the record, or null if no run has that id.
         RunRecord Get(string runId);
