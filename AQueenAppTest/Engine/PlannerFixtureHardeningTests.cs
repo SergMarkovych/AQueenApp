@@ -173,6 +173,7 @@ namespace AQueen.Tests.Engine
                 new MemoryRecall(new MemoryStore(Path.Combine(runsRoot, "memory")), Options.Create(new RecallOptions())),
                 new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore)),
                 new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance),
+                Options.Create(new ContractCompilerOptions()),
                 NullLogger<Queen>.Instance);
             var runId = Ulid.New();
 

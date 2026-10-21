@@ -16,6 +16,7 @@ using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Memory;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -80,7 +81,7 @@ namespace AQueen.Tests.Engine
                 new MemoryStore(Path.Combine(_runsRoot, "memory")),
                 Options.Create(new RecallOptions()));
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
-            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance), NullLogger<Queen>.Instance);
+            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance), Options.Create(new ContractCompilerOptions()), NullLogger<Queen>.Instance);
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
             var runId = Ulid.New();
@@ -1053,6 +1054,36 @@ namespace AQueen.Tests.Engine
             EscalationTarget: "queen",
             HealerCandidate: true);
 
+        [TestMethod]
+        public async Task CapabilityConfigOverride_ChangesCompilerAndValidateBeforeExecuteGate()
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    [$"{ContractCompilerOptions.SectionName}:ActionCapabilities:RunTests"] = "AccessesSensitiveSystems",
+                })
+                .Build();
+            using var provider = new ServiceCollection()
+                .Configure<ContractCompilerOptions>(config.GetSection(ContractCompilerOptions.SectionName))
+                .BuildServiceProvider();
+            var options = provider.GetRequiredService<IOptions<ContractCompilerOptions>>();
+            var compiler = ContractCompilerTests.NewCompiler(
+                new FakeModelGateway(_ => ContractCompilerTests.CompileResponse(ContractCompilerTests.ValidDraft())),
+                options);
+            var queen = BuildQueen(new FakeModelGateway(Respond), new RunStore(_runsRoot), new ThrowingMemoryRecall(isArmed: false), compilerOptions: options);
+
+            var outcome = await ContractCompilerTests.CompileAsync(compiler, "fix the parser").ConfigureAwait(false);
+            var gate = await Assert.ThrowsExactlyAsync<ContractValidationException>(
+                () => queen.RunAsync(Ulid.New(), "make the failing tests pass", _fixtureDir, null, CancellationToken.None))
+                .ConfigureAwait(false);
+
+            Assert.AreEqual(ActionCapability.AccessesSensitiveSystems, options.Value.ActionCapabilities[ActionKind.RunTests]);
+            Assert.AreEqual(CompileRefusalCode.RuleOfTwoViolation, ContractCompilerTests.AssertOutcome<CompileOutcome.Refused>(outcome).Code);
+            Assert.IsTrue(
+                gate.Violations.Any(v => v.Contains("rule of two", StringComparison.OrdinalIgnoreCase)),
+                string.Join("; ", gate.Violations));
+        }
+
         // Returns a fixed result so the Queen's Outcome mapping is observed without a loop.
         private sealed class ScriptedAnt(AntRunResult result) : IExecutionAnt
         {
@@ -1063,7 +1094,7 @@ namespace AQueen.Tests.Engine
         // Instance, not static: it now needs _runsRoot for the content store. All five
         // callers are instance test methods, so this is a smaller change than threading
         // the path through every call site.
-        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null, IDiffSnapshotter diffSnapshotter = null, IRunPhaseRecorder phaseRecorder = null)
+        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null, IDiffSnapshotter diffSnapshotter = null, IRunPhaseRecorder phaseRecorder = null, IOptions<ContractCompilerOptions> compilerOptions = null)
         {
             ant ??= new IdeAnt(
                 gateway,
@@ -1077,7 +1108,8 @@ namespace AQueen.Tests.Engine
                 runStore);
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
             phaseRecorder ??= new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
-            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), diffSnapshotter ?? new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, phaseRecorder, NullLogger<Queen>.Instance);
+            compilerOptions ??= Options.Create(new ContractCompilerOptions());
+            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), diffSnapshotter ?? new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(ReferenceTestsPolicy.Disabled, compilerOptions, NullLogger<ReferenceTestsRunner>.Instance), new DomainVerificationRunner([], []), recall, provenanceResolver, phaseRecorder, compilerOptions, NullLogger<Queen>.Instance);
         }
 
         // Fault injection, not a behavior mock: a corrupt log or an IO error is the

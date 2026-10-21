@@ -65,7 +65,7 @@ namespace AQueen.Tests.Engine
 
             var contract = planner.Plan("make it balance", WorkingDir(), Ulid.New(), domain);
 
-            var violations = ContractValidator.Validate(contract);
+            var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
             Assert.AreEqual(0, violations.Count,
                 "A domain-path Planner contract must pass the validate_before_execute gate: "
                 + string.Join("; ", violations));

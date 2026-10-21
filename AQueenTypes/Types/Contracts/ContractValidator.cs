@@ -13,9 +13,12 @@ namespace AQueen.Types.Contracts;
 // decide whether to fail-fast or collect.
 public static class ContractValidator
 {
-    public static IReadOnlyList<string> Validate(ExecutionContract contract)
+    public static IReadOnlyList<string> Validate(
+        ExecutionContract contract,
+        IReadOnlyDictionary<ActionKind, ActionCapability> capabilities)
     {
         ArgumentNullException.ThrowIfNull(contract);
+        ArgumentNullException.ThrowIfNull(capabilities);
 
         var violations = new List<string>();
         var workingDir = contract.Environment?.WorkingDir;
@@ -83,6 +86,11 @@ public static class ContractValidator
         if (contract.RiskClass == RiskClass.Blocked)
         {
             violations.Add("riskClass is 'blocked' — a blocked-risk contract must not execute, execution blocked");
+        }
+
+        if (RuleOfTwo.IsViolated(contract, capabilities, out var ruleOfTwo))
+        {
+            violations.Add($"rule of two: {ruleOfTwo}, execution blocked");
         }
 
         if (string.IsNullOrWhiteSpace(contract.SchemaVersion))

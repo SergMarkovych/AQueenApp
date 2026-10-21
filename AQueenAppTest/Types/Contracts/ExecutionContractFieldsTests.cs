@@ -53,7 +53,7 @@ public class ExecutionContractFieldsTests
     {
         var contract = MinimalContract() with { RepetitionsK = 2 };
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(1, violations.Count, string.Join("; ", violations));
         StringAssert.Contains(violations[0], ">= 4");
@@ -64,7 +64,7 @@ public class ExecutionContractFieldsTests
     {
         var contract = MinimalContract() with { RepetitionsK = 4 };
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }
@@ -74,7 +74,7 @@ public class ExecutionContractFieldsTests
     {
         var contract = MinimalContract() with { ProgressGuard = new ProgressGuard(0) };
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(1, violations.Count, string.Join("; ", violations));
         StringAssert.Contains(violations[0], "noProgressLimit");
@@ -85,7 +85,7 @@ public class ExecutionContractFieldsTests
     {
         var contract = MinimalContract() with { RiskClass = RiskClass.Blocked };
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(1, violations.Count, string.Join("; ", violations));
         StringAssert.Contains(violations[0], "riskClass is 'blocked'");
@@ -100,7 +100,7 @@ public class ExecutionContractFieldsTests
     {
         var contract = MinimalContract() with { RiskClass = riskClass };
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }
@@ -127,7 +127,7 @@ public class ExecutionContractFieldsTests
         Assert.AreEqual("1.0", hydrated.SchemaVersion);
         Assert.IsNull(hydrated.CheckpointPolicy);
         Assert.IsNull(hydrated.ProgressGuard);
-        Assert.AreEqual(0, ContractValidator.Validate(hydrated).Count);
+        Assert.AreEqual(0, ContractValidator.Validate(hydrated, ActionCapabilityTable.Default).Count);
     }
 
     private static JsonElement EmptySchema() => JsonDocument.Parse("{}").RootElement;

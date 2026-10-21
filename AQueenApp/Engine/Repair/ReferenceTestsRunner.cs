@@ -1,11 +1,13 @@
 using System.Diagnostics;
 using AQueen.App.Business.Run;
 using AQueen.App.Engine.Runtime;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ledger;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Repair;
 
@@ -32,7 +34,10 @@ namespace AQueen.App.Engine.Repair;
 // One-shot: this runs ONCE at run end. The ordering — after the Ant's
 // last action is dispatched, before the Outcome is finalized — means the
 // agent cannot observe the hidden tests via list_files mid-run.
-public sealed class ReferenceTestsRunner(IReferenceTestsPolicy policy, ILogger<ReferenceTestsRunner> logger) : IReferenceTestsRunner
+public sealed class ReferenceTestsRunner(
+    IReferenceTestsPolicy policy,
+    IOptions<ContractCompilerOptions> compilerOptions,
+    ILogger<ReferenceTestsRunner> logger) : IReferenceTestsRunner
 {
     private static readonly EnumerationOptions MirrorEnumeration = new()
     {
@@ -42,12 +47,14 @@ public sealed class ReferenceTestsRunner(IReferenceTestsPolicy policy, ILogger<R
     };
 
     private readonly IReferenceTestsPolicy _policy = policy ?? throw new ArgumentNullException(nameof(policy));
+    private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities =
+        (compilerOptions ?? throw new ArgumentNullException(nameof(compilerOptions))).Value.RequireActionCapabilities();
     private readonly ILogger<ReferenceTestsRunner> _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
     // No holdout roots: any reference-test criterion fails. For call sites built
     // without DI whose contracts carry no reference tests.
     public ReferenceTestsRunner()
-        : this(ReferenceTestsPolicy.Disabled, NullLogger<ReferenceTestsRunner>.Instance)
+        : this(ReferenceTestsPolicy.Disabled, Options.Create(new ContractCompilerOptions()), NullLogger<ReferenceTestsRunner>.Instance)
     {
     }
 
@@ -69,7 +76,7 @@ public sealed class ReferenceTestsRunner(IReferenceTestsPolicy policy, ILogger<R
         // Validate the contract before we materialize anything. The sandbox-
         // leak invariant in ContractValidator (phase 1) catches a reference
         // source that resolves inside workingDir.
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, _capabilities);
         if (violations.Count > 0)
         {
             // Fail every reference-test criterion; preserve other criteria.

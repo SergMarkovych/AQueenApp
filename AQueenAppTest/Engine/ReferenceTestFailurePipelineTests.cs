@@ -166,6 +166,7 @@ namespace AQueen.Tests.Engine
         // command. These tests drive the exit code through cmd, so they allow it here.
         private ReferenceTestsRunner RunnerAllowingCmd() => new(
             new ReferenceTestsPolicy(Options.Create(new ReferenceTestsOptions { HoldoutRoots = [_tempRoot], AllowedCommands = ["cmd /c"] })),
+            Options.Create(new ContractCompilerOptions()),
             NullLogger<ReferenceTestsRunner>.Instance);
 
         private static ExecutionContract BuildContractWithReferenceTests(

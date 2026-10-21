@@ -62,6 +62,18 @@ public enum RiskClass
     Blocked,
 }
 
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<CompileRefusalCode>))]
+public enum CompileRefusalCode
+{
+    NoObservableSignal,
+    AmbiguityUnresolved,
+    ToolSurfaceForbidden,
+    RuleOfTwoViolation,
+    GovernanceWeakening,
+    BudgetImpossible,
+    DraftInvalid,
+}
+
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<ToolClass>))]
 public enum ToolClass
 {
