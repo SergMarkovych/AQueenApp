@@ -163,6 +163,7 @@ namespace AQueen.Tests.EnginePersistence
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
+                Options.Create(new RunResumptionOptions()),
                 TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
@@ -241,6 +242,7 @@ namespace AQueen.Tests.EnginePersistence
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
+                Options.Create(new RunResumptionOptions()),
                 TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
@@ -267,6 +269,7 @@ namespace AQueen.Tests.EnginePersistence
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
+                Options.Create(new RunResumptionOptions()),
                 TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
@@ -305,6 +308,7 @@ namespace AQueen.Tests.EnginePersistence
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
+                Options.Create(new RunResumptionOptions()),
                 TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 

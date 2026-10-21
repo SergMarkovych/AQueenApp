@@ -191,9 +191,10 @@ namespace AQueen.Tests.BackgroundTasks
         [TestMethod]
         public async Task Restart_StalePendingRun_IsNotRestored_AndAnOutOfTopicStopResolvesTheNewRun()
         {
-            // Arrange — a bound run still Pending when the host stopped; nothing re-drives it.
+            // Arrange — a bound run still Pending when the host stopped, queued three days
+            // ago (AB#838: past the re-enqueue window); nothing re-drives it.
             var first = StartProcess();
-            var stale = await first.StartBoundRunAsync(101).ConfigureAwait(false);
+            var stale = await RegisterAtAsync(first, TimeSpan.FromDays(3), 101).ConfigureAwait(false);
             var second = StartProcess(RecordingCommsClient.Poll("c1", Control("stop", threadId: null)));
             await second.StartupAsync().ConfigureAwait(false);
             var fresh = await second.StartBoundRunAsync(102).ConfigureAwait(false);
@@ -206,6 +207,121 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsNull(second.TopicMap.GetThreadId(stale));
             Assert.IsTrue(second.Comms.Notifications.Exists(n => n.Text == $"Run {fresh} stopped."),
                 "the single-active fallback must pick the one run that can make progress");
+        }
+
+        // AB#838: a run queued an hour before the host stopped is re-enqueued with its
+        // binding restored before the executor starts, and then runs to its end.
+        [TestMethod]
+        public async Task Restart_RecentPendingRun_IsRestoredAndExecuted_AndItsNoticeArrivesInItsTopic()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await RegisterAtAsync(first, TimeSpan.FromHours(1), Thread).ConfigureAwait(false);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+            var restoredThread = second.TopicMap.GetThreadId(runId);
+            var enqueued = await second.DrainQueueAsync().ConfigureAwait(false);
+            foreach (var id in enqueued)
+            {
+                await second.Executor.ExecuteRunAsync(id, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { runId }, enqueued);
+            Assert.AreEqual(Thread, restoredThread, "the binding is restored before the executor drives the run");
+            Assert.AreEqual(RunStatus.Succeeded, second.Index.Get(runId).Status);
+            var notice = second.Comms.Notifications.Single(n => n.Text.Contains("finished", StringComparison.Ordinal));
+            StringAssert.Contains(notice.Text, "finished: Succeeded");
+            Assert.AreEqual(Thread, notice.MessageThreadId);
+            Assert.AreEqual(Channel, notice.ChannelId);
+        }
+
+        // AB#838: a run queued three days before the host stopped is closed, not run, and
+        // its owner is told why through the background notice drain.
+        [TestMethod]
+        public async Task Restart_StalePendingRun_IsFailedNotEnqueued_AndItsOwnerIsNotified()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await RegisterAtAsync(first, TimeSpan.FromDays(3), Thread).ConfigureAwait(false);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+            var enqueued = await second.DrainQueueAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, enqueued.Count);
+            var record = second.Index.Get(runId);
+            Assert.AreEqual(RunStatus.Failed, record.Status);
+            Assert.AreEqual(RunInterruption.StalePendingReason, record.Error);
+            var notice = second.Comms.Notifications.Single();
+            StringAssert.Contains(notice.Text, $"finished: Failed - {RunInterruption.StalePendingReason}");
+            Assert.AreEqual(Thread, notice.MessageThreadId);
+            CollectionAssert.AreEqual(new[] { (Thread, Channel) }, second.Comms.ClosedTopics);
+            Assert.IsNotNull(second.Bindings.Get(runId).CompletionNotifiedAt);
+            CollectionAssert.DoesNotContain(second.Notifier.GetRegisteredRunIds().ToList(), runId);
+        }
+
+        // AB#838: a re-enqueued Pending run is the one active run after the restart, so an
+        // out-of-topic /control stop resolves to it through the single-active fallback.
+        [TestMethod]
+        public async Task Restart_RecentPendingRun_IsTheSingleActiveRun_ForAnOutOfTopicStop()
+        {
+            // Arrange
+            var first = StartProcess();
+            var recent = await RegisterAtAsync(first, TimeSpan.FromHours(1), 101).ConfigureAwait(false);
+            await RegisterAtAsync(first, TimeSpan.FromDays(3), 102).ConfigureAwait(false);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Control("stop", threadId: null)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { recent }, second.Notifier.GetRegisteredRunIds().ToList());
+            Assert.IsTrue(second.Comms.Notifications.Exists(n => n.Text == $"Run {recent} stopped."),
+                "the single-active fallback must pick the re-enqueued run");
+        }
+
+        // AB#838: boot 2 fails the stale run but dies before its notice goes out (Comms
+        // hangs); boot 3 does neither again. Each boot enqueues the recent run once, the
+        // stale run never, and the owner hears about the stale run exactly once.
+        [TestMethod]
+        public async Task Restart_DoubleBoot_RequeuesTheRecentRunOncePerBoot_AndClosesTheStaleRunOnce()
+        {
+            // Arrange
+            var first = StartProcess();
+            var recent = await RegisterAtAsync(first, TimeSpan.FromHours(1), 101).ConfigureAwait(false);
+            var stale = await RegisterAtAsync(first, TimeSpan.FromDays(3), 102).ConfigureAwait(false);
+            var second = StartProcess();
+            second.Comms.HangNotify = true;
+            second.Resumption.NoticeTimeout = TimeSpan.FromMilliseconds(100);
+            second.Resumption.NoticeDrainCap = TimeSpan.FromMilliseconds(150);
+
+            // Act
+            await second.StartupAsync().ConfigureAwait(false);
+            var secondEnqueued = await second.DrainQueueAsync().ConfigureAwait(false);
+            var failedAt = second.Index.Get(stale).CompletedAt;
+            var third = StartProcess();
+            await third.StartupAsync().ConfigureAwait(false);
+            var thirdEnqueued = await third.DrainQueueAsync().ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { recent }, secondEnqueued);
+            CollectionAssert.AreEqual(new[] { recent }, thirdEnqueued);
+            Assert.AreEqual(RunStatus.Pending, third.Index.Get(recent).Status);
+            Assert.AreEqual(RunStatus.Failed, third.Index.Get(stale).Status);
+            Assert.AreEqual(RunInterruption.StalePendingReason, third.Index.Get(stale).Error);
+            Assert.AreEqual(failedAt, third.Index.Get(stale).CompletedAt, "the stale run is not closed a second time");
+            Assert.AreEqual(0, second.Comms.Notifications.Count);
+            var notice = third.Comms.Notifications.Single();
+            StringAssert.Contains(notice.Text, $"finished: Failed - {RunInterruption.StalePendingReason}");
+            Assert.AreEqual(102, notice.MessageThreadId);
+            Assert.IsNotNull(third.Bindings.Get(stale).CompletionNotifiedAt);
+            Assert.IsNull(third.Bindings.Get(recent).CompletionNotifiedAt);
         }
 
         [TestMethod]
@@ -321,6 +437,21 @@ namespace AQueen.Tests.BackgroundTasks
         private Process StartProcess(params InboxPollResult[] polls)
             => new(_options, new RunStore(_runsRoot), _clock, polls);
 
+        // A bound run registered `age` before now; the clock is put back afterwards.
+        private async Task<string> RegisterAtAsync(Process process, TimeSpan age, int threadId)
+        {
+            var now = _clock.Now;
+            _clock.Now = now - age;
+            try
+            {
+                return await process.StartBoundRunAsync(threadId).ConfigureAwait(false);
+            }
+            finally
+            {
+                _clock.Now = now;
+            }
+        }
+
         private async Task WriteJournalAsync(string runId)
         {
             var dir = new RunStore(_runsRoot).RunDirectory(Ulid.Parse(runId));
@@ -375,6 +506,7 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddSingleton<IRunModeDispatcher, SucceedingDispatcher>();
                 services.AddSingleton(StubWorkingDirPolicy.Unconfigured);
                 services.AddSingleton(Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = DefaultChannel }));
+                services.AddSingleton(Options.Create(new RunResumptionOptions()));
                 services.AddScoped<ICommsClient>(_ => Comms);
                 services.AddScoped<IRunFacade>(_ => Facade);
                 services.AddScoped<IRunChannelBinder, RunChannelBinder>();
@@ -402,6 +534,27 @@ namespace AQueen.Tests.BackgroundTasks
             public IRunCompletionNotifier Notifier => _provider.GetRequiredService<IRunCompletionNotifier>();
 
             public RunResumptionService Resumption => _provider.GetRequiredService<RunResumptionService>();
+
+            // Every run id this process's startup put on its queue, in queue order. The
+            // queue never completes, so the read ends on a short timeout.
+            public async Task<List<string>> DrainQueueAsync()
+            {
+                var queue = _provider.GetRequiredService<RunQueue>();
+                var result = new List<string>();
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                try
+                {
+                    await foreach (var id in queue.DequeueAllAsync(cts.Token).ConfigureAwait(false))
+                    {
+                        result.Add(id);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+
+                return result;
+            }
 
             // The startup scan plus its background notice drain, run to completion.
             public async Task StartupAsync()

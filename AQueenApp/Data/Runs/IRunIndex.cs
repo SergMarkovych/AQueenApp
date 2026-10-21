@@ -29,6 +29,10 @@ namespace AQueen.App.Data.Runs
         // run can end with no ledger entries, but never successfully, so it is not trusted.
         public const string OutcomeUnbackedReason = "Outcome not backed by ledger (not resumable)";
 
+        // AB#838: a run still Pending at startup that was queued longer ago than
+        // RunResumption:PendingRequeueWindow: closed as Failed instead of re-enqueued.
+        public const string StalePendingReason = "stale_pending_on_restart";
+
         // A run is live while it may still be driven: Pending, Running, or Stopped by a
         // host shutdown (RunResumptionService re-queues those). Every other status is final.
         public static bool IsLive(RunStatus status, string error)
