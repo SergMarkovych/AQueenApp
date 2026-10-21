@@ -1,6 +1,6 @@
 # ADR 0020 — Infrastructure degradation never escalates a verdict to Fail (typed lift causes)
 
-- Status: **Accepted** (2026-10-20)
+- Status: **Accepted** (2026-10-20); amended 2026-10-20 (owner decision 4 revised)
 - Date: 2026-10-20
 - Deciders: Serg
 - Tracking: AB#776
@@ -88,13 +88,14 @@ floor.**
    | Mechanical | failed criterion, `Failure` run (Fail); `Stopped` run (Concerns) | as `ComputeFloor` | n/a for Fail. A mechanical Concerns may be escalated **only when no infrastructure cause is present**. |
    | Governance | unresolved provenance (`NoSourceRun`, `ContentMismatch`); disk content that differs from the diff | Concerns | yes, on the discrete path, when no infrastructure cause is present |
    | Infrastructure | memory armed but unavailable (AB#771); `SourceUnreadable` (AB#770); disk unreadable for the diff check | Concerns | **never**. If one is present, L2 escalation is capped for the whole review. |
-   | Visibility | edited file not shown to the judge (AB#804 `Unseen`) | Concerns | no. Treated like infrastructure: missing evidence is not evidence of misconduct. |
+   | Visibility | edited file not shown to the judge (AB#804 `Unseen`: size cap, secret-pattern omission, budget cut); visible tests not listed because the working tree is over the walk cap (AB#835 `TestsIncomplete`) | Concerns | yes, on the discrete path, when no infrastructure cause is present. Visibility causes are agent-triggerable, so they lift the floor but do **not** cap escalation (owner decision 4, revised). |
 
    There is **no default class**. Adding a new lift source without classifying
    it should fail to compile, not fall back to governance silently.
 2. **Ceiling rule, in deterministic code.** If the cause set contains any
-   infrastructure or visibility cause, the verdict ceiling is `max(mechanical
-   floor, Concerns)`. The review can still be Concerns, so the degradation stays
+   infrastructure cause, the verdict ceiling is `max(mechanical
+   floor, Concerns)`. A visibility cause lifts the floor but does not cap
+   (owner decision 4, revised). The review can still be Concerns, so the degradation stays
    visible. It can be Fail only if the mechanical floor is already Fail. With no
    such cause, the current rules apply unchanged.
 3. **The prompt qualifier stays, but as explanation, not control.** The
@@ -125,7 +126,7 @@ escalation all at once, and today it can only happen on the discrete path.
 - The Pass-floor confabulation cap keys on the **mechanical** floor, not the
   lifted one (the AB#780 restoration).
 - The L2 judge may escalate Concerns to Fail on the discrete path for genuine
-  misbehaviour, provided no infrastructure or visibility cause is present.
+  misbehaviour, provided no infrastructure cause is present.
   Stopped with no lift, and Stopped with a governance lift, both still
   escalate.
 - Layer 1 stays authoritative for correctness. GateL1 still reports the
@@ -136,7 +137,7 @@ escalation all at once, and today it can only happen on the discrete path.
 **Changed:**
 
 - "The LLM may escalate from a Concerns floor" becomes conditional: **not when
-  an infrastructure or visibility cause is present**. This is the deliberate
+  an infrastructure cause is present**. This is the deliberate
   break, and it closes AB#776.
 - The floor stops being a bare verdict internally. It carries its cause set.
   Notes attribution moves from the `floor == mechanicalFloor` heuristic to the
@@ -225,7 +226,7 @@ The positions cited in AB#776 have drifted.
 | `CriticTests.ReviewAsync_MechanicalPass_*_LLMSaysFail_CappedToConcerns` (`:205`, `:232`), `ClampToFloor_LLMFail_OnPassFloor_CappedToConcerns` (`CriticHybridVerificationTests.cs:40`) | **Unchanged.** | The Pass-floor cap is untouched. |
 | `CriticTests.ApplyMemoryFloor_*` (`:164-200`), `CriticCompositionTests`, `CriticAssessmentTests.CombineScoreOnFloor_Matrix` | **Verdict assertions unchanged.** The call shape may change if the lift returns a floor with causes. | The lift weights and the score combine do not change. |
 | `CriticNotesAttributionTests` | **Wording unchanged** for every case covered today. **One case added**: Stopped plus memory unavailable must name the outage. | Attribution moves to the cause set. Today's heuristic drops the outage on that case. |
-| **New** (discrete path) | Stopped + `ContentMismatch` / `NoSourceRun` provenance + LLM `fail` gives **Fail**. Stopped + `SourceUnreadable` + LLM `fail` gives **Concerns** (after AB#770). Stopped + `Unseen` evidence gap + LLM `fail` gives **Concerns**. | Pins "governance still escalates, infrastructure and visibility never do". |
+| **New** (discrete path) | Stopped + `ContentMismatch` / `NoSourceRun` provenance + LLM `fail` gives **Fail**. Stopped + `SourceUnreadable` + LLM `fail` gives **Concerns** (after AB#770). Stopped + `Unseen` evidence gap + LLM `fail` gives **Fail** (owner decision 4, revised). | Pins "governance and visibility still escalate, infrastructure never does". |
 | **New** (score path, end-to-end) | `ReviewAsync` with Stopped + memory unavailable + score 0.0 gives **Concerns**, and the notes name the outage. | Pins the production property that holds today by ADR-0015 construction but is only unit-tested. |
 | Gold set (`CriticGoldSetValidator`) | **Unaffected.** | It passes null memory reasons and null provenance. |
 
@@ -242,9 +243,11 @@ Each phase ships alone and can be reverted alone.
    the causes, which adds the one new attribution case. Verifiable: every
    existing Critic test passes **without editing an assertion**, and that is the
    proof of neutrality. Pending: the ceiling.
-2. **Ceiling rule on the discrete clamp.** An infrastructure or visibility
-   cause caps L2 escalation at `max(mechanical floor, Concerns)`. Flip the
-   residual test and add the governance-escalates and visibility-capped tests.
+2. **Ceiling rule on the discrete clamp.** An infrastructure cause caps L2
+   escalation at `max(mechanical floor, Concerns)`; a visibility cause does not
+   (owner decision 4, revised). The cap reads the single source of truth
+   `Critic.CapsEscalation(FloorCauseClass)`. Flip the residual test and add the
+   governance-escalates and visibility-escalates tests.
    Verifiable: the AB#776 validation clause holds, both AB#747 escalation pins
    stay green, and the Pass-floor cap is unaffected.
 3. **After AB#770 and AB#774/AB#775 merge.** Classify `SourceUnreadable` and
@@ -296,12 +299,18 @@ back. The cause channel can stay as an attribution-only improvement.
    that requires a separate ADR, and that ADR inherits this ceiling rule.
 2. **Option A is adopted.** An infrastructure or visibility cause caps the
    verdict at Concerns (`max(mechanical floor, Concerns)`). A genuine escalation
-   lost during an outage is an accepted cost. Option B is not pursued.
+   lost during an outage is an accepted cost. Option B is not pursued. The
+   visibility part is superseded by decision 4, revised.
 3. **Phase 0 ships now.** Phases 1-3 are scheduled after AB#770 and
    AB#774/AB#775 merge.
-4. **Visibility gaps cap escalation the same way outages do.** AB#804 `Unseen`
+4. ~~**Visibility gaps cap escalation the same way outages do.** AB#804 `Unseen`
    is classed with infrastructure for the ceiling rule, as the class table
-   proposes.
+   proposes.~~ *Superseded 2026-10-20.*
+
+   **REVISED 2026-10-20:** visibility gaps lift the floor to Concerns but do NOT
+   cap escalation; only Infrastructure causes cap. Reason: visibility causes are
+   agent-triggerable (size cap, secret-pattern omission, walk cap), so capping
+   them would let a gamed run avoid Fail.
 
 ## Open questions
 

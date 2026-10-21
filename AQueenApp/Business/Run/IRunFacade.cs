@@ -1,5 +1,6 @@
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types.Enums;
 using AQueen.Types.Ledger;
 
 namespace AQueen.App.Business.Run
@@ -7,11 +8,12 @@ namespace AQueen.App.Business.Run
     public interface IRunFacade
     {
         // Registers a run and enqueues it for background execution. Returns
-        // immediately with the run id (the caller responds 202 Accepted).
+        // immediately with the run id (the caller responds 202 Accepted). AB#836: source is
+        // decided by the caller's entry point (HTTP or the Telegram inbox), not the request.
         // ADR-0021 D2: inboxMessageId is the Comms message id of a Telegram /goal; its
         // receipt commits with the run, and a message that already started a run fails
         // with RunErrorCodes.DuplicateInboundMessage.
-        Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, Guid? inboxMessageId = null);
+        Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, RunSource source = RunSource.Api, Guid? inboxMessageId = null);
 
         // Current status + outcome (outcome is null until the run finishes).
         Task<Result<RunMessage>> GetRunAsync(string runId);

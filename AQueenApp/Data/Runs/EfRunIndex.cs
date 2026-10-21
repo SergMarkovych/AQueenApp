@@ -26,7 +26,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, Guid? inboxMessageId = null)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null)
         {
             var entity = new RunEntity
             {
@@ -39,6 +39,7 @@ namespace AQueen.App.Data.Runs
                 DomainJson = domain is null ? null : JsonSerializer.Serialize(domain, AQueenJson.Options),
                 Mode = mode,
                 ProjectId = projectId,
+                Source = source,
             };
 
             // ADR-0021 D2: one SaveChanges is one transaction, so the run and its Goal
@@ -175,6 +176,7 @@ namespace AQueen.App.Data.Runs
                 Domain = domain,
                 Mode = entity.Mode ?? RunMode.Governed,
                 ProjectId = entity.ProjectId,
+                Source = entity.Source,
             };
         }
     }

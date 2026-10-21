@@ -59,9 +59,15 @@ public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IM
             var (status, reason) = Reconcile(claim, outcome, contract);
             return Result(claim, status, reason);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return Result(claim, ProvenanceStatus.SourceUnreadable, ex.GetType().Name);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // AB#776: the source file exists and was read, so a parse failure or null
+            // document is corruption or tampering, not an outage.
+            return Result(claim, ProvenanceStatus.ContentMismatch, ex.GetType().Name);
         }
     }
 
@@ -70,11 +76,11 @@ public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IM
     {
         if (outcome.RunId != claim.SourceRunId || contract.RunId != claim.SourceRunId)
         {
-            return (ProvenanceStatus.SourceUnreadable, RunIdMismatchReason);
+            return (ProvenanceStatus.ContentMismatch, RunIdMismatchReason);
         }
         if (string.IsNullOrWhiteSpace(contract.Goal))
         {
-            return (ProvenanceStatus.SourceUnreadable, NoGoalReason);
+            return (ProvenanceStatus.ContentMismatch, NoGoalReason);
         }
         if (claim.Kind != OutcomeMemoryProjection.KindFor(outcome))
         {

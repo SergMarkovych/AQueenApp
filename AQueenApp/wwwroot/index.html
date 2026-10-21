@@ -14,46 +14,46 @@
 
   <header class="topbar">
     <button type="button" id="drawer-button" class="btn btn-ghost btn-sm menu-btn"
-            aria-controls="sidebar" aria-expanded="false" data-icon-before="menu">Projects</button>
+            aria-controls="sidebar" aria-expanded="false" data-icon-before="menu">Menu</button>
     <a class="brand" href="#"><span class="brand-mark" aria-hidden="true">Q</span>AQueen</a>
     <span class="spacer"></span>
     <div id="system-model" class="default-model" hidden></div>
     <span class="local-note">localhost · no sign-in</span>
   </header>
+  <div id="conn" class="conn-wrap" hidden></div>
 
   <div id="app-shell" class="shell">
-    <aside id="sidebar" class="sidebar" aria-label="Projects and tasks">
+    <aside id="sidebar" class="sidebar" aria-label="Menu">
       <div class="drawer-head">
         <span class="brand"><span class="brand-mark" aria-hidden="true">Q</span>AQueen</span>
-        <button type="button" id="drawer-close" class="icon-btn" aria-label="Close projects" data-icon-before="close"></button>
+        <button type="button" id="drawer-close" class="icon-btn" aria-label="Close menu" data-icon-before="close"></button>
       </div>
-      <div id="side-model" class="side-model" hidden></div>
 
-      <div id="projects-section">
+      <nav aria-label="Views">
+        <ul id="view-list" class="side-nav proj-nav"></ul>
+      </nav>
+
+      <div id="projects-section" class="side-section">
         <h2 id="projects-label" class="side-label">Projects</h2>
         <nav aria-labelledby="projects-label">
           <ul id="project-list" class="proj-nav"></ul>
           <button type="button" id="new-project-button" class="add-link" data-icon-before="plus" hidden>New project</button>
         </nav>
-        <div class="side-sep" role="presentation"></div>
       </div>
+      <div class="side-sep" role="presentation"></div>
 
       <div class="tasks-head">
-        <h2 id="tasks-heading">Tasks <span id="tasks-scope" class="scope">· all projects</span></h2>
+        <h2 id="tasks-heading">Active tasks<span id="tasks-scope" class="scope"></span></h2>
         <button type="button" id="new-task-button" class="btn btn-primary btn-sm" data-icon-before="plus">New task</button>
       </div>
       <p id="list-error" class="field-error side-empty" hidden></p>
       <p id="list-loading" class="side-empty">Loading tasks…</p>
 
-      <h3 id="active-label" class="group-label">Active</h3>
-      <ul id="active-list" class="task-list" aria-labelledby="active-label"></ul>
+      <ul id="active-list" class="task-list" aria-labelledby="tasks-heading"></ul>
       <p id="active-empty" class="side-empty" hidden>Nothing running</p>
+      <a id="more-button" class="side-more" href="#view=all">See all tasks</a>
 
-      <h3 id="recent-label" class="group-label">Recent</h3>
-      <ul id="recent-list" class="task-list" aria-labelledby="recent-label"></ul>
-      <p id="recent-empty" class="side-empty" hidden>No finished tasks yet</p>
-      <a id="more-button" class="add-link side-more" href="#view=all" hidden></a>
-
+      <div id="side-model" class="side-model" hidden></div>
     </aside>
     <div id="scrim" class="scrim" hidden></div>
 
@@ -67,8 +67,12 @@
             <div>
               <h1 id="now-title">Now</h1>
               <p id="now-sub" class="sub"></p>
+              <div id="now-meta" class="proj-meta" hidden></div>
             </div>
-            <button type="button" id="now-new-task" class="btn btn-secondary" data-icon-before="plus">New task</button>
+            <div class="acts">
+              <button type="button" id="edit-project-button" class="btn btn-ghost" data-icon-before="edit" hidden>Edit project</button>
+              <button type="button" id="now-new-task" class="btn btn-secondary" data-icon-before="plus" hidden>New task</button>
+            </div>
           </div>
           <div id="now-cards" class="now-groups">
             <section id="now-group-waiting" class="now-group" aria-labelledby="now-g-waiting" hidden>
@@ -79,6 +83,10 @@
               <h2 id="now-g-running" class="group-title">Running</h2>
               <div id="now-cards-running" class="cards"></div>
             </section>
+            <section id="now-group-resuming" class="now-group" aria-labelledby="now-g-resuming" hidden>
+              <h2 id="now-g-resuming" class="group-title">Waiting to resume</h2>
+              <div id="now-cards-resuming" class="cards"></div>
+            </section>
             <section id="now-group-queued" class="now-group" aria-labelledby="now-g-queued" hidden>
               <h2 id="now-g-queued" class="group-title">Queued</h2>
               <div id="now-cards-queued" class="cards"></div>
@@ -86,7 +94,7 @@
           </div>
           <div id="now-empty" class="card" hidden></div>
           <div class="section-head">
-            <h2 class="section-title">Recently finished</h2>
+            <h2 id="finished-title" class="section-title">Recently finished</h2>
             <a id="see-all" class="see-all" href="#view=all">See all tasks</a>
           </div>
           <ul id="finished-list" class="rlist"></ul>
@@ -101,16 +109,26 @@
               <p id="all-sub" class="sub"></p>
             </div>
           </div>
-          <div class="filters">
-            <div id="status-filters" class="filter-chips" role="group" aria-label="Filter by status"></div>
+          <div class="toolbar" role="search">
+            <div class="search">
+              <label for="all-search" class="sr-only">Search tasks</label>
+              <span class="search-icon" data-icon-before="search"></span>
+              <input id="all-search" class="input" type="search" placeholder="Search goal, folder, project or task ID"
+                     autocomplete="off" spellcheck="false">
+              <button type="button" id="all-search-clear" class="icon-btn clear" aria-label="Clear search" data-icon-before="close" hidden></button>
+            </div>
             <div id="project-filter-wrap" class="project-filter">
               <label for="project-filter" class="sr-only">Project</label>
               <select id="project-filter" class="input"></select>
             </div>
           </div>
-          <ul id="all-list" class="rlist alist"></ul>
+          <div id="status-filters" class="filter-chips" role="group" aria-label="Filter by result"></div>
+          <div id="all-list" class="all-groups"></div>
           <div id="all-empty" class="card" hidden></div>
-          <button type="button" id="all-more" class="btn btn-secondary all-more" hidden></button>
+          <div id="all-more-row" class="load-more" hidden>
+            <button type="button" id="all-more" class="btn btn-secondary">Show 100 more</button>
+            <span id="all-showing"></span>
+          </div>
         </section>
 
         <!-- One task. -->
@@ -125,25 +143,37 @@
                   <button type="button" id="goal-toggle" class="copy-btn goal-toggle" aria-controls="detail-title"
                           aria-expanded="false" hidden>Show full goal</button>
                 </div>
-                <div id="task-actions">
-                  <button type="button" id="cancel-button" class="btn btn-secondary" data-icon-before="stop" hidden>Stop task</button>
-                  <div id="cancel-confirm" class="confirm" role="group" aria-label="Confirm stop" hidden>
-                    <span>Stop this task?</span>
-                    <button type="button" id="cancel-no" class="btn btn-ghost btn-sm">Keep running</button>
-                    <button type="button" id="cancel-yes" class="btn btn-danger">Stop task</button>
+                <div id="task-actions" class="th-actions">
+                  <button type="button" id="run-again-button" class="btn btn-primary" data-icon-before="retry" hidden>Run again</button>
+                  <button type="button" id="cancel-button" class="btn btn-secondary" data-icon-before="stop"
+                          aria-expanded="false" aria-controls="cancel-confirm" hidden>Stop task</button>
+                  <p id="stop-why" class="disabled-why" hidden>Stop needs a connection</p>
+                  <div id="cancel-confirm" class="pop-confirm" role="dialog" aria-modal="false"
+                       aria-labelledby="stop-h" aria-describedby="stop-d" hidden>
+                    <h2 id="stop-h">Stop this task?</h2>
+                    <p id="stop-d"></p>
+                    <div class="acts">
+                      <button type="button" id="cancel-no" class="btn btn-ghost btn-sm">Keep running</button>
+                      <button type="button" id="cancel-yes" class="btn btn-danger btn-sm">Stop task</button>
+                    </div>
                   </div>
                 </div>
               </div>
-              <div class="th-status">
-                <span id="detail-status"></span>
-                <span id="detail-activity" class="now"></span>
+              <div class="th-verdict">
+                <div class="row">
+                  <span id="detail-status"></span>
+                  <span id="detail-activity" class="why"></span>
+                </div>
+                <div id="detail-when" class="when"></div>
               </div>
-              <div id="run-problem" class="problem" hidden></div>
+              <div id="run-problem" hidden></div>
+              <p id="resumed-note" class="notice" hidden></p>
               <div id="detail-figs" class="figs"></div>
+              <p id="applied-note" class="notice" hidden></p>
             </header>
 
             <section id="question-panel" class="ask banner" aria-labelledby="question-title" hidden>
-              <div class="ask-head"><span data-icon-before="question"></span><span id="question-title">Ant asks</span></div>
+              <div class="ask-head"><span data-icon-before="question"></span><span id="question-title">Ant asks</span><span id="question-ago" class="faint"></span><span id="question-due" class="due" hidden></span></div>
               <p id="question-text" class="ask-q"></p>
               <form id="answer-form" class="ask-form" novalidate>
                 <label for="answer" class="sr-only">Your answer</label>
@@ -156,6 +186,7 @@
             <p id="answer-echo" class="answer-echo banner-echo" hidden></p>
 
             <ol id="pipeline" class="pipe" aria-label="Progress"></ol>
+            <div id="pipe-none" class="pipe-none" role="note" hidden></div>
 
             <div id="tablist" class="tabs" role="tablist" aria-label="Task details">
               <button type="button" role="tab" id="tab-overview" class="tab" data-tab="overview"
@@ -200,8 +231,9 @@
 
             <div id="panel-changes" role="tabpanel" aria-labelledby="tab-changes" tabindex="0" hidden>
               <div id="changes-empty" class="panel" hidden></div>
-              <p id="changes-truncated" class="notice" hidden>Some changes were left out: the snapshot hit its size limit.</p>
-              <p id="changes-capped" class="notice" hidden>Some large files are shown as before/after instead of a line diff, to keep the page responsive.</p>
+              <p id="changes-applied" class="notice" hidden></p>
+              <p id="changes-truncated" class="notice warn" hidden>Some changes were left out: the snapshot hit its size limit.</p>
+              <p id="changes-capped" class="notice warn" hidden>Some large files are shown as before/after instead of a line diff, to keep the page responsive.</p>
               <div id="changes" class="stack"></div>
             </div>
 
@@ -223,6 +255,7 @@
         <button type="button" id="task-dialog-close" class="icon-btn" aria-label="Close" data-icon-before="close"></button>
       </div>
       <div class="modal-body">
+        <p id="prefill-note" class="prefill-note" hidden></p>
         <fieldset id="task-project" class="pick" hidden>
           <legend>Project</legend>
         </fieldset>
@@ -261,9 +294,9 @@
             </div>
           </div>
         </details>
-        <p id="start-error" class="field-error spaced" hidden></p>
       </div>
       <div class="modal-foot">
+        <p id="start-error" class="field-error foot-error" hidden></p>
         <button type="button" id="start-cancel" class="btn btn-ghost">Cancel</button>
         <button type="submit" id="start-button" class="btn btn-primary">Start task</button>
       </div>
@@ -306,8 +339,27 @@
           <p id="project-channel-hint" class="hint">Where progress and questions go. Tasks sent from this chat go to this project.</p>
         </div>
         <p id="project-error" class="field-error spaced" hidden></p>
+        <div id="archive-confirm" class="inline-confirm spaced" role="alertdialog" aria-labelledby="archive-title"
+             aria-describedby="archive-text" hidden>
+          <strong id="archive-title"></strong>
+          <p id="archive-text">Its tasks stay in All tasks. You can no longer start new tasks for it, and Telegram messages from its chat stop going to it.</p>
+          <div class="acts">
+            <button type="button" id="archive-keep" class="btn btn-ghost">Keep project</button>
+            <button type="button" id="archive-yes" class="btn btn-danger">Archive project</button>
+          </div>
+        </div>
+        <div id="archive-blocked" class="inline-confirm blocked spaced" role="alert" hidden>
+          <strong id="archive-blocked-title"></strong>
+          <p id="archive-blocked-text"></p>
+          <ul id="archive-blocked-list" class="blocked-list"></ul>
+          <div class="acts">
+            <button type="button" id="archive-ok" class="btn btn-secondary">OK</button>
+          </div>
+        </div>
       </div>
-      <div class="modal-foot">
+      <div class="modal-foot split">
+        <button type="button" id="archive-button" class="btn-danger-quiet" hidden>Archive project</button>
+        <span class="grow"></span>
         <button type="button" id="project-cancel" class="btn btn-ghost">Cancel</button>
         <button type="submit" id="project-button" class="btn btn-primary">Add project</button>
       </div>

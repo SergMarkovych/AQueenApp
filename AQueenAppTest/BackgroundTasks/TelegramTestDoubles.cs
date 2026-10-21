@@ -110,7 +110,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void AppendStep(string runId, ExecutionLedgerEntry entry)
             => _ledgers.GetOrAdd(runId, _ => []).Add(entry);
 
-        public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, Guid? inboxMessageId = null)
+        public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null)
         {
             StartedRequests.Add(request);
             if (request?.ChannelId is not null)

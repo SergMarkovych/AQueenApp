@@ -115,6 +115,18 @@ public enum RunMode
     APrime,
 }
 
+// AB#836: where a run was started from, persisted at Register so run history can
+// say "from Telegram". Set by the server, never by the caller: Dashboard for the
+// same-origin web UI, Telegram for an inbox /goal, Api for any other HTTP client.
+// Rows created before the column existed read back as null (unknown).
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<RunSource>))]
+public enum RunSource
+{
+    Dashboard,
+    Telegram,
+    Api,
+}
+
 // AB#812: the pipeline stage a run is in, recorded to runs/<runId>/progress.json as
 // each stage starts. Governed runs walk the Queen's stages; A-prime runs only
 // Planning / Acting / Diff. The three terminal phases: Finished = an outcome was

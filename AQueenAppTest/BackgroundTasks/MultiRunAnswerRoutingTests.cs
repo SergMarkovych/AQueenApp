@@ -234,7 +234,7 @@ namespace AQueen.Tests.BackgroundTasks
 
         private sealed class UnusedRunFacade : IRunFacade
         {
-            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, Guid? inboxMessageId = null)
+            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null)
                 => throw new NotSupportedException("Unused in the answer path.");
 
             public Task<Result<RunMessage>> GetRunAsync(string runId)

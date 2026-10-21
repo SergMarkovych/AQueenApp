@@ -26,7 +26,7 @@ namespace AQueen.App.Data.Runs
             _receipts = receipts;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, Guid? inboxMessageId = null)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null)
         {
             var record = new RunRecord
             {
@@ -39,6 +39,7 @@ namespace AQueen.App.Data.Runs
                 Domain = domain,
                 Mode = mode,
                 ProjectId = projectId,
+                Source = source,
             };
 
             if (inboxMessageId is { } messageId)

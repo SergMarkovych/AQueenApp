@@ -29,6 +29,10 @@ namespace AQueen.App.Data.Runs
         // run can end with no ledger entries, but never successfully, so it is not trusted.
         public const string OutcomeUnbackedReason = "Outcome not backed by ledger (not resumable)";
 
+        // AB#838: a run still Pending at startup that was queued longer ago than
+        // RunResumption:PendingRequeueWindow: closed as Failed instead of re-enqueued.
+        public const string StalePendingReason = "stale_pending_on_restart";
+
         // A run is live while it may still be driven: Pending, Running, or Stopped by a
         // host shutdown (RunResumptionService re-queues those). Every other status is final.
         public static bool IsLive(RunStatus status, string error)
@@ -92,6 +96,9 @@ namespace AQueen.App.Data.Runs
         // AB#821: the project the run was started for; null when started without one.
         // Settable because archiving a project pins its folder-attributed runs to it.
         public string ProjectId { get; set; }
+
+        // AB#836: where the run was started from; null for rows created before it was recorded.
+        public RunSource? Source { get; init; }
     }
 
     // The run index: a queryable record of every run and its status. Phase D
@@ -104,7 +111,7 @@ namespace AQueen.App.Data.Runs
         // same transaction as the run, so a replayed /goal cannot start a second run; a
         // message that already has a receipt throws DuplicateInboundMessageException and
         // creates no run.
-        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, Guid? inboxMessageId = null);
+        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null);
 
         // Returns the record, or null if no run has that id.
         RunRecord Get(string runId);

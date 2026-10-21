@@ -33,7 +33,7 @@ namespace AQueen.App.Business.Run
         // engine (never deserialized here per ADR-0011).
         private static readonly JsonElement EmptyPayload = JsonDocument.Parse("{}").RootElement;
 
-        public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, Guid? inboxMessageId = null)
+        public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, RunSource source = RunSource.Api, Guid? inboxMessageId = null)
         {
             var forProject = !string.IsNullOrWhiteSpace(request?.ProjectId);
             if (request is null
@@ -119,7 +119,7 @@ namespace AQueen.App.Business.Run
             try
             {
                 record = runIndex.Register(
-                    request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, inboxMessageId);
+                    request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source, inboxMessageId);
             }
             catch (DuplicateInboundMessageException ex)
             {
@@ -411,6 +411,8 @@ namespace AQueen.App.Business.Run
                 ProjectId = projectId,
                 ProjectName = attribution.Find(projectId)?.Name,
                 CurrentPhase = currentPhase,
+                Source = record.Source,
+                ChannelId = string.IsNullOrWhiteSpace(record.ChannelId) ? null : record.ChannelId,
             };
         }
     }
