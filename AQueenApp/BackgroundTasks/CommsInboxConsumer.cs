@@ -366,15 +366,9 @@ namespace AQueen.App.BackgroundTasks
 
             // AB#806: a control only ever addresses runs bound to the channel it arrived
             // on — a stop in project A's chat must never reach project B's run.
-            var channelMap = services.GetRequiredService<IRunChannelMap>();
             var channelKey = RunChannel.Resolve(channelId, _options.ChannelId);
-            bool InChannel(string runId)
-                => string.Equals(RunChannel.Resolve(channelMap.Get(runId), _options.ChannelId), channelKey, StringComparison.Ordinal);
-
-            var activeRunIds = services.GetRequiredService<IRunCompletionNotifier>().GetRegisteredRunIds()
-                .Where(InChannel)
-                .ToList();
-            var target = ResolveControlTarget(services, message, channelKey, activeRunIds, InChannel);
+            var (inChannel, activeRunIds) = ChannelRuns(services, channelKey);
+            var target = ResolveControlTarget(services, message, channelKey, activeRunIds, inChannel);
             if (!target.IsResolved)
             {
                 if (threadId is not null)
@@ -446,6 +440,20 @@ namespace AQueen.App.BackgroundTasks
                     runId = active.Count == 1 ? active.First() : null;
                     return runId is not null;
                 });
+        }
+
+        // AB#806/AB#840: the active owner-bound runs on one channel — the one set both
+        // /control and the out-of-topic short-id /answer address.
+        private (Func<string, bool> InChannel, List<string> ActiveRunIds) ChannelRuns(IServiceProvider services, string channelKey)
+        {
+            var channelMap = services.GetRequiredService<IRunChannelMap>();
+            bool InChannel(string runId)
+                => string.Equals(RunChannel.Resolve(channelMap.Get(runId), _options.ChannelId), channelKey, StringComparison.Ordinal);
+
+            var activeRunIds = services.GetRequiredService<IRunCompletionNotifier>().GetRegisteredRunIds()
+                .Where(InChannel)
+                .ToList();
+            return (InChannel, activeRunIds);
         }
 
         private bool IsGoalStarted(string aqueenRunId)
@@ -530,27 +538,57 @@ namespace AQueen.App.BackgroundTasks
                 .ConfigureAwait(false);
         }
 
-        // Returns the run the answer resolved, or null when none (or the single-awaiter
-        // fallback, which does not say which run it resolved).
+        // Returns the run the answer resolved, or null when none.
         //
         // ADR-0021 D3: a run that accepts the answer is one parked on it or, failing that, a
-        // Paused run bound to this channel. A Paused run is only reached through its topic or
-        // an explicit run id, never the single-awaiter fallback (paused runs pile up, so
-        // "exactly one" cannot attribute an answer among them). Claiming the Paused run stops
-        // the resolver there, so a topic answer never falls through to another run's
-        // question; the resume itself (journal write, re-enqueue) runs after the resolve.
+        // Paused run bound to this channel. A Paused run is only reached through its topic,
+        // an explicit run id or a short id (AB#840), never the single-awaiter fallback
+        // (paused runs pile up, so "exactly one" cannot attribute an answer among them).
+        // Claiming the Paused run stops the resolver there, so a topic answer never falls
+        // through to another run's question; the resume itself (journal write, re-enqueue,
+        // drift check) runs after the resolve.
         private async Task<string> HandleAnswerAsync(IServiceProvider services, InboundMessage message, CancellationToken ct)
         {
+            var awaiter = services.GetRequiredService<IRunInputAwaiter>();
+            var channelKey = RunChannel.Resolve(message.ChannelId, _options.ChannelId);
+            var (inChannel, activeRunIds) = ChannelRuns(services, channelKey);
+
+            // AB#840: outside a topic Comms may report the leading token of
+            // "/answer <shortId> <text>" as a run short-id HINT (Text stays verbatim). It
+            // only counts as an id when it prefixes a run active on this channel; a hint
+            // naming no run (e.g. "/answer 123456 is the PIN") is just part of the answer
+            // and takes the unchanged path below, unstripped.
+            var shortIdHint = message.MessageThreadId is null && !string.IsNullOrWhiteSpace(message.RunShortId)
+                ? message.RunShortId
+                : null;
+            if (shortIdHint is not null)
+            {
+                var matches = activeRunIds
+                    .Where(runId => runId.StartsWith(shortIdHint, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (matches.Count > 0)
+                {
+                    return await AnswerByShortIdAsync(services, awaiter, message, shortIdHint, matches, ct).ConfigureAwait(false);
+                }
+            }
+
             // AB#453: resume the run parked on IRunInputAwaiter.AwaitAnswerAsync via the
             // shared three-tier resolve (AB#806 InboundRunResolver), most-specific first:
             // topic thread (pins the run even when several are awaiting — the multi-run
             // keystone), then a direct RunId match (back-compat / non-topic correlation),
-            // then the AB#451 single-awaiter fallback (exactly one awaiting, else no-op).
-            var awaiter = services.GetRequiredService<IRunInputAwaiter>();
+            // then the AB#451 single-awaiter fallback. AB#840: that fallback counts only
+            // the awaiting runs on THIS channel (the channel each run's question went to),
+            // so an answer in project A's chat can never resolve project B's lone awaiter.
+            // A run with no channel binding (HTTP-started) belongs to no project, so it is
+            // in scope from any chat. Comms always stamps a channel key while the default
+            // InboxConsumer:ChannelId is "", so matching it by channel would strand it.
+            // Bound runs stay strictly scoped, and both kinds count toward "exactly one".
+            var channelMap = services.GetRequiredService<IRunChannelMap>();
+            bool InFallbackScope(string runId) => string.IsNullOrEmpty(channelMap.Get(runId)) || inChannel(runId);
+
             var topicMap = services.GetRequiredService<IRunTopicMap>();
             var pauses = services.GetRequiredService<IRunPauseService>();
-            var channelMap = services.GetRequiredService<IRunChannelMap>();
-            var channelKey = RunChannel.Resolve(message.ChannelId, _options.ChannelId);
+            IReadOnlyList<string> awaitingInChannel = [];
             string pausedRunId = null;
             bool AcceptsAnswer(string runId)
             {
@@ -559,9 +597,7 @@ namespace AQueen.App.BackgroundTasks
                     return true;
                 }
 
-                var boundHere = channelMap.Get(runId) is { } bound
-                    && string.Equals(RunChannel.Resolve(bound, _options.ChannelId), channelKey, StringComparison.Ordinal);
-                if (pausedRunId is null && boundHere && pauses.IsPaused(runId))
+                if (pausedRunId is null && !string.IsNullOrEmpty(channelMap.Get(runId)) && inChannel(runId) && pauses.IsPaused(runId))
                 {
                     pausedRunId = runId;
                     return true;
@@ -581,15 +617,15 @@ namespace AQueen.App.BackgroundTasks
                 AcceptsAnswer,
                 (out string runId) =>
                 {
-                    // TryResolveSingle is one atomic count-check-and-resolve; it does not
-                    // expose which run it resumed.
-                    runId = null;
-                    return awaiter.TryResolveSingle(message.Text);
+                    // One atomic count-check-and-resolve over the channel's awaiting runs.
+                    var resolved = awaiter.TryResolveSingle(message.Text, InFallbackScope, out runId, out var awaiting);
+                    awaitingInChannel = awaiting;
+                    return resolved;
                 });
 
             if (pausedRunId is not null && string.Equals(resolution.RunId, pausedRunId, StringComparison.Ordinal))
             {
-                await ResumePausedRunAsync(services, pauses, pausedRunId, message, ct).ConfigureAwait(false);
+                await ResumePausedRunAsync(services, pauses, pausedRunId, message.Text, message, ct).ConfigureAwait(false);
                 return pausedRunId;
             }
 
@@ -605,28 +641,141 @@ namespace AQueen.App.BackgroundTasks
                     break;
                 case InboundRunTier.Single:
                     logger.LogInformation(
-                        "Answer for run key {RunKey} resolved the lone awaiting run via single-awaiter fallback (tier 3).",
-                        message.RunId);
+                        "Answer for run key {RunKey} resolved run {AQueenRunId}, the channel's lone awaiting run (tier 3).",
+                        message.RunId, resolution.RunId);
                     break;
                 default:
                     logger.LogWarning(
-                        "Answer for run key {RunKey} matched no awaiting run (no topic, no RunId match, not exactly one awaiter); ignoring: {Text}",
-                        message.RunId, RunText.Truncate(message.Text));
+                        "Answer for run key {RunKey} matched no awaiting run (no topic, no RunId match, {Count} awaiting on channel '{ChannelId}'); ignoring: {Text}",
+                        message.RunId, awaitingInChannel.Count, channelKey, RunText.Truncate(message.Text));
+                    var pausedInChannel = activeRunIds.Where(pauses.IsPaused).ToList();
+                    await ReplyNoAnswerTargetAsync(services, message, shortIdHint, awaitingInChannel, pausedInChannel, ct).ConfigureAwait(false);
                     break;
             }
 
             return resolution.RunId;
         }
 
-        // The owner always hears what became of the answer, in the topic it was sent from. An
-        // expired pause or a failed ledger is reported by the run's completion notice instead.
-        private async Task ResumePausedRunAsync(IServiceProvider services, IRunPauseService pauses, string runId, InboundMessage message, CancellationToken ct)
+        // The owner always hears what became of the answer, in the chat (and topic) it was
+        // sent from. An expired pause or a failed ledger is reported by the run's completion
+        // notice instead.
+        private async Task ResumePausedRunAsync(IServiceProvider services, IRunPauseService pauses, string runId, string answer, InboundMessage message, CancellationToken ct)
         {
-            var resume = await pauses.ResumeAsync(runId, message.Text, ct).ConfigureAwait(false);
+            var resume = await pauses.ResumeAsync(runId, answer, ct).ConfigureAwait(false);
             logger.LogInformation("Answer for run key {RunKey} addressed paused run {AQueenRunId}: {Status}.", message.RunId, runId, resume.Status);
             if (resume.Status is RunResumeStatus.Resumed or RunResumeStatus.WorkingTreeChanged or RunResumeStatus.AlreadyAnswered)
             {
                 await NotifyOwnerAsync(services, resume.Message, Severity.Info, message.ChannelId, message.MessageThreadId, ct).ConfigureAwait(false);
+            }
+        }
+
+        // The answer reached no run: none on the channel is waiting, or several are and
+        // nothing pinned one. Reply in the chat the answer came from (thread kept, so an
+        // in-topic answer is answered in its topic).
+        private async Task ReplyNoAnswerTargetAsync(
+            IServiceProvider services,
+            InboundMessage message,
+            string shortIdHint,
+            IReadOnlyList<string> awaitingInChannel,
+            IReadOnlyList<string> pausedInChannel,
+            CancellationToken ct)
+        {
+            string text;
+            if (awaitingInChannel.Count > 1)
+            {
+                var candidates = string.Join('\n', DistinguishingPrefixes(awaitingInChannel).Select(id => $"- {id}"));
+                text = $"{awaitingInChannel.Count} runs are waiting for an answer; nothing was answered. "
+                    + $"Answer inside the run's topic, or send /answer <id> <text>:\n{candidates}";
+            }
+            else if (shortIdHint is null && pausedInChannel.Count > 0)
+            {
+                // ADR-0021 D3: a paused run is never picked by the single-awaiter guess; it
+                // must be named, so say which runs are paused and how to answer one.
+                var candidates = string.Join('\n', DistinguishingPrefixes(pausedInChannel).Select(id => $"- {id}"));
+                text = $"{pausedInChannel.Count} paused run(s) are waiting for an answer; nothing was answered. "
+                    + $"Answer inside the run's topic, or send /answer <id> <text>:\n{candidates}";
+            }
+            else
+            {
+                text = shortIdHint is not null ? $"No run matches {shortIdHint}." : "No run is waiting for an answer.";
+            }
+
+            await NotifyOwnerAsync(services, text, Severity.Info, message.ChannelId, message.MessageThreadId, ct).ConfigureAwait(false);
+        }
+
+        // AB#840: the hint prefixes at least one active run on the channel, so it IS a run
+        // id. One match resolves that run with the id stripped; several reply with the
+        // candidates and resolve nothing. Never falls back to the single-awaiter guess.
+        private async Task<string> AnswerByShortIdAsync(
+            IServiceProvider services,
+            IRunInputAwaiter awaiter,
+            InboundMessage message,
+            string shortId,
+            List<string> matches,
+            CancellationToken ct)
+        {
+            if (matches.Count > 1)
+            {
+                logger.LogWarning("Answer short id {ShortId} matches {Count} runs; nothing resolved.", shortId, matches.Count);
+                var candidates = string.Join('\n', DistinguishingPrefixes(matches).Select(id => $"- {id}"));
+                await NotifyOwnerAsync(
+                        services,
+                        $"{matches.Count} runs match {shortId}; nothing was answered. Resend /answer with a longer id:\n{candidates}",
+                        Severity.Info,
+                        message.ChannelId,
+                        null,
+                        ct)
+                    .ConfigureAwait(false);
+                return null;
+            }
+
+            var runId = matches[0];
+            var answer = StripLeadingToken(message.Text, shortId);
+            if (awaiter.TryResolve(runId, answer))
+            {
+                logger.LogInformation("Answer for run key {RunKey} resolved run {AQueenRunId} via short id {ShortId}.",
+                    message.RunId, runId, shortId);
+                return runId;
+            }
+
+            // ADR-0021 D3: the named run is paused, not parked: the answer resumes it, past
+            // the same expiry, working-tree and ledger checks as an in-topic answer.
+            var pauses = services.GetRequiredService<IRunPauseService>();
+            if (pauses.IsPaused(runId))
+            {
+                await ResumePausedRunAsync(services, pauses, runId, answer, message, ct).ConfigureAwait(false);
+                return runId;
+            }
+
+            logger.LogWarning("Answer short id {ShortId} names run {AQueenRunId}, which is not awaiting an answer; ignoring.",
+                shortId, runId);
+            await NotifyOwnerAsync(services, $"Run {RunText.ShortId(runId)} is not waiting for an answer.", Severity.Info, message.ChannelId, null, ct)
+                .ConfigureAwait(false);
+            return null;
+        }
+
+        // Drops the leading short-id token Comms left in the verbatim text. Only strips
+        // when that token really is the matched id; otherwise the text is left whole.
+        private static string StripLeadingToken(string text, string shortId)
+        {
+            var parts = (text ?? string.Empty).Trim().Split((char[])null, 2, StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length == 2 && string.Equals(parts[0], shortId, StringComparison.OrdinalIgnoreCase)
+                ? parts[1]
+                : text;
+        }
+
+        // The shortest prefixes (at least the usual 8-char short id) that tell the
+        // candidates apart, so an ambiguity reply never lists the same id twice.
+        private static List<string> DistinguishingPrefixes(IReadOnlyList<string> runIds)
+        {
+            var longest = runIds.Max(id => id.Length);
+            for (var length = 8; ; length++)
+            {
+                var prefixes = runIds.Select(id => id.Length <= length ? id : id[..length]).ToList();
+                if (length >= longest || prefixes.Distinct(StringComparer.OrdinalIgnoreCase).Count() == prefixes.Count)
+                {
+                    return prefixes;
+                }
             }
         }
 

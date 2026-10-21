@@ -468,6 +468,74 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task OutOfTopicAnswer_WithoutARunId_RepliesWhichRunIsPaused()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer("use SQLite", threadId: null)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            var reply = second.Comms.Notifications.Single();
+            StringAssert.Contains(reply.Text, "1 paused run(s) are waiting for an answer; nothing was answered.");
+            StringAssert.Contains(reply.Text, $"- {RunText.ShortId(runId)}");
+        }
+
+        // AB#840 short-id /answer: a paused run named by its short id is resumed through the
+        // pause service (never the parked-awaiter path), with the id stripped from the answer.
+        [TestMethod]
+        public async Task ShortIdAnswer_OnAPausedRun_ResumesIt_WithTheIdStripped()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var shortId = RunText.ShortId(runId);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer($"{shortId} use SQLite", threadId: null, runShortId: shortId)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Pending, second.Index.Get(runId).Status);
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+            var answer = (await ReadJournalAsync(runId).ConfigureAwait(false)).Single(e => e.Kind == IdeAnt.AskOwnerKind);
+            Assert.AreEqual("\"use SQLite\"", answer.ResultJson, "the short id is not part of the answer");
+            StringAssert.StartsWith(second.Comms.Notifications.Single().Text, "Resuming run");
+        }
+
+        [TestMethod]
+        public async Task ShortIdAnswer_OnAPausedRun_AfterTheTreeChanged_IsRefused()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            _tree.Value = "edited";
+            var shortId = RunText.ShortId(runId);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer($"{shortId} use SQLite", threadId: null, runShortId: shortId)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status);
+            Assert.IsFalse(second.TryDequeue(out _));
+            StringAssert.Contains(second.Comms.Notifications.Single().Text, "cannot resume: its working tree changed while it was paused");
+        }
+
+        [TestMethod]
         public async Task AnswerNamingThePausedRun_FromAnotherChannel_DoesNotResumeIt()
         {
             // Arrange
@@ -535,7 +603,7 @@ namespace AQueen.Tests.BackgroundTasks
 
         private static Func<Outcome> Pause(int step) => () => throw new RunPausedException(step, Question);
 
-        private static InboundMessage Answer(string text, int? threadId, string runId = null, string channelId = Channel) => new()
+        private static InboundMessage Answer(string text, int? threadId, string runId = null, string channelId = Channel, string runShortId = null) => new()
         {
             Id = Guid.NewGuid(),
             RunId = runId ?? threadId?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? Guid.NewGuid().ToString("N"),
@@ -543,6 +611,7 @@ namespace AQueen.Tests.BackgroundTasks
             Text = text,
             MessageThreadId = threadId,
             ChannelId = channelId,
+            RunShortId = runShortId,
             ReceivedAtUtc = DateTimeOffset.UtcNow,
         };
 

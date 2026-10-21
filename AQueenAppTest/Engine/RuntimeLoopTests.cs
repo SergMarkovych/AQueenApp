@@ -901,6 +901,54 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(RunPhase.Finished, runStore.TryReadProgress(runId)!.Phase, "the run still completes");
         }
 
+        // AB#776 / ADR-0020 Phase 3: the cause classes reach outcome.json and outcome.md, so
+        // the bench can report over-rejection with and without infrastructure-tainted runs.
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_MemoryOutage_PersistsInfrastructureCauseClass()
+        {
+            // Retrieve
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(ant, new ThrowingMemoryRecall(isArmed: true));
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Capture
+            await DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None).ConfigureAwait(false);
+            var persisted = await ReadPersistedOutcomeAsync(runStore, runId).ConfigureAwait(false);
+            var markdown = await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "outcome.md")).ConfigureAwait(false);
+            var json = await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "outcome.json")).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { FloorCauseClass.Infrastructure }, persisted.FloorCauseClasses.ToArray());
+            CollectionAssert.AreEqual(
+                new[] { "infrastructure" },
+                JsonDocument.Parse(json).RootElement.GetProperty("floorCauseClasses").EnumerateArray().Select(e => e.GetString()).ToArray());
+            StringAssert.Contains(markdown, "- **Floor causes:** infrastructure\n");
+        }
+
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_CleanRun_PersistsNoCauseClasses()
+        {
+            // Retrieve
+            var ant = new ScriptedAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null));
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(ant);
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Capture
+            await DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None).ConfigureAwait(false);
+            var persisted = await ReadPersistedOutcomeAsync(runStore, runId).ConfigureAwait(false);
+            var markdown = await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "outcome.md")).ConfigureAwait(false);
+            var json = await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "outcome.json")).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(persisted.FloorCauseClasses);
+            Assert.IsFalse(json.Contains("floorCauseClasses", StringComparison.Ordinal));
+            Assert.IsFalse(markdown.Contains("Floor causes", StringComparison.Ordinal));
+        }
+
         // The dispatch token stays live, so only the write path's exception filter can keep
         // this OperationCanceledException from being recorded as a write failure.
         [TestMethod]

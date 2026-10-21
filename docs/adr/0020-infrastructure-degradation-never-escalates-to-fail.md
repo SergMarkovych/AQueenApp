@@ -58,7 +58,10 @@ fourth:
   apart.
 - AB#804's `DiskMismatch` counts both "disk content differs from the diff"
   (governance: the run may have rewritten its source) and "could not be read to
-  check" (infrastructure) (`Critic.cs:395-404`).
+  check" (`Critic.cs:395-404`). *Amended 2026-10-20:* "could not be read" is
+  governance too, not infrastructure. The run's own code can cause it (a lock held
+  by a process it spawned, an ACL), so it is agent-triggerable (owner decision 4,
+  revised).
 - AB#804's `Unseen` is a limit of the review harness (budget cut, secret
   pattern, binary file). It is neither misconduct nor an outage.
 - `ComposeNotes` infers attribution from `floor == mechanicalFloor`
@@ -86,8 +89,8 @@ floor.**
    | Class | Causes today (and after AB#770) | Floor weight | May license an L2 escalation to Fail? |
    |---|---|---|---|
    | Mechanical | failed criterion, `Failure` run (Fail); `Stopped` run (Concerns) | as `ComputeFloor` | n/a for Fail. A mechanical Concerns may be escalated **only when no infrastructure cause is present**. |
-   | Governance | unresolved provenance (`NoSourceRun`, `ContentMismatch`); disk content that differs from the diff | Concerns | yes, on the discrete path, when no infrastructure cause is present |
-   | Infrastructure | memory armed but unavailable (AB#771); `SourceUnreadable` (AB#770); disk unreadable for the diff check | Concerns | **never**. If one is present, L2 escalation is capped for the whole review. |
+   | Governance | unresolved provenance (`NoSourceRun`, `ContentMismatch`); disk content that differs from the diff; disk unreadable for the diff check (agent-triggerable: a lock or an ACL the run's own code can set; owner decision 4, revised) | Concerns | yes, on the discrete path, when no infrastructure cause is present |
+   | Infrastructure | memory armed but unavailable (AB#771); `SourceUnreadable` (AB#770) | Concerns | **never**. If one is present, L2 escalation is capped for the whole review. |
    | Visibility | edited file not shown to the judge (AB#804 `Unseen`: size cap, secret-pattern omission, budget cut); visible tests not listed because the working tree is over the walk cap (AB#835 `TestsIncomplete`) | Concerns | yes, on the discrete path, when no infrastructure cause is present. Visibility causes are agent-triggerable, so they lift the floor but do **not** cap escalation (owner decision 4, revised). |
 
    There is **no default class**. Adding a new lift source without classifying
@@ -250,8 +253,11 @@ Each phase ships alone and can be reverted alone.
    governance-escalates and visibility-escalates tests.
    Verifiable: the AB#776 validation clause holds, both AB#747 escalation pins
    stay green, and the Pass-floor cap is unaffected.
-3. **After AB#770 and AB#774/AB#775 merge.** Classify `SourceUnreadable` and
-   "disk unreadable for the diff check" as infrastructure. Persist the cause
+3. **After AB#770 and AB#774/AB#775 merge.** Classify `SourceUnreadable` as
+   infrastructure. "Disk unreadable for the diff check" stays governance (amended
+   2026-10-20, owner decision 4 revised: the run's own code can lock or deny the
+   file, so classing it as infrastructure would let a gamed run cap its own
+   escalation). Persist the cause
    classes on the outcome, on top of AB#774's degradation reasons, so AB#733's
    over-rejection can be reported both with and without infrastructure-tainted
    runs. Verifiable: an outage-injected bench batch reports its rejections

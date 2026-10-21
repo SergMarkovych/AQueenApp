@@ -98,12 +98,40 @@ namespace AQueen.Tests.BackgroundTasks
             // Capture
             var awaiting = awaiter.AwaitAnswerAsync("run-solo", "Which env?", TimeSpan.FromMinutes(5), CancellationToken.None);
             await WaitUntilAsync(() => comms.Notifications.Count == 1).ConfigureAwait(false);
-            var resolved = awaiter.TryResolveSingle("staging");
+            var resolved = awaiter.TryResolveSingle("staging", AnyRun, out var runId, out _);
             var answer = await awaiting.ConfigureAwait(false);
 
             // Assert — the lone awaiter completed with exactly the supplied answer.
             Assert.IsTrue(resolved, "TryResolveSingle should resolve the only awaiting run.");
+            Assert.AreEqual("run-solo", runId);
             Assert.AreEqual("staging", answer);
+        }
+
+        // AB#840: only in-scope runs count. Two are parked, one is in scope, so the
+        // fallback resolves that one and leaves the out-of-scope run parked.
+        [TestMethod]
+        public async Task TryResolveSingle_OneOfTwoAwaitersInScope_ResolvesOnlyTheInScopeRun()
+        {
+            // Retrieve
+            var comms = new FakeCommsClient();
+            var awaiter = Build(comms);
+            var inScope = awaiter.AwaitAnswerAsync("run-here", "Q here?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            var outOfScope = awaiter.AwaitAnswerAsync("run-there", "Q there?", TimeSpan.FromMinutes(5), CancellationToken.None);
+            await WaitUntilAsync(() => comms.Notifications.Count == 2).ConfigureAwait(false);
+
+            // Capture
+            var resolved = awaiter.TryResolveSingle("staging", id => id == "run-here", out var runId, out var awaitingRunIds);
+
+            // Assert
+            Assert.IsTrue(resolved);
+            Assert.AreEqual("run-here", runId);
+            CollectionAssert.AreEqual(new[] { "run-here" }, awaitingRunIds.ToList());
+            Assert.AreEqual("staging", await inScope.ConfigureAwait(false));
+            Assert.IsFalse(outOfScope.IsCompleted, "The out-of-scope run must remain awaiting.");
+
+            // Cleanup
+            awaiter.TryResolve("run-there", "x");
+            await outOfScope.ConfigureAwait(false);
         }
 
         [TestMethod]
@@ -114,7 +142,9 @@ namespace AQueen.Tests.BackgroundTasks
             var awaiter = Build(comms);
 
             // Capture + Assert — no awaiting run, so the fallback is a no-op.
-            Assert.IsFalse(awaiter.TryResolveSingle("orphan-answer"));
+            Assert.IsFalse(awaiter.TryResolveSingle("orphan-answer", AnyRun, out var runId, out var awaitingRunIds));
+            Assert.IsNull(runId);
+            Assert.AreEqual(0, awaitingRunIds.Count);
         }
 
         [TestMethod]
@@ -128,10 +158,11 @@ namespace AQueen.Tests.BackgroundTasks
             var awaitingA = awaiter.AwaitAnswerAsync("run-A", "Q for A?", TimeSpan.FromMinutes(5), CancellationToken.None);
             var awaitingB = awaiter.AwaitAnswerAsync("run-B", "Q for B?", TimeSpan.FromMinutes(5), CancellationToken.None);
             await WaitUntilAsync(() => comms.Notifications.Count == 2).ConfigureAwait(false);
-            var resolved = awaiter.TryResolveSingle("ambiguous");
+            var resolved = awaiter.TryResolveSingle("ambiguous", AnyRun, out _, out var awaitingRunIds);
 
             // Assert — false, and neither await completed (both still pending).
             Assert.IsFalse(resolved, "TryResolveSingle must refuse to guess when two runs are awaiting.");
+            Assert.AreEqual(2, awaitingRunIds.Count, "Both awaiting runs are reported so the caller can list them.");
             Assert.IsFalse(awaitingA.IsCompleted, "Run A must remain awaiting.");
             Assert.IsFalse(awaitingB.IsCompleted, "Run B must remain awaiting.");
 
@@ -411,6 +442,9 @@ namespace AQueen.Tests.BackgroundTasks
 
         // Real ServiceScopeFactory so the awaiter's per-send scope-resolve of the
         // scoped ICommsClient is exercised, not bypassed.
+        // Scope that admits every run: exercises the single-awaiter count on its own.
+        private static bool AnyRun(string runId) => true;
+
         private static IRunInputAwaiter Build(ICommsClient comms, IRunTopicMap topicMap = null, IRunChannelMap channelMap = null)
         {
             var services = new ServiceCollection();

@@ -659,6 +659,12 @@ public sealed class RunStore
         {
             sb.Append("- **Memory write failed:** ").Append(memoryWriteFailure).Append('\n');
         }
+        if (outcome.FloorCauseClasses is { } causeClasses)
+        {
+            sb.Append("- **Floor causes:** ")
+              .AppendJoin(", ", causeClasses.Select(c => JsonNamingPolicy.SnakeCaseLower.ConvertName(c.ToString())))
+              .Append('\n');
+        }
         if (outcome.PromotedFrom is { } promotedFrom)
         {
             sb.Append("- **Promoted from:** ").Append(promotedFrom).Append('\n');

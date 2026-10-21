@@ -448,6 +448,7 @@ foreach ($fx in $Fixtures) {
                 criticNotes     = if ($outcome) { $outcome.criticNotes } else { $null }
                 escalated       = if ($outcome -and $outcome.PSObject.Properties['escalated']) { [bool]$outcome.escalated } else { $false }
                 claimedDoneBeforeStop = if ($outcome -and $outcome.PSObject.Properties['claimedDoneBeforeStop'] -and $null -ne $outcome.claimedDoneBeforeStop) { [bool]$outcome.claimedDoneBeforeStop } else { $null }
+                floorCauseClasses = if ($outcome -and $outcome.PSObject.Properties['floorCauseClasses'] -and $outcome.floorCauseClasses) { @($outcome.floorCauseClasses) } else { $null }
                 error           = if ($resp.PSObject.Properties['error']) { $resp.error } else { $null }
                 startedAt       = $cellStart.ToString('o')
                 endedAt         = $cellEnd.ToString('o')
@@ -553,6 +554,7 @@ foreach ($fx in $Fixtures) {
                 criticNotes     = $null
                 escalated       = $false
                 claimedDoneBeforeStop = $null
+                floorCauseClasses = $null
                 error           = $_.Exception.Message
                 startedAt       = $cellStart.ToString('o')
                 endedAt         = $cellEnd.ToString('o')

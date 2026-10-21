@@ -85,6 +85,75 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
         }
 
+        [TestMethod]
+        public async Task ReviewAsync_DiffedFileUnreadable_LiftsToConcerns_NotesNameUnreadable()
+        {
+            // Arrange
+            var diff = Snapshot(("src/Calc.cs", "x + y"));
+            var evidence = new RubricEvidence([], false, [], [new OmittedFile("src/Calc.cs", RubricEvidence.Unreadable)]);
+
+            // Act
+            var review = await Review(evidence, diff).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
+            Assert.AreEqual(
+                "Floor: concerns - 1 edited file(s) whose disk content could not be read for the diff check. "
+                + "Judge (score 0.95, not decisive): " + JudgeRationale,
+                review.Notes);
+        }
+
+        [TestMethod]
+        public void DiscreteClamp_StoppedRun_LockedDiffedFile_LLMFail_EscalatesToFail()
+        {
+            // Arrange: the run's own code can hold a lock on its file, so this is not an outage.
+            var root = Path.Combine(Path.GetTempPath(), "aqueen-evidence-floor-" + Guid.NewGuid().ToString("N"));
+            _roots.Add(root);
+            Directory.CreateDirectory(Path.Combine(root, "src"));
+            var full = Path.Combine(root, "src", "Calc.cs");
+            File.WriteAllText(full, "x + y");
+            var contract = CriticTestBuilders.ContractWithCriteria() with
+            {
+                Environment = new EnvironmentSpec(EnvironmentKind.Ide, root, "dotnet test"),
+            };
+            var ledger = new[] { EditEntry("src/Calc.cs", "x - y", "x + y") };
+            var diff = new LedgerDiffSnapshotter().Compute(Ulid.New(), ledger);
+            RubricEvidence evidence;
+            using (new FileStream(full, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                evidence = RubricEvidence.Capture(contract, ledger)!;
+            }
+            var mechanical = Critic.ComputeTypedFloor(OutcomeResult.Stopped, CriticTestBuilders.AllPassCriteria());
+
+            // Act
+            var effective = Critic.ApplyEvidenceFloor(mechanical, Critic.FindEvidenceGaps(evidence, diff));
+            var verdict = Critic.ApplyEscalationCeiling(
+                Critic.ClampToFloor(CriticVerdict.Fail, effective.Verdict, mechanical.Verdict), effective, mechanical.Verdict);
+
+            // Assert
+            var lift = effective.Causes.Single(c => c.Kind != Critic.FloorCauseKind.RunStopped);
+            Assert.AreEqual(RubricEvidence.Unreadable, lift.Detail);
+            Assert.AreEqual(FloorCauseClass.Governance, lift.Class);
+            Assert.AreEqual(CriticVerdict.Fail, verdict, "a lock the run can hold must not cap its own escalation");
+        }
+
+        [TestMethod]
+        [DataRow(RubricEvidence.Unreadable, 0, 1)]
+        [DataRow(RubricEvidence.NotAFile, 1, 0)]
+        [DataRow("binary", 1, 0)]
+        public void FindEvidenceGaps_UnshownDiffedFile_OnlyAReadFailureIsDiskUnreadable(string reason, int mismatch, int unreadable)
+        {
+            // Arrange
+            var diff = Snapshot(("src/Calc.cs", "x + y"));
+            var evidence = new RubricEvidence([], false, [], [new OmittedFile("src/Calc.cs", reason)]);
+
+            // Act
+            var gaps = Critic.FindEvidenceGaps(evidence, diff);
+
+            // Assert
+            Assert.AreEqual(new Critic.EvidenceGaps(0, mismatch, DiskUnreadable: unreadable), gaps);
+        }
+
         [DataTestMethod]
         [DataRow("x + y")]
         [DataRow("x + y\r\n")]
