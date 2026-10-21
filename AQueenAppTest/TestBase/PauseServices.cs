@@ -18,7 +18,8 @@ namespace AQueen.Tests.TestBase
             IWorkingTreeFingerprint fingerprint = null,
             IRunCompletionNotifier notifier = null,
             IProjectStore projects = null,
-            TimeProvider clock = null)
+            TimeProvider clock = null,
+            IRunBindingStore bindings = null)
             => new(
                 index,
                 runStore ?? new RunStore(Path.GetTempPath()),
@@ -26,6 +27,7 @@ namespace AQueen.Tests.TestBase
                 projects ?? new InMemoryProjectStore(TimeProvider.System),
                 fingerprint ?? new FixedFingerprint(),
                 notifier ?? CompletionNotifiers.None,
+                bindings ?? new InMemoryRunBindingStore(TimeProvider.System),
                 clock ?? TimeProvider.System,
                 NullLogger<RunPauseService>.Instance);
     }

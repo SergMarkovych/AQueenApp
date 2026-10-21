@@ -62,5 +62,9 @@ namespace AQueen.App.Data.Runs
         public DateTimeOffset? PauseExpiresAt { get; set; }
 
         public string PauseFingerprint { get; set; }
+
+        // ADR-0021 D3: when the run last went Paused -> Pending on the owner's answer. The
+        // startup pass judges a Pending run's staleness from this, not from CreatedAt.
+        public DateTimeOffset? ResumedAt { get; set; }
     }
 }

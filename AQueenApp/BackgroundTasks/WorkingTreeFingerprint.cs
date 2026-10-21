@@ -19,10 +19,23 @@ namespace AQueen.App.BackgroundTasks
     // (staged, unstaged, untracked; ignored files are not part of it) with a hash of its
     // current content, so a second edit to an already-dirty file still changes it. Outside
     // git: every file WorkingTree walks (build output skipped) with a hash of its content.
+    // Gitignored files are outside the fingerprint, so a change to one never refuses a resume.
+    //
+    // Bounded: the work runs while a resume holds the pause gate and inside the inbox loop,
+    // so past MaxFiles paths or MaxBytes of content to hash it gives up and returns null
+    // (the tree is too large to verify, which refuses the resume). Cancellation is honoured.
     // Singleton: stateless.
     public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger) : IWorkingTreeFingerprint
     {
         internal static readonly TimeSpan GitTimeout = TimeSpan.FromSeconds(30);
+
+        public const int DefaultMaxFiles = 5_000;
+
+        public const long DefaultMaxBytes = 50L * 1024 * 1024;
+
+        internal int MaxFiles { get; init; } = DefaultMaxFiles;
+
+        internal long MaxBytes { get; init; } = DefaultMaxBytes;
 
         public async Task<string> ComputeAsync(string workingDir, CancellationToken ct)
         {
@@ -31,9 +44,17 @@ namespace AQueen.App.BackgroundTasks
                 return null;
             }
 
+            ct.ThrowIfCancellationRequested();
+            var budget = new Budget(MaxFiles, MaxBytes);
             try
             {
-                return await GitFingerprintAsync(workingDir, ct).ConfigureAwait(false) ?? TreeFingerprint(workingDir);
+                return await GitFingerprintAsync(workingDir, budget, ct).ConfigureAwait(false)
+                    ?? await TreeFingerprintAsync(workingDir, budget, ct).ConfigureAwait(false);
+            }
+            catch (TreeTooLargeException ex)
+            {
+                logger.LogWarning("The working tree of {WorkingDir} is too large to fingerprint: {Reason}.", workingDir, ex.Message);
+                return null;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException)
             {
@@ -43,7 +64,7 @@ namespace AQueen.App.BackgroundTasks
         }
 
         // Null when the dir is not inside a git work tree with a commit (or git is missing).
-        private static async Task<string> GitFingerprintAsync(string workingDir, CancellationToken ct)
+        private static async Task<string> GitFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
         {
             var revParse = await RunGitAsync(workingDir, ["rev-parse", "--show-toplevel", "--verify", "HEAD"], ct).ConfigureAwait(false);
             if (revParse is null)
@@ -73,7 +94,7 @@ namespace AQueen.App.BackgroundTasks
                 text.Append(record).Append('\n');
                 if (record.Length > 3)
                 {
-                    text.Append(ContentHash(Path.Combine(topLevel, record[3..]))).Append('\n');
+                    text.Append(await ContentHashAsync(Path.Combine(topLevel, record[3..]), budget, ct).ConfigureAwait(false)).Append('\n');
                 }
 
                 // A rename or copy is followed by its source path, which is not a record.
@@ -86,33 +107,68 @@ namespace AQueen.App.BackgroundTasks
             return Sha256(text.ToString());
         }
 
-        private static string TreeFingerprint(string workingDir)
+        private static async Task<string> TreeFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
         {
-            if (!WorkingTree.TryEnumerate(workingDir, out var entries))
+            // The walk stops one entry past the cap, so an oversized tree is never listed in full.
+            if (!WorkingTree.TryEnumerate(workingDir, out var entries, budget.MaxFiles))
             {
-                throw new InvalidOperationException($"The working tree under {workingDir} is too large to fingerprint.");
+                throw new TreeTooLargeException($"more than {budget.MaxFiles} files");
             }
 
             var text = new StringBuilder("tree\n");
             foreach (var entry in entries.OrderBy(e => e.RelativePath, StringComparer.Ordinal))
             {
                 text.Append(entry.RelativePath).Append('\n');
-                text.Append(entry.LinkTarget is { } target ? "link:" + target : ContentHash(entry.FullPath)).Append('\n');
+                text.Append(entry.LinkTarget is { } target
+                        ? "link:" + target
+                        : await ContentHashAsync(entry.FullPath, budget, ct).ConfigureAwait(false))
+                    .Append('\n');
             }
 
             return Sha256(text.ToString());
         }
 
-        private static string ContentHash(string path)
+        // Each hashed file spends one of the file budget and its length of the byte budget,
+        // checked before it is read.
+        private static async Task<string> ContentHashAsync(string path, Budget budget, CancellationToken ct)
         {
+            ct.ThrowIfCancellationRequested();
+            budget.Spend(path is not null && File.Exists(path) ? new FileInfo(path).Length : 0);
             if (path is null || !File.Exists(path))
             {
                 return Directory.Exists(path) ? "dir" : "absent";
             }
 
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            return Convert.ToHexString(SHA256.HashData(stream));
+            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true);
+            await using (stream.ConfigureAwait(false))
+            {
+                return Convert.ToHexString(await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false));
+            }
         }
+
+        private sealed class Budget(int maxFiles, long maxBytes)
+        {
+            private int _files;
+            private long _bytes;
+
+            public int MaxFiles => maxFiles;
+
+            public void Spend(long bytes)
+            {
+                if (++_files > maxFiles)
+                {
+                    throw new TreeTooLargeException($"more than {maxFiles} changed files");
+                }
+
+                _bytes += bytes;
+                if (_bytes > maxBytes)
+                {
+                    throw new TreeTooLargeException($"more than {maxBytes / (1024 * 1024)} MB of changed content");
+                }
+            }
+        }
+
+        private sealed class TreeTooLargeException(string message) : Exception(message);
 
         private static string Sha256(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 

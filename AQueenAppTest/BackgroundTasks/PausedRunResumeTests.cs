@@ -207,7 +207,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             // Assert
             Assert.AreEqual(RunErrorCodes.Conflict, result.Error.Code);
-            StringAssert.Contains(result.Error.Message, "could not be read");
+            StringAssert.Contains(result.Error.Message, "too large to verify");
             Assert.AreEqual(RunStatus.Paused, host.Index.Get(runId).Status);
         }
 
@@ -382,6 +382,100 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(runId, queued);
             var answers = (await ReadJournalAsync(runId).ConfigureAwait(false)).Where(e => e.Kind == IdeAnt.AskOwnerKind).ToList();
             Assert.AreEqual("\"answered\"", answers.Single().ResultJson, "the journaled answer stands; the later one is not written");
+        }
+
+        // Critic blocker on #211: a resumed run keeps its CreatedAt, and the AB#838 startup
+        // pass used to fail a Pending row older than its 24h window — losing the answer.
+        [TestMethod]
+        public async Task ARunResumedDaysAfterItWasCreated_SurvivesARestartBeforeItIsDriven()
+        {
+            // Arrange — paused on day 0, answered on day 2, and the host restarts before the
+            // executor picks it up.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            _clock.Now += TimeSpan.FromDays(2);
+            var answered = await first.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(answered.IsSuccess, answered.Error?.Message);
+            Assert.AreEqual(RunStatus.Pending, second.Index.Get(runId).Status, "a resumed run is not stale for its creation time");
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+            Assert.AreEqual(_clock.Now, second.Index.Get(runId).ResumedAt);
+        }
+
+        [TestMethod]
+        public async Task AResumedRunWithAJournaledAnswer_IsRequeued_EvenPastThePendingWindow()
+        {
+            // Arrange — answered, then the host stays down longer than the Pending window.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            await first.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            _clock.Now += TimeSpan.FromDays(3);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Pending, second.Index.Get(runId).Status, "the owner's answer is never thrown away as stale");
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+        }
+
+        // SHOULD-FIX 2: a pause notice Comms could not deliver is owed, and the next start's
+        // notice drain sends it, once.
+        [TestMethod]
+        public async Task APauseNoticeCommsCouldNotDeliver_IsSentOnceByTheNextStart()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            first.Comms.FailNotify = true;
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+            var third = StartProcess();
+            await third.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status);
+            var notice = second.Comms.Notifications.Single();
+            StringAssert.StartsWith(notice.Text, $"Run {RunText.ShortId(runId)} paused, waiting for your answer: {Question}");
+            Assert.AreEqual(Thread, notice.MessageThreadId);
+            Assert.AreEqual(0, third.Comms.Notifications.Count, "a delivered pause notice is not sent again");
+        }
+
+        [TestMethod]
+        public async Task APauseNoticeCommsCouldNotDeliver_IsRetriedWithoutARestart_Once()
+        {
+            // Arrange
+            var host = StartProcess();
+            await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            host.Comms.FailNotify = true;
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            host.Comms.FailNotify = false;
+
+            // Act — the sweeper's periodic pass.
+            var sent = await host.Pauses.SendOwedPauseNoticesAsync(CancellationToken.None).ConfigureAwait(false);
+            var again = await host.Pauses.SendOwedPauseNoticesAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, sent);
+            Assert.AreEqual(0, again);
+            Assert.AreEqual(1, host.Comms.Notifications.Count);
         }
 
         [TestMethod]

@@ -154,7 +154,8 @@ namespace AQueen.App.Business.Project
                     continue;
                 }
 
-                if (run.Status is RunStatus.Pending or RunStatus.Running)
+                // ADR-0021 D3: a Paused run is unfinished too, so it blocks the archive / folder move.
+                if (run.Status is RunStatus.Pending or RunStatus.Running or RunStatus.Paused)
                 {
                     active++;
                 }
@@ -333,7 +334,7 @@ namespace AQueen.App.Business.Project
                 }
 
                 stats.TryGetValue(projectId, out var current);
-                var active = run.Status is RunStatus.Pending or RunStatus.Running ? 1 : 0;
+                var active = run.Status is RunStatus.Pending or RunStatus.Running or RunStatus.Paused ? 1 : 0;
                 stats[projectId] = new ProjectTaskStats(
                     current.Active + active,
                     current.LastTaskAt is { } last && last >= run.CreatedAt ? last : run.CreatedAt);

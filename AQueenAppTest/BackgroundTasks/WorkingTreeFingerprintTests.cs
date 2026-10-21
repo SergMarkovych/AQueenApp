@@ -57,6 +57,55 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreNotEqual(before, edited);
         }
 
+        // SHOULD-FIX 1: the fingerprint is bounded. Past its file-count or byte cap it gives
+        // up (null), which refuses a resume, instead of hashing an unbounded tree.
+        [TestMethod]
+        public async Task OutsideGit_MoreFilesThanTheCap_IsNotFingerprinted()
+        {
+            // Arrange
+            var capped = new WorkingTreeFingerprint(NullLogger<WorkingTreeFingerprint>.Instance) { MaxFiles = 2 };
+            await File.WriteAllTextAsync(Path.Combine(_dir, "src", "b.cs"), "b").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_dir, "src", "c.cs"), "c").ConfigureAwait(false);
+
+            // Act + Assert
+            Assert.IsNull(await capped.ComputeAsync(_dir, CancellationToken.None).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task MoreBytesThanTheCap_IsNotFingerprinted()
+        {
+            // Arrange
+            var capped = new WorkingTreeFingerprint(NullLogger<WorkingTreeFingerprint>.Instance) { MaxBytes = 16 };
+            await File.WriteAllTextAsync(Path.Combine(_dir, "src", "big.log"), new string('x', 64)).ConfigureAwait(false);
+
+            // Act + Assert
+            Assert.IsNull(await capped.ComputeAsync(_dir, CancellationToken.None).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task InGit_MoreChangedFilesThanTheCap_IsNotFingerprinted()
+        {
+            // Arrange
+            InitRepo();
+            var capped = new WorkingTreeFingerprint(NullLogger<WorkingTreeFingerprint>.Instance) { MaxFiles = 1 };
+            await File.WriteAllTextAsync(Path.Combine(_dir, "src", "b.cs"), "b").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_dir, "src", "c.cs"), "c").ConfigureAwait(false);
+
+            // Act + Assert
+            Assert.IsNull(await capped.ComputeAsync(_dir, CancellationToken.None).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task ACancelledFingerprint_Throws()
+        {
+            // Arrange
+            using var cts = new CancellationTokenSource();
+            await cts.CancelAsync().ConfigureAwait(false);
+
+            // Act + Assert
+            await Assert.ThrowsAsync<OperationCanceledException>(() => _fingerprint.ComputeAsync(_dir, cts.Token)).ConfigureAwait(false);
+        }
+
         [TestMethod]
         public async Task OutsideGit_BuildOutputIsIgnored()
         {

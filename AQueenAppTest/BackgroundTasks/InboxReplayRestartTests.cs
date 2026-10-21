@@ -482,6 +482,8 @@ namespace AQueen.Tests.BackgroundTasks
 
             public void MarkTopicClosed(string runId) => inner.MarkTopicClosed(runId);
 
+            public void MarkPauseNotified(string runId) => inner.MarkPauseNotified(runId);
+
             public RunBinding Get(string runId) => inner.Get(runId);
 
             public IReadOnlyList<RunBinding> GetAwaitingCompletionNotice() => inner.GetAwaitingCompletionNotice();

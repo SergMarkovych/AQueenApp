@@ -29,7 +29,7 @@ namespace AQueen.Messages
         // Archived projects keep their run history but cannot start new runs.
         public bool Archived { get; set; }
 
-        // Runs attributed to the project that are Pending or Running.
+        // Runs attributed to the project that are Pending, Running or Paused.
         public int ActiveTaskCount { get; set; }
 
         // CreatedAt of the project's most recent run; null when it has none.

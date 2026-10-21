@@ -87,6 +87,10 @@ namespace AQueen.Tests.Data.Runs
             Assert.AreEqual(pause, index.Get(LegacyRunId).Pause);
             Assert.IsTrue(index.ResumePaused(LegacyRunId));
             Assert.AreEqual(RunStatus.Pending, index.Get(LegacyRunId).Status);
+            Assert.IsNotNull(index.Get(LegacyRunId).ResumedAt, "a resume is stamped");
+            var bindings = new EfRunBindingStore(factory, TimeProvider.System);
+            bindings.MarkPauseNotified(LegacyRunId);
+            Assert.IsNotNull(bindings.Get(LegacyRunId).PauseNotifiedAt);
         }
 
         [TestMethod]
@@ -143,6 +147,9 @@ namespace AQueen.Tests.Data.Runs
                 Assert.AreEqual(0, ColumnCount(context, "Run", "PausedStep"));
                 Assert.AreEqual(0, ColumnCount(context, "Run", "PauseExpiresAt"));
                 Assert.AreEqual(0, ColumnCount(context, "Project", "PauseTtlDays"));
+                Assert.AreEqual(0, ColumnCount(context, "Run", "ResumedAt"));
+                Assert.AreEqual(0, ColumnCount(context, "RunBinding", "PauseNotifiedAt"));
+                Assert.AreEqual(1, ColumnCount(context, "RunBinding", "CompletionNotifiedAt"), "Down keeps the phase 1 binding columns");
                 Assert.AreEqual(1, ColumnCount(context, "Run", "ChannelId"), "Down keeps the earlier columns");
                 Assert.AreEqual("Telegram", Scalar(context, $"SELECT Source AS Value FROM Run WHERE RunId = {runningId}"),
                     "Down keeps Run.Source, which the previous migration's model lacks (no table rebuild)");

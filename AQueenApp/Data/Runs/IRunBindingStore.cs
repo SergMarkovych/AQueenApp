@@ -6,7 +6,8 @@ namespace AQueen.App.Data.Runs
         int? ThreadId,
         DateTimeOffset BoundAt,
         DateTimeOffset? CompletionNotifiedAt,
-        DateTimeOffset? TopicClosedAt);
+        DateTimeOffset? TopicClosedAt,
+        DateTimeOffset? PauseNotifiedAt = null);
 
     // ADR-0021 D1: the durable run -> (channel, topic) binding. The in-memory
     // IRunChannelMap / IRunTopicMap / owner-bound set are caches over it, rebuilt at
@@ -25,6 +26,9 @@ namespace AQueen.App.Data.Runs
         bool MarkCompletionNotified(string runId);
 
         void MarkTopicClosed(string runId);
+
+        // ADR-0021 D3: the run's latest pause notice was delivered. No-op for an unbound run.
+        void MarkPauseNotified(string runId);
 
         // Null when the run is not bound.
         RunBinding Get(string runId);

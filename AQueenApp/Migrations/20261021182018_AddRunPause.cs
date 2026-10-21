@@ -48,6 +48,18 @@ namespace AQueen.App.Migrations
                 table: "Project",
                 type: "INTEGER",
                 nullable: true);
+
+            migrationBuilder.AddColumn<DateTimeOffset>(
+                name: "ResumedAt",
+                table: "Run",
+                type: "TEXT",
+                nullable: true);
+
+            migrationBuilder.AddColumn<DateTimeOffset>(
+                name: "PauseNotifiedAt",
+                table: "RunBinding",
+                type: "TEXT",
+                nullable: true);
         }
 
         /// <inheritdoc />
@@ -61,12 +73,13 @@ namespace AQueen.App.Migrations
             // Plain DROP COLUMN, not EF's SQLite table rebuild: the rebuild recreates Run from
             // the previous migration's model, and AddInboxReceipt's model lacks Run.Source
             // (AddRunSource was merged in parallel), so a rebuild would silently drop Source.
-            foreach (var column in new[] { "PauseExpiresAt", "PauseFingerprint", "PausedAt", "PausedQuestion", "PausedStep" })
+            foreach (var column in new[] { "PauseExpiresAt", "PauseFingerprint", "PausedAt", "PausedQuestion", "PausedStep", "ResumedAt" })
             {
                 migrationBuilder.Sql($"ALTER TABLE \"Run\" DROP COLUMN \"{column}\";");
             }
 
             migrationBuilder.Sql("ALTER TABLE \"Project\" DROP COLUMN \"PauseTtlDays\";");
+            migrationBuilder.Sql("ALTER TABLE \"RunBinding\" DROP COLUMN \"PauseNotifiedAt\";");
         }
     }
 }

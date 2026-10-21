@@ -111,11 +111,11 @@ namespace AQueen.App.BackgroundTasks
         // can answer inside the topic. Not recorded as a completion notice.
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A pause notice that fails to reach the owner must not fail the pause.")]
-        public async Task NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, CancellationToken ct)
+        public async Task<bool> NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(aqueenRunId) || !_ownerRuns.ContainsKey(aqueenRunId))
             {
-                return;
+                return false;
             }
 
             var channelId = channelMap.Get(aqueenRunId);
@@ -138,6 +138,7 @@ namespace AQueen.App.BackgroundTasks
                     new NotifyMessage { Text = text, ChannelId = channelId, Severity = Severity.Info, MessageThreadId = threadId },
                     ct).ConfigureAwait(false);
                 logger.LogInformation("Told the owner run {RunId} is paused until {ExpiresAt}.", aqueenRunId, expiresAt);
+                return true;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -145,7 +146,8 @@ namespace AQueen.App.BackgroundTasks
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Failed to tell the owner run {RunId} is paused.", aqueenRunId);
+                logger.LogWarning(ex, "Failed to tell the owner run {RunId} is paused; the notice stays owed.", aqueenRunId);
+                return false;
             }
         }
 

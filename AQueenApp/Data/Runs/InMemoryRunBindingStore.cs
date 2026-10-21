@@ -41,6 +41,12 @@ namespace AQueen.App.Data.Runs
             Update(runId, b => b.TopicClosedAt is null ? b with { TopicClosedAt = now } : null);
         }
 
+        public void MarkPauseNotified(string runId)
+        {
+            var now = _clock.GetUtcNow();
+            Update(runId, b => b with { PauseNotifiedAt = now });
+        }
+
         public RunBinding Get(string runId)
         {
             lock (_gate)

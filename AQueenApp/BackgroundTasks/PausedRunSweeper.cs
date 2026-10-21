@@ -6,7 +6,7 @@ namespace AQueen.App.BackgroundTasks
 {
     // ADR-0021 D3: the periodic leg of pause expiry, so an unanswered pause ends (and its
     // topic closes) on time rather than at the next answer or restart. The startup scan
-    // and every answer expire pauses too.
+    // and every answer expire pauses too. Each tick also re-sends owed pause notices.
     public sealed class PausedRunSweeper(
         IRunPauseService pauses,
         TimeProvider clock,
@@ -41,6 +41,9 @@ namespace AQueen.App.BackgroundTasks
                 {
                     logger.LogInformation("Stopped {Count} paused run(s) whose pause expired.", expired);
                 }
+
+                // ADR-0021 D3: a pause notice Comms did not take is retried without a restart.
+                await pauses.SendOwedPauseNoticesAsync(ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

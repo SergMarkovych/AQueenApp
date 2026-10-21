@@ -112,6 +112,13 @@ namespace AQueen.App.Data.Runs
 
         // ADR-0021 D3: what the run paused on; set only while it is Paused.
         public RunPause Pause { get; set; }
+
+        // ADR-0021 D3: when the owner's answer last moved the run Paused -> Pending. Its
+        // age since then, not since CreatedAt, is what makes a Pending run stale.
+        public DateTimeOffset? ResumedAt { get; set; }
+
+        // The moment the run last asked for an executor: its creation, or its latest resume.
+        public DateTimeOffset QueuedAt => ResumedAt is { } resumed && resumed > CreatedAt ? resumed : CreatedAt;
     }
 
     // ADR-0021 D3: a Paused run's open question. Step is the IdeAnt step whose ask_owner
@@ -170,7 +177,7 @@ namespace AQueen.App.Data.Runs
         bool MarkPaused(string runId, RunPause pause);
 
         // ADR-0021 D3: a Paused run whose answer is journaled goes back to Pending (the pause
-        // is cleared), ready to be enqueued for journal replay.
+        // is cleared, ResumedAt is stamped), ready to be enqueued for journal replay.
         bool ResumePaused(string runId);
     }
 }

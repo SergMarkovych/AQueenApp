@@ -240,6 +240,11 @@ namespace AQueen.App.BackgroundTasks
         // AB#838: Pending rows in creation order (the run id, a ULID, breaks a tie). Each
         // is either enqueued (and added to `resumed`, so the drain leaves it alone) or
         // failed, by its age alone. A row whose step throws stays Pending for the next start.
+        //
+        // ADR-0021 D3: the age runs from the row's last request for an executor — its latest
+        // resume when it has one (RunRecord.QueuedAt) — and a row whose owner answer is in
+        // its journal (a resumed pause) is re-enqueued whatever its age: that answer is never
+        // thrown away as stale.
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "One bad Pending row must not cost the rest of the pass or host startup.")]
         private async Task RequeuePendingRunsAsync(
@@ -256,7 +261,7 @@ namespace AQueen.App.BackgroundTasks
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    if (now - record.CreatedAt <= _pendingRequeueWindow)
+                    if (now - record.QueuedAt <= _pendingRequeueWindow || await HasJournaledAnswerAsync(record, ct).ConfigureAwait(false))
                     {
                         await RequeuePendingRunAsync(record, awaitingNotice.GetValueOrDefault(record.RunId), ct).ConfigureAwait(false);
                         resumed.Add(record.RunId);
@@ -265,8 +270,8 @@ namespace AQueen.App.BackgroundTasks
                     else if (runIndex.Fail(record.RunId, RunInterruption.StalePendingReason, RunStatus.Pending))
                     {
                         logger.LogWarning(
-                            "Run {RunId} was still Pending from {CreatedAt}, older than the {Window} re-enqueue window; marked Failed ({Reason}).",
-                            record.RunId, record.CreatedAt, _pendingRequeueWindow, RunInterruption.StalePendingReason);
+                            "Run {RunId} was still Pending from {QueuedAt}, older than the {Window} re-enqueue window; marked Failed ({Reason}).",
+                            record.RunId, record.QueuedAt, _pendingRequeueWindow, RunInterruption.StalePendingReason);
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -283,6 +288,17 @@ namespace AQueen.App.BackgroundTasks
             {
                 logger.LogInformation("Startup resumption re-enqueued {Count} Pending run(s).", requeued);
             }
+        }
+
+        private async Task<bool> HasJournaledAnswerAsync(RunRecord record, CancellationToken ct)
+        {
+            if (!Ulid.TryParse(record.RunId, out var runUlid) || !runStore.HasJournal(runUlid))
+            {
+                return false;
+            }
+
+            var journal = await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
+            return journal.Any(e => string.Equals(e.Kind, IdeAnt.AskOwnerKind, StringComparison.Ordinal));
         }
 
         private async Task RequeuePendingRunAsync(RunRecord record, RunBinding binding, CancellationToken ct)
@@ -339,6 +355,9 @@ namespace AQueen.App.BackgroundTasks
 
                     await SendMissedNoticeAsync(due[i].Binding, due[i].Record, capped.Token).ConfigureAwait(false);
                 }
+
+                // ADR-0021 D3: then the pause notices Comms did not take before the restart.
+                await pauses.SendOwedPauseNoticesAsync(capped.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

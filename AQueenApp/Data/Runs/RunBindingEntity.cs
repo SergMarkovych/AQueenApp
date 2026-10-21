@@ -16,5 +16,9 @@ namespace AQueen.App.Data.Runs
         public DateTimeOffset? CompletionNotifiedAt { get; set; }
 
         public DateTimeOffset? TopicClosedAt { get; set; }
+
+        // ADR-0021 D3: when the latest pause notice was delivered. A pause after it (or none
+        // at all) is owed one, which the notice drain re-sends.
+        public DateTimeOffset? PauseNotifiedAt { get; set; }
     }
 }

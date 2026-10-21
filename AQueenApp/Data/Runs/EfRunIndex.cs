@@ -159,10 +159,12 @@ namespace AQueen.App.Data.Runs
 
         public bool ResumePaused(string runId)
         {
+            var resumedAt = _clock.GetUtcNow();
             using var context = _contextFactory.CreateDbContext();
             return Live(context, runId, RunStatus.Paused)
                 .ExecuteUpdate(s => s
                     .SetProperty(x => x.Status, RunStatus.Pending)
+                    .SetProperty(x => x.ResumedAt, resumedAt)
                     .SetProperty(x => x.PausedStep, (int?)null)
                     .SetProperty(x => x.PausedQuestion, (string)null)
                     .SetProperty(x => x.PausedAt, (DateTimeOffset?)null)
@@ -213,6 +215,7 @@ namespace AQueen.App.Data.Runs
                 Mode = entity.Mode ?? RunMode.Governed,
                 ProjectId = entity.ProjectId,
                 Source = entity.Source,
+                ResumedAt = entity.ResumedAt,
                 Pause = entity is { Status: RunStatus.Paused, PausedStep: { } step, PausedAt: { } pausedAt, PauseExpiresAt: { } expiresAt }
                     ? new RunPause(step, entity.PausedQuestion ?? string.Empty, pausedAt, expiresAt, entity.PauseFingerprint)
                     : null,

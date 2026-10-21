@@ -661,6 +661,27 @@ namespace AQueen.Tests.Business.Project
             Assert.IsFalse(_store.Get(alpha.ProjectId).Archived);
         }
 
+        // ADR-0021 D3: a Paused run is unfinished business: it blocks archiving and counts as active.
+        [TestMethod]
+        public async Task ArchiveProjectAsync_WithAPausedRun_FailsConflict_AndThePausedRunCountsAsActive()
+        {
+            // Arrange
+            var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
+            var run = _index.Register("g", _dirA, projectId: alpha.ProjectId);
+            _index.MarkRunning(run.RunId);
+            var now = DateTimeOffset.UtcNow;
+            _index.MarkPaused(run.RunId, new RunPause(1, "q?", now, now.AddDays(7), "tree"));
+
+            // Act
+            var result = await _facade.ArchiveProjectAsync(alpha.ProjectId).ConfigureAwait(false);
+            var listed = await _facade.GetProjectAsync(alpha.ProjectId).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(ProjectErrorCodes.Conflict, result.Error?.Code);
+            Assert.IsFalse(_store.Get(alpha.ProjectId).Archived);
+            Assert.AreEqual(1, listed.Value.ActiveTaskCount);
+        }
+
         [TestMethod]
         public async Task ArchiveProjectAsync_WithARunningRunInItsDirectory_FailsConflict()
         {

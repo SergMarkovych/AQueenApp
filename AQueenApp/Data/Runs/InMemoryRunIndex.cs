@@ -135,6 +135,7 @@ namespace AQueen.App.Data.Runs
             {
                 record.Status = RunStatus.Pending;
                 record.Pause = null;
+                record.ResumedAt = _clock.GetUtcNow();
             });
 
         // The in-memory compare-and-swap: one lock makes the status check and the write a

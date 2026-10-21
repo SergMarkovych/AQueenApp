@@ -106,6 +106,9 @@ namespace AQueen.App.Migrations
                     b.Property<DateTimeOffset?>("CompletionNotifiedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<DateTimeOffset?>("PauseNotifiedAt")
+                        .HasColumnType("TEXT");
+
                     b.Property<int?>("ThreadId")
                         .HasColumnType("INTEGER");
 
@@ -171,6 +174,9 @@ namespace AQueen.App.Migrations
 
                     b.Property<string>("ProjectId")
                         .HasMaxLength(26)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("ResumedAt")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Source")

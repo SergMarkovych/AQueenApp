@@ -33,8 +33,9 @@ namespace AQueen.App.BackgroundTasks
 
         // ADR-0021 D3: the run paused on `question` until `expiresAt`. Posted in the run's
         // topic; NOT a completion notice: the run stays registered and its topic open.
-        // No-ops for an unregistered run. Default no-op for a notifier with no owner.
-        Task NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, CancellationToken ct) => Task.CompletedTask;
+        // No-ops for an unregistered run. Default no-op for a notifier with no owner. True
+        // only when the notice was delivered; a false one stays owed (RunPauseService).
+        Task<bool> NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, CancellationToken ct) => Task.FromResult(false);
 
         // ADR-0021 D3: a free-text notice in a registered run's topic (e.g. a refused
         // resume). No-ops for an unregistered run; changes no registration or binding.

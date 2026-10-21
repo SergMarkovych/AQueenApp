@@ -52,6 +52,11 @@ namespace AQueen.App.BackgroundTasks
         // resume's journal write and its status write). The working tree is checked again as
         // on any resume; a refusal keeps the run Paused and tells the owner in its topic.
         Task<RunResumeResult> FinishInterruptedResumeAsync(string runId, CancellationToken ct);
+
+        // A pause notice Comms did not take is owed (the binding's PauseNotifiedAt is older
+        // than the pause, or unset). Sends each owed one, records it, and returns how many
+        // went out. Run by the startup notice drain and the periodic sweeper.
+        Task<int> SendOwedPauseNoticesAsync(CancellationToken ct);
     }
 
     // Singleton: one gate serializes every pause transition in this process, so two answers
@@ -69,12 +74,16 @@ namespace AQueen.App.BackgroundTasks
         IProjectStore projectStore,
         IWorkingTreeFingerprint fingerprint,
         IRunCompletionNotifier notifier,
+        IRunBindingStore bindingStore,
         TimeProvider clock,
         ILogger<RunPauseService> logger) : IRunPauseService, IDisposable
     {
         internal const int MaxQuestionLength = 4000;
 
         private readonly SemaphoreSlim _gate = new(1, 1);
+
+        // The drain and the sweeper never send the same owed notice twice at once.
+        private readonly SemaphoreSlim _noticeGate = new(1, 1);
 
         public async Task<bool> PauseAsync(string runId, int step, string question, CancellationToken ct)
         {
@@ -106,7 +115,7 @@ namespace AQueen.App.BackgroundTasks
             }
 
             logger.LogInformation("Run {RunId} paused at step {Step} until {ExpiresAt}.", runId, step, pause.ExpiresAt);
-            await notifier.NotifyPausedAsync(runId, pause.Question, pause.ExpiresAt, ct).ConfigureAwait(false);
+            await SendPauseNoticeAsync(runId, pause, ct).ConfigureAwait(false);
             return true;
         }
 
@@ -188,7 +197,50 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        public void Dispose() => _gate.Dispose();
+        public async Task<int> SendOwedPauseNoticesAsync(CancellationToken ct)
+        {
+            await _noticeGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var now = clock.GetUtcNow();
+                var sent = 0;
+                foreach (var record in runIndex.GetAll())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (record is { Status: RunStatus.Paused, Pause: { } pause } && !pause.IsExpired(now)
+                        && bindingStore.Get(record.RunId) is { } binding
+                        && (binding.PauseNotifiedAt is not { } notifiedAt || notifiedAt < pause.PausedAt)
+                        && await SendPauseNoticeAsync(record.RunId, pause, ct).ConfigureAwait(false))
+                    {
+                        logger.LogInformation("Sent the owed pause notice of run {RunId}.", record.RunId);
+                        sent++;
+                    }
+                }
+
+                return sent;
+            }
+            finally
+            {
+                _noticeGate.Release();
+            }
+        }
+
+        public void Dispose()
+        {
+            _gate.Dispose();
+            _noticeGate.Dispose();
+        }
+
+        private async Task<bool> SendPauseNoticeAsync(string runId, RunPause pause, CancellationToken ct)
+        {
+            if (!await notifier.NotifyPausedAsync(runId, pause.Question, pause.ExpiresAt, ct).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            bindingStore.MarkPauseNotified(runId);
+            return true;
+        }
 
         private async Task<RunResumeResult> ResumeLockedAsync(string runId, string answer, CancellationToken ct)
         {
@@ -253,7 +305,9 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogWarning("Run {RunId} not resumed: the working tree {WorkingDir} could not be fingerprinted, at the pause or now.", runId, record.WorkingDir);
                 return new RunResumeResult(
                     RunResumeStatus.WorkingTreeChanged,
-                    $"Run {shortId} cannot resume: its working tree could not be read, so it cannot be shown to be unchanged since the pause. Stop the run and start it again.");
+                    $"Run {shortId} cannot resume: its working tree could not be verified, at the pause or now (unreadable, or too large to verify: "
+                        + $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} changed files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024)} MB of changed content), "
+                        + "so it cannot be shown to be unchanged since the pause. Shrink or commit the changes and answer again, or stop the run.");
             }
 
             if (!string.Equals(pause.Fingerprint, tree, StringComparison.Ordinal))
@@ -261,7 +315,7 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogWarning("Run {RunId} not resumed: its working tree {WorkingDir} changed since the pause.", runId, record.WorkingDir);
                 return new RunResumeResult(
                     RunResumeStatus.WorkingTreeChanged,
-                    $"Run {shortId} cannot resume: its working tree changed while it was paused (a commit, or edited or new files), "
+                    $"Run {shortId} cannot resume: its working tree changed while it was paused (a commit, or edited or new files; gitignored files are not checked), "
                         + "so it would continue on files it has not seen. Restore the tree and answer again, or stop the run.");
             }
 
