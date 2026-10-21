@@ -239,7 +239,7 @@ public sealed class Critic
         var rationale = judgeResults[matchIndex >= 0 ? matchIndex : 0].Rationale;
 
         var threshold = _policy.L2Threshold;
-        var verdict = CombineScoreOnFloor(floor, score, threshold);
+        var verdict = ApplyEscalationCeiling(CombineScoreOnFloor(floor, score, threshold), effective, mechanicalFloor);
         var notes = ComposeNotes(verdict, score, threshold, rationale, effective, runResult);
 
         // Mechanical floor, deliberately not the lifted one: GateL1 reports the Layer-1
@@ -292,7 +292,8 @@ public sealed class Critic
 
         var mechanical = ComputeTypedFloor(runResult, successCriteria);
         var mechanicalFloor = mechanical.Verdict;
-        var floor = ApplyMemoryFloor(mechanical, provenance, memoryUnavailableReason).Verdict;
+        var effective = ApplyMemoryFloor(mechanical, provenance, memoryUnavailableReason);
+        var floor = effective.Verdict;
 
         var tools = new[]
         {
@@ -328,7 +329,7 @@ public sealed class Critic
             ? ParseToolInput(toolUse.Input)
             : ParseTextFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
 
-        return (ClampToFloor(rawVerdict, floor, mechanicalFloor), rawNotes);
+        return (ApplyEscalationCeiling(ClampToFloor(rawVerdict, floor, mechanicalFloor), effective, mechanicalFloor), rawNotes);
     }
 
     // Layer 1 (deterministic oracle, spec §9 / ADR-003): the mechanical floor.
@@ -768,6 +769,18 @@ public sealed class Critic
             return CriticVerdict.Concerns;
         }
         return raised;
+    }
+
+    // AB#776 / ADR-0020 ceiling rule, after the clamp on every path: a cause whose class
+    // CapsEscalation removes the L2 escalation, never the floor.
+    internal static CriticVerdict ApplyEscalationCeiling(CriticVerdict verdict, TypedFloor floor, CriticVerdict mechanicalFloor)
+    {
+        if (!floor.Causes.Any(c => CapsEscalation(c.Class)))
+        {
+            return verdict;
+        }
+        var ceiling = (CriticVerdict)Math.Max((int)mechanicalFloor, (int)CriticVerdict.Concerns);
+        return (CriticVerdict)Math.Min((int)verdict, (int)ceiling);
     }
 
     internal static (double Score, string Rationale) ParseAssessmentInput(JsonElement input)
