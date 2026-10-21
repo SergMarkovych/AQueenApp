@@ -32,19 +32,19 @@ public sealed record LightLaneAuditRequest(
     RubricEvidence? RubricEvidence,
     AcceptanceDecision Decision);
 
-// ADR-0023 D5: the post-hoc audit sample. TrySubmitAsync runs on the run's path: it samples,
-// persists a signed pending marker next to the run, and enqueues; the judge runs later on
-// LightLaneAuditService, off the critical path. force bypasses the sample (tampering).
+// ADR-0023 D5: the post-hoc audit sample. TrySubmitAsync runs on the run's path: it samples
+// and enqueues; the judge runs later on LightLaneAuditService, off the critical path. force
+// bypasses the sample (tampering). Nothing is written to the run tree here, so no file there
+// tells run code whether it was sampled; durability comes from RederiveAsync on start.
 public interface ILightLaneAuditQueue
 {
-    // True when the audit was persisted and queued.
+    // True when the audit was queued.
     Task<bool> TrySubmitAsync(LightLaneAuditRequest request, bool force, CancellationToken ct);
 }
 
 // Singleton. The sample is keyed by the server secret: an HMAC under the ledger key with a
-// domain label of its own, so run code cannot compute whether its run will be audited.
-// Bounded so a stalled judge cannot grow memory without limit; a request that does not fit
-// keeps its pending marker and is restored on the next start.
+// domain label of its own. Bounded so a stalled judge cannot grow memory without limit; a
+// request that does not fit is re-derived on the next start.
 public sealed class LightLaneAuditQueue(
     IOptions<AcceptancePolicy> policy,
     ILedgerChainSigner signer,
@@ -54,7 +54,6 @@ public sealed class LightLaneAuditQueue(
     internal const int Capacity = 256;
 
     private const string SampleDomain = "aqueen-light-lane-audit-sample-v1";
-    private const string PendingDomain = "aqueen-light-lane-audit-pending-v1:";
 
     private readonly double _sampleRate = (policy ?? throw new ArgumentNullException(nameof(policy))).Value.SampleRate;
 
@@ -71,10 +70,9 @@ public sealed class LightLaneAuditQueue(
             return false;
         }
 
-        await PersistPendingAsync(request, ct).ConfigureAwait(false);
         if (!_channel.Writer.TryWrite(request))
         {
-            logger.LogWarning("Light-lane audit queue is full; run {RunId} stays pending and is restored on the next start.", request.RunId);
+            logger.LogWarning("Light-lane audit queue is full; run {RunId} is re-derived on the next start.", request.RunId);
             return false;
         }
 
@@ -82,25 +80,38 @@ public sealed class LightLaneAuditQueue(
         return true;
     }
 
-    // Startup: re-queue every pending audit whose marker verifies. A marker that does not
-    // verify (forged, torn, or for another decision) is logged and left for inspection.
-    public async Task<int> RestorePendingAsync(CancellationToken ct)
+    // Startup: no marker is trusted. For every finished Light run whose sealed decision
+    // verifies and is an accepted lane skip, and that has no verified audit record, the keyed
+    // sample is recomputed; a sampled run, or one with an unverifiable audit file (planted),
+    // is rebuilt from its run tree and queued. The rebuilt request carries no rubric
+    // evidence or provenance (neither is persisted), so the judge sees the ledger and diff.
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "One unreadable run must not stop the scan of the others; it is logged.")]
+    public async Task<int> RederiveAsync(CancellationToken ct)
     {
-        var restored = 0;
-        foreach (var runId in runStore.RunIdsWithAuditPending())
+        var queued = 0;
+        foreach (var runId in runStore.RunIds())
         {
-            var request = await ReadVerifiedPendingAsync(runId, ct).ConfigureAwait(false);
-            if (request is null)
+            try
             {
-                logger.LogWarning("Pending Light-lane audit marker for run {RunId} does not verify; not restored.", runId);
-                continue;
+                var request = await RederiveOneAsync(runId, ct).ConfigureAwait(false);
+                if (request is null)
+                {
+                    continue;
+                }
+                if (!_channel.Writer.TryWrite(request))
+                {
+                    logger.LogWarning("Light-lane audit queue is full during the startup scan; the rest wait for the next start.");
+                    break;
+                }
+                queued++;
             }
-            if (_channel.Writer.TryWrite(request))
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                restored++;
+                logger.LogError(ex, "Re-deriving the Light-lane audit for run {RunId} failed.", runId);
             }
         }
-        return restored;
+        return queued;
     }
 
     public IAsyncEnumerable<LightLaneAuditRequest> DequeueAllAsync(CancellationToken ct)
@@ -126,48 +137,49 @@ public sealed class LightLaneAuditQueue(
         return bucket / 4294967296.0 < rate;
     }
 
-    // Marker format: line 1 is the HMAC, the rest is the request JSON exactly as signed. The
-    // anchor binds the run id and the sealed decision, so a marker cannot move between runs.
-    private async Task PersistPendingAsync(LightLaneAuditRequest request, CancellationToken ct)
+    private async Task<LightLaneAuditRequest?> RederiveOneAsync(Ulid runId, CancellationToken ct)
     {
-        var payload = JsonSerializer.Serialize(request, AQueenJson.Options);
-        var mac = await signer.SignAsync(PendingAnchor(request.RunId, request.Decision), Encoding.UTF8.GetBytes(payload), ct)
-            .ConfigureAwait(false);
-        await runStore.WriteAuditPendingAsync(request.RunId, mac + "\n" + payload, ct).ConfigureAwait(false);
+        if (!runStore.HasOutcome(runId))
+        {
+            return null;
+        }
+        var outcome = await runStore.ReadOutcomeAsync(runId, ct).ConfigureAwait(false);
+        if (outcome.Lane != GovernanceLane.Light)
+        {
+            return null;
+        }
+
+        var decision = await runStore.ReadVerifiedAcceptanceAsync(runId, ct).ConfigureAwait(false);
+        if (decision is null)
+        {
+            logger.LogWarning("Light run {RunId} has no verifiable sealed acceptance decision; no audit is derived.", runId);
+            return null;
+        }
+
+        var (exists, existing) = await runStore.ReadAcceptanceAuditAsync(runId, ct).ConfigureAwait(false);
+        if (exists && await runStore.VerifyAcceptanceAuditAsync(decision, existing, ct).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        var due = exists
+            || (decision.Verdict == AcceptanceVerdict.Accepted
+                && AcceptanceDecisionFactory.IsSkippedByLane(decision.GateL2)
+                && await IsSampledAsync(signer, runId, _sampleRate, ct).ConfigureAwait(false));
+        if (!due)
+        {
+            return null;
+        }
+
+        var contract = await runStore.ReadContractAsync(runId, ct).ConfigureAwait(false);
+        var ledger = await runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+        var diff = await runStore.ReadDiffSnapshotAsync(runId, ct).ConfigureAwait(false);
+        var (evidence, _) = AQueen.App.Engine.Deliberation.Queen.BuildEvidenceBundle(runId, contract, diff, ledger, decision.CreatedAt);
+        return new LightLaneAuditRequest(
+            runId, contract, ledger, outcome.Result, outcome.SuccessCriteria, diff,
+            new AcceptanceInputs(evidence, decision.FalseCompletionGuard.EvidencePresent, decision.Attempt, decision.MaxAttempts),
+            null, outcome.MemoryUnavailableReason, null, decision);
     }
-
-    private async Task<LightLaneAuditRequest?> ReadVerifiedPendingAsync(Ulid runId, CancellationToken ct)
-    {
-        var text = await runStore.ReadAuditPendingAsync(runId, ct).ConfigureAwait(false);
-        var newline = text?.IndexOf('\n', StringComparison.Ordinal) ?? -1;
-        if (newline <= 0)
-        {
-            return null;
-        }
-
-        var mac = text![..newline];
-        var payload = text[(newline + 1)..];
-        LightLaneAuditRequest? request;
-        try
-        {
-            request = JsonSerializer.Deserialize<LightLaneAuditRequest>(payload, AQueenJson.Options);
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-        if (request?.Decision is null || request.RunId != runId)
-        {
-            return null;
-        }
-
-        var expected = await signer.SignAsync(PendingAnchor(runId, request.Decision), Encoding.UTF8.GetBytes(payload), ct)
-            .ConfigureAwait(false);
-        return string.Equals(expected, mac, StringComparison.Ordinal) ? request : null;
-    }
-
-    private static string PendingAnchor(Ulid runId, AcceptanceDecision decision)
-        => PendingDomain + runId.Value + ":" + decision.DecisionId + ":" + (decision.LedgerEventRef ?? string.Empty);
 }
 
 public interface ILightLaneAuditor
@@ -198,7 +210,6 @@ public sealed class LightLaneAuditor(
         var (exists, existing) = await runStore.ReadAcceptanceAuditAsync(request.RunId, ct).ConfigureAwait(false);
         if (exists && await runStore.VerifyAcceptanceAuditAsync(request.Decision, existing, ct).ConfigureAwait(false))
         {
-            runStore.DeleteAuditPending(request.RunId);
             return existing!;
         }
         var tampered = exists;
@@ -224,7 +235,6 @@ public sealed class LightLaneAuditor(
 
         var sealedRecord = await runStore.WriteAcceptanceAuditAsync(request.RunId, record, ct, replaceUnverified: tampered)
             .ConfigureAwait(false);
-        runStore.DeleteAuditPending(request.RunId);
         if (tampered)
         {
             logger.LogWarning(

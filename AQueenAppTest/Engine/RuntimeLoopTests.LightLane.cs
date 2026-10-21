@@ -279,46 +279,79 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0.2, new AcceptancePolicy().SampleRate, "owner decision 4");
         }
 
-        // Should-fix 3: a sampled audit is persisted next to the run before it is queued, so a
-        // host kill after the sealed write does not drop it; a forged marker is not restored.
+        // Should-fix 3 / critic (c): nothing in the run tree marks a run as sampled, so a run
+        // cannot learn its sample or dodge it by deleting a file. A restart re-derives every due
+        // audit from the run tree with the keyed sample.
         [TestMethod]
-        public async Task LightLaneAudit_PendingAudit_SurvivesARestart()
+        public async Task LightLaneAudit_MarkerDeletedAndRestart_TheAuditStillHappens()
         {
             // Arrange
             var (runStore, runId, _) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            var runDir = runStore.RunDirectory(runId);
+            foreach (var marker in Directory.EnumerateFiles(runDir, "*pending*"))
+            {
+                File.Delete(marker);
+            }
             var restarted = LightLanes.Queue(runStore, sampleRate: 1.0);
 
             // Act
-            var restored = await restarted.RestorePendingAsync(CancellationToken.None).ConfigureAwait(false);
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
             var dequeued = restarted.TryDequeue(out var request);
-            var record = await Auditor(runStore, score: 0.95, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
-            var afterAudit = await LightLanes.Queue(runStore).RestorePendingAsync(CancellationToken.None).ConfigureAwait(false);
+            var record = await Auditor(runStore, score: 0.1, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+            var afterAudit = await LightLanes.Queue(runStore, sampleRate: 1.0).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
 
             // Assert
-            Assert.AreEqual(1, restored);
+            Assert.AreEqual(1, rederived);
             Assert.IsTrue(dequeued);
             Assert.AreEqual(runId, request.RunId);
-            Assert.IsFalse(record.Finding);
-            Assert.AreEqual(0, afterAudit, "a completed audit clears its pending marker");
+            Assert.IsTrue(record.Finding, "the re-derived audit judges the run");
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, record.Decision.Verdict);
+            Assert.AreEqual(0, afterAudit, "a run with a verified audit record is not audited again");
         }
 
         [TestMethod]
-        public async Task LightLaneAudit_ForgedPendingMarker_IsNotRestored()
+        public async Task LightLaneAudit_SampledAndUnsampledRuns_LeaveTheSameRunTree()
         {
             // Arrange
-            var (runStore, runId, _) = await RunSampledLightRunAsync().ConfigureAwait(false);
-            var marker = Path.Combine(runStore.RunDirectory(runId), RunStore.AuditPendingFileName);
-            var text = await File.ReadAllTextAsync(marker).ConfigureAwait(false);
-            await File.WriteAllTextAsync(marker, text.Replace("\"Success\"", "\"success\"", StringComparison.Ordinal).Replace("tests-pass", "tests-p4ss", StringComparison.Ordinal)).ConfigureAwait(false);
-            var restarted = LightLanes.Queue(runStore, sampleRate: 1.0);
+            var (sampledStore, sampledId, _) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            await File.WriteAllTextAsync(_calculatorPath, _originalCalculator).ConfigureAwait(false);
+            var unsampledStore = new RunStore(_runsRoot, ChainSigner());
+            var unsampledAudits = LightLanes.Queue(unsampledStore, sampleRate: 0);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), unsampledStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: unsampledAudits);
+            var unsampledId = Ulid.New();
 
             // Act
-            var restored = await restarted.RestorePendingAsync(CancellationToken.None).ConfigureAwait(false);
+            var outcome = await queen.RunAsync(unsampledId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+            var restartedUnsampled = await LightLanes.Queue(unsampledStore, sampleRate: 0).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
 
             // Assert
-            Assert.AreEqual(0, restored, "a marker whose mac does not verify is not restored");
-            Assert.IsFalse(restarted.TryDequeue(out _));
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, outcome.CriticNotes);
+            Assert.IsFalse(unsampledAudits.TryDequeue(out _), "precondition: not sampled");
+            CollectionAssert.AreEquivalent(FileNames(sampledStore, sampledId), FileNames(unsampledStore, unsampledId),
+                "the run tree does not reveal the sample");
+            Assert.AreEqual(0, restartedUnsampled, "an unsampled run is not audited on restart");
         }
+
+        [TestMethod]
+        public async Task LightLaneAudit_Restart_RewrittenAcceptance_IsNotTrusted()
+        {
+            // Arrange: run code rewrites the sealed decision after the run.
+            var (runStore, runId, _) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            var path = Path.Combine(runStore.RunDirectory(runId), "acceptance.json");
+            var text = await File.ReadAllTextAsync(path).ConfigureAwait(false);
+            await File.WriteAllTextAsync(path, text.Replace("\"attempt\": 1", "\"attempt\": 2", StringComparison.Ordinal)).ConfigureAwait(false);
+
+            // Act
+            var rederived = await LightLanes.Queue(runStore, sampleRate: 1.0).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived, "a decision whose seal does not verify is never used to derive an audit");
+        }
+
+        private static string[] FileNames(RunStore store, Ulid runId)
+            => Directory.EnumerateFiles(store.RunDirectory(runId)).Select(Path.GetFileName).ToArray();
 
         private static async Task<List<Ulid>> SampledAsync(ILedgerChainSigner signer, List<Ulid> ids, double rate)
         {

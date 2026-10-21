@@ -41,8 +41,16 @@ public static partial class ServicesExtensions
 
         // ADR-0023 Phase 2: the Light-lane switch, default OFF. A misspelled key would leave
         // the lane silently off while the operator believes it is on, so it crashes startup.
+        // Turning it on without the run-code isolation attestation also crashes startup.
         services.AddOptions<GovernanceLaneOptions>()
             .Bind(configuration.GetSection(GovernanceLaneOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
+            .Validate(
+                options => GovernanceLaneOptions.Validate(options) is null,
+                $"{GovernanceLaneOptions.SectionName}:{nameof(GovernanceLaneOptions.LightLaneEnabled)}=true requires "
+                + $"{GovernanceLaneOptions.SectionName}:{nameof(GovernanceLaneOptions.RunCodeIsolationAttested)}=true: run_tests code runs as "
+                + "the host OS user and can read AQUEEN_LEDGER_HMAC_KEY, predict the keyed audit sample and forge audit records. "
+                + "Isolate run code (a separate OS user or a container) first; see docs/adr/0023-risk-tiered-governance-lanes.md, "
+                + "\"Enablement prerequisite\".")
             .ValidateOnStart();
 
         // AB#809: the run working-dir allowlist is a safety boundary, so a relative or

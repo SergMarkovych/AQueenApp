@@ -470,8 +470,6 @@ public sealed class RunStore
 
     public const string AcceptanceAuditFileName = "acceptance-audit.json";
 
-    public const string AuditPendingFileName = "audit-pending.json";
-
     // ADR-0023 D5: the post-hoc Light-lane audit, beside the sealed acceptance.json and never
     // replacing it. A record that already exists is never overwritten unless the caller has
     // found it unverifiable (planted). With a chain signer, ledgerEventRef = HMAC(key,
@@ -542,24 +540,51 @@ public sealed class RunStore
         return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(recorded));
     }
 
-    // ADR-0023 D5: the durable pending-audit marker, written before the audit is queued so a
-    // host kill does not drop it. Opaque to the store; the audit queue signs and verifies it.
-    public Task WriteAuditPendingAsync(Ulid runId, string contents, CancellationToken ct)
+    // ADR-0023 D5: the sealed acceptance.json of a run, verified against its chain seal
+    // (HMAC over the ledger head). Null when absent, unparseable, unsigned or not verifying:
+    // a decision that does not verify is never used to derive an audit.
+    public async Task<AcceptanceDecision?> ReadVerifiedAcceptanceAsync(Ulid runId, CancellationToken ct)
     {
         var dir = RunDirectory(runId);
-        Directory.CreateDirectory(dir);
-        return WriteAtomicAsync(Path.Combine(dir, AuditPendingFileName), contents, ct);
+        var path = Path.Combine(dir, "acceptance.json");
+        if (_chainSigner is null || !File.Exists(path))
+        {
+            return null;
+        }
+
+        AcceptanceDecision? decision;
+        try
+        {
+            decision = JsonSerializer.Deserialize<AcceptanceDecision>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false), AQueenJson.Options);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+        if (decision?.LedgerEventRef is not { } recorded)
+        {
+            return null;
+        }
+
+        var ledgerHead = LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false))
+            ?? _chainSigner.GenesisSeed;
+        var expected = await _chainSigner.SignAsync(
+            ledgerHead, JsonSerializer.SerializeToUtf8Bytes(decision with { LedgerEventRef = null }, AQueenJson.Options), ct)
+            .ConfigureAwait(false);
+        return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(recorded))
+            ? decision
+            : null;
     }
 
-    public async Task<string?> ReadAuditPendingAsync(Ulid runId, CancellationToken ct)
+    public async Task<DiffSnapshot> ReadDiffSnapshotAsync(Ulid runId, CancellationToken ct)
     {
-        var path = Path.Combine(RunDirectory(runId), AuditPendingFileName);
-        return File.Exists(path) ? await File.ReadAllTextAsync(path, ct).ConfigureAwait(false) : null;
+        var json = await File.ReadAllTextAsync(Path.Combine(RunDirectory(runId), "diff.json"), ct).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<DiffSnapshot>(json, AQueenJson.Options)
+            ?? throw new InvalidDataException($"diff.json for run {runId.Value} deserialized to null.");
     }
 
-    public void DeleteAuditPending(Ulid runId) => File.Delete(Path.Combine(RunDirectory(runId), AuditPendingFileName));
-
-    public IReadOnlyList<Ulid> RunIdsWithAuditPending()
+    // Every run directory under the runs root whose name is a run id.
+    public IReadOnlyList<Ulid> RunIds()
     {
         if (!Directory.Exists(_runsRoot))
         {
@@ -569,7 +594,7 @@ public sealed class RunStore
         var ids = new List<Ulid>();
         foreach (var dir in Directory.EnumerateDirectories(_runsRoot))
         {
-            if (Ulid.TryParse(Path.GetFileName(dir), out var runId) && File.Exists(Path.Combine(dir, AuditPendingFileName)))
+            if (Ulid.TryParse(Path.GetFileName(dir), out var runId))
             {
                 ids.Add(runId);
             }

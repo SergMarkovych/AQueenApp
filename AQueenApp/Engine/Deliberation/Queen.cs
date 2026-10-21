@@ -342,7 +342,7 @@ public sealed class Queen
         // ADR-0023 D5: an accepted Light review that skipped the judge may be sampled for the
         // post-hoc L2 audit. An acceptance-audit.json already in place was written by run code
         // (the audit has not run yet): that is tampering, so the audit is forced. Submitting
-        // persists a pending marker and enqueues; the judge runs after the run, off this path.
+        // only samples and enqueues; the judge runs after the run, off this path.
         if (executedLane == GovernanceLane.Light)
         {
             var planted = _runStore.HasAcceptanceAudit(runId);

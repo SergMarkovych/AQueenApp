@@ -36,13 +36,53 @@ namespace AQueen.Tests.Types
         public void AddConfigurations_BindsTheSwitch()
         {
             // Retrieve
-            using var provider = Build(new Dictionary<string, string> { ["GovernanceLanes:LightLaneEnabled"] = "true" });
+            using var provider = Build(new Dictionary<string, string>
+            {
+                ["GovernanceLanes:LightLaneEnabled"] = "true",
+                ["GovernanceLanes:RunCodeIsolationAttested"] = "true",
+            });
 
             // Capture
             var options = provider.GetRequiredService<IOptions<GovernanceLaneOptions>>().Value;
 
             // Assert
             Assert.IsTrue(options.LightLaneEnabled);
+            Assert.IsTrue(options.RunCodeIsolationAttested);
+        }
+
+        // ADR-0023 "Enablement prerequisite": same-user run code can read the ledger key, so the
+        // Light lane cannot be switched on without the run-code isolation attestation.
+        [TestMethod]
+        public void Startup_LightLaneEnabled_WithoutIsolationAttestation_Fails()
+        {
+            // Retrieve
+            using var provider = Build(new Dictionary<string, string> { ["GovernanceLanes:LightLaneEnabled"] = "true" });
+
+            // Capture
+            var thrown = Assert.Throws<Exception>(() => provider.GetRequiredService<IStartupValidator>().Validate());
+
+            // Assert
+            var message = thrown.ToString();
+            StringAssert.Contains(message, "GovernanceLanes:LightLaneEnabled");
+            StringAssert.Contains(message, "GovernanceLanes:RunCodeIsolationAttested");
+            StringAssert.Contains(message, "0023-risk-tiered-governance-lanes.md");
+        }
+
+        [TestMethod]
+        [DataRow("true", "true")]
+        [DataRow("false", "false")]
+        [DataRow("false", "true")]
+        public void Startup_AttestedOrSwitchOff_Starts(string enabled, string attested)
+        {
+            // Retrieve
+            using var provider = Build(new Dictionary<string, string>
+            {
+                ["GovernanceLanes:LightLaneEnabled"] = enabled,
+                ["GovernanceLanes:RunCodeIsolationAttested"] = attested,
+            });
+
+            // Capture + Assert
+            provider.GetRequiredService<IStartupValidator>().Validate();
         }
 
         [TestMethod]
