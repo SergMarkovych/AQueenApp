@@ -157,6 +157,12 @@ namespace AQueen.App.BackgroundTasks
                 var receiptKey = ReceiptKey(message);
                 if (receiptKey is { } seen && receipts.Exists(seen))
                 {
+                    if (message.Kind == InboundKind.Goal)
+                    {
+                        await RebindOrphanedGoalAsync(services, receipts.Get(seen), message, ct).ConfigureAwait(false);
+                        return;
+                    }
+
                     logger.LogInformation("Inbox message {MessageId} ({Kind}) was already processed; skipping the replay.",
                         seen, message.Kind);
                     return;
@@ -219,6 +225,28 @@ namespace AQueen.App.BackgroundTasks
             logger.LogWarning("Inbox message ({Kind}) for run key {RunKey} has no message id; it cannot be deduplicated.",
                 message.Kind, message.RunId);
             return null;
+        }
+
+        // A goal's run and receipt commit before the run is bound. If the host died or the
+        // bind failed in between, the run has no binding: a replay of the goal binds it
+        // now (topic, start ack, owner registration; an already-ended run gets its
+        // completion notice instead of staying registered). Once bound, a replay is a
+        // no-op, so this runs at most once per successful bind.
+        private async Task RebindOrphanedGoalAsync(IServiceProvider services, InboxReceipt receipt, InboundMessage message, CancellationToken ct)
+        {
+            if (receipt?.RunId is not { } runId
+                || services.GetRequiredService<IRunBindingStore>().Get(runId) is not null
+                || services.GetRequiredService<IRunIndex>().Get(runId) is null)
+            {
+                logger.LogInformation("Goal message {MessageId} was already processed; skipping the replay.", message.Id);
+                return;
+            }
+
+            logger.LogWarning("Goal message {MessageId} started run {AQueenRunId} but the run was never bound; binding it now.",
+                message.Id, runId);
+            await services.GetRequiredService<IRunChannelBinder>()
+                .BindAsync(runId, message.Text, message.ChannelId, ct)
+                .ConfigureAwait(false);
         }
 
         private static void Record(IInboxReceiptStore receipts, Guid? receiptKey, InboxReceiptKind kind, string runId)

@@ -191,6 +191,56 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(0, second.Comms.Notifications.Count, "a handled control is not handled again");
         }
 
+        [TestMethod]
+        public async Task ReplayedGoal_WhoseBindingFailedAfterTheRunWasSaved_IsReboundOnce()
+        {
+            // Arrange — process 1 saves the run and its receipt, then binding fails.
+            var goal = Goal("ship the feature");
+            var first = StartProcessWithFailingBinding(RecordingCommsClient.Poll("c1", goal));
+            await first.DrainAsync().ConfigureAwait(false);
+            var runId = first.Index.GetAll().Single().RunId;
+            Assert.IsNull(first.Bindings.Get(runId), "precondition: the run was left unbound");
+            Assert.AreEqual(0, StartAcks(first.Comms));
+
+            // Act — process 2 is handed the goal again; process 3 once more.
+            var second = StartProcess(RecordingCommsClient.Poll("c1", goal));
+            await second.DrainAsync().ConfigureAwait(false);
+            var third = StartProcess(RecordingCommsClient.Poll("c1", goal));
+            await third.DrainAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, second.Index.GetAll().Count, "a re-bind starts no second run");
+            var binding = second.Bindings.Get(runId);
+            Assert.IsNotNull(binding, "the replay must bind the orphaned run");
+            Assert.AreEqual(Channel, binding.ChannelId);
+            Assert.AreEqual(1, second.Comms.CreatedTopics.Count);
+            Assert.AreEqual(binding.ThreadId, second.TopicMap.GetThreadId(runId));
+            Assert.AreEqual(1, StartAcks(second.Comms));
+            CollectionAssert.Contains(second.Notifier.GetRegisteredRunIds().ToList(), runId, "a pending run is owner-bound");
+            Assert.AreEqual(0, third.Comms.Notifications.Count, "a replay after the re-bind does nothing");
+            Assert.AreEqual(0, third.Comms.CreatedTopics.Count);
+        }
+
+        [TestMethod]
+        public async Task ReplayedGoal_WhoseOrphanedRunAlreadyEnded_GetsItsNotice_AndIsNotLeftActive()
+        {
+            // Arrange
+            var goal = Goal("ship the feature");
+            var first = StartProcessWithFailingBinding(RecordingCommsClient.Poll("c1", goal));
+            await first.DrainAsync().ConfigureAwait(false);
+            var runId = first.Index.GetAll().Single().RunId;
+            first.Index.MarkStopped(runId, RunInterruption.StoppedReason);
+
+            // Act
+            var second = StartProcess(RecordingCommsClient.Poll("c1", goal));
+            await second.DrainAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNotNull(second.Bindings.Get(runId));
+            Assert.IsTrue(second.Comms.Notifications.Exists(n => n.Text.Contains("finished: Stopped", StringComparison.Ordinal)));
+            CollectionAssert.DoesNotContain(second.Notifier.GetRegisteredRunIds().ToList(), runId, "an ended run is not owner-bound");
+        }
+
         private static InboundMessage Goal(string text) => new()
         {
             RunId = Guid.NewGuid().ToString("N"),
@@ -221,6 +271,9 @@ namespace AQueen.Tests.BackgroundTasks
         private Process StartProcess(InboxPollResult poll, bool blindReceiptCheck)
             => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck, [poll]);
 
+        private Process StartProcessWithFailingBinding(InboxPollResult poll)
+            => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck: false, [poll], failBinding: true);
+
         // One host lifetime over the shared database file: the production run-start path
         // (starter -> facade -> run index) and receipt store, with Comms and the awaiter
         // as doubles.
@@ -228,7 +281,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly ServiceProvider _provider;
 
-            public Process(DbContextOptions<AQueenContext> options, RunStore runStore, string workingDir, bool blindReceiptCheck, InboxPollResult[] polls)
+            public Process(DbContextOptions<AQueenContext> options, RunStore runStore, string workingDir, bool blindReceiptCheck, InboxPollResult[] polls, bool failBinding = false)
             {
                 Comms = new RecordingCommsClient(polls);
                 var services = new ServiceCollection();
@@ -236,7 +289,10 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddSingleton(TimeProvider.System);
                 services.AddSingleton<IDbContextFactory<AQueenContext>>(new FileContextFactory(options));
                 services.AddSingleton<IRunIndex, EfRunIndex>();
-                services.AddSingleton<IRunBindingStore, EfRunBindingStore>();
+                services.AddSingleton<EfRunBindingStore>();
+                services.AddSingleton<IRunBindingStore>(sp => failBinding
+                    ? new FailingBindStore(sp.GetRequiredService<EfRunBindingStore>())
+                    : sp.GetRequiredService<EfRunBindingStore>());
                 services.AddSingleton<EfInboxReceiptStore>();
                 services.AddSingleton<IInboxReceiptStore>(sp => blindReceiptCheck
                     ? new BlindCheckReceiptStore(sp.GetRequiredService<EfInboxReceiptStore>())
@@ -268,6 +324,12 @@ namespace AQueen.Tests.BackgroundTasks
 
             public IInboxReceiptStore Receipts => _provider.GetRequiredService<EfInboxReceiptStore>();
 
+            public IRunBindingStore Bindings => _provider.GetRequiredService<EfRunBindingStore>();
+
+            public IRunTopicMap TopicMap => _provider.GetRequiredService<IRunTopicMap>();
+
+            public IRunCompletionNotifier Notifier => _provider.GetRequiredService<IRunCompletionNotifier>();
+
             public Task DrainAsync()
                 => _provider.GetRequiredService<CommsInboxConsumer>().PollLoopAsync(string.Empty, Comms.DrainToken);
 
@@ -279,6 +341,23 @@ namespace AQueen.Tests.BackgroundTasks
                     .ConfigureAwait(false);
                 Comms.Notifications.Clear();
             }
+        }
+
+        // A binding store whose Bind fails: the host dying, or binding throwing, after the
+        // run and its receipt were saved.
+        private sealed class FailingBindStore(IRunBindingStore inner) : IRunBindingStore
+        {
+            public void Bind(string runId, string channelId) => throw new InvalidOperationException("binding failed");
+
+            public void SetTopic(string runId, int threadId) => inner.SetTopic(runId, threadId);
+
+            public bool MarkCompletionNotified(string runId) => inner.MarkCompletionNotified(runId);
+
+            public void MarkTopicClosed(string runId) => inner.MarkTopicClosed(runId);
+
+            public RunBinding Get(string runId) => inner.Get(runId);
+
+            public IReadOnlyList<RunBinding> GetAwaitingCompletionNotice() => inner.GetAwaitingCompletionNotice();
         }
 
         // A receipt store whose pre-check never sees a receipt, so the only guard left is
