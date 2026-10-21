@@ -236,6 +236,39 @@ namespace AQueen.Tests.Business.Run
             Assert.AreEqual(evidencePresent, result.Value.EvidencePresent);
         }
 
+        // ADR-0023 D5: an audit finding supersedes the sealed decision on read; an agreeing
+        // audit leaves it as sealed.
+        [TestMethod]
+        [DataRow(true, AcceptanceVerdict.ReviewQueue)]
+        [DataRow(false, AcceptanceVerdict.Accepted)]
+        public async Task GetAcceptanceAsync_LightLaneAudit_ReadsTheSupersedingDecision(bool finding, AcceptanceVerdict expected)
+        {
+            // Arrange
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            var now = DateTimeOffset.UtcNow;
+            var sealedDecision = AcceptanceDecisionFactory.Create(
+                "dec-task-a1", "task", "sha256:c", "sha256:e",
+                new GateL1Result(GateStatus.Pass, CriteriaTotal: 1, CriteriaPassed: 1, now),
+                AcceptanceDecisionFactory.SkippedByLane(0.8, holdoutApplied: false, now),
+                evidencePresent: true, requiresVerification: true, attempt: 1, maxAttempts: 4,
+                policyVersion: "acc-policy-1.0+lane.light", createdAt: now);
+            await _runStore.WriteAcceptanceAsync(sealedDecision, Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
+            var auditL2 = new GateL2Result(finding ? GateL2Status.Fail : GateL2Status.Pass, finding ? 0.2 : 0.9, 0.8, false, now);
+            var superseding = AcceptanceDecisionFactory.SupersedeOnAudit(sealedDecision, auditL2, "acc-policy-1.0+audit", now);
+            await _runStore.WriteAcceptanceAuditAsync(
+                Ulid.Parse(runId),
+                new AcceptanceAuditRecord("dec-task-a1", null, auditL2, superseding is not null, now, superseding),
+                CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(expected, result.Value.Verdict);
+            Assert.AreEqual(finding ? GateL2Status.Fail : GateL2Status.Skipped, result.Value.GateL2.Status);
+        }
+
         [TestMethod]
         public async Task GetAcceptanceAsync_UnknownRun_FailsNotFound()
         {

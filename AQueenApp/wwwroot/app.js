@@ -444,7 +444,7 @@ function verdictKey(run) {
   if (verdict === 'accepted') return 'accepted';
   if (verdict === 'review_queue') return 'review';
   const l1 = Boolean(acceptance.gateL1) && String(acceptance.gateL1.status) === 'pass';
-  const l2 = !acceptance.gateL2 || String(acceptance.gateL2.status) === 'pass';
+  const l2 = !acceptance.gateL2 || ['pass', 'skipped'].includes(String(acceptance.gateL2.status));
   return l1 && l2 && acceptance.evidencePresent === false ? 'nochange' : 'rejected';
 }
 
@@ -3530,7 +3530,7 @@ function renderVerdict(state) {
     const gates = [];
     if (l1) gates.push(gateCard('Checks', `${l1.criteriaPassed} of ${l1.criteriaTotal}`, 'passed', String(l1.status) === 'pass'));
     if (scored) gates.push(scoreCard(l2.score, Number(l2.threshold), l2.judges || []));
-    else if (l2) gates.push(gateCard('Judges', capitalize(l2.status), '', String(l2.status) === 'pass'));
+    else if (l2) gates.push(gateCard('Judges', capitalize(l2.status), String(l2.status) === 'skipped' ? 'by the Light lane' : '', String(l2.status) === 'skipped' ? 'none' : String(l2.status) === 'pass'));
     // The evidence rule: an accepted task must have changed at least one file.
     const changed = files !== null ? files > 0 : acceptance.evidencePresent !== false;
     gates.push(gateCard('Changes', changed ? (files ? plural(files, 'file') : 'Files') : 'None',

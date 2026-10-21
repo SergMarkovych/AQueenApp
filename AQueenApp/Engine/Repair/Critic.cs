@@ -28,6 +28,10 @@ namespace AQueen.App.Engine.Repair;
 public sealed class Critic
 {
     private const string CallerActorId = "critic";
+
+    // ADR-0023 D5: the post-hoc Light-lane audit judge, attributed apart from the run's own
+    // critic so its model calls and cost are separable in model-calls.jsonl.
+    internal const string AuditActorId = "critic-audit";
     internal const string SubmitVerdictTool = "submit_verdict";
     internal const string SubmitAssessmentTool = "submit_assessment";
 
@@ -176,7 +180,7 @@ public sealed class Critic
     // born-verified AcceptanceDecision. The returned CriticVerdict is what the rest
     // of the pipeline (Outcome) consumes; the AcceptanceDecision is the durable
     // verification record.
-    public async Task<CriticReview> ReviewAsync(
+    public Task<CriticReview> ReviewAsync(
         ExecutionContract contract,
         IReadOnlyList<ExecutionLedgerEntry> ledger,
         OutcomeResult runResult,
@@ -186,6 +190,108 @@ public sealed class Critic
         IReadOnlyList<ProvenanceCheckResult>? provenance,
         string? memoryUnavailableReason,
         RubricEvidence? rubricEvidence,
+        CancellationToken ct)
+        => ReviewAsync(
+            contract, ledger, runResult, successCriteria, diff, acceptance, provenance,
+            memoryUnavailableReason, rubricEvidence, GovernanceLane.Full, ct);
+
+    // ADR-0023 D4: the Light lane keeps Layer 1 with its memory and evidence lifts and the
+    // born-verified decision, and skips only the Layer-2 judge. Its L2 gate is recorded as
+    // an explicit lane skip and its policy version carries the lane.
+    public Task<CriticReview> ReviewAsync(
+        ExecutionContract contract,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> successCriteria,
+        DiffSnapshot diff,
+        AcceptanceInputs acceptance,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason,
+        RubricEvidence? rubricEvidence,
+        GovernanceLane lane,
+        CancellationToken ct)
+        => lane == GovernanceLane.Light
+            ? Task.FromResult(ReviewOnFloor(
+                contract, runResult, successCriteria, diff, acceptance, provenance, memoryUnavailableReason, rubricEvidence))
+            : ReviewWithJudgeAsync(
+                contract, ledger, runResult, successCriteria, diff, acceptance, provenance,
+                memoryUnavailableReason, rubricEvidence, CallerActorId, ct);
+
+    // ADR-0023 D5: the post-hoc audit of an accepted Light-lane run. Runs the same full L2
+    // judge the Full lane runs, over the inputs the run was decided on, and returns only
+    // the judge's gate; the caller decides whether it supersedes the sealed decision.
+    public async Task<GateL2Result> AuditAsync(
+        ExecutionContract contract,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> successCriteria,
+        DiffSnapshot diff,
+        AcceptanceInputs acceptance,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason,
+        RubricEvidence? rubricEvidence,
+        CancellationToken ct)
+    {
+        var review = await ReviewWithJudgeAsync(
+            contract, ledger, runResult, successCriteria, diff, acceptance, provenance,
+            memoryUnavailableReason, rubricEvidence, AuditActorId, ct).ConfigureAwait(false);
+        return review.Decision.GateL2
+            ?? throw new InvalidOperationException("The audit judge produced no L2 gate.");
+    }
+
+    internal static string LanePolicyVersion(string policyVersion, GovernanceLane lane)
+        => lane == GovernanceLane.Light ? policyVersion + "+lane.light" : policyVersion;
+
+    private CriticReview ReviewOnFloor(
+        ExecutionContract contract,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> successCriteria,
+        DiffSnapshot diff,
+        AcceptanceInputs acceptance,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason,
+        RubricEvidence? rubricEvidence)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        ArgumentNullException.ThrowIfNull(successCriteria);
+        ArgumentNullException.ThrowIfNull(diff);
+        ArgumentNullException.ThrowIfNull(acceptance);
+
+        var mechanical = ComputeTypedFloor(runResult, successCriteria);
+        var effective = ApplyEvidenceFloor(
+            ApplyMemoryFloor(mechanical, provenance, memoryUnavailableReason), FindEvidenceGaps(rubricEvidence, diff));
+        var verdict = effective.Verdict;
+        var now = DateTimeOffset.UtcNow;
+
+        var decision = AcceptanceDecisionFactory.Create(
+            decisionId: $"dec-{contract.TaskId.Value}-a{acceptance.Attempt}",
+            taskId: contract.TaskId.Value,
+            contractRef: acceptance.Evidence.ContractRef,
+            evidenceRef: AcceptanceRefs.EvidenceRef(acceptance.Evidence),
+            gateL1: BuildGateL1(mechanical.Verdict, successCriteria, now),
+            gateL2: AcceptanceDecisionFactory.SkippedByLane(
+                _policy.L2Threshold, contract.SuccessCriteria.Any(c => c.Holdout), now),
+            evidencePresent: acceptance.EvidencePresent,
+            requiresVerification: contract.EvidenceRequired,
+            attempt: acceptance.Attempt,
+            maxAttempts: acceptance.MaxAttempts,
+            policyVersion: LanePolicyVersion(_policy.Version, GovernanceLane.Light),
+            createdAt: now);
+
+        return new CriticReview(verdict, ComposeLaneSkipNotes(verdict, effective, runResult), null, decision);
+    }
+
+    private async Task<CriticReview> ReviewWithJudgeAsync(
+        ExecutionContract contract,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> successCriteria,
+        DiffSnapshot diff,
+        AcceptanceInputs acceptance,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason,
+        RubricEvidence? rubricEvidence,
+        string callerActorId,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -209,6 +315,10 @@ public sealed class Critic
 
         var request = BuildAssessmentRequest(
             contract, ledger, runResult, successCriteria, diff, provenance, memoryUnavailableReason, rubricEvidence);
+        if (!string.Equals(callerActorId, CallerActorId, StringComparison.Ordinal))
+        {
+            request = request with { CallerActorId = callerActorId };
+        }
 
         // AB#750: for a high-stakes task with ensemble enabled, invoke the L2 judge
         // N times (independent calls, same request) and collect a JudgeScore per
@@ -618,9 +728,36 @@ public sealed class Critic
             return rationale;
         }
 
-        // Every cause is named, including a lift on a floor the mechanical result alone
-        // already holds (AB#776). Only typed values are cited: the memory detail is an
-        // exception TYPE name.
+        var sb = new StringBuilder();
+        sb.Append("Floor: ").Append(VerdictLabel(verdict))
+          .Append(" - ").AppendJoin("; ", FloorReasons(floor, runResult))
+          .Append(". Judge (score ").Append(score.ToString("0.00", CultureInfo.InvariantCulture))
+          .Append(", not decisive): ")
+          .Append(rationale.Length > 0 ? rationale : "(no rationale)");
+        return sb.ToString();
+    }
+
+    // ADR-0023 D4: Light-lane notes. No judge ran, so the deterministic floor decided and
+    // its causes are named exactly as ComposeNotes names them.
+    internal static string ComposeLaneSkipNotes(CriticVerdict verdict, TypedFloor floor, OutcomeResult runResult)
+    {
+        ArgumentNullException.ThrowIfNull(floor);
+        var sb = new StringBuilder();
+        sb.Append("Floor: ").Append(VerdictLabel(verdict));
+        var reasons = FloorReasons(floor, runResult);
+        if (reasons.Count > 0)
+        {
+            sb.Append(" - ").AppendJoin("; ", reasons);
+        }
+        sb.Append(". L2 judge skipped by lane (Light).");
+        return sb.ToString();
+    }
+
+    // Every cause is named, including a lift on a floor the mechanical result alone
+    // already holds (AB#776). Only typed values are cited: the memory detail is an
+    // exception TYPE name.
+    private static List<string> FloorReasons(TypedFloor floor, OutcomeResult runResult)
+    {
         var reasons = new List<string>();
         if (floor.Has(FloorCauseClass.Mechanical))
         {
@@ -665,14 +802,7 @@ public sealed class Critic
         {
             reasons.Add("working tree over the walk limit, visible tests not listed");
         }
-
-        var sb = new StringBuilder();
-        sb.Append("Floor: ").Append(VerdictLabel(verdict))
-          .Append(" - ").AppendJoin("; ", reasons)
-          .Append(". Judge (score ").Append(score.ToString("0.00", CultureInfo.InvariantCulture))
-          .Append(", not decisive): ")
-          .Append(rationale.Length > 0 ? rationale : "(no rationale)");
-        return sb.ToString();
+        return reasons;
     }
 
     private static string VerdictLabel(CriticVerdict verdict) => verdict switch

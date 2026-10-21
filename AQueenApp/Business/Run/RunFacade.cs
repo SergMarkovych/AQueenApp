@@ -328,6 +328,15 @@ namespace AQueen.App.Business.Run
                     RunErrorCodes.NotAvailable, $"run {runId} has no acceptance decision.");
             }
 
+            // ADR-0023 D5: a Light-lane audit finding supersedes the sealed decision (which
+            // stays on disk untouched), so the run reads as awaiting human review.
+            var auditPath = Path.Combine(runStore.RunDirectory(runUlid), RunStore.AcceptanceAuditFileName);
+            var audit = await RunArtifactReader.ReadJsonAsync<AcceptanceAuditRecord>(auditPath, ct).ConfigureAwait(false);
+            if (audit?.Decision is { } superseding)
+            {
+                decision = superseding;
+            }
+
             return Result<RunAcceptanceMessage>.Ok(RunDetailProjection.ToAcceptanceMessage(decision));
         }
 

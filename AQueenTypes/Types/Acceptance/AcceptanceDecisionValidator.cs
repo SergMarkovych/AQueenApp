@@ -33,10 +33,24 @@ public static class AcceptanceDecisionValidator
             {
                 violations.Add("born-verified: verdict 'accepted' contradicts gateL2.status == fail");
             }
+            if (decision.GateL2 is { Status: GateL2Status.Skipped } && !AcceptanceDecisionFactory.IsSkippedByLane(decision.GateL2))
+            {
+                violations.Add("born-verified: verdict 'accepted' with gateL2.status == skipped requires skippedBy == lane and no score");
+            }
             if (decision.NextAction != NextAction.EmitCompleted)
             {
                 violations.Add("consistency: verdict 'accepted' requires nextAction == emitCompleted");
             }
+        }
+
+        // ADR-0023 D4: a skipped L2 never carries a score, and only a skipped L2 names a skip reason.
+        if (decision.GateL2 is { Status: GateL2Status.Skipped, Score: not null })
+        {
+            violations.Add("consistency: gateL2.status == skipped must carry no score");
+        }
+        if (decision.GateL2 is { SkippedBy: not null } l2 && l2.Status != GateL2Status.Skipped)
+        {
+            violations.Add("consistency: gateL2.skippedBy requires gateL2.status == skipped");
         }
 
         if (decision.Verdict == AcceptanceVerdict.ReviewQueue

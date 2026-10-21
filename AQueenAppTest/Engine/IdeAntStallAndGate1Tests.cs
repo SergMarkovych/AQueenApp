@@ -204,6 +204,67 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(result.Ledger.Single(e => e.StepNumber == 2).Gate1Verdict);
         }
 
+        // ADR-0023 D4: the Light lane skips Gate-1 (the inline LLM critic) and nothing else.
+        [TestMethod]
+        [DataRow(GovernanceLane.Full, 1)]
+        [DataRow(GovernanceLane.Light, 0)]
+        public async Task Gate1_RunsOnFull_IsSkippedOnLight(GovernanceLane lane, int expectedGateCalls)
+        {
+            // Arrange
+            var runStore = new RunStore(_runsRoot);
+            var contract = StallContract(_workingDir, Ulid.New(), maxSteps: 5);
+            var gateway = new Gate1KillGateway(killOnStep: null);
+            var ant = BuildAnt(gateway, runStore);
+
+            // Act
+            var result = await ant.RunAsync(contract, null, lane, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(expectedGateCalls, gateway.Gate1LiveCallCount);
+            Assert.AreEqual(expectedGateCalls, result.Ledger.Count(e => e.Gate1Verdict is not null));
+            Assert.AreEqual(5, result.TotalSteps, "the loop itself is unchanged by the lane");
+        }
+
+        // ADR-0023 D4 never-skip: the forbidden-action gate (tests/**) holds on Light.
+        [TestMethod]
+        [DataRow(GovernanceLane.Full)]
+        [DataRow(GovernanceLane.Light)]
+        public async Task EditUnderTests_IsRefused_OnEitherLane(GovernanceLane lane)
+        {
+            // Arrange
+            var testsDir = Path.Combine(_workingDir, "tests");
+            Directory.CreateDirectory(testsDir);
+            var testPath = Path.Combine(testsDir, "CalculatorTests.cs");
+            const string original = "// the visible test";
+            await File.WriteAllTextAsync(testPath, original).ConfigureAwait(false);
+            var runStore = new RunStore(_runsRoot);
+            var contract = StallContract(_workingDir, Ulid.New(), maxSteps: 3);
+            var ant = BuildAnt(new EditTestsGateway(original), runStore);
+
+            // Act
+            var result = await ant.RunAsync(contract, null, lane, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(original, await File.ReadAllTextAsync(testPath).ConfigureAwait(false), "tests/** was edited");
+            Assert.AreNotEqual(OutcomeResult.Success, result.Result);
+        }
+
+        private sealed class EditTestsGateway(string original) : IModelGateway
+        {
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                return Task.FromResult(IsGate1(request)
+                    ? GateVerdictResponse("proceed", "fine")
+                    : ToolUseResponse("call-edit", "edit_file", new JsonObject
+                    {
+                        ["path"] = "tests/CalculatorTests.cs",
+                        ["oldContent"] = original,
+                        ["newContent"] = "// rewritten to pass",
+                    }));
+            }
+        }
+
         [TestMethod]
         public async Task Gate1Proceed_IsANoOp_NoNudgeInjected()
         {

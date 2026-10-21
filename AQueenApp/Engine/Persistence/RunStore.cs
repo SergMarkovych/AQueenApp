@@ -444,7 +444,7 @@ public sealed class RunStore
     // ledgerEventRef = HMAC(key, ledgerHeadHmac || canonicalJson(decision without
     // ledgerEventRef)), anchoring the acceptance to the ledger's tamper-evident head.
     // Legacy (no signer): ledgerEventRef stays null.
-    public async Task WriteAcceptanceAsync(AcceptanceDecision decision, Ulid runId, CancellationToken ct)
+    public async Task<AcceptanceDecision> WriteAcceptanceAsync(AcceptanceDecision decision, Ulid runId, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(decision);
         var dir = RunDirectory(runId);
@@ -464,7 +464,40 @@ public sealed class RunStore
         var json = JsonSerializer.Serialize(sealed_, AQueenJson.Indented);
         await WriteAtomicAsync(Path.Combine(dir, "acceptance.json"), json, ct)
             .ConfigureAwait(false);
+        return sealed_;
     }
+
+    // ADR-0023 D5: the post-hoc Light-lane audit, appended beside the sealed acceptance.json
+    // and never replacing it. Written once per run: an existing record is never overwritten.
+    // With a chain signer, ledgerEventRef = HMAC(key, auditedDecision.ledgerEventRef ||
+    // canonicalJson(record without ledgerEventRef)), chaining the audit to the decision it
+    // audits (the ledger head when that decision was unsigned).
+    public async Task<AcceptanceAuditRecord> WriteAcceptanceAuditAsync(Ulid runId, AcceptanceAuditRecord record, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, AcceptanceAuditFileName);
+        if (File.Exists(path))
+        {
+            throw new IOException($"Run {runId.Value} already has an acceptance audit record; it is never overwritten.");
+        }
+
+        var sealed_ = record;
+        if (_chainSigner is not null)
+        {
+            var previous = record.AuditsLedgerEventRef
+                ?? LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false))
+                ?? _chainSigner.GenesisSeed;
+            var payload = JsonSerializer.SerializeToUtf8Bytes(record with { LedgerEventRef = null }, AQueenJson.Options);
+            sealed_ = record with { LedgerEventRef = await _chainSigner.SignAsync(previous, payload, ct).ConfigureAwait(false) };
+        }
+
+        await WriteAtomicAsync(path, JsonSerializer.Serialize(sealed_, AQueenJson.Indented), ct).ConfigureAwait(false);
+        return sealed_;
+    }
+
+    public const string AcceptanceAuditFileName = "acceptance-audit.json";
 
     public async Task WriteDiffSnapshotAsync(DiffSnapshot snapshot, CancellationToken ct)
     {
