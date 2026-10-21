@@ -1,3 +1,4 @@
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using Microsoft.EntityFrameworkCore;
 
@@ -155,6 +156,7 @@ namespace AQueen.App.Data.Projects
             entity.NormalizedWorkingDir = draft.NormalizedWorkingDir;
             entity.ChannelId = draft.ChannelId;
             entity.DefaultRunMode = draft.DefaultRunMode;
+            entity.DefaultRiskHint = draft.DefaultRiskHint;
         }
 
         private static ProjectRecord ToRecord(ProjectEntity entity) => new()
@@ -165,6 +167,7 @@ namespace AQueen.App.Data.Projects
             NormalizedWorkingDir = entity.NormalizedWorkingDir,
             ChannelId = entity.ChannelId,
             DefaultRunMode = entity.DefaultRunMode,
+            DefaultRiskHint = entity.DefaultRiskHint,
             CreatedAt = entity.CreatedAt,
             Archived = entity.Archived,
         };

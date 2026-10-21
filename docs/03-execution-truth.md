@@ -326,6 +326,8 @@ Outcome {
 
 `outcome.json` is the canonical form. `outcome.md` is a deterministic rendering of `outcome.json` for human reading; it MUST be regeneratable from the JSON alone (no hand-editing).
 
+`lane?`, `resolvedLane?`, `effectiveRiskClass?` and `riskFloorRules?` (ADR-0023 Phase 1) record the risk-tiered lane on every governed outcome. `resolvedLane` (`Full` | `Light`) is the lane the policy selects from `max(declared, compiler raise, deterministic floor, scorecard demotion)`; `riskFloorRules` lists the floor rules that fired. In Phase 1 the lane is shadow only: `lane`, the lane the run executed, is always `Full`. All four are omitted on A-prime outcomes.
+
 `memoryUnavailableReason?` (AB#774) and `memoryWriteFailure?` (AB#775) are exception type names, omitted unless the governed memory layer degraded. `memoryWriteFailure` is a post-verdict fact: when the post-run memory write fails, the dispatcher rewrites `outcome.json` and `outcome.md` atomically with that field set and every other field, `criticVerdict` included, unchanged.
 
 ## 8. v1 concrete example — fixture run

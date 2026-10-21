@@ -41,12 +41,13 @@ public sealed class Queen
     private readonly IMemoryRecall _recall;
     private readonly IMemoryProvenanceResolver _provenanceResolver;
     private readonly IRunPhaseRecorder _phaseRecorder;
+    private readonly IRunRiskHintSource _riskHints;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IOptions<ContractCompilerOptions> compilerOptions, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<ContractCompilerOptions> compilerOptions, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -61,6 +62,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(recall);
         ArgumentNullException.ThrowIfNull(provenanceResolver);
         ArgumentNullException.ThrowIfNull(phaseRecorder);
+        ArgumentNullException.ThrowIfNull(riskHints);
         ArgumentNullException.ThrowIfNull(compilerOptions);
         ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
@@ -76,6 +78,7 @@ public sealed class Queen
         _recall = recall;
         _provenanceResolver = provenanceResolver;
         _phaseRecorder = phaseRecorder;
+        _riskHints = riskHints;
         _capabilities = compilerOptions.Value.RequireActionCapabilities();
         _logger = logger;
     }
@@ -101,6 +104,12 @@ public sealed class Queen
         {
             throw new ContractValidationException(violations);
         }
+
+        // ADR-0023 Phase 1: the lane is resolved and recorded in shadow; every run executes Full.
+        var lane = GovernanceLaneResolver.Resolve(contract, new LaneInputs(OwnerHint: OwnerHintFor(runId)));
+        _logger.LogInformation(
+            "Run {RunId} resolves to the {ResolvedLane} lane (effective risk {EffectiveRiskClass}); executing Full.",
+            runId, lane.Lane, lane.EffectiveRiskClass);
 
         // AB#812: each stage records itself as it starts (best-effort, never fails the
         // run); only stages that actually run are entered. Planning is entered AFTER the
@@ -296,6 +305,10 @@ public sealed class Queen
             PromotedFrom: ResolvePromotedFrom(antResult, finalResult),
             ClaimedDoneBeforeStop: ResolveClaimedDoneBeforeStop(antResult, finalResult),
             MemoryUnavailableReason: memoryUnavailableReason,
+            Lane: GovernanceLane.Full,
+            ResolvedLane: lane.Lane,
+            EffectiveRiskClass: lane.EffectiveRiskClass,
+            RiskFloorRules: lane.FloorRules,
             FloorCauseClasses: review.FloorCauseClasses);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
@@ -314,6 +327,20 @@ public sealed class Queen
         }
 
         return outcome;
+    }
+
+    // A failed lookup is recorded as no hint, which can only keep the run on Full.
+    private RiskClass? OwnerHintFor(Ulid runId)
+    {
+        try
+        {
+            return _riskHints.OwnerHintFor(runId);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Reading the risk hint for run {RunId} failed; resolving the lane with no hint.", runId);
+            return null;
+        }
     }
 
     // AB#747: the fail-closed total-failure result. When ResolveAsync itself throws

@@ -23,6 +23,9 @@ namespace AQueen.App.Data.Projects
         // Persisted as the enum string, like RunEntity.Mode.
         public RunMode DefaultRunMode { get; set; }
 
+        // ADR-0023: the owner's default risk hint; null is no hint.
+        public RiskClass? DefaultRiskHint { get; set; }
+
         public DateTimeOffset CreatedAt { get; set; }
 
         public bool Archived { get; set; }

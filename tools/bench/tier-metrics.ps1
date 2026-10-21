@@ -15,6 +15,10 @@
     * Resolve-RowLane          the governance lane of one row. Phase 0 changes no
                                runtime, so a Governed row without a lane is 'Full'; an
                                APrime row has no lane ('n/a', it is the control).
+    * Get-OutcomeLaneFields    the lane fields of one bench row, from the run's outcome:
+                               lane (executed; Full for a Governed outcome that predates
+                               the field, null for APrime), resolvedLane and
+                               effectiveRiskClass (ADR-0023 Phase 1, recorded in shadow).
     * Get-RuleOfThreeUpperPct  95% upper bound 3/n for an observed zero rate.
     * Get-CapabilityTax        paired per fixture: pass@1(A-prime) - pass@1(arm), its 95%
                                bootstrap CI over fixtures, McNemar over per-run pairs,
@@ -81,6 +85,22 @@ function Resolve-RowLane {
     $mode = if ($Row.PSObject.Properties['runMode'] -and $Row.runMode) { [string]$Row.runMode } else { 'Governed' }
     if ($mode -eq 'APrime') { return 'n/a' }
     return 'Full'
+}
+
+function Get-OutcomeLaneFields {
+    param($Outcome, [string] $RunMode)
+    $field = {
+        param([string] $Name)
+        if ($Outcome -and $Outcome.PSObject.Properties[$Name] -and $Outcome.$Name) { return [string]$Outcome.$Name }
+        return $null
+    }
+    $lane = & $field 'lane'
+    if (-not $lane -and $RunMode -ne 'APrime') { $lane = 'Full' }
+    return [ordered]@{
+        lane               = $lane
+        resolvedLane       = & $field 'resolvedLane'
+        effectiveRiskClass = & $field 'effectiveRiskClass'
+    }
 }
 
 function Get-RowCostUsd {

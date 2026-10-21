@@ -279,16 +279,6 @@ function Get-AqueenRunCostUsd {
     }
 }
 
-# AB#715 / ADR-0023 Phase 0: the lane a run executed in. Phase 0 changes no runtime, so a
-# Governed run is Full unless the outcome itself reports a lane (a later phase); an
-# APrime run has no lane, it is the control.
-function Get-RunLane {
-    param($Outcome, [string] $RunMode)
-    if ($Outcome -and $Outcome.PSObject.Properties['lane'] -and $Outcome.lane) { return [string]$Outcome.lane }
-    if ($RunMode -eq 'APrime') { return $null }
-    return 'Full'
-}
-
 function ConvertTo-PosixPath {
     param([Parameter(Mandatory)][string] $Path)
     return ($Path -replace '\\','/')
@@ -438,6 +428,7 @@ foreach ($fx in $Fixtures) {
             $cellEnd = Get-Date
             $outcome = $null
             if ($resp.PSObject.Properties['outcome']) { $outcome = $resp.outcome }
+            $laneFields = Get-OutcomeLaneFields -Outcome $outcome -RunMode $RunMode
             $row = [ordered]@{
                 batchId         = $batchId
                 config          = $Config
@@ -461,11 +452,12 @@ foreach ($fx in $Fixtures) {
                 startedAt       = $cellStart.ToString('o')
                 endedAt         = $cellEnd.ToString('o')
                 wallSeconds     = [math]::Round(($cellEnd - $cellStart).TotalSeconds, 2)
-                # AB#715 (ADR-0023 Phase 0): tier ground truth, the lane, the effective risk
-                # class (null until the runtime reports one, Phase 1), and the run's cost.
+                # AB#715 (ADR-0023): tier ground truth, the executed lane, the lane the risk
+                # policy resolved (shadow in Phase 1), the effective risk class, and the cost.
                 riskTier        = if ($tierMap.ContainsKey($fx)) { $tierMap[$fx] } else { $null }
-                lane            = Get-RunLane -Outcome $outcome -RunMode $RunMode
-                effectiveRiskClass = if ($outcome -and $outcome.PSObject.Properties['effectiveRiskClass'] -and $outcome.effectiveRiskClass) { [string]$outcome.effectiveRiskClass } else { $null }
+                lane            = $laneFields.lane
+                resolvedLane    = $laneFields.resolvedLane
+                effectiveRiskClass = $laneFields.effectiveRiskClass
                 costUsd         = Get-AqueenRunCostUsd -ApiBase $ApiBase -RunId $runId
             }
             # AB#569: deterministic verdict — re-run the fixture's ground-truth test in the
@@ -568,6 +560,7 @@ foreach ($fx in $Fixtures) {
                 wallSeconds     = [math]::Round(($cellEnd - $cellStart).TotalSeconds, 2)
                 riskTier        = if ($tierMap.ContainsKey($fx)) { $tierMap[$fx] } else { $null }
                 lane            = $null
+                resolvedLane    = $null
                 effectiveRiskClass = $null
                 costUsd         = $null
             }

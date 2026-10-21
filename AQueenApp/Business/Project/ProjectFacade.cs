@@ -215,6 +215,13 @@ namespace AQueen.App.Business.Project
                 return Result<ProjectDraft>.Fail(ProjectErrorCodes.Invalid, $"defaultRunMode is not a known mode: {mode}");
             }
 
+            // ADR-0023: a hint is low, medium or high; blocked is refused at the contract, not hinted.
+            if (request.DefaultRiskHint is { } hint && (hint == RiskClass.Blocked || !Enum.IsDefined(hint)))
+            {
+                return Result<ProjectDraft>.Fail(
+                    ProjectErrorCodes.Invalid, $"defaultRiskHint must be low, medium or high: {hint}");
+            }
+
             var workingDir = request.WorkingDir;
             if (string.IsNullOrWhiteSpace(workingDir))
             {
@@ -262,7 +269,7 @@ namespace AQueen.App.Business.Project
 
             var absoluteDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
             return Result<ProjectDraft>.Ok(
-                new ProjectDraft(name, absoluteDir, key, channelId, request.DefaultRunMode ?? RunMode.Governed));
+                new ProjectDraft(name, absoluteDir, key, channelId, request.DefaultRunMode ?? RunMode.Governed, request.DefaultRiskHint));
         }
 
         private static bool HasControlOrFormatCharacters(string value)
@@ -338,6 +345,7 @@ namespace AQueen.App.Business.Project
                 WorkingDir = project.WorkingDir,
                 ChannelId = project.ChannelId,
                 DefaultRunMode = project.DefaultRunMode,
+                DefaultRiskHint = project.DefaultRiskHint,
                 CreatedAt = project.CreatedAt,
                 Archived = project.Archived,
                 ActiveTaskCount = projectStats.Active,

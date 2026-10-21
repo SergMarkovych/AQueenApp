@@ -19,6 +19,9 @@ namespace AQueen.App.BackgroundTasks
         // Every started run stays inside the ExecutionContract — bounded,
         // approval-gated, no shell. AB#744: channelId (the inbound Comms channel) is
         // persisted on the RunRecord so a resumed run rebinds to it exactly.
-        Task<Result<string>> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct);
+        // ADR-0021 D2: inboxMessageId (the Comms message id; null when it has none) is
+        // recorded with the run in one transaction; a message that already started a run
+        // fails with RunErrorCodes.DuplicateInboundMessage.
+        Task<Result<string>> StartAsync(string goal, string workingDir, string channelId, Guid? inboxMessageId, CancellationToken ct);
     }
 }

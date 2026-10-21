@@ -673,6 +673,17 @@ public sealed class RunStore
         {
             sb.Append("- **Claimed done before stop:** ").Append(claimedDone ? "yes" : "no").Append('\n');
         }
+        if (outcome.Lane is { } lane)
+        {
+            sb.Append("- **Lane:** ").Append(lane).Append('\n');
+        }
+        if (outcome.ResolvedLane is { } resolvedLane)
+        {
+            sb.Append("- **Resolved lane:** ").Append(resolvedLane)
+              .Append(" (effective risk ").Append(outcome.EffectiveRiskClass?.ToString() ?? "unknown")
+              .Append(", floor rules ").Append(outcome.RiskFloorRules is { Count: > 0 } rules ? string.Join(", ", rules) : "none")
+              .Append(")\n");
+        }
         // AB#570: surface the escalation audit (cost/turns/diff) in the human-readable
         // outcome too, not just outcome.json. Read from outcome.json fields, so the .md
         // stays regeneratable. Only present when escalation was attempted.

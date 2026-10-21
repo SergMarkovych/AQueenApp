@@ -14,15 +14,19 @@ namespace AQueen.App.Data.Runs
     {
         private readonly ConcurrentDictionary<string, RunRecord> _runs = new(StringComparer.Ordinal);
         private readonly TimeProvider _clock;
+        private readonly InMemoryInboxReceiptStore _receipts;
         private readonly Lock _transitionGate = new();
 
-        public InMemoryRunIndex(TimeProvider clock)
+        // ADR-0021 D2: receipts is where a Register with an inboxMessageId records the
+        // Goal receipt, as EfRunIndex does in the run insert's transaction.
+        public InMemoryRunIndex(TimeProvider clock, InMemoryInboxReceiptStore receipts = null)
         {
             ArgumentNullException.ThrowIfNull(clock);
             _clock = clock;
+            _receipts = receipts;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null)
         {
             var record = new RunRecord
             {
@@ -37,6 +41,20 @@ namespace AQueen.App.Data.Runs
                 ProjectId = projectId,
                 Source = source,
             };
+
+            if (inboxMessageId is { } messageId)
+            {
+                if (_receipts is null)
+                {
+                    throw new InvalidOperationException("This InMemoryRunIndex has no receipt store; construct it with one to register inbound runs.");
+                }
+
+                if (!_receipts.TryRecord(messageId, InboxReceiptKind.Goal, record.RunId))
+                {
+                    throw new DuplicateInboundMessageException(messageId);
+                }
+            }
+
             _runs[record.RunId] = record;
             return record;
         }

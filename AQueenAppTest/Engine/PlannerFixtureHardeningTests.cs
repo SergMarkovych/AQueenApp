@@ -4,6 +4,7 @@ using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Tests.Mocks;
+using AQueen.Tests.TestBase;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
@@ -173,6 +174,7 @@ namespace AQueen.Tests.Engine
                 new MemoryRecall(new MemoryStore(Path.Combine(runsRoot, "memory")), Options.Create(new RecallOptions())),
                 new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore)),
                 new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance),
+                FixedRiskHint.None,
                 Options.Create(new ContractCompilerOptions()),
                 NullLogger<Queen>.Instance);
             var runId = Ulid.New();
