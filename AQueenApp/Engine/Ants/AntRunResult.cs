@@ -36,4 +36,11 @@ public sealed record AntRunResult(
     // Spec 08 §4 claim-then-stall signal: whether the model's last turn before a
     // non-success stop was a completion claim (a well-formed turn with no tool call).
     // Null when the run succeeded.
-    bool? ClaimedDoneBeforeStop = null);
+    bool? ClaimedDoneBeforeStop = null,
+    // ADR-0021 D3: set when the loop stopped on AwaitingInputTimedOut — the run is paused
+    // on this step's owner question, not ended. Null for every other result.
+    AntPause? Pause = null);
+
+// ADR-0021 D3: the step whose ask_owner question timed out, and the question. The owner's
+// answer is journaled as that step's ask_owner activity, which a resume replays.
+public sealed record AntPause(int Step, string Question);

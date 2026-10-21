@@ -33,11 +33,21 @@ namespace AQueen.App.Data.Runs
         // RunResumption:PendingRequeueWindow: closed as Failed instead of re-enqueued.
         public const string StalePendingReason = "stale_pending_on_restart";
 
+        // ADR-0021 D3: a Paused run nobody answered before its pause expired. Stopped, not
+        // Failed: the run did not go wrong, the owner never came back to it.
+        public const string PauseExpiredReason = "PauseExpired";
+
         // A run is live while it may still be driven: Pending, Running, or Stopped by a
         // host shutdown (RunResumptionService re-queues those). Every other status is final.
         public static bool IsLive(RunStatus status, string error)
             => status is RunStatus.Pending or RunStatus.Running
                 || (status == RunStatus.Stopped && string.Equals(error, InterruptedReason, StringComparison.Ordinal));
+
+        // ADR-0021 D3: a run that has not ended: live, or Paused. A Paused run is not live —
+        // the executor's claim refuses it, so a stray enqueue never re-parks it — but it is
+        // still the owner's open business (listed as active, stoppable, answerable).
+        public static bool IsUnfinished(RunStatus status, string error)
+            => status == RunStatus.Paused || IsLive(status, error);
     }
 
     internal static class RunIndexTransitions
@@ -46,10 +56,10 @@ namespace AQueen.App.Data.Runs
         // Stopped stands for its live form only: Stopped with the "Interrupted" reason.
         public static void EnsureExpectable(RunStatus expected)
         {
-            if (expected is not (RunStatus.Pending or RunStatus.Running or RunStatus.Stopped))
+            if (expected is not (RunStatus.Pending or RunStatus.Running or RunStatus.Stopped or RunStatus.Paused))
             {
                 throw new ArgumentOutOfRangeException(
-                    nameof(expected), expected, "A transition can only be conditioned on Pending, Running or interrupted Stopped.");
+                    nameof(expected), expected, "A transition can only be conditioned on Pending, Running, Paused or interrupted Stopped.");
             }
         }
 
@@ -99,6 +109,22 @@ namespace AQueen.App.Data.Runs
 
         // AB#836: where the run was started from; null for rows created before it was recorded.
         public RunSource? Source { get; init; }
+
+        // ADR-0021 D3: what the run paused on; set only while it is Paused.
+        public RunPause Pause { get; set; }
+    }
+
+    // ADR-0021 D3: a Paused run's open question. Step is the IdeAnt step whose ask_owner
+    // activity the owner's answer is journaled under; Fingerprint is the working tree at the
+    // pause (null when it could not be taken, which refuses every resume).
+    public sealed record RunPause(int Step, string Question, DateTimeOffset PausedAt, DateTimeOffset ExpiresAt, string Fingerprint)
+    {
+        // The pause TTL of a run not started for a project, or of a project without one.
+        public static readonly TimeSpan DefaultTtl = TimeSpan.FromDays(7);
+
+        public const int MaxTtlDays = 365;
+
+        public bool IsExpired(DateTimeOffset now) => now >= ExpiresAt;
     }
 
     // The run index: a queryable record of every run and its status. Phase D
@@ -129,13 +155,22 @@ namespace AQueen.App.Data.Runs
         bool Complete(string runId, Outcome outcome);
 
         // expected null: from any live status; otherwise only from exactly that
-        // status, which must be Pending, Running, or Stopped — Stopped matching only an
-        // interrupted (still live) run, never a final one.
+        // status, which must be Pending, Running, Paused or Stopped — Stopped matching only
+        // an interrupted (still live) run, never a final one. Only an explicit Paused
+        // expectation moves a Paused run.
         bool Fail(string runId, string error, RunStatus? expected = null);
 
         // A run that was cancelled (owner /control stop or host shutdown) did not fail —
         // record it as Stopped, not Failed, so run history stays honest. reason is the
         // free-text cause (e.g. "Stopped" / "Interrupted"). expected as for Fail.
         bool MarkStopped(string runId, string reason, RunStatus? expected = null);
+
+        // ADR-0021 D3: a Running run whose owner question timed out becomes Paused with
+        // `pause`. It writes no end time: a pause is not an end.
+        bool MarkPaused(string runId, RunPause pause);
+
+        // ADR-0021 D3: a Paused run whose answer is journaled goes back to Pending (the pause
+        // is cleared), ready to be enqueued for journal replay.
+        bool ResumePaused(string runId);
     }
 }

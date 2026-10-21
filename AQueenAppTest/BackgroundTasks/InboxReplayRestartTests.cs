@@ -380,6 +380,8 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddSingleton<IRunCompletionNotifier, OwnerRunCompletionNotifier>();
                 services.AddSingleton<IRunCancellationRegistry, RunCancellationRegistry>();
                 services.AddSingleton<IRunInputAwaiter>(Awaiter);
+                services.AddSingleton<IWorkingTreeFingerprint>(new FixedFingerprint());
+                services.AddSingleton<IRunPauseService, RunPauseService>();
                 services.AddSingleton(StubWorkingDirPolicy.Unconfigured);
                 services.AddSingleton(Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = Channel, DefaultWorkingDir = workingDir }));
                 services.AddScoped<ICommsClient>(_ => Comms);

@@ -5,7 +5,7 @@ using AQueen.Types.Enums;
 namespace AQueen.Messages
 {
     // Lifecycle status of a run as seen over the HTTP surface. Adds Pending /
-    // Running on top of the engine's terminal OutcomeResult states. The
+    // Running / Paused on top of the engine's terminal OutcomeResult states. The
     // attribute converter pins the wire form to snake_case regardless of the
     // (de)serializer's options, so the API and the typed Helper client agree.
     [JsonConverter(typeof(SnakeCaseLowerEnumConverter<RunStatus>))]
@@ -16,6 +16,10 @@ namespace AQueen.Messages
         Succeeded,
         Failed,
         Stopped,
+
+        // ADR-0021 D3: the run timed out waiting for the owner's answer and has not
+        // ended. It wrote no outcome; the owner's answer resumes it until the pause expires.
+        Paused,
     }
 
     // 202 Accepted body for POST /api/runs.
@@ -58,8 +62,14 @@ namespace AQueen.Messages
         // free-text answer (POST /api/runs/{runId}/answer). A Running run with a
         // PendingQuestion is "awaiting input" — deliberately not a RunStatus value,
         // since RunStatus is persisted. Null (and omitted from the wire) otherwise.
+        // ADR-0021 D3: a Paused run carries the question it paused on here as well.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string PendingQuestion { get; set; }
+
+        // ADR-0021 D3: when a Paused run's pause expires and the run stops. Null (and
+        // omitted from the wire) unless the run is Paused.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public DateTimeOffset? PauseExpiresAt { get; set; }
 
         // AB#821: the project the run belongs to — the one it was started for, or
         // else the project whose working directory it ran in. Null when neither.

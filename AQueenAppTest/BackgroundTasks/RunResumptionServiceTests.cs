@@ -673,6 +673,10 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
 
+            public bool MarkPaused(string runId, RunPause pause) => throw new NotSupportedException();
+
+            public bool ResumePaused(string runId) => throw new NotSupportedException();
+
             // Successful Fail transitions recorded against the run.
             public int FailCalls(string runId) => _failCalls.GetValueOrDefault(runId);
         }

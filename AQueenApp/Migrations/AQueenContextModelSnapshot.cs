@@ -52,6 +52,9 @@ namespace AQueen.App.Migrations
                         .HasMaxLength(1000)
                         .HasColumnType("TEXT");
 
+                    b.Property<int?>("PauseTtlDays")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("WorkingDir")
                         .IsRequired()
                         .HasMaxLength(1000)
@@ -148,6 +151,23 @@ namespace AQueen.App.Migrations
 
                     b.Property<string>("OutcomeJson")
                         .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("PauseExpiresAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PauseFingerprint")
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("PausedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PausedQuestion")
+                        .HasMaxLength(4000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("PausedStep")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("ProjectId")
                         .HasMaxLength(26)

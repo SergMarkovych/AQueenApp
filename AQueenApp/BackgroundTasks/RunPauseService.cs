@@ -1,0 +1,298 @@
+using System.Text.Json;
+using AQueen.App.Data.Projects;
+using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Ants.Ide;
+using AQueen.App.Engine.Persistence;
+using AQueen.Messages;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
+using Microsoft.Extensions.Logging;
+
+namespace AQueen.App.BackgroundTasks
+{
+    public enum RunResumeStatus
+    {
+        Resumed,
+        NotPaused,
+        Expired,
+        WorkingTreeChanged,
+        AlreadyAnswered,
+        LedgerFailed,
+    }
+
+    // Message is the owner-facing reason when the run did not resume.
+    public readonly record struct RunResumeResult(RunResumeStatus Status, string Message);
+
+    // ADR-0021 D3: the Paused lifecycle. A run whose owner question timed out is paused,
+    // not ended; the owner's answer, written into the run's journal as the paused step's
+    // ask_owner activity, resumes it, so the replay continues past the question without
+    // parking the serial executor. A pause expires after its project's TTL (default 7
+    // days) and the run stops.
+    public interface IRunPauseService
+    {
+        // Running -> Paused, with the working-tree fingerprint and expiry; the owner is
+        // told in the run's topic. False when the run was no longer Running.
+        Task<bool> PauseAsync(string runId, int step, string question, CancellationToken ct);
+
+        bool IsPaused(string runId);
+
+        // Expiry, then the working tree, then the ledger chain are checked; then the answer
+        // is journaled (the commit point), the run goes back to Pending and is enqueued.
+        Task<RunResumeResult> ResumeAsync(string runId, string answer, CancellationToken ct);
+
+        // The owner stopped a Paused run: Stopped, completion notice, topic closed. False
+        // when the run was not Paused.
+        Task<bool> StopAsync(string runId, CancellationToken ct);
+
+        // Stops every Paused run past its expiry, with its completion notice. Returns how many.
+        Task<int> ExpireDueAsync(CancellationToken ct);
+    }
+
+    // Singleton: one gate serializes every pause transition in this process, so two answers
+    // (Telegram and the web UI) can never both journal an answer for the same question, and
+    // a stop or expiry never interleaves with a resume. Every write is also a
+    // compare-and-swap on the index, as all run transitions are (AB#827).
+    //
+    // The re-enqueue goes through RunQueue.EnqueueAsync, never TryRequeueAsync: that one
+    // refuses a run id this process queued before, and a run that pauses, resumes and
+    // pauses again in one boot must be queued every time it resumes.
+    public sealed class RunPauseService(
+        IRunIndex runIndex,
+        RunStore runStore,
+        RunQueue queue,
+        IProjectStore projectStore,
+        IWorkingTreeFingerprint fingerprint,
+        IRunCompletionNotifier notifier,
+        TimeProvider clock,
+        ILogger<RunPauseService> logger) : IRunPauseService, IDisposable
+    {
+        internal const int MaxQuestionLength = 4000;
+
+        private readonly SemaphoreSlim _gate = new(1, 1);
+
+        public async Task<bool> PauseAsync(string runId, int step, string question, CancellationToken ct)
+        {
+            var record = runIndex.Get(runId);
+            if (record is null)
+            {
+                return false;
+            }
+
+            var now = clock.GetUtcNow();
+            var tree = await fingerprint.ComputeAsync(record.WorkingDir, ct).ConfigureAwait(false);
+            var pause = new RunPause(step, Bounded(question), now, now + TtlFor(record), tree);
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (!runIndex.MarkPaused(runId, pause))
+                {
+                    return false;
+                }
+            }
+            finally
+            {
+                _gate.Release();
+            }
+
+            if (tree is null)
+            {
+                logger.LogWarning("Run {RunId} paused without a working-tree fingerprint; it cannot be resumed.", runId);
+            }
+
+            logger.LogInformation("Run {RunId} paused at step {Step} until {ExpiresAt}.", runId, step, pause.ExpiresAt);
+            await notifier.NotifyPausedAsync(runId, pause.Question, pause.ExpiresAt, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        public bool IsPaused(string runId)
+            => !string.IsNullOrWhiteSpace(runId) && runIndex.Get(runId)?.Status == RunStatus.Paused;
+
+        public async Task<RunResumeResult> ResumeAsync(string runId, string answer, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                return await ResumeLockedAsync(runId, answer, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        public async Task<bool> StopAsync(string runId, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (!runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Paused))
+                {
+                    return false;
+                }
+            }
+            finally
+            {
+                _gate.Release();
+            }
+
+            logger.LogInformation("Paused run {RunId} stopped by the owner.", runId);
+            await notifier.NotifyCompletedAsync(runId, RunInterruption.StoppedReason, verdict: null, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        public async Task<int> ExpireDueAsync(CancellationToken ct)
+        {
+            var now = clock.GetUtcNow();
+            var expired = 0;
+            foreach (var record in runIndex.GetAll())
+            {
+                ct.ThrowIfCancellationRequested();
+                if (record is { Status: RunStatus.Paused, Pause: { } pause } && pause.IsExpired(now)
+                    && await ExpireAsync(record.RunId, pause, ct).ConfigureAwait(false))
+                {
+                    expired++;
+                }
+            }
+
+            return expired;
+        }
+
+        public void Dispose() => _gate.Dispose();
+
+        private async Task<RunResumeResult> ResumeLockedAsync(string runId, string answer, CancellationToken ct)
+        {
+            var record = runIndex.Get(runId);
+            if (record is not { Status: RunStatus.Paused, Pause: { } pause } || !Ulid.TryParse(runId, out var runUlid))
+            {
+                return new RunResumeResult(RunResumeStatus.NotPaused, $"run {runId} is not paused.");
+            }
+
+            var shortId = RunText.ShortId(runId);
+            if (pause.IsExpired(clock.GetUtcNow()))
+            {
+                await ExpireLockedAsync(runId, pause, ct).ConfigureAwait(false);
+                return new RunResumeResult(RunResumeStatus.Expired, $"Run {shortId}'s pause expired at {Utc(pause.ExpiresAt)}; it has stopped.");
+            }
+
+            var journal = await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
+            if (journal.Any(e => e.StepNumber == pause.Step && string.Equals(e.Kind, IdeAnt.AskOwnerKind, StringComparison.Ordinal)))
+            {
+                // An earlier resume journaled its answer and never reached the status write.
+                // The journaled answer stands; this one is a conflict. Finish that resume.
+                await CommitResumeAsync(runId).ConfigureAwait(false);
+                return new RunResumeResult(RunResumeStatus.AlreadyAnswered, $"Run {shortId} already has an answer to this question; it resumes with that one.");
+            }
+
+            var tree = await fingerprint.ComputeAsync(record.WorkingDir, ct).ConfigureAwait(false);
+            if (pause.Fingerprint is null || tree is null)
+            {
+                logger.LogWarning("Run {RunId} not resumed: the working tree {WorkingDir} could not be fingerprinted, at the pause or now.", runId, record.WorkingDir);
+                return new RunResumeResult(
+                    RunResumeStatus.WorkingTreeChanged,
+                    $"Run {shortId} cannot resume: its working tree could not be read, so it cannot be shown to be unchanged since the pause. Stop the run and start it again.");
+            }
+
+            if (!string.Equals(pause.Fingerprint, tree, StringComparison.Ordinal))
+            {
+                logger.LogWarning("Run {RunId} not resumed: its working tree {WorkingDir} changed since the pause.", runId, record.WorkingDir);
+                return new RunResumeResult(
+                    RunResumeStatus.WorkingTreeChanged,
+                    $"Run {shortId} cannot resume: its working tree changed while it was paused (a commit, or edited or new files), "
+                        + "so it would continue on files it has not seen. Restore the tree and answer again, or stop the run.");
+            }
+
+            if (!await LedgerVerifiesAsync(runId, runUlid, ct).ConfigureAwait(false))
+            {
+                if (runIndex.Fail(runId, RunInterruption.LedgerFailedReason, RunStatus.Paused))
+                {
+                    await notifier.NotifyCompletedAsync(runId, nameof(RunStatus.Failed), RunInterruption.LedgerFailedReason, ct).ConfigureAwait(false);
+                }
+
+                return new RunResumeResult(RunResumeStatus.LedgerFailed, $"Run {shortId} cannot resume: its ledger failed verification.");
+            }
+
+            // The commit point: once the answer is in the journal it is the answer, and a crash
+            // before the status write is finished by the startup scan (RunResumptionService).
+            await runStore
+                .AppendActivityAsync(
+                    new ActivityJournalEntry(runUlid, pause.Step, IdeAnt.AskOwnerKind, JsonSerializer.Serialize(answer, AQueenJson.Options), clock.GetUtcNow()),
+                    ct)
+                .ConfigureAwait(false);
+            await CommitResumeAsync(runId).ConfigureAwait(false);
+            logger.LogInformation("Paused run {RunId} resumed with the owner's answer to step {Step}.", runId, pause.Step);
+            return new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {shortId} with your answer.");
+        }
+
+        // Past the commit point, so not cancellable: Paused -> Pending, then onto the queue.
+        private async Task CommitResumeAsync(string runId)
+        {
+            if (runIndex.ResumePaused(runId))
+            {
+                await queue.EnqueueAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<bool> ExpireAsync(string runId, RunPause pause, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                return await ExpireLockedAsync(runId, pause, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        private async Task<bool> ExpireLockedAsync(string runId, RunPause pause, CancellationToken ct)
+        {
+            if (!runIndex.MarkStopped(runId, RunInterruption.PauseExpiredReason, RunStatus.Paused))
+            {
+                return false;
+            }
+
+            logger.LogInformation("Run {RunId}'s pause expired at {ExpiresAt}; stopped.", runId, pause.ExpiresAt);
+            await notifier
+                .NotifyCompletedAsync(runId, RunInterruption.PauseExpiredReason, $"no answer before {Utc(pause.ExpiresAt)} UTC", ct)
+                .ConfigureAwait(false);
+            return true;
+        }
+
+        private async Task<bool> LedgerVerifiesAsync(string runId, Ulid runUlid, CancellationToken ct)
+        {
+            try
+            {
+                await runStore.ReadLedgerAsync(runUlid, ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (LedgerChainVerificationException ex)
+            {
+                logger.LogError(ex, "Ledger chain verification failed for paused run {RunId}; refusing to resume it.", runId);
+                return false;
+            }
+            catch (Exception ex) when (RunResumptionService.IsLedgerUnverifiable(ex))
+            {
+                logger.LogError(ex, "Ledger of paused run {RunId} could not be read or verified; refusing to resume it.", runId);
+                return false;
+            }
+        }
+
+        // A run registered for a project takes the project's TTL; any other run the default.
+        private TimeSpan TtlFor(RunRecord record)
+        {
+            var days = record.ProjectId is null ? null : projectStore.Get(record.ProjectId)?.PauseTtlDays;
+            return days is int d and > 0 ? TimeSpan.FromDays(d) : RunPause.DefaultTtl;
+        }
+
+        private static string Bounded(string question)
+        {
+            var text = question ?? string.Empty;
+            return text.Length <= MaxQuestionLength ? text : text[..MaxQuestionLength];
+        }
+
+        private static string Utc(DateTimeOffset at)
+            => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+    }
+}

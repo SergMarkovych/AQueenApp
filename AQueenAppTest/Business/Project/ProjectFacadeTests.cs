@@ -220,6 +220,45 @@ namespace AQueen.Tests.Business.Project
             Assert.IsNull(_store.Get(created.Value.ProjectId).DefaultRiskHint, "a rejected PUT writes nothing");
         }
 
+        // ADR-0021 D3: the per-project pause TTL; absent is the 7-day default.
+        [TestMethod]
+        public async Task CreateThenUpdateProject_PauseTtlDays_IsStored_AndAnOmittedOneClearsIt()
+        {
+            // Arrange
+            var request = Request("Alpha", _dirA);
+            request.PauseTtlDays = 2;
+
+            // Act
+            var created = await _facade.CreateProjectAsync(request).ConfigureAwait(false);
+            var cleared = await _facade.UpdateProjectAsync(created.Value.ProjectId, Request("Alpha", _dirA)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(created.IsSuccess, created.Error?.Message);
+            Assert.AreEqual(2, created.Value.PauseTtlDays);
+            Assert.IsTrue(cleared.IsSuccess, cleared.Error?.Message);
+            Assert.IsNull(cleared.Value.PauseTtlDays, "PUT replaces the project: an omitted TTL clears it");
+            Assert.IsNull(_store.Get(created.Value.ProjectId).PauseTtlDays);
+        }
+
+        [TestMethod]
+        [DataRow(0)]
+        [DataRow(-1)]
+        [DataRow(366)]
+        public async Task CreateProjectAsync_PauseTtlDaysOutOfRange_FailsInvalid(int days)
+        {
+            // Arrange
+            var request = Request("Alpha", _dirA);
+            request.PauseTtlDays = days;
+
+            // Act
+            var result = await _facade.CreateProjectAsync(request).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(ProjectErrorCodes.Invalid, result.Error?.Code);
+            StringAssert.Contains(result.Error.Message, "pauseTtlDays");
+            Assert.AreEqual(0, _store.GetAll().Count);
+        }
+
         [TestMethod]
         public async Task CreateProjectAsync_WorkingDirOutsideAllowedRoots_FailsWorkingDirNotAllowed()
         {
@@ -546,7 +585,7 @@ namespace AQueen.Tests.Business.Project
             var runsRoot = Path.Combine(_dirB, "runs");
             var runs = new RunFacade(
                 _index, new RunQueue(), new RunStore(runsRoot), new RunCancellationRegistry(_index), new StubRunInputAwaiter(),
-                StubWorkingDirPolicy.Unconfigured, _store, AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(runsRoot)), NullLogger<RunFacade>.Instance);
+                StubWorkingDirPolicy.Unconfigured, _store, AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(runsRoot)), AQueen.Tests.TestBase.PauseServices.For(_index), NullLogger<RunFacade>.Instance);
 
             // Act
             var result = await runs.StartRunAsync(new RunRequestDto { Goal = "g", ProjectId = alpha.ProjectId }).ConfigureAwait(false);

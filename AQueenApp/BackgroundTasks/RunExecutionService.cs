@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Exceptions;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -36,6 +37,10 @@ namespace AQueen.App.BackgroundTasks
         // covered — that needs a persistent lease/CAS on the index and is a
         // documented follow-up, out of scope for AB#577.
         private readonly ConcurrentDictionary<string, byte> _inflight = new();
+
+        // ADR-0021 D3: the pause transition (fingerprint, status write, owner notice) gets
+        // this long even when the host is stopping.
+        internal static readonly TimeSpan PauseTimeout = TimeSpan.FromMinutes(1);
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
@@ -162,6 +167,10 @@ namespace AQueen.App.BackgroundTasks
                     throw;
                 }
             }
+            catch (RunPausedException paused)
+            {
+                await PauseRunAsync(runId, paused).ConfigureAwait(false);
+            }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Run {RunId} threw during execution.", runId);
@@ -214,6 +223,35 @@ namespace AQueen.App.BackgroundTasks
             await CleanupCancelledRunAsync(runId, RunInterruption.StoppedReason).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} stopped by owner control; continuing drain loop.", runId);
             return false;
+        }
+
+        // ADR-0021 D3: the run's owner question timed out. It is Paused, not finished: no
+        // completion notice, its topic stays open, and the executor moves on to the next
+        // run. A run that was stopped meanwhile is reported as that final state instead.
+        //
+        // Not cancelled by a host shutdown: a run left Running here would be re-driven on
+        // the next start and park on its question all over again. Bounded instead. A pause
+        // transition that fails leaves the run Running (the next start resumes it, asking
+        // again); it must not escape the catch it runs in and stop the drain loop.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "The pause transition runs inside the executor's catch; its failure is logged, "
+                + "never allowed to end the drain loop.")]
+        private async Task PauseRunAsync(string runId, RunPausedException paused)
+        {
+            try
+            {
+                using var bounded = new CancellationTokenSource(PauseTimeout);
+                using var scope = scopeFactory.CreateScope();
+                var pauses = scope.ServiceProvider.GetRequiredService<IRunPauseService>();
+                if (!await pauses.PauseAsync(runId, paused.Step, paused.Question, bounded.Token).ConfigureAwait(false))
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Pausing run {RunId} failed; it stays Running until the next start resumes it.", runId);
+            }
         }
 
         // AB#827: the executor's own write found the run already final (stopped while

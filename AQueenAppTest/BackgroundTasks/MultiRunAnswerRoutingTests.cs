@@ -109,6 +109,7 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton<IRunCompletionNotifier>(new UnusedCompletionNotifier());
             services.AddSingleton(topicMap);
             services.AddSingleton<IRunChannelMap>(new RunChannelMap());
+            services.AddSingleton<IRunPauseService>(AQueen.Tests.TestBase.PauseServices.For(new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System)));
             services.AddSingleton<AQueen.App.Data.Runs.IInboxReceiptStore>(new AQueen.App.Data.Runs.InMemoryInboxReceiptStore(TimeProvider.System));
             var provider = services.BuildServiceProvider();
 

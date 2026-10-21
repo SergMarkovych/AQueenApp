@@ -157,6 +157,7 @@ namespace AQueen.App.Data.Projects
             entity.ChannelId = draft.ChannelId;
             entity.DefaultRunMode = draft.DefaultRunMode;
             entity.DefaultRiskHint = draft.DefaultRiskHint;
+            entity.PauseTtlDays = draft.PauseTtlDays;
         }
 
         private static ProjectRecord ToRecord(ProjectEntity entity) => new()
@@ -168,6 +169,7 @@ namespace AQueen.App.Data.Projects
             ChannelId = entity.ChannelId,
             DefaultRunMode = entity.DefaultRunMode,
             DefaultRiskHint = entity.DefaultRiskHint,
+            PauseTtlDays = entity.PauseTtlDays,
             CreatedAt = entity.CreatedAt,
             Archived = entity.Archived,
         };

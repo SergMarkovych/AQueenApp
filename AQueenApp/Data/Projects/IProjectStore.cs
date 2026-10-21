@@ -20,6 +20,10 @@ namespace AQueen.App.Data.Projects
 
         public RiskClass? DefaultRiskHint { get; init; }
 
+        // ADR-0021 D3: days a paused run started for the project stays resumable; null is
+        // RunPause.DefaultTtl.
+        public int? PauseTtlDays { get; init; }
+
         public required DateTimeOffset CreatedAt { get; init; }
 
         public bool Archived { get; init; }
@@ -33,7 +37,8 @@ namespace AQueen.App.Data.Projects
         string NormalizedWorkingDir,
         string ChannelId,
         RunMode DefaultRunMode,
-        RiskClass? DefaultRiskHint = null);
+        RiskClass? DefaultRiskHint = null,
+        int? PauseTtlDays = null);
 
     public enum ProjectWriteStatus
     {

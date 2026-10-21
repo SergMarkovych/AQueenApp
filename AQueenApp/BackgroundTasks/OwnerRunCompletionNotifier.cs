@@ -107,6 +107,48 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
+        // ADR-0021 D3: the run keeps its registration, binding and open topic, so the owner
+        // can answer inside the topic. Not recorded as a completion notice.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A pause notice that fails to reach the owner must not fail the pause.")]
+        public async Task NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(aqueenRunId) || !_ownerRuns.ContainsKey(aqueenRunId))
+            {
+                return;
+            }
+
+            var channelId = channelMap.Get(aqueenRunId);
+            if (string.IsNullOrEmpty(channelId))
+            {
+                channelId = _options.ChannelId;
+            }
+
+            var threadId = topicMap.GetThreadId(aqueenRunId);
+            var expiry = expiresAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+            var howToResume = threadId is null
+                ? $"answer it in the web UI before {expiry} UTC to resume"
+                : $"reply here with /answer before {expiry} UTC to resume";
+            var text = $"Run {ShortId(aqueenRunId)} paused, waiting for your answer: {Truncate(question)}\n{howToResume}.";
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
+                await comms.NotifyAsync(
+                    new NotifyMessage { Text = text, ChannelId = channelId, Severity = Severity.Info, MessageThreadId = threadId },
+                    ct).ConfigureAwait(false);
+                logger.LogInformation("Told the owner run {RunId} is paused until {ExpiresAt}.", aqueenRunId, expiresAt);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to tell the owner run {RunId} is paused.", aqueenRunId);
+            }
+        }
+
         // The notice already went out, so the topic close and map cleanup still run. An
         // unrecorded notice is sent again by the next startup reconcile (at-least-once).
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",

@@ -1,5 +1,6 @@
 using AQueen.App.Engine.Baseline;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.Persistence;
 using AQueen.Types;
 using AQueen.Types.Contracts;
@@ -22,7 +23,7 @@ namespace AQueen.App.BackgroundTasks
     // Memory (governed only), Finished (an outcome was produced), and the terminal
     // marks for a run that throws instead: Stopped on cancellation, Failed on anything
     // else. The exception always propagates unchanged; recording a terminal mark can
-    // never replace it. The recorder is resolved from the same per-run scope the
+    // never replace it. A pause (RunPausedException, ADR-0021 D3) is no end, so it gets no mark. The recorder is resolved from the same per-run scope the
     // orchestrator records into.
     public sealed class RunModeDispatcher(ILogger<RunModeDispatcher> logger) : IRunModeDispatcher
     {
@@ -104,7 +105,7 @@ namespace AQueen.App.BackgroundTasks
                 RecordTerminal(phaseRecorder, runId, RunPhase.Stopped);
                 throw;
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not RunPausedException)
             {
                 RecordTerminal(phaseRecorder, runId, RunPhase.Failed);
                 throw;

@@ -93,7 +93,8 @@ function Wait-AqueenRun {
         Start-Sleep -Seconds $PollSec
         try { $r = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId" }
         catch { Write-Host "    [poll error: $($_.Exception.Message)]" -ForegroundColor DarkYellow; continue }
-        if ($r.status -in @('succeeded', 'failed', 'stopped')) { return $r }
+        # ADR-0021: a paused run waits for an owner who is not coming; stop waiting too.
+        if ($r.status -in @('succeeded', 'failed', 'stopped', 'paused')) { return $r }
         if ($r.PSObject.Properties['error'] -and $r.error) { return $r }
     }
     throw "Run $RunId did not reach terminal state in $TimeoutSec s"

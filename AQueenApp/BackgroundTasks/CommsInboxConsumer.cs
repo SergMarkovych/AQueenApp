@@ -198,7 +198,7 @@ namespace AQueen.App.BackgroundTasks
                             break;
                         }
 
-                        var answered = HandleAnswer(services, message);
+                        var answered = await HandleAnswerAsync(services, message, ct).ConfigureAwait(false);
                         if (receiptKey is { } appliedKey && answered is not null)
                         {
                             receipts.SetRunId(appliedKey, answered);
@@ -489,6 +489,16 @@ namespace AQueen.App.BackgroundTasks
 
         private async Task StopRunAsync(IServiceProvider services, string aqueenRunId, string command, string channelId, int? threadId, CancellationToken ct)
         {
+            // ADR-0021 D3: a Paused run has no executor token to cancel. The pause service
+            // stops it and sends its completion notice (which closes the topic), so no
+            // second reply goes into that topic.
+            var pauses = services.GetRequiredService<IRunPauseService>();
+            if (pauses.IsPaused(aqueenRunId) && await pauses.StopAsync(aqueenRunId, ct).ConfigureAwait(false))
+            {
+                logger.LogInformation("Control '{Command}' stopped paused run {AQueenRunId}.", command, aqueenRunId);
+                return;
+            }
+
             // AB#502: cancel the executor's per-run token via the shared registry so the
             // in-flight run actually stops. A /goal-started run's consumer-side CTS (which
             // only ever reached IInboxRunStarter, never the executor) is cancelled +
@@ -522,7 +532,14 @@ namespace AQueen.App.BackgroundTasks
 
         // Returns the run the answer resolved, or null when none (or the single-awaiter
         // fallback, which does not say which run it resolved).
-        private string HandleAnswer(IServiceProvider services, InboundMessage message)
+        //
+        // ADR-0021 D3: a run that accepts the answer is one parked on it or, failing that, a
+        // Paused run bound to this channel. A Paused run is only reached through its topic or
+        // an explicit run id, never the single-awaiter fallback (paused runs pile up, so
+        // "exactly one" cannot attribute an answer among them). Claiming the Paused run stops
+        // the resolver there, so a topic answer never falls through to another run's
+        // question; the resume itself (journal write, re-enqueue) runs after the resolve.
+        private async Task<string> HandleAnswerAsync(IServiceProvider services, InboundMessage message, CancellationToken ct)
         {
             // AB#453: resume the run parked on IRunInputAwaiter.AwaitAnswerAsync via the
             // shared three-tier resolve (AB#806 InboundRunResolver), most-specific first:
@@ -531,16 +548,37 @@ namespace AQueen.App.BackgroundTasks
             // then the AB#451 single-awaiter fallback (exactly one awaiting, else no-op).
             var awaiter = services.GetRequiredService<IRunInputAwaiter>();
             var topicMap = services.GetRequiredService<IRunTopicMap>();
+            var pauses = services.GetRequiredService<IRunPauseService>();
+            var channelMap = services.GetRequiredService<IRunChannelMap>();
+            var channelKey = RunChannel.Resolve(message.ChannelId, _options.ChannelId);
+            string pausedRunId = null;
+            bool AcceptsAnswer(string runId)
+            {
+                if (awaiter.TryResolve(runId, message.Text))
+                {
+                    return true;
+                }
+
+                var boundHere = channelMap.Get(runId) is { } bound
+                    && string.Equals(RunChannel.Resolve(bound, _options.ChannelId), channelKey, StringComparison.Ordinal);
+                if (pausedRunId is null && boundHere && pauses.IsPaused(runId))
+                {
+                    pausedRunId = runId;
+                    return true;
+                }
+
+                return false;
+            }
 
             // AB#806: the topic is looked up in the answer's own channel (thread ids are
             // chat-local); an answer still falls through to the RunId / single tiers.
             var resolution = InboundRunResolver.Resolve(
                 message,
-                RunChannel.Resolve(message.ChannelId, _options.ChannelId),
+                channelKey,
                 topicMap,
                 topicIsAuthoritative: false,
                 [message.RunId],
-                runId => awaiter.TryResolve(runId, message.Text),
+                AcceptsAnswer,
                 (out string runId) =>
                 {
                     // TryResolveSingle is one atomic count-check-and-resolve; it does not
@@ -548,6 +586,12 @@ namespace AQueen.App.BackgroundTasks
                     runId = null;
                     return awaiter.TryResolveSingle(message.Text);
                 });
+
+            if (pausedRunId is not null && string.Equals(resolution.RunId, pausedRunId, StringComparison.Ordinal))
+            {
+                await ResumePausedRunAsync(services, pauses, pausedRunId, message, ct).ConfigureAwait(false);
+                return pausedRunId;
+            }
 
             switch (resolution.Tier)
             {
@@ -572,6 +616,18 @@ namespace AQueen.App.BackgroundTasks
             }
 
             return resolution.RunId;
+        }
+
+        // The owner always hears what became of the answer, in the topic it was sent from. An
+        // expired pause or a failed ledger is reported by the run's completion notice instead.
+        private async Task ResumePausedRunAsync(IServiceProvider services, IRunPauseService pauses, string runId, InboundMessage message, CancellationToken ct)
+        {
+            var resume = await pauses.ResumeAsync(runId, message.Text, ct).ConfigureAwait(false);
+            logger.LogInformation("Answer for run key {RunKey} addressed paused run {AQueenRunId}: {Status}.", message.RunId, runId, resume.Status);
+            if (resume.Status is RunResumeStatus.Resumed or RunResumeStatus.WorkingTreeChanged or RunResumeStatus.AlreadyAnswered)
+            {
+                await NotifyOwnerAsync(services, resume.Message, Severity.Info, message.ChannelId, message.MessageThreadId, ct).ConfigureAwait(false);
+            }
         }
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",

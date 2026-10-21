@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
 using AQueen.Types;
@@ -43,6 +44,8 @@ namespace AQueen.App.BackgroundTasks
     // the close pass, a background drain sends the notice a bound run is still owed
     // when it ended within MissedNoticeLookback (the host died first) or was
     // interrupted and not resumed here. StartAsync does not wait for it.
+    //
+    // ADR-0021 D3: a Paused run is never re-enqueued here; see HandlePausedRunsAsync.
     public sealed class RunResumptionService(
         IRunIndex runIndex,
         RunStore runStore,
@@ -139,6 +142,7 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogInformation("Startup resumption re-enqueued {Count} interrupted run(s).", resumed.Count);
             }
 
+            await HandlePausedRunsAsync(records, awaitingNotice, resumed, ct).ConfigureAwait(false);
             await RequeuePendingRunsAsync(records, awaitingNotice, resumed, ct).ConfigureAwait(false);
             await CloseNotResumedRunsAsync(notResumed, ct).ConfigureAwait(false);
             return (awaitingNotice.Values, resumed);
@@ -152,6 +156,74 @@ namespace AQueen.App.BackgroundTasks
             return bindingStore.GetAwaitingCompletionNotice()
                 .Where(b => runIds.Contains(b.RunId))
                 .ToDictionary(b => b.RunId, StringComparer.Ordinal);
+        }
+
+        // ADR-0021 D3: a Paused run is not re-enqueued (it would only park again). An
+        // expired one is stopped, and the drain then sends its completion notice. One whose
+        // answer is already journaled crashed between the resume's journal write and its
+        // status write: it is put back to Pending and enqueued, finishing that resume. Any
+        // other gets its binding back, so an answer sent after the restart still routes.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "One bad Paused row must not cost the rest of the pass or host startup.")]
+        private async Task HandlePausedRunsAsync(
+            IReadOnlyList<RunRecord> records, Dictionary<string, RunBinding> awaitingNotice, HashSet<string> resumed, CancellationToken ct)
+        {
+            var now = clock.GetUtcNow();
+            foreach (var record in records.Where(r => r.Status == RunStatus.Paused))
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await HandlePausedRunAsync(record, awaitingNotice.GetValueOrDefault(record.RunId), resumed, now, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Startup pass failed for Paused run {RunId}; it stays Paused.", record.RunId);
+                }
+            }
+        }
+
+        private async Task HandlePausedRunAsync(RunRecord record, RunBinding binding, HashSet<string> resumed, DateTimeOffset now, CancellationToken ct)
+        {
+            if (record.Pause is not { } pause || pause.IsExpired(now) || !Ulid.TryParse(record.RunId, out var runUlid))
+            {
+                if (runIndex.MarkStopped(record.RunId, RunInterruption.PauseExpiredReason, RunStatus.Paused))
+                {
+                    logger.LogInformation("Run {RunId}'s pause expired while the host was down; stopped.", record.RunId);
+                }
+
+                return;
+            }
+
+            var journal = await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
+            var answered = journal.Any(e => e.StepNumber == pause.Step && string.Equals(e.Kind, IdeAnt.AskOwnerKind, StringComparison.Ordinal));
+
+            // AB#754: as for any run re-driven at startup, a ledger that fails its chain check
+            // is not continued; the run fails and the drain sends its notice.
+            if (answered && !await LedgerVerifiesAsync(record.RunId, runUlid, ct).ConfigureAwait(false))
+            {
+                runIndex.Fail(record.RunId, RunInterruption.LedgerFailedReason, RunStatus.Paused);
+                return;
+            }
+
+            if (answered && runIndex.ResumePaused(record.RunId))
+            {
+                RestoreOrRebind(record, binding);
+                await queue.EnqueueAsync(record.RunId, ct).ConfigureAwait(false);
+                resumed.Add(record.RunId);
+                logger.LogInformation("Paused run {RunId} had its answer journaled before the restart; re-enqueued to finish the resume.", record.RunId);
+                return;
+            }
+
+            if (binding is not null)
+            {
+                Restore(binding, record.Goal);
+                logger.LogInformation("Restored the binding of paused run {RunId}; it waits for the owner's answer until {ExpiresAt}.", record.RunId, pause.ExpiresAt);
+            }
         }
 
         // AB#838: Pending rows in creation order (the run id, a ULID, breaks a tie). Each
@@ -360,7 +432,7 @@ namespace AQueen.App.BackgroundTasks
 
         // Unreadable (corrupt line, IO) or unverifiable: HmacLedgerChainSigner throws
         // InvalidOperationException when its key is not configured.
-        private static bool IsLedgerUnverifiable(Exception ex)
+        internal static bool IsLedgerUnverifiable(Exception ex)
             => ex is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException;
 
         private static void AddIfRunning(List<(RunRecord Record, string Reason)> notResumed, RunRecord record, string reason)

@@ -456,6 +456,10 @@ namespace AQueen.Tests.EnginePersistence
             }
 
             public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
+
+            public bool MarkPaused(string runId, RunPause pause) => throw new NotSupportedException();
+
+            public bool ResumePaused(string runId) => throw new NotSupportedException();
         }
     }
 }

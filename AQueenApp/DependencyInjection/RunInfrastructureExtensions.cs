@@ -47,6 +47,13 @@ public static partial class ServicesExtensions
         services.AddHostedService<RunResumptionService>();
         services.AddHostedService<RunExecutionService>();
 
+        // ADR-0021 D3: the Paused lifecycle (pause, answer-resume, stop, expiry). Singleton:
+        // it holds the gate that serializes those transitions, over singleton dependencies.
+        // The sweeper is its periodic expiry leg.
+        services.AddSingleton<IWorkingTreeFingerprint, WorkingTreeFingerprint>();
+        services.AddSingleton<IRunPauseService, RunPauseService>();
+        services.AddHostedService<PausedRunSweeper>();
+
         // Pause/resume rendezvous for runs awaiting human free-text input (AB#438).
         // Singleton through the interface: both the engine side (the run executor)
         // and the resolve side (the inbox consumer hosted service) are singletons,

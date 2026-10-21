@@ -26,6 +26,7 @@ namespace AQueen.App.Business.Run
         IWorkingDirPolicy workingDirPolicy,
         IProjectStore projectStore,
         IRunPhaseRecorder phaseRecorder,
+        IRunPauseService pauses,
         ILogger<RunFacade> logger) : IRunFacade
     {
         // Default payload for a domain selected without an explicit payload —
@@ -156,7 +157,7 @@ namespace AQueen.App.Business.Run
             var messages = new List<RunMessage>();
             foreach (var record in runIndex.GetAll())
             {
-                if (activeOnly && !RunInterruption.IsLive(record.Status, record.Error))
+                if (activeOnly && !RunInterruption.IsUnfinished(record.Status, record.Error))
                 {
                     continue;
                 }
@@ -183,19 +184,43 @@ namespace AQueen.App.Business.Run
         // and is stopped for good the same way. A lost swap means another writer moved the
         // run first, so act on what it is now: Pending or interrupted can only become
         // Running (the executor registers its token before it claims) or final.
-        public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
+        //
+        // ADR-0021 D3: a Paused run has no executor either; it is stopped through the pause
+        // service, which also sends its completion notice and closes its topic.
+        public async Task<Result<RunAcceptedMessage>> CancelAsync(string runId)
         {
             var record = runIndex.Get(runId);
             if (record is null)
             {
-                return Task.FromResult(Result<RunAcceptedMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
+                return Result<RunAcceptedMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
+            }
+
+            if (record.Status == RunStatus.Paused)
+            {
+                if (await pauses.StopAsync(runId, CancellationToken.None).ConfigureAwait(false))
+                {
+                    logger.LogInformation("Run {RunId} stopped while paused via the HTTP API.", runId);
+                    return Accepted(runId, RunStatus.Stopped);
+                }
+
+                record = runIndex.Get(runId);
+            }
+
+            return CancelUnpaused(runId, record);
+        }
+
+        private Result<RunAcceptedMessage> CancelUnpaused(string runId, RunRecord record)
+        {
+            if (record is null)
+            {
+                return Result<RunAcceptedMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
             if (record.Status == RunStatus.Pending)
             {
                 if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Pending))
                 {
-                    return Task.FromResult(StoppedWithoutExecutor(runId, "while queued"));
+                    return StoppedWithoutExecutor(runId, "while queued");
                 }
 
                 record = runIndex.Get(runId);
@@ -205,7 +230,7 @@ namespace AQueen.App.Business.Run
             {
                 if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Stopped))
                 {
-                    return Task.FromResult(StoppedWithoutExecutor(runId, "while waiting to resume"));
+                    return StoppedWithoutExecutor(runId, "while waiting to resume");
                 }
 
                 record = runIndex.Get(runId);
@@ -217,12 +242,12 @@ namespace AQueen.App.Business.Run
                 {
                     cancellation.Cancel(runId);
                     logger.LogInformation("Run {RunId} cancellation requested via the HTTP API.", runId);
-                    return Task.FromResult(Accepted(runId, RunStatus.Running));
+                    return Accepted(runId, RunStatus.Running);
                 }
 
                 if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Running))
                 {
-                    return Task.FromResult(StoppedWithoutExecutor(runId, "with no executor"));
+                    return StoppedWithoutExecutor(runId, "with no executor");
                 }
 
                 record = runIndex.Get(runId);
@@ -230,11 +255,11 @@ namespace AQueen.App.Business.Run
 
             if (record is null)
             {
-                return Task.FromResult(Result<RunAcceptedMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
+                return Result<RunAcceptedMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
-            return Task.FromResult(Result<RunAcceptedMessage>.Fail(
-                RunErrorCodes.Conflict, $"run {runId} is {record.Status} and cannot be cancelled."));
+            return Result<RunAcceptedMessage>.Fail(
+                RunErrorCodes.Conflict, $"run {runId} is {record.Status} and cannot be cancelled.");
         }
 
         // The swap to Stopped won. An executor that registered and claimed the run after
@@ -255,28 +280,40 @@ namespace AQueen.App.Business.Run
         private static Result<RunAcceptedMessage> Accepted(string runId, RunStatus status)
             => Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage { RunId = runId, Status = status });
 
-        public Task<Result> AnswerAsync(string runId, string answer)
+        // ADR-0021 D3: a parked awaiter first, else a Paused run, else a conflict. A Paused
+        // run that cannot resume (expired, working tree changed, ledger failed) is a conflict
+        // carrying the reason.
+        public async Task<Result> AnswerAsync(string runId, string answer)
         {
             if (runIndex.Get(runId) is null)
             {
-                return Task.FromResult(Result.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
+                return Result.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
             if (string.IsNullOrWhiteSpace(answer))
             {
-                return Task.FromResult(Result.Fail(RunErrorCodes.AnswerRequired, "answer is required."));
+                return Result.Fail(RunErrorCodes.AnswerRequired, "answer is required.");
             }
 
             // TryResolve is false when nothing is parked for the run, or the question
-            // was already answered / timed out / cancelled — all the same conflict.
-            if (!inputAwaiter.TryResolve(runId, answer))
+            // was already answered / timed out / cancelled.
+            if (inputAwaiter.TryResolve(runId, answer))
             {
-                return Task.FromResult(Result.Fail(
-                    RunErrorCodes.Conflict, $"run {runId} has no pending question to answer."));
+                logger.LogInformation("Run {RunId} resumed with an answer via the HTTP API.", runId);
+                return Result.Ok();
             }
 
-            logger.LogInformation("Run {RunId} resumed with an answer via the HTTP API.", runId);
-            return Task.FromResult(Result.Ok());
+            var resume = await pauses.ResumeAsync(runId, answer, CancellationToken.None).ConfigureAwait(false);
+            switch (resume.Status)
+            {
+                case RunResumeStatus.Resumed:
+                    logger.LogInformation("Paused run {RunId} resumed with an answer via the HTTP API.", runId);
+                    return Result.Ok();
+                case RunResumeStatus.NotPaused:
+                    return Result.Fail(RunErrorCodes.Conflict, $"run {runId} has no pending question to answer.");
+                default:
+                    return Result.Fail(RunErrorCodes.Conflict, resume.Message);
+            }
         }
 
         public async Task<Result<IReadOnlyList<ExecutionLedgerEntry>>> GetLedgerAsync(string runId, CancellationToken ct = default)
@@ -386,6 +423,10 @@ namespace AQueen.App.Business.Run
         private RunMessage ToMessage(RunRecord record, RunProjectAttribution attribution)
         {
             inputAwaiter.TryGetPendingQuestion(record.RunId, out var pendingQuestion);
+            if (record.Pause is { } pause)
+            {
+                pendingQuestion ??= pause.Question;
+            }
             var projectId = attribution.ProjectIdOf(record);
 
             // AB#821: progress.json is read only through TryReadProgress (it shares the
@@ -408,6 +449,7 @@ namespace AQueen.App.Business.Run
                 Outcome = record.Outcome,
                 Error = record.Error,
                 PendingQuestion = pendingQuestion,
+                PauseExpiresAt = record.Pause?.ExpiresAt,
                 ProjectId = projectId,
                 ProjectName = attribution.Find(projectId)?.Name,
                 CurrentPhase = currentPhase,

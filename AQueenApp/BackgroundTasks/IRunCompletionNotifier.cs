@@ -30,5 +30,10 @@ namespace AQueen.App.BackgroundTasks
         // RunProgressReporter pings. Default empty so a notifier that does not track
         // owner runs reports none.
         IReadOnlyCollection<string> GetRegisteredRunIds() => [];
+
+        // ADR-0021 D3: the run paused on `question` until `expiresAt`. Posted in the run's
+        // topic; NOT a completion notice: the run stays registered and its topic open.
+        // No-ops for an unregistered run. Default no-op for a notifier with no owner.
+        Task NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, CancellationToken ct) => Task.CompletedTask;
     }
 }

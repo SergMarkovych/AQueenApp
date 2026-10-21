@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using AQueen.App.Engine.Ants;
+using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Types;
@@ -169,6 +170,14 @@ public sealed class Queen
         // Runtime adaptive execution: the Ant runs the loop and writes the ledger.
         _phaseRecorder.Enter(runId, RunPhase.Acting);
         var antResult = await _ant.RunAsync(contract, recall, ct).ConfigureAwait(false);
+
+        // ADR-0021 D3: a pause is not an end. Nothing below may run for it — no review,
+        // grade, outcome.json or acceptance record — so a resume can still finish the run.
+        if (antResult.Pause is { } pause)
+        {
+            _logger.LogInformation("Run {RunId} paused at step {Step} waiting for the owner's answer.", runId, pause.Step);
+            throw new RunPausedException(pause.Step, pause.Question);
+        }
 
         // AB#800: snapshot the visible tests and changed files for the Critic NOW — the
         // reference runner below mirrors holdout tests into the same tests/ dir.
