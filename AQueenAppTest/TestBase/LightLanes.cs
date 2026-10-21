@@ -1,4 +1,6 @@
+using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
+using AQueen.Tests.Mocks;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Configurations;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -14,7 +16,10 @@ namespace AQueen.Tests.TestBase
         public static IOptions<GovernanceLaneOptions> Switch(bool lightLaneEnabled)
             => Options.Create(new GovernanceLaneOptions { LightLaneEnabled = lightLaneEnabled });
 
-        public static LightLaneAuditQueue Queue(double sampleRate = 0.2)
-            => new(Options.Create(new AcceptancePolicy { SampleRate = sampleRate }), NullLogger<LightLaneAuditQueue>.Instance);
+        public static LightLaneAuditQueue Queue(RunStore runStore, double sampleRate = 0.2)
+            => new(Options.Create(new AcceptancePolicy { SampleRate = sampleRate }), Signer(), runStore, NullLogger<LightLaneAuditQueue>.Instance);
+
+        public static ILedgerChainSigner Signer(string key = "light-lane-test-key")
+            => new HmacLedgerChainSigner(new FixedSecretProvider(HmacLedgerChainSigner.KeyName, key));
     }
 }

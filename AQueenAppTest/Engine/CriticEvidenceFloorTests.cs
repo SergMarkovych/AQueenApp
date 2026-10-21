@@ -15,7 +15,7 @@ namespace AQueen.Tests.Engine
     // whose edit the judge could not see, or whose disk content is not what the diff shows,
     // is lifted to Concerns in code whatever the judge scores.
     [TestClass]
-    public class CriticEvidenceFloorTests
+    public partial class CriticEvidenceFloorTests
     {
         private const string JudgeRationale = "General fix, no breaking input found.";
 

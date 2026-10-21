@@ -67,7 +67,7 @@ namespace AQueen.Tests.Types
             var services = new ServiceCollection();
             services.AddScoped<ILightLaneAuditor, ThrowingAuditor>();
             using var provider = services.BuildServiceProvider();
-            var queue = new LightLaneAuditQueue(Options.Create(new AcceptancePolicy()), NullLogger<LightLaneAuditQueue>.Instance);
+            var queue = AQueen.Tests.TestBase.LightLanes.Queue(new AQueen.App.Engine.Persistence.RunStore(Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}")));
             using var service = new LightLaneAuditService(
                 queue, provider.GetRequiredService<IServiceScopeFactory>(), NullLogger<LightLaneAuditService>.Instance);
 

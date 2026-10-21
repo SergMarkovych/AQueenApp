@@ -199,8 +199,9 @@ public static partial class ServicesExtensions
         services.AddScoped<Critic>();
 
         // ADR-0023 D5: the post-hoc Light-lane audit. The queue is a singleton shared by the
-        // per-run Queen (submit) and the hosted drain (LightLaneAuditService); the auditor is
-        // scoped like the Critic it drives, resolved per audit from its own scope.
+        // per-run Queen (submit) and the hosted drain (LightLaneAuditService); it keys the
+        // sample and signs pending markers with the ledger signer. The auditor is scoped like
+        // the Critic it drives, resolved per audit from its own scope.
         services.AddSingleton<LightLaneAuditQueue>();
         services.AddSingleton<ILightLaneAuditQueue>(sp => sp.GetRequiredService<LightLaneAuditQueue>());
         services.AddScoped<ILightLaneAuditor, LightLaneAuditor>();

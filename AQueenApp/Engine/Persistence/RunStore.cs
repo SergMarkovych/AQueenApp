@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AQueen.Types;
@@ -467,18 +468,22 @@ public sealed class RunStore
         return sealed_;
     }
 
-    // ADR-0023 D5: the post-hoc Light-lane audit, appended beside the sealed acceptance.json
-    // and never replacing it. Written once per run: an existing record is never overwritten.
-    // With a chain signer, ledgerEventRef = HMAC(key, auditedDecision.ledgerEventRef ||
-    // canonicalJson(record without ledgerEventRef)), chaining the audit to the decision it
-    // audits (the ledger head when that decision was unsigned).
-    public async Task<AcceptanceAuditRecord> WriteAcceptanceAuditAsync(Ulid runId, AcceptanceAuditRecord record, CancellationToken ct)
+    public const string AcceptanceAuditFileName = "acceptance-audit.json";
+
+    public const string AuditPendingFileName = "audit-pending.json";
+
+    // ADR-0023 D5: the post-hoc Light-lane audit, beside the sealed acceptance.json and never
+    // replacing it. A record that already exists is never overwritten unless the caller has
+    // found it unverifiable (planted). With a chain signer, ledgerEventRef = HMAC(key,
+    // auditedDecision.ledgerEventRef || canonicalJson(record without ledgerEventRef)).
+    public async Task<AcceptanceAuditRecord> WriteAcceptanceAuditAsync(
+        Ulid runId, AcceptanceAuditRecord record, CancellationToken ct, bool replaceUnverified = false)
     {
         ArgumentNullException.ThrowIfNull(record);
         var dir = RunDirectory(runId);
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, AcceptanceAuditFileName);
-        if (File.Exists(path))
+        if (File.Exists(path) && !replaceUnverified)
         {
             throw new IOException($"Run {runId.Value} already has an acceptance audit record; it is never overwritten.");
         }
@@ -489,15 +494,91 @@ public sealed class RunStore
             var previous = record.AuditsLedgerEventRef
                 ?? LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false))
                 ?? _chainSigner.GenesisSeed;
-            var payload = JsonSerializer.SerializeToUtf8Bytes(record with { LedgerEventRef = null }, AQueenJson.Options);
-            sealed_ = record with { LedgerEventRef = await _chainSigner.SignAsync(previous, payload, ct).ConfigureAwait(false) };
+            sealed_ = record with { LedgerEventRef = await _chainSigner.SignAsync(previous, AuditPayload(record), ct).ConfigureAwait(false) };
         }
 
         await WriteAtomicAsync(path, JsonSerializer.Serialize(sealed_, AQueenJson.Indented), ct).ConfigureAwait(false);
         return sealed_;
     }
 
-    public const string AcceptanceAuditFileName = "acceptance-audit.json";
+    public bool HasAcceptanceAudit(Ulid runId) => File.Exists(Path.Combine(RunDirectory(runId), AcceptanceAuditFileName));
+
+    // Exists is true whenever the file is there; Record is null when it does not parse as a
+    // record (planted or torn), which callers treat as unverifiable.
+    public async Task<(bool Exists, AcceptanceAuditRecord? Record)> ReadAcceptanceAuditAsync(Ulid runId, CancellationToken ct)
+    {
+        var path = Path.Combine(RunDirectory(runId), AcceptanceAuditFileName);
+        if (!File.Exists(path))
+        {
+            return (false, null);
+        }
+
+        try
+        {
+            var json = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
+            return (true, JsonSerializer.Deserialize<AcceptanceAuditRecord>(json, AQueenJson.Options));
+        }
+        catch (JsonException)
+        {
+            return (true, null);
+        }
+    }
+
+    // ADR-0023 D5: an audit record is honoured only when it is chained to the sealed decision
+    // it claims to audit. Without a signer, or for an unsigned decision, nothing verifies.
+    public async Task<bool> VerifyAcceptanceAuditAsync(AcceptanceDecision sealedDecision, AcceptanceAuditRecord? record, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(sealedDecision);
+        if (_chainSigner is null
+            || record?.LedgerEventRef is not { } recorded
+            || sealedDecision.LedgerEventRef is not { } anchor
+            || !string.Equals(record.AuditsLedgerEventRef, anchor, StringComparison.Ordinal)
+            || !string.Equals(record.AuditsDecisionId, sealedDecision.DecisionId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var expected = await _chainSigner.SignAsync(anchor, AuditPayload(record), ct).ConfigureAwait(false);
+        return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(recorded));
+    }
+
+    // ADR-0023 D5: the durable pending-audit marker, written before the audit is queued so a
+    // host kill does not drop it. Opaque to the store; the audit queue signs and verifies it.
+    public Task WriteAuditPendingAsync(Ulid runId, string contents, CancellationToken ct)
+    {
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        return WriteAtomicAsync(Path.Combine(dir, AuditPendingFileName), contents, ct);
+    }
+
+    public async Task<string?> ReadAuditPendingAsync(Ulid runId, CancellationToken ct)
+    {
+        var path = Path.Combine(RunDirectory(runId), AuditPendingFileName);
+        return File.Exists(path) ? await File.ReadAllTextAsync(path, ct).ConfigureAwait(false) : null;
+    }
+
+    public void DeleteAuditPending(Ulid runId) => File.Delete(Path.Combine(RunDirectory(runId), AuditPendingFileName));
+
+    public IReadOnlyList<Ulid> RunIdsWithAuditPending()
+    {
+        if (!Directory.Exists(_runsRoot))
+        {
+            return [];
+        }
+
+        var ids = new List<Ulid>();
+        foreach (var dir in Directory.EnumerateDirectories(_runsRoot))
+        {
+            if (Ulid.TryParse(Path.GetFileName(dir), out var runId) && File.Exists(Path.Combine(dir, AuditPendingFileName)))
+            {
+                ids.Add(runId);
+            }
+        }
+        return ids;
+    }
+
+    private static byte[] AuditPayload(AcceptanceAuditRecord record)
+        => JsonSerializer.SerializeToUtf8Bytes(record with { LedgerEventRef = null }, AQueenJson.Options);
 
     public async Task WriteDiffSnapshotAsync(DiffSnapshot snapshot, CancellationToken ct)
     {

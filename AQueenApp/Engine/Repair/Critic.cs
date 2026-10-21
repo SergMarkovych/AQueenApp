@@ -195,9 +195,6 @@ public sealed class Critic
             contract, ledger, runResult, successCriteria, diff, acceptance, provenance,
             memoryUnavailableReason, rubricEvidence, GovernanceLane.Full, ct);
 
-    // ADR-0023 D4: the Light lane keeps Layer 1 with its memory and evidence lifts and the
-    // born-verified decision, and skips only the Layer-2 judge. Its L2 gate is recorded as
-    // an explicit lane skip and its policy version carries the lane.
     public Task<CriticReview> ReviewAsync(
         ExecutionContract contract,
         IReadOnlyList<ExecutionLedgerEntry> ledger,
@@ -210,12 +207,79 @@ public sealed class Critic
         RubricEvidence? rubricEvidence,
         GovernanceLane lane,
         CancellationToken ct)
-        => lane == GovernanceLane.Light
+        => ReviewAsync(
+            contract, ledger, runResult, successCriteria, diff, acceptance, provenance,
+            memoryUnavailableReason, rubricEvidence, lane, escalated: false, ct);
+
+    // ADR-0023 D4: the Light lane keeps Layer 1 with its memory and evidence lifts and the
+    // born-verified decision, and skips only the Layer-2 judge, and only on a clean floor.
+    // A floor raised by any cause the mechanical result does not already fail on (an AB#804
+    // evidence gap, a memory lift, a stopped run) or an escalated run (whose delegate edits
+    // the floor cannot see) falls back to the Full review: the judge runs inline and the
+    // policy version records the fallback. A lane skip is recorded explicitly, never null.
+    public Task<CriticReview> ReviewAsync(
+        ExecutionContract contract,
+        IReadOnlyList<ExecutionLedgerEntry> ledger,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> successCriteria,
+        DiffSnapshot diff,
+        AcceptanceInputs acceptance,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason,
+        RubricEvidence? rubricEvidence,
+        GovernanceLane lane,
+        bool escalated,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(successCriteria);
+        ArgumentNullException.ThrowIfNull(diff);
+        if (lane != GovernanceLane.Light)
+        {
+            return ReviewWithJudgeAsync(
+                contract, ledger, runResult, successCriteria, diff, acceptance, provenance,
+                memoryUnavailableReason, rubricEvidence, CallerActorId, _policy.Version, ct);
+        }
+
+        var fallback = LightLaneFallback(escalated, runResult, successCriteria, diff, provenance, memoryUnavailableReason, rubricEvidence);
+        return fallback is null
             ? Task.FromResult(ReviewOnFloor(
                 contract, runResult, successCriteria, diff, acceptance, provenance, memoryUnavailableReason, rubricEvidence))
             : ReviewWithJudgeAsync(
                 contract, ledger, runResult, successCriteria, diff, acceptance, provenance,
-                memoryUnavailableReason, rubricEvidence, CallerActorId, ct);
+                memoryUnavailableReason, rubricEvidence, CallerActorId,
+                LanePolicyVersion(_policy.Version, GovernanceLane.Light) + ">full:" + fallback, ct);
+    }
+
+    // Null when the Light review may skip the judge: not escalated, and the effective floor
+    // is Pass (or the mechanical floor already fails, which no judge can turn into an accept).
+    internal static string? LightLaneFallback(
+        bool escalated,
+        OutcomeResult runResult,
+        IReadOnlyList<CriterionResult> successCriteria,
+        DiffSnapshot diff,
+        IReadOnlyList<ProvenanceCheckResult>? provenance,
+        string? memoryUnavailableReason,
+        RubricEvidence? rubricEvidence)
+    {
+        if (escalated)
+        {
+            return "escalated";
+        }
+
+        var mechanical = ComputeTypedFloor(runResult, successCriteria);
+        if (mechanical.Verdict == CriticVerdict.Fail)
+        {
+            return null;
+        }
+
+        var effective = ApplyEvidenceFloor(
+            ApplyMemoryFloor(mechanical, provenance, memoryUnavailableReason), FindEvidenceGaps(rubricEvidence, diff));
+        if (effective.Verdict == CriticVerdict.Pass)
+        {
+            return null;
+        }
+        return effective.Causes.Count > mechanical.Causes.Count ? "floor-lift" : "floor-concerns";
+    }
 
     // ADR-0023 D5: the post-hoc audit of an accepted Light-lane run. Runs the same full L2
     // judge the Full lane runs, over the inputs the run was decided on, and returns only
@@ -234,7 +298,7 @@ public sealed class Critic
     {
         var review = await ReviewWithJudgeAsync(
             contract, ledger, runResult, successCriteria, diff, acceptance, provenance,
-            memoryUnavailableReason, rubricEvidence, AuditActorId, ct).ConfigureAwait(false);
+            memoryUnavailableReason, rubricEvidence, AuditActorId, _policy.Version, ct).ConfigureAwait(false);
         return review.Decision.GateL2
             ?? throw new InvalidOperationException("The audit judge produced no L2 gate.");
     }
@@ -292,6 +356,7 @@ public sealed class Critic
         string? memoryUnavailableReason,
         RubricEvidence? rubricEvidence,
         string callerActorId,
+        string policyVersion,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -376,7 +441,7 @@ public sealed class Critic
             requiresVerification: contract.EvidenceRequired,
             attempt: acceptance.Attempt,
             maxAttempts: acceptance.MaxAttempts,
-            policyVersion: _policy.Version,
+            policyVersion: policyVersion,
             createdAt: now);
 
         return new CriticReview(verdict, notes, score, decision);

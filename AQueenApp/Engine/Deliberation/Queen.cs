@@ -272,19 +272,23 @@ public sealed class Queen
             .ReviewAsync(
                 contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot,
                 new AcceptanceInputs(evidence, evidencePresent, AcceptanceAttempt, AcceptanceMaxAttempts),
-                provenance, memoryUnavailableReason, rubricEvidence, executedLane, ct)
+                provenance, memoryUnavailableReason, rubricEvidence, executedLane, antResult.Escalated, ct)
             .ConfigureAwait(false);
         var verdict = review.Verdict;
+
+        // ADR-0023 D4: whether this review actually skipped the judge. A Light run whose floor
+        // was lifted, or that escalated, was reviewed on Full and is treated as Full below.
+        var reviewedLight = AcceptanceDecisionFactory.IsSkippedByLane(review.Decision.GateL2);
         var notes = review.Notes;
 
         // Phase 2 of ADR-0009: observational semantic grade. Runs only when
         // there's a diff to grade and the mechanical floor is Success — we
         // don't burn an LLM call grading a no-op or a confirmed-failed run.
         // Returns null when skipped; Outcome.SemanticGrade stays null in JSON.
-        // ADR-0023 D4: the Light lane skips this LLM layer too.
+        // ADR-0023 D4: a Light review that skipped the judge skips this LLM layer too.
         SemanticGrade? semanticGrade = null;
         string? semanticGradeNotes = null;
-        if (executedLane == GovernanceLane.Full && diffSnapshot.Entries.Count > 0 && finalResult == OutcomeResult.Success)
+        if (!reviewedLight && diffSnapshot.Entries.Count > 0 && finalResult == OutcomeResult.Success)
         {
             _phaseRecorder.Enter(runId, RunPhase.Grading);
             var graded = await _semanticGrader.GradeAsync(contract, diffSnapshot, ct).ConfigureAwait(false);
@@ -335,17 +339,37 @@ public sealed class Queen
             await _healer.HandleAsync(failure, contract, ct).ConfigureAwait(false);
         }
 
-        // ADR-0023 D5: an accepted Light-lane run may be sampled for the post-hoc L2 audit.
-        // Submitting only samples and enqueues; the judge runs after the run, off this path.
+        // ADR-0023 D5: an accepted Light review that skipped the judge may be sampled for the
+        // post-hoc L2 audit. An acceptance-audit.json already in place was written by run code
+        // (the audit has not run yet): that is tampering, so the audit is forced. Submitting
+        // persists a pending marker and enqueues; the judge runs after the run, off this path.
         if (executedLane == GovernanceLane.Light)
         {
-            _audits.TrySubmit(new LightLaneAuditRequest(
-                runId, contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot,
-                new AcceptanceInputs(evidence, evidencePresent, AcceptanceAttempt, AcceptanceMaxAttempts),
-                provenance, memoryUnavailableReason, rubricEvidence, sealedDecision));
+            var planted = _runStore.HasAcceptanceAudit(runId);
+            if (reviewedLight || planted)
+            {
+                await SubmitAuditAsync(new LightLaneAuditRequest(
+                    runId, contract, antResult.Ledger, finalResult, augmentedCriteria, diffSnapshot,
+                    new AcceptanceInputs(evidence, evidencePresent, AcceptanceAttempt, AcceptanceMaxAttempts),
+                    provenance, memoryUnavailableReason, rubricEvidence, sealedDecision), planted, ct).ConfigureAwait(false);
+            }
         }
 
         return outcome;
+    }
+
+    // The run's outcome and decision are already sealed, so a failure to queue its audit is
+    // logged loudly rather than failing a completed run.
+    private async Task SubmitAuditAsync(LightLaneAuditRequest request, bool force, CancellationToken ct)
+    {
+        try
+        {
+            await _audits.TrySubmitAsync(request, force, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex, "Queuing the Light-lane audit for run {RunId} failed (forced: {Forced}).", request.RunId, force);
+        }
     }
 
     // A failed lookup is recorded as no hint, which can only keep the run on Full.

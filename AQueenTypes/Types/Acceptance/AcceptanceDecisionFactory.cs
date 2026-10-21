@@ -100,6 +100,21 @@ public static class AcceptanceDecisionFactory
             return null;
         }
 
+        return SupersedeForReview(original, auditL2, policyVersion, createdAt);
+    }
+
+    // ADR-0023 D5: a superseding ReviewQueue decision whatever the audit scored, for an audit
+    // that found its record already tampered with. The sealed original is never mutated.
+    public static AcceptanceDecision SupersedeForReview(
+        AcceptanceDecision original,
+        GateL2Result auditL2,
+        string policyVersion,
+        DateTimeOffset createdAt)
+    {
+        ArgumentNullException.ThrowIfNull(original);
+        ArgumentNullException.ThrowIfNull(auditL2);
+        ArgumentException.ThrowIfNullOrEmpty(policyVersion);
+
         return original with
         {
             DecisionId = original.DecisionId + "-audit",

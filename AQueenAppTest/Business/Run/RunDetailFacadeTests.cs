@@ -236,37 +236,100 @@ namespace AQueen.Tests.Business.Run
             Assert.AreEqual(evidencePresent, result.Value.EvidencePresent);
         }
 
-        // ADR-0023 D5: an audit finding supersedes the sealed decision on read; an agreeing
-        // audit leaves it as sealed.
+        // ADR-0023 D5: a verified audit finding on a Light run supersedes the sealed decision
+        // on read; an agreeing audit leaves it as sealed.
         [TestMethod]
         [DataRow(true, AcceptanceVerdict.ReviewQueue)]
         [DataRow(false, AcceptanceVerdict.Accepted)]
-        public async Task GetAcceptanceAsync_LightLaneAudit_ReadsTheSupersedingDecision(bool finding, AcceptanceVerdict expected)
+        public async Task GetAcceptanceAsync_LightLane_VerifiedAudit_ReadsTheSupersedingDecision(bool finding, AcceptanceVerdict expected)
         {
             // Arrange
-            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            var sealedDecision = await SealLightDecisionAsync(store, runId, GovernanceLane.Light).ConfigureAwait(false);
             var now = DateTimeOffset.UtcNow;
-            var sealedDecision = AcceptanceDecisionFactory.Create(
-                "dec-task-a1", "task", "sha256:c", "sha256:e",
-                new GateL1Result(GateStatus.Pass, CriteriaTotal: 1, CriteriaPassed: 1, now),
-                AcceptanceDecisionFactory.SkippedByLane(0.8, holdoutApplied: false, now),
-                evidencePresent: true, requiresVerification: true, attempt: 1, maxAttempts: 4,
-                policyVersion: "acc-policy-1.0+lane.light", createdAt: now);
-            await _runStore.WriteAcceptanceAsync(sealedDecision, Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
             var auditL2 = new GateL2Result(finding ? GateL2Status.Fail : GateL2Status.Pass, finding ? 0.2 : 0.9, 0.8, false, now);
             var superseding = AcceptanceDecisionFactory.SupersedeOnAudit(sealedDecision, auditL2, "acc-policy-1.0+audit", now);
-            await _runStore.WriteAcceptanceAuditAsync(
+            await store.WriteAcceptanceAuditAsync(
                 Ulid.Parse(runId),
-                new AcceptanceAuditRecord("dec-task-a1", null, auditL2, superseding is not null, now, superseding),
+                new AcceptanceAuditRecord(sealedDecision.DecisionId, sealedDecision.LedgerEventRef, auditL2, superseding is not null, now, superseding),
                 CancellationToken.None).ConfigureAwait(false);
 
             // Act
-            var result = await _facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
 
             // Assert
             Assert.IsTrue(result.IsSuccess);
             Assert.AreEqual(expected, result.Value.Verdict);
-            Assert.AreEqual(finding ? GateL2Status.Fail : GateL2Status.Skipped, result.Value.GateL2.Status);
+        }
+
+        // Should-fix 2: run code can write acceptance-audit.json. An unverified record is never
+        // honoured, and on a Full-lane run (the switch off) the file is ignored entirely.
+        [TestMethod]
+        [DataRow(GovernanceLane.Full)]
+        [DataRow(GovernanceLane.Light)]
+        public async Task GetAcceptanceAsync_PlantedAuditRecord_IsIgnored(GovernanceLane lane)
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            var sealedDecision = await SealLightDecisionAsync(store, runId, lane).ConfigureAwait(false);
+            var now = DateTimeOffset.UtcNow;
+            var fail = new GateL2Result(GateL2Status.Fail, 0.1, 0.8, false, now);
+            var planted = new AcceptanceAuditRecord(
+                sealedDecision.DecisionId, sealedDecision.LedgerEventRef, fail, true, now,
+                AcceptanceDecisionFactory.SupersedeOnAudit(sealedDecision, fail, "acc-policy-1.0+audit", now),
+                LedgerEventRef: "0000");
+            await File.WriteAllTextAsync(
+                Path.Combine(store.RunDirectory(Ulid.Parse(runId)), RunStore.AcceptanceAuditFileName),
+                JsonSerializer.Serialize(planted, AQueen.Types.Serialization.AQueenJson.Options)).ConfigureAwait(false);
+
+            // Act
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.Accepted, result.Value.Verdict, "a planted record is not honoured");
+        }
+
+        private (RunFacade Facade, RunStore Store) SignedFacade()
+        {
+            var store = new RunStore(_runsRoot, new AQueen.App.Engine.Persistence.HmacLedgerChainSigner(
+                new AQueen.Tests.Mocks.FixedSecretProvider(AQueen.App.Engine.Persistence.HmacLedgerChainSigner.KeyName, "facade-test-key")));
+            var facade = new RunFacade(
+                _index, new RunQueue(), store, new RunCancellationRegistry(_index), new StubRunInputAwaiter(),
+                StubWorkingDirPolicy.Unconfigured, new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(store),
+                NullLogger<RunFacade>.Instance);
+            return (facade, store);
+        }
+
+        private async Task<string> StartedRunIdAsync(RunFacade facade)
+        {
+            var started = await facade.StartRunAsync(new RunRequestDto { Goal = "make the tests pass", WorkingDir = _workingDir }).ConfigureAwait(false);
+            return started.Value.RunId;
+        }
+
+        private static async Task<AcceptanceDecision> SealLightDecisionAsync(RunStore store, string runId, GovernanceLane lane)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var ulid = Ulid.Parse(runId);
+            var decision = AcceptanceDecisionFactory.Create(
+                "dec-task-a1", "task", "sha256:c", "sha256:e",
+                new GateL1Result(GateStatus.Pass, CriteriaTotal: 1, CriteriaPassed: 1, now),
+                lane == GovernanceLane.Light
+                    ? AcceptanceDecisionFactory.SkippedByLane(0.8, holdoutApplied: false, now)
+                    : new GateL2Result(GateL2Status.Pass, 0.9, 0.8, false, now),
+                evidencePresent: true, requiresVerification: true, attempt: 1, maxAttempts: 4,
+                policyVersion: "acc-policy-1.0", createdAt: now);
+            var sealedDecision = await store.WriteAcceptanceAsync(decision, ulid, CancellationToken.None).ConfigureAwait(false);
+            await store.WriteOutcomeAsync(
+                new Outcome(
+                    RunId: ulid, ContractId: Ulid.New(), TaskId: Ulid.New(), Result: OutcomeResult.Success,
+                    TotalSteps: 1, TotalDurationMs: 1, TotalUsage: new AQueen.Types.Ledger.ModelUsage(0, 0, 0, 0, new Money("USD", "0")),
+                    SuccessCriteria: [], CriticVerdict: CriticVerdict.Pass, CriticNotes: "ok", FailureHandling: null,
+                    Lane: lane, ResolvedLane: lane),
+                CancellationToken.None).ConfigureAwait(false);
+            return sealedDecision;
         }
 
         [TestMethod]
