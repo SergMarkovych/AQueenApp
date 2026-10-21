@@ -139,34 +139,14 @@ namespace AQueen.App.BackgroundTasks
             return false;
         }
 
-        public bool TryResolveSingle(string answer)
-        {
-            // The "exactly one awaiting" read and the resolve must be one atomic step,
-            // or a second await landing between them would let us resolve the wrong
-            // (now-ambiguous) run. Hold the gate across both.
-            lock (_gate)
-            {
-                if (_pending.Count != 1)
-                {
-                    // Zero awaiting (nothing to resume) or more than one (ambiguous —
-                    // we can't attribute the answer): no-op.
-                    return false;
-                }
-
-                // Single() is safe under the gate: Count == 1 and no concurrent
-                // add/remove can run while we hold it.
-                var pending = _pending.Values.Single();
-                return pending.Completion.TrySetResult(answer);
-            }
-        }
-
         public bool TryResolveSingle(string answer, Func<string, bool> inScope, out string runId, out IReadOnlyList<string> awaitingRunIds)
         {
             ArgumentNullException.ThrowIfNull(inScope);
 
-            // Same atomicity argument as the unscoped overload: the in-scope count and the
-            // resolve happen under one hold of the gate. A resolved-but-not-yet-released
-            // slot is not awaiting (as in TryGetPendingQuestion).
+            // The "exactly one in scope awaiting" read and the resolve must be one atomic
+            // step, or a second await landing between them would let us resolve the wrong
+            // (now-ambiguous) run. Hold the gate across both. A resolved-but-not-yet-
+            // released slot is not awaiting (as in TryGetPendingQuestion).
             lock (_gate)
             {
                 var awaiting = _pending

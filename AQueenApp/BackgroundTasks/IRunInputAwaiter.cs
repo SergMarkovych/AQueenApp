@@ -31,24 +31,15 @@ namespace AQueen.App.BackgroundTasks
         // null) once it is resolved, timed out, or cancelled, or for an unknown run.
         bool TryGetPendingQuestion(string runId, out string question);
 
-        // Single-awaiter fallback for the solo case (AB#451). When the owner's
-        // /answer can't be correlated to a RunId (AskOwner's question goes out via a
-        // one-way NotifyAsync, so the inbound message carries no matching thread id),
-        // resolve the lone parked run if — and only if — EXACTLY ONE run is awaiting
-        // input. Returns true and completes that run's await with `answer`; returns
-        // false (and resolves nothing) when zero or more-than-one runs are awaiting,
-        // because the answer can't be attributed unambiguously. Out of scope here:
-        // multi-run per-run-topic addressing, which is the tracked follow-up.
-        bool TryResolveSingle(string answer);
-
-        // AB#840: the single-awaiter fallback scoped to the runs `inScope` accepts (the
-        // inbox consumer passes "bound to the answer's channel"). An unscoped fallback
-        // let an answer in one project's chat resolve another project's lone awaiter.
-        // Resolves only when EXACTLY ONE in-scope run is awaiting, as one atomic step.
-        // runId is the run resolved (null otherwise); awaitingRunIds lists the in-scope
-        // runs that were awaiting, so the caller can tell "none" from "several".
-        // Default resolves nothing, so an awaiter that does not support scoping never
-        // resolves an answer across channels.
+        // Single-awaiter fallback (AB#451), scoped (AB#840). When the owner's /answer
+        // can't be correlated to a RunId, resolve the lone parked run among those
+        // `inScope` accepts (the inbox consumer passes "bound to the answer's channel")
+        // if — and only if — EXACTLY ONE of them is awaiting, as one atomic step. There
+        // is deliberately no unscoped variant: one let an answer in one project's chat
+        // resolve another project's lone awaiter. runId is the run resolved (null
+        // otherwise); awaitingRunIds lists the in-scope runs that were awaiting, so the
+        // caller can tell "none" from "several". Default resolves nothing, so an awaiter
+        // that does not implement it never resolves an answer by guessing.
         bool TryResolveSingle(string answer, Func<string, bool> inScope, out string runId, out IReadOnlyList<string> awaitingRunIds)
         {
             runId = null;

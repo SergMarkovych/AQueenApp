@@ -1138,20 +1138,14 @@ namespace AQueen.Tests.BackgroundTasks
                 return _keyedResolves;
             }
 
-            public bool TryResolveSingle(string answer)
-            {
-                SingleResolved.Add(answer);
-                return _singleResolves;
-            }
-
-            // The consumer calls the channel-scoped overload; record it the same way. The
-            // fake tracks no parked runs, so cross-channel scoping is proven against the
-            // real RunInputAwaiter instead.
+            // Records the single-awaiter fallback. The fake tracks no parked runs, so
+            // cross-channel scoping is proven against the real RunInputAwaiter instead.
             public bool TryResolveSingle(string answer, Func<string, bool> inScope, out string runId, out IReadOnlyList<string> awaitingRunIds)
             {
+                SingleResolved.Add(answer);
                 runId = null;
                 awaitingRunIds = [];
-                return TryResolveSingle(answer);
+                return _singleResolves;
             }
 
             public bool TryGetPendingQuestion(string runId, out string question)
