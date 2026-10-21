@@ -51,6 +51,7 @@ namespace AQueen.App.Data
                 entity.Property(x => x.NormalizedWorkingDir).IsRequired().HasMaxLength(1000);
                 entity.Property(x => x.ChannelId).HasMaxLength(100);
                 entity.Property(x => x.DefaultRunMode).HasConversion<string>().HasMaxLength(20);
+                entity.Property(x => x.DefaultRiskHint).HasConversion<string>().HasMaxLength(20);
             });
 
             // ADR-0021 D1: the (channel, thread) index serves inbound topic routing.

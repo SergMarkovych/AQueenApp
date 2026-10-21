@@ -246,6 +246,43 @@ namespace AQueen.Tests.Data.Projects
             public AQueenContext CreateDbContext() => new(options);
         }
 
+        [TestMethod]
+        public void SetDefaultRiskHint_PersistsAndClears_AndUpdateLeavesIt()
+        {
+            // Arrange
+            var store = new EfProjectStore(Factory, SteppingClockFrom(Start));
+            var project = store.Create(Draft("Alpha", Dir("alpha"))).Project;
+
+            // Act
+            var set = store.SetDefaultRiskHint(project.ProjectId, RiskClass.Low);
+            store.Update(project.ProjectId, Draft("Alpha 2", Dir("alpha")));
+            var afterUpdate = store.Get(project.ProjectId).DefaultRiskHint;
+            store.SetDefaultRiskHint(project.ProjectId, null);
+
+            // Assert
+            Assert.IsNull(project.DefaultRiskHint, "a new project has no hint");
+            Assert.IsTrue(set);
+            Assert.AreEqual(RiskClass.Low, afterUpdate, "a PUT carries no hint, so it must not clear one");
+            Assert.IsNull(store.Get(project.ProjectId).DefaultRiskHint);
+            Assert.IsFalse(store.SetDefaultRiskHint("01HV0M5W2K7Z3PXY7ZB9C0NOPE", RiskClass.Low));
+        }
+
+        [TestMethod]
+        [DataRow(RiskClass.Blocked)]
+        [DataRow((RiskClass)42)]
+        public void SetDefaultRiskHint_NotAHint_Throws(RiskClass hint)
+        {
+            // Arrange
+            var store = new EfProjectStore(Factory, SteppingClockFrom(Start));
+            var project = store.Create(Draft("Alpha", Dir("alpha"))).Project;
+
+            // Act
+            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => store.SetDefaultRiskHint(project.ProjectId, hint));
+
+            // Assert
+            Assert.IsNull(store.Get(project.ProjectId).DefaultRiskHint);
+        }
+
         private static string Dir(string name) => Path.Combine(Path.GetTempPath(), "aqueen-store-tests", name);
 
         private static ProjectDraft Draft(string name, string workingDir, string channelId = null, RunMode mode = RunMode.Governed)

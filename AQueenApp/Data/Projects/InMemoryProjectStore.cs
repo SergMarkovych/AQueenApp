@@ -1,4 +1,5 @@
 using AQueen.App.Data.Runs;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 
 namespace AQueen.App.Data.Projects
@@ -75,7 +76,7 @@ namespace AQueen.App.Data.Projects
                 }
 
                 PinRuns(pinRunIds, projectId);
-                var project = ToRecord(projectId, draft, existing.CreatedAt, existing.Archived);
+                var project = ToRecord(projectId, draft, existing.CreatedAt, existing.Archived, existing.DefaultRiskHint);
                 _projects[projectId] = project;
                 return new ProjectWriteResult(ProjectWriteStatus.Saved, project);
             }
@@ -92,17 +93,23 @@ namespace AQueen.App.Data.Projects
 
                 PinRuns(pinRunIds, projectId);
 
-                _projects[projectId] = new ProjectRecord
+                _projects[projectId] = Copy(existing, archived: true, existing.DefaultRiskHint);
+                return true;
+            }
+        }
+
+        public bool SetDefaultRiskHint(string projectId, RiskClass? hint)
+        {
+            ProjectRiskHint.EnsureValid(hint);
+
+            lock (_gate)
+            {
+                if (projectId is null || !_projects.TryGetValue(projectId, out var existing))
                 {
-                    ProjectId = existing.ProjectId,
-                    Name = existing.Name,
-                    WorkingDir = existing.WorkingDir,
-                    NormalizedWorkingDir = existing.NormalizedWorkingDir,
-                    ChannelId = existing.ChannelId,
-                    DefaultRunMode = existing.DefaultRunMode,
-                    CreatedAt = existing.CreatedAt,
-                    Archived = true,
-                };
+                    return false;
+                }
+
+                _projects[projectId] = Copy(existing, existing.Archived, hint);
                 return true;
             }
         }
@@ -115,7 +122,20 @@ namespace AQueen.App.Data.Projects
             }
         }
 
-        private static ProjectRecord ToRecord(string projectId, ProjectDraft draft, DateTimeOffset createdAt, bool archived) => new()
+        private static ProjectRecord Copy(ProjectRecord existing, bool archived, RiskClass? defaultRiskHint) => new()
+        {
+            ProjectId = existing.ProjectId,
+            Name = existing.Name,
+            WorkingDir = existing.WorkingDir,
+            NormalizedWorkingDir = existing.NormalizedWorkingDir,
+            ChannelId = existing.ChannelId,
+            DefaultRunMode = existing.DefaultRunMode,
+            DefaultRiskHint = defaultRiskHint,
+            CreatedAt = existing.CreatedAt,
+            Archived = archived,
+        };
+
+        private static ProjectRecord ToRecord(string projectId, ProjectDraft draft, DateTimeOffset createdAt, bool archived, RiskClass? defaultRiskHint = null) => new()
         {
             ProjectId = projectId,
             Name = draft.Name,
@@ -123,6 +143,7 @@ namespace AQueen.App.Data.Projects
             NormalizedWorkingDir = draft.NormalizedWorkingDir,
             ChannelId = draft.ChannelId,
             DefaultRunMode = draft.DefaultRunMode,
+            DefaultRiskHint = defaultRiskHint,
             CreatedAt = createdAt,
             Archived = archived,
         };

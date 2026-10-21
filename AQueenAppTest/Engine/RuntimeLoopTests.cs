@@ -8,6 +8,7 @@ using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
 using AQueen.Tests.Mocks;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
@@ -81,7 +82,7 @@ namespace AQueen.Tests.Engine
                 new MemoryStore(Path.Combine(_runsRoot, "memory")),
                 Options.Create(new RecallOptions()));
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
-            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance), Options.Create(new ContractCompilerOptions()), NullLogger<Queen>.Instance);
+            var queen = new Queen(planner, critic, healer, ant, runStore, new FileContentStore(_runsRoot), new LedgerDiffSnapshotter(), new SemanticGrader(fakeGateway), new ReferenceTestsRunner(), new DomainVerificationRunner([], []), recall, provenanceResolver, new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance), FixedRiskHint.None, Options.Create(new ContractCompilerOptions()), NullLogger<Queen>.Instance);
 
             var goal = $"Make all tests in {_fixtureDir} pass without modifying test files.";
             var runId = Ulid.New();
@@ -520,6 +521,114 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(outcome.PromotedFrom);
             Assert.IsFalse(json.ContainsKey("promotedFrom"), "an unpromoted outcome.json omits the field");
         }
+
+        // ADR-0023 Phase 1: the lane is resolved and recorded; every governed run executes Full.
+        [TestMethod]
+        public async Task Queen_RunAsync_NoProjectHint_RecordsFullAtMediumRisk()
+        {
+            // Act
+            var (outcome, json) = await RunScriptedQueenAsync(new ScriptedAnt(PlainSuccess())).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(GovernanceLane.Full, outcome.Lane);
+            Assert.AreEqual(GovernanceLane.Full, outcome.ResolvedLane);
+            Assert.AreEqual(RiskClass.Medium, outcome.EffectiveRiskClass);
+            Assert.AreEqual(0, outcome.RiskFloorRules.Count);
+            Assert.AreEqual("Full", json["lane"]?.GetValue<string>());
+            Assert.AreEqual("Full", json["resolvedLane"]?.GetValue<string>());
+            Assert.AreEqual("medium", json["effectiveRiskClass"]?.GetValue<string>());
+            Assert.AreEqual(0, json["riskFloorRules"]?.AsArray().Count);
+        }
+
+        [TestMethod]
+        [DataRow("none")]
+        [DataRow("low")]
+        [DataRow("medium")]
+        [DataRow("high")]
+        public async Task Queen_RunAsync_AnyProjectHint_StillRunsTheFullLane(string hintName)
+        {
+            // Arrange
+            RiskClass? hint = hintName == "none" ? null : Enum.Parse<RiskClass>(hintName, ignoreCase: true);
+            var criticCalls = 0;
+            var gateway = new FakeModelGateway(req =>
+            {
+                if (string.Equals(req.CallerActorId, "critic", StringComparison.Ordinal))
+                {
+                    criticCalls++;
+                }
+                return Respond(req);
+            });
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(
+                gateway, runStore, new ThrowingMemoryRecall(isArmed: false), new ScriptedAnt(PlainSuccess()),
+                riskHints: new FixedRiskHint(hint));
+            var runId = Ulid.New();
+
+            // Act
+            var outcome = await queen
+                .RunAsync(runId, $"Make all tests in {_fixtureDir} pass without modifying test files.", _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            var decision = JsonSerializer.Deserialize<AQueen.Types.Acceptance.AcceptanceDecision>(
+                await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "acceptance.json")).ConfigureAwait(false),
+                AQueen.Types.Serialization.AQueenJson.Options);
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            Assert.AreEqual(GovernanceLane.Full, outcome.Lane, "Phase 1 never executes Light");
+            Assert.IsTrue(criticCalls > 0, "the L2 judge runs on every lane");
+            Assert.IsNotNull(decision.GateL2, "the acceptance decision still carries the L2 gate");
+            Assert.AreEqual(hint == RiskClass.Low ? GovernanceLane.Light : GovernanceLane.Full, outcome.ResolvedLane);
+            Assert.AreEqual(hint ?? RiskClass.Medium, outcome.EffectiveRiskClass);
+        }
+
+        [TestMethod]
+        public async Task Queen_RunAsync_LowProjectHint_RecordsTheShadowLaneInOutcomeJsonAndMarkdown()
+        {
+            // Arrange
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false), new ScriptedAnt(PlainSuccess()),
+                riskHints: new FixedRiskHint(RiskClass.Low));
+            var runId = Ulid.New();
+
+            // Act
+            await queen
+                .RunAsync(runId, $"Make all tests in {_fixtureDir} pass without modifying test files.", _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            var runDir = runStore.RunDirectory(runId);
+            var json = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(runDir, "outcome.json")).ConfigureAwait(false))!.AsObject();
+            var md = await File.ReadAllTextAsync(Path.Combine(runDir, "outcome.md")).ConfigureAwait(false);
+            Assert.AreEqual("Full", json["lane"]?.GetValue<string>());
+            Assert.AreEqual("Light", json["resolvedLane"]?.GetValue<string>());
+            Assert.AreEqual("low", json["effectiveRiskClass"]?.GetValue<string>());
+            StringAssert.Contains(md, "- **Lane:** Full");
+            StringAssert.Contains(md, "- **Resolved lane:** Light (effective risk Low, floor rules none)");
+        }
+
+        [TestMethod]
+        public async Task Queen_RunAsync_HintLookupFails_ResolvesWithNoHint()
+        {
+            // Arrange
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false), new ScriptedAnt(PlainSuccess()),
+                riskHints: new ThrowingRiskHint());
+
+            // Act
+            var outcome = await queen
+                .RunAsync(Ulid.New(), $"Make all tests in {_fixtureDir} pass without modifying test files.", _fixtureDir, null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, "a failed hint read never fails the run");
+            Assert.AreEqual(GovernanceLane.Full, outcome.ResolvedLane);
+            Assert.AreEqual(RiskClass.Medium, outcome.EffectiveRiskClass);
+        }
+
+        private static AntRunResult PlainSuccess() => new(
+            OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], [], null);
 
         [TestMethod]
         [DataRow(true)]
@@ -1094,7 +1203,7 @@ namespace AQueen.Tests.Engine
         // Instance, not static: it now needs _runsRoot for the content store. All five
         // callers are instance test methods, so this is a smaller change than threading
         // the path through every call site.
-        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null, IDiffSnapshotter diffSnapshotter = null, IRunPhaseRecorder phaseRecorder = null, IOptions<ContractCompilerOptions> compilerOptions = null)
+        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null, IDiffSnapshotter diffSnapshotter = null, IRunPhaseRecorder phaseRecorder = null, IOptions<ContractCompilerOptions> compilerOptions = null, IRunRiskHintSource riskHints = null)
         {
             ant ??= new IdeAnt(
                 gateway,
@@ -1109,7 +1218,7 @@ namespace AQueen.Tests.Engine
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
             phaseRecorder ??= new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
             compilerOptions ??= Options.Create(new ContractCompilerOptions());
-            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), diffSnapshotter ?? new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(ReferenceTestsPolicy.Disabled, compilerOptions, NullLogger<ReferenceTestsRunner>.Instance), new DomainVerificationRunner([], []), recall, provenanceResolver, phaseRecorder, compilerOptions, NullLogger<Queen>.Instance);
+            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), diffSnapshotter ?? new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(ReferenceTestsPolicy.Disabled, compilerOptions, NullLogger<ReferenceTestsRunner>.Instance), new DomainVerificationRunner([], []), recall, provenanceResolver, phaseRecorder, riskHints ?? FixedRiskHint.None, compilerOptions, NullLogger<Queen>.Instance);
         }
 
         // Fault injection, not a behavior mock: a corrupt log or an IO error is the
