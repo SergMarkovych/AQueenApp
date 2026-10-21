@@ -529,6 +529,7 @@ namespace AQueen.Tests.Engine
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.InboxConsumerOptions()),
+                Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.RunResumptionOptions()),
                 TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
