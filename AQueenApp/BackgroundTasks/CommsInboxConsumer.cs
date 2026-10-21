@@ -561,6 +561,13 @@ namespace AQueen.App.BackgroundTasks
             // then the AB#451 single-awaiter fallback. AB#840: that fallback counts only
             // the awaiting runs on THIS channel (the channel each run's question went to),
             // so an answer in project A's chat can never resolve project B's lone awaiter.
+            // A run with no channel binding (HTTP-started) belongs to no project, so it is
+            // in scope from any chat. Comms always stamps a channel key while the default
+            // InboxConsumer:ChannelId is "", so matching it by channel would strand it.
+            // Bound runs stay strictly scoped, and both kinds count toward "exactly one".
+            var channelMap = services.GetRequiredService<IRunChannelMap>();
+            bool InFallbackScope(string runId) => string.IsNullOrEmpty(channelMap.Get(runId)) || inChannel(runId);
+
             var topicMap = services.GetRequiredService<IRunTopicMap>();
             IReadOnlyList<string> awaitingInChannel = [];
 
@@ -576,7 +583,7 @@ namespace AQueen.App.BackgroundTasks
                 (out string runId) =>
                 {
                     // One atomic count-check-and-resolve over the channel's awaiting runs.
-                    var resolved = awaiter.TryResolveSingle(message.Text, inChannel, out runId, out var awaiting);
+                    var resolved = awaiter.TryResolveSingle(message.Text, InFallbackScope, out runId, out var awaiting);
                     awaitingInChannel = awaiting;
                     return resolved;
                 });

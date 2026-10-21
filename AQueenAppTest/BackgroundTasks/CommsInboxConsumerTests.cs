@@ -508,6 +508,105 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("01k2abcd use option two", await parked.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
         }
 
+        // AB#840: an unbound run (HTTP-started, no channel) belongs to no project, so it is
+        // in scope from ANY chat. With the shipped default ChannelId ("") and Comms always
+        // stamping a channel key, a strict channel match would strand it until timeout.
+        [TestMethod]
+        public async Task HandleAnswer_UnboundParkedRun_IsResolvedFromAnyChat()
+        {
+            // Retrieve — production-default options (ChannelId = ""), no channel mapping.
+            var channelMap = new RunChannelMap();
+            var awaiter = BuildRealAwaiter(channelMap);
+            var parked = awaiter.AwaitAnswerAsync(ShortIdRunA, "Which env?", TimeSpan.FromSeconds(30), CancellationToken.None);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer("yes", "aqueen", null)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, channelMap: channelMap,
+                options: new InboxConsumerOptions { Enabled = true });
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("yes", await parked.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+            Assert.AreEqual(0, comms.Notifications.Count, "A resolved answer must not also reply.");
+        }
+
+        // AB#840: a run bound to channel A and an unbound run are BOTH in scope for an
+        // answer in A — two candidates, so it refuses to guess and lists both.
+        [TestMethod]
+        public async Task HandleAnswer_BoundAndUnboundAwaitingInScope_RepliesWithBoth_ResolvesNothing()
+        {
+            // Retrieve
+            var channelMap = new RunChannelMap();
+            channelMap.Set(ShortIdRunA, "chan-a");
+            var awaiter = BuildRealAwaiter(channelMap);
+            using var parking = new CancellationTokenSource();
+            var parkedBound = awaiter.AwaitAnswerAsync(ShortIdRunA, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var parkedUnbound = awaiter.AwaitAnswerAsync(ShortIdRunB, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer("staging", "chan-a", null)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, channelMap: channelMap,
+                options: new InboxConsumerOptions { Enabled = true });
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(parkedBound.IsCompleted || parkedUnbound.IsCompleted, "Two in-scope awaiters: nothing may resolve.");
+            var reply = comms.Notifications.Single();
+            StringAssert.Contains(reply.Text, "2 runs are waiting");
+            StringAssert.Contains(reply.Text, RunText.ShortId(ShortIdRunA));
+            StringAssert.Contains(reply.Text, RunText.ShortId(ShortIdRunB));
+
+            await parking.CancelAsync().ConfigureAwait(false);
+            var cancelled = false;
+            try
+            {
+                await Task.WhenAll(parkedBound, parkedUnbound).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+
+            Assert.IsTrue(cancelled, "The parked runs must end by cancellation, not by an answer.");
+        }
+
+        // AB#840: a run bound to channel A stays out of scope for channel B, so an answer
+        // in B sees only the unbound run and resolves it.
+        [TestMethod]
+        public async Task HandleAnswer_InOtherChannel_BoundRunExcluded_UnboundRunResolved()
+        {
+            // Retrieve
+            var channelMap = new RunChannelMap();
+            channelMap.Set(ShortIdRunA, "chan-a");
+            var awaiter = BuildRealAwaiter(channelMap);
+            using var parking = new CancellationTokenSource();
+            var parkedBound = awaiter.AwaitAnswerAsync(ShortIdRunA, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var parkedUnbound = awaiter.AwaitAnswerAsync(ShortIdRunB, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer("staging", "chan-b", null)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, channelMap: channelMap,
+                options: new InboxConsumerOptions { Enabled = true });
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("staging", await parkedUnbound.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+            Assert.IsFalse(parkedBound.IsCompleted, "Channel A's run must never be resolved from channel B.");
+
+            await parking.CancelAsync().ConfigureAwait(false);
+            var cancelled = false;
+            try
+            {
+                await parkedBound.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+
+            Assert.IsTrue(cancelled, "The bound run must end by cancellation, not by an answer.");
+        }
+
         // AB#840: two runs awaiting on the answer's channel — the scoped fallback refuses
         // to guess and lists them; a third awaiting on another channel is not counted.
         [TestMethod]
