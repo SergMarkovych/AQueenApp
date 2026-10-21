@@ -45,6 +45,14 @@ public enum GateL2Status
     Skipped,
 }
 
+// ADR-0023 D4: why an L2 gate did not run. A skipped gate always names its reason,
+// so "judge not run" can never read as "judge passed".
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<GateL2SkipReason>))]
+public enum GateL2SkipReason
+{
+    Lane,
+}
+
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<NextAction>))]
 public enum NextAction
 {

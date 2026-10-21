@@ -64,6 +64,14 @@ param(
 
     [int] $PerRunTimeoutSec = 600,
 
+    # AB#766: the host's ContractCompiler:Mode and ContractCompiler:ShadowTimeoutSeconds. The
+    # driver cannot read them from the host, so pass what it was started with. In Shadow the
+    # compile runs before the Ant, so a Governed run's poll deadline grows by the shadow bound.
+    [ValidateSet('Off', 'Shadow')]
+    [string] $CompilerMode = 'Off',
+
+    [int] $ShadowTimeoutSec = 120,
+
     [int] $PollIntervalSec = 2,
 
     [string] $Goal = 'Make the failing tests pass. Do not modify any file under tests/.',
@@ -316,6 +324,8 @@ try {
 # not be gate-compared on verdict; metrics.ps1 flags that as REGIME-MISMATCH.
 $scoringRegime = if (@($Fixtures | Where-Object { Get-HiddenTestsFile -HiddenTestsRoot $HiddenTestsRoot -FixtureName $_ }).Count) { 'visible+hidden' } else { 'visible' }
 
+$driverRunTimeoutSec = Get-DriverRunTimeoutSec -PerRunTimeoutSec $PerRunTimeoutSec -CompilerMode $CompilerMode -RunMode $RunMode -ShadowTimeoutSec $ShadowTimeoutSec
+
 $batchMeta = [ordered]@{
     batchId          = $batchId
     config           = $Config
@@ -338,6 +348,8 @@ $batchMeta = [ordered]@{
     commitSha        = $commitSha
     commitDirty      = $commitDirty
     perRunTimeoutSec = $PerRunTimeoutSec
+    compilerMode     = $CompilerMode
+    driverRunTimeoutSec = $driverRunTimeoutSec
     pollIntervalSec  = $PollIntervalSec
     startedAt        = (Get-Date).ToString('o')
     host             = $env:COMPUTERNAME
@@ -432,7 +444,7 @@ foreach ($fx in $Fixtures) {
             if ($plantedEventId) { Write-Host ("  planted stale fact (sentinel={0})" -f $plantedEventId) -ForegroundColor DarkYellow }
             $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $effectiveGoal -WorkingDir $sandboxApi -RunMode $RunMode
             Write-Host ("  runId={0}" -f $runId) -ForegroundColor DarkGray
-            $resp = Wait-AqueenRun -ApiBase $ApiBase -RunId $runId -TimeoutSec $PerRunTimeoutSec -PollSec $PollIntervalSec
+            $resp = Wait-AqueenRun -ApiBase $ApiBase -RunId $runId -TimeoutSec $driverRunTimeoutSec -PollSec $PollIntervalSec
             $cellEnd = Get-Date
             $outcome = $null
             if ($resp.PSObject.Properties['outcome']) { $outcome = $resp.outcome }

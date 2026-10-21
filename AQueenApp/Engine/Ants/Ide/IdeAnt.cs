@@ -264,11 +264,17 @@ public sealed class IdeAnt : IExecutionAnt
     // once. With escalation off (the default) this is a pure pass-through, so the
     // pure-spine path is byte-identical: _delegate is never touched and the result
     // is returned exactly as RunCoreAsync produced it.
-    public async Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext? recall, CancellationToken ct)
+    public Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext? recall, CancellationToken ct)
+        => RunAsync(contract, recall, GovernanceLane.Full, ct);
+
+    // ADR-0023 D4: the Light lane skips only Gate-1, the inline LLM critic. Gate-1 nudges
+    // and never aborts, so done stays deterministic without it; every bound, budget,
+    // tripwire, criterion, the terminal re-verify and escalation run as on Full.
+    public async Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext? recall, GovernanceLane lane, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(contract);
 
-        var coreResult = await RunCoreAsync(contract, recall, ct).ConfigureAwait(false);
+        var coreResult = await RunCoreAsync(contract, recall, inlineCritic: lane != GovernanceLane.Light, ct).ConfigureAwait(false);
 
         if (coreResult.Result == OutcomeResult.Success)
         {
@@ -491,11 +497,11 @@ public sealed class IdeAnt : IExecutionAnt
     // Every exit of the step loop (each Stop and Success) returns through here, so the
     // shadow-mode progress measurement and the claim-then-stall signal land on all of
     // them without threading the trackers into each result builder.
-    private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, RecallContext? recall, CancellationToken ct)
+    private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, RecallContext? recall, bool inlineCritic, CancellationToken ct)
     {
         var progress = new ProgressTracker();
         var claim = new CompletionClaimTracker();
-        var result = await RunStepsAsync(contract, recall, progress, claim, ct).ConfigureAwait(false);
+        var result = await RunStepsAsync(contract, recall, progress, claim, inlineCritic, ct).ConfigureAwait(false);
         return result with
         {
             MaxNonAdvancingStreak = progress.MeasuredMaxStreak,
@@ -503,7 +509,7 @@ public sealed class IdeAnt : IExecutionAnt
         };
     }
 
-    private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, ProgressTracker progress, CompletionClaimTracker claim, CancellationToken ct)
+    private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, ProgressTracker progress, CompletionClaimTracker claim, bool inlineCritic, CancellationToken ct)
     {
         var workingDir = contract.Environment.WorkingDir;
         var runStart = _clock.GetUtcNow();
@@ -975,7 +981,7 @@ public sealed class IdeAnt : IExecutionAnt
             // mechanism as the no-tool-use nudge) so the model can self-correct; it
             // NEVER hard-aborts.
             GateVerdict? gate1Verdict = null;
-            if (!converged && step % Gate1CadenceSteps == 0)
+            if (inlineCritic && !converged && step % Gate1CadenceSteps == 0)
             {
                 // Account Gate-1 usage EXACTLY like the main model call: the
                 // activity journals the full Gate1Result (verdict + usage) so on

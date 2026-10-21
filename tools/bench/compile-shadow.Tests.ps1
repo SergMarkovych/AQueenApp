@@ -69,14 +69,25 @@ Assert-Equal 1 $fields.compileShadowModelCalls 'model calls copied'
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("aqueen-shadow-" + [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Path (Join-Path $tmp 'RUN1') -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $tmp 'RUN1/compile-shadow.json') -Value '{"status":"refused","parity":false,"refusalCode":"governance_weakening"}' -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $tmp 'RUN1/compile-shadow.json') -Value '{"schemaVersion":1,"runId":"RUN1","status":"refused","parity":false,"refusalCode":"governance_weakening"}' -Encoding utf8
     Assert-Equal 'refused' (Read-CompileShadowRecord -RunsRoot $tmp -RunId 'RUN1').status 'record read from runs/<runId>/compile-shadow.json'
     Assert-Equal $null (Read-CompileShadowRecord -RunsRoot $tmp -RunId 'RUN2') 'missing file -> null (Off / APrime)'
+    Set-Content -LiteralPath (Join-Path $tmp 'RUN1/compile-shadow.json') -Value '{"schemaVersion":1,"runId":"OTHER","status":"compiled","parity":true}' -Encoding utf8
+    Assert-Equal $null (Read-CompileShadowRecord -RunsRoot $tmp -RunId 'RUN1' -WarningAction SilentlyContinue) 'record naming another run -> rejected'
+    Set-Content -LiteralPath (Join-Path $tmp 'RUN1/compile-shadow.json') -Value '{"runId":"RUN1","status":"compiled","parity":true}' -Encoding utf8
+    Assert-Equal $null (Read-CompileShadowRecord -RunsRoot $tmp -RunId 'RUN1' -WarningAction SilentlyContinue) 'record without schemaVersion -> rejected'
+    Set-Content -LiteralPath (Join-Path $tmp 'RUN1/compile-shadow.json') -Value '{"schemaVersion":2,"runId":"RUN1","status":"compiled","parity":true}' -Encoding utf8
+    Assert-Equal $null (Read-CompileShadowRecord -RunsRoot $tmp -RunId 'RUN1' -WarningAction SilentlyContinue) 'unknown schemaVersion -> rejected'
     Set-Content -LiteralPath (Join-Path $tmp 'RUN1/compile-shadow.json') -Value '{"status":' -Encoding utf8
     Assert-Equal $null (Read-CompileShadowRecord -RunsRoot $tmp -RunId 'RUN1') 'torn file -> null, never a driver error'
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# --- driver timeout ---
+Assert-Equal 600 (Get-DriverRunTimeoutSec -PerRunTimeoutSec 600 -CompilerMode 'Off' -RunMode 'Governed' -ShadowTimeoutSec 120) 'Off -> timeout unchanged'
+Assert-Equal 720 (Get-DriverRunTimeoutSec -PerRunTimeoutSec 600 -CompilerMode 'Shadow' -RunMode 'Governed' -ShadowTimeoutSec 120) 'Shadow Governed -> + ShadowTimeoutSec'
+Assert-Equal 600 (Get-DriverRunTimeoutSec -PerRunTimeoutSec 600 -CompilerMode 'Shadow' -RunMode 'APrime' -ShadowTimeoutSec 120) 'APrime is never compiled -> unchanged'
 
 # --- summary ---
 $rows = @(

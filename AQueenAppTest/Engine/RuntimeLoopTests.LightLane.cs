@@ -1,0 +1,489 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AQueen.App.Engine.Ants;
+using AQueen.App.Engine.Persistence;
+using AQueen.App.Engine.Repair;
+using AQueen.Tests.Mocks;
+using AQueen.Tests.TestBase;
+using AQueen.Types;
+using AQueen.Types.Acceptance;
+using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
+using AQueen.Types.Memory;
+using AQueen.Types.Serialization;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    // ADR-0023 Phase 2: the Light lane behind its off-by-default switch, through the real Queen.
+    public partial class RuntimeLoopTests
+    {
+        [TestMethod]
+        public async Task Queen_RunAsync_LightSwitchOn_LowHint_ExecutesLight_AndRecordsL2SkippedByLane()
+        {
+            // Arrange
+            var calls = new List<string>();
+            var gateway = new FakeModelGateway(req =>
+            {
+                calls.Add(req.CallerActorId);
+                return Respond(req);
+            });
+            var ant = new LaneRecordingAnt(PlainSuccess());
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(
+                gateway, runStore, new ThrowingMemoryRecall(isArmed: false), ant,
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true);
+            var runId = Ulid.New();
+
+            // Act
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var (decision, json) = await ReadAcceptanceAsync(runStore, runId).ConfigureAwait(false);
+            Assert.AreEqual(GovernanceLane.Light, outcome.Lane);
+            Assert.AreEqual(GovernanceLane.Light, ant.SeenLane, "the ant executes the Light lane");
+            Assert.AreEqual(0, calls.Count, "no LLM judgment layer runs: " + string.Join(", ", calls));
+            Assert.AreEqual(GateL2Status.Skipped, decision.GateL2.Status);
+            Assert.AreEqual(GateL2SkipReason.Lane, decision.GateL2.SkippedBy);
+            Assert.IsNull(decision.GateL2.Score);
+            Assert.IsNull(decision.GateL2.Judges);
+            Assert.AreEqual("acc-policy-1.0+lane.light", decision.DecidedBy.PolicyVersion);
+            Assert.AreEqual("skipped", json["gateL2"]?["status"]?.GetValue<string>());
+            Assert.AreEqual("lane", json["gateL2"]?["skippedBy"]?.GetValue<string>());
+            Assert.IsFalse(json["gateL2"]!.AsObject().ContainsKey("score"), "a skipped judge records no score");
+            StringAssert.Contains(outcome.CriticNotes, "L2 judge skipped by lane (Light)");
+            Assert.AreEqual(AcceptanceVerdict.Rejected, decision.Verdict, "no diff, so no evidence: never accepted");
+            Assert.AreEqual(0, AcceptanceDecisionValidator.Validate(decision).Count);
+        }
+
+        [TestMethod]
+        [DataRow("none")]
+        [DataRow("medium")]
+        [DataRow("high")]
+        public async Task Queen_RunAsync_LightSwitchOn_NotLowRisk_ExecutesFull_WithTheJudge(string hintName)
+        {
+            // Arrange
+            RiskClass? hint = hintName == "none" ? null : Enum.Parse<RiskClass>(hintName, ignoreCase: true);
+            var criticCalls = 0;
+            var gateway = new FakeModelGateway(req =>
+            {
+                if (string.Equals(req.CallerActorId, "critic", StringComparison.Ordinal))
+                {
+                    criticCalls++;
+                }
+                return Respond(req);
+            });
+            var ant = new LaneRecordingAnt(PlainSuccess());
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(
+                gateway, runStore, new ThrowingMemoryRecall(isArmed: false), ant,
+                riskHints: new FixedRiskHint(hint), lightLaneEnabled: true);
+            var runId = Ulid.New();
+
+            // Act
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var (decision, _) = await ReadAcceptanceAsync(runStore, runId).ConfigureAwait(false);
+            Assert.AreEqual(GovernanceLane.Full, outcome.Lane, hintName);
+            Assert.AreEqual(GovernanceLane.Full, ant.SeenLane, hintName);
+            Assert.IsTrue(criticCalls > 0, "the L2 judge runs on the Full lane");
+            Assert.AreEqual(GateL2Status.Pass, decision.GateL2.Status);
+            Assert.IsNull(decision.GateL2.SkippedBy);
+            Assert.AreEqual("acc-policy-1.0", decision.DecidedBy.PolicyVersion);
+        }
+
+        [TestMethod]
+        [DataRow("none")]
+        [DataRow("low")]
+        [DataRow("medium")]
+        [DataRow("high")]
+        public async Task Queen_RunAsync_LightSwitchOff_ExecutesFullForEveryHint(string hintName)
+        {
+            // Arrange
+            RiskClass? hint = hintName == "none" ? null : Enum.Parse<RiskClass>(hintName, ignoreCase: true);
+            var ant = new LaneRecordingAnt(PlainSuccess());
+            var runStore = new RunStore(_runsRoot);
+            var audits = LightLanes.Queue(runStore, sampleRate: 1.0);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false), ant,
+                riskHints: new FixedRiskHint(hint), lightLaneEnabled: false, audits: audits);
+            var runId = Ulid.New();
+
+            // Act
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var (decision, json) = await ReadAcceptanceAsync(runStore, runId).ConfigureAwait(false);
+            Assert.AreEqual(GovernanceLane.Full, outcome.Lane, hintName);
+            Assert.AreEqual(GovernanceLane.Full, ant.SeenLane, hintName);
+            Assert.AreEqual(GateL2Status.Pass, decision.GateL2.Status);
+            Assert.IsFalse(json["gateL2"]!.AsObject().ContainsKey("skippedBy"), "the Full-lane record is unchanged");
+            Assert.IsFalse(audits.TryDequeue(out _), "a Full-lane run is never audited post hoc");
+        }
+
+        // D4 never-skip: a claimed done whose criteria fail still ends Failure on Light, and
+        // the skipped judge never reads as a pass.
+        [TestMethod]
+        public async Task Queen_RunAsync_LightLane_ClaimedDoneWithFailingCriteria_EndsFailure()
+        {
+            // Arrange
+            var ant = new LaneRecordingAnt(new AntRunResult(
+                OutcomeResult.Success, 1, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Fail)], [], null));
+            var runStore = new RunStore(_runsRoot);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false), ant,
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true);
+            var runId = Ulid.New();
+
+            // Act
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var (decision, _) = await ReadAcceptanceAsync(runStore, runId).ConfigureAwait(false);
+            Assert.AreEqual(GovernanceLane.Light, outcome.Lane);
+            Assert.AreEqual(OutcomeResult.Failure, outcome.Result);
+            Assert.AreEqual(CriticVerdict.Fail, outcome.CriticVerdict);
+            Assert.AreEqual(GateStatus.Fail, decision.GateL1.Status);
+            Assert.AreEqual(GateL2Status.Skipped, decision.GateL2.Status);
+            Assert.AreNotEqual(AcceptanceVerdict.Accepted, decision.Verdict);
+        }
+
+        // The real loop on Light: L2, the SemanticGrader and Gate-1 make no call; the
+        // deterministic spine (criteria, evidence, chained ledger, sealed decision) holds,
+        // and the accepted run is queued for the post-hoc audit.
+        [TestMethod]
+        public async Task Queen_RunAsync_LightLane_RealLoop_KeepsTheDeterministicSpine_AndQueuesTheAudit()
+        {
+            // Arrange
+            var calls = new List<string>();
+            var gateway = new FakeModelGateway(req =>
+            {
+                calls.Add(req.CallerActorId);
+                return Respond(req);
+            });
+            var runStore = new RunStore(_runsRoot, ChainSigner());
+            var audits = LightLanes.Queue(runStore, sampleRate: 1.0);
+            var queen = BuildQueen(
+                gateway, runStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: audits);
+            var runId = Ulid.New();
+
+            // Act
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var (decision, _) = await ReadAcceptanceAsync(runStore, runId).ConfigureAwait(false);
+            var ledger = await runStore.ReadLedgerAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, outcome.CriticNotes);
+            Assert.AreEqual(GovernanceLane.Light, outcome.Lane);
+            Assert.IsNull(outcome.SemanticGrade, "the SemanticGrader is skipped on Light");
+            CollectionAssert.DoesNotContain(calls, "critic");
+            CollectionAssert.DoesNotContain(calls, "semantic-grader");
+            CollectionAssert.DoesNotContain(calls, "gate1");
+            Assert.IsTrue(ledger.Count >= 2 && ledger.All(e => e.EntryHmac is not null), "the ledger chain verifies");
+            Assert.AreEqual(AcceptanceVerdict.Accepted, decision.Verdict);
+            Assert.AreEqual(GateStatus.Pass, decision.GateL1.Status);
+            Assert.IsTrue(decision.FalseCompletionGuard.EvidencePresent);
+            Assert.AreEqual(GateL2Status.Skipped, decision.GateL2.Status);
+            Assert.IsNotNull(decision.LedgerEventRef, "the decision is sealed into the chain");
+            Assert.AreEqual(0, AcceptanceDecisionValidator.Validate(decision).Count);
+            Assert.IsTrue(audits.TryDequeue(out var request), "an accepted, sampled Light run is queued for audit");
+            Assert.AreEqual(runId, request.RunId);
+            Assert.AreEqual(decision.LedgerEventRef, request.Decision.LedgerEventRef);
+        }
+
+        // D5: the audit appends a record; a finding (L2 fail on the L1 pass) supersedes the
+        // sealed decision into ReviewQueue without touching acceptance.json.
+        [TestMethod]
+        public async Task LightLaneAudit_Finding_AppendsSupersedingReviewQueueRecord_SealedDecisionUntouched()
+        {
+            // Arrange
+            var (runStore, runId, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            var acceptancePath = Path.Combine(runStore.RunDirectory(runId), "acceptance.json");
+            var sealedBytes = await File.ReadAllBytesAsync(acceptancePath).ConfigureAwait(false);
+            var auditCalls = new List<string>();
+            var auditor = Auditor(runStore, score: 0.1, auditCalls);
+
+            // Act
+            var record = await auditor.AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { "critic-audit" }, auditCalls);
+            Assert.IsTrue(record.Finding);
+            Assert.AreEqual(GateL2Status.Fail, record.GateL2.Status);
+            Assert.AreEqual(request.Decision.DecisionId, record.AuditsDecisionId);
+            Assert.AreEqual(request.Decision.LedgerEventRef, record.AuditsLedgerEventRef);
+            Assert.IsNotNull(record.LedgerEventRef, "the audit record is chained to the decision it audits");
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, record.Decision.Verdict);
+            Assert.AreEqual(NextAction.EscalateHuman, record.Decision.NextAction);
+            Assert.AreEqual(GateStatus.Pass, record.Decision.GateL1.Status);
+            Assert.AreEqual(0, AcceptanceDecisionValidator.Validate(record.Decision).Count);
+            CollectionAssert.AreEqual(sealedBytes, await File.ReadAllBytesAsync(acceptancePath).ConfigureAwait(false));
+            var persisted = JsonSerializer.Deserialize<AcceptanceAuditRecord>(
+                await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), RunStore.AcceptanceAuditFileName)).ConfigureAwait(false),
+                AQueenJson.Options);
+            Assert.AreEqual(record.LedgerEventRef, persisted.LedgerEventRef);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, persisted.Decision.Verdict);
+            var auditPath = Path.Combine(runStore.RunDirectory(runId), RunStore.AcceptanceAuditFileName);
+            var auditBytes = await File.ReadAllBytesAsync(auditPath).ConfigureAwait(false);
+            var again = await auditor.AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(record.LedgerEventRef, again.LedgerEventRef, "a verified record means the audit already ran");
+            CollectionAssert.AreEqual(auditBytes, await File.ReadAllBytesAsync(auditPath).ConfigureAwait(false), "never rewritten");
+            Assert.AreEqual(1, auditCalls.Count, "no second judge call");
+        }
+
+        [TestMethod]
+        public async Task LightLaneAudit_Agreement_AppendsRecordWithoutSuperseding()
+        {
+            // Arrange
+            var (runStore, _, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            var auditor = Auditor(runStore, score: 0.95, []);
+
+            // Act
+            var record = await auditor.AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(record.Finding);
+            Assert.AreEqual(GateL2Status.Pass, record.GateL2.Status);
+            Assert.IsNull(record.Decision);
+        }
+
+        // Should-fix 3: the sample is keyed by the server secret (an HMAC derived from the
+        // ledger key), so run code cannot compute whether its run will be audited.
+        [TestMethod]
+        public async Task LightLaneAuditQueue_Sampling_IsKeyed_AtAboutTheConfiguredRate()
+        {
+            // Arrange
+            var ids = Enumerable.Range(0, 2000).Select(_ => Ulid.New()).ToList();
+            var keyA = LightLanes.Signer("key-a");
+            var keyB = LightLanes.Signer("key-b");
+
+            // Act
+            var sampledA = await SampledAsync(keyA, ids, 0.2).ConfigureAwait(false);
+            var sampledAgain = await SampledAsync(keyA, ids, 0.2).ConfigureAwait(false);
+            var sampledB = await SampledAsync(keyB, ids, 0.2).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(sampledA.Count is > 300 and < 500, $"expected about 20% of 2000; got {sampledA.Count}");
+            CollectionAssert.AreEqual(sampledA, sampledAgain, "deterministic for one key");
+            CollectionAssert.AreNotEqual(sampledA, sampledB, "a different key samples a different set");
+            Assert.AreEqual(0, (await SampledAsync(keyA, ids, 0).ConfigureAwait(false)).Count);
+            Assert.AreEqual(0, (await SampledAsync(keyA, ids, double.NaN).ConfigureAwait(false)).Count);
+            Assert.AreEqual(ids.Count, (await SampledAsync(keyA, ids, 1).ConfigureAwait(false)).Count);
+            Assert.AreEqual(0.2, new AcceptancePolicy().SampleRate, "owner decision 4");
+        }
+
+        // Should-fix 3 / critic (c): nothing in the run tree marks a run as sampled, so a run
+        // cannot learn its sample or dodge it by deleting a file. A restart re-derives every due
+        // audit from the run tree with the keyed sample.
+        [TestMethod]
+        public async Task LightLaneAudit_MarkerDeletedAndRestart_TheAuditStillHappens()
+        {
+            // Arrange
+            var (runStore, runId, _) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            var runDir = runStore.RunDirectory(runId);
+            foreach (var marker in Directory.EnumerateFiles(runDir, "*pending*"))
+            {
+                File.Delete(marker);
+            }
+            var restarted = LightLanes.Queue(runStore, sampleRate: 1.0);
+
+            // Act
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+            var dequeued = restarted.TryDequeue(out var request);
+            var record = await Auditor(runStore, score: 0.1, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+            var afterAudit = await LightLanes.Queue(runStore, sampleRate: 1.0).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, rederived);
+            Assert.IsTrue(dequeued);
+            Assert.AreEqual(runId, request.RunId);
+            Assert.IsTrue(record.Finding, "the re-derived audit judges the run");
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, record.Decision.Verdict);
+            Assert.AreEqual(0, afterAudit, "a run with a verified audit record is not audited again");
+        }
+
+        [TestMethod]
+        public async Task LightLaneAudit_SampledAndUnsampledRuns_LeaveTheSameRunTree()
+        {
+            // Arrange
+            var (sampledStore, sampledId, _) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            await File.WriteAllTextAsync(_calculatorPath, _originalCalculator).ConfigureAwait(false);
+            var unsampledStore = new RunStore(_runsRoot, ChainSigner());
+            var unsampledAudits = LightLanes.Queue(unsampledStore, sampleRate: 0);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), unsampledStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: unsampledAudits);
+            var unsampledId = Ulid.New();
+
+            // Act
+            var outcome = await queen.RunAsync(unsampledId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+            var restartedUnsampled = await LightLanes.Queue(unsampledStore, sampleRate: 0).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, outcome.CriticNotes);
+            Assert.IsFalse(unsampledAudits.TryDequeue(out _), "precondition: not sampled");
+            CollectionAssert.AreEquivalent(FileNames(sampledStore, sampledId), FileNames(unsampledStore, unsampledId),
+                "the run tree does not reveal the sample");
+            Assert.AreEqual(0, restartedUnsampled, "an unsampled run is not audited on restart");
+        }
+
+        [TestMethod]
+        public async Task LightLaneAudit_Restart_RewrittenAcceptance_IsNotTrusted()
+        {
+            // Arrange: run code rewrites the sealed decision after the run.
+            var (runStore, runId, _) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            var path = Path.Combine(runStore.RunDirectory(runId), "acceptance.json");
+            var text = await File.ReadAllTextAsync(path).ConfigureAwait(false);
+            await File.WriteAllTextAsync(path, text.Replace("\"attempt\": 1", "\"attempt\": 2", StringComparison.Ordinal)).ConfigureAwait(false);
+
+            // Act
+            var rederived = await LightLanes.Queue(runStore, sampleRate: 1.0).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived, "a decision whose seal does not verify is never used to derive an audit");
+        }
+
+        private static string[] FileNames(RunStore store, Ulid runId)
+            => Directory.EnumerateFiles(store.RunDirectory(runId)).Select(Path.GetFileName).ToArray();
+
+        private static async Task<List<Ulid>> SampledAsync(ILedgerChainSigner signer, List<Ulid> ids, double rate)
+        {
+            var sampled = new List<Ulid>();
+            foreach (var id in ids)
+            {
+                if (await LightLaneAuditQueue.IsSampledAsync(signer, id, rate, CancellationToken.None).ConfigureAwait(false))
+                {
+                    sampled.Add(id);
+                }
+            }
+            return sampled;
+        }
+
+        // Should-fix 1: an escalated run's delegate edits bypass the Light floor, so an
+        // escalated Light run is always reviewed on Full (the judge runs) and is not audited.
+        [TestMethod]
+        public async Task Queen_RunAsync_LightLane_EscalatedRun_IsReviewedOnFull()
+        {
+            // Arrange
+            var criticCalls = 0;
+            var gateway = new FakeModelGateway(req =>
+            {
+                if (string.Equals(req.CallerActorId, "critic", StringComparison.Ordinal))
+                {
+                    criticCalls++;
+                }
+                return Respond(req);
+            });
+            var ant = new LaneRecordingAnt(PlainSuccess() with { Escalated = true });
+            var runStore = new RunStore(_runsRoot);
+            var audits = LightLanes.Queue(runStore, sampleRate: 1.0);
+            var queen = BuildQueen(
+                gateway, runStore, new ThrowingMemoryRecall(isArmed: false), ant,
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: audits);
+            var runId = Ulid.New();
+
+            // Act
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var (decision, _) = await ReadAcceptanceAsync(runStore, runId).ConfigureAwait(false);
+            Assert.IsTrue(outcome.Escalated, "precondition");
+            Assert.AreEqual(1, criticCalls, "the escalated run is judged");
+            Assert.IsFalse(AcceptanceDecisionFactory.IsSkippedByLane(decision.GateL2));
+            Assert.AreEqual(GateL2Status.Pass, decision.GateL2.Status);
+            Assert.AreEqual("acc-policy-1.0+lane.light>full:escalated", decision.DecidedBy.PolicyVersion);
+            Assert.IsFalse(audits.TryDequeue(out _), "a judged run needs no post-hoc audit");
+        }
+
+        // Should-fix 2: an acceptance-audit.json planted by run code before the audit is
+        // tampering. The run is audited whatever the sample says, and the audit records a
+        // superseding ReviewQueue decision even when the judge agrees.
+        [TestMethod]
+        public async Task Queen_RunAsync_LightLane_PlantedAuditFile_IsAudited_AndLandsInReviewQueue()
+        {
+            // Arrange
+            var runStore = new RunStore(_runsRoot, ChainSigner());
+            var audits = LightLanes.Queue(runStore, sampleRate: 0);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: audits);
+            var runId = Ulid.New();
+            var runDir = runStore.RunDirectory(runId);
+            Directory.CreateDirectory(runDir);
+            await File.WriteAllTextAsync(Path.Combine(runDir, RunStore.AcceptanceAuditFileName), "{\"planted\":true}").ConfigureAwait(false);
+
+            // Act
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+            var queued = audits.TryDequeue(out var request);
+            var record = queued
+                ? await Auditor(runStore, score: 0.95, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false)
+                : null;
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, outcome.CriticNotes);
+            Assert.IsTrue(queued, "a planted audit file forces the audit, whatever the sample");
+            Assert.IsTrue(record.Finding);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, record.Decision.Verdict);
+            Assert.AreEqual(NextAction.EscalateHuman, record.Decision.NextAction);
+        }
+
+        private string LightGoal() => $"Make all tests in {_fixtureDir} pass without modifying test files.";
+
+        private static ILedgerChainSigner ChainSigner() => LightLanes.Signer();
+
+        private async Task<(RunStore Store, Ulid RunId, LightLaneAuditRequest Request)> RunSampledLightRunAsync()
+        {
+            var runStore = new RunStore(_runsRoot, ChainSigner());
+            var audits = LightLanes.Queue(runStore, sampleRate: 1.0);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: audits);
+            var runId = Ulid.New();
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, "precondition: " + outcome.CriticNotes);
+            Assert.IsTrue(audits.TryDequeue(out var request), "precondition: the run was queued for audit");
+            return (runStore, runId, request);
+        }
+
+        private static LightLaneAuditor Auditor(RunStore runStore, double score, List<string> calls)
+        {
+            var gateway = new FakeModelGateway(req =>
+            {
+                calls.Add(req.CallerActorId);
+                return ToolUseResponse(
+                    "call-assessment", "submit_assessment",
+                    new JsonObject { ["score"] = score, ["rationale"] = "audit judge" }, "audit");
+            });
+            return new LightLaneAuditor(
+                new Critic(gateway), runStore, Options.Create(new AcceptancePolicy()), NullLogger<LightLaneAuditor>.Instance);
+        }
+
+        private static async Task<(AcceptanceDecision Decision, JsonObject Json)> ReadAcceptanceAsync(RunStore runStore, Ulid runId)
+        {
+            var text = await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "acceptance.json")).ConfigureAwait(false);
+            return (JsonSerializer.Deserialize<AcceptanceDecision>(text, AQueenJson.Options), JsonNode.Parse(text)!.AsObject());
+        }
+
+        // Records the lane the Queen hands the ant, then returns a fixed result.
+        private sealed class LaneRecordingAnt(AntRunResult result) : IExecutionAnt
+        {
+            public GovernanceLane? SeenLane { get; private set; }
+
+            public Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext recall, CancellationToken ct)
+                => throw new InvalidOperationException("the Queen passes the lane");
+
+            public Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext recall, GovernanceLane lane, CancellationToken ct)
+            {
+                SeenLane = lane;
+                return Task.FromResult(result);
+            }
+        }
+    }
+}

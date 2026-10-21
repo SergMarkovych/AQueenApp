@@ -146,7 +146,13 @@ across spaces and tokens leak into other positional parameters.
   `compileShadowTriggers`, `compileShadowModelCalls` and `shadowCostUsd`. All are
   null for Off and APrime runs. The shadow's model calls carry the
   `compiler-shadow` actor in `model-calls.jsonl` and are taken out of `costUsd`, so
-  `costUsd` stays what the run itself spent (unchanged under Off). `metrics.ps1`
+  `costUsd` stays what the run itself spent (unchanged under Off). Pass
+  `-CompilerMode Shadow` (and `-ShadowTimeoutSec` if the host's
+  `ContractCompiler:ShadowTimeoutSeconds` is not 120) so the driver's per-run
+  deadline covers the shadow compile; Governed runs then wait
+  `-PerRunTimeoutSec + -ShadowTimeoutSec`. Records that name another run or an
+  unknown `schemaVersion` are dropped (null columns); until AB#845 seals them,
+  same-user code can still forge one. `metrics.ps1`
   adds a "Compiler shadow" table (parity, clarify and refuse rates, refusal codes,
   no-outcome count, median shadow cost) only when some row recorded a shadow
   compile. Tests: `compile-shadow.Tests.ps1`.

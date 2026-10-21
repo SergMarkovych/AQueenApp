@@ -128,16 +128,52 @@ namespace AQueen.Tests.Types
             Assert.AreEqual(ContractCompilerMode.Shadow, provider.GetRequiredService<IOptions<ContractCompilerOptions>>().Value.Mode);
         }
 
+        // FallbackGateway's provider budgets and breakers are host-wide (FallbackGateway.cs), so a
+        // shadow call could drain a real run's provider cap or open its breaker.
+        [TestMethod]
+        public void AddAgentEngine_ShadowWithAFallbackChain_FailsStartupValidation()
+        {
+            // Retrieve
+            using var provider = EngineServices("Shadow", withFallbackChain: true).BuildServiceProvider();
+
+            // Capture
+            var thrown = Assert.ThrowsExactly<OptionsValidationException>(
+                () => provider.GetRequiredService<IStartupValidator>().Validate());
+
+            // Assert
+            StringAssert.Contains(thrown.Message, "Mode=Shadow cannot run with GatewayResilience:FallbackChain");
+            StringAssert.Contains(thrown.Message, "circuit breakers");
+        }
+
+        [TestMethod]
+        public void AddAgentEngine_OffWithAFallbackChain_Starts()
+        {
+            // Retrieve
+            using var provider = EngineServices("Off", withFallbackChain: true).BuildServiceProvider();
+
+            // Capture
+            provider.GetRequiredService<IStartupValidator>().Validate();
+
+            // Assert
+            Assert.AreEqual(ContractCompilerMode.Off, provider.GetRequiredService<IOptions<ContractCompilerOptions>>().Value.Mode);
+        }
+
         private static ServiceProvider BuildEngineProvider(string mode) => EngineServices(mode).BuildServiceProvider();
 
-        private static ServiceCollection EngineServices(string mode)
+        private static ServiceCollection EngineServices(string mode, bool withFallbackChain = false)
         {
+            var settings = new Dictionary<string, string>
+            {
+                ["ModelGateway:Provider"] = "anthropic",
+                ["ContractCompiler:Mode"] = mode,
+            };
+            if (withFallbackChain)
+            {
+                settings["GatewayResilience:FallbackChain:0"] = "anthropic";
+                settings["GatewayResilience:FallbackChain:1"] = "ollama";
+            }
             var configuration = new ConfigurationBuilder()
-                .AddInMemoryCollection(new Dictionary<string, string>
-                {
-                    ["ModelGateway:Provider"] = "anthropic",
-                    ["ContractCompiler:Mode"] = mode,
-                })
+                .AddInMemoryCollection(settings)
                 .Build();
             var services = new ServiceCollection();
             services.AddSingleton<IConfiguration>(configuration);

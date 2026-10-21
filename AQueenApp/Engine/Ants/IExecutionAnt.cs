@@ -1,4 +1,5 @@
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
 using AQueen.Types.Memory;
 
 namespace AQueen.App.Engine.Ants;
@@ -16,4 +17,10 @@ public interface IExecutionAnt
     // null when recall is disarmed. Only the governed Queen supplies it; the A-prime
     // baseline path passes null by construction (it must never see recall).
     Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext? recall, CancellationToken ct);
+
+    // ADR-0023 D4: the governance lane the Queen executes. An ant with no LLM judgment
+    // layer of its own has nothing to skip, so the default ignores the lane and runs the
+    // Full behaviour; an ant that ignores the lane can only govern more, never less.
+    Task<AntRunResult> RunAsync(ExecutionContract contract, RecallContext? recall, GovernanceLane lane, CancellationToken ct)
+        => RunAsync(contract, recall, ct);
 }

@@ -367,6 +367,13 @@ a cost saving with pass@1 unchanged is still a net gain.
   - An audit finding appends a record and lands in ReviewQueue.
 - Pending: the measurement.
 
+**Enablement prerequisite (added with Phase 2).**
+
+- The Light lane may be switched on (`GovernanceLanes:LightLaneEnabled=true`) only after run code is isolated from the host: a separate OS user or a container.
+- The reason is that `run_tests` code, and anything it spawns, runs as the host OS user. Same-user code can read host secrets, for example the `AQUEEN_LEDGER_HMAC_KEY` User environment variable that `scripts/run-local.ps1` sets. With that key it can predict the keyed audit sample and forge the audit records the Light lane relies on.
+- The host enforces this. `LightLaneEnabled=true` fails startup unless `GovernanceLanes:RunCodeIsolationAttested=true` is also set. The operator sets the attestation only once isolation is in place.
+- The default is OFF, so this changes nothing until then.
+
 **Phase 3: the MVP measurement batch.**
 
 - Changes: run the four arms of D6 with the switch on, and append the verdict against

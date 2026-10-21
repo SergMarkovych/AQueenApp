@@ -109,6 +109,9 @@ namespace AQueen.Tests.Engine
             var record = await ReadRecordAsync(shadow.RunDir).ConfigureAwait(false);
             Assert.AreEqual(CompileShadowStatus.Compiled, record.Status);
             Assert.IsFalse(record.Parity.GetValueOrDefault(true), "a contract with a different criterion set is not parity");
+            var raw = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(shadow.RunDir, CompileShadowRecord.FileName)).ConfigureAwait(false))!.AsObject();
+            Assert.AreEqual(1, raw["schemaVersion"]?.GetValue<int>(), "the bench reader accepts only known schema versions");
+            Assert.AreEqual(Path.GetFileName(shadow.RunDir), raw["runId"]?.GetValue<string>(), "the bench reader rejects a record naming another run");
             Assert.IsTrue(record.Differences.Any(d => d.StartsWith("criteria:", StringComparison.Ordinal)), string.Join(" | ", record.Differences));
             CollectionAssert.AreEquivalent(
                 ContractSemanticIdentity.CriterionSet(shadow.Ant.Contract.SuccessCriteria).ToArray(),
@@ -393,6 +396,8 @@ namespace AQueen.Tests.Engine
                 new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore)),
                 new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance),
                 FixedRiskHint.None,
+                LightLanes.Off,
+                LightLanes.Queue(runStore),
                 options,
                 shadowFactory(gateway, options),
                 NullLogger<Queen>.Instance);

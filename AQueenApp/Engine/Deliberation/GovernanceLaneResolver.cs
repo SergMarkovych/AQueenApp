@@ -61,6 +61,18 @@ public static class GovernanceLaneResolver
         return new LaneDecision(lane, effective, floor, rules);
     }
 
+    // ADR-0023 Phase 2: the lane a run executes. Light only when the switch is on AND the
+    // decision is Light at effective Low over a Low floor; anything else, including a
+    // decision whose fields disagree, executes Full.
+    public static GovernanceLane Executed(LaneDecision decision, bool lightLaneEnabled)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        return lightLaneEnabled
+            && decision is { Lane: GovernanceLane.Light, EffectiveRiskClass: RiskClass.Low, Floor: RiskClass.Low }
+            ? GovernanceLane.Light
+            : GovernanceLane.Full;
+    }
+
     private static List<RiskFloorRule> FloorRules(ExecutionContract contract)
     {
         var actions = contract.AllowedActions ?? [];

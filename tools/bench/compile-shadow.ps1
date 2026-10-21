@@ -8,29 +8,55 @@
 .DESCRIPTION
     * Read-CompileShadowRecord     runs/<runId>/compile-shadow.json, or null when the run has
                                    none (ContractCompiler:Mode=Off, an APrime run, a runtime
-                                   older than Phase 3, or an unreadable file).
+                                   older than Phase 3, or an unreadable file) or when the record
+                                   names another run or an unknown schemaVersion.
     * Get-CompileShadowRowFields   the additive row columns taken from that record. All null
                                    when there is no record.
     * Get-RunCostSplit             the run's cost from GET /api/runs/{id}/agents with the
                                    compiler-shadow actor taken out: costUsd keeps the meaning
                                    it has under Off (what the run itself spent) and
                                    shadowCostUsd carries the shadow's spend on its own.
+    * Get-DriverRunTimeoutSec      the driver's per-run poll deadline: -PerRunTimeoutSec plus
+                                   the shadow's own bound when the host runs Governed runs in
+                                   ContractCompiler:Mode=Shadow, because the shadow compile runs
+                                   before the Ant and can use up to ShadowTimeoutSeconds.
     * Get-CompileShadowSummary     per-config parity, clarify and refuse rates over the rows
                                    whose compile produced an outcome (compiled | clarify |
                                    refused); failed, timed-out and budget-exhausted compiles
                                    are counted apart as no-outcome. Parity = a compiled
-                                   contract semantically identical to Plan's.
+                                   contract semantically identical to Plan's. This parity
+                                   feeds the ADR-0022 §9 Live-default gate; until AB#845 seals
+                                   shadow records, same-user run code can still forge one.
 #>
 
 $script:CompileShadowActor = 'compiler-shadow'
 $script:ShadowOutcomeStatuses = @('compiled', 'clarify', 'refused')
 
+# The record must name the run it sits under and carry a schema version this reader knows;
+# anything else is a copied or foreign file and is read as no record (warned, not trusted).
+# This stops accidents, not forgery: code running as the same user can still write a
+# matching record until AB#845 seals shadow records.
+$script:KnownShadowSchemaVersions = @(1)
+
 function Read-CompileShadowRecord {
+    [CmdletBinding()]
     param([string] $RunsRoot, [string] $RunId)
     if (-not $RunsRoot -or -not $RunId) { return $null }
     $path = Join-Path (Join-Path $RunsRoot $RunId) 'compile-shadow.json'
     if (-not (Test-Path -LiteralPath $path)) { return $null }
-    try { return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json) } catch { return $null }
+    try { $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } catch { return $null }
+    if (-not $record) { return $null }
+    $recordRunId = if ($record.PSObject.Properties['runId']) { [string]$record.runId } else { $null }
+    if ($recordRunId -ne $RunId) {
+        Write-Warning ("compile-shadow.json under run {0} names run '{1}'; ignored." -f $RunId, $recordRunId)
+        return $null
+    }
+    $version = if ($record.PSObject.Properties['schemaVersion']) { $record.schemaVersion } else { $null }
+    if ($null -eq $version -or $script:KnownShadowSchemaVersions -notcontains [int]$version) {
+        Write-Warning ("compile-shadow.json for run {0} has unknown schemaVersion '{1}'; ignored." -f $RunId, $version)
+        return $null
+    }
+    return $record
 }
 
 function Get-CompileShadowRowFields {
@@ -68,6 +94,12 @@ function Get-RunCostSplit {
         $run = if ($null -ne $shadow) { [math]::Max(0.0, $total - $shadow) } else { $null }
     }
     [pscustomobject]@{ costUsd = $run; shadowCostUsd = $shadow }
+}
+
+function Get-DriverRunTimeoutSec {
+    param([int] $PerRunTimeoutSec, [string] $CompilerMode, [string] $RunMode, [int] $ShadowTimeoutSec)
+    if ($CompilerMode -eq 'Shadow' -and $RunMode -ne 'APrime') { return $PerRunTimeoutSec + [math]::Max(0, $ShadowTimeoutSec) }
+    return $PerRunTimeoutSec
 }
 
 function Get-CompileShadowSummary {

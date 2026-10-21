@@ -592,7 +592,7 @@ else {
 if (@($rows | Where-Object { $_.PSObject.Properties['compileShadowStatus'] -and $_.compileShadowStatus }).Count) {
     $md += '## Compiler shadow (ADR-0022 Phase 3, AB#766)'
     $md += ''
-    $md += 'Shadow = the compiler ran beside Planner.Plan and was never acted on. Rates are over the rows whose compile produced an outcome (compiled | clarify | refused); no-outcome = failed, timed out or over the shadow budget. parity = compiled to a contract semantically identical to Plan''s (criteria by check identity, tool surface, stop conditions). The baseline-green trigger cannot fire in shadow (no run-start baseline yet), so the clarify rate is a lower bound for that trigger. Shadow spend is excluded from costUsd and reported here.'
+    $md += 'Shadow = the compiler ran beside Planner.Plan and was never acted on. Rates are over the rows whose compile produced an outcome (compiled | clarify | refused); no-outcome = failed, timed out or over the shadow budget. parity = compiled to a contract semantically identical to Plan''s (criteria by check identity, tool surface, stop conditions). The baseline-green trigger cannot fire in shadow (no run-start baseline yet), so the clarify rate is a lower bound for that trigger. Shadow spend is excluded from costUsd and reported here. This parity feeds the ADR-0022 §9 Live-default gate; the bench drops records that name another run or an unknown schemaVersion, but until AB#845 seals shadow records, code running as the same user can still forge one.'
     $md += ''
     $md += '| Config | shadow runs | outcomes | parity (n) | clarify (n) | refuse (n) | refusal codes | no-outcome | median shadow cost/run (n) |'
     $md += '|---|---:|---:|---:|---:|---:|---|---:|---:|'

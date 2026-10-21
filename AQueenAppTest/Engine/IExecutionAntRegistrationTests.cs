@@ -4,6 +4,7 @@ using AQueen.App.DependencyInjection;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Repair;
 using AQueen.Tests.TestBase;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -90,6 +91,9 @@ namespace AQueen.Tests.Engine
             var ant = scope.ServiceProvider.GetRequiredService<IExecutionAnt>();
 
             Assert.IsInstanceOfType<IdeAnt>(ant);
+
+            // ADR-0023 D5: the scoped Light-lane auditor the hosted audit drain resolves per audit.
+            Assert.IsInstanceOfType<LightLaneAuditor>(scope.ServiceProvider.GetRequiredService<ILightLaneAuditor>());
         }
 
         // Minimum config the engine subgraph needs to resolve IExecutionAnt:

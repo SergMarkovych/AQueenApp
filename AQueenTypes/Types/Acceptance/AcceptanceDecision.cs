@@ -51,7 +51,8 @@ public sealed record GateL2Result(
     DateTimeOffset RanAt,
     string? RubricRef = null,
     string? RationaleRef = null,
-    IReadOnlyList<JudgeScore>? Judges = null);
+    IReadOnlyList<JudgeScore>? Judges = null,
+    GateL2SkipReason? SkippedBy = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record JudgeScore(

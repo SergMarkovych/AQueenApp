@@ -5,12 +5,13 @@ namespace AQueen.App.Engine.Repair;
 
 // Result of the score-based Critic review (ADR-0015). Verdict is the pipeline
 // CriticVerdict derived by the deterministic combine and consumed by Outcome;
-// Score is the raw L2 judge proposal (recorded for audit); Decision is the
+// Score is the raw L2 judge proposal (recorded for audit), null when the lane skipped
+// the judge (ADR-0023); Decision is the
 // born-verified AcceptanceDecision persisted as the durable verification record.
 public sealed record CriticReview(
     CriticVerdict Verdict,
     string Notes,
-    double Score,
+    double? Score,
     AcceptanceDecision Decision,
     IReadOnlyList<FloorCauseClass>? FloorCauseClasses = null);
 
