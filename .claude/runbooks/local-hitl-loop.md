@@ -82,6 +82,7 @@ In the Telegram chat for that channel:
 | `/goal <what to do>` | main chat | `Started run <id8> on: <goal>` plus a new forum topic `Run <id8>: <goal>` |
 | (nothing) | run topic | a ping per `InboxConsumer:ProgressIntervalSeconds` (default 60, 0 = off) only when the run took a new step: `step 12: replace_in_file src/X.cs - verification Fail` |
 | `/answer <text>` | run topic | resumes the run waiting on that question (outside a topic: only when exactly one run is waiting) |
+| (nothing) | run topic | `Run <id8> paused, waiting for your answer: <question>` when a question timed out; the run is paused, not ended, and `/answer <text>` in the topic still resumes it until the pause expires (default 7 days; refused if the repo changed meanwhile). Smoke: `ab807-paused-resume-smoke.md` |
 | `/control status` | run topic | `Run <id>: Running on: <goal>.` |
 | `/control stop` | run topic | `Run <id> stopped.`, then the completion notice |
 | `/control status\|stop` | main chat | applies to the single active run; with 2+ active runs nothing happens and you get the list of runs, so resend inside the right topic |

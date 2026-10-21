@@ -107,6 +107,85 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
+        // ADR-0021 D3: the run keeps its registration, binding and open topic, so the owner
+        // can answer inside the topic. Not recorded as a completion notice.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A pause notice that fails to reach the owner must not fail the pause.")]
+        public async Task<bool> NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, bool resumable, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(aqueenRunId) || !_ownerRuns.ContainsKey(aqueenRunId))
+            {
+                return false;
+            }
+
+            var channelId = channelMap.Get(aqueenRunId);
+            if (string.IsNullOrEmpty(channelId))
+            {
+                channelId = _options.ChannelId;
+            }
+
+            var threadId = topicMap.GetThreadId(aqueenRunId);
+            var expiry = expiresAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+            var howToResume = threadId is null
+                ? $"answer it in the web UI before {expiry} UTC to resume"
+                : $"reply here with /answer before {expiry} UTC to resume";
+            var text = resumable
+                ? $"Run {ShortId(aqueenRunId)} paused, waiting for your answer: {Truncate(question)}\n{howToResume}."
+                : $"Run {ShortId(aqueenRunId)} paused on: {Truncate(question)}\nIt {RunPauseService.NotResumableText}";
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
+                await comms.NotifyAsync(
+                    new NotifyMessage { Text = text, ChannelId = channelId, Severity = Severity.Info, MessageThreadId = threadId },
+                    ct).ConfigureAwait(false);
+                logger.LogInformation("Told the owner run {RunId} is paused until {ExpiresAt}.", aqueenRunId, expiresAt);
+                return true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to tell the owner run {RunId} is paused; the notice stays owed.", aqueenRunId);
+                return false;
+            }
+        }
+
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "An owner notice that fails to arrive must not fail the caller.")]
+        public async Task NotifyOwnerAsync(string aqueenRunId, string text, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(aqueenRunId) || !_ownerRuns.ContainsKey(aqueenRunId))
+            {
+                return;
+            }
+
+            var channelId = channelMap.Get(aqueenRunId);
+            if (string.IsNullOrEmpty(channelId))
+            {
+                channelId = _options.ChannelId;
+            }
+
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
+                await comms.NotifyAsync(
+                    new NotifyMessage { Text = text, ChannelId = channelId, Severity = Severity.Info, MessageThreadId = topicMap.GetThreadId(aqueenRunId) },
+                    ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to notify the owner of run {RunId}.", aqueenRunId);
+            }
+        }
+
         // The notice already went out, so the topic close and map cleanup still run. An
         // unrecorded notice is sent again by the next startup reconcile (at-least-once).
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",

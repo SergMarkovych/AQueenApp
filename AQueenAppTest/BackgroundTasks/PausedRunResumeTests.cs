@@ -1,0 +1,876 @@
+using AQueen.App.BackgroundTasks;
+using AQueen.App.Business.Run;
+using AQueen.App.Data;
+using AQueen.App.Data.Projects;
+using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Ants.Ide;
+using AQueen.App.Engine.Exceptions;
+using AQueen.App.Engine.Persistence;
+using AQueen.Messages;
+using AQueen.Tests.Business.Run;
+using AQueen.Tests.TestBase;
+using AQueen.Types;
+using AQueen.Types.Configurations;
+using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
+using Comms.Dto;
+using Comms.Helper;
+using Comms.Models;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.BackgroundTasks
+{
+    // ADR-0021 phase 3: a timed-out owner question pauses the run instead of ending it,
+    // and the owner's answer (in the run's topic, or the web UI) resumes it through the
+    // journal. Each "process" is a fresh DI graph over the same SQLite file and run tree,
+    // with the real executor, startup scan, consumer, facade and pause service; only the
+    // orchestrator (a scripted dispatcher), Comms and the working-tree fingerprint are doubles.
+    [TestClass]
+    public class PausedRunResumeTests
+    {
+        private const string Channel = "project-a";
+        private const string DefaultChannel = "approvals";
+        private const int Thread = 4242;
+        private const int PausedStep = 3;
+        private const string Question = "Postgres or SQLite?";
+
+        private readonly MutableClock _clock = new(DateTimeOffset.Parse("2026-10-21T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture));
+        private readonly FixedFingerprint _tree = new("tree-at-pause");
+        private readonly ScriptedDispatcher _dispatcher = new();
+        private readonly InMemoryProjectStore _projects = new(TimeProvider.System);
+        private string _dbPath;
+        private string _runsRoot;
+        private DbContextOptions<AQueenContext> _options;
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _dbPath = Path.Combine(Path.GetTempPath(), $"aqueen-pause-{Guid.NewGuid():N}.db");
+            _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-pause-runs-{Guid.NewGuid():N}");
+            _options = new DbContextOptionsBuilder<AQueenContext>().UseSqlite($"Data Source={_dbPath}").Options;
+            using var context = new AQueenContext(_options);
+            context.Database.Migrate();
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            SqliteConnection.ClearAllPools();
+            try
+            {
+                File.Delete(_dbPath);
+                Directory.Delete(_runsRoot, recursive: true);
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup of temp files.
+            }
+        }
+
+        [TestMethod]
+        public async Task TimedOutQuestion_PausesTheRun_WithNoEnd_AndTheOwnerIsToldInTheOpenTopic()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+
+            // Act
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            var record = host.Index.Get(runId);
+            Assert.AreEqual(RunStatus.Paused, record.Status);
+            Assert.IsNull(record.Outcome, "a pause records no outcome");
+            Assert.IsNull(record.CompletedAt, "a pause is not an end");
+            Assert.AreEqual(new RunPause(PausedStep, Question, _clock.Now, _clock.Now + RunPause.DefaultTtl, "tree-at-pause"), record.Pause);
+            var notice = host.Comms.Notifications.Single();
+            StringAssert.StartsWith(notice.Text, $"Run {RunText.ShortId(runId)} paused, waiting for your answer: {Question}");
+            Assert.AreEqual(Thread, notice.MessageThreadId, "the pause notice goes into the run's topic");
+            Assert.AreEqual(0, host.Comms.ClosedTopics.Count, "the topic stays open for the answer");
+            CollectionAssert.Contains(host.Notifier.GetRegisteredRunIds().ToList(), runId, "a paused run is still the owner's active run");
+            Assert.IsNull(host.Bindings.Get(runId).CompletionNotifiedAt);
+        }
+
+        [TestMethod]
+        public async Task Restart_PausedRunIsNotRequeued_ThenAnInTopicAnswerResumesIt_AndItFinishesInItsTopic()
+        {
+            // Arrange — process 1 pauses the run, then the host restarts.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer("use SQLite", Thread)));
+
+            // Act
+            await second.StartupAsync().ConfigureAwait(false);
+            var queuedAtStartup = second.TryDequeue(out _);
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+            var resumedDrive = await second.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(queuedAtStartup, "a paused run is not re-enqueued at startup (it would only park again)");
+            Assert.AreEqual(runId, resumedDrive, "the answer put the run back on the queue");
+            var answer = (await ReadJournalAsync(runId).ConfigureAwait(false))
+                .Single(e => e.StepNumber == PausedStep && e.Kind == IdeAnt.AskOwnerKind);
+            Assert.AreEqual("\"use SQLite\"", answer.ResultJson, "the answer is journaled as the paused step's ask_owner result");
+            Assert.AreEqual(RunStatus.Succeeded, second.Index.Get(runId).Status);
+            var reply = second.Comms.Notifications.Single(n => n.Text.StartsWith("Resuming", StringComparison.Ordinal));
+            Assert.AreEqual(Thread, reply.MessageThreadId);
+            var notice = second.Comms.Notifications.Single(n => n.Text.Contains("finished", StringComparison.Ordinal));
+            StringAssert.Contains(notice.Text, "finished: Succeeded");
+            Assert.AreEqual(Thread, notice.MessageThreadId, "the run finishes in the same topic");
+            CollectionAssert.AreEqual(new[] { (Thread, Channel) }, second.Comms.ClosedTopics);
+        }
+
+        [TestMethod]
+        public async Task TwoPauseResumeCycles_InOneBoot_AreEachEnqueuedAndDriven()
+        {
+            // Arrange — the run pauses, resumes, pauses again on a later step, resumes again.
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            _dispatcher.Enqueue(Pause(PausedStep + 2));
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Act
+            var firstResume = await host.Facade.AnswerAsync(runId, "first answer").ConfigureAwait(false);
+            var firstDrive = await host.DriveNextAsync().ConfigureAwait(false);
+            var pausedAgain = host.Index.Get(runId);
+            var secondResume = await host.Facade.AnswerAsync(runId, "second answer").ConfigureAwait(false);
+            var secondDrive = await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(firstResume.IsSuccess);
+            Assert.AreEqual(runId, firstDrive, "the first resume must be queued");
+            Assert.AreEqual(RunStatus.Paused, pausedAgain.Status);
+            Assert.AreEqual(PausedStep + 2, pausedAgain.Pause.Step);
+            Assert.IsTrue(secondResume.IsSuccess);
+            Assert.AreEqual(runId, secondDrive, "a second resume in the same boot must be queued too");
+            Assert.AreEqual(3, _dispatcher.Drives, "start, first resume, second resume");
+            Assert.AreEqual(RunStatus.Succeeded, host.Index.Get(runId).Status);
+            var answers = (await ReadJournalAsync(runId).ConfigureAwait(false))
+                .Where(e => e.Kind == IdeAnt.AskOwnerKind)
+                .Select(e => (e.StepNumber, e.ResultJson))
+                .ToList();
+            CollectionAssert.AreEqual(
+                new[] { (PausedStep, "\"first answer\""), (PausedStep + 2, "\"second answer\"") },
+                answers);
+        }
+
+        [TestMethod]
+        public async Task AnswerAfterTheWorkingTreeChanged_IsRefusedInTheTopic_AndTheRunStaysPaused()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            _tree.Value = "tree-after-a-commit";
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer("use SQLite", Thread)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            var reply = second.Comms.Notifications.Single();
+            StringAssert.Contains(reply.Text, "cannot resume: its working tree changed while it was paused");
+            Assert.AreEqual(Thread, reply.MessageThreadId);
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status);
+            Assert.IsFalse(second.TryDequeue(out _), "a refused resume queues nothing");
+            Assert.IsFalse((await ReadJournalAsync(runId).ConfigureAwait(false)).Any(e => e.Kind == IdeAnt.AskOwnerKind),
+                "a refused answer is not journaled");
+        }
+
+        [TestMethod]
+        public async Task PausedWithoutAFingerprint_TheNoticeAndEveryReplySayItCannotBeResumed_StopAndRestart()
+        {
+            // Arrange — the tree was too large (or unreadable) to fingerprint at the pause.
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _tree.Value = null;
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            _tree.Value = "tree-at-pause";
+
+            // Act
+            var result = await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+
+            // Assert — no answer can ever resume it, so neither message suggests one.
+            var notice = host.Comms.Notifications.Single();
+            StringAssert.Contains(notice.Text, "cannot be resumed");
+            StringAssert.Contains(notice.Text, "Stop the run and start it again");
+            Assert.IsFalse(notice.Text.Contains("to resume", StringComparison.Ordinal), notice.Text);
+            Assert.AreEqual(RunErrorCodes.Conflict, result.Error.Code);
+            StringAssert.Contains(result.Error.Message, "cannot be resumed: its working tree was too large or unreadable to verify when it paused");
+            StringAssert.Contains(result.Error.Message, "Stop the run and start it again");
+            Assert.IsFalse(result.Error.Message.Contains("answer again", StringComparison.Ordinal), result.Error.Message);
+            Assert.AreEqual(RunStatus.Paused, host.Index.Get(runId).Status);
+        }
+
+        [TestMethod]
+        public async Task APauseTransitionThatFails_DoesNotEscapeTheExecutor_AndTheRunStaysRunning()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _tree.Fault = new InvalidOperationException("disk gone");
+            _dispatcher.Enqueue(Pause(PausedStep));
+
+            // Act
+            var driven = await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(runId, driven, "the executor survives and can drain the next run");
+            Assert.AreEqual(RunStatus.Running, host.Index.Get(runId).Status, "left for the next start to resume");
+        }
+
+        [TestMethod]
+        public async Task WebUiAnswer_AfterTheWorkingTreeChanged_IsAConflictWithTheReason()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            _tree.Value = "edited";
+
+            // Act
+            var result = await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.Conflict, result.Error.Code);
+            StringAssert.Contains(result.Error.Message, "working tree changed");
+            Assert.AreEqual(RunStatus.Paused, host.Index.Get(runId).Status);
+        }
+
+        [TestMethod]
+        public async Task ExpiredPause_IsStoppedByTheSweep_WithItsNotice_AndTheTopicClosed()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            _clock.Now += RunPause.DefaultTtl;
+
+            // Act
+            var expired = await host.Pauses.ExpireDueAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, expired);
+            var record = host.Index.Get(runId);
+            Assert.AreEqual(RunStatus.Stopped, record.Status);
+            Assert.AreEqual(RunInterruption.PauseExpiredReason, record.Error);
+            Assert.IsNull(record.Pause);
+            var notice = host.Comms.Notifications.Single(n => n.Text.Contains("finished", StringComparison.Ordinal));
+            StringAssert.Contains(notice.Text, $"finished: {RunInterruption.PauseExpiredReason}");
+            Assert.AreEqual(Thread, notice.MessageThreadId);
+            CollectionAssert.AreEqual(new[] { (Thread, Channel) }, host.Comms.ClosedTopics);
+        }
+
+        [TestMethod]
+        public async Task ExpiredPause_AtStartup_IsStopped_AndTheDrainSendsItsNotice()
+        {
+            // Arrange — the pause expired while the host was down.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            _clock.Now += RunPause.DefaultTtl + TimeSpan.FromHours(1);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunInterruption.PauseExpiredReason, second.Index.Get(runId).Error);
+            var notice = second.Comms.Notifications.Single();
+            StringAssert.Contains(notice.Text, $"finished: {RunInterruption.PauseExpiredReason}");
+            Assert.AreEqual(Thread, notice.MessageThreadId);
+            Assert.IsFalse(second.TryDequeue(out _));
+        }
+
+        [TestMethod]
+        public async Task AnswerToAnExpiredPause_IsRefused_AndStopsTheRun()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            _clock.Now += RunPause.DefaultTtl;
+
+            // Act
+            var result = await host.Facade.AnswerAsync(runId, "too late").ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunErrorCodes.Conflict, result.Error.Code);
+            StringAssert.Contains(result.Error.Message, "pause expired");
+            Assert.AreEqual(RunInterruption.PauseExpiredReason, host.Index.Get(runId).Error);
+            Assert.IsFalse(host.TryDequeue(out _));
+        }
+
+        [TestMethod]
+        public async Task ProjectPauseTtl_SetsTheExpiry()
+        {
+            // Arrange
+            var project = _projects.Create(new ProjectDraft("p", _runsRoot, _runsRoot, Channel, RunMode.Governed, PauseTtlDays: 2)).Project;
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread, projectId: project.ProjectId).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+
+            // Act
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(_clock.Now + TimeSpan.FromDays(2), host.Index.Get(runId).Pause.ExpiresAt);
+        }
+
+        [TestMethod]
+        public async Task AnswerJournaledBeforeACrash_ButTheTreeChangedMeanwhile_IsRefusedAtStartup_AndTheOwnerIsToldInTheTopic()
+        {
+            // Arrange — the resume journaled its answer, the host died before the status write,
+            // and the working tree changed before the next start.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(Ulid.Parse(runId), PausedStep, IdeAnt.AskOwnerKind, "\"answered\"", _clock.Now),
+                CancellationToken.None).ConfigureAwait(false);
+            _tree.Value = "tree-after-a-commit";
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(second.TryDequeue(out _), "a drifted tree refuses the interrupted resume too");
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status);
+            var notice = second.Comms.Notifications.Single();
+            StringAssert.Contains(notice.Text, "cannot resume: its working tree changed while it was paused");
+            Assert.AreEqual(Thread, notice.MessageThreadId, "the refusal goes into the run's topic, as on the live path");
+        }
+
+        [TestMethod]
+        public async Task AfterAStartupRefusal_RestoringTheTreeAndAnsweringAgain_ResumesWithTheJournaledAnswer()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(Ulid.Parse(runId), PausedStep, IdeAnt.AskOwnerKind, "\"answered\"", _clock.Now),
+                CancellationToken.None).ConfigureAwait(false);
+            _tree.Value = "edited";
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+            _tree.Value = "tree-at-pause";
+
+            // Act
+            var result = await second.Facade.AnswerAsync(runId, "a second answer").ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+            var answers = (await ReadJournalAsync(runId).ConfigureAwait(false)).Where(e => e.Kind == IdeAnt.AskOwnerKind).ToList();
+            Assert.AreEqual("\"answered\"", answers.Single().ResultJson, "the journaled answer stands; the later one is not written");
+        }
+
+        // Critic blocker on #211: a resumed run keeps its CreatedAt, and the AB#838 startup
+        // pass used to fail a Pending row older than its 24h window — losing the answer.
+        [TestMethod]
+        public async Task ARunResumedDaysAfterItWasCreated_SurvivesARestartBeforeItIsDriven()
+        {
+            // Arrange — paused on day 0, answered on day 2, and the host restarts before the
+            // executor picks it up.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            _clock.Now += TimeSpan.FromDays(2);
+            var answered = await first.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(answered.IsSuccess, answered.Error?.Message);
+            Assert.AreEqual(RunStatus.Pending, second.Index.Get(runId).Status, "a resumed run is not stale for its creation time");
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+            Assert.AreEqual(_clock.Now, second.Index.Get(runId).ResumedAt);
+        }
+
+        [TestMethod]
+        public async Task AResumedRunWithAJournaledAnswer_IsRequeued_EvenPastThePendingWindow()
+        {
+            // Arrange — answered, then the host stays down longer than the Pending window.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            await first.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            _clock.Now += TimeSpan.FromDays(3);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Pending, second.Index.Get(runId).Status, "the owner's answer is never thrown away as stale");
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+        }
+
+        // SHOULD-FIX 2: a pause notice Comms could not deliver is owed, and the next start's
+        // notice drain sends it, once.
+        [TestMethod]
+        public async Task APauseNoticeCommsCouldNotDeliver_IsSentOnceByTheNextStart()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            first.Comms.FailNotify = true;
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+            var third = StartProcess();
+            await third.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status);
+            var notice = second.Comms.Notifications.Single();
+            StringAssert.StartsWith(notice.Text, $"Run {RunText.ShortId(runId)} paused, waiting for your answer: {Question}");
+            Assert.AreEqual(Thread, notice.MessageThreadId);
+            Assert.AreEqual(0, third.Comms.Notifications.Count, "a delivered pause notice is not sent again");
+        }
+
+        [TestMethod]
+        public async Task APauseNoticeCommsCouldNotDeliver_IsRetriedWithoutARestart_Once()
+        {
+            // Arrange
+            var host = StartProcess();
+            await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            host.Comms.FailNotify = true;
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            host.Comms.FailNotify = false;
+
+            // Act — the sweeper's periodic pass.
+            var sent = await host.Pauses.SendOwedPauseNoticesAsync(CancellationToken.None).ConfigureAwait(false);
+            var again = await host.Pauses.SendOwedPauseNoticesAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, sent);
+            Assert.AreEqual(0, again);
+            Assert.AreEqual(1, host.Comms.Notifications.Count);
+        }
+
+        [TestMethod]
+        public async Task AnswerJournaledBeforeACrash_IsFinishedByTheStartupScan()
+        {
+            // Arrange — the resume wrote the answer, then the host died before the status write.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(Ulid.Parse(runId), PausedStep, IdeAnt.AskOwnerKind, "\"answered\"", _clock.Now),
+                CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+            Assert.AreEqual(RunStatus.Pending, second.Index.Get(runId).Status);
+            Assert.AreEqual(Thread, second.TopicMap.GetThreadId(runId), "the resumed run keeps its topic");
+        }
+
+        [TestMethod]
+        public async Task ControlStopInTheTopic_StopsAPausedRun_AndClosesTheTopic()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Control("stop", Thread)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            var record = second.Index.Get(runId);
+            Assert.AreEqual(RunStatus.Stopped, record.Status);
+            Assert.AreEqual(RunInterruption.StoppedReason, record.Error);
+            StringAssert.Contains(second.Comms.Notifications.Single().Text, "finished: Stopped");
+            CollectionAssert.AreEqual(new[] { (Thread, Channel) }, second.Comms.ClosedTopics);
+        }
+
+        [TestMethod]
+        public async Task HttpCancel_StopsAPausedRun()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await host.Facade.CancelAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(RunStatus.Stopped, result.Value.Status);
+            Assert.AreEqual(RunStatus.Stopped, host.Index.Get(runId).Status);
+            CollectionAssert.AreEqual(new[] { (Thread, Channel) }, host.Comms.ClosedTopics);
+        }
+
+        [TestMethod]
+        public async Task OutOfTopicAnswer_WithoutARunId_NeverResumesAPausedRun()
+        {
+            // Arrange — one paused run; the single-awaiter fallback must not pick it.
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer("use SQLite", threadId: null)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status);
+            Assert.IsFalse(second.TryDequeue(out _));
+        }
+
+        [TestMethod]
+        public async Task OutOfTopicAnswer_WithoutARunId_RepliesWhichRunIsPaused()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer("use SQLite", threadId: null)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            var reply = second.Comms.Notifications.Single();
+            StringAssert.Contains(reply.Text, "1 paused run(s) are waiting for an answer; nothing was answered.");
+            StringAssert.Contains(reply.Text, $"- {RunText.ShortId(runId)}");
+        }
+
+        // AB#840 short-id /answer: a paused run named by its short id is resumed through the
+        // pause service (never the parked-awaiter path), with the id stripped from the answer.
+        [TestMethod]
+        public async Task ShortIdAnswer_OnAPausedRun_ResumesIt_WithTheIdStripped()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var shortId = RunText.ShortId(runId);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer($"{shortId} use SQLite", threadId: null, runShortId: shortId)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Pending, second.Index.Get(runId).Status);
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+            var answer = (await ReadJournalAsync(runId).ConfigureAwait(false)).Single(e => e.Kind == IdeAnt.AskOwnerKind);
+            Assert.AreEqual("\"use SQLite\"", answer.ResultJson, "the short id is not part of the answer");
+            StringAssert.StartsWith(second.Comms.Notifications.Single().Text, "Resuming run");
+        }
+
+        [TestMethod]
+        public async Task ShortIdAnswer_OnAPausedRun_AfterTheTreeChanged_IsRefused()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            _tree.Value = "edited";
+            var shortId = RunText.ShortId(runId);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer($"{shortId} use SQLite", threadId: null, runShortId: shortId)));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status);
+            Assert.IsFalse(second.TryDequeue(out _));
+            StringAssert.Contains(second.Comms.Notifications.Single().Text, "cannot resume: its working tree changed while it was paused");
+        }
+
+        [TestMethod]
+        public async Task AnswerNamingThePausedRun_FromAnotherChannel_DoesNotResumeIt()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var answer = Answer("use SQLite", threadId: null, runId, channelId: "project-b");
+            var second = StartProcess(RecordingCommsClient.Poll("c1", answer));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status, "a run is only resumed from its own channel");
+        }
+
+        [TestMethod]
+        public async Task AnswerNamingThePausedRun_OnItsChannel_ResumesIt()
+        {
+            // Arrange — no topic, an explicit run id (the Comms short-id /answer path).
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var answer = Answer("use SQLite", threadId: null, runId);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", answer));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Pending, second.Index.Get(runId).Status);
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+        }
+
+        [TestMethod]
+        public async Task PausedRun_IsListedAsActive_WithItsQuestionAndExpiry()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Act
+            var active = await host.Facade.GetRunsAsync(activeOnly: true).ConfigureAwait(false);
+
+            // Assert
+            var run = active.Value.Single();
+            Assert.AreEqual(runId, run.RunId);
+            Assert.AreEqual(RunStatus.Paused, run.Status);
+            Assert.AreEqual(Question, run.PendingQuestion);
+            Assert.AreEqual(_clock.Now + RunPause.DefaultTtl, run.PauseExpiresAt);
+        }
+
+        private Process StartProcess(params InboxPollResult[] polls)
+            => new(_options, new RunStore(_runsRoot), _clock, _tree, _dispatcher, _projects, polls);
+
+        private async Task<IReadOnlyList<ActivityJournalEntry>> ReadJournalAsync(string runId)
+            => await new RunStore(_runsRoot).ReadJournalAsync(Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
+
+        private static Func<Outcome> Pause(int step) => () => throw new RunPausedException(step, Question);
+
+        private static InboundMessage Answer(string text, int? threadId, string runId = null, string channelId = Channel, string runShortId = null) => new()
+        {
+            Id = Guid.NewGuid(),
+            RunId = runId ?? threadId?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? Guid.NewGuid().ToString("N"),
+            Kind = InboundKind.Answer,
+            Text = text,
+            MessageThreadId = threadId,
+            ChannelId = channelId,
+            RunShortId = runShortId,
+            ReceivedAtUtc = DateTimeOffset.UtcNow,
+        };
+
+        private static InboundMessage Control(string text, int? threadId) => new()
+        {
+            Id = Guid.NewGuid(),
+            RunId = threadId?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? Guid.NewGuid().ToString("N"),
+            Kind = InboundKind.Control,
+            Text = text,
+            MessageThreadId = threadId,
+            ChannelId = Channel,
+            ReceivedAtUtc = DateTimeOffset.UtcNow,
+        };
+
+        private static Outcome Succeeded(Ulid runId) => new(
+            RunId: runId,
+            ContractId: Ulid.New(),
+            TaskId: Ulid.New(),
+            Result: OutcomeResult.Success,
+            TotalSteps: 0,
+            TotalDurationMs: 0,
+            TotalUsage: null,
+            SuccessCriteria: [],
+            CriticVerdict: CriticVerdict.Pass,
+            CriticNotes: null,
+            FailureHandling: null);
+
+        // One host lifetime: the production singletons over the shared database file and
+        // run tree. The executor resolves the pause service from its scope, as in production.
+        private sealed class Process
+        {
+            private readonly ServiceProvider _provider;
+
+            public Process(
+                DbContextOptions<AQueenContext> options,
+                RunStore runStore,
+                TimeProvider clock,
+                IWorkingTreeFingerprint fingerprint,
+                IRunModeDispatcher dispatcher,
+                IProjectStore projects,
+                InboxPollResult[] polls)
+            {
+                Comms = new RecordingCommsClient(polls);
+                var services = new ServiceCollection();
+                services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
+                services.AddSingleton(clock);
+                services.AddSingleton<IDbContextFactory<AQueenContext>>(new FileContextFactory(options));
+                services.AddSingleton<IRunIndex, EfRunIndex>();
+                services.AddSingleton<IRunBindingStore, EfRunBindingStore>();
+                services.AddSingleton<IInboxReceiptStore, EfInboxReceiptStore>();
+                services.AddSingleton(projects);
+                services.AddSingleton(runStore);
+                services.AddSingleton<RunQueue>();
+                services.AddSingleton<IRunTopicMap, RunTopicMap>();
+                services.AddSingleton<IRunChannelMap, RunChannelMap>();
+                services.AddSingleton<IRunCompletionNotifier, OwnerRunCompletionNotifier>();
+                services.AddSingleton<IRunCancellationRegistry, RunCancellationRegistry>();
+                services.AddSingleton<IRunInputAwaiter, StubRunInputAwaiter>();
+                services.AddSingleton(dispatcher);
+                services.AddSingleton(fingerprint);
+                services.AddSingleton<IRunPauseService, RunPauseService>();
+                services.AddSingleton(StubWorkingDirPolicy.Unconfigured);
+                services.AddSingleton(Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = DefaultChannel }));
+                services.AddSingleton(Options.Create(new RunResumptionOptions()));
+                services.AddScoped<ICommsClient>(_ => Comms);
+                services.AddScoped<IRunFacade, RunFacade>();
+                services.AddScoped<IRunChannelBinder, RunChannelBinder>();
+                services.AddScoped(_ => PhaseRecorders.For(runStore));
+                services.AddSingleton<RunResumptionService>();
+                services.AddSingleton<RunExecutionService>();
+                services.AddSingleton<CommsInboxConsumer>();
+                _provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+                Facade = _provider.CreateScope().ServiceProvider.GetRequiredService<IRunFacade>();
+            }
+
+            public RecordingCommsClient Comms { get; }
+
+            public IRunFacade Facade { get; }
+
+            public IRunIndex Index => _provider.GetRequiredService<IRunIndex>();
+
+            public IRunBindingStore Bindings => _provider.GetRequiredService<IRunBindingStore>();
+
+            public IRunTopicMap TopicMap => _provider.GetRequiredService<IRunTopicMap>();
+
+            public IRunCompletionNotifier Notifier => _provider.GetRequiredService<IRunCompletionNotifier>();
+
+            public IRunPauseService Pauses => _provider.GetRequiredService<IRunPauseService>();
+
+            public CommsInboxConsumer Consumer => _provider.GetRequiredService<CommsInboxConsumer>();
+
+            private RunQueue Queue => _provider.GetRequiredService<RunQueue>();
+
+            public bool TryDequeue(out string runId) => Queue.TryDequeue(out runId);
+
+            // Drives the next queued run the way the executor's loop does; null when the
+            // queue is empty.
+            public async Task<string> DriveNextAsync()
+            {
+                if (!Queue.TryDequeue(out var runId))
+                {
+                    return null;
+                }
+
+                await _provider.GetRequiredService<RunExecutionService>().ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+                return runId;
+            }
+
+            public async Task StartupAsync()
+            {
+                var resumption = _provider.GetRequiredService<RunResumptionService>();
+                await resumption.StartAsync(CancellationToken.None).ConfigureAwait(false);
+                await resumption.NoticeDrain.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            }
+
+            // Registered and enqueued as RunFacade.StartRunAsync does, then bound to its topic.
+            public async Task<string> StartBoundRunAsync(int threadId, string channelId = Channel, string projectId = null)
+            {
+                var runId = Index.Register("ship the feature", Path.GetTempPath(), channelId, projectId: projectId).RunId;
+                await Queue.EnqueueAsync(runId, CancellationToken.None).ConfigureAwait(false);
+                Comms.FixedThreadId = threadId;
+                using var scope = _provider.CreateScope();
+                await scope.ServiceProvider.GetRequiredService<IRunChannelBinder>()
+                    .BindAsync(runId, "ship the feature", channelId, CancellationToken.None)
+                    .ConfigureAwait(false);
+                Comms.Notifications.Clear();
+                return runId;
+            }
+        }
+
+        // Each drive takes the next scripted step (a pause throws RunPausedException, as the
+        // Queen does); with none left, the run succeeds.
+        private sealed class ScriptedDispatcher : IRunModeDispatcher
+        {
+            private readonly Queue<Func<Outcome>> _steps = new();
+
+            public int Drives { get; private set; }
+
+            public void Enqueue(Func<Outcome> step) => _steps.Enqueue(step);
+
+            public Task<Outcome> DispatchAsync(
+                RunMode mode, Ulid runId, string goal, string workingDir,
+                DomainContext domain, IServiceProvider scope, CancellationToken ct)
+            {
+                Drives++;
+                return Task.FromResult(_steps.TryDequeue(out var step) ? step() : Succeeded(runId));
+            }
+        }
+
+        private sealed class FileContextFactory(DbContextOptions<AQueenContext> options) : IDbContextFactory<AQueenContext>
+        {
+            public AQueenContext CreateDbContext() => new(options);
+        }
+
+        private sealed class MutableClock(DateTimeOffset now) : TimeProvider
+        {
+            public DateTimeOffset Now { get; set; } = now;
+
+            public override DateTimeOffset GetUtcNow() => Now;
+        }
+    }
+}

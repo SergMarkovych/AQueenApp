@@ -115,6 +115,7 @@ namespace AQueen.App.Data.Projects
             ChannelId = existing.ChannelId,
             DefaultRunMode = existing.DefaultRunMode,
             DefaultRiskHint = defaultRiskHint,
+            PauseTtlDays = existing.PauseTtlDays,
             CreatedAt = existing.CreatedAt,
             Archived = archived,
         };
@@ -128,6 +129,7 @@ namespace AQueen.App.Data.Projects
             ChannelId = draft.ChannelId,
             DefaultRunMode = draft.DefaultRunMode,
             DefaultRiskHint = draft.DefaultRiskHint,
+            PauseTtlDays = draft.PauseTtlDays,
             CreatedAt = createdAt,
             Archived = archived,
         };

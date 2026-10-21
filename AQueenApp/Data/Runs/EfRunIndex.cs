@@ -122,6 +122,7 @@ namespace AQueen.App.Data.Runs
         public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
             => Finish(runId, RunStatus.Stopped, reason, expected);
 
+        // A Paused run that ends keeps no pause: the columns describe an open question only.
         private bool Finish(string runId, RunStatus status, string error, RunStatus? expected)
         {
             var completedAt = _clock.GetUtcNow();
@@ -131,7 +132,44 @@ namespace AQueen.App.Data.Runs
                 .ExecuteUpdate(s => s
                     .SetProperty(x => x.Status, status)
                     .SetProperty(x => x.Error, error)
-                    .SetProperty(x => x.CompletedAt, completedAt)) == 1;
+                    .SetProperty(x => x.CompletedAt, completedAt)
+                    .SetProperty(x => x.PausedStep, (int?)null)
+                    .SetProperty(x => x.PausedQuestion, (string)null)
+                    .SetProperty(x => x.PausedAt, (DateTimeOffset?)null)
+                    .SetProperty(x => x.PauseExpiresAt, (DateTimeOffset?)null)
+                    .SetProperty(x => x.PauseFingerprint, (string)null)) == 1;
+        }
+
+        public bool MarkPaused(string runId, RunPause pause)
+        {
+            ArgumentNullException.ThrowIfNull(pause);
+
+            using var context = _contextFactory.CreateDbContext();
+            return Live(context, runId, RunStatus.Running)
+                .ExecuteUpdate(s => s
+                    .SetProperty(x => x.Status, RunStatus.Paused)
+                    .SetProperty(x => x.Error, (string)null)
+                    .SetProperty(x => x.CompletedAt, (DateTimeOffset?)null)
+                    .SetProperty(x => x.PausedStep, pause.Step)
+                    .SetProperty(x => x.PausedQuestion, pause.Question)
+                    .SetProperty(x => x.PausedAt, pause.PausedAt)
+                    .SetProperty(x => x.PauseExpiresAt, pause.ExpiresAt)
+                    .SetProperty(x => x.PauseFingerprint, pause.Fingerprint)) == 1;
+        }
+
+        public bool ResumePaused(string runId)
+        {
+            var resumedAt = _clock.GetUtcNow();
+            using var context = _contextFactory.CreateDbContext();
+            return Live(context, runId, RunStatus.Paused)
+                .ExecuteUpdate(s => s
+                    .SetProperty(x => x.Status, RunStatus.Pending)
+                    .SetProperty(x => x.ResumedAt, resumedAt)
+                    .SetProperty(x => x.PausedStep, (int?)null)
+                    .SetProperty(x => x.PausedQuestion, (string)null)
+                    .SetProperty(x => x.PausedAt, (DateTimeOffset?)null)
+                    .SetProperty(x => x.PauseExpiresAt, (DateTimeOffset?)null)
+                    .SetProperty(x => x.PauseFingerprint, (string)null)) == 1;
         }
 
         // The compare half of every compare-and-swap: the row, only while it is live
@@ -177,6 +215,10 @@ namespace AQueen.App.Data.Runs
                 Mode = entity.Mode ?? RunMode.Governed,
                 ProjectId = entity.ProjectId,
                 Source = entity.Source,
+                ResumedAt = entity.ResumedAt,
+                Pause = entity is { Status: RunStatus.Paused, PausedStep: { } step, PausedAt: { } pausedAt, PauseExpiresAt: { } expiresAt }
+                    ? new RunPause(step, entity.PausedQuestion ?? string.Empty, pausedAt, expiresAt, entity.PauseFingerprint)
+                    : null,
             };
         }
     }

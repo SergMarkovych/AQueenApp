@@ -157,6 +157,10 @@ namespace AQueen.Tests.BackgroundTasks
             public bool Fail(string id, string error, RunStatus? expected = null) => true;
 
             public bool MarkStopped(string id, string reason, RunStatus? expected = null) => true;
+
+            public bool MarkPaused(string id, RunPause pause) => throw new NotSupportedException();
+
+            public bool ResumePaused(string id) => throw new NotSupportedException();
         }
     }
 }

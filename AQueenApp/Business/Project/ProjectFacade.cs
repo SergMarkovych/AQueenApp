@@ -154,7 +154,8 @@ namespace AQueen.App.Business.Project
                     continue;
                 }
 
-                if (run.Status is RunStatus.Pending or RunStatus.Running)
+                // ADR-0021 D3: a Paused run is unfinished too, so it blocks the archive / folder move.
+                if (run.Status is RunStatus.Pending or RunStatus.Running or RunStatus.Paused)
                 {
                     active++;
                 }
@@ -222,6 +223,13 @@ namespace AQueen.App.Business.Project
                     ProjectErrorCodes.Invalid, $"defaultRiskHint must be low, medium or high: {hint}");
             }
 
+            // ADR-0021 D3: a pause lasts at least a day and at most a year.
+            if (request.PauseTtlDays is { } ttlDays && ttlDays is < 1 or > RunPause.MaxTtlDays)
+            {
+                return Result<ProjectDraft>.Fail(
+                    ProjectErrorCodes.Invalid, $"pauseTtlDays must be between 1 and {RunPause.MaxTtlDays}: {ttlDays}");
+            }
+
             var workingDir = request.WorkingDir;
             if (string.IsNullOrWhiteSpace(workingDir))
             {
@@ -269,7 +277,7 @@ namespace AQueen.App.Business.Project
 
             var absoluteDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
             return Result<ProjectDraft>.Ok(
-                new ProjectDraft(name, absoluteDir, key, channelId, request.DefaultRunMode ?? RunMode.Governed, request.DefaultRiskHint));
+                new ProjectDraft(name, absoluteDir, key, channelId, request.DefaultRunMode ?? RunMode.Governed, request.DefaultRiskHint, request.PauseTtlDays));
         }
 
         private static bool HasControlOrFormatCharacters(string value)
@@ -326,7 +334,7 @@ namespace AQueen.App.Business.Project
                 }
 
                 stats.TryGetValue(projectId, out var current);
-                var active = run.Status is RunStatus.Pending or RunStatus.Running ? 1 : 0;
+                var active = run.Status is RunStatus.Pending or RunStatus.Running or RunStatus.Paused ? 1 : 0;
                 stats[projectId] = new ProjectTaskStats(
                     current.Active + active,
                     current.LastTaskAt is { } last && last >= run.CreatedAt ? last : run.CreatedAt);
@@ -346,6 +354,7 @@ namespace AQueen.App.Business.Project
                 ChannelId = project.ChannelId,
                 DefaultRunMode = project.DefaultRunMode,
                 DefaultRiskHint = project.DefaultRiskHint,
+                PauseTtlDays = project.PauseTtlDays,
                 CreatedAt = project.CreatedAt,
                 Archived = project.Archived,
                 ActiveTaskCount = projectStats.Active,

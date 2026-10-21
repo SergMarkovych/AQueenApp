@@ -161,6 +161,7 @@ namespace AQueen.Tests.EnginePersistence
                 new RunTopicMap(),
                 new InMemoryRunBindingStore(TimeProvider.System),
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
+                AQueen.Tests.TestBase.PauseServices.For(index, runStore),
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
                 Options.Create(new RunResumptionOptions()),
@@ -240,6 +241,7 @@ namespace AQueen.Tests.EnginePersistence
                 new RunTopicMap(),
                 new InMemoryRunBindingStore(TimeProvider.System),
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
+                AQueen.Tests.TestBase.PauseServices.For(index, runStore),
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
                 Options.Create(new RunResumptionOptions()),
@@ -267,6 +269,7 @@ namespace AQueen.Tests.EnginePersistence
                 new RunTopicMap(),
                 new InMemoryRunBindingStore(TimeProvider.System),
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
+                AQueen.Tests.TestBase.PauseServices.For(index, runStore),
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
                 Options.Create(new RunResumptionOptions()),
@@ -306,6 +309,7 @@ namespace AQueen.Tests.EnginePersistence
                 new RunTopicMap(),
                 new InMemoryRunBindingStore(TimeProvider.System),
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
+                AQueen.Tests.TestBase.PauseServices.For(index, runStore),
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
                 Options.Create(new RunResumptionOptions()),
@@ -456,6 +460,10 @@ namespace AQueen.Tests.EnginePersistence
             }
 
             public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
+
+            public bool MarkPaused(string runId, RunPause pause) => throw new NotSupportedException();
+
+            public bool ResumePaused(string runId) => throw new NotSupportedException();
         }
     }
 }

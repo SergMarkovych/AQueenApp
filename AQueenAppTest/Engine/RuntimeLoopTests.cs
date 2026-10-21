@@ -386,6 +386,41 @@ namespace AQueen.Tests.Engine
                 $"AB#776: a visibility gap must not escalate to Fail on the production path. Notes: {outcome.CriticNotes}");
         }
 
+        // ADR-0021 D3: a pause is not an end. The Queen returns the pause (RunPausedException)
+        // before the Critic, grading, outcome.json and the acceptance record, so nothing records
+        // the run as finished and a resume can still complete it.
+        [TestMethod]
+        public async Task Queen_RunAsync_AntPaused_ThrowsThePause_AndWritesNoOutcomeOrAcceptance()
+        {
+            // Arrange
+            var criticCalled = false;
+            var gateway = new FakeModelGateway(req =>
+            {
+                criticCalled |= string.Equals(req.CallerActorId, "critic", StringComparison.Ordinal);
+                return Respond(req);
+            });
+            var runStore = new RunStore(_runsRoot);
+            var ant = new ScriptedAnt(StoppedAllPass([]) with
+            {
+                FailureHandling = StopHandling(StopCondition.AwaitingInputTimedOut),
+                Pause = new AntPause(2, "which db?"),
+            });
+            var queen = BuildQueen(gateway, runStore, new ThrowingMemoryRecall(isArmed: false), ant);
+            var runId = Ulid.New();
+
+            // Act
+            var paused = await Assert.ThrowsExactlyAsync<AQueen.App.Engine.Exceptions.RunPausedException>(
+                () => queen.RunAsync(runId, $"Make all tests in {_fixtureDir} pass without modifying test files.", _fixtureDir, null, CancellationToken.None))
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(2, paused.Step);
+            Assert.AreEqual("which db?", paused.Question);
+            Assert.IsFalse(runStore.HasOutcome(runId), "a pause writes no outcome.json");
+            Assert.IsFalse(File.Exists(Path.Combine(runStore.RunDirectory(runId), "acceptance.json")), "a pause writes no acceptance record");
+            Assert.IsFalse(criticCalled, "a pause is not reviewed");
+        }
+
         private static AntRunResult StoppedAllPass(IReadOnlyList<ExecutionLedgerEntry> ledger) => new(
             OutcomeResult.Stopped, 3, 0, FakeUsage(), [new CriterionResult("tests-pass", CriterionStatus.Pass)], ledger,
             StopHandling(StopCondition.MaxStepsExceeded));
@@ -1060,6 +1095,31 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(
                 new[] { RunPhase.Planning, RunPhase.Acting, RunPhase.Failed },
                 progress.History.Select(m => m.Phase).ToArray());
+        }
+
+        // ADR-0021 D3: a pause is no end, so the dispatcher records no terminal phase (and no
+        // memory) for it; the pause propagates to the executor unchanged.
+        [TestMethod]
+        public async Task RunModeDispatcher_Governed_AntPaused_RecordsNoTerminalPhase_AndRethrowsThePause()
+        {
+            // Arrange
+            var paused = StoppedAllPass([]) with
+            {
+                FailureHandling = StopHandling(StopCondition.AwaitingInputTimedOut),
+                Pause = new AntPause(1, "which db?"),
+            };
+            var (dispatcher, provider, runStore) = BuildGovernedDispatch(new ScriptedAnt(paused));
+            using var _ = provider;
+            var runId = Ulid.New();
+
+            // Act
+            await Assert.ThrowsExactlyAsync<AQueen.App.Engine.Exceptions.RunPausedException>(
+                () => DispatchGovernedAsync(dispatcher, provider, runId, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(
+                new[] { RunPhase.Planning, RunPhase.Acting },
+                runStore.TryReadProgress(runId).History.Select(m => m.Phase).ToArray());
         }
 
         private (RunModeDispatcher Dispatcher, ServiceProvider Provider, RunStore RunStore) BuildGovernedDispatch(

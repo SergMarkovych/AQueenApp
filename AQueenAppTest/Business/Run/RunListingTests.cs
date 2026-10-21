@@ -32,7 +32,7 @@ namespace AQueen.Tests.Business.Run
             _facade = new RunFacade(
                 _index, _queue, new RunStore(_runsRoot), new RunCancellationRegistry(_index), new StubRunInputAwaiter(), StubWorkingDirPolicy.Unconfigured,
                 new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(_runsRoot)),
-                NullLogger<RunFacade>.Instance);
+                AQueen.Tests.TestBase.PauseServices.For(_index), NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]

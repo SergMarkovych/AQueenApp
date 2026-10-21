@@ -106,6 +106,7 @@ namespace AQueen.App.Data.Runs
                 record.Error = error;
                 record.Status = RunStatus.Failed;
                 record.CompletedAt = _clock.GetUtcNow();
+                record.Pause = null;
             });
 
         public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
@@ -114,6 +115,27 @@ namespace AQueen.App.Data.Runs
                 record.Error = reason;
                 record.Status = RunStatus.Stopped;
                 record.CompletedAt = _clock.GetUtcNow();
+                record.Pause = null;
+            });
+
+        public bool MarkPaused(string runId, RunPause pause)
+        {
+            ArgumentNullException.ThrowIfNull(pause);
+            return Transition(runId, RunStatus.Running, record =>
+            {
+                record.Status = RunStatus.Paused;
+                record.Error = null;
+                record.CompletedAt = null;
+                record.Pause = pause;
+            });
+        }
+
+        public bool ResumePaused(string runId)
+            => Transition(runId, RunStatus.Paused, record =>
+            {
+                record.Status = RunStatus.Pending;
+                record.Pause = null;
+                record.ResumedAt = _clock.GetUtcNow();
             });
 
         // The in-memory compare-and-swap: one lock makes the status check and the write a

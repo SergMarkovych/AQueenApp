@@ -1007,6 +1007,7 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton(consumerOptions);
             services.AddLogging();
             services.AddSingleton<AQueen.App.Data.Runs.IRunIndex>(runIndex);
+            services.AddSingleton<IRunPauseService>(AQueen.Tests.TestBase.PauseServices.For(runIndex));
             services.AddSingleton<AQueen.App.Data.Runs.IRunBindingStore>(new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System));
             services.AddSingleton<AQueen.App.Data.Runs.IInboxReceiptStore>(new AQueen.App.Data.Runs.InMemoryInboxReceiptStore(TimeProvider.System));
             services.AddScoped<IRunChannelBinder, RunChannelBinder>();

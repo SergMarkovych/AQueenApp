@@ -21,12 +21,15 @@ namespace AQueen.Messages
         // ADR-0023: the owner's risk hint for runs started for the project; null => none.
         public RiskClass? DefaultRiskHint { get; set; }
 
+        // ADR-0021 D3: days a paused run stays resumable; null => the default (7).
+        public int? PauseTtlDays { get; set; }
+
         public DateTimeOffset CreatedAt { get; set; }
 
         // Archived projects keep their run history but cannot start new runs.
         public bool Archived { get; set; }
 
-        // Runs attributed to the project that are Pending or Running.
+        // Runs attributed to the project that are Pending, Running or Paused.
         public int ActiveTaskCount { get; set; }
 
         // CreatedAt of the project's most recent run; null when it has none.

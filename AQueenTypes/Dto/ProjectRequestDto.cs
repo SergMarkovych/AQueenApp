@@ -6,7 +6,7 @@ namespace AQueen.Dto
     // the project facade (not data annotations) so every rejection carries its
     // ERRPRJ / ERRRUN code. PUT replaces the whole project: an omitted ChannelId
     // clears it, an omitted DefaultRunMode resets it to Governed and an omitted
-    // DefaultRiskHint clears it.
+    // DefaultRiskHint or PauseTtlDays clears it.
     public class ProjectRequestDto
     {
         // Required; trimmed and NFC-normalized, 1..100 characters, no control or
@@ -29,5 +29,9 @@ namespace AQueen.Dto
         // ADR-0023: optional owner risk hint (low | medium | high) for runs started for the
         // project; absent => no hint. Project-level only: a run request carries no risk field.
         public RiskClass? DefaultRiskHint { get; set; }
+
+        // ADR-0021 D3: optional days (1..365) a run started for the project stays Paused
+        // after an unanswered question before it stops; absent => 7.
+        public int? PauseTtlDays { get; set; }
     }
 }

@@ -22,21 +22,21 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/runs` | Submit `{ goal, workingDir }` (or `{ goal, projectId }` — the project supplies `workingDir` and defaults `channelId` / `runMode`) → `202 Accepted` + `{ runId, status }`. |
-| `GET /api/runs` | Runs, most-recent-first, each with `projectId` / `projectName` (the run's project, or the project whose directory it ran in) and `currentPhase` while Pending/Running. `?projectId=` and `?status=active` filter. |
-| `GET /api/runs/{runId}` | Run status; the full `Outcome` once terminal. |
+| `GET /api/runs` | Runs, most-recent-first, each with `projectId` / `projectName` (the run's project, or the project whose directory it ran in) and `currentPhase` while Pending/Running. `?projectId=` and `?status=active` filter (active includes `paused`). |
+| `GET /api/runs/{runId}` | Run status; the full `Outcome` once terminal. A `paused` run (ADR-0021: its question timed out, it has not ended) carries `pendingQuestion` and `pauseExpiresAt`. |
 | `GET /api/runs/{runId}/ledger` | The run's ExecutionLedger entries. |
 | `GET /api/runs/{runId}/contract` | Criteria (`id`, `description`, `holdout`, `checkKind`) and budgets (`maxSteps`, ISO 8601 `timeout`, `tokenBudget`, `costBudget`) → `200`; `204` not sealed yet, `404` unknown. |
 | `GET /api/runs/{runId}/acceptance` | Verdict, next action, L1/L2 gate scores → `200`; `204` no decision (not judged yet, or an APrime run), `404` unknown. |
 | `GET /api/runs/{runId}/agents` | Per-actor model-call activity (calls, tokens, USD cost, duration, first/last call, `models[modelId, provider, host, calls, cost]`, `lastModelId`/`lastProvider`/`lastHost`) + totals (incl. `models`), live during a run → `200` (empty before the first call); `404` unknown. |
 | `GET /api/runs/{runId}/diff` | The run's file changes (`truncated`, `entries[path, status, beforeContent, afterContent]`) → `200`; `204` not captured yet, `404` unknown. |
 | `GET /api/runs/{runId}/progress` | The pipeline stage the run is in: `phase`, `phaseStartedAt`, `history[phase, startedAt]`; `ownerWaitMs` (owner waits that have ended this drive — not counted against the time limit, which measures agent time only) and, while the run waits for an answer, `awaitingAnswerSince` and `answerDeadline` (when the wait times out and the run safe-pauses). Absent fields are omitted → `200`; `204` no stage yet, `404` unknown. |
-| `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running run (or one interrupted by a restart and waiting to resume) → `202` with `status` `stopped` when nothing was executing it (stopped at once), or `running` when its executor was signalled (poll for `stopped`); `404` unknown, `409` already terminal. |
-| `POST /api/runs/{runId}/answer` | `{ answer }` for a run awaiting input (`pendingQuestion` set) → `200`; `400` blank, `404` unknown, `409` no pending question. |
+| `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running/Paused run (or one interrupted by a restart and waiting to resume) → `202` with `status` `stopped` when nothing was executing it (stopped at once), or `running` when its executor was signalled (poll for `stopped`); `404` unknown, `409` already terminal. |
+| `POST /api/runs/{runId}/answer` | `{ answer }` for a run awaiting input (`pendingQuestion` set): a run waiting on the question now, else a `paused` one, which the answer resumes → `200`; `400` blank, `404` unknown, `409` no pending question, or a paused run that cannot resume (pause expired, working tree changed since the pause, ledger failed verification; the message says which). |
 | `GET /api/projects` | Projects ordered by name, with `activeTaskCount` / `lastTaskAt`; `?includeArchived=true` adds archived ones. |
 | `GET /api/projects/{projectId}` | One project → `200`; `404` unknown. |
-| `POST /api/projects` | `{ name, workingDir, channelId?, defaultRunMode?, defaultRiskHint? }` (`defaultRiskHint`: `low` / `medium` / `high`, ADR-0023 project-level risk hint) → `201` + `Location`; `400` invalid name / dir / hint (`ERRPRJ001`, `ERRRUN002`, `ERRRUN004`), `409` name or dir used by a non-archived project. |
-| `PUT /api/projects/{projectId}` | Replace the project (an omitted `channelId` / `defaultRiskHint` clears it) → `200`; `400`, `404`, `409` as above. |
-| `DELETE /api/projects/{projectId}` | Archive (never deletes; run history keeps its project) → `204`; `404` unknown, `409` while it has pending/running runs. |
+| `POST /api/projects` | `{ name, workingDir, channelId?, defaultRunMode?, defaultRiskHint?, pauseTtlDays? }` (`defaultRiskHint`: `low` / `medium` / `high`, ADR-0023 project-level risk hint; `pauseTtlDays`: 1-365, how long a paused run started for the project stays resumable, default 7) → `201` + `Location`; `400` invalid name / dir / hint (`ERRPRJ001`, `ERRRUN002`, `ERRRUN004`), `409` name or dir used by a non-archived project. |
+| `PUT /api/projects/{projectId}` | Replace the project (an omitted `channelId` / `defaultRiskHint` / `pauseTtlDays` clears it) → `200`; `400`, `404`, `409` as above. |
+| `DELETE /api/projects/{projectId}` | Archive (never deletes; run history keeps its project) → `204`; `404` unknown, `409` while it has pending/running/paused runs. |
 | `GET /api/system/model` | The configured model: `provider`, default `modelId`, `host`, `location` (`local` / `cloud` / `remote`), the `fallback` provider (when a fallback chain is set) and the claude-cli `escalation` delegate → `200`. No secrets. |
 | `GET /health` | Liveness. |
 | `GET /` | The web UI (`AQueenApp/wwwroot`, static — no Node build): start runs, watch status + steps, answer questions, cancel. |
@@ -44,6 +44,12 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 Answering a run's question in the web UI requires Comms to be reachable: the question
 is delivered to the owner through Comms first, and a run whose question cannot be
 delivered safe-pauses instead of waiting for an answer.
+
+A run whose question times out (`InboxConsumer:AnswerTimeoutSeconds`) is `paused`, not
+ended (ADR-0021): it writes no outcome, keeps its Telegram topic open, and frees the
+executor. The owner's answer, in the run's topic or the web UI, resumes it from the
+paused step; a resume is refused when the run's working tree changed since the pause.
+An unanswered pause stops (`PauseExpired`) after the project's `pauseTtlDays` (default 7).
 
 > **The web UI and the run API have no authentication (v1).** Anyone who can reach
 > the port can start, cancel, and answer runs. Keep the host bound to localhost.

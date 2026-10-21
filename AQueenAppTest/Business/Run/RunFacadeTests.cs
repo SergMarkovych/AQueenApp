@@ -43,7 +43,7 @@ namespace AQueen.Tests.Business.Run
             _facade = new RunFacade(
                 _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, StubWorkingDirPolicy.Unconfigured,
                 new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(_runsRoot)),
-                NullLogger<RunFacade>.Instance);
+                AQueen.Tests.TestBase.PauseServices.For(_index, new RunStore(_runsRoot), _queue), NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]
@@ -110,7 +110,7 @@ namespace AQueen.Tests.Business.Run
             var facade = new RunFacade(
                 _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter, new StubWorkingDirPolicy(WorkingDirVerdict.OutsideRoots),
                 new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(_runsRoot)),
-                NullLogger<RunFacade>.Instance);
+                AQueen.Tests.TestBase.PauseServices.For(_index, new RunStore(_runsRoot), _queue), NullLogger<RunFacade>.Instance);
 
             // Capture
             var result = await facade.StartRunAsync(new RunRequestDto
@@ -183,7 +183,7 @@ namespace AQueen.Tests.Business.Run
                 _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter,
                 new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] })),
                 new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(_runsRoot)),
-                NullLogger<RunFacade>.Instance);
+                AQueen.Tests.TestBase.PauseServices.For(_index, new RunStore(_runsRoot), _queue), NullLogger<RunFacade>.Instance);
 
         [TestMethod]
         public async Task StartRunAsync_UndefinedRunMode_FailsAndRegistersNothing()

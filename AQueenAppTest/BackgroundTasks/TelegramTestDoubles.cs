@@ -52,11 +52,19 @@ namespace AQueen.Tests.BackgroundTasks
         // When set, NotifyAsync never completes until its token is cancelled (a hung Comms).
         public bool HangNotify { get; set; }
 
+        // When set, NotifyAsync fails at once (Comms down) and records nothing.
+        public bool FailNotify { get; set; }
+
         public async Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
         {
             if (HangNotify)
             {
                 await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+            }
+
+            if (FailNotify)
+            {
+                throw new HttpRequestException("Comms is down");
             }
 
             Notifications.Add(msg);

@@ -68,6 +68,14 @@ namespace AQueen.App.Data.Runs
                 .ExecuteUpdate(s => s.SetProperty(x => x.TopicClosedAt, now));
         }
 
+        public void MarkPauseNotified(string runId)
+        {
+            var now = _clock.GetUtcNow();
+            using var context = _contextFactory.CreateDbContext();
+            context.RunBindings.Where(x => x.RunId == runId)
+                .ExecuteUpdate(s => s.SetProperty(x => x.PauseNotifiedAt, now));
+        }
+
         public RunBinding Get(string runId)
         {
             using var context = _contextFactory.CreateDbContext();
@@ -86,6 +94,6 @@ namespace AQueen.App.Data.Runs
         }
 
         private static RunBinding ToRecord(RunBindingEntity entity)
-            => new(entity.RunId, entity.ChannelId, entity.ThreadId, entity.BoundAt, entity.CompletionNotifiedAt, entity.TopicClosedAt);
+            => new(entity.RunId, entity.ChannelId, entity.ThreadId, entity.BoundAt, entity.CompletionNotifiedAt, entity.TopicClosedAt, entity.PauseNotifiedAt);
     }
 }

@@ -380,6 +380,8 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddSingleton<IRunCompletionNotifier, OwnerRunCompletionNotifier>();
                 services.AddSingleton<IRunCancellationRegistry, RunCancellationRegistry>();
                 services.AddSingleton<IRunInputAwaiter>(Awaiter);
+                services.AddSingleton<IWorkingTreeFingerprint>(new FixedFingerprint());
+                services.AddSingleton<IRunPauseService, RunPauseService>();
                 services.AddSingleton(StubWorkingDirPolicy.Unconfigured);
                 services.AddSingleton(Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = Channel, DefaultWorkingDir = workingDir }));
                 services.AddScoped<ICommsClient>(_ => Comms);
@@ -479,6 +481,8 @@ namespace AQueen.Tests.BackgroundTasks
             public bool MarkCompletionNotified(string runId) => inner.MarkCompletionNotified(runId);
 
             public void MarkTopicClosed(string runId) => inner.MarkTopicClosed(runId);
+
+            public void MarkPauseNotified(string runId) => inner.MarkPauseNotified(runId);
 
             public RunBinding Get(string runId) => inner.Get(runId);
 

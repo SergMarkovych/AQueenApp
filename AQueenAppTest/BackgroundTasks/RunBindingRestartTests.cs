@@ -1,6 +1,7 @@
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
 using AQueen.App.Data;
+using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
@@ -504,6 +505,9 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddSingleton<IRunChannelMap, RunChannelMap>();
                 services.AddSingleton<IRunCompletionNotifier, OwnerRunCompletionNotifier>();
                 services.AddSingleton<IRunCancellationRegistry, RunCancellationRegistry>();
+                services.AddSingleton<IProjectStore>(new InMemoryProjectStore(TimeProvider.System));
+                services.AddSingleton<IWorkingTreeFingerprint>(new FixedFingerprint());
+                services.AddSingleton<IRunPauseService, RunPauseService>();
                 services.AddSingleton<IRunModeDispatcher, SucceedingDispatcher>();
                 services.AddSingleton(StubWorkingDirPolicy.Unconfigured);
                 services.AddSingleton(Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = DefaultChannel }));

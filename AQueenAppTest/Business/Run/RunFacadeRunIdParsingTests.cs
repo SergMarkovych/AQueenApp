@@ -28,7 +28,7 @@ namespace AQueen.Tests.Business.Run
             _facade = new RunFacade(
                 index, new RunQueue(), store, new RunCancellationRegistry(index), new StubRunInputAwaiter(),
                 StubWorkingDirPolicy.Unconfigured, new InMemoryProjectStore(TimeProvider.System), PhaseRecorders.For(store),
-                NullLogger<RunFacade>.Instance);
+                PauseServices.For(index, store), NullLogger<RunFacade>.Instance);
         }
 
         [TestCleanup]

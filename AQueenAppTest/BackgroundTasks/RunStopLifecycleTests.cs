@@ -341,7 +341,7 @@ namespace AQueen.Tests.BackgroundTasks
             var runStore = new RunStore(_runsRoot);
             return new RunFacade(
                 index, new RunQueue(), runStore, _registry, new StubRunInputAwaiter(), StubWorkingDirPolicy.Unconfigured,
-                new InMemoryProjectStore(TimeProvider.System), PhaseRecorders.For(runStore), NullLogger<RunFacade>.Instance);
+                new InMemoryProjectStore(TimeProvider.System), PhaseRecorders.For(runStore), PauseServices.For(index, runStore), NullLogger<RunFacade>.Instance);
         }
 
         private RunExecutionService Executor(IRunIndex index, IRunModeDispatcher dispatcher)
@@ -449,6 +449,10 @@ namespace AQueen.Tests.BackgroundTasks
                 BeforeMarkStopped = null;
                 return inner.MarkStopped(runId, reason, expected);
             }
+
+            public bool MarkPaused(string runId, RunPause pause) => inner.MarkPaused(runId, pause);
+
+            public bool ResumePaused(string runId) => inner.ResumePaused(runId);
 
             private static void Fire(Action hook) => hook?.Invoke();
         }

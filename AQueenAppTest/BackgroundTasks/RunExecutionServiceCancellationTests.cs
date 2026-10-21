@@ -114,6 +114,7 @@ namespace AQueen.Tests.BackgroundTasks
                 AQueen.Tests.Business.Run.StubWorkingDirPolicy.Unconfigured,
                 new AQueen.App.Data.Projects.InMemoryProjectStore(TimeProvider.System),
                 AQueen.Tests.TestBase.PhaseRecorders.For(new AQueen.App.Engine.Persistence.RunStore(Path.GetTempPath())),
+                AQueen.Tests.TestBase.PauseServices.For(index),
                 NullLogger<AQueen.App.Business.Run.RunFacade>.Instance);
             var cancel = await facade.CancelAsync(runId).ConfigureAwait(false);
 
@@ -231,6 +232,10 @@ namespace AQueen.Tests.BackgroundTasks
                 StoppedWith = reason;
                 return true;
             }
+
+            public bool MarkPaused(string runId, RunPause pause) => throw new NotSupportedException();
+
+            public bool ResumePaused(string runId) => throw new NotSupportedException();
         }
     }
 }

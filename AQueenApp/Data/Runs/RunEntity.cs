@@ -49,5 +49,22 @@ namespace AQueen.App.Data.Runs
         // AB#836: where the run was started from, persisted as the enum string. Null
         // for rows created before the column existed.
         public RunSource? Source { get; set; }
+
+        // ADR-0021 D3: set while the run is Paused, cleared when it resumes. The step and
+        // question it paused on, when it paused and when the pause expires, and the
+        // working-tree fingerprint a resume must still match. Null on every other run.
+        public int? PausedStep { get; set; }
+
+        public string PausedQuestion { get; set; }
+
+        public DateTimeOffset? PausedAt { get; set; }
+
+        public DateTimeOffset? PauseExpiresAt { get; set; }
+
+        public string PauseFingerprint { get; set; }
+
+        // ADR-0021 D3: when the run last went Paused -> Pending on the owner's answer. The
+        // startup pass judges a Pending run's staleness from this, not from CreatedAt.
+        public DateTimeOffset? ResumedAt { get; set; }
     }
 }

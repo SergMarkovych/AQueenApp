@@ -372,8 +372,14 @@ function awaitingResume(run) {
   return Boolean(run) && run.status === 'stopped' && run.error === 'Interrupted';
 }
 
+// ADR-0021: the owner question timed out; the task waits (up to its pause expiry) for an
+// answer, which resumes it. Not running, but still the owner's open business.
+function isPaused(run) {
+  return Boolean(run) && run.status === 'paused';
+}
+
 function isStoppable(run) {
-  return isActive(run) || awaitingResume(run);
+  return isActive(run) || awaitingResume(run) || isPaused(run);
 }
 
 // Shown with the active tasks (Now, sidebar): running, queued, or waiting to resume.
@@ -393,7 +399,7 @@ function stoppedByOwner(run) {
 }
 
 function awaitingInput(run) {
-  return Boolean(run) && run.status === 'running' && Boolean(run.pendingQuestion);
+  return Boolean(run) && (run.status === 'running' || run.status === 'paused') && Boolean(run.pendingQuestion);
 }
 
 function isBaseline(run) {
@@ -1910,7 +1916,7 @@ function updateAskBox(box, run) {
   const doc = progressFor(run);
   const since = doc ? toMs(doc.awaitingAnswerSince) : NaN;
   setText(box.ago, Number.isFinite(since) ? `· ${dur(Math.max(1000, nowMs() - since))} ago` : '');
-  const deadline = doc && doc.answerDeadline ? doc.answerDeadline : null;
+  const deadline = isPaused(run) ? run.pauseExpiresAt || null : doc && doc.answerDeadline ? doc.answerDeadline : null;
   setText(box.due, deadline ? `Answer by ${when(deadline)}` : '');
   setHidden(box.due, !deadline);
 }

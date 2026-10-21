@@ -57,6 +57,19 @@ namespace AQueen.Tests.Data.Runs
             index.MarkRunning(running.RunId);
             Assert.AreEqual(RunStatus.Running, index.Get(running.RunId).Status);
 
+            // ADR-0021 D3: a pause round-trips its columns; a resume clears them.
+            var pausedAt = DateTimeOffset.Parse("2026-01-02T00:00:00Z");
+            var pause = new RunPause(3, "which db?", pausedAt, pausedAt.AddDays(7), "tree");
+            Assert.IsTrue(index.MarkPaused(running.RunId, pause));
+            var pausedRecord = index.Get(running.RunId);
+            Assert.AreEqual(RunStatus.Paused, pausedRecord.Status);
+            Assert.AreEqual(pause, pausedRecord.Pause);
+            Assert.IsTrue(index.ResumePaused(running.RunId));
+            var resumedRecord = index.Get(running.RunId);
+            Assert.AreEqual(RunStatus.Pending, resumedRecord.Status);
+            Assert.IsNull(resumedRecord.Pause);
+            index.MarkRunning(running.RunId);
+
             index.Complete(completed.RunId, MinimalOutcome(OutcomeResult.Success));
             Assert.AreEqual(RunStatus.Succeeded, index.Get(completed.RunId).Status);
 

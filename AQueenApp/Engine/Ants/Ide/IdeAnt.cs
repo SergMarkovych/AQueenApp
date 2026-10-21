@@ -67,6 +67,13 @@ public sealed class IdeAnt : IExecutionAnt
     private const int Gate1CadenceSteps = 3;
 
     private const int Gate1MaxOutputTokens = 256;
+
+    // ADR-0021 D3: the journal kind of the owner's answer, which a paused run's resume
+    // writes in for the paused step (RunPauseService), and the two markers around it: the
+    // step paused, and the step's answer reached the ledger.
+    internal const string AskOwnerKind = "ask_owner";
+    internal const string AskOwnerPausedKind = "ask_owner_paused";
+    internal const string AskOwnerAnsweredKind = "ask_owner_answered";
     private const string Gate1ActorId = "gate1";
     private const string Gate1Tool = "gate_verdict";
 
@@ -276,7 +283,9 @@ public sealed class IdeAnt : IExecutionAnt
 
         var coreResult = await RunCoreAsync(contract, recall, inlineCritic: lane != GovernanceLane.Light, ct).ConfigureAwait(false);
 
-        if (coreResult.Result == OutcomeResult.Success)
+        // ADR-0021 D3: a pause is not an end, so nothing that finalizes a run (terminal
+        // re-verify, escalation) runs on it, whatever the escalation config lists.
+        if (coreResult.Result == OutcomeResult.Success || coreResult.Pause is not null)
         {
             return coreResult;
         }
@@ -781,7 +790,7 @@ public sealed class IdeAnt : IExecutionAnt
                     // journal append, so an unresolved await is never journaled and the
                     // step re-awaits live on resume.
                     (answer, answerReplayed) = await journal
-                        .RunActivityAsync(step, "ask_owner",
+                        .RunActivityAsync(step, AskOwnerKind,
                             token => _inputAwaiter.AwaitAnswerAsync(contract.RunId.ToString(), question, _answerTimeout, token),
                             ct)
                         .ConfigureAwait(false);
@@ -797,7 +806,15 @@ public sealed class IdeAnt : IExecutionAnt
                         response.Usage, stepStart);
                     ledger.Add(pauseEntry);
                     await _runStore.AppendLedgerEntryAsync(pauseEntry, ct).ConfigureAwait(false);
-                    return Stop(StopCondition.AwaitingInputTimedOut, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+
+                    // ADR-0021 D3: mark the step paused in the journal, so the resume that
+                    // replays an answer written in from outside knows its ledger entry is
+                    // still owed. Replayed (not re-appended) when the run pauses again here.
+                    await journal
+                        .RunActivityAsync(step, AskOwnerPausedKind, _ => Task.FromResult(question), ct)
+                        .ConfigureAwait(false);
+                    var paused = Stop(StopCondition.AwaitingInputTimedOut, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                    return paused with { Pause = new AntPause(step, question) };
                 }
                 finally
                 {
@@ -818,6 +835,19 @@ public sealed class IdeAnt : IExecutionAnt
                 if (!answerReplayed)
                 {
                     await _runStore.AppendLedgerEntryAsync(askEntry, ct).ConfigureAwait(false);
+                }
+                else if (journal.Contains(step, AskOwnerPausedKind))
+                {
+                    // ADR-0021 D3: the step paused and its answer was journaled from outside
+                    // the loop, so no live pass ever ledgered it: the paused step's ledger
+                    // gets the answer after the pause entry, once (journaled marker).
+                    await journal
+                        .RunActivityAsync(step, AskOwnerAnsweredKind, async token =>
+                        {
+                            await _runStore.AppendLedgerEntryAsync(askEntry, token).ConfigureAwait(false);
+                            return true;
+                        }, ct)
+                        .ConfigureAwait(false);
                 }
 
                 // Feed the owner's answer back into the conversation as the next
@@ -1802,6 +1832,8 @@ public sealed class IdeAnt : IExecutionAnt
             }
             return new RunJournalContext(runStore, runId, replay);
         }
+
+        public bool Contains(int stepNumber, string kind) => _replay.ContainsKey((stepNumber, kind));
 
         // Replay-or-execute. On a journaled key: deserialize the stored result and
         // return it WITHOUT running activity (no model call, no side-effect),

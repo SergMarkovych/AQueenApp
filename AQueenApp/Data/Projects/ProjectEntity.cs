@@ -26,6 +26,10 @@ namespace AQueen.App.Data.Projects
         // ADR-0023: the owner's default risk hint; null is no hint.
         public RiskClass? DefaultRiskHint { get; set; }
 
+        // ADR-0021 D3: days a paused run started for the project stays resumable; null is
+        // the default (RunPause.DefaultTtl).
+        public int? PauseTtlDays { get; set; }
+
         public DateTimeOffset CreatedAt { get; set; }
 
         public bool Archived { get; set; }

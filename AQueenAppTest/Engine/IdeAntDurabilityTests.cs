@@ -527,6 +527,7 @@ namespace AQueen.Tests.Engine
                 new RunTopicMap(),
                 new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System),
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
+                AQueen.Tests.TestBase.PauseServices.For(index, runStore),
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.InboxConsumerOptions()),
                 Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.RunResumptionOptions()),
@@ -597,6 +598,10 @@ namespace AQueen.Tests.Engine
             }
 
             public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
+
+            public bool MarkPaused(string runId, RunPause pause) => throw new NotSupportedException();
+
+            public bool ResumePaused(string runId) => throw new NotSupportedException();
         }
 
         private IdeAnt BuildAnt(IModelGateway gateway, SpyEditFileHandler spyEdit, RunStore runStore)
