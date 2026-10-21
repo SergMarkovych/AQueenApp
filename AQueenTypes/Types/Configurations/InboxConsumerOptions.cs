@@ -47,13 +47,23 @@ namespace AQueen.Types.Configurations
         // a negative value is rejected at startup (see Validate). Seconds.
         public int ProgressIntervalSeconds { get; set; } = 60;
 
+        // ADR-0021 D2: how long a processed inbound message's receipt is kept so a replay
+        // after a restart is skipped. The replay window is one poll batch, so any value of
+        // at least a day is ample; below 1 is rejected at startup (see Validate). Days.
+        public int ReceiptRetentionDays { get; set; } = 7;
+
         // AB#806: null when the options are usable, otherwise why not. Bound with
         // ValidateOnStart so a bad value stops the host at boot.
         public static string Validate(InboxConsumerOptions options)
         {
             ArgumentNullException.ThrowIfNull(options);
-            return options.ProgressIntervalSeconds < 0
-                ? $"{SectionName}:{nameof(ProgressIntervalSeconds)} must be >= 0 (0 disables progress pings); got {options.ProgressIntervalSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture)}."
+            if (options.ProgressIntervalSeconds < 0)
+            {
+                return $"{SectionName}:{nameof(ProgressIntervalSeconds)} must be >= 0 (0 disables progress pings); got {options.ProgressIntervalSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture)}.";
+            }
+
+            return options.ReceiptRetentionDays < 1
+                ? $"{SectionName}:{nameof(ReceiptRetentionDays)} must be >= 1; got {options.ReceiptRetentionDays.ToString(System.Globalization.CultureInfo.InvariantCulture)}."
                 : null;
         }
 

@@ -56,6 +56,35 @@ namespace AQueen.Tests.Types
         }
 
         [TestMethod]
+        public void ReceiptRetention_DefaultsTo7Days()
+        {
+            // Retrieve
+            var options = new InboxConsumerOptions();
+
+            // Capture
+            var days = options.ReceiptRetentionDays;
+
+            // Assert
+            Assert.AreEqual(7, days);
+        }
+
+        [TestMethod]
+        [DataRow(0)]
+        [DataRow(-1)]
+        public void Validate_ReceiptRetentionBelowOneDay_NamesTheSetting(int days)
+        {
+            // Retrieve
+            var options = new InboxConsumerOptions { ReceiptRetentionDays = days };
+
+            // Capture
+            var error = InboxConsumerOptions.Validate(options);
+
+            // Assert
+            Assert.IsNotNull(error);
+            StringAssert.Contains(error, "InboxConsumer:ReceiptRetentionDays");
+        }
+
+        [TestMethod]
         public void AddInboxConsumer_NegativeInterval_FailsOptionsValidation()
         {
             // Retrieve — an enabled inbox consumer configured with a negative interval.

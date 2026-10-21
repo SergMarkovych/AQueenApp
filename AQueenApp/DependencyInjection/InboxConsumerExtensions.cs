@@ -28,7 +28,8 @@ public static partial class ServicesExtensions
         services.AddOptions<InboxConsumerOptions>()
             .Validate(
                 options => InboxConsumerOptions.Validate(options) is null,
-                $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.ProgressIntervalSeconds)} must be >= 0 (0 disables progress pings).")
+                $"{InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.ProgressIntervalSeconds)} must be >= 0 (0 disables progress pings) "
+                    + $"and {InboxConsumerOptions.SectionName}:{nameof(InboxConsumerOptions.ReceiptRetentionDays)} must be >= 1.")
             .ValidateOnStart();
 
         // The run-start seam. Registered through the interface so the consumer is

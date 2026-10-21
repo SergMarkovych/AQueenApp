@@ -107,7 +107,11 @@ namespace AQueen.App.Data.Runs
     public interface IRunIndex
     {
         // Creates a new run record (status Pending) with a freshly generated id.
-        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null);
+        // ADR-0021 D2: with an inboxMessageId, the message's Goal receipt is written in the
+        // same transaction as the run, so a replayed /goal cannot start a second run; a
+        // message that already has a receipt throws DuplicateInboundMessageException and
+        // creates no run.
+        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null);
 
         // Returns the record, or null if no run has that id.
         RunRecord Get(string runId);

@@ -219,6 +219,7 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddSingleton<IRunTopicMap>(TopicMap);
                 services.AddSingleton<IRunChannelMap>(ChannelMap);
                 services.AddSingleton<IRunCancellationRegistry>(Registry);
+                services.AddSingleton<AQueen.App.Data.Runs.IInboxReceiptStore>(new AQueen.App.Data.Runs.InMemoryInboxReceiptStore(TimeProvider.System));
                 var provider = services.BuildServiceProvider();
 
                 return new CommsInboxConsumer(

@@ -99,7 +99,7 @@ namespace AQueen.Tests.Integration
                 NullLogger<RunFacadeInboxRunStarter>.Instance);
 
             // Act
-            var started = await starter.StartAsync("telegram goal", _workingDir, "-1001234567890", CancellationToken.None);
+            var started = await starter.StartAsync("telegram goal", _workingDir, "-1001234567890", inboxMessageId: null, CancellationToken.None);
 
             // Assert
             Assert.IsTrue(started.IsSuccess, started.Error?.Message);

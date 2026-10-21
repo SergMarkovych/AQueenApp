@@ -27,6 +27,10 @@ public static partial class ServicesExtensions
         // ADR-0021: the durable run -> (channel, topic) binding behind the channel map,
         // topic map and owner-bound set below. Same shape and lifetime as the run index.
         services.AddSingleton<IRunBindingStore, EfRunBindingStore>();
+
+        // ADR-0021 D2: receipts for processed inbound Comms messages, so a replay after a
+        // restart is skipped. Same shape and lifetime as the run index.
+        services.AddSingleton<IInboxReceiptStore, EfInboxReceiptStore>();
         services.AddSingleton<RunQueue>();
 
         // AB#555: the run-mode execution seam. Singleton — it is stateless and
