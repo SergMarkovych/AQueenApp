@@ -11,7 +11,8 @@ public sealed record CriticReview(
     CriticVerdict Verdict,
     string Notes,
     double Score,
-    AcceptanceDecision Decision);
+    AcceptanceDecision Decision,
+    IReadOnlyList<FloorCauseClass>? FloorCauseClasses = null);
 
 // Acceptance-side inputs the Critic needs to assemble the AcceptanceDecision:
 // the assembled Evidence Bundle (its ContractRef and content-hash feed the

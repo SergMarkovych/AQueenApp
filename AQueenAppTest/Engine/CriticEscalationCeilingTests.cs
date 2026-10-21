@@ -93,6 +93,20 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void Ceiling_StoppedRunWithDiskUnreadable_LLMFail_EscalatesToFail()
+        {
+            // Arrange
+            var mechanical = Stopped();
+            var effective = Critic.ApplyEvidenceFloor(mechanical, new Critic.EvidenceGaps(0, 0, DiskUnreadable: 1));
+
+            // Act
+            var verdict = ClampThenCeiling(CriticVerdict.Fail, effective, mechanical);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Fail, verdict);
+        }
+
+        [TestMethod]
         public void Ceiling_StoppedRunWithOutageAndGovernance_LLMFail_IsConcerns()
         {
             // Arrange
@@ -213,6 +227,91 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        [DataRow(nameof(IOException))]
+        [DataRow(nameof(UnauthorizedAccessException))]
+        [DataRow(nameof(EndOfStreamException))]
+        [DataRow(nameof(PathTooLongException))]
+        [DataRow(nameof(DriveNotFoundException))]
+        public async Task ReviewDiscreteAsync_StoppedRun_MemoryIoOrAccessFailure_LLMSaysFail_CappedAtConcerns(string reason)
+        {
+            // Act
+            var verdict = await ReviewDiscreteAsync(null, reason).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Concerns, verdict);
+        }
+
+        [TestMethod]
+        [DataRow(nameof(NullReferenceException))]
+        [DataRow(nameof(FileNotFoundException))]
+        [DataRow(nameof(DirectoryNotFoundException))]
+        [DataRow("SomeUnknownException")]
+        public async Task ReviewDiscreteAsync_StoppedRun_MemoryFailureNotIoOrAccess_IsGovernance_EscalatesToFail(string reason)
+        {
+            // Act
+            var floor = Critic.ApplyMemoryFloor(Stopped(), null, reason);
+            var verdict = await ReviewDiscreteAsync(null, reason).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(FloorCauseClass.Governance, floor.Causes.Single(c => c.Kind != Critic.FloorCauseKind.RunStopped).Class);
+            Assert.AreEqual(CriticVerdict.Fail, verdict);
+        }
+
+        [TestMethod]
+        public void ApplyMemoryFloor_EveryCoreLibIoExceptionExceptNotFound_IsInfrastructure()
+        {
+            // Arrange
+            var ioTypes = typeof(IOException).Assembly.GetExportedTypes()
+                .Where(t => typeof(IOException).IsAssignableFrom(t)
+                    && t != typeof(FileNotFoundException) && t != typeof(DirectoryNotFoundException))
+                .ToList();
+
+            // Act
+            var classes = ioTypes.ToDictionary(t => t.Name, t => Critic.ApplyMemoryFloor(Passing(), null, t.Name).Causes.Single().Class);
+
+            // Assert
+            Assert.IsTrue(ioTypes.Count >= 4, "the CoreLib IOException family was not found");
+            foreach (var (name, causeClass) in classes)
+            {
+                Assert.AreEqual(FloorCauseClass.Infrastructure, causeClass, name);
+            }
+        }
+
+        [TestMethod]
+        public async Task RealStore_NullSubjectLine_RecallFailureIsGovernance_EscalationAllowed()
+        {
+            // Arrange: the line deserializes cleanly, then recall dereferences the null subject.
+            var root = Path.Combine(Path.GetTempPath(), $"aqueen-ceiling-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(root);
+            try
+            {
+                var planted = new MemoryEvent(
+                    Ulid.New(), Ulid.New(), MemoryEventKind.Decision, "an earlier goal", "post-verify governed outcome",
+                    JsonDocument.Parse("{\"result\":\"Success\"}").RootElement, DateTimeOffset.UnixEpoch);
+                var line = JsonSerializer.Serialize(planted, AQueenJson.Options)
+                    .Replace("\"subject\":\"an earlier goal\"", "\"subject\":null", StringComparison.Ordinal);
+                StringAssert.Contains(line, "\"subject\":null");
+                await File.WriteAllTextAsync(Path.Combine(root, "store.jsonl"), line + "\n").ConfigureAwait(false);
+                var recall = new MemoryRecall(new MemoryStore(root), Options.Create(new RecallOptions { Enabled = true }));
+                var failure = await Assert.ThrowsExactlyAsync<NullReferenceException>(() => recall.RecallAsync("goal", CancellationToken.None))
+                    .ConfigureAwait(false);
+                var reason = failure.GetType().Name;
+
+                // Act
+                var floor = Critic.ApplyMemoryFloor(Stopped(), null, reason);
+                var verdict = await ReviewDiscreteAsync(null, reason).ConfigureAwait(false);
+
+                // Assert
+                Assert.AreEqual(FloorCauseClass.Governance, floor.Causes.Single(c => c.Kind != Critic.FloorCauseKind.RunStopped).Class);
+                Assert.AreEqual(CriticVerdict.Fail, verdict);
+            }
+            finally
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+
+        [TestMethod]
         public async Task RealStore_CorruptMidFileLine_RecallFailureIsGovernance_EscalationAllowed()
         {
             // Arrange
@@ -236,13 +335,80 @@ namespace AQueen.Tests.Engine
                 var verdict = await ReviewDiscreteAsync(null, reason).ConfigureAwait(false);
 
                 // Assert
-                Assert.AreEqual(Critic.FloorCauseClass.Governance, floor.Causes.Single(c => c.Kind != Critic.FloorCauseKind.RunStopped).Class);
+                Assert.AreEqual(FloorCauseClass.Governance, floor.Causes.Single(c => c.Kind != Critic.FloorCauseKind.RunStopped).Class);
                 Assert.AreEqual(CriticVerdict.Fail, verdict);
             }
             finally
             {
                 Directory.Delete(root, recursive: true);
             }
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_StoppedRun_MemoryOutage_LLMSaysFail_NotesNameOutageThatCapped()
+        {
+            // Act
+            var (_, notes) = await ReviewDiscreteWithNotesAsync(null, nameof(IOException), "fail").ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(
+                "Escalation capped at concerns - memory recall armed but unavailable (IOException). "
+                + "Judge verdict fail not applied: agent thrashed",
+                notes);
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_OutageAndGovernance_LLMSaysFail_CapNotesNameOnlyTheOutage()
+        {
+            // Act
+            var (_, notes) = await ReviewDiscreteWithNotesAsync(
+                [Claim(ProvenanceStatus.ContentMismatch), Claim(ProvenanceStatus.SourceUnreadable)], null, "fail").ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(
+                "Escalation capped at concerns - 1 recalled memory claim(s) whose source run could not be read. "
+                + "Judge verdict fail not applied: agent thrashed",
+                notes);
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_GovernanceEscalation_NotCapped_NotesAreRaw()
+        {
+            // Act
+            var (verdict, notes) = await ReviewDiscreteWithNotesAsync([Claim(ProvenanceStatus.SourceMissing)], null, "fail")
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Fail, verdict);
+            Assert.AreEqual("agent thrashed", notes);
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_MemoryOutage_LLMSaysConcerns_NothingCapped_NotesAreRaw()
+        {
+            // Act
+            var (verdict, notes) = await ReviewDiscreteWithNotesAsync(null, nameof(IOException), "concerns").ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Concerns, verdict);
+            Assert.AreEqual("agent thrashed", notes);
+        }
+
+        private static async Task<(CriticVerdict Verdict, string Notes)> ReviewDiscreteWithNotesAsync(
+            IReadOnlyList<ProvenanceCheckResult> provenance, string memoryUnavailableReason, string llmVerdict)
+        {
+            var gateway = new FakeModelGateway(_ => CriticTestBuilders.SubmitVerdictResponse(llmVerdict, "agent thrashed"));
+            return await new Critic(gateway)
+                .ReviewDiscreteAsync(
+                    CriticTestBuilders.MinimalContract(),
+                    CriticTestBuilders.MinimalLedger(),
+                    OutcomeResult.Stopped,
+                    CriticTestBuilders.AllPassCriteria(),
+                    CriticTestBuilders.NoDiff(),
+                    provenance,
+                    memoryUnavailableReason,
+                    CancellationToken.None)
+                .ConfigureAwait(false);
         }
 
         private static CriticVerdict ClampThenCeiling(CriticVerdict llm, Critic.TypedFloor effective, Critic.TypedFloor mechanical)
@@ -266,6 +432,9 @@ namespace AQueen.Tests.Engine
                 .ConfigureAwait(false);
             return verdict;
         }
+
+        private static Critic.TypedFloor Passing()
+            => Critic.ComputeTypedFloor(OutcomeResult.Success, CriticTestBuilders.AllPassCriteria());
 
         private static Critic.TypedFloor Stopped()
             => Critic.ComputeTypedFloor(OutcomeResult.Stopped, CriticTestBuilders.AllPassCriteria());

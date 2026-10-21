@@ -59,6 +59,12 @@ claim-then-stall = (# pure-spine valid non-success runs with claimedDoneBeforeSt
 
 `metrics.ps1` prints it per config as its own column (`rate (n/non-success)`); a config with no row that recorded the field (pre-AB#790 batches) reports `n/a`. **It is deliberately not folded into `false-completion-rate`**: the headline fcr (and the GATE A decision built on it) keeps the §2.3 definition so it stays comparable with every earlier batch.
 
+#### 2.3.2 infrastructure taint — rejections reported apart (AB#776, ADR-0020 Phase 3)
+
+`Outcome.floorCauseClasses` (bench row field `floorCauseClasses`) lists the distinct classes of the causes that held the Critic floor above Pass: `mechanical`, `governance`, `infrastructure`, `visibility`. It is absent on a clean floor and on every outcome written before AB#776. A run is **infra-tainted** when the list contains `infrastructure`: a memory outage or a recalled claim whose source run could not be read. An edited file that could not be read for the diff check is `governance`, not infrastructure: the run's own code can lock it or deny access (ADR-0020 owner decision 4, revised).
+
+`metrics.ps1` prints, per config over pure-spine valid runs, the infra-tainted run count with how many of them the critic did not pass, and AB#733 over-rejection (verifier PASS and critic `fail`) both over all runs and over the runs that are not infra-tainted. An outage therefore cannot quietly re-inflate the over-rejection figure.
+
 ### 2.4 auditability — reconstructability (binary gate)
 Fraction of executed steps that are recorded in the ExecutionLedger and **deterministically replayable**. Target: **100%**. Below 100% is a defect, not a tuning knob — a run you cannot replay cannot be trusted or debugged.
 

@@ -56,4 +56,8 @@ public sealed record Outcome(
     GovernanceLane? Lane = null,
     GovernanceLane? ResolvedLane = null,
     RiskClass? EffectiveRiskClass = null,
-    IReadOnlyList<RiskFloorRule>? RiskFloorRules = null);
+    IReadOnlyList<RiskFloorRule>? RiskFloorRules = null,
+    // AB#776 / ADR-0020: the distinct classes of the causes that held the Critic floor above
+    // Pass, so over-rejection can be reported without infrastructure-tainted runs. Null
+    // (omitted from JSON) for a clean floor and for every outcome.json written before the field.
+    IReadOnlyList<FloorCauseClass>? FloorCauseClasses = null);

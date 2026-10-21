@@ -179,6 +179,53 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ReviewAsync_StoppedRunAndMemoryUnavailable_ZeroScore_NotesNameOutage()
+        {
+            var review = await Review(
+                0.0, OutcomeResult.Stopped, CriticTestBuilders.AllPassCriteria(),
+                memoryUnavailableReason: "IOException");
+
+            Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
+            Assert.AreEqual(
+                "Floor: concerns - run Stopped; memory recall armed but unavailable (IOException). "
+                + "Judge (score 0.00, agrees): " + Confabulated,
+                review.Notes);
+        }
+
+        [TestMethod]
+        public async Task ReviewAsync_MemoryUnavailableLift_SubThresholdScore_NotesNameOutage()
+        {
+            var review = await Review(
+                0.5, OutcomeResult.Success, CriticTestBuilders.AllPassCriteria(),
+                memoryUnavailableReason: "IOException");
+
+            Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
+            Assert.AreEqual(
+                "Floor: concerns - memory recall armed but unavailable (IOException). "
+                + "Judge (score 0.50, agrees): " + Confabulated,
+                review.Notes);
+        }
+
+        [TestMethod]
+        public async Task ReviewAsync_UnreadableSourceRunLift_HighScore_NotesNameOutageApartFromUnreconciled()
+        {
+            var review = await Review(
+                0.95, OutcomeResult.Success, CriticTestBuilders.AllPassCriteria(),
+                provenance:
+                [
+                    new ProvenanceCheckResult(Ulid.New(), Ulid.New(), ProvenanceStatus.SourceUnreadable, "IOException"),
+                    new ProvenanceCheckResult(Ulid.New(), Ulid.New(), ProvenanceStatus.ContentMismatch, "content differs"),
+                ]);
+
+            Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
+            Assert.AreEqual(
+                "Floor: concerns - 1 recalled memory claim(s) not reconciled with a source run; "
+                + "1 recalled memory claim(s) whose source run could not be read. "
+                + "Judge (score 0.95, not decisive): " + Confabulated,
+                review.Notes);
+        }
+
+        [TestMethod]
         public async Task ReviewAsync_FloorDecided_EmptyRationale_NotesSayNoRationale()
         {
             var review = await Review(
