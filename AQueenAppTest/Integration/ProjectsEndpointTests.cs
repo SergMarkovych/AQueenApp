@@ -224,6 +224,28 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task Helper_UpdateProject_RoundTripsTheDefaultRiskHint()
+        {
+            // Arrange
+            var projects = new ProjectHelper(_client);
+            var name = UniqueName();
+            var dir = NewProjectDir();
+            var created = await projects.CreateProjectAsync(new ProjectRequestDto { Name = name, WorkingDir = dir, DefaultRiskHint = RiskClass.Low });
+
+            // Act
+            var raised = await projects.UpdateProjectAsync(created.ProjectId, new ProjectRequestDto { Name = name, WorkingDir = dir, DefaultRiskHint = RiskClass.High });
+            var afterRaise = await projects.GetProjectAsync(created.ProjectId);
+            await projects.UpdateProjectAsync(created.ProjectId, new ProjectRequestDto { Name = name, WorkingDir = dir });
+            var afterClear = await projects.GetProjectAsync(created.ProjectId);
+
+            // Assert
+            Assert.AreEqual(RiskClass.Low, created.DefaultRiskHint);
+            Assert.AreEqual(RiskClass.High, raised.DefaultRiskHint);
+            Assert.AreEqual(RiskClass.High, afterRaise.DefaultRiskHint);
+            Assert.IsNull(afterClear.DefaultRiskHint);
+        }
+
+        [TestMethod]
         [DataRow("\"extreme\"")]
         [DataRow("\"blocked\"")]
         [DataRow("42")]

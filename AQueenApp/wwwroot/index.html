@@ -332,6 +332,16 @@
           <p id="project-mode-hint" class="hint"></p>
         </div>
         <div class="field">
+          <label for="project-risk">Risk hint <span class="faint">(optional)</span></label>
+          <select id="project-risk" class="input" name="defaultRiskHint" aria-describedby="project-risk-hint">
+            <option value="" selected>None</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+          </select>
+          <p id="project-risk-hint" class="hint">How risky this project's tasks are. Recorded with each task; it never lowers the checks a task needs.</p>
+        </div>
+        <div class="field">
           <label for="project-channel">Telegram chat <span class="faint">(optional)</span></label>
           <input id="project-channel" class="input" name="channelId" autocomplete="off" spellcheck="false"
                  aria-describedby="project-channel-error project-channel-hint">
