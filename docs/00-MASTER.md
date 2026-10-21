@@ -125,6 +125,7 @@ canon, not in code.
 | [0016](adr/0016-one-system-three-modules.md) | Accepted | AQueen is ONE system of THREE modules (M1 engine / M2 knowledge / M3 talent app); commercial frame answered per-module; gate ladder 0/A/B/C/T replaces the promotion treadmill. |
 | [0017](adr/0017-termination-precedence-deviates-from-spec-08.md) | Accepted | Termination precedence deviates from spec 08 §3: budgets and failure conditions still precede done, but a verified pass outranks the stall tripwires and terminal re-verify (AB#725) can promote a walled run to Success, except on resource caps (AB#794, which also adds `Outcome.PromotedFrom`); revisit when AB#767's no-progress stop is enabled. |
 | [0018](spec-v8/02_gate_documents/ADR-0018_GATE-A_closure.md) | Accepted | GATE-A / ADR-0012 gate closure recorded as spent; honesty-primary baseline (false-completion 0% vs 10.2%, pass^k −4.6pp). This was bundle ADR-015, renumbered at adoption (AB#765). It lives in the imported spec bundle, not `adr/`. Its ledger event (`gate-72e080c878ab`) keeps the original `ADR-015` id. |
+| [0021](adr/0021-durable-telegram-binding-and-resumable-pause.md) | Accepted | Persist the Telegram run binding (channel, topic, owner-bound, notified) and inbound receipts in the EF index; dedupe inbox replay by Comms message id; AwaitingInputTimedOut becomes a non-terminal `Paused` state, resumed by writing the answer into the journal (TTL, channel-scoped, no single-awaiter fallback). AB#807. |
 
 ## 6. Build phases
 
