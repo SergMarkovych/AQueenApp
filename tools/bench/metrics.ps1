@@ -88,6 +88,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'tier-metrics.ps1')
 # AB#776: infrastructure-taint split of rejections and over-rejection.
 . (Join-Path $PSScriptRoot 'infra-taint.ps1')
+# AB#766: compiler shadow parity / clarify / refuse rates (ADR-0022 Phase 3).
+. (Join-Path $PSScriptRoot 'compile-shadow.ps1')
 
 # pwsh -File passes array args as comma-joined tokens; accept both `a, b` and `a,b`.
 function Expand-CsvArg {
@@ -581,6 +583,28 @@ if ($taxBase) {
 }
 else {
     $md += '_Capability tax not computed: pass -TaxBaselineConfig <A-prime config> (no single all-APrime config was found to default to)._'
+    $md += ''
+}
+
+# AB#766 (ADR-0022 Phase 3): what the compiler would have done beside Plan. Emitted only when
+# some row recorded a shadow compile, so a batch run with ContractCompiler:Mode=Off reports
+# exactly as before.
+if (@($rows | Where-Object { $_.PSObject.Properties['compileShadowStatus'] -and $_.compileShadowStatus }).Count) {
+    $md += '## Compiler shadow (ADR-0022 Phase 3, AB#766)'
+    $md += ''
+    $md += 'Shadow = the compiler ran beside Planner.Plan and was never acted on. Rates are over the rows whose compile produced an outcome (compiled | clarify | refused); no-outcome = failed, timed out or over the shadow budget. parity = compiled to a contract semantically identical to Plan''s (criteria by check identity, tool surface, stop conditions). The baseline-green trigger cannot fire in shadow (no run-start baseline yet), so the clarify rate is a lower bound for that trigger. Shadow spend is excluded from costUsd and reported here.'
+    $md += ''
+    $md += '| Config | shadow runs | outcomes | parity (n) | clarify (n) | refuse (n) | refusal codes | no-outcome | median shadow cost/run (n) |'
+    $md += '|---|---:|---:|---:|---:|---:|---|---:|---:|'
+    foreach ($cfg in $configs) {
+        $sh = Get-CompileShadowSummary -Rows @($rows | Where-Object { $_.config -eq $cfg })
+        if ($sh.ShadowRuns -eq 0) { continue }
+        $pct = { param($v) if ($null -ne $v) { "$v%" } else { 'n/a' } }
+        $md += ("| {0} | {1} | {2} | {3} ({4}) | {5} ({6}) | {7} ({8}) | {9} | {10} | {11} ({12}) |" -f $cfg, $sh.ShadowRuns, $sh.Outcomes,
+            (& $pct $sh.ParityRate), $sh.Parity, (& $pct $sh.ClarifyRate), $sh.Clarify, (& $pct $sh.RefuseRate), $sh.Refused,
+            $(if ($sh.RefusalCodes.Count) { $sh.RefusalCodes -join ', ' } else { '-' }), $sh.NoOutcome,
+            (Format-Usd (Get-Median $sh.ShadowCostsUsd)), $sh.ShadowCostsUsd.Count)
+    }
     $md += ''
 }
 

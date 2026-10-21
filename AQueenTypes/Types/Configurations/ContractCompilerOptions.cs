@@ -146,5 +146,39 @@ namespace AQueen.Types.Configurations
         public IReadOnlyDictionary<ActionKind, ActionCapability> RequireActionCapabilities()
             => ActionCapabilities
                 ?? throw new InvalidOperationException($"{SectionName}:{nameof(ActionCapabilities)} must not be null.");
+
+        // ADR-0022 §9. Governed runs only; APrime is never compiled.
+        public ContractCompilerMode Mode { get; set; } = ContractCompilerMode.Off;
+
+        // The shadow compile's own envelope. It is not drawn from the run's contract budget:
+        // the Ant meters only its own calls.
+        public int ShadowTimeoutSeconds { get; set; } = 120;
+
+        public decimal ShadowCostBudgetUsd { get; set; } = 0.25m;
+
+        public TimeSpan ShadowTimeout => TimeSpan.FromSeconds(ShadowTimeoutSeconds);
+
+        // Null when usable; otherwise why the host must not start with these values.
+        public static string Validate(ContractCompilerOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+            if (!Enum.IsDefined(options.Mode))
+            {
+                return $"{SectionName}:{nameof(Mode)} must be Off or Shadow; got {(int)options.Mode}.";
+            }
+            if (options.Mode == ContractCompilerMode.Live)
+            {
+                return $"{SectionName}:{nameof(Mode)}=Live is not available yet: the authoritative compiler is ADR-0022 Phase 4 (AB#766). Use Off or Shadow.";
+            }
+            if (options.ShadowTimeoutSeconds <= 0)
+            {
+                return $"{SectionName}:{nameof(ShadowTimeoutSeconds)} must be positive; got {options.ShadowTimeoutSeconds}.";
+            }
+            if (options.ShadowCostBudgetUsd <= 0m)
+            {
+                return $"{SectionName}:{nameof(ShadowCostBudgetUsd)} must be positive; got {options.ShadowCostBudgetUsd}.";
+            }
+            return null;
+        }
     }
 }

@@ -176,6 +176,7 @@ namespace AQueen.Tests.Engine
                 new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance),
                 FixedRiskHint.None,
                 Options.Create(new ContractCompilerOptions()),
+                NoCompilerShadow.Instance,
                 NullLogger<Queen>.Instance);
             var runId = Ulid.New();
 

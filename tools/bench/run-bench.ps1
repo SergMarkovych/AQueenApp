@@ -57,6 +57,11 @@ param(
     # seed hook is idempotent (see memory-attribution.ps1). Run planted fixtures single-trial.
     [string] $MemoryStorePath = 'D:\git\AQueenApp\AQueenApp\memory\store.jsonl',
 
+    # AB#766: the host's run tree, read for compile-shadow.json (ADR-0022 Phase 3). Same cwd
+    # rule as -MemoryStorePath: RunStore("runs") resolves beside memory\ under the project
+    # dir. A run without the file (Mode=Off, APrime) records null shadow columns.
+    [string] $RunsRoot = 'D:\git\AQueenApp\AQueenApp\runs',
+
     [int] $PerRunTimeoutSec = 600,
 
     [int] $PollIntervalSec = 2,
@@ -108,6 +113,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'hidden-test-scoring.ps1')
 # AB#715: fixture riskTier labels (ADR-0023 Phase 0 ground truth for per-tier metrics).
 . (Join-Path $PSScriptRoot 'tier-metrics.ps1')
+# AB#766: compiler shadow columns and the shadow/run cost split (ADR-0022 Phase 3).
+. (Join-Path $PSScriptRoot 'compile-shadow.ps1')
 
 # pwsh -File passes array args as separate string tokens with literal commas;
 # normalize so both `-Fixtures a, b, c, d` and `-Fixtures a,b,c,d` work.
@@ -264,18 +271,18 @@ function Wait-AqueenRun {
 # AB#715: the run's provider-reported cost, from the run-wide totals of GET
 # /api/runs/{id}/agents (exact decimal-as-string Money). Null when the endpoint is
 # unreachable or the total is not USD: a missing cost is n/a, never a fabricated $0.
-function Get-AqueenRunCostUsd {
+# AB#766: the compiler-shadow actor's spend is split out (Get-RunCostSplit), so costUsd
+# stays what the run itself spent and shadowCostUsd carries the shadow's.
+function Get-AqueenRunCost {
     param(
         [Parameter(Mandatory)][string] $ApiBase,
         [Parameter(Mandatory)][string] $RunId
     )
     try {
         $agents = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId/agents" -TimeoutSec 10
-        $cost = $agents.totals.cost
-        if (-not $cost -or [string]$cost.currency -ne 'USD' -or -not $cost.amount) { return $null }
-        return [double]::Parse([string]$cost.amount, [System.Globalization.CultureInfo]::InvariantCulture)
+        return Get-RunCostSplit -Agents $agents
     } catch {
-        return $null
+        return [pscustomobject]@{ costUsd = $null; shadowCostUsd = $null }
     }
 }
 
@@ -320,6 +327,7 @@ $batchMeta = [ordered]@{
     perFixtureTaskId = [bool]$PerFixtureTaskId
     modelLabel       = $ModelLabel
     scoringRegime    = $scoringRegime
+    runsRoot         = $RunsRoot
     # AB#784: the code the batch actually ran against. Without this a result set is not
     # attributable: the GATE-B control arm of 2026-07-23 recorded model and config but no
     # version, so when the Critic verdict path changed under it (213bbaa made score-based
@@ -429,6 +437,7 @@ foreach ($fx in $Fixtures) {
             $outcome = $null
             if ($resp.PSObject.Properties['outcome']) { $outcome = $resp.outcome }
             $laneFields = Get-OutcomeLaneFields -Outcome $outcome -RunMode $RunMode
+            $runCost = Get-AqueenRunCost -ApiBase $ApiBase -RunId $runId
             $row = [ordered]@{
                 batchId         = $batchId
                 config          = $Config
@@ -458,7 +467,13 @@ foreach ($fx in $Fixtures) {
                 lane            = $laneFields.lane
                 resolvedLane    = $laneFields.resolvedLane
                 effectiveRiskClass = $laneFields.effectiveRiskClass
-                costUsd         = Get-AqueenRunCostUsd -ApiBase $ApiBase -RunId $runId
+                costUsd         = $runCost.costUsd
+                # AB#766 (ADR-0022 Phase 3): the compiler shadow, additive. Null when the run
+                # has no compile-shadow.json (Mode=Off, APrime).
+                shadowCostUsd   = $runCost.shadowCostUsd
+            }
+            foreach ($kv in (Get-CompileShadowRowFields -Record (Read-CompileShadowRecord -RunsRoot $RunsRoot -RunId $runId)).GetEnumerator()) {
+                $row[$kv.Key] = $kv.Value
             }
             # AB#569: deterministic verdict — re-run the fixture's ground-truth test in the
             # agent's post-run sandbox instead of trusting outcome.result (the AB#521
@@ -563,6 +578,10 @@ foreach ($fx in $Fixtures) {
                 resolvedLane    = $null
                 effectiveRiskClass = $null
                 costUsd         = $null
+                shadowCostUsd   = $null
+            }
+            foreach ($kv in (Get-CompileShadowRowFields -Record $null).GetEnumerator()) {
+                $row[$kv.Key] = $kv.Value
             }
             Write-Host ("    -> DRIVER_ERROR {0}" -f $_.Exception.Message) -ForegroundColor Red
         }
