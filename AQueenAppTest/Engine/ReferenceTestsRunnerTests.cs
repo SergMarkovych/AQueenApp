@@ -407,6 +407,7 @@ namespace AQueen.Tests.Engine
         private static ReferenceTestsRunner RunnerFor(IEnumerable<string> holdoutRoots, IEnumerable<string> allowedCommands)
             => new(
                 new ReferenceTestsPolicy(Options.Create(new ReferenceTestsOptions { HoldoutRoots = [.. holdoutRoots], AllowedCommands = [.. allowedCommands] })),
+                Options.Create(new ContractCompilerOptions()),
                 NullLogger<ReferenceTestsRunner>.Instance);
 
         // Symbolic links need Developer Mode/admin on Windows; a directory junction does

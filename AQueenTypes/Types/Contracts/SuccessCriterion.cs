@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace AQueen.Types.Contracts;
 
 // Holdout (AB#749): when true, the criterion is withheld from the PRODUCER
@@ -10,4 +12,5 @@ public sealed record SuccessCriterion(
     string Id,
     string Description,
     CheckSpec Check,
-    bool Holdout = false);
+    bool Holdout = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ProseOnly = false);

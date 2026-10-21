@@ -40,4 +40,12 @@ public sealed record Outcome(
     // before the stop claimed completion (no tool call). Reported as its own metric and
     // never folded into false-completion. Null (omitted from JSON) for a successful run
     // and for every outcome.json written before the field existed.
-    bool? ClaimedDoneBeforeStop = null);
+    bool? ClaimedDoneBeforeStop = null,
+    // The exception type that made an ARMED memory recall unavailable, i.e. the value that
+    // lifted the Critic floor. Null (omitted from JSON) when recall was disarmed or worked,
+    // and for every outcome.json written before the field existed.
+    string? MemoryUnavailableReason = null,
+    // The exception type of a failed post-verdict memory write. Recorded after the Critic
+    // verdict and never changes it. Null (omitted from JSON) when the write succeeded or was
+    // never attempted, and for every outcome.json written before the field existed.
+    string? MemoryWriteFailure = null);

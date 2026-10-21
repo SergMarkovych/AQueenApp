@@ -152,7 +152,7 @@ namespace AQueen.Tests.Engine
             var planner = PlannerWithTempHoldoutRoot();
 
             var contract = planner.Plan("g", _tempDir, Ulid.New());
-            var violations = ContractValidator.Validate(contract);
+            var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
             Assert.AreEqual(0, violations.Count,
                 $"Planner must emit a contract that passes the sandbox-leak validator. Violations: {string.Join("; ", violations)}");

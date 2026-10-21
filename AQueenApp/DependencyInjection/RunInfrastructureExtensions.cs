@@ -19,6 +19,10 @@ public static partial class ServicesExtensions
         // AB#821: the project store, same shape and lifetime as the run index (a
         // context per operation via IDbContextFactory). InMemoryProjectStore for tests.
         services.AddSingleton<IProjectStore, EfProjectStore>();
+
+        // ADR-0021: the durable run -> (channel, topic) binding behind the channel map,
+        // topic map and owner-bound set below. Same shape and lifetime as the run index.
+        services.AddSingleton<IRunBindingStore, EfRunBindingStore>();
         services.AddSingleton<RunQueue>();
 
         // AB#555: the run-mode execution seam. Singleton — it is stateless and

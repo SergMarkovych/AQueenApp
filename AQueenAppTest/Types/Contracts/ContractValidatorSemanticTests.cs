@@ -23,7 +23,7 @@ public class ContractValidatorSemanticTests
                 new DomainCheck("some-domain", "rule-1", EmptyParams())),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(1, violations.Count, string.Join("; ", violations));
         StringAssert.Contains(violations[0], "machine-checkable");
@@ -41,7 +41,7 @@ public class ContractValidatorSemanticTests
                 new ExitCodeCheck("dotnet test", 0)),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }
@@ -57,7 +57,7 @@ public class ContractValidatorSemanticTests
                 new FileUnchangedCheck("tests/**")),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }
@@ -75,7 +75,7 @@ public class ContractValidatorSemanticTests
                 new ReferenceTestsCheck(@"C:\sandbox\reference\tests", "dotnet test", 0)),
         ]);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }
@@ -87,7 +87,7 @@ public class ContractValidatorSemanticTests
         // criteria does not trigger the rule.
         var contract = MinimalContract(@"C:\sandbox\working", successCriteria: []);
 
-        var violations = ContractValidator.Validate(contract);
+        var violations = ContractValidator.Validate(contract, ActionCapabilityTable.Default);
 
         Assert.AreEqual(0, violations.Count, string.Join("; ", violations));
     }

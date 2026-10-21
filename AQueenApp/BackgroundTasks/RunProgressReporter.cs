@@ -119,7 +119,7 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
-            var ledger = await runFacade.GetLedgerAsync(runId).ConfigureAwait(false);
+            var ledger = await runFacade.GetLedgerAsync(runId, ct).ConfigureAwait(false);
             if (!ledger.IsSuccess || ledger.Value.Count == 0)
             {
                 return;

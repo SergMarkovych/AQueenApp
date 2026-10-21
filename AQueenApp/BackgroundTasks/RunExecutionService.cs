@@ -187,23 +187,33 @@ namespace AQueen.App.BackgroundTasks
 
         // AB#502: a cancelled run did NOT complete — either the host is shutting down
         // (stoppingToken cancelled) or the owner sent /control stop (only the per-run
-        // token cancelled, host alive). Either way, clean up the run's topic + map and
-        // tell the owner honestly, then signal whether the caller must re-throw:
-        // host-shutdown propagates (preserve shutdown semantics), a /control stop is
-        // swallowed so the executor keeps draining the queue. Returns true to re-throw.
+        // token cancelled, host alive). A stop closes the run's topic + map and tells the
+        // owner; host-shutdown propagates (preserve shutdown semantics), a /control stop
+        // is swallowed so the executor keeps draining the queue. Returns true to re-throw.
+        //
+        // ADR-0021 D1: an interruption is not a completion. A run interrupted by host
+        // shutdown keeps its binding and open topic for RunResumptionService; only a run
+        // that turned out to be final already gets the owner cleanup.
         internal async Task<bool> HandleRunCancellationAsync(string runId, CancellationToken stoppingToken)
         {
-            var hostShutdown = stoppingToken.IsCancellationRequested;
-            var status = hostShutdown ? RunInterruption.InterruptedReason : RunInterruption.StoppedReason;
-            runIndex.MarkStopped(runId, status);
-            await CleanupCancelledRunAsync(runId, status).ConfigureAwait(false);
-
-            if (!hostShutdown)
+            if (stoppingToken.IsCancellationRequested)
             {
-                logger.LogInformation("Run {RunId} stopped by owner control; continuing drain loop.", runId);
+                if (runIndex.MarkStopped(runId, RunInterruption.InterruptedReason))
+                {
+                    logger.LogInformation("Run {RunId} interrupted by host shutdown; its topic stays open for the resume.", runId);
+                }
+                else
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
+
+                return true;
             }
 
-            return hostShutdown;
+            runIndex.MarkStopped(runId, RunInterruption.StoppedReason);
+            await CleanupCancelledRunAsync(runId, RunInterruption.StoppedReason).ConfigureAwait(false);
+            logger.LogInformation("Run {RunId} stopped by owner control; continuing drain loop.", runId);
+            return false;
         }
 
         // AB#827: the executor's own write found the run already final (stopped while

@@ -441,8 +441,12 @@ namespace AQueen.Tests.BackgroundTasks
                 _store,
                 queue,
                 channelMap ?? new RunChannelMap(),
+                new RunTopicMap(),
+                new InMemoryRunBindingStore(TimeProvider.System),
+                CompletionNotifiers.None,
                 PhaseRecorders.ScopesFor(_store),
                 Options.Create(options ?? new InboxConsumerOptions()),
+                TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
         private static Outcome OutcomeFor(string runId, OutcomeResult result) => new(

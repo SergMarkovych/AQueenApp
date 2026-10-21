@@ -18,6 +18,8 @@ namespace AQueen.App.Data
 
         public DbSet<ProjectEntity> Projects { get; set; }
 
+        public DbSet<RunBindingEntity> RunBindings { get; set; }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             // No HasDefaultSchema — the SQLite provider does not support schemas.
@@ -49,6 +51,16 @@ namespace AQueen.App.Data
                 entity.Property(x => x.NormalizedWorkingDir).IsRequired().HasMaxLength(1000);
                 entity.Property(x => x.ChannelId).HasMaxLength(100);
                 entity.Property(x => x.DefaultRunMode).HasConversion<string>().HasMaxLength(20);
+            });
+
+            // ADR-0021 D1: the (channel, thread) index serves inbound topic routing.
+            modelBuilder.Entity<RunBindingEntity>(entity =>
+            {
+                entity.ToTable("RunBinding");
+                entity.HasKey(x => x.RunId);
+                entity.Property(x => x.RunId).HasMaxLength(26);
+                entity.Property(x => x.ChannelId).IsRequired().HasMaxLength(200);
+                entity.HasIndex(x => new { x.ChannelId, x.ThreadId });
             });
         }
     }

@@ -608,6 +608,7 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton(consumerOptions);
             services.AddLogging();
             services.AddSingleton<AQueen.App.Data.Runs.IRunIndex>(runIndex);
+            services.AddSingleton<AQueen.App.Data.Runs.IRunBindingStore>(new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System));
             services.AddScoped<IRunChannelBinder, RunChannelBinder>();
             var provider = services.BuildServiceProvider();
 
@@ -852,7 +853,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Task<string> GetChannelIdAsync(string runId) => Task.FromResult<string>(null);
 
-            public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId)
+            public Task<Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>> GetLedgerAsync(string runId, CancellationToken ct = default)
                 => Task.FromResult(Result<IReadOnlyList<AQueen.Types.Ledger.ExecutionLedgerEntry>>.Ok([]));
 
             public Task<Result<RunAcceptedMessage>> CancelAsync(string runId)

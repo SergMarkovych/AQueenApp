@@ -139,6 +139,7 @@ namespace AQueen.Tests.BackgroundTasks
                     services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
                     TopicMap,
                     ChannelMap,
+                    Bindings,
                     _options,
                     NullLogger<OwnerRunCompletionNotifier>.Instance);
             }
@@ -151,6 +152,8 @@ namespace AQueen.Tests.BackgroundTasks
 
             public InMemoryRunIndex Index { get; } = new(TimeProvider.System);
 
+            public InMemoryRunBindingStore Bindings { get; } = new(TimeProvider.System);
+
             public OwnerRunCompletionNotifier Notifier { get; }
 
             public RunsController BuildController(string runId = RunId, TelegramStubRunFacade facade = null)
@@ -162,6 +165,7 @@ namespace AQueen.Tests.BackgroundTasks
                         ChannelMap,
                         Notifier,
                         Index,
+                        Bindings,
                         _options,
                         NullLogger<RunChannelBinder>.Instance));
         }

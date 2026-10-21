@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using AQueen.App.Data.Runs;
 using AQueen.Types.Configurations;
 using Comms.Helper;
 using Comms.Models;
@@ -19,10 +20,14 @@ namespace AQueen.App.BackgroundTasks
     // ICommsClient is scoped, so it is resolved lazily per-notify through the
     // injected scope factory (the RunInputAwaiter.SendQuestionAsync pattern), never
     // captured as a captive scoped dependency.
+    //
+    // ADR-0021: the owner-bound set is a cache over IRunBindingStore. A delivered
+    // notice is recorded there, so the startup reconcile never sends it again.
     public sealed class OwnerRunCompletionNotifier(
         IServiceScopeFactory scopeFactory,
         IRunTopicMap topicMap,
         IRunChannelMap channelMap,
+        IRunBindingStore bindingStore,
         IOptions<InboxConsumerOptions> options,
         ILogger<OwnerRunCompletionNotifier> logger) : IRunCompletionNotifier
     {
@@ -75,8 +80,15 @@ namespace AQueen.App.BackgroundTasks
                 using var scope = scopeFactory.CreateScope();
                 var comms = scope.ServiceProvider.GetRequiredService<ICommsClient>();
                 await comms.NotifyAsync(
-                    new NotifyMessage { Text = text, ChannelId = channelId, Severity = Severity.Info },
+                    new NotifyMessage
+                    {
+                        Text = text,
+                        ChannelId = channelId,
+                        Severity = Severity.Info,
+                        MessageThreadId = topicMap.GetThreadId(aqueenRunId),
+                    },
                     ct).ConfigureAwait(false);
+                RecordNotified(aqueenRunId);
                 logger.LogInformation("Reported run {RunId} completion to owner on channel '{ChannelId}': {Status}.",
                     aqueenRunId, channelId, status);
 
@@ -92,6 +104,22 @@ namespace AQueen.App.BackgroundTasks
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "Failed to report run {RunId} completion to owner.", aqueenRunId);
+            }
+        }
+
+        // The notice already went out, so the topic close and map cleanup still run. An
+        // unrecorded notice is sent again by the next startup reconcile (at-least-once).
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "Failing to record a delivered notice must not skip the topic close.")]
+        private void RecordNotified(string aqueenRunId)
+        {
+            try
+            {
+                bindingStore.MarkCompletionNotified(aqueenRunId);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Could not record the completion notice of run {RunId} as delivered.", aqueenRunId);
             }
         }
 
@@ -112,6 +140,10 @@ namespace AQueen.App.BackgroundTasks
                         logger.LogWarning(
                             "Could not close Telegram topic {ThreadId} for run {RunId} ({Code} {Message}).",
                             tid, aqueenRunId, result.Error?.Code, result.Error?.Message);
+                    }
+                    else
+                    {
+                        bindingStore.MarkTopicClosed(aqueenRunId);
                     }
                 }
             }

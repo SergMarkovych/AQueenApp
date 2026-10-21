@@ -249,6 +249,21 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        public async Task GetLedgerAsync_CancelledWhileWaitingOnAMissingLedger_Throws()
+        {
+            // Arrange — the run tree exists but ledger.jsonl does not, so the read waits out
+            // the missing-file retry budget unless the caller's token aborts it.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            Directory.CreateDirectory(Path.Combine(_runsRoot, runId));
+            using var cts = new CancellationTokenSource();
+            await cts.CancelAsync().ConfigureAwait(false);
+
+            // Act + Assert
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                async () => await _facade.GetLedgerAsync(runId, cts.Token).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+
+        [TestMethod]
         public async Task GetLedgerAsync_TolerantOfTornFinalLine_CarryingMalformedUlid()
         {
             // Arrange — one valid entry, then a final line that is well-formed JSON with a

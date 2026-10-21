@@ -129,6 +129,22 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ReviewAsync_StoppedRunAndMemoryUnavailable_HighScore_NotesNameRunAndOutage()
+        {
+            // AB#776 / ADR-0020 Phase 1: the Stopped run and the outage give the same floor,
+            // and attribution from the cause set still names the outage.
+            var review = await Review(
+                0.95, OutcomeResult.Stopped, CriticTestBuilders.AllPassCriteria(),
+                memoryUnavailableReason: "IOException");
+
+            Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
+            Assert.AreEqual(
+                "Floor: concerns - run Stopped; memory recall armed but unavailable (IOException). "
+                + "Judge (score 0.95, not decisive): " + Confabulated,
+                review.Notes);
+        }
+
+        [TestMethod]
         public async Task ReviewAsync_UnresolvedProvenanceLift_HighScore_NotesNameLiftReason()
         {
             var review = await Review(
