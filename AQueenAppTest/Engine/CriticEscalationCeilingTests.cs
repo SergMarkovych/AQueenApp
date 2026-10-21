@@ -1,8 +1,14 @@
+using System.Text.Json;
+using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Tests.Mocks;
 using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
+using AQueen.Types.Configurations;
 using AQueen.Types.Memory;
+using AQueen.Types.Serialization;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -160,6 +166,83 @@ namespace AQueen.Tests.Engine
 
             // Assert
             Assert.AreEqual(CriticVerdict.Concerns, verdict);
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_StoppedRun_CorruptMemoryStore_LLMSaysFail_EscalatesToFail()
+        {
+            // Act
+            var verdict = await ReviewDiscreteAsync(null, nameof(JsonException)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Fail, verdict);
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_CorruptMemoryStore_PromptSaysCorruptNotOutage()
+        {
+            // Arrange
+            ModelRequest seen = null;
+            var gateway = new FakeModelGateway(req =>
+            {
+                seen = req;
+                return CriticTestBuilders.SubmitVerdictResponse("fail", "n");
+            });
+
+            // Act
+            await new Critic(gateway)
+                .ReviewDiscreteAsync(
+                    CriticTestBuilders.MinimalContract(), CriticTestBuilders.MinimalLedger(), OutcomeResult.Stopped,
+                    CriticTestBuilders.AllPassCriteria(), CriticTestBuilders.NoDiff(), null, nameof(JsonException), CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            var prompt = ((TextBlock)seen.Messages[0].Content[0]).Text;
+            StringAssert.Contains(prompt, "ARMED but the memory store is CORRUPT (JsonException)");
+            Assert.IsFalse(prompt.Contains("UNAVAILABLE", StringComparison.Ordinal));
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_StoppedRun_MemoryStoreIOException_LLMSaysFail_CappedAtConcerns()
+        {
+            // Act
+            var verdict = await ReviewDiscreteAsync(null, nameof(IOException)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Concerns, verdict);
+        }
+
+        [TestMethod]
+        public async Task RealStore_CorruptMidFileLine_RecallFailureIsGovernance_EscalationAllowed()
+        {
+            // Arrange
+            var root = Path.Combine(Path.GetTempPath(), $"aqueen-ceiling-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(root);
+            try
+            {
+                var valid = new MemoryEvent(
+                    Ulid.New(), Ulid.New(), MemoryEventKind.Decision, "an earlier goal", "post-verify governed outcome",
+                    JsonDocument.Parse("{\"result\":\"Success\"}").RootElement, DateTimeOffset.UnixEpoch);
+                await File.WriteAllTextAsync(
+                    Path.Combine(root, "store.jsonl"),
+                    "{not json\n" + JsonSerializer.Serialize(valid, AQueenJson.Options) + "\n").ConfigureAwait(false);
+                var recall = new MemoryRecall(new MemoryStore(root), Options.Create(new RecallOptions { Enabled = true }));
+                var failure = await Assert.ThrowsExactlyAsync<JsonException>(() => recall.RecallAsync("goal", CancellationToken.None))
+                    .ConfigureAwait(false);
+                var reason = failure.GetType().Name;
+
+                // Act
+                var floor = Critic.ApplyMemoryFloor(Stopped(), null, reason);
+                var verdict = await ReviewDiscreteAsync(null, reason).ConfigureAwait(false);
+
+                // Assert
+                Assert.AreEqual(Critic.FloorCauseClass.Governance, floor.Causes.Single(c => c.Kind != Critic.FloorCauseKind.RunStopped).Class);
+                Assert.AreEqual(CriticVerdict.Fail, verdict);
+            }
+            finally
+            {
+                Directory.Delete(root, recursive: true);
+            }
         }
 
         private static CriticVerdict ClampThenCeiling(CriticVerdict llm, Critic.TypedFloor effective, Critic.TypedFloor mechanical)

@@ -59,6 +59,11 @@ public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IM
             var (status, reason) = Reconcile(claim, outcome, contract);
             return Result(claim, status, reason);
         }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // AB#776: a real run writes its tree at start, so a missing source file was deleted.
+            return Result(claim, ProvenanceStatus.ContentMismatch, ex.GetType().Name);
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return Result(claim, ProvenanceStatus.SourceUnreadable, ex.GetType().Name);
