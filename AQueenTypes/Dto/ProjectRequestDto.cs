@@ -5,7 +5,8 @@ namespace AQueen.Dto
     // AB#821: POST /api/projects and PUT /api/projects/{projectId} body. Validated by
     // the project facade (not data annotations) so every rejection carries its
     // ERRPRJ / ERRRUN code. PUT replaces the whole project: an omitted ChannelId
-    // clears it and an omitted DefaultRunMode resets it to Governed.
+    // clears it, an omitted DefaultRunMode resets it to Governed and an omitted
+    // DefaultRiskHint clears it.
     public class ProjectRequestDto
     {
         // Required; trimmed and NFC-normalized, 1..100 characters, no control or
@@ -24,5 +25,9 @@ namespace AQueen.Dto
 
         // Optional; absent => Governed.
         public RunMode? DefaultRunMode { get; set; }
+
+        // ADR-0023: optional owner risk hint (low | medium | high) for runs started for the
+        // project; absent => no hint. Project-level only: a run request carries no risk field.
+        public RiskClass? DefaultRiskHint { get; set; }
     }
 }

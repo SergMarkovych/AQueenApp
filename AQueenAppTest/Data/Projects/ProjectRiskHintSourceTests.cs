@@ -22,16 +22,14 @@ namespace AQueen.Tests.Data.Projects
             _index = new InMemoryRunIndex(TimeProvider.System);
             _store = new InMemoryProjectStore(TimeProvider.System, _index);
             _source = new ProjectRiskHintSource(_index, _store);
-            var dir = Path.Combine(Path.GetTempPath(), "aqueen-hint-tests", "alpha");
-            _projectId = _store.Create(new ProjectDraft(
-                "Alpha", dir, StubWorkingDirPolicy.Unconfigured.ResolveRealPath(dir), null, RunMode.Governed)).Project.ProjectId;
+            _projectId = _store.Create(Draft(null)).Project.ProjectId;
         }
 
         [TestMethod]
         public void OwnerHintFor_RunForAProjectWithAHint_IsTheHint()
         {
             // Arrange
-            _store.SetDefaultRiskHint(_projectId, RiskClass.Low);
+            _store.Update(_projectId, Draft(RiskClass.Low));
             var runId = _index.Register("goal", "wd", projectId: _projectId).RunId;
 
             // Act
@@ -58,7 +56,7 @@ namespace AQueen.Tests.Data.Projects
         public void OwnerHintFor_RunWithNoProject_OrUnknownRun_IsNull()
         {
             // Arrange
-            _store.SetDefaultRiskHint(_projectId, RiskClass.Low);
+            _store.Update(_projectId, Draft(RiskClass.Low));
             var runId = _index.Register("goal", "wd").RunId;
 
             // Act
@@ -68,6 +66,12 @@ namespace AQueen.Tests.Data.Projects
             // Assert
             Assert.IsNull(noProject);
             Assert.IsNull(unknown);
+        }
+
+        private static ProjectDraft Draft(RiskClass? hint)
+        {
+            var dir = Path.Combine(Path.GetTempPath(), "aqueen-hint-tests", "alpha");
+            return new ProjectDraft("Alpha", dir, StubWorkingDirPolicy.Unconfigured.ResolveRealPath(dir), null, RunMode.Governed, hint);
         }
     }
 }

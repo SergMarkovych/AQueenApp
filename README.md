@@ -34,8 +34,8 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `POST /api/runs/{runId}/answer` | `{ answer }` for a run awaiting input (`pendingQuestion` set) → `200`; `400` blank, `404` unknown, `409` no pending question. |
 | `GET /api/projects` | Projects ordered by name, with `activeTaskCount` / `lastTaskAt`; `?includeArchived=true` adds archived ones. |
 | `GET /api/projects/{projectId}` | One project → `200`; `404` unknown. |
-| `POST /api/projects` | `{ name, workingDir, channelId?, defaultRunMode? }` → `201` + `Location`; `400` invalid name / dir (`ERRPRJ001`, `ERRRUN002`, `ERRRUN004`), `409` name or dir used by a non-archived project. |
-| `PUT /api/projects/{projectId}` | Replace the project → `200`; `400`, `404`, `409` as above. |
+| `POST /api/projects` | `{ name, workingDir, channelId?, defaultRunMode?, defaultRiskHint? }` (`defaultRiskHint`: `low` / `medium` / `high`, ADR-0023 project-level risk hint) → `201` + `Location`; `400` invalid name / dir / hint (`ERRPRJ001`, `ERRRUN002`, `ERRRUN004`), `409` name or dir used by a non-archived project. |
+| `PUT /api/projects/{projectId}` | Replace the project (an omitted `channelId` / `defaultRiskHint` clears it) → `200`; `400`, `404`, `409` as above. |
 | `DELETE /api/projects/{projectId}` | Archive (never deletes; run history keeps its project) → `204`; `404` unknown, `409` while it has pending/running runs. |
 | `GET /api/system/model` | The configured model: `provider`, default `modelId`, `host`, `location` (`local` / `cloud` / `remote`), the `fallback` provider (when a fallback chain is set) and the claude-cli `escalation` delegate → `200`. No secrets. |
 | `GET /health` | Liveness. |

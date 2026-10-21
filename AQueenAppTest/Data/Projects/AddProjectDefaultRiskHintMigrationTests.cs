@@ -67,7 +67,7 @@ namespace AQueen.Tests.Data.Projects
             Assert.AreEqual(RunMode.APrime, project.DefaultRunMode);
             Assert.IsNull(project.DefaultRiskHint, "no backfill: an existing project has no hint");
 
-            Assert.IsTrue(store.SetDefaultRiskHint(LegacyProjectId, RiskClass.Low));
+            Assert.AreEqual(ProjectWriteStatus.Saved, store.Update(LegacyProjectId, LegacyDraft(RiskClass.Low)).Status);
             Assert.AreEqual(RiskClass.Low, store.Get(LegacyProjectId).DefaultRiskHint);
         }
 
@@ -99,7 +99,7 @@ namespace AQueen.Tests.Data.Projects
                 InsertLegacyProject(context);
             }
 
-            new EfProjectStore(new FileContextFactory(_options), TimeProvider.System).SetDefaultRiskHint(LegacyProjectId, RiskClass.High);
+            new EfProjectStore(new FileContextFactory(_options), TimeProvider.System).Update(LegacyProjectId, LegacyDraft(RiskClass.High));
 
             // Act
             using (var context = new AQueenContext(_options))
@@ -123,6 +123,8 @@ namespace AQueen.Tests.Data.Projects
             context.Database.ExecuteSql(
                 $"INSERT INTO Project (Id, Name, WorkingDir, NormalizedWorkingDir, ChannelId, DefaultRunMode, CreatedAt, Archived) VALUES ({LegacyProjectId}, {"Legacy"}, {"C:/wd"}, {"c:/wd"}, NULL, {"APrime"}, {createdAt}, {false})");
         }
+
+        private static ProjectDraft LegacyDraft(RiskClass hint) => new("Legacy", "C:/wd", "c:/wd", null, RunMode.APrime, hint);
 
         private static int ColumnCount(AQueenContext context, string column)
             => context.Database.SqlQuery<int>($"SELECT COUNT(*) AS Value FROM pragma_table_info('Project') WHERE name = {column}").Single();

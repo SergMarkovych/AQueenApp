@@ -247,45 +247,24 @@ namespace AQueen.Tests.Data.Projects
         }
 
         [TestMethod]
-        public void SetDefaultRiskHint_PersistsAndClears_AndUpdateLeavesIt()
+        public void DefaultRiskHint_RoundTrips_AndUpdateReplacesIt()
         {
             // Arrange
             var store = new EfProjectStore(Factory, SteppingClockFrom(Start));
-            var project = store.Create(Draft("Alpha", Dir("alpha"))).Project;
 
             // Act
-            var set = store.SetDefaultRiskHint(project.ProjectId, RiskClass.Low);
-            store.Update(project.ProjectId, Draft("Alpha 2", Dir("alpha")));
-            var afterUpdate = store.Get(project.ProjectId).DefaultRiskHint;
-            store.SetDefaultRiskHint(project.ProjectId, null);
+            var created = store.Create(Draft("Alpha", Dir("alpha"), hint: RiskClass.Low)).Project;
+            var readBack = store.Get(created.ProjectId).DefaultRiskHint;
+            store.Update(created.ProjectId, Draft("Alpha", Dir("alpha")));
 
             // Assert
-            Assert.IsNull(project.DefaultRiskHint, "a new project has no hint");
-            Assert.IsTrue(set);
-            Assert.AreEqual(RiskClass.Low, afterUpdate, "a PUT carries no hint, so it must not clear one");
-            Assert.IsNull(store.Get(project.ProjectId).DefaultRiskHint);
-            Assert.IsFalse(store.SetDefaultRiskHint("01HV0M5W2K7Z3PXY7ZB9C0NOPE", RiskClass.Low));
-        }
-
-        [TestMethod]
-        [DataRow(RiskClass.Blocked)]
-        [DataRow((RiskClass)42)]
-        public void SetDefaultRiskHint_NotAHint_Throws(RiskClass hint)
-        {
-            // Arrange
-            var store = new EfProjectStore(Factory, SteppingClockFrom(Start));
-            var project = store.Create(Draft("Alpha", Dir("alpha"))).Project;
-
-            // Act
-            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => store.SetDefaultRiskHint(project.ProjectId, hint));
-
-            // Assert
-            Assert.IsNull(store.Get(project.ProjectId).DefaultRiskHint);
+            Assert.AreEqual(RiskClass.Low, readBack);
+            Assert.IsNull(store.Get(created.ProjectId).DefaultRiskHint, "an update without a hint clears it");
         }
 
         private static string Dir(string name) => Path.Combine(Path.GetTempPath(), "aqueen-store-tests", name);
 
-        private static ProjectDraft Draft(string name, string workingDir, string channelId = null, RunMode mode = RunMode.Governed)
-            => new(name, workingDir, StubWorkingDirPolicy.Unconfigured.ResolveRealPath(workingDir), channelId, mode);
+        private static ProjectDraft Draft(string name, string workingDir, string channelId = null, RunMode mode = RunMode.Governed, RiskClass? hint = null)
+            => new(name, workingDir, StubWorkingDirPolicy.Unconfigured.ResolveRealPath(workingDir), channelId, mode, hint);
     }
 }

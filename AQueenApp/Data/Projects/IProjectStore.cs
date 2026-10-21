@@ -32,7 +32,8 @@ namespace AQueen.App.Data.Projects
         string WorkingDir,
         string NormalizedWorkingDir,
         string ChannelId,
-        RunMode DefaultRunMode);
+        RunMode DefaultRunMode,
+        RiskClass? DefaultRiskHint = null);
 
     public enum ProjectWriteStatus
     {
@@ -74,21 +75,6 @@ namespace AQueen.App.Data.Projects
         // stay its history once a new project claims that folder. False for an
         // unknown id (nothing written).
         bool Archive(string projectId, IReadOnlyCollection<string> pinRunIds = null);
-
-        // ADR-0023: sets or clears (null) the project's default risk hint; Create and Update
-        // leave it as it is. False for an unknown id. Throws for Blocked or an undefined value.
-        bool SetDefaultRiskHint(string projectId, RiskClass? hint);
-    }
-
-    public static class ProjectRiskHint
-    {
-        public static void EnsureValid(RiskClass? hint)
-        {
-            if (hint is { } value && (value == RiskClass.Blocked || !Enum.IsDefined(value)))
-            {
-                throw new ArgumentOutOfRangeException(nameof(hint), value, "a project risk hint is low, medium or high");
-            }
-        }
     }
 
     public static class ProjectUniqueness

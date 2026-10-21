@@ -126,25 +126,6 @@ namespace AQueen.App.Data.Projects
             }
         }
 
-        public bool SetDefaultRiskHint(string projectId, RiskClass? hint)
-        {
-            ProjectRiskHint.EnsureValid(hint);
-
-            lock (_writeGate)
-            {
-                using var context = _contextFactory.CreateDbContext();
-                var entity = context.Projects.FirstOrDefault(x => x.Id == projectId);
-                if (entity is null)
-                {
-                    return false;
-                }
-
-                entity.DefaultRiskHint = hint;
-                context.SaveChanges();
-                return true;
-            }
-        }
-
         // Only runs with no project yet: a run started for (or already pinned to)
         // another project keeps it. Tracked, so the caller's SaveChanges writes it.
         private static void PinRuns(AQueenContext context, IReadOnlyCollection<string> pinRunIds, string projectId)
@@ -175,6 +156,7 @@ namespace AQueen.App.Data.Projects
             entity.NormalizedWorkingDir = draft.NormalizedWorkingDir;
             entity.ChannelId = draft.ChannelId;
             entity.DefaultRunMode = draft.DefaultRunMode;
+            entity.DefaultRiskHint = draft.DefaultRiskHint;
         }
 
         private static ProjectRecord ToRecord(ProjectEntity entity) => new()

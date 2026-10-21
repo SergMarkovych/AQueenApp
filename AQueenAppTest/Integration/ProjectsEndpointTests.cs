@@ -203,6 +203,52 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task PutProject_DefaultRiskHint_SetsThenClears()
+        {
+            // Arrange
+            var name = UniqueName();
+            var dir = NewProjectDir();
+            var projectId = await CreateProjectAsync(name, dir);
+
+            // Act
+            using var set = await SendJsonAsync(HttpMethod.Put, $"/api/projects/{projectId}", new { name, workingDir = dir, defaultRiskHint = "low" });
+            using var setBody = JsonDocument.Parse(await set.Content.ReadAsStringAsync());
+            using var cleared = await SendJsonAsync(HttpMethod.Put, $"/api/projects/{projectId}", new { name, workingDir = dir, defaultRiskHint = (string)null });
+            using var fetched = JsonDocument.Parse(await _client.GetStringAsync(new Uri($"/api/projects/{projectId}", UriKind.Relative)));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, set.StatusCode);
+            Assert.AreEqual("low", HintOf(setBody.RootElement));
+            Assert.AreEqual(HttpStatusCode.OK, cleared.StatusCode);
+            Assert.IsNull(HintOf(fetched.RootElement), "a cleared hint is absent (null)");
+        }
+
+        [TestMethod]
+        [DataRow("\"extreme\"")]
+        [DataRow("\"blocked\"")]
+        [DataRow("42")]
+        public async Task PutProject_InvalidDefaultRiskHint_Returns400(string hintJson)
+        {
+            // Arrange
+            var name = UniqueName();
+            var dir = NewProjectDir();
+            var projectId = await CreateProjectAsync(name, dir);
+            var payload = $"{{\"name\":{JsonSerializer.Serialize(name)},\"workingDir\":{JsonSerializer.Serialize(dir)},\"defaultRiskHint\":{hintJson}}}";
+
+            // Act
+            using var request = new HttpRequestMessage(HttpMethod.Put, new Uri($"/api/projects/{projectId}", UriKind.Relative))
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json"),
+            };
+            using var response = await _client.SendAsync(request);
+            using var fetched = JsonDocument.Parse(await _client.GetStringAsync(new Uri($"/api/projects/{projectId}", UriKind.Relative)));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, await response.Content.ReadAsStringAsync());
+            Assert.IsNull(HintOf(fetched.RootElement), "a cleared hint is absent (null)");
+        }
+
+        [TestMethod]
         public async Task DeleteProject_WithAnActiveRun_Returns409_ThenArchivesOnceItFinishes()
         {
             // Arrange
@@ -373,6 +419,9 @@ namespace AQueen.Tests.Integration
             };
             return await _client.SendAsync(request);
         }
+
+        private static string HintOf(JsonElement project)
+            => project.TryGetProperty("defaultRiskHint", out var hint) && hint.ValueKind != JsonValueKind.Null ? hint.GetString() : null;
 
         private static async Task<string> ErrorCodeAsync(HttpResponseMessage response)
         {

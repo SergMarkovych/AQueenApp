@@ -18,6 +18,9 @@ namespace AQueen.Messages
 
         public RunMode DefaultRunMode { get; set; }
 
+        // ADR-0023: the owner's risk hint for runs started for the project; null => none.
+        public RiskClass? DefaultRiskHint { get; set; }
+
         public DateTimeOffset CreatedAt { get; set; }
 
         // Archived projects keep their run history but cannot start new runs.
