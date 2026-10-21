@@ -1710,8 +1710,6 @@ public sealed class IdeAnt : IExecutionAnt
 
         public bool TryResolve(string runId, string answer) => false;
 
-        public bool TryResolveSingle(string answer) => false;
-
         public bool TryGetPendingQuestion(string runId, out string question)
         {
             question = null;

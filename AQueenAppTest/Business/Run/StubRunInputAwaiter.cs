@@ -28,9 +28,6 @@ namespace AQueen.Tests.Business.Run
             return true;
         }
 
-        public bool TryResolveSingle(string answer)
-            => throw new NotSupportedException("The facade always answers a specific run.");
-
         public bool TryGetPendingQuestion(string runId, out string question)
             => _questions.TryGetValue(runId, out question);
     }

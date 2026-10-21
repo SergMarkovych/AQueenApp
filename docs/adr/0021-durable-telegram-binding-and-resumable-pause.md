@@ -392,6 +392,12 @@ migrations applied automatically at boot and the new public `paused` value of
 
 - **Short-id `/answer`.** The Comms `/answer` parser accepts a run short id and
   forwards it so AQueen can resolve the run by explicit id (owner decision 3).
+  *Shipped (AB#840):* Comms reports the leading token as a `RunShortId` hint and
+  keeps `Text` verbatim. `CommsInboxConsumer` prefix-matches the hint against the
+  active runs on the channel. A single match is resolved with the id stripped,
+  several matches get a reply listing them, and a hint that matches no run is
+  treated as ordinary answer text. No `Paused` status exists yet, so the active
+  set does not include durably paused runs.
 - **In-memory inbox restart gap.** With `Store=InMemory`, a Comms restart resets
   the inbox sequence while AQueen's in-memory cursor stays high. AQueen then
   silently misses messages until it restarts itself. The default Sqlite store is
