@@ -391,7 +391,7 @@ namespace AQueen.Tests.BackgroundTasks
                 };
             }
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, Guid? inboxMessageId = null)
                 => throw new NotSupportedException();
 
             public IReadOnlyList<RunRecord> GetAll() => throw new NotSupportedException();

@@ -8,7 +8,10 @@ namespace AQueen.App.Business.Run
     {
         // Registers a run and enqueues it for background execution. Returns
         // immediately with the run id (the caller responds 202 Accepted).
-        Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request);
+        // ADR-0021 D2: inboxMessageId is the Comms message id of a Telegram /goal; its
+        // receipt commits with the run, and a message that already started a run fails
+        // with RunErrorCodes.DuplicateInboundMessage.
+        Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, Guid? inboxMessageId = null);
 
         // Current status + outcome (outcome is null until the run finishes).
         Task<Result<RunMessage>> GetRunAsync(string runId);

@@ -91,5 +91,6 @@ Runs started from the UI/API report to Telegram the same way when `POST /api/run
 
 ## Notes
 
+- After an AQueen restart, Comms hands back the last batch of messages it had already delivered. AQueen keeps a receipt per message id (`InboxReceipt` table, kept `InboxConsumer:ReceiptRetentionDays`, default 7) and skips a message it already handled, so a replayed `/goal` starts no second run and a replayed `/answer` is not applied twice.
 - Port is **5113 everywhere** — if you see `5080`/`5001` in any config, it predates AB#549/AB#550; fix it to 5113.
 - All three actors must share the same `ApiKey`; a mismatch fails closed (401), it does not fall open.

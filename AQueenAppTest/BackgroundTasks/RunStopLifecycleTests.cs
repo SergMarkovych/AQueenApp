@@ -425,8 +425,8 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Action BeforeMarkStopped { get; set; }
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null)
-                => inner.Register(goal, workingDir, channelId, domain, mode, projectId);
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, Guid? inboxMessageId = null)
+                => inner.Register(goal, workingDir, channelId, domain, mode, projectId, inboxMessageId);
 
             public RunRecord Get(string runId) => inner.Get(runId);
 

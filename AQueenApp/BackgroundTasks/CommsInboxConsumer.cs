@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Business.Run;
+using AQueen.App.Data.Runs;
 using AQueen.Types.Configurations;
 using Comms.Dto;
 using Comms.Helper;
@@ -42,6 +44,13 @@ namespace AQueen.App.BackgroundTasks
     // closes the run's topic, drops the map, and tells the owner. The consumer's own
     // per-run CTS predates the registry and now only carries the start-path token to
     // IInboxRunStarter; it is retained for that contract.
+    //
+    // Replay (ADR-0021 D2): Comms acks by eviction and the cursor restarts from "" on
+    // every boot, so the last batch arrives again after a restart. Each message id gets
+    // an IInboxReceiptStore receipt and a message that has one is skipped. Where the
+    // receipt is written depends on the kind: a Goal's commits with its run (exactly
+    // once), an Answer's before it is applied (at most once), a Control's after it is
+    // handled (at least once).
     public sealed class CommsInboxConsumer(
         IServiceScopeFactory scopeFactory,
         IOptions<InboxConsumerOptions> options,
@@ -54,6 +63,12 @@ namespace AQueen.App.BackgroundTasks
         // loop stays safe; today the loop is single-threaded.
         private readonly ConcurrentDictionary<string, RunHandle> _runs = new();
 
+        // How often the poll loop prunes receipts past their retention, after the prune
+        // at startup.
+        private static readonly TimeSpan ReceiptPruneInterval = TimeSpan.FromHours(24);
+
+        private long _lastReceiptPrune = Stopwatch.GetTimestamp();
+
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             if (!_options.Enabled)
@@ -62,6 +77,7 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
+            PruneReceipts();
             logger.LogInformation("Comms inbox consumer started; polling from cursor '{Cursor}'.", _options.StartCursor);
             await PollLoopAsync(_options.StartCursor, stoppingToken).ConfigureAwait(false);
         }
@@ -100,6 +116,31 @@ namespace AQueen.App.BackgroundTasks
                 }
 
                 cursor = result.NextCursor;
+
+                if (Stopwatch.GetElapsedTime(_lastReceiptPrune) >= ReceiptPruneInterval)
+                {
+                    PruneReceipts();
+                }
+            }
+        }
+
+        // ADR-0021 D2: deletes receipts older than ReceiptRetentionDays. A failure is
+        // logged and retried at the next interval; it never stops the loop.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A failed prune only leaves old receipts in place; the inbox loop must keep running.")]
+        internal void PruneReceipts()
+        {
+            _lastReceiptPrune = Stopwatch.GetTimestamp();
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var pruned = scope.ServiceProvider.GetRequiredService<IInboxReceiptStore>()
+                    .Prune(TimeSpan.FromDays(_options.ReceiptRetentionDays));
+                logger.LogInformation("Pruned {Count} inbox receipts older than {Days} days.", pruned, _options.ReceiptRetentionDays);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Inbox receipt prune failed; retrying in {Interval}.", ReceiptPruneInterval);
             }
         }
 
@@ -111,16 +152,43 @@ namespace AQueen.App.BackgroundTasks
             try
             {
                 using var scope = scopeFactory.CreateScope();
+                var services = scope.ServiceProvider;
+                var receipts = services.GetRequiredService<IInboxReceiptStore>();
+                var receiptKey = ReceiptKey(message);
+                if (receiptKey is { } seen && receipts.Exists(seen))
+                {
+                    logger.LogInformation("Inbox message {MessageId} ({Kind}) was already processed; skipping the replay.",
+                        seen, message.Kind);
+                    return;
+                }
+
                 switch (message.Kind)
                 {
                     case InboundKind.Goal:
-                        await HandleGoalAsync(scope.ServiceProvider, message, ct).ConfigureAwait(false);
+                        await HandleGoalAsync(services, message, receiptKey, ct).ConfigureAwait(false);
                         break;
                     case InboundKind.Control:
-                        await HandleControlAsync(scope.ServiceProvider, message, ct).ConfigureAwait(false);
+                        // At least once: the receipt follows the handling, so a crash in
+                        // between replays a stop or status, costing a second reply.
+                        var controlled = await HandleControlAsync(services, message, ct).ConfigureAwait(false);
+                        Record(receipts, receiptKey, InboxReceiptKind.Control, controlled);
                         break;
                     case InboundKind.Answer:
-                        HandleAnswer(scope.ServiceProvider, message);
+                        // At most once: the receipt comes first. A lost answer only lets the
+                        // run safe-pause again; a replayed one could answer a later question.
+                        // A false TryRecord is a concurrent duplicate that recorded first.
+                        if (receiptKey is { } answerKey && !receipts.TryRecord(answerKey, InboxReceiptKind.Answer, null))
+                        {
+                            logger.LogInformation("Answer {MessageId} was already recorded; skipping the duplicate.", answerKey);
+                            break;
+                        }
+
+                        var answered = HandleAnswer(services, message);
+                        if (receiptKey is { } appliedKey && answered is not null)
+                        {
+                            receipts.SetRunId(appliedKey, answered);
+                        }
+
                         break;
                     default:
                         logger.LogWarning("Unknown inbox message kind {Kind} for run {RunId}; ignoring.",
@@ -139,7 +207,29 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        private async Task HandleGoalAsync(IServiceProvider services, InboundMessage message, CancellationToken ct)
+        // Comms always mints a message id. An empty one cannot key a receipt: every such
+        // message would look like a replay of the first, so it is processed undeduplicated.
+        private Guid? ReceiptKey(InboundMessage message)
+        {
+            if (message.Id != Guid.Empty)
+            {
+                return message.Id;
+            }
+
+            logger.LogWarning("Inbox message ({Kind}) for run key {RunKey} has no message id; it cannot be deduplicated.",
+                message.Kind, message.RunId);
+            return null;
+        }
+
+        private static void Record(IInboxReceiptStore receipts, Guid? receiptKey, InboxReceiptKind kind, string runId)
+        {
+            if (receiptKey is { } key)
+            {
+                receipts.TryRecord(key, kind, runId);
+            }
+        }
+
+        private async Task HandleGoalAsync(IServiceProvider services, InboundMessage message, Guid? receiptKey, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(message.Text))
             {
@@ -169,15 +259,26 @@ namespace AQueen.App.BackgroundTasks
 
             var runStarter = services.GetRequiredService<IInboxRunStarter>();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var start = await runStarter.StartAsync(message.Text, workingDir, channelId, cts.Token).ConfigureAwait(false);
+            var start = await runStarter.StartAsync(message.Text, workingDir, channelId, receiptKey, cts.Token).ConfigureAwait(false);
 
             if (!start.IsSuccess)
             {
                 cts.Dispose();
+                if (string.Equals(start.Error.Code, RunErrorCodes.DuplicateInboundMessage, StringComparison.Ordinal))
+                {
+                    // A concurrent delivery of this message started the run first.
+                    logger.LogInformation("Goal message {MessageId} already started a run; skipping the duplicate.", message.Id);
+                    return;
+                }
+
                 // AB#809: name the reason (the run facade's own error message) so the
                 // owner can fix it, e.g. a project dir outside the allowed roots.
                 await NotifyOwnerAsync(services, $"Could not start a run for: {RunText.Truncate(message.Text)} - {start.Error.Message}", Severity.Warning, channelId, null, ct)
                     .ConfigureAwait(false);
+
+                // The owner was told this goal did not start; a replay must not start it
+                // later. There is no run, so this receipt is written after the reply.
+                Record(services.GetRequiredService<IInboxReceiptStore>(), receiptKey, InboxReceiptKind.Goal, null);
                 return;
             }
 
@@ -197,7 +298,8 @@ namespace AQueen.App.BackgroundTasks
                 .ConfigureAwait(false);
         }
 
-        private async Task HandleControlAsync(IServiceProvider services, InboundMessage message, CancellationToken ct)
+        // Returns the run the control acted on, or null when it acted on none.
+        private async Task<string> HandleControlAsync(IServiceProvider services, InboundMessage message, CancellationToken ct)
         {
             var command = (message.Text ?? string.Empty).Trim().ToLowerInvariant();
 
@@ -213,7 +315,7 @@ namespace AQueen.App.BackgroundTasks
                     command, message.RunId);
                 await NotifyOwnerAsync(services, $"Unknown command '{command}'. Try: stop, status.", Severity.Info, channelId, threadId, ct)
                     .ConfigureAwait(false);
-                return;
+                return null;
             }
 
             // AB#806: a control only ever addresses runs bound to the channel it arrived
@@ -236,11 +338,11 @@ namespace AQueen.App.BackgroundTasks
                     logger.LogInformation("Control '{Command}' sent in topic {ThreadId} with no live run; nothing done.", command, threadId);
                     await NotifyOwnerAsync(services, "This topic's run is no longer active.", Severity.Info, channelId, threadId, ct)
                         .ConfigureAwait(false);
-                    return;
+                    return null;
                 }
 
                 await ReplyNoControlTargetAsync(services, command, isStop, activeRunIds, channelId, threadId, ct).ConfigureAwait(false);
-                return;
+                return null;
             }
 
             logger.LogInformation("Control '{Command}' (run key {RunKey}) targets run {AQueenRunId} via {Tier}.",
@@ -254,6 +356,8 @@ namespace AQueen.App.BackgroundTasks
             {
                 await ReportStatusAsync(services, target.RunId, channelId, threadId, ct).ConfigureAwait(false);
             }
+
+            return target.RunId;
         }
 
         // AB#806: Comms stamps an in-topic control with RunId = the thread id and an
@@ -370,7 +474,9 @@ namespace AQueen.App.BackgroundTasks
                 .ConfigureAwait(false);
         }
 
-        private void HandleAnswer(IServiceProvider services, InboundMessage message)
+        // Returns the run the answer resolved, or null when none (or the single-awaiter
+        // fallback, which does not say which run it resolved).
+        private string HandleAnswer(IServiceProvider services, InboundMessage message)
         {
             // AB#453: resume the run parked on IRunInputAwaiter.AwaitAnswerAsync via the
             // shared three-tier resolve (AB#806 InboundRunResolver), most-specific first:
@@ -418,6 +524,8 @@ namespace AQueen.App.BackgroundTasks
                         message.RunId, RunText.Truncate(message.Text));
                     break;
             }
+
+            return resolution.RunId;
         }
 
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",

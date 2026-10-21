@@ -366,6 +366,7 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddSingleton<IDbContextFactory<AQueenContext>>(new FileContextFactory(options));
                 services.AddSingleton<IRunIndex, EfRunIndex>();
                 services.AddSingleton<IRunBindingStore, EfRunBindingStore>();
+                services.AddSingleton<IInboxReceiptStore, EfInboxReceiptStore>();
                 services.AddSingleton(runStore);
                 services.AddSingleton<RunQueue>();
                 services.AddSingleton<IRunTopicMap, RunTopicMap>();

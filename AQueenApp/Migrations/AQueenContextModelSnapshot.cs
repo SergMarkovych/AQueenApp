@@ -62,6 +62,30 @@ namespace AQueen.App.Migrations
                     b.ToTable("Project", (string)null);
                 });
 
+            modelBuilder.Entity("AQueen.App.Data.Runs.InboxReceiptEntity", b =>
+                {
+                    b.Property<Guid>("MessageId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("ProcessedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RunId")
+                        .HasMaxLength(26)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("MessageId");
+
+                    b.HasIndex("ProcessedAtUtc");
+
+                    b.ToTable("InboxReceipt", (string)null);
+                });
+
             modelBuilder.Entity("AQueen.App.Data.Runs.RunBindingEntity", b =>
                 {
                     b.Property<string>("RunId")
