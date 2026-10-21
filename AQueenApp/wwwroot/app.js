@@ -2565,7 +2565,7 @@ function renderHeader(state) {
   // Figures: checks, cost of budget, time of limit, steps of max.
   const checks = checkSummary(state);
   let checkFig;
-  if (!contract) checkFig = ['—', null, live ? 'checks appear when the task is planned' : 'no checks recorded'];
+  if (!contract && !checks.total) checkFig = ['—', null, live ? 'checks appear when the task is planned' : 'no checks recorded'];
   else if (!checks.total) checkFig = ['No checks', null, 'set for this task'];
   else if (checks.judged) checkFig = [`${checks.passed} / ${checks.total}`, null, 'checks passed', !active && checks.failed ? 'fail' : ''];
   else if (active) checkFig = [plural(checks.total, 'check'), null, 'verdict after the task finishes'];
@@ -3027,9 +3027,14 @@ function criterionStatuses(state) {
   return statuses;
 }
 
+// The contract names the checks; a task recorded without its contract still has the
+// results (outcome.successCriteria, else the last verified step), so those stand in.
 function checkSummary(state) {
-  const criteria = state.contract && Array.isArray(state.contract.criteria) ? state.contract.criteria : [];
   const statuses = criterionStatuses(state);
+  const contracted = state.contract && Array.isArray(state.contract.criteria) ? state.contract.criteria : [];
+  const criteria = contracted.length || state.contract
+    ? contracted
+    : [...statuses.keys()].map((id) => ({ id, description: id, checkKind: null, holdout: false }));
   let passed = 0;
   let failed = 0;
   criteria.forEach((c) => {
@@ -3057,7 +3062,7 @@ function renderChecks(state) {
     renderInto(li, JSON.stringify([glyph, c.description, kind, c.holdout]), () => [
       h('span', { class: cls }, icon(glyph)),
       h('div', {}, h('div', { class: 'd' }, c.description || c.id),
-        h('div', { class: 'k' }, h('span', { class: `r ${cls}` }, text), ` · ${kind}`,
+        h('div', { class: 'k' }, h('span', { class: `r ${cls}` }, text), kind ? ` · ${kind}` : '',
           c.holdout ? h('span', { title: 'Withheld from the agent; only the Critic evaluates it.' }, ' · hidden from the agent') : null))]);
   });
   let empty = '';
