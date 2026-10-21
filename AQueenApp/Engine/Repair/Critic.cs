@@ -269,7 +269,7 @@ public sealed class Critic
             policyVersion: _policy.Version,
             createdAt: now);
 
-        return new CriticReview(verdict, notes, score, decision);
+        return new CriticReview(verdict, notes, score, decision, CauseClasses(effective));
     }
 
     // Discrete review (submit_verdict + ClampToFloor). Retained for the gold-set
@@ -329,7 +329,9 @@ public sealed class Critic
             ? ParseToolInput(toolUse.Input)
             : ParseTextFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
 
-        return (ApplyEscalationCeiling(ClampToFloor(rawVerdict, floor, mechanicalFloor), effective, mechanicalFloor), rawNotes);
+        var clamped = ClampToFloor(rawVerdict, floor, mechanicalFloor);
+        var verdict = ApplyEscalationCeiling(clamped, effective, mechanicalFloor);
+        return (verdict, NameCeiling(clamped, verdict, effective, runResult, rawNotes));
     }
 
     // Layer 1 (deterministic oracle, spec §9 / ADR-003): the mechanical floor.
@@ -363,14 +365,6 @@ public sealed class Critic
 
     // AB#776 / ADR-0020: each floor cause has exactly one class, with no default; an
     // unclassified kind fails to compile (CS8509), unnamed enum values are not a case.
-    internal enum FloorCauseClass
-    {
-        Mechanical,
-        Governance,
-        Infrastructure,
-        Visibility,
-    }
-
     internal enum FloorCauseKind
     {
         CriterionFailed,
@@ -382,6 +376,7 @@ public sealed class Critic
         MemoryStoreCorrupt,
         MemoryUnavailable,
         ProvenanceSourceUnreadable,
+        DiskUnreadable,
         EditUnseen,
         TestsIncomplete,
     }
@@ -413,7 +408,8 @@ public sealed class Critic
         FloorCauseKind.CriterionFailed or FloorCauseKind.RunFailure or FloorCauseKind.RunStopped => FloorCauseClass.Mechanical,
         FloorCauseKind.ProvenanceSourceMissing or FloorCauseKind.ProvenanceContentMismatch or FloorCauseKind.DiskContentMismatch
             or FloorCauseKind.MemoryStoreCorrupt => FloorCauseClass.Governance,
-        FloorCauseKind.MemoryUnavailable or FloorCauseKind.ProvenanceSourceUnreadable => FloorCauseClass.Infrastructure,
+        FloorCauseKind.MemoryUnavailable or FloorCauseKind.ProvenanceSourceUnreadable or FloorCauseKind.DiskUnreadable
+            => FloorCauseClass.Infrastructure,
         FloorCauseKind.EditUnseen or FloorCauseKind.TestsIncomplete => FloorCauseClass.Visibility,
     };
 
@@ -486,12 +482,13 @@ public sealed class Critic
     // diff does not show the change either: only an untruncated Modified window (or a
     // Deleted entry) does, since an Added diff renders the path alone. DiskMismatch: a
     // diffed path whose disk content is not the diff's after-image, or could not be read to
-    // check (the run's own code can rewrite its source after compiling). Line endings and
+    // check (the run's own code can rewrite its source after compiling). DiskUnreadable: a
+    // diffed path the host failed to read (AB#776: an outage, not misconduct). Line endings and
     // trailing newlines are compared canonically because the edit handlers re-apply the
     // file's own formatting. Null evidence makes no rubric claim and never lifts. Same
     // Concerns lift as ApplyMemoryFloor, never compounding.
     [StructLayout(LayoutKind.Auto)]
-    internal readonly record struct EvidenceGaps(int Unseen, int DiskMismatch, bool TestsIncomplete = false);
+    internal readonly record struct EvidenceGaps(int Unseen, int DiskMismatch, bool TestsIncomplete = false, int DiskUnreadable = 0);
 
     internal static EvidenceGaps FindEvidenceGaps(RubricEvidence? evidence, DiffSnapshot diff)
     {
@@ -503,6 +500,7 @@ public sealed class Critic
         var diffByPath = DiffByPath(diff);
         var unseen = 0;
         var mismatch = 0;
+        var unreadable = 0;
         foreach (var (file, shown) in BudgetChangedFiles(evidence, diff))
         {
             diffByPath.TryGetValue(LedgerDiffSnapshotter.NormalizePathKey(file.Path), out var entry);
@@ -522,12 +520,16 @@ public sealed class Critic
             {
                 unseen++;
             }
-            if (entry is not null && !MatchesUnshownFile(file, entry))
+            if (entry is not null && string.Equals(file.Reason, RubricEvidence.Unreadable, StringComparison.Ordinal))
+            {
+                unreadable++;
+            }
+            else if (entry is not null && !MatchesUnshownFile(file, entry))
             {
                 mismatch++;
             }
         }
-        return new EvidenceGaps(unseen, mismatch, evidence.TestsIncomplete);
+        return new EvidenceGaps(unseen, mismatch, evidence.TestsIncomplete, unreadable);
     }
 
     internal static TypedFloor ApplyEvidenceFloor(TypedFloor floor, EvidenceGaps gaps)
@@ -540,6 +542,10 @@ public sealed class Critic
         if (gaps.DiskMismatch > 0)
         {
             causes.Add(new FloorCause(FloorCauseKind.DiskContentMismatch, gaps.DiskMismatch));
+        }
+        if (gaps.DiskUnreadable > 0)
+        {
+            causes.Add(new FloorCause(FloorCauseKind.DiskUnreadable, gaps.DiskUnreadable));
         }
         if (gaps.TestsIncomplete)
         {
@@ -613,14 +619,46 @@ public sealed class Critic
         TypedFloor floor,
         OutcomeResult runResult)
     {
-        if (verdict <= CombineScoreOnFloor(CriticVerdict.Pass, score, threshold))
+        // AB#776: a lift the score agrees with is still named, so a Concerns verdict never
+        // hides an outage. A mechanical-only agreement stays raw: the run result says it.
+        var judgeDecided = verdict <= CombineScoreOnFloor(CriticVerdict.Pass, score, threshold);
+        if (judgeDecided && floor.Causes.All(c => c.Class == FloorCauseClass.Mechanical))
         {
             return rationale;
         }
 
-        // Every cause is named, including a lift on a floor the mechanical result alone
-        // already holds (AB#776). Only typed values are cited: the memory detail is an
-        // exception TYPE name.
+        var sb = new StringBuilder();
+        sb.Append("Floor: ").Append(VerdictLabel(verdict))
+          .Append(" - ").AppendJoin("; ", FloorReasons(floor, runResult))
+          .Append(". Judge (score ").Append(score.ToString("0.00", CultureInfo.InvariantCulture))
+          .Append(judgeDecided ? ", agrees): " : ", not decisive): ")
+          .Append(rationale.Length > 0 ? rationale : "(no rationale)");
+        return sb.ToString();
+    }
+
+    // AB#776 / ADR-0020 Phase 3: when the ceiling lowered the verdict, the notes name the
+    // causes that capped it and say the judge's verdict was not applied.
+    internal static string NameCeiling(
+        CriticVerdict uncapped, CriticVerdict capped, TypedFloor floor, OutcomeResult runResult, string notes)
+    {
+        if (capped >= uncapped)
+        {
+            return notes;
+        }
+
+        var capping = new TypedFloor([.. floor.Causes.Where(c => CapsEscalation(c.Class))]);
+        var sb = new StringBuilder();
+        sb.Append("Escalation capped at ").Append(VerdictLabel(capped))
+          .Append(" - ").AppendJoin("; ", FloorReasons(capping, runResult))
+          .Append(". Judge verdict ").Append(VerdictLabel(uncapped)).Append(" not applied: ")
+          .Append(notes.Length > 0 ? notes : "(no rationale)");
+        return sb.ToString();
+    }
+
+    // Every cause is named, including a lift on a floor the mechanical result alone already
+    // holds (AB#776). Only typed values are cited: the memory detail is an exception TYPE name.
+    private static List<string> FloorReasons(TypedFloor floor, OutcomeResult runResult)
+    {
         var reasons = new List<string>();
         if (floor.Has(FloorCauseClass.Mechanical))
         {
@@ -644,36 +682,31 @@ public sealed class Critic
                 reasons.Add($"memory store corrupt ({c.Detail})");
             }
         }
-        var unresolved = floor.CountOf(FloorCauseKind.ProvenanceSourceMissing)
-            + floor.CountOf(FloorCauseKind.ProvenanceContentMismatch)
-            + floor.CountOf(FloorCauseKind.ProvenanceSourceUnreadable);
-        if (unresolved > 0)
-        {
-            reasons.Add($"{unresolved.ToString(CultureInfo.InvariantCulture)} recalled memory claim(s) not reconciled with a source run");
-        }
-        var unseen = floor.CountOf(FloorCauseKind.EditUnseen);
-        if (unseen > 0)
-        {
-            reasons.Add($"{unseen.ToString(CultureInfo.InvariantCulture)} edited file(s) not shown to the judge");
-        }
-        var diskMismatch = floor.CountOf(FloorCauseKind.DiskContentMismatch);
-        if (diskMismatch > 0)
-        {
-            reasons.Add($"{diskMismatch.ToString(CultureInfo.InvariantCulture)} edited file(s) whose disk content differs from the diff");
-        }
+        AddCount(reasons, floor.CountOf(FloorCauseKind.ProvenanceSourceMissing) + floor.CountOf(FloorCauseKind.ProvenanceContentMismatch),
+            "recalled memory claim(s) not reconciled with a source run");
+        AddCount(reasons, floor.CountOf(FloorCauseKind.ProvenanceSourceUnreadable),
+            "recalled memory claim(s) whose source run could not be read");
+        AddCount(reasons, floor.CountOf(FloorCauseKind.EditUnseen), "edited file(s) not shown to the judge");
+        AddCount(reasons, floor.CountOf(FloorCauseKind.DiskContentMismatch), "edited file(s) whose disk content differs from the diff");
+        AddCount(reasons, floor.CountOf(FloorCauseKind.DiskUnreadable),
+            "edited file(s) whose disk content could not be read for the diff check");
         if (floor.CountOf(FloorCauseKind.TestsIncomplete) > 0)
         {
             reasons.Add("working tree over the walk limit, visible tests not listed");
         }
-
-        var sb = new StringBuilder();
-        sb.Append("Floor: ").Append(VerdictLabel(verdict))
-          .Append(" - ").AppendJoin("; ", reasons)
-          .Append(". Judge (score ").Append(score.ToString("0.00", CultureInfo.InvariantCulture))
-          .Append(", not decisive): ")
-          .Append(rationale.Length > 0 ? rationale : "(no rationale)");
-        return sb.ToString();
+        return reasons;
     }
+
+    private static void AddCount(List<string> reasons, int count, string what)
+    {
+        if (count > 0)
+        {
+            reasons.Add($"{count.ToString(CultureInfo.InvariantCulture)} {what}");
+        }
+    }
+
+    internal static IReadOnlyList<FloorCauseClass>? CauseClasses(TypedFloor floor)
+        => floor.Causes.Count == 0 ? null : [.. floor.Causes.Select(c => c.Class).Distinct().Order()];
 
     private static string VerdictLabel(CriticVerdict verdict) => verdict switch
     {

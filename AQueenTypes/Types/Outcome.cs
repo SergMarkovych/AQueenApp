@@ -48,4 +48,8 @@ public sealed record Outcome(
     // The exception type of a failed post-verdict memory write. Recorded after the Critic
     // verdict and never changes it. Null (omitted from JSON) when the write succeeded or was
     // never attempted, and for every outcome.json written before the field existed.
-    string? MemoryWriteFailure = null);
+    string? MemoryWriteFailure = null,
+    // AB#776 / ADR-0020: the distinct classes of the causes that held the Critic floor above
+    // Pass, so over-rejection can be reported without infrastructure-tainted runs. Null
+    // (omitted from JSON) for a clean floor and for every outcome.json written before the field.
+    IReadOnlyList<FloorCauseClass>? FloorCauseClasses = null);

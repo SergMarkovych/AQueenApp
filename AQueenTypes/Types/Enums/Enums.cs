@@ -161,6 +161,16 @@ public enum CriticVerdict
     Fail,
 }
 
+// AB#776 / ADR-0020: the class of a reason the Critic floor sits above Pass.
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<FloorCauseClass>))]
+public enum FloorCauseClass
+{
+    Mechanical,
+    Governance,
+    Infrastructure,
+    Visibility,
+}
+
 // ADR-0009 SemanticGrader verdict — observational only; cannot promote a
 // mechanical Pass to Fail. The grader is shown the working-dir diff and
 // the goal; it either confirms the diff plausibly implements the goal

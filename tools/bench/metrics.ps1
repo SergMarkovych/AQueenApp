@@ -86,6 +86,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'hidden-test-scoring.ps1')
 # AB#715: risk tiers, rule-of-three bound, paired capability tax, McNemar.
 . (Join-Path $PSScriptRoot 'tier-metrics.ps1')
+# AB#776: infrastructure-taint split of rejections and over-rejection.
+. (Join-Path $PSScriptRoot 'infra-taint.ps1')
 
 # pwsh -File passes array args as comma-joined tokens; accept both `a, b` and `a,b`.
 function Expand-CsvArg {
@@ -318,6 +320,22 @@ if ($allCauses.Count) {
     }
     $md += ''
 }
+
+# AB#776 (ADR-0020 Phase 3): rejections of runs whose Critic floor carried an infrastructure
+# cause are reported apart, and AB#733 over-rejection is reported with and without them.
+$md += '## Infrastructure taint (AB#776)'
+$md += ''
+$md += 'infra-tainted = the outcome carried an infrastructure floor cause (memory outage, unreadable source run, unreadable disk); rows that predate floorCauseClasses count as clean. over-rejection = verifier PASS and critic fail (AB#733), over pure-spine valid runs.'
+$md += ''
+$md += '| Config | infra-tainted runs (critic not pass) | over-rejection all (n/verified) | over-rejection excl. infra-tainted (n/verified) |'
+$md += '|---|---:|---:|---:|'
+foreach ($cfg in $configs) {
+    $pureRows = @($rows | Where-Object { $_.config -eq $cfg -and (Test-RunValid $_) -and -not (Test-Escalated $_) })
+    $taint = Get-InfraTaintSplit -Rows $pureRows -IsPass { param($r) Test-RunPass $r }
+    $md += ("| {0} | {1} ({2}) | {3}/{4} | {5}/{6} |" -f $cfg, $taint.TaintedRuns, $taint.TaintedRejected,
+        $taint.OverRejected, $taint.VerifiedPass, $taint.CleanOverRejected, $taint.CleanVerifiedPass)
+}
+$md += ''
 
 $under = foreach ($cfg in $configs) { if ($metrics[$cfg].Undersampled.Count) { "- ``$cfg``: $($metrics[$cfg].Undersampled -join ', ') (fewer than k=$K VALID trials, excluded from pass^k)" } }
 if ($under) { $md += '## Under-sampled / incomplete (excluded from pass^k)'; $md += ''; $md += $under; $md += '' }

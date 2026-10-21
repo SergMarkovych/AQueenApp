@@ -93,6 +93,20 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void Ceiling_StoppedRunWithDiskUnreadable_LLMFail_IsConcerns()
+        {
+            // Arrange
+            var mechanical = Stopped();
+            var effective = Critic.ApplyEvidenceFloor(mechanical, new Critic.EvidenceGaps(0, 0, DiskUnreadable: 1));
+
+            // Act
+            var verdict = ClampThenCeiling(CriticVerdict.Fail, effective, mechanical);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Concerns, verdict);
+        }
+
+        [TestMethod]
         public void Ceiling_StoppedRunWithOutageAndGovernance_LLMFail_IsConcerns()
         {
             // Arrange
@@ -236,13 +250,80 @@ namespace AQueen.Tests.Engine
                 var verdict = await ReviewDiscreteAsync(null, reason).ConfigureAwait(false);
 
                 // Assert
-                Assert.AreEqual(Critic.FloorCauseClass.Governance, floor.Causes.Single(c => c.Kind != Critic.FloorCauseKind.RunStopped).Class);
+                Assert.AreEqual(FloorCauseClass.Governance, floor.Causes.Single(c => c.Kind != Critic.FloorCauseKind.RunStopped).Class);
                 Assert.AreEqual(CriticVerdict.Fail, verdict);
             }
             finally
             {
                 Directory.Delete(root, recursive: true);
             }
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_StoppedRun_MemoryOutage_LLMSaysFail_NotesNameOutageThatCapped()
+        {
+            // Act
+            var (_, notes) = await ReviewDiscreteWithNotesAsync(null, nameof(IOException), "fail").ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(
+                "Escalation capped at concerns - memory recall armed but unavailable (IOException). "
+                + "Judge verdict fail not applied: agent thrashed",
+                notes);
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_OutageAndGovernance_LLMSaysFail_CapNotesNameOnlyTheOutage()
+        {
+            // Act
+            var (_, notes) = await ReviewDiscreteWithNotesAsync(
+                [Claim(ProvenanceStatus.ContentMismatch), Claim(ProvenanceStatus.SourceUnreadable)], null, "fail").ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(
+                "Escalation capped at concerns - 1 recalled memory claim(s) whose source run could not be read. "
+                + "Judge verdict fail not applied: agent thrashed",
+                notes);
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_GovernanceEscalation_NotCapped_NotesAreRaw()
+        {
+            // Act
+            var (verdict, notes) = await ReviewDiscreteWithNotesAsync([Claim(ProvenanceStatus.SourceMissing)], null, "fail")
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Fail, verdict);
+            Assert.AreEqual("agent thrashed", notes);
+        }
+
+        [TestMethod]
+        public async Task ReviewDiscreteAsync_MemoryOutage_LLMSaysConcerns_NothingCapped_NotesAreRaw()
+        {
+            // Act
+            var (verdict, notes) = await ReviewDiscreteWithNotesAsync(null, nameof(IOException), "concerns").ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Concerns, verdict);
+            Assert.AreEqual("agent thrashed", notes);
+        }
+
+        private static async Task<(CriticVerdict Verdict, string Notes)> ReviewDiscreteWithNotesAsync(
+            IReadOnlyList<ProvenanceCheckResult> provenance, string memoryUnavailableReason, string llmVerdict)
+        {
+            var gateway = new FakeModelGateway(_ => CriticTestBuilders.SubmitVerdictResponse(llmVerdict, "agent thrashed"));
+            return await new Critic(gateway)
+                .ReviewDiscreteAsync(
+                    CriticTestBuilders.MinimalContract(),
+                    CriticTestBuilders.MinimalLedger(),
+                    OutcomeResult.Stopped,
+                    CriticTestBuilders.AllPassCriteria(),
+                    CriticTestBuilders.NoDiff(),
+                    provenance,
+                    memoryUnavailableReason,
+                    CancellationToken.None)
+                .ConfigureAwait(false);
         }
 
         private static CriticVerdict ClampThenCeiling(CriticVerdict llm, Critic.TypedFloor effective, Critic.TypedFloor mechanical)

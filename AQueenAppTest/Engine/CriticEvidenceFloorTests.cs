@@ -85,6 +85,41 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
         }
 
+        [TestMethod]
+        public async Task ReviewAsync_DiffedFileUnreadable_LiftsToConcerns_NotesNameUnreadable()
+        {
+            // Arrange
+            var diff = Snapshot(("src/Calc.cs", "x + y"));
+            var evidence = new RubricEvidence([], false, [], [new OmittedFile("src/Calc.cs", RubricEvidence.Unreadable)]);
+
+            // Act
+            var review = await Review(evidence, diff).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CriticVerdict.Concerns, review.Verdict);
+            Assert.AreEqual(
+                "Floor: concerns - 1 edited file(s) whose disk content could not be read for the diff check. "
+                + "Judge (score 0.95, not decisive): " + JudgeRationale,
+                review.Notes);
+        }
+
+        [TestMethod]
+        [DataRow(RubricEvidence.Unreadable, 0, 1)]
+        [DataRow(RubricEvidence.NotAFile, 1, 0)]
+        [DataRow("binary", 1, 0)]
+        public void FindEvidenceGaps_UnshownDiffedFile_OnlyAReadFailureIsDiskUnreadable(string reason, int mismatch, int unreadable)
+        {
+            // Arrange
+            var diff = Snapshot(("src/Calc.cs", "x + y"));
+            var evidence = new RubricEvidence([], false, [], [new OmittedFile("src/Calc.cs", reason)]);
+
+            // Act
+            var gaps = Critic.FindEvidenceGaps(evidence, diff);
+
+            // Assert
+            Assert.AreEqual(new Critic.EvidenceGaps(0, mismatch, DiskUnreadable: unreadable), gaps);
+        }
+
         [DataTestMethod]
         [DataRow("x + y")]
         [DataRow("x + y\r\n")]

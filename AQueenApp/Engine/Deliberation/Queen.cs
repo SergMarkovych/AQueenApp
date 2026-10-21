@@ -295,7 +295,8 @@ public sealed class Queen
             MaxNonAdvancingStreak: antResult.MaxNonAdvancingStreak,
             PromotedFrom: ResolvePromotedFrom(antResult, finalResult),
             ClaimedDoneBeforeStop: ResolveClaimedDoneBeforeStop(antResult, finalResult),
-            MemoryUnavailableReason: memoryUnavailableReason);
+            MemoryUnavailableReason: memoryUnavailableReason,
+            FloorCauseClasses: review.FloorCauseClasses);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 

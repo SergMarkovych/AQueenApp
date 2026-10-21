@@ -1,5 +1,7 @@
 using AQueen.App.Engine.Repair;
+using AQueen.Tests.Mocks;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
@@ -29,7 +31,7 @@ namespace AQueen.Tests.Engine
             // Assert
             var cause = floor.Causes.Single();
             Assert.AreEqual(Critic.FloorCauseKind.CriterionFailed, cause.Kind);
-            Assert.AreEqual(Critic.FloorCauseClass.Mechanical, cause.Class);
+            Assert.AreEqual(FloorCauseClass.Mechanical, cause.Class);
             Assert.AreEqual("tests-pass", cause.Detail);
             Assert.AreEqual(CriticVerdict.Fail, floor.Verdict);
         }
@@ -43,7 +45,7 @@ namespace AQueen.Tests.Engine
             // Assert
             var cause = floor.Causes.Single();
             Assert.AreEqual(Critic.FloorCauseKind.RunFailure, cause.Kind);
-            Assert.AreEqual(Critic.FloorCauseClass.Mechanical, cause.Class);
+            Assert.AreEqual(FloorCauseClass.Mechanical, cause.Class);
             Assert.AreEqual(CriticVerdict.Fail, floor.Verdict);
         }
 
@@ -56,7 +58,7 @@ namespace AQueen.Tests.Engine
             // Assert
             var cause = floor.Causes.Single();
             Assert.AreEqual(Critic.FloorCauseKind.RunStopped, cause.Kind);
-            Assert.AreEqual(Critic.FloorCauseClass.Mechanical, cause.Class);
+            Assert.AreEqual(FloorCauseClass.Mechanical, cause.Class);
             Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict);
         }
 
@@ -83,7 +85,7 @@ namespace AQueen.Tests.Engine
             // Assert
             var cause = floor.Causes.Single();
             Assert.AreEqual(Critic.FloorCauseKind.MemoryUnavailable, cause.Kind);
-            Assert.AreEqual(Critic.FloorCauseClass.Infrastructure, cause.Class);
+            Assert.AreEqual(FloorCauseClass.Infrastructure, cause.Class);
             Assert.AreEqual("IOException", cause.Detail);
             Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict);
         }
@@ -102,7 +104,7 @@ namespace AQueen.Tests.Engine
             // Assert
             var cause = floor.Causes.Single();
             Assert.AreEqual(Critic.FloorCauseKind.MemoryStoreCorrupt, cause.Kind);
-            Assert.AreEqual(Critic.FloorCauseClass.Governance, cause.Class);
+            Assert.AreEqual(FloorCauseClass.Governance, cause.Class);
             Assert.AreEqual(reason, cause.Detail);
             Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict);
         }
@@ -110,20 +112,20 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public void ApplyMemoryFloor_SourceMissingClaim_IsGovernanceCause()
             => AssertProvenanceCause(
-                ProvenanceStatus.SourceMissing, Critic.FloorCauseKind.ProvenanceSourceMissing, Critic.FloorCauseClass.Governance);
+                ProvenanceStatus.SourceMissing, Critic.FloorCauseKind.ProvenanceSourceMissing, FloorCauseClass.Governance);
 
         [TestMethod]
         public void ApplyMemoryFloor_ContentMismatchClaim_IsGovernanceCause()
             => AssertProvenanceCause(
-                ProvenanceStatus.ContentMismatch, Critic.FloorCauseKind.ProvenanceContentMismatch, Critic.FloorCauseClass.Governance);
+                ProvenanceStatus.ContentMismatch, Critic.FloorCauseKind.ProvenanceContentMismatch, FloorCauseClass.Governance);
 
         [TestMethod]
         public void ApplyMemoryFloor_SourceUnreadableClaim_IsInfrastructureCause()
             => AssertProvenanceCause(
-                ProvenanceStatus.SourceUnreadable, Critic.FloorCauseKind.ProvenanceSourceUnreadable, Critic.FloorCauseClass.Infrastructure);
+                ProvenanceStatus.SourceUnreadable, Critic.FloorCauseKind.ProvenanceSourceUnreadable, FloorCauseClass.Infrastructure);
 
         private static void AssertProvenanceCause(
-            ProvenanceStatus status, Critic.FloorCauseKind expectedKind, Critic.FloorCauseClass expectedClass)
+            ProvenanceStatus status, Critic.FloorCauseKind expectedKind, FloorCauseClass expectedClass)
         {
             // Arrange
             var mechanical = Critic.ComputeTypedFloor(OutcomeResult.Success, CriticTestBuilders.AllPassCriteria());
@@ -166,8 +168,8 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(
                 new[] { Critic.FloorCauseKind.RunStopped, Critic.FloorCauseKind.MemoryUnavailable },
                 floor.Causes.Select(c => c.Kind).ToArray());
-            Assert.IsTrue(floor.Has(Critic.FloorCauseClass.Mechanical));
-            Assert.IsTrue(floor.Has(Critic.FloorCauseClass.Infrastructure));
+            Assert.IsTrue(floor.Has(FloorCauseClass.Mechanical));
+            Assert.IsTrue(floor.Has(FloorCauseClass.Infrastructure));
             Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict, "two Concerns-weight causes never compound into Fail");
         }
 
@@ -180,7 +182,7 @@ namespace AQueen.Tests.Engine
             // Assert
             var cause = floor.Causes.Single();
             Assert.AreEqual(Critic.FloorCauseKind.EditUnseen, cause.Kind);
-            Assert.AreEqual(Critic.FloorCauseClass.Visibility, cause.Class);
+            Assert.AreEqual(FloorCauseClass.Visibility, cause.Class);
             Assert.AreEqual(2, cause.Count);
             Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict);
         }
@@ -194,8 +196,22 @@ namespace AQueen.Tests.Engine
             // Assert
             var cause = floor.Causes.Single();
             Assert.AreEqual(Critic.FloorCauseKind.DiskContentMismatch, cause.Kind);
-            Assert.AreEqual(Critic.FloorCauseClass.Governance, cause.Class);
+            Assert.AreEqual(FloorCauseClass.Governance, cause.Class);
             Assert.AreEqual(1, cause.Count);
+            Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict);
+        }
+
+        [TestMethod]
+        public void ApplyEvidenceFloor_DiskUnreadable_IsInfrastructureCause()
+        {
+            // Act
+            var floor = Critic.ApplyEvidenceFloor(Passing(), new Critic.EvidenceGaps(0, 0, DiskUnreadable: 2));
+
+            // Assert
+            var cause = floor.Causes.Single();
+            Assert.AreEqual(Critic.FloorCauseKind.DiskUnreadable, cause.Kind);
+            Assert.AreEqual(FloorCauseClass.Infrastructure, cause.Class);
+            Assert.AreEqual(2, cause.Count);
             Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict);
         }
 
@@ -208,7 +224,7 @@ namespace AQueen.Tests.Engine
             // Assert
             var cause = floor.Causes.Single();
             Assert.AreEqual(Critic.FloorCauseKind.TestsIncomplete, cause.Kind);
-            Assert.AreEqual(Critic.FloorCauseClass.Visibility, cause.Class);
+            Assert.AreEqual(FloorCauseClass.Visibility, cause.Class);
             Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict);
         }
 
@@ -241,11 +257,55 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public void CapsEscalation_OnlyInfrastructureCaps()
         {
-            Assert.IsTrue(Critic.CapsEscalation(Critic.FloorCauseClass.Infrastructure));
-            Assert.IsFalse(Critic.CapsEscalation(Critic.FloorCauseClass.Mechanical));
-            Assert.IsFalse(Critic.CapsEscalation(Critic.FloorCauseClass.Governance));
-            Assert.IsFalse(Critic.CapsEscalation(Critic.FloorCauseClass.Visibility));
-            Assert.AreEqual(4, Enum.GetValues<Critic.FloorCauseClass>().Length);
+            Assert.IsTrue(Critic.CapsEscalation(FloorCauseClass.Infrastructure));
+            Assert.IsFalse(Critic.CapsEscalation(FloorCauseClass.Mechanical));
+            Assert.IsFalse(Critic.CapsEscalation(FloorCauseClass.Governance));
+            Assert.IsFalse(Critic.CapsEscalation(FloorCauseClass.Visibility));
+            Assert.AreEqual(4, Enum.GetValues<FloorCauseClass>().Length);
+        }
+
+        [TestMethod]
+        public async Task ReviewAsync_StoppedRunAndOutageAndGovernance_ReportsEachCauseClassOnceInOrder()
+        {
+            // Act
+            var review = await Review(
+                OutcomeResult.Stopped, [Claim(ProvenanceStatus.SourceMissing), Claim(ProvenanceStatus.ContentMismatch)], "IOException")
+                .ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(
+                new[] { FloorCauseClass.Mechanical, FloorCauseClass.Governance, FloorCauseClass.Infrastructure },
+                review.FloorCauseClasses.ToArray());
+        }
+
+        [TestMethod]
+        public async Task ReviewAsync_CleanRun_ReportsNoCauseClasses()
+        {
+            // Act
+            var review = await Review(OutcomeResult.Success, null, null).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(review.FloorCauseClasses);
+        }
+
+        private static async Task<CriticReview> Review(
+            OutcomeResult runResult, IReadOnlyList<ProvenanceCheckResult> provenance, string memoryUnavailableReason)
+        {
+            var contract = CriticTestBuilders.ContractWithCriteria();
+            var gateway = new FakeModelGateway(_ => CriticTestBuilders.SubmitAssessmentResponse(0.95, "r"));
+            return await new Critic(gateway)
+                .ReviewAsync(
+                    contract,
+                    CriticTestBuilders.MinimalLedger(),
+                    runResult,
+                    CriticTestBuilders.AllPassCriteria(),
+                    CriticTestBuilders.NoDiff(),
+                    new AcceptanceInputs(CriticTestBuilders.EvidenceBundleFor(contract), true, Attempt: 1, MaxAttempts: 4),
+                    provenance,
+                    memoryUnavailableReason,
+                    rubricEvidence: null,
+                    CancellationToken.None)
+                .ConfigureAwait(false);
         }
 
         private static Critic.TypedFloor Passing()

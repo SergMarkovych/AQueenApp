@@ -366,7 +366,7 @@ public class MemoryProvenanceResolverTests
         Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(nameof(JsonException), results[0].Reason);
         Assert.AreEqual(CriticVerdict.Concerns, Critic.ApplyMemoryFloor(CriticVerdict.Pass, results, null));
-        Assert.AreEqual(Critic.FloorCauseClass.Governance, FloorClassOf(results));
+        Assert.AreEqual(FloorCauseClass.Governance, FloorClassOf(results));
     }
 
     [TestMethod]
@@ -398,10 +398,10 @@ public class MemoryProvenanceResolverTests
         // Assert
         Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(nameof(InvalidDataException), results[0].Reason);
-        Assert.AreEqual(Critic.FloorCauseClass.Governance, FloorClassOf(results));
+        Assert.AreEqual(FloorCauseClass.Governance, FloorClassOf(results));
     }
 
-    private static Critic.FloorCauseClass FloorClassOf(IReadOnlyList<ProvenanceCheckResult> results)
+    private static FloorCauseClass FloorClassOf(IReadOnlyList<ProvenanceCheckResult> results)
         => Critic.ApplyMemoryFloor(Critic.ComputeTypedFloor(OutcomeResult.Success, []), results, null).Causes.Single().Class;
 
     [TestMethod]
@@ -416,14 +416,14 @@ public class MemoryProvenanceResolverTests
 
         Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(nameof(FileNotFoundException), results[0].Reason);
-        Assert.AreEqual(Critic.FloorCauseClass.Governance, FloorClassOf(results));
+        Assert.AreEqual(FloorCauseClass.Governance, FloorClassOf(results));
     }
 
     [TestMethod]
-    [DataRow(typeof(FileNotFoundException), ProvenanceStatus.ContentMismatch, nameof(Critic.FloorCauseClass.Governance))]
-    [DataRow(typeof(DirectoryNotFoundException), ProvenanceStatus.ContentMismatch, nameof(Critic.FloorCauseClass.Governance))]
-    [DataRow(typeof(IOException), ProvenanceStatus.SourceUnreadable, nameof(Critic.FloorCauseClass.Infrastructure))]
-    [DataRow(typeof(UnauthorizedAccessException), ProvenanceStatus.SourceUnreadable, nameof(Critic.FloorCauseClass.Infrastructure))]
+    [DataRow(typeof(FileNotFoundException), ProvenanceStatus.ContentMismatch, nameof(FloorCauseClass.Governance))]
+    [DataRow(typeof(DirectoryNotFoundException), ProvenanceStatus.ContentMismatch, nameof(FloorCauseClass.Governance))]
+    [DataRow(typeof(IOException), ProvenanceStatus.SourceUnreadable, nameof(FloorCauseClass.Infrastructure))]
+    [DataRow(typeof(UnauthorizedAccessException), ProvenanceStatus.SourceUnreadable, nameof(FloorCauseClass.Infrastructure))]
     public async Task ResolveAsync_ProbeThrows_MissingSourceFileIsGovernance_UnreadableIsInfrastructure(
         Type exceptionType, ProvenanceStatus expectedStatus, string expectedClass)
     {
@@ -437,7 +437,7 @@ public class MemoryProvenanceResolverTests
         // Assert
         Assert.AreEqual(expectedStatus, results[0].Status);
         Assert.AreEqual(exceptionType.Name, results[0].Reason);
-        Assert.AreEqual(Enum.Parse<Critic.FloorCauseClass>(expectedClass), FloorClassOf(results));
+        Assert.AreEqual(Enum.Parse<FloorCauseClass>(expectedClass), FloorClassOf(results));
     }
 
     [TestMethod]
@@ -481,7 +481,7 @@ public class MemoryProvenanceResolverTests
         Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         var cause = floor.Causes.Single();
         Assert.AreEqual(Critic.FloorCauseKind.ProvenanceContentMismatch, cause.Kind);
-        Assert.AreEqual(Critic.FloorCauseClass.Governance, cause.Class);
+        Assert.AreEqual(FloorCauseClass.Governance, cause.Class);
     }
 
     [TestMethod]
@@ -501,7 +501,7 @@ public class MemoryProvenanceResolverTests
         // Assert
         Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(MemoryProvenanceResolver.NoGoalReason, results[0].Reason);
-        Assert.AreEqual(Critic.FloorCauseClass.Governance, floor.Causes.Single().Class);
+        Assert.AreEqual(FloorCauseClass.Governance, floor.Causes.Single().Class);
     }
 
     // A probe that throws only for a designated run id; every other id reads as a real
