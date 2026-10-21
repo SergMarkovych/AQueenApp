@@ -64,6 +64,19 @@ Assert-Equal 'Full' (Resolve-RowLane ([pscustomobject]@{ fixture = 'x' })) 'lega
 Assert-Equal 'n/a'  (Resolve-RowLane ([pscustomobject]@{ runMode = 'APrime' })) 'APrime has no lane'
 Assert-Equal 'Light' (Resolve-RowLane ([pscustomobject]@{ runMode = 'Governed'; lane = 'Light' })) 'recorded lane kept'
 
+Write-Host 'outcome lane fields (ADR-0023 Phase 1)' -ForegroundColor Cyan
+$shadow = Get-OutcomeLaneFields -Outcome ('{"result":"success","lane":"Full","resolvedLane":"Light","effectiveRiskClass":"low","riskFloorRules":[]}' | ConvertFrom-Json) -RunMode 'Governed'
+Assert-Equal 'Full'  $shadow.lane 'row lane = the lane the run executed'
+Assert-Equal 'Light' $shadow.resolvedLane 'row resolvedLane = the shadow lane'
+Assert-Equal 'low'   $shadow.effectiveRiskClass 'row effectiveRiskClass from the outcome'
+$legacy = Get-OutcomeLaneFields -Outcome ('{"result":"success"}' | ConvertFrom-Json) -RunMode 'Governed'
+Assert-Equal 'Full' $legacy.lane 'pre-Phase-1 Governed outcome -> Full'
+Assert-Equal $null  $legacy.resolvedLane 'pre-Phase-1 outcome has no resolvedLane'
+Assert-Equal $null  $legacy.effectiveRiskClass 'pre-Phase-1 outcome has no effectiveRiskClass'
+$aprime = Get-OutcomeLaneFields -Outcome ('{"result":"success"}' | ConvertFrom-Json) -RunMode 'APrime'
+Assert-Equal $null $aprime.lane 'APrime has no lane'
+Assert-Equal 'Full' (Get-OutcomeLaneFields -Outcome $null -RunMode 'Governed').lane 'Governed run with no outcome -> Full'
+
 Write-Host 'rule of three, median, McNemar' -ForegroundColor Cyan
 Assert-Equal 5.8   (Get-RuleOfThreeUpperPct -N 52) '0 of 52 -> <= 5.8% (ADR-0023 D6 example)'
 Assert-Equal 100.0 (Get-RuleOfThreeUpperPct -N 2) 'bound capped at 100%'

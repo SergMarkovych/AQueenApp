@@ -3,6 +3,8 @@ using AQueen.App.BackgroundTasks;
 using AQueen.App.DependencyInjection;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
+using AQueen.App.Engine.Deliberation;
+using AQueen.Tests.TestBase;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -69,6 +71,10 @@ namespace AQueen.Tests.Engine
             // it here too — the same singleton AddRunInfrastructure adds — so this minimal
             // engine-only graph still validates under ValidateOnBuild.
             services.AddSingleton<IRunChannelMap, RunChannelMap>();
+
+            // ADR-0023: the Queen reads the project-default risk hint. AddRunInfrastructure
+            // registers the project-backed source; this engine-only graph has no project store.
+            services.AddSingleton<IRunRiskHintSource>(FixedRiskHint.None);
 
             // ValidateOnBuild walks every registration — this is the exact point
             // the ambiguous-constructor error throws if IExecutionAnt is reverted

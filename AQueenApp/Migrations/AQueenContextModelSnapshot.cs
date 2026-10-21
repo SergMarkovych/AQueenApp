@@ -33,6 +33,10 @@ namespace AQueen.App.Migrations
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("DefaultRiskHint")
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("DefaultRunMode")
                         .IsRequired()
                         .HasMaxLength(20)

@@ -18,6 +18,8 @@ namespace AQueen.App.Data.Projects
 
         public RunMode DefaultRunMode { get; init; }
 
+        public RiskClass? DefaultRiskHint { get; init; }
+
         public required DateTimeOffset CreatedAt { get; init; }
 
         public bool Archived { get; init; }
@@ -30,7 +32,8 @@ namespace AQueen.App.Data.Projects
         string WorkingDir,
         string NormalizedWorkingDir,
         string ChannelId,
-        RunMode DefaultRunMode);
+        RunMode DefaultRunMode,
+        RiskClass? DefaultRiskHint = null);
 
     public enum ProjectWriteStatus
     {

@@ -96,6 +96,7 @@ const CHECK_KINDS = {
 };
 
 const MODES = { governed: 'Governed', a_prime: 'Baseline' };
+const RISK_HINTS = { low: 'Low', medium: 'Medium', high: 'High' };
 
 const $ = (id) => document.getElementById(id);
 const narrowLayout = window.matchMedia('(max-width: 860px)');
@@ -890,6 +891,7 @@ function friendlyApiError(err) {
     if (/^channelId must be at most/i.test(message)) return { field: 'channel', text: `Use a Telegram chat id of up to ${max ? max[1] : 'a few hundred'} characters.` };
     if (/^channelId/i.test(message)) return { field: 'channel', text: "The Telegram chat id has characters that can't be used." };
     if (/^defaultRunMode/i.test(message)) return { field: 'general', text: 'Pick Governed or Baseline.' };
+    if (/^defaultRiskHint/i.test(message)) return { field: 'general', text: 'Pick a risk hint: none, low, medium or high.' };
     if (/^workingDir must be at most/i.test(message)) return { field: 'folder', text: 'This folder path is too long.' };
     if (/absolute path/i.test(message)) return { field: 'folder', text: 'Use a full folder path, like D:\\Git\\my-project.' };
     if (/network paths/i.test(message)) return { field: 'folder', text: "Network folders aren't supported. Use a folder on this computer." };
@@ -3791,6 +3793,7 @@ function openProjectDialog(prefill, project) {
   $('project-name').value = editing ? projectEditing.name : (pre && pre.name) || '';
   $('project-folder').value = editing ? projectEditing.workingDir : pre ? pre.folder : '';
   $('project-mode').value = editing && own(MODES, projectEditing.defaultRunMode) ? projectEditing.defaultRunMode : 'governed';
+  $('project-risk').value = editing && own(RISK_HINTS, projectEditing.defaultRiskHint) ? projectEditing.defaultRiskHint : '';
   $('project-channel').value = editing ? projectEditing.channelId || '' : '';
   syncProjectDialog();
   openDialog($('project-dialog'), $('project-name'));
@@ -3887,7 +3890,8 @@ async function onSaveProject(event) {
   if (!workingDir) fieldError($('project-folder-error'), $('project-folder'), 'Choose the project folder.');
   if (!name || !workingDir) { (name ? $('project-folder') : $('project-name')).focus(); return; }
 
-  const request = { name, workingDir, defaultRunMode: $('project-mode').value };
+  const riskHint = $('project-risk').value;
+  const request = { name, workingDir, defaultRunMode: $('project-mode').value, defaultRiskHint: own(RISK_HINTS, riskHint) ? riskHint : null };
   const channelId = $('project-channel').value.trim();
   if (channelId) request.channelId = channelId;
 

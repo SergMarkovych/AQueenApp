@@ -48,4 +48,12 @@ public sealed record Outcome(
     // The exception type of a failed post-verdict memory write. Recorded after the Critic
     // verdict and never changes it. Null (omitted from JSON) when the write succeeded or was
     // never attempted, and for every outcome.json written before the field existed.
-    string? MemoryWriteFailure = null);
+    string? MemoryWriteFailure = null,
+    // ADR-0023 Phase 1: Lane is the lane the run executed in (always Full in Phase 1);
+    // ResolvedLane is the lane the risk policy selects, recorded in shadow; RiskFloorRules
+    // lists the floor rules that fired. All null (omitted from JSON) on A-prime outcomes
+    // and on every outcome.json written before the fields existed.
+    GovernanceLane? Lane = null,
+    GovernanceLane? ResolvedLane = null,
+    RiskClass? EffectiveRiskClass = null,
+    IReadOnlyList<RiskFloorRule>? RiskFloorRules = null);
