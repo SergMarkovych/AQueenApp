@@ -417,11 +417,23 @@ public sealed class Critic
         FloorCauseClass.Mechanical or FloorCauseClass.Governance or FloorCauseClass.Visibility => false,
     };
 
-    // AB#776: an unparseable store record is corruption or a planted line, not an outage.
+    // AB#776: only an IO or access failure is an outage, as in MemoryProvenanceResolver. A
+    // missing file was deleted, and any other failure (an unparseable line, or one that parses
+    // and then breaks recall) is corruption or a planted record.
+    private static readonly HashSet<string> MemoryOutageReasons = new(StringComparer.Ordinal)
+    {
+        nameof(IOException),
+        nameof(EndOfStreamException),
+        nameof(PathTooLongException),
+        nameof(FileLoadException),
+        nameof(DriveNotFoundException),
+        nameof(UnauthorizedAccessException),
+    };
+
     private static FloorCauseKind MemoryFailureCause(string reason)
-        => reason is nameof(JsonException) or nameof(InvalidDataException)
-            ? FloorCauseKind.MemoryStoreCorrupt
-            : FloorCauseKind.MemoryUnavailable;
+        => MemoryOutageReasons.Contains(reason)
+            ? FloorCauseKind.MemoryUnavailable
+            : FloorCauseKind.MemoryStoreCorrupt;
 
     private static FloorCauseKind? ProvenanceCause(ProvenanceStatus status) => status switch
     {
@@ -1013,7 +1025,7 @@ public sealed class Critic
         if (memoryUnavailableReason is not null && MemoryFailureCause(memoryUnavailableReason) == FloorCauseKind.MemoryStoreCorrupt)
         {
             sb.Append("\nMemory recall: ARMED but the memory store is CORRUPT (").Append(memoryUnavailableReason).Append(").\n");
-            sb.Append("Memory-rule: the memory store holds a record that cannot be parsed, so NO prior-run ");
+            sb.Append("Memory-rule: the memory store holds a record that cannot be parsed or used, so NO prior-run ");
             sb.Append("claims were recalled and none were provenance-checked. Do NOT assume prior-run context ");
             sb.Append("was consulted, and treat any continuity with earlier runs as unsupported. A corrupt ");
             sb.Append("store is a governance signal (the store may have been tampered with), not an ");
