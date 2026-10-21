@@ -246,9 +246,25 @@ namespace AQueen.Tests.Data.Projects
             public AQueenContext CreateDbContext() => new(options);
         }
 
+        [TestMethod]
+        public void DefaultRiskHint_RoundTrips_AndUpdateReplacesIt()
+        {
+            // Arrange
+            var store = new EfProjectStore(Factory, SteppingClockFrom(Start));
+
+            // Act
+            var created = store.Create(Draft("Alpha", Dir("alpha"), hint: RiskClass.Low)).Project;
+            var readBack = store.Get(created.ProjectId).DefaultRiskHint;
+            store.Update(created.ProjectId, Draft("Alpha", Dir("alpha")));
+
+            // Assert
+            Assert.AreEqual(RiskClass.Low, readBack);
+            Assert.IsNull(store.Get(created.ProjectId).DefaultRiskHint, "an update without a hint clears it");
+        }
+
         private static string Dir(string name) => Path.Combine(Path.GetTempPath(), "aqueen-store-tests", name);
 
-        private static ProjectDraft Draft(string name, string workingDir, string channelId = null, RunMode mode = RunMode.Governed)
-            => new(name, workingDir, StubWorkingDirPolicy.Unconfigured.ResolveRealPath(workingDir), channelId, mode);
+        private static ProjectDraft Draft(string name, string workingDir, string channelId = null, RunMode mode = RunMode.Governed, RiskClass? hint = null)
+            => new(name, workingDir, StubWorkingDirPolicy.Unconfigured.ResolveRealPath(workingDir), channelId, mode, hint);
     }
 }

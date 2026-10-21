@@ -91,6 +91,25 @@ namespace AQueen.Tests.Integration
             Assert.IsTrue(body.Length > 0, $"{path} is empty");
         }
 
+        // ADR-0023: PUT replaces the project, so the project dialog must carry the risk hint
+        // or every dashboard edit would clear it.
+        [TestMethod]
+        public async Task ProjectDialog_CarriesTheRiskHint()
+        {
+            // Act
+            var body = await _client.GetStringAsync(new Uri("/", UriKind.Relative));
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            StringAssert.Contains(body, "<select id=\"project-risk\"");
+            foreach (var value in new[] { "", "low", "medium", "high" })
+            {
+                StringAssert.Contains(body, $"<option value=\"{value}\"", $"the risk hint select is missing \"{value}\"");
+            }
+            StringAssert.Contains(script, "$('project-risk').value = editing && own(RISK_HINTS, projectEditing.defaultRiskHint)");
+            StringAssert.Contains(script, "defaultRiskHint: own(RISK_HINTS, riskHint) ? riskHint : null");
+        }
+
         [TestMethod]
         public async Task GetAppJs_NeverRendersThroughInnerHtml()
         {

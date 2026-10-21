@@ -160,6 +160,30 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
+        public bool TryResolveSingle(string answer, Func<string, bool> inScope, out string runId, out IReadOnlyList<string> awaitingRunIds)
+        {
+            ArgumentNullException.ThrowIfNull(inScope);
+
+            // Same atomicity argument as the unscoped overload: the in-scope count and the
+            // resolve happen under one hold of the gate. A resolved-but-not-yet-released
+            // slot is not awaiting (as in TryGetPendingQuestion).
+            lock (_gate)
+            {
+                var awaiting = _pending
+                    .Where(entry => !entry.Value.Completion.Task.IsCompleted && inScope(entry.Key))
+                    .ToList();
+                awaitingRunIds = [.. awaiting.Select(entry => entry.Key)];
+                if (awaiting.Count == 1 && awaiting[0].Value.Completion.TrySetResult(answer))
+                {
+                    runId = awaiting[0].Key;
+                    return true;
+                }
+
+                runId = null;
+                return false;
+            }
+        }
+
         // AB#518: sending the question is best-effort on the NETWORK call only. A Comms
         // outage (service down — HttpRequestException "connection refused") must NOT
         // propagate out of the run: it would crash RunExecutionService and leave the run

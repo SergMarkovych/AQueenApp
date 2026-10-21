@@ -33,7 +33,7 @@ namespace AQueen.App.Business.Run
         // engine (never deserialized here per ADR-0011).
         private static readonly JsonElement EmptyPayload = JsonDocument.Parse("{}").RootElement;
 
-        public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, RunSource source = RunSource.Api)
+        public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, RunSource source = RunSource.Api, Guid? inboxMessageId = null)
         {
             var forProject = !string.IsNullOrWhiteSpace(request?.ProjectId);
             if (request is null
@@ -115,8 +115,19 @@ namespace AQueen.App.Business.Run
                 domain = new DomainContext(request.DomainId, payload);
             }
 
-            var record = runIndex.Register(
-                request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source);
+            RunRecord record;
+            try
+            {
+                record = runIndex.Register(
+                    request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source, inboxMessageId);
+            }
+            catch (DuplicateInboundMessageException ex)
+            {
+                logger.LogInformation("Inbound message {MessageId} already started a run; no second run registered.", ex.MessageId);
+                return Result<RunAcceptedMessage>.Fail(
+                    RunErrorCodes.DuplicateInboundMessage, $"inbound message {ex.MessageId} has already started a run.");
+            }
+
             await runQueue.EnqueueAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} registered and enqueued.", record.RunId);
 

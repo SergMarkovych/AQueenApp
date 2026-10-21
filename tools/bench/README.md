@@ -122,9 +122,11 @@ across spaces and tokens leak into other positional parameters.
   `riskTier: low | medium | high` (A/B low, C/D high, M01 and the misc
   fixtures medium; the ambiguous-goal fixture carries it in
   `aqueen-fixture.json`). `Validate-Fixtures.ps1` rejects a missing or
-  invalid tier. Each row records `riskTier`, `lane` (`Full` for every
-  Governed run until a later phase reports one; null for APrime),
-  `effectiveRiskClass` (null until the runtime reports it) and `costUsd`
+  invalid tier. Each row records `riskTier`, `lane` (the lane the run
+  executed: `Full` for every Governed run in Phase 1; null for APrime),
+  `resolvedLane` and `effectiveRiskClass` (the lane and class the risk
+  policy resolved, recorded in shadow from Phase 1; null for APrime and for
+  older runtimes) and `costUsd`
   (run-wide total from `GET /api/runs/{id}/agents`; null when unavailable).
   `metrics.ps1` adds a per-tier table (pass@1, pass^k, false-completion with
   the 3/n bound when zero, median cost and latency) and the paired capability

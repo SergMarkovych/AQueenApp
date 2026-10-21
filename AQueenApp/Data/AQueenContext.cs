@@ -20,6 +20,8 @@ namespace AQueen.App.Data
 
         public DbSet<RunBindingEntity> RunBindings { get; set; }
 
+        public DbSet<InboxReceiptEntity> InboxReceipts { get; set; }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             // No HasDefaultSchema — the SQLite provider does not support schemas.
@@ -52,6 +54,7 @@ namespace AQueen.App.Data
                 entity.Property(x => x.NormalizedWorkingDir).IsRequired().HasMaxLength(1000);
                 entity.Property(x => x.ChannelId).HasMaxLength(100);
                 entity.Property(x => x.DefaultRunMode).HasConversion<string>().HasMaxLength(20);
+                entity.Property(x => x.DefaultRiskHint).HasConversion<string>().HasMaxLength(20);
             });
 
             // ADR-0021 D1: the (channel, thread) index serves inbound topic routing.
@@ -62,6 +65,18 @@ namespace AQueen.App.Data
                 entity.Property(x => x.RunId).HasMaxLength(26);
                 entity.Property(x => x.ChannelId).IsRequired().HasMaxLength(200);
                 entity.HasIndex(x => new { x.ChannelId, x.ThreadId });
+            });
+
+            // ADR-0021 D2: the MessageId primary key is the dedupe guard; the
+            // ProcessedAtUtc index serves the retention prune.
+            modelBuilder.Entity<InboxReceiptEntity>(entity =>
+            {
+                entity.ToTable("InboxReceipt");
+                entity.HasKey(x => x.MessageId);
+                entity.Property(x => x.MessageId).ValueGeneratedNever();
+                entity.Property(x => x.Kind).HasConversion<string>().HasMaxLength(20);
+                entity.Property(x => x.RunId).HasMaxLength(26);
+                entity.HasIndex(x => x.ProcessedAtUtc);
             });
         }
     }

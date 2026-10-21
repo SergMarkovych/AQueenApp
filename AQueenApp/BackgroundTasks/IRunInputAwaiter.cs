@@ -40,5 +40,20 @@ namespace AQueen.App.BackgroundTasks
         // because the answer can't be attributed unambiguously. Out of scope here:
         // multi-run per-run-topic addressing, which is the tracked follow-up.
         bool TryResolveSingle(string answer);
+
+        // AB#840: the single-awaiter fallback scoped to the runs `inScope` accepts (the
+        // inbox consumer passes "bound to the answer's channel"). An unscoped fallback
+        // let an answer in one project's chat resolve another project's lone awaiter.
+        // Resolves only when EXACTLY ONE in-scope run is awaiting, as one atomic step.
+        // runId is the run resolved (null otherwise); awaitingRunIds lists the in-scope
+        // runs that were awaiting, so the caller can tell "none" from "several".
+        // Default resolves nothing, so an awaiter that does not support scoping never
+        // resolves an answer across channels.
+        bool TryResolveSingle(string answer, Func<string, bool> inScope, out string runId, out IReadOnlyList<string> awaitingRunIds)
+        {
+            runId = null;
+            awaitingRunIds = [];
+            return false;
+        }
     }
 }

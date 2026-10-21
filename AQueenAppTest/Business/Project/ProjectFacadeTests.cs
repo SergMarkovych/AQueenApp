@@ -152,6 +152,74 @@ namespace AQueen.Tests.Business.Project
             Assert.AreEqual(ProjectErrorCodes.Invalid, result.Error.Code);
         }
 
+        // ADR-0023: the owner's project-level risk hint; there is no per-run field.
+        [TestMethod]
+        public async Task CreateProjectAsync_DefaultRiskHint_IsStoredAndReturned()
+        {
+            // Arrange
+            var request = Request("Alpha", _dirA);
+            request.DefaultRiskHint = RiskClass.Low;
+
+            // Act
+            var result = await _facade.CreateProjectAsync(request).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual(RiskClass.Low, result.Value.DefaultRiskHint);
+            Assert.AreEqual(RiskClass.Low, _store.Get(result.Value.ProjectId).DefaultRiskHint);
+        }
+
+        [TestMethod]
+        public async Task CreateProjectAsync_NoDefaultRiskHint_IsNull()
+        {
+            // Act
+            var result = await _facade.CreateProjectAsync(Request("Alpha", _dirA)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.IsNull(result.Value.DefaultRiskHint);
+        }
+
+        [TestMethod]
+        public async Task UpdateProjectAsync_SetsThenClearsTheDefaultRiskHint()
+        {
+            // Arrange
+            var created = await _facade.CreateProjectAsync(Request("Alpha", _dirA)).ConfigureAwait(false);
+            var set = Request("Alpha", _dirA);
+            set.DefaultRiskHint = RiskClass.High;
+
+            // Act
+            var afterSet = await _facade.UpdateProjectAsync(created.Value.ProjectId, set).ConfigureAwait(false);
+            var afterClear = await _facade.UpdateProjectAsync(created.Value.ProjectId, Request("Alpha", _dirA)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(afterSet.IsSuccess, afterSet.Error?.Message);
+            Assert.AreEqual(RiskClass.High, afterSet.Value.DefaultRiskHint);
+            Assert.IsTrue(afterClear.IsSuccess, afterClear.Error?.Message);
+            Assert.IsNull(afterClear.Value.DefaultRiskHint, "PUT replaces the project: an omitted hint clears it");
+            Assert.IsNull(_store.Get(created.Value.ProjectId).DefaultRiskHint);
+        }
+
+        [TestMethod]
+        [DataRow(RiskClass.Blocked)]
+        [DataRow((RiskClass)42)]
+        public async Task CreateAndUpdate_InvalidDefaultRiskHint_FailInvalid(RiskClass hint)
+        {
+            // Arrange
+            var created = await _facade.CreateProjectAsync(Request("Alpha", _dirA)).ConfigureAwait(false);
+            var request = Request("Beta", _dirB);
+            request.DefaultRiskHint = hint;
+
+            // Act
+            var create = await _facade.CreateProjectAsync(request).ConfigureAwait(false);
+            var update = await _facade.UpdateProjectAsync(created.Value.ProjectId, request).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(ProjectErrorCodes.Invalid, create.Error?.Code);
+            Assert.AreEqual(ProjectErrorCodes.Invalid, update.Error?.Code);
+            Assert.IsNull(_store.Get(created.Value.ProjectId).DefaultRiskHint, "a rejected PUT writes nothing");
+        }
+
         [TestMethod]
         public async Task CreateProjectAsync_WorkingDirOutsideAllowedRoots_FailsWorkingDirNotAllowed()
         {

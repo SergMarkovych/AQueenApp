@@ -109,6 +109,7 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddSingleton<IRunCompletionNotifier>(new UnusedCompletionNotifier());
             services.AddSingleton(topicMap);
             services.AddSingleton<IRunChannelMap>(new RunChannelMap());
+            services.AddSingleton<AQueen.App.Data.Runs.IInboxReceiptStore>(new AQueen.App.Data.Runs.InMemoryInboxReceiptStore(TimeProvider.System));
             var provider = services.BuildServiceProvider();
 
             return new CommsInboxConsumer(
@@ -227,13 +228,13 @@ namespace AQueen.Tests.BackgroundTasks
         // these throw so an accidental call surfaces instead of passing silently.
         private sealed class UnusedRunStarter : IInboxRunStarter
         {
-            public Task<Result<string>> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
+            public Task<Result<string>> StartAsync(string goal, string workingDir, string channelId, Guid? inboxMessageId, CancellationToken ct)
                 => throw new NotSupportedException("The answer path never starts a run.");
         }
 
         private sealed class UnusedRunFacade : IRunFacade
         {
-            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api)
+            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null)
                 => throw new NotSupportedException("Unused in the answer path.");
 
             public Task<Result<RunMessage>> GetRunAsync(string runId)
