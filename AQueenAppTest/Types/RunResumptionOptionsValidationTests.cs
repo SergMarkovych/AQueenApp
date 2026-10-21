@@ -8,7 +8,8 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace AQueen.Tests.Types
 {
     // AB#838: RunResumption:PendingRequeueWindow bounds how old a run still Pending at
-    // boot may be and still be re-enqueued. Absent = 24h; negative or misspelled fails.
+    // boot may be and still be re-enqueued. Absent = 24h; negative, over 365 days or
+    // misspelled fails.
     [TestClass]
     public class RunResumptionOptionsValidationTests
     {
@@ -43,6 +44,47 @@ namespace AQueen.Tests.Types
         {
             // Retrieve
             using var provider = Build(new Dictionary<string, string> { ["RunResumption:PendingRequeueWindow"] = "-01:00:00" });
+
+            // Capture
+            var thrown = Assert.ThrowsExactly<OptionsValidationException>(
+                () => provider.GetRequiredService<IOptions<RunResumptionOptions>>().Value);
+
+            // Assert
+            StringAssert.Contains(thrown.Message, "RunResumption:PendingRequeueWindow");
+        }
+
+        [TestMethod]
+        public void Validate_MaxValueWindow_IsRejected()
+        {
+            // Retrieve
+            var options = new RunResumptionOptions { PendingRequeueWindow = TimeSpan.MaxValue };
+
+            // Capture
+            var error = RunResumptionOptions.Validate(options);
+
+            // Assert
+            Assert.IsNotNull(error);
+            StringAssert.Contains(error, "RunResumption:PendingRequeueWindow");
+        }
+
+        [TestMethod]
+        public void Validate_TheUpperBound_IsAccepted()
+        {
+            // Retrieve
+            var options = new RunResumptionOptions { PendingRequeueWindow = RunResumptionOptions.MaxPendingRequeueWindow };
+
+            // Capture
+            var error = RunResumptionOptions.Validate(options);
+
+            // Assert
+            Assert.IsNull(error);
+        }
+
+        [TestMethod]
+        public void AddConfigurations_WindowOverAYear_FailsOptionsValidation()
+        {
+            // Retrieve
+            using var provider = Build(new Dictionary<string, string> { ["RunResumption:PendingRequeueWindow"] = "366.00:00:00" });
 
             // Capture
             var thrown = Assert.ThrowsExactly<OptionsValidationException>(

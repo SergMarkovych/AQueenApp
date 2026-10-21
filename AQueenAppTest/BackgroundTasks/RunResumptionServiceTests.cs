@@ -482,6 +482,33 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(RunInterruption.StalePendingReason, _index.Get(outside).Error);
         }
 
+        // The age compare cannot underflow: the largest window validation allows, and one
+        // that bypasses validation altogether, re-enqueue every Pending run and leave the
+        // AB#828 close pass running.
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task Scan_VeryLargeWindow_RequeuesEveryPendingRun_AndStillClosesNotResumedRuns(bool unvalidatedMaxValue)
+        {
+            // Arrange
+            var now = DateTimeOffset.UtcNow;
+            var old = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddDays(-300)).ConfigureAwait(false);
+            var recent = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddHours(-1)).ConfigureAwait(false);
+            var neverStarted = await Seed(RunStatus.Running, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var queue = new RunQueue();
+            var window = unvalidatedMaxValue ? TimeSpan.MaxValue : RunResumptionOptions.MaxPendingRequeueWindow;
+            var options = new RunResumptionOptions { PendingRequeueWindow = window };
+
+            // Act
+            await Build(queue, resumptionOptions: options).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { old, recent }, enqueued);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(neverStarted).Status, "the close pass still ran");
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(neverStarted).Error);
+        }
+
         // A boot that dies before the executor claims anything leaves a recent Pending row
         // Pending: the next boot enqueues it exactly once more, and a row already failed as
         // stale is neither failed again nor enqueued.

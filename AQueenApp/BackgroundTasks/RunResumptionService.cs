@@ -162,7 +162,7 @@ namespace AQueen.App.BackgroundTasks
         private async Task RequeuePendingRunsAsync(
             IReadOnlyList<RunRecord> records, Dictionary<string, RunBinding> awaitingNotice, HashSet<string> resumed, CancellationToken ct)
         {
-            var staleBefore = clock.GetUtcNow() - _pendingRequeueWindow;
+            var now = clock.GetUtcNow();
             var pending = records
                 .Where(r => r.Status == RunStatus.Pending)
                 .OrderBy(r => r.CreatedAt)
@@ -173,7 +173,7 @@ namespace AQueen.App.BackgroundTasks
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    if (record.CreatedAt >= staleBefore)
+                    if (now - record.CreatedAt <= _pendingRequeueWindow)
                     {
                         await RequeuePendingRunAsync(record, awaitingNotice.GetValueOrDefault(record.RunId), ct).ConfigureAwait(false);
                         resumed.Add(record.RunId);

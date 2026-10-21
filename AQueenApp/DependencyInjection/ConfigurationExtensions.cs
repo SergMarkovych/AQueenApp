@@ -58,7 +58,7 @@ public static partial class ServicesExtensions
             .Bind(configuration.GetSection(RunResumptionOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
             .Validate(
                 options => RunResumptionOptions.Validate(options) is null,
-                $"{RunResumptionOptions.SectionName}:{nameof(RunResumptionOptions.PendingRequeueWindow)} must not be negative.")
+                $"{RunResumptionOptions.SectionName}:{nameof(RunResumptionOptions.PendingRequeueWindow)} must be between 0 and {RunResumptionOptions.MaxPendingRequeueWindow.TotalDays} days.")
             .ValidateOnStart();
 
         // AB#818: what an aqueen-fixture.json may copy and run. Same fail-loud shape
