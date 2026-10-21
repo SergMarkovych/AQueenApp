@@ -38,8 +38,10 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("Stopped", index.StoppedWith, "The run must be marked Stopped (not Failed) on cancellation.");
         }
 
+        // ADR-0021 D1: an interruption is not a completion — the run keeps its binding
+        // and open topic for the resume, so the owner is not told it finished.
         [TestMethod]
-        public async Task HostShutdown_CleansUpThenRethrows()
+        public async Task HostShutdown_RethrowsWithoutCompletionCleanup()
         {
             // Retrieve
             var notifier = new RecordingNotifier();
@@ -51,11 +53,11 @@ namespace AQueen.Tests.BackgroundTasks
             // Capture — the host (stopping) token is cancelled: shutdown.
             var rethrow = await service.HandleRunCancellationAsync("run-1", host.Token).ConfigureAwait(false);
 
-            // Assert — cleanup still ran (owner told Interrupted), and the caller must
-            // re-throw to preserve shutdown semantics.
-            Assert.IsTrue(rethrow, "Host shutdown must re-throw after cleanup.");
-            Assert.AreEqual(1, notifier.Completed.Count, "Cleanup must run before propagating on shutdown.");
-            Assert.AreEqual("Interrupted", notifier.Completed[0].Status, "A host-shutdown status must be honest: Interrupted.");
+            // Assert — the run is recorded Interrupted (resumable), nobody is told it
+            // finished, and the caller must re-throw to preserve shutdown semantics.
+            Assert.IsTrue(rethrow, "Host shutdown must re-throw.");
+            Assert.AreEqual("Interrupted", index.StoppedWith, "A host-shutdown stop must be recorded as Interrupted.");
+            Assert.AreEqual(0, notifier.Completed.Count, "An interrupted run must not get a completion notice.");
         }
 
         [TestMethod]

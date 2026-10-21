@@ -524,8 +524,12 @@ namespace AQueen.Tests.Engine
                 runStore,
                 queue,
                 new RunChannelMap(),
+                new RunTopicMap(),
+                new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System),
+                AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.InboxConsumerOptions()),
+                TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
         private static async Task<List<string>> DrainQueueAsync(RunQueue queue)

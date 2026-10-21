@@ -142,7 +142,36 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsNull(channelMap.Get("01ABCDEF2222GGGG"), "The channel binding must be cleared at completion.");
         }
 
-        private static OwnerRunCompletionNotifier Build(ICommsClient comms, IRunTopicMap topicMap = null, IRunChannelMap channelMap = null)
+        // ADR-0021: a failure to record the delivered notice must not skip the topic
+        // close or leave the run in the maps.
+        [TestMethod]
+        public async Task MarkNotifiedThrows_StillClosesTheTopic_AndClearsTheMaps()
+        {
+            // Arrange
+            var comms = new FakeCommsClient();
+            var topicMap = new RunTopicMap();
+            topicMap.Set("01ABCDEF2222GGGG", "comms", 9001);
+            var channelMap = new RunChannelMap();
+            channelMap.Set("01ABCDEF2222GGGG", "comms");
+            var store = new ThrowingMarkStore();
+            store.Bind("01ABCDEF2222GGGG", "comms");
+            var notifier = Build(comms, topicMap, channelMap, store);
+            notifier.Register("01ABCDEF2222GGGG", "do work");
+
+            // Act
+            await notifier.NotifyCompletedAsync("01ABCDEF2222GGGG", "Succeeded", null, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, comms.Notifications.Count);
+            CollectionAssert.AreEqual(new[] { 9001 }, comms.ClosedThreadIds);
+            Assert.IsNull(topicMap.GetThreadId("01ABCDEF2222GGGG"));
+            Assert.IsNull(channelMap.Get("01ABCDEF2222GGGG"));
+            Assert.IsNotNull(store.Get("01ABCDEF2222GGGG").TopicClosedAt);
+        }
+
+        private static OwnerRunCompletionNotifier Build(
+            ICommsClient comms, IRunTopicMap topicMap = null, IRunChannelMap channelMap = null, AQueen.App.Data.Runs.IRunBindingStore store = null)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
@@ -152,8 +181,27 @@ namespace AQueen.Tests.BackgroundTasks
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 topicMap ?? new RunTopicMap(),
                 channelMap ?? new RunChannelMap(),
+                store ?? new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System),
                 Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = "owner" }),
                 NullLogger<OwnerRunCompletionNotifier>.Instance);
+        }
+
+        // Delegates to the in-memory store but fails to record a delivered notice.
+        private sealed class ThrowingMarkStore : AQueen.App.Data.Runs.IRunBindingStore
+        {
+            private readonly AQueen.App.Data.Runs.InMemoryRunBindingStore _inner = new(TimeProvider.System);
+
+            public void Bind(string runId, string channelId) => _inner.Bind(runId, channelId);
+
+            public void SetTopic(string runId, int threadId) => _inner.SetTopic(runId, threadId);
+
+            public bool MarkCompletionNotified(string runId) => throw new InvalidOperationException("Simulated database failure.");
+
+            public void MarkTopicClosed(string runId) => _inner.MarkTopicClosed(runId);
+
+            public AQueen.App.Data.Runs.RunBinding Get(string runId) => _inner.Get(runId);
+
+            public IReadOnlyList<AQueen.App.Data.Runs.RunBinding> GetAwaitingCompletionNotice() => _inner.GetAwaitingCompletionNotice();
         }
 
         // Minimal ICommsClient fake: captures Notify + CloseTopic calls; poll/ask/create

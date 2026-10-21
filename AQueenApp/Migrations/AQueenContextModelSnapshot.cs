@@ -58,6 +58,36 @@ namespace AQueen.App.Migrations
                     b.ToTable("Project", (string)null);
                 });
 
+            modelBuilder.Entity("AQueen.App.Data.Runs.RunBindingEntity", b =>
+                {
+                    b.Property<string>("RunId")
+                        .HasMaxLength(26)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset>("BoundAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ChannelId")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("CompletionNotifiedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("ThreadId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset?>("TopicClosedAt")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("RunId");
+
+                    b.HasIndex("ChannelId", "ThreadId");
+
+                    b.ToTable("RunBinding", (string)null);
+                });
+
             modelBuilder.Entity("AQueen.App.Data.Runs.RunEntity", b =>
                 {
                     b.Property<string>("RunId")

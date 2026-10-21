@@ -169,6 +169,7 @@ namespace AQueen.Tests.BackgroundTasks
                     _provider.GetRequiredService<IServiceScopeFactory>(),
                     TopicMap,
                     ChannelMap,
+                    new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System),
                     _options,
                     NullLogger<OwnerRunCompletionNotifier>.Instance);
             }

@@ -158,8 +158,12 @@ namespace AQueen.Tests.EnginePersistence
                 runStore,
                 new RunQueue(),
                 new RunChannelMap(),
+                new RunTopicMap(),
+                new InMemoryRunBindingStore(TimeProvider.System),
+                AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
+                TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
             // Act
@@ -232,8 +236,12 @@ namespace AQueen.Tests.EnginePersistence
                 runStore,
                 queue ?? new RunQueue(),
                 new RunChannelMap(),
+                new RunTopicMap(),
+                new InMemoryRunBindingStore(TimeProvider.System),
+                AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
+                TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
         [TestMethod]
@@ -254,8 +262,12 @@ namespace AQueen.Tests.EnginePersistence
                 runStore,
                 new RunQueue(),
                 new RunChannelMap(),
+                new RunTopicMap(),
+                new InMemoryRunBindingStore(TimeProvider.System),
+                AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
+                TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
             // Act
@@ -288,8 +300,12 @@ namespace AQueen.Tests.EnginePersistence
                 runStore,
                 queue,
                 new RunChannelMap(),
+                new RunTopicMap(),
+                new InMemoryRunBindingStore(TimeProvider.System),
+                AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Options.Create(new InboxConsumerOptions()),
+                TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
             await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
