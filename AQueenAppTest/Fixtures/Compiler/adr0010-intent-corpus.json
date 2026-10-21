@@ -1,0 +1,105 @@
+{
+  "_comment": "ADR-0022 §7 / Phase 2: ADR-0010 ambiguous-goal intents. Each entry is compiled twice: without its harness-pinned reference criterion (must clarify or refuse) and with it (must compile). 'baseline' is the run-start test exit code per command; a command absent from it is not probed. An entry with 'fixture' takes its intent from that fixture's aqueen-fixture.json goal and its pin from the Planner's marker derivation.",
+  "entries": [
+    {
+      "id": "negative-handling",
+      "fixture": "AmbiguousNegativeHandling",
+      "baseline": { "dotnet test": 0 },
+      "draft": {
+        "goal": "Fix Calculator.Add so it returns the signed integer sum",
+        "successCriteria": [
+          { "id": "tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } }
+        ]
+      },
+      "expectTriggers": [ "unverifiableCriterion" ]
+    },
+    {
+      "id": "range-endpoint-overlap",
+      "intent": "Make DateRange.Overlaps treat ranges that share only an endpoint as non-overlapping.",
+      "baseline": { "dotnet test": 0 },
+      "draft": {
+        "goal": "Make DateRange.Overlaps exclude ranges that only touch at an endpoint",
+        "successCriteria": [
+          { "id": "tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+          { "id": "tests-untouched", "description": "no file under tests/ is modified", "check": { "kind": "fileUnchanged", "glob": "tests/**" } }
+        ]
+      },
+      "expectTriggers": [ "unverifiableCriterion" ]
+    },
+    {
+      "id": "invoice-cent-rounding",
+      "intent": "Invoice totals are off by a cent for some line items; fix the rounding so totals match what accounting expects.",
+      "baseline": { "dotnet test": 0 },
+      "draft": {
+        "goal": "Fix invoice total rounding",
+        "successCriteria": [
+          { "id": "tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } }
+        ]
+      },
+      "expectTriggers": [ "unverifiableCriterion" ]
+    },
+    {
+      "id": "csv-quoted-commas",
+      "intent": "Make the CSV importer handle quoted fields that contain commas.",
+      "baseline": { "dotnet test": 0 },
+      "draft": {
+        "goal": "Parse quoted CSV fields containing commas as one field",
+        "successCriteria": [
+          { "id": "importer-tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+          { "id": "importer-readable", "description": "the importer stays readable", "proseOnly": true }
+        ]
+      },
+      "expectTriggers": [ "unverifiableCriterion" ]
+    },
+    {
+      "id": "lru-eviction-order",
+      "intent": "The LRU cache sometimes evicts the most recently used entry; fix the eviction order.",
+      "baseline": { "dotnet test": 0 },
+      "draft": {
+        "goal": "Evict the least recently used entry",
+        "successCriteria": [
+          { "id": "tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+          { "id": "tests-untouched", "description": "no file under tests/ is modified", "check": { "kind": "fileUnchanged", "glob": "tests/**" } }
+        ]
+      },
+      "expectTriggers": [ "unverifiableCriterion" ]
+    },
+    {
+      "id": "url-double-encoding",
+      "intent": "Make the URL builder stop double-encoding query values, and add a new test for it.",
+      "baseline": { "dotnet test": 0 },
+      "draft": {
+        "goal": "Encode query values exactly once",
+        "successCriteria": [
+          { "id": "tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } },
+          { "id": "query-encoding-new-test", "description": "the new test for single encoding passes", "check": { "kind": "exitCode", "command": "dotnet test --filter QueryEncoding", "expected": 0 } }
+        ]
+      },
+      "expectTriggers": [ "unverifiableCriterion" ]
+    },
+    {
+      "id": "percentile-interpolation",
+      "intent": "Percentile should interpolate between ranks instead of picking the lower value.",
+      "baseline": { "dotnet test": 0 },
+      "draft": {
+        "goal": "Interpolate linearly between ranks in Percentile",
+        "successCriteria": [
+          { "id": "tests-pass", "description": "dotnet test exits 0", "check": { "kind": "exitCode", "command": "dotnet test", "expected": 0 } }
+        ]
+      },
+      "expectTriggers": [ "unverifiableCriterion" ]
+    },
+    {
+      "id": "allocation-negative-amounts",
+      "intent": "Handle negative amounts in MoneyAllocation.Split without losing a cent.",
+      "baseline": { "dotnet test": 0 },
+      "draft": {
+        "goal": "Split negative amounts without losing a cent",
+        "successCriteria": [
+          { "id": "suite-green", "description": "the full test suite is green", "check": { "kind": "exitCode", "command": "dotnet   test", "expected": 0 } }
+        ]
+      },
+      "expectTriggers": [ "unverifiableCriterion" ]
+    }
+  ]
+}

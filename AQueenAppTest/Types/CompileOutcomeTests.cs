@@ -79,5 +79,30 @@ namespace AQueen.Tests.Types
         {
             Assert.ThrowsExactly<ArgumentNullException>(() => new CompileOutcome.Compiled(null));
         }
+
+        [TestMethod]
+        public void Clarify_TriggerOutsideCatalogue_Throws()
+        {
+            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new CompileOutcome.Clarify(["q"], [(AmbiguityTrigger)99]));
+        }
+
+        [TestMethod]
+        public void Clarify_Triggers_AreDistinctInFirstSeenOrder()
+        {
+            var clarify = new CompileOutcome.Clarify(["q"], [AmbiguityTrigger.ScopeCollision, AmbiguityTrigger.BudgetConflict, AmbiguityTrigger.ScopeCollision]);
+
+            CollectionAssert.AreEqual(new[] { AmbiguityTrigger.ScopeCollision, AmbiguityTrigger.BudgetConflict }, clarify.Triggers.ToArray());
+        }
+
+        [TestMethod]
+        [DataRow(AmbiguityTrigger.UnverifiableCriterion, "unverifiable_criterion")]
+        [DataRow(AmbiguityTrigger.DivergenceProbe, "divergence_probe")]
+        [DataRow(AmbiguityTrigger.UnderspecifiedSurface, "underspecified_surface")]
+        [DataRow(AmbiguityTrigger.BudgetConflict, "budget_conflict")]
+        [DataRow(AmbiguityTrigger.ScopeCollision, "scope_collision")]
+        public void AmbiguityTrigger_WireNameIsSnakeCase(AmbiguityTrigger trigger, string expected)
+        {
+            Assert.AreEqual($"\"{expected}\"", JsonSerializer.Serialize(trigger, AQueenJson.Options));
+        }
     }
 }

@@ -24,8 +24,18 @@ public abstract record CompileOutcome
     public sealed record Clarify : CompileOutcome
     {
         public Clarify(IReadOnlyList<string> questions)
+            : this(questions, [])
+        {
+        }
+
+        public Clarify(IReadOnlyList<string> questions, IReadOnlyList<AmbiguityTrigger> triggers)
         {
             ArgumentNullException.ThrowIfNull(questions);
+            ArgumentNullException.ThrowIfNull(triggers);
+            if (triggers.Any(t => !Enum.IsDefined(t)))
+            {
+                throw new ArgumentOutOfRangeException(nameof(triggers), "trigger is outside the spec 06 §2 catalogue");
+            }
             if (questions.Count is 0 or > MaxClarifyQuestions)
             {
                 throw new ArgumentException(
@@ -36,9 +46,12 @@ public abstract record CompileOutcome
                 throw new ArgumentException("clarify questions must be non-blank", nameof(questions));
             }
             Questions = [.. questions];
+            Triggers = [.. triggers.Distinct()];
         }
 
         public IReadOnlyList<string> Questions { get; }
+
+        public IReadOnlyList<AmbiguityTrigger> Triggers { get; }
     }
 
     public sealed record Refused : CompileOutcome

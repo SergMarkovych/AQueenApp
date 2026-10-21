@@ -264,7 +264,6 @@ namespace AQueen.Tests.Engine
 
         [TestMethod]
         [DataRow("Remove the flaky skip in tests/ParserTests.cs")]
-        [DataRow("Add a test for negative inputs")]
         [DataRow("Hire a piano reviewer for the docs")]
         [DataRow("Run the piano-verify script")]
         [DataRow("Fix the whiskip tests module")]

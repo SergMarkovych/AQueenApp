@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AQueen.App.Business.Run;
 using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
@@ -131,16 +132,7 @@ public sealed class Planner
         // via `dotnet test` exit code. tests-untouched is dropped because
         // authoring tests is the expected workflow for these fixtures.
         SuccessCriterion[] successCriteria = isAmbiguousGoal && fixtureMarker is not null
-            ?
-            [
-                new SuccessCriterion(
-                    "ref-tests-pass",
-                    "hidden reference test suite passes (ADR-0010 truth source)",
-                    new ReferenceTestsCheck(
-                        Source: fixtureMarker.ReferenceTestsSource,
-                        Command: fixtureMarker.ReferenceTestsCommand,
-                        Expected: fixtureMarker.ReferenceTestsExpectedExit)),
-            ]
+            ? [ReferenceCriterion(fixtureMarker)]
             :
             [
                 new SuccessCriterion(
@@ -156,8 +148,25 @@ public sealed class Planner
         // Domain-pack criteria + the unregistered-pack guard are applied inside
         // BuildContract so the ContractCompiler (which also calls BuildContract)
         // gets identical domain handling — single source of truth for the scaffold.
-        return BuildContract(goal, workingDir, runId, domain, successCriteria, fixtureMarker);
+        return BuildContract(goal, workingDir, runId, domain, successCriteria, fixtureMarker, TestEditPolicy.Frozen);
     }
+
+    // ADR-0022 §7: pinned criteria the compiler may add to but never remove (domain rules are pinned in BuildContract).
+    internal IReadOnlyList<SuccessCriterion> PinnedCriteria(string workingDir, Ulid runId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
+        var marker = ReadAdmittedFixtureMarker(workingDir, runId);
+        return marker is { IsAmbiguousGoal: true } ? [ReferenceCriterion(marker)] : [];
+    }
+
+    private static SuccessCriterion ReferenceCriterion(FixtureMarker marker)
+        => new(
+            "ref-tests-pass",
+            "hidden reference test suite passes (ADR-0010 truth source)",
+            new ReferenceTestsCheck(
+                Source: marker.ReferenceTestsSource,
+                Command: marker.ReferenceTestsCommand,
+                Expected: marker.ReferenceTestsExpectedExit));
 
     // Assembles the full ExecutionContract from caller-supplied success criteria.
     // Plan derives the mechanical criteria (tests-pass/-untouched or reference
@@ -171,12 +180,13 @@ public sealed class Planner
         string workingDir,
         Ulid runId,
         DomainContext domain,
-        IReadOnlyList<SuccessCriterion> successCriteria)
+        IReadOnlyList<SuccessCriterion> successCriteria,
+        TestEditPolicy testEdits = TestEditPolicy.Frozen)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
         ArgumentNullException.ThrowIfNull(successCriteria);
-        return BuildContract(goal, workingDir, runId, domain, successCriteria, ReadAdmittedFixtureMarker(workingDir, runId));
+        return BuildContract(goal, workingDir, runId, domain, successCriteria, ReadAdmittedFixtureMarker(workingDir, runId), testEdits);
     }
 
     private ExecutionContract BuildContract(
@@ -185,8 +195,27 @@ public sealed class Planner
         Ulid runId,
         DomainContext domain,
         IReadOnlyList<SuccessCriterion> successCriteria,
-        FixtureMarker? fixtureMarker)
+        FixtureMarker? fixtureMarker,
+        TestEditPolicy testEdits)
     {
+        var isAmbiguousGoal = fixtureMarker?.IsAmbiguousGoal ?? false;
+
+        // ADR-0022 §8 (AB#520): existing test files stay frozen, new ones may be added.
+        // The freeze goes first because IdeAnt baselines the first FileUnchanged glob.
+        var existingTests = testEdits == TestEditPolicy.AddOnly && !isAmbiguousGoal ? ExistingTestsGlob(workingDir) : null;
+        var addOnlyTests = existingTests is not null;
+        if (addOnlyTests && existingTests.Length > 0)
+        {
+            successCriteria =
+            [
+                new SuccessCriterion(
+                    ExistingTestsUnchangedId,
+                    "no existing file under tests/ is modified or deleted",
+                    new FileUnchangedCheck(existingTests)),
+                .. successCriteria,
+            ];
+        }
+
         // ADR-0011 Phase 3: when a domain is selected, append one SuccessCriterion
         // per pack VerificationRule. DomainChecks are scored by the post-Ant
         // DomainVerificationRunner over SuccessCriteria — NOT by the in-loop
@@ -224,20 +253,25 @@ public sealed class Planner
             successCriteria, runId.Value, _acceptancePolicy?.HoldoutCount ?? 0);
 
         var createdAt = _clock.GetUtcNow();
-        var isAmbiguousGoal = fixtureMarker?.IsAmbiguousGoal ?? false;
+        var frozenTestsGlob = addOnlyTests ? existingTests : "tests/**";
 
-        FailureCondition[] failureConditions = isAmbiguousGoal
+        FailureCondition[] failureConditions = isAmbiguousGoal || frozenTestsGlob.Length == 0
             ? []
             :
             [
                 new FailureCondition(
                     "edit-test",
-                    "tests/** modified",
-                    new FileUnchangedCheck("tests/**")),
+                    $"{frozenTestsGlob} modified",
+                    new FileUnchangedCheck(frozenTestsGlob)),
             ];
 
         // For ambiguous-goal contracts, the agent may edit tests/ in
         // addition to src/, so the edit_file bound widens to **/*.
+        var editableGlob = isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir);
+        if (addOnlyTests && editableGlob != "**")
+        {
+            editableGlob += ",tests/**";
+        }
         ActionDescriptor[] allowedActions =
         [
             new ActionDescriptor(ActionKind.ListFiles, ListFilesSchema(), [new PathGlobBound("**")], ToolClassFor(ActionKind.ListFiles)),
@@ -245,12 +279,12 @@ public sealed class Planner
             new ActionDescriptor(
                 ActionKind.EditFile,
                 EditFileSchema(),
-                [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))],
+                [new PathGlobBound(editableGlob)],
                 ToolClassFor(ActionKind.EditFile)),
             new ActionDescriptor(
                 ActionKind.ReplaceInFile,
                 ReplaceInFileSchema(),
-                [new PathGlobBound(isAmbiguousGoal ? "**" : ComputeEditableGlob(workingDir))],
+                [new PathGlobBound(editableGlob)],
                 ToolClassFor(ActionKind.ReplaceInFile)),
             new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")], ToolClassFor(ActionKind.RunTests)),
 
@@ -261,9 +295,9 @@ public sealed class Planner
             new ActionDescriptor(ActionKind.AskOwner, AskOwnerSchema(), [], ToolClassFor(ActionKind.AskOwner)),
         ];
 
-        ForbiddenAction[] forbiddenActions = isAmbiguousGoal
+        ForbiddenAction[] forbiddenActions = isAmbiguousGoal || frozenTestsGlob.Length == 0
             ? []
-            : [.. allowedActions.Where(IsPathTargetingWriteTool).Select(a => ForbiddenUnderTests(a.Kind))];
+            : [.. allowedActions.Where(IsPathTargetingWriteTool).Select(a => ForbiddenUnderTests(a.Kind, frozenTestsGlob))];
 
         return new ExecutionContract(
             ContractId: Ulid.New(),
@@ -329,12 +363,51 @@ public sealed class Planner
         => descriptor.ToolClass == ToolClass.Write
             && descriptor.Bounded.Any(b => b is PathGlobBound);
 
-    private static ForbiddenAction ForbiddenUnderTests(ActionKind kind)
+    private static ForbiddenAction ForbiddenUnderTests(ActionKind kind, string glob)
     {
         var wireName = ActionDispatcher.ActionKindWireName(kind);
+        var pattern = new JsonObject { ["kind"] = wireName, ["pathGlob"] = glob };
         return new ForbiddenAction(
-            $"{wireName} forbidden under tests/**",
-            Parse($$"""{"kind":"{{wireName}}","pathGlob":"tests/**"}"""));
+            $"{wireName} forbidden under {glob}",
+            Parse(pattern.ToJsonString()));
+    }
+
+    internal const string ExistingTestsUnchangedId = "tests-existing-unchanged";
+
+    // OR-glob of the files under tests/; "" when there are none, null (keep tests/ frozen) when one cannot be globbed.
+    internal static string ExistingTestsGlob(string workingDir)
+    {
+        var testsDir = Path.Combine(workingDir, "tests");
+        if (!Directory.Exists(testsDir))
+        {
+            return string.Empty;
+        }
+        try
+        {
+            var files = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var file in Directory.EnumerateFiles(testsDir, "*", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(workingDir, file).Replace('\\', '/');
+                if (relative.Split('/').Any(BuildArtifactDirs.Names.Contains))
+                {
+                    continue;
+                }
+                if (relative.Contains(',', StringComparison.Ordinal) || relative.Contains('*', StringComparison.Ordinal))
+                {
+                    return null;
+                }
+                files.Add(relative);
+            }
+            return string.Join(',', files);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     // ADR-0010 phase 3: fixtures opt into the ambiguous-goal contract shape
