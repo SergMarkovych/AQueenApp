@@ -120,7 +120,7 @@ namespace AQueen.App.BackgroundTasks
                         await HandleControlAsync(scope.ServiceProvider, message, ct).ConfigureAwait(false);
                         break;
                     case InboundKind.Answer:
-                        HandleAnswer(scope.ServiceProvider, message);
+                        await HandleAnswerAsync(scope.ServiceProvider, message, ct).ConfigureAwait(false);
                         break;
                     default:
                         logger.LogWarning("Unknown inbox message kind {Kind} for run {RunId}; ignoring.",
@@ -218,15 +218,9 @@ namespace AQueen.App.BackgroundTasks
 
             // AB#806: a control only ever addresses runs bound to the channel it arrived
             // on — a stop in project A's chat must never reach project B's run.
-            var channelMap = services.GetRequiredService<IRunChannelMap>();
             var channelKey = RunChannel.Resolve(channelId, _options.ChannelId);
-            bool InChannel(string runId)
-                => string.Equals(RunChannel.Resolve(channelMap.Get(runId), _options.ChannelId), channelKey, StringComparison.Ordinal);
-
-            var activeRunIds = services.GetRequiredService<IRunCompletionNotifier>().GetRegisteredRunIds()
-                .Where(InChannel)
-                .ToList();
-            var target = ResolveControlTarget(services, message, channelKey, activeRunIds, InChannel);
+            var (inChannel, activeRunIds) = ChannelRuns(services, channelKey);
+            var target = ResolveControlTarget(services, message, channelKey, activeRunIds, inChannel);
             if (!target.IsResolved)
             {
                 if (threadId is not null)
@@ -296,6 +290,20 @@ namespace AQueen.App.BackgroundTasks
                     runId = active.Count == 1 ? active.First() : null;
                     return runId is not null;
                 });
+        }
+
+        // AB#806/AB#840: the active owner-bound runs on one channel — the one set both
+        // /control and the out-of-topic short-id /answer address.
+        private (Func<string, bool> InChannel, List<string> ActiveRunIds) ChannelRuns(IServiceProvider services, string channelKey)
+        {
+            var channelMap = services.GetRequiredService<IRunChannelMap>();
+            bool InChannel(string runId)
+                => string.Equals(RunChannel.Resolve(channelMap.Get(runId), _options.ChannelId), channelKey, StringComparison.Ordinal);
+
+            var activeRunIds = services.GetRequiredService<IRunCompletionNotifier>().GetRegisteredRunIds()
+                .Where(InChannel)
+                .ToList();
+            return (InChannel, activeRunIds);
         }
 
         private bool IsGoalStarted(string aqueenRunId)
@@ -370,21 +378,44 @@ namespace AQueen.App.BackgroundTasks
                 .ConfigureAwait(false);
         }
 
-        private void HandleAnswer(IServiceProvider services, InboundMessage message)
+        private async Task HandleAnswerAsync(IServiceProvider services, InboundMessage message, CancellationToken ct)
         {
+            var awaiter = services.GetRequiredService<IRunInputAwaiter>();
+            var channelKey = RunChannel.Resolve(message.ChannelId, _options.ChannelId);
+
+            // AB#840: outside a topic Comms may report the leading token of
+            // "/answer <shortId> <text>" as a run short-id HINT (Text stays verbatim). It
+            // only counts as an id when it prefixes a run active on this channel; a hint
+            // naming no run (e.g. "/answer 123456 is the PIN") is just part of the answer
+            // and takes the unchanged path below, unstripped.
+            var shortIdHint = message.MessageThreadId is null && !string.IsNullOrWhiteSpace(message.RunShortId)
+                ? message.RunShortId
+                : null;
+            if (shortIdHint is not null)
+            {
+                var (_, activeRunIds) = ChannelRuns(services, channelKey);
+                var matches = activeRunIds
+                    .Where(runId => runId.StartsWith(shortIdHint, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (matches.Count > 0)
+                {
+                    await AnswerByShortIdAsync(services, awaiter, message, shortIdHint, matches, ct).ConfigureAwait(false);
+                    return;
+                }
+            }
+
             // AB#453: resume the run parked on IRunInputAwaiter.AwaitAnswerAsync via the
             // shared three-tier resolve (AB#806 InboundRunResolver), most-specific first:
             // topic thread (pins the run even when several are awaiting — the multi-run
             // keystone), then a direct RunId match (back-compat / non-topic correlation),
             // then the AB#451 single-awaiter fallback (exactly one awaiting, else no-op).
-            var awaiter = services.GetRequiredService<IRunInputAwaiter>();
             var topicMap = services.GetRequiredService<IRunTopicMap>();
 
             // AB#806: the topic is looked up in the answer's own channel (thread ids are
             // chat-local); an answer still falls through to the RunId / single tiers.
             var resolution = InboundRunResolver.Resolve(
                 message,
-                RunChannel.Resolve(message.ChannelId, _options.ChannelId),
+                channelKey,
                 topicMap,
                 topicIsAuthoritative: false,
                 [message.RunId],
@@ -416,7 +447,78 @@ namespace AQueen.App.BackgroundTasks
                     logger.LogWarning(
                         "Answer for run key {RunKey} matched no awaiting run (no topic, no RunId match, not exactly one awaiter); ignoring: {Text}",
                         message.RunId, RunText.Truncate(message.Text));
+                    if (shortIdHint is not null)
+                    {
+                        await NotifyOwnerAsync(services, $"No run matches {shortIdHint}.", Severity.Info, message.ChannelId, null, ct)
+                            .ConfigureAwait(false);
+                    }
+
                     break;
+            }
+        }
+
+        // AB#840: the hint prefixes at least one active run on the channel, so it IS a run
+        // id. One match resolves that run with the id stripped; several reply with the
+        // candidates and resolve nothing. Never falls back to the single-awaiter guess.
+        private async Task AnswerByShortIdAsync(
+            IServiceProvider services,
+            IRunInputAwaiter awaiter,
+            InboundMessage message,
+            string shortId,
+            List<string> matches,
+            CancellationToken ct)
+        {
+            if (matches.Count > 1)
+            {
+                logger.LogWarning("Answer short id {ShortId} matches {Count} runs; nothing resolved.", shortId, matches.Count);
+                var candidates = string.Join('\n', DistinguishingPrefixes(matches).Select(id => $"- {id}"));
+                await NotifyOwnerAsync(
+                        services,
+                        $"{matches.Count} runs match {shortId}; nothing was answered. Resend /answer with a longer id:\n{candidates}",
+                        Severity.Info,
+                        message.ChannelId,
+                        null,
+                        ct)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            var runId = matches[0];
+            if (awaiter.TryResolve(runId, StripLeadingToken(message.Text, shortId)))
+            {
+                logger.LogInformation("Answer for run key {RunKey} resolved run {AQueenRunId} via short id {ShortId}.",
+                    message.RunId, runId, shortId);
+                return;
+            }
+
+            logger.LogWarning("Answer short id {ShortId} names run {AQueenRunId}, which is not awaiting an answer; ignoring.",
+                shortId, runId);
+            await NotifyOwnerAsync(services, $"Run {RunText.ShortId(runId)} is not waiting for an answer.", Severity.Info, message.ChannelId, null, ct)
+                .ConfigureAwait(false);
+        }
+
+        // Drops the leading short-id token Comms left in the verbatim text. Only strips
+        // when that token really is the matched id; otherwise the text is left whole.
+        private static string StripLeadingToken(string text, string shortId)
+        {
+            var parts = (text ?? string.Empty).Trim().Split((char[])null, 2, StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length == 2 && string.Equals(parts[0], shortId, StringComparison.OrdinalIgnoreCase)
+                ? parts[1]
+                : text;
+        }
+
+        // The shortest prefixes (at least the usual 8-char short id) that tell the
+        // candidates apart, so an ambiguity reply never lists the same id twice.
+        private static List<string> DistinguishingPrefixes(List<string> runIds)
+        {
+            var longest = runIds.Max(id => id.Length);
+            for (var length = 8; ; length++)
+            {
+                var prefixes = runIds.Select(id => id.Length <= length ? id : id[..length]).ToList();
+                if (length >= longest || prefixes.Distinct(StringComparer.OrdinalIgnoreCase).Count() == prefixes.Count)
+                {
+                    return prefixes;
+                }
             }
         }
 
