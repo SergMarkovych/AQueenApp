@@ -176,6 +176,7 @@ namespace AQueen.Tests.Engine
                     ["dotnet test"] = 0,
                     ["dotnet test --filter PageCount"] = 1,
                 }),
+                KnownTests = ["Paging.Tests.PaginatorTests.PageCountExactMultiple"],
             };
             var compiler = ContractCompilerTests.NewCompiler(AmbiguityTriggerTests.Gateway(draft));
 

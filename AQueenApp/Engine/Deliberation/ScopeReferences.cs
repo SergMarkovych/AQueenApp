@@ -12,13 +12,18 @@ internal static class ScopeReferences
         new(@"(?<![\w])[A-Za-z]:[\\/]" + PathChars + "*", RegexOptions.CultureInvariant),
         new(@"(?<![\w\\])\\\\" + PathChars + "+", RegexOptions.CultureInvariant),
         new(@"(?<![\w])~[\\/]" + PathChars + "*", RegexOptions.CultureInvariant),
-        new(@"(?<![\w:/.~\\])/[A-Za-z0-9._-]+/" + PathChars + "*", RegexOptions.CultureInvariant),
         new(@"(?<![\w.\\/])(?:[\w.-]+[\\/])*\.\.[\\/]" + PathChars + "*", RegexOptions.CultureInvariant),
     ];
 
+    private static readonly Regex PosixToken = new(@"(?<![\w:/.~\\])/[A-Za-z0-9._-]+/" + PathChars + "*", RegexOptions.CultureInvariant);
+
     private static readonly char[] TrailingPunctuation = ['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"'];
 
-    public static IReadOnlyList<string> Collisions(string intent, string workingDir, IReadOnlyList<CompileScope> foreignScopes)
+    public static IReadOnlyList<string> Collisions(
+        string intent,
+        string workingDir,
+        IReadOnlyList<CompileScope> foreignScopes,
+        IReadOnlyCollection<string> absolutePathRoots)
     {
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(workingDir);
@@ -27,7 +32,11 @@ internal static class ScopeReferences
         var questions = new List<string>();
         var root = Path.GetFullPath(workingDir);
 
-        foreach (var token in PathTokens.SelectMany(p => p.Matches(original)).Select(m => m.Value.TrimEnd(TrailingPunctuation)).Distinct(StringComparer.Ordinal))
+        var posix = PosixToken.Matches(original)
+            .Select(m => m.Value.TrimEnd(TrailingPunctuation))
+            .Where(t => IsFileSystemPath(t, root, absolutePathRoots ?? []));
+        var tokens = PathTokens.SelectMany(p => p.Matches(original)).Select(m => m.Value.TrimEnd(TrailingPunctuation)).Concat(posix);
+        foreach (var token in tokens.Distinct(StringComparer.Ordinal))
         {
             if (token.Length > 0 && !ResolvesInside(token, root))
             {
@@ -56,6 +65,29 @@ internal static class ScopeReferences
         return questions;
     }
 
+    private static bool IsFileSystemPath(string token, string root, IReadOnlyCollection<string> absolutePathRoots)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (absolutePathRoots.Any(r => string.Equals(token.TrimEnd('/'), r, comparison) || token.StartsWith(r + "/", comparison)))
+        {
+            return true;
+        }
+        var firstSegment = token.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        if (string.IsNullOrEmpty(firstSegment))
+        {
+            return false;
+        }
+        try
+        {
+            var top = Path.Combine(Path.GetPathRoot(root) ?? "/", firstSegment);
+            return Directory.Exists(top) || File.Exists(top);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
     private static bool MentionsPath(string normalizedIntent, string path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -80,7 +112,10 @@ internal static class ScopeReferences
             var expanded = token[0] == '~'
                 ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), token[2..])
                 : token;
-            var full = Path.GetFullPath(Path.IsPathRooted(expanded) ? expanded : Path.Combine(root, expanded));
+            var anchored = OperatingSystem.IsWindows() && expanded.StartsWith('/') && !expanded.StartsWith("//", StringComparison.Ordinal)
+                ? Path.Combine(Path.GetPathRoot(root) ?? string.Empty, expanded.TrimStart('/'))
+                : expanded;
+            var full = Path.GetFullPath(Path.IsPathRooted(anchored) ? anchored : Path.Combine(root, anchored));
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             var rootWithSeparator = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
             return full.StartsWith(rootWithSeparator, comparison) || string.Equals(full, root.TrimEnd(Path.DirectorySeparatorChar), comparison);

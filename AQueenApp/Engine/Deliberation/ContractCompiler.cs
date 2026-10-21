@@ -114,7 +114,7 @@ public sealed class ContractCompiler
     private readonly List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> _deliverables;
     private readonly HashSet<string> _vagueWords;
     private readonly HashSet<string> _fillerWords;
-    private readonly HashSet<string> _alwaysPassCommands;
+    private readonly List<string> _absolutePathRoots;
     private readonly BudgetFloors _budgetFloors;
     private readonly decimal _divergenceTemperature;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
@@ -144,7 +144,8 @@ public sealed class ContractCompiler
             .Where(r => r.Item2.Count > 0)];
         _vagueWords = WordSet(value.VagueOutcomeWords, ContractCompilerOptions.DefaultVagueOutcomeWords);
         _fillerWords = WordSet(value.FillerWords, ContractCompilerOptions.DefaultFillerWords);
-        _alwaysPassCommands = CommandSet(value.AlwaysPassCommands, ContractCompilerOptions.DefaultAlwaysPassCommands);
+        var roots = (value.AbsolutePathRoots ?? []).Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r.Trim().TrimEnd('/')).Where(r => r.Length > 1).ToList();
+        _absolutePathRoots = roots.Count > 0 ? roots : [.. ContractCompilerOptions.DefaultAbsolutePathRoots];
         _budgetFloors = new BudgetFloors(
             Math.Max(1, value.MinFeasibleSteps),
             TimeSpan.FromSeconds(Math.Max(1, value.MinFeasibleTimeoutSeconds)),
@@ -294,6 +295,7 @@ public sealed class ContractCompiler
 
         var unverifiable = CriterionVerifiability.UnverifiableUnflagged(contract.SuccessCriteria);
         ambiguities.AddRange(ClarifyQuestions(unverifiable).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
+        ambiguities.AddRange(ExitCodeQuestions(draft, contract, context, deliverables).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
 
         var refactorCovered = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Refactor && Covers(d, draft.SuccessCriteria));
         var alreadyGreen = refactorCovered ? null : AlreadyGreenQuestion(context.Baseline, draft, contract, pinned);
@@ -313,7 +315,7 @@ public sealed class ContractCompiler
             .Where(f => !f.Impossible)
             .Select(f => (AmbiguityTrigger.BudgetConflict, f.Detail)));
 
-        ambiguities.AddRange(ScopeReferences.Collisions(intent, workingDir, context.ForeignScopes)
+        ambiguities.AddRange(ScopeReferences.Collisions(intent, workingDir, context.ForeignScopes, _absolutePathRoots)
             .Select(q => (AmbiguityTrigger.ScopeCollision, q)));
 
         return ambiguities;
@@ -394,31 +396,53 @@ public sealed class ContractCompiler
             && deliverable.Coverage.FindFirst(CriterionText(c)) is not null);
     }
 
-    private string TriviallyTrueCriterion(
+    private static string TriviallyTrueCriterion(
         ContractDraft draft,
         CompileContext context,
         List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
     {
-        foreach (var criterion in draft.SuccessCriteria)
+        foreach (var criterion in draft.SuccessCriteria.Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables)))
         {
-            if (criterion.Check is not ExitCodeCheck exitCode)
+            var (verdict, expression) = TriviallyTrueCriteria.Filter((ExitCodeCheck)criterion.Check, context.KnownTests);
+            if (verdict == FilterVerdict.MatchesNothing)
             {
-                continue;
-            }
-            var alwaysPasses = TriviallyTrueCriteria.AlwaysPasses(exitCode, _alwaysPassCommands);
-            if (alwaysPasses is not null)
-            {
-                return $"criterion '{criterion.Id}' is an always-pass check ('{alwaysPasses}' cannot fail)";
-            }
-            var newTest = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Test && Covers(d, [criterion]));
-            var unmatched = newTest ? null : TriviallyTrueCriteria.FilterMatchingNothing(exitCode, context.KnownTests);
-            if (unmatched is not null)
-            {
-                return $"criterion '{criterion.Id}' filters on '{unmatched}', which matches no known test, so it passes without running one";
+                return $"criterion '{criterion.Id}' filters on '{expression}', which matches no known test, so it passes without running one";
             }
         }
         return null;
     }
+
+    private static IEnumerable<string> ExitCodeQuestions(
+        ContractDraft draft,
+        ExecutionContract contract,
+        CompileContext context,
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
+    {
+        var runTests = contract.AllowedActions
+            .Where(a => a.Kind == ActionKind.RunTests)
+            .SelectMany(a => a.Bounded.OfType<CommandBound>().Select(b => b.Command))
+            .ToList();
+        foreach (var criterion in draft.SuccessCriteria)
+        {
+            if (criterion.Check is not ExitCodeCheck exitCode || string.IsNullOrWhiteSpace(exitCode.Command))
+            {
+                continue;
+            }
+            if (!TriviallyTrueCriteria.WithinRunTestsBound(exitCode, runTests))
+            {
+                yield return $"Criterion '{criterion.Id}' runs '{exitCode.Command}' expecting exit {exitCode.Expected}. Only a plain '{string.Join("' or '", runTests)}' run with no shell operators, expecting exit 0, can verify this contract. Which test proves it?";
+                continue;
+            }
+            if (!IsNewTestCriterion(criterion, deliverables)
+                && TriviallyTrueCriteria.Filter(exitCode, context.KnownTests) is { Verdict: FilterVerdict.Undecidable } undecidable)
+            {
+                yield return $"Criterion '{criterion.Id}' filters tests with '{undecidable.Expression}', which cannot be checked against the known tests. Which existing test does it run?";
+            }
+        }
+    }
+
+    private static bool IsNewTestCriterion(SuccessCriterion criterion, List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
+        => deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Test && Covers(d, [criterion]));
 
     private static string CriterionText(SuccessCriterion criterion)
         => (criterion.Id ?? string.Empty).Replace('-', ' ').Replace('_', ' ') + " " + criterion.Description;
@@ -433,14 +457,6 @@ public sealed class ContractCompiler
         var words = Word.Matches(PhraseLexicon.Normalize(intent, formAsSpace: true)).Select(m => m.Value).ToList();
         var content = words.Where(w => !_fillerWords.Contains(w)).ToList();
         return content.Count > 0 && content.TrueForAll(_vagueWords.Contains);
-    }
-
-    private static HashSet<string> CommandSet(IEnumerable<string> configured, IEnumerable<string> defaults)
-    {
-        static HashSet<string> Normalize(IEnumerable<string> commands)
-            => commands.Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => TestBaseline.NormalizeCommand(c).ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
-        var set = Normalize(configured ?? []);
-        return set.Count > 0 ? set : Normalize(defaults);
     }
 
     private static HashSet<string> WordSet(IEnumerable<string> configured, IEnumerable<string> defaults)

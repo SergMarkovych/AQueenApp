@@ -3,79 +3,91 @@ using AQueen.Types.Contracts;
 
 namespace AQueen.App.Engine.Deliberation;
 
+internal enum FilterVerdict
+{
+    NoFilter,
+    Matches,
+    MatchesNothing,
+    Undecidable,
+}
+
 internal static class TriviallyTrueCriteria
 {
-    private static readonly Regex ExitWithCode = new(@"^exit (?:/b )?(?<code>\d+)$", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
-    private static readonly Regex SequenceSeparator = new(@"(?<!&)&(?!&)|;|\r?\n", RegexOptions.CultureInvariant);
-    private static readonly Regex Filter = new(@"--filter\s+(?:""(?<expr>[^""]*)""|'(?<expr>[^']*)'|(?<expr>\S+))", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
+    private static readonly Regex FilterFlag = new(@"(?<![\w-])--filter(?![\w-])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex FilterArgument = new(
+        @"(?<![\w-])--filter(?:[=:]|\s+)(?:""(?<quoted>[^""]*)""|'(?<quoted>[^']*)'|(?<bare>[^\s""']+))",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture);
+    private static readonly Regex ShellMetacharacter = new(@"[|;&`<>\r\n]|\$\(", RegexOptions.CultureInvariant);
     private static readonly Regex Clause = new(@"^(?:(?<prop>[A-Za-z]+)(?<op>~|=))?(?<value>[^~=]+)$", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
     private static readonly HashSet<string> NameProperties = new(StringComparer.OrdinalIgnoreCase) { "FullyQualifiedName", "Name", "DisplayName" };
 
-    public static string AlwaysPasses(ExitCodeCheck check, IReadOnlyCollection<string> alwaysPassCommands)
+    public static bool WithinRunTestsBound(ExitCodeCheck check, IEnumerable<string> runTestsCommands)
     {
-        if (string.IsNullOrWhiteSpace(check?.Command))
+        ArgumentNullException.ThrowIfNull(runTestsCommands);
+        if (check is null || string.IsNullOrWhiteSpace(check.Command) || check.Expected != 0)
         {
-            return null;
+            return false;
         }
+
+        var unquoted = check.Command;
+        var filter = FilterArgument.Match(check.Command);
+        if (filter.Success && filter.Groups["quoted"].Success)
+        {
+            unquoted = check.Command.Remove(filter.Index, filter.Length);
+        }
+        if (ShellMetacharacter.IsMatch(unquoted) || unquoted.Contains('"', StringComparison.Ordinal) || unquoted.Contains('\'', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         var command = TestBaseline.NormalizeCommand(check.Command).ToLowerInvariant();
-        var exit = ExitWithCode.Match(command);
-        if (exit.Success && int.TryParse(exit.Groups["code"].Value, out var code) && code == check.Expected)
-        {
-            return command;
-        }
-        if (check.Expected != 0)
-        {
-            return null;
-        }
-        var fallbacks = command.Split("||").Skip(1).Select(s => s.Trim());
-        var last = SequenceSeparator.Split(command).Select(s => s.Trim()).LastOrDefault(s => s.Length > 0);
-        return IsNoOp(command, alwaysPassCommands)
-            || fallbacks.Any(s => IsNoOp(s, alwaysPassCommands))
-            || (last is not null && !string.Equals(last, command, StringComparison.Ordinal) && IsNoOp(last, alwaysPassCommands))
-            ? command
-            : null;
+        return runTestsCommands
+            .Where(b => !string.IsNullOrWhiteSpace(b))
+            .Select(b => TestBaseline.NormalizeCommand(b).ToLowerInvariant())
+            .Any(b => string.Equals(command, b, StringComparison.Ordinal) || command.StartsWith(b + " ", StringComparison.Ordinal));
     }
 
-    public static string FilterMatchingNothing(ExitCodeCheck check, IReadOnlyCollection<string> knownTests)
+    public static (FilterVerdict Verdict, string Expression) Filter(ExitCodeCheck check, IReadOnlyCollection<string> knownTests)
     {
-        if (knownTests is null || knownTests.Count == 0 || string.IsNullOrWhiteSpace(check?.Command))
+        if (check is null || string.IsNullOrWhiteSpace(check.Command) || !FilterFlag.IsMatch(check.Command))
         {
-            return null;
+            return (FilterVerdict.NoFilter, null);
         }
-        var filter = Filter.Match(check.Command);
-        if (!filter.Success)
+        var arguments = FilterArgument.Matches(check.Command);
+        if (arguments.Count != 1 || FilterFlag.Matches(check.Command).Count != 1)
         {
-            return null;
+            return (FilterVerdict.Undecidable, check.Command);
         }
-        var expression = filter.Groups["expr"].Value;
-        if (expression.Length == 0 || expression.IndexOfAny(['(', ')', '!']) >= 0)
+        var argument = arguments[0];
+        var expression = (argument.Groups["quoted"].Success ? argument.Groups["quoted"].Value : argument.Groups["bare"].Value).Trim();
+        if (expression.Length == 0 || expression.IndexOfAny(['(', ')', '!', '\\']) >= 0 || knownTests is null || knownTests.Count == 0)
         {
-            return null;
+            return (FilterVerdict.Undecidable, expression.Length == 0 ? check.Command : expression);
         }
-        foreach (var part in expression.Split('|', '&'))
+
+        var groups = new List<List<(bool Exact, string Value)>>();
+        foreach (var group in expression.Split('|'))
         {
-            var clause = Clause.Match(part.Trim());
-            if (!clause.Success)
+            var clauses = new List<(bool Exact, string Value)>();
+            foreach (var part in group.Split('&'))
             {
-                return null;
+                var clause = Clause.Match(part.Trim());
+                var property = clause.Groups["prop"].Value;
+                if (!clause.Success || (property.Length > 0 && !NameProperties.Contains(property)))
+                {
+                    return (FilterVerdict.Undecidable, expression);
+                }
+                clauses.Add((clause.Groups["op"].Value == "=", clause.Groups["value"].Value.Trim()));
             }
-            var property = clause.Groups["prop"].Value;
-            if (property.Length > 0 && !NameProperties.Contains(property))
-            {
-                return null;
-            }
-            var value = clause.Groups["value"].Value.Trim();
-            var exact = clause.Groups["op"].Value == "=";
-            if (knownTests.Any(t => exact
-                ? string.Equals(t, value, StringComparison.OrdinalIgnoreCase) || t.EndsWith("." + value, StringComparison.OrdinalIgnoreCase)
-                : t.Contains(value, StringComparison.OrdinalIgnoreCase)))
-            {
-                return null;
-            }
+            groups.Add(clauses);
         }
-        return expression;
+
+        var anyMatch = knownTests.Any(test => groups.Exists(clauses => clauses.TrueForAll(c => Satisfies(test, c.Exact, c.Value))));
+        return (anyMatch ? FilterVerdict.Matches : FilterVerdict.MatchesNothing, expression);
     }
 
-    private static bool IsNoOp(string segment, IReadOnlyCollection<string> alwaysPassCommands)
-        => alwaysPassCommands.Any(c => string.Equals(segment, c, StringComparison.Ordinal) || segment.StartsWith(c + " ", StringComparison.Ordinal));
+    private static bool Satisfies(string test, bool exact, string value)
+        => exact
+            ? string.Equals(test, value, StringComparison.OrdinalIgnoreCase) || test.EndsWith("." + value, StringComparison.OrdinalIgnoreCase)
+            : test.Contains(value, StringComparison.OrdinalIgnoreCase);
 }

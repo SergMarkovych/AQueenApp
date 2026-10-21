@@ -5,7 +5,7 @@ namespace AQueen.Types.Configurations
 {
     // Config for the intent -> Task Contract compiler (AB#531, ADR-0022). MaxAttempts
     // caps the repair-class regenerate loop. An empty GovernanceWeakeningPhrases,
-    // Deliverables, VagueOutcomeWords, FillerWords or AlwaysPassCommands falls back to the defaults, so
+    // Deliverables, VagueOutcomeWords, FillerWords or AbsolutePathRoots falls back to the defaults, so
     // configuration replaces a lexicon but cannot disable it.
     // ActionCapabilities is the single Rule-of-Two / risk-floor table: the compiler and
     // every ContractValidator call site read it from here.
@@ -96,11 +96,10 @@ namespace AQueen.Types.Configurations
             },
         ];
 
-        public static IReadOnlyList<string> DefaultAlwaysPassCommands { get; } =
+        public static IReadOnlyList<string> DefaultAbsolutePathRoots { get; } =
         [
-            "true", ":", "/bin/true", "echo", "rem", "cd .", "exit 0", "exit /b 0", "cmd /c exit 0", "cmd /c exit /b 0",
-            "cmd /c echo", "cmd /c rem", "pwsh -c exit 0", "pwsh -command exit 0", "powershell -c exit 0", "powershell -command exit 0",
-            "write-host", "write-output",
+            "/etc", "/usr", "/var", "/home", "/root", "/tmp", "/opt", "/mnt", "/srv", "/bin", "/sbin", "/lib", "/dev", "/proc",
+            "/sys", "/boot", "/Users", "/Volumes", "/private",
         ];
 
         public static IReadOnlyList<string> DefaultVagueOutcomeWords { get; } =
@@ -129,7 +128,7 @@ namespace AQueen.Types.Configurations
 
         public string[] FillerWords { get; set; } = [];
 
-        public string[] AlwaysPassCommands { get; set; } = [];
+        public string[] AbsolutePathRoots { get; set; } = [];
 
         public int MinFeasibleSteps { get; set; } = 3;
 

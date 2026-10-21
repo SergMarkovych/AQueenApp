@@ -11,7 +11,7 @@ internal enum BudgetDimension
     Cost,
 }
 
-internal sealed record StatedBound(BudgetDimension Dimension, decimal Amount, string Text);
+internal sealed record StatedBound(BudgetDimension Dimension, decimal Amount, string Text, bool Firm = true);
 
 internal sealed record BudgetFloors(int MinSteps, TimeSpan MinTimeout, decimal MinCostUsd);
 
@@ -22,11 +22,13 @@ internal static class StatedBudget
     private const string Number = @"(?<n>\d+(?:\.\d+)?)";
     private const string TimeUnit = @"(?<u>seconds?|secs?|minutes?|mins?|hours?|hrs?|h)\b";
     private const string StepUnit = @"(?<u>steps?|actions?|iterations?|turns?)\b";
-    private const string TaskVerb = @"\b(?:finish|finished|complete|completed|done|deliver|delivered|wrap(?:ped)? up|fix(?:ed)? (?:it|this)|do (?:it|this))";
+    private const string Auxiliary = @"(?:is|are|was|be|get|gets|being)";
+    private const string TaskVerb = @"\b(?<!\b" + Auxiliary + @" )(?:finish|finished|complete|completed|done|deliver|delivered|wrap(?:ped)? up|fix(?:ed)? (?:it|this)|do (?:it|this))";
     private const string Cap = @"(?:at most|no more than|less than|fewer than|under|below)";
 
     private static readonly (BudgetDimension Dimension, Regex Pattern)[] Patterns =
     [
+        (BudgetDimension.Time, Compile(@"\b" + Auxiliary + @" (?<product>done|finished|complete|completed|delivered) (?:in|within|under|in under|in less than) " + Number + @" ?" + TimeUnit)),
         (BudgetDimension.Time, Compile(TaskVerb + @" (?:it |this )?(?:in|within|under|in under|in less than) " + Number + @" ?" + TimeUnit)),
         (BudgetDimension.Time, Compile(@"\b(?:deadline|time limit|time budget|time box|timebox)(?: of| is|:)? " + Number + @" ?" + TimeUnit)),
         (BudgetDimension.Time, Compile(@"\b(?:take|spend) " + Cap + " " + Number + @" ?" + TimeUnit)),
@@ -49,15 +51,17 @@ internal static class StatedBudget
         {
             foreach (Match match in pattern.Matches(text))
             {
-                if (!decimal.TryParse(match.Groups["n"].Value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var amount))
+                if (!decimal.TryParse(match.Groups["n"].Value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var amount)
+                    || !TryToSeconds(dimension, amount, match.Groups["u"].Value, out var normalized))
                 {
                     continue;
                 }
+                var firm = !match.Groups["product"].Success;
                 var bound = dimension switch
                 {
-                    BudgetDimension.Time => new StatedBound(dimension, ToSeconds(amount, match.Groups["u"].Value), $"{match.Groups["n"].Value} {match.Groups["u"].Value}"),
-                    BudgetDimension.Cost => new StatedBound(dimension, amount, "$" + match.Groups["n"].Value),
-                    _ => new StatedBound(dimension, amount, $"{match.Groups["n"].Value} steps"),
+                    BudgetDimension.Time => new StatedBound(dimension, normalized, $"{match.Groups["n"].Value} {match.Groups["u"].Value}", firm),
+                    BudgetDimension.Cost => new StatedBound(dimension, normalized, "$" + match.Groups["n"].Value, firm),
+                    _ => new StatedBound(dimension, normalized, $"{match.Groups["n"].Value} steps", firm),
                 };
                 if (!last.TryGetValue(dimension, out var seen) || match.Index > seen.Index)
                 {
@@ -84,15 +88,18 @@ internal static class StatedBudget
                 BudgetDimension.Time => ((decimal)floors.MinTimeout.TotalSeconds, (decimal?)(decimal)contract.Timeout.Value.TotalSeconds, Describe(contract.Timeout.Value)),
                 _ => (floors.MinCostUsd, ContractCostUsd(contract), "$" + contract.CostBudget.Amount),
             };
-            if (perRepetition < floor)
+            if (bound.Firm && bound.Amount < floor)
             {
                 findings.Add(new BudgetFinding(bound, Impossible: true,
-                    $"the stated bound of {bound.Text} leaves {Format(perRepetition, bound.Dimension)} per repetition across k={k}, below the feasible floor of {Format(floor, bound.Dimension)}"));
+                    $"the stated bound of {bound.Text} is below the feasible floor of {Format(floor, bound.Dimension)} for a single run"));
             }
-            else if (allowed is { } contractValue && perRepetition < contractValue)
+            else if (perRepetition < floor || (allowed is { } contractValue && perRepetition < contractValue))
             {
+                var lead = bound.Firm
+                    ? $"The intent caps the {Name(bound.Dimension)} at {bound.Text}"
+                    : $"The intent says something is done in {bound.Text}; if that is a limit on this run's {Name(bound.Dimension)}, note that";
                 findings.Add(new BudgetFinding(bound, Impossible: false,
-                    $"The intent caps the {Name(bound.Dimension)} at {bound.Text}, but the contract allows {allowedText} per repetition across k={k} repetitions. Which bound should apply?"));
+                    $"{lead}, but the contract allows {allowedText} per repetition across k={k} repetitions. Is it a limit on this run, and which bound should apply?"));
             }
         }
         return findings;
@@ -104,12 +111,28 @@ internal static class StatedBudget
             ? usd
             : null;
 
-    private static decimal ToSeconds(decimal amount, string unit) => unit switch
+    private static bool TryToSeconds(BudgetDimension dimension, decimal amount, string unit, out decimal normalized)
     {
-        _ when unit.StartsWith('h') => amount * 3600m,
-        _ when unit.StartsWith('m') => amount * 60m,
-        _ => amount,
-    };
+        normalized = amount;
+        if (dimension != BudgetDimension.Time)
+        {
+            return true;
+        }
+        try
+        {
+            normalized = unit switch
+            {
+                _ when unit.StartsWith('h') => amount * 3600m,
+                _ when unit.StartsWith('m') => amount * 60m,
+                _ => amount,
+            };
+            return true;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+    }
 
     private static string Name(BudgetDimension dimension) => dimension switch
     {

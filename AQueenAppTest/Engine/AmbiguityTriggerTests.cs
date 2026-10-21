@@ -62,6 +62,7 @@ namespace AQueen.Tests.Engine
                     [TestCommand] = 0,
                     ["dotnet test --filter Overflow"] = 1,
                 }),
+                KnownTests = ["Checksum.Tests.ChecksumTests.OverflowWrapsAround"],
             };
 
             var outcome = await CompileAsync(compiler, "Fix the latent overflow in Checksum.Compute", context).ConfigureAwait(false);
@@ -219,7 +220,7 @@ namespace AQueen.Tests.Engine
                 ContractCompilerTests.Criterion("endpoint-returns-total", "the new endpoint returns the order total", ContractCompilerTests.ExitCodeCheck("dotnet test --filter OrderTotalEndpoint", 0)));
             var compiler = ContractCompilerTests.NewCompiler(Gateway(draft));
 
-            var outcome = await CompileAsync(compiler, "Add a new endpoint that returns the order total", Context(green: false)).ConfigureAwait(false);
+            var outcome = await CompileAsync(compiler, "Add a new endpoint that returns the order total", Context(green: false) with { KnownTests = ["Orders.Tests.OrderTotalEndpointTests.ReturnsTotal"] }).ConfigureAwait(false);
 
             ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome);
         }
@@ -250,6 +251,11 @@ namespace AQueen.Tests.Engine
         [DataRow("Fix the parser and finish within 10 minutes")]
         [DataRow("Fix the parser with a budget of $2")]
         [DataRow("Fix the parser in at most 40 steps")]
+        [DataRow("Fix the parser and finish within 2 minutes")]
+        [DataRow("Fix the parser with a budget of $0.02")]
+        [DataRow("Fix the parser in at most 4 steps")]
+        [DataRow("fix it so the export is done in 30 seconds")]
+        [DataRow("Make sure the import is completed within 5 seconds")]
         public async Task BudgetConflict_StatedBoundBelowContractTimesK_Clarifies(string intent)
         {
             var compiler = ContractCompilerTests.NewCompiler(Gateway(ContractCompilerTests.ValidDraft()));
@@ -276,9 +282,10 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        [DataRow("Fix the parser and finish within 2 minutes")]
-        [DataRow("Fix the parser with a budget of $0.02")]
-        [DataRow("Fix the parser in at most 4 steps")]
+        [DataRow("Fix the parser and finish within 30 seconds")]
+        [DataRow("Fix the parser with a budget of $0.005")]
+        [DataRow("Fix the parser in at most 2 steps")]
+        [DataRow("Fix the parser and finish within 0 minutes")]
         public async Task BudgetImpossible_StatedBoundBelowFeasibleFloor_Refuses(string intent)
         {
             var gateway = Gateway(ContractCompilerTests.ValidDraft());
@@ -473,6 +480,74 @@ namespace AQueen.Tests.Engine
 
             Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, ContractCompilerTests.AssertOutcome<CompileOutcome.Refused>(outcome).Code);
             Assert.AreEqual(0, gateway.CallCount);
+        }
+
+        [TestMethod]
+        public async Task ExtremeNumerics_AlwaysReturnAClosedOutcome()
+        {
+            var numbers = new[]
+            {
+                "0", "0.0000000000000000000000000001", "1", "79228162514264337593543950335", "79228162514264337593543950336",
+                "99999999999999999999999999", "9999999999999999999999999999999999999999", "18446744073709551616", "2147483648",
+                "1.7976931348623157", "123456789012345678901234567.89", "٥", "١٢",
+            };
+            var templates = new[]
+            {
+                "fix the parser and finish in {0} hours", "fix the parser and finish within {0} minutes", "fix the parser and finish in {0} seconds",
+                "fix the parser with a budget of ${0}", "fix the parser with a budget of {0} usd", "fix the parser in at most {0} steps",
+                "the export is done in {0} hours", "deadline of {0} h",
+            };
+            var gateway = Gateway(ContractCompilerTests.ValidDraft());
+            var compiler = ContractCompilerTests.NewCompiler(gateway);
+
+            foreach (var template in templates)
+            {
+                foreach (var number in numbers)
+                {
+                    var intent = string.Format(System.Globalization.CultureInfo.InvariantCulture, template, number);
+
+                    var outcome = await CompileAsync(compiler, intent, Context(green: false)).ConfigureAwait(false);
+
+                    Assert.IsTrue(outcome is CompileOutcome.Compiled or CompileOutcome.Clarify or CompileOutcome.Refused, $"'{intent}' -> {outcome}");
+                }
+            }
+        }
+
+        [TestMethod]
+        [DataRow("Add a GET endpoint at /api/health that returns 200")]
+        [DataRow("Route /orders/{id}/items to the items handler")]
+        [DataRow("Make /v1/users/me return the caller's profile")]
+        public async Task ScopeCollision_RoutePathsAreNotFileSystemPaths_Compile(string intent)
+        {
+            var compiler = ContractCompilerTests.NewCompiler(Gateway(ContractCompilerTests.ValidDraft()));
+
+            var outcome = await CompileAsync(compiler, intent, Context(green: false)).ConfigureAwait(false);
+
+            ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome);
+        }
+
+        [TestMethod]
+        public async Task ScopeCollision_ConfiguredRootPath_Clarifies()
+        {
+            var compiler = ContractCompilerTests.NewCompiler(
+                Gateway(ContractCompilerTests.ValidDraft()),
+                configure: o => o.AbsolutePathRoots = ["/srv/shared"]);
+
+            var outcome = await CompileAsync(compiler, "Also sync /srv/shared/config.json", Context(green: false)).ConfigureAwait(false);
+
+            AssertClarify(outcome, AmbiguityTrigger.ScopeCollision);
+        }
+
+        [TestMethod]
+        public async Task ScopeCollision_ExistingAbsolutePath_Clarifies()
+        {
+            var workingDir = Path.GetFullPath(ContractCompilerTests.WorkingDir());
+            var firstSegment = workingDir[Path.GetPathRoot(workingDir).Length..].Split(Path.DirectorySeparatorChar)[0];
+            var compiler = ContractCompilerTests.NewCompiler(Gateway(ContractCompilerTests.ValidDraft()));
+
+            var outcome = await CompileAsync(compiler, $"Also clean /{firstSegment}/elsewhere/stale.txt", Context(green: false)).ConfigureAwait(false);
+
+            AssertClarify(outcome, AmbiguityTrigger.ScopeCollision);
         }
 
         internal static Task<CompileOutcome> CompileAsync(ContractCompiler compiler, string intent, CompileContext context)
