@@ -12,7 +12,14 @@ const DETAIL_POLL_MS = 2000;
 const LATE_ARTIFACT_ATTEMPTS = 5;
 const FINAL_AFTER_MS = 30000;
 const SIDE_REQUEST_CONCURRENCY = 3;
-const RECENT_PAGE = 30;
+const ALL_PAGE = 100;
+const DAY_MS = 86400000;
+const OFFLINE_AFTER_FAILS = 2;
+const BACK_ONLINE_MS = 4000;
+const SEARCH_DEBOUNCE_MS = 250;
+const SEARCH_ANNOUNCE_MS = 500;
+const ANSWER_SENT_MS = 8000;
+const RESUMING_ECHO_MS = 60000;
 const NOW_FINISHED_MAX = 6;
 const RECENT_DIRS_KEY = 'aqueen.recentDirs';
 const RECENT_DIRS_MAX = 10;
@@ -23,7 +30,6 @@ const DIFF_CELL_BUDGET = 8000000;
 const OUTPUT_MAX_CHARS = 20000;
 const OTHER_FOLDER = '__folder';
 const SESSION_KEY = 'aqueen.session';
-const SIDEBAR_RECENT = 6;
 const CONFIRM_GUARD_MS = 400;
 const TASK_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const ACTIVE = new Set(['pending', 'running']);
@@ -90,6 +96,7 @@ const CHECK_KINDS = {
 };
 
 const MODES = { governed: 'Governed', a_prime: 'Baseline' };
+const RISK_HINTS = { low: 'Low', medium: 'Medium', high: 'High' };
 
 const $ = (id) => document.getElementById(id);
 const narrowLayout = window.matchMedia('(max-width: 860px)');
@@ -190,6 +197,13 @@ const ICONS = {
   close: ['M5.5 5.5l9 9', 'M14.5 5.5l-9 9'],
   dash: ['M6 10h8'],
   send: ['M3.5 10l13-6-4.5 13-2.5-5.5z'],
+  search: ['M8.5 14a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11z', 'M12.5 12.5l4 4'],
+  restart: ['M4 10a6 6 0 1 0 1.8-4.3', 'M4 3.5v3h3'],
+  retry: ['M16 10a6 6 0 1 1-1.8-4.3', 'M16 3.5v3h-3'],
+  offline: ['M3 3l14 14', 'M5.5 9.2a7 7 0 0 1 3-1.6', 'M2.5 6.6a11 11 0 0 1 4-2.3', 'M12 8a7 7 0 0 1 2.5 1.2', 'M10 15.5h.01'],
+  edit: ['M4 16l1-4 8-8 3 3-8 8z', 'M11.5 5.5l3 3'],
+  info: ['M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M10 9v5', 'M10 6.2h.01'],
+  files: ['M6 3.5h6l3 3v10H6z', 'M12 3.5v3h3'],
 };
 
 function icon(name, className) {
@@ -221,13 +235,20 @@ function clock(value) {
   return new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }
 
-function when(value) {
+// A day other than today carries its date; another year carries the year too.
+function shortDate(value) {
   const ms = toMs(value);
   if (Number.isNaN(ms)) return '';
   const date = new Date(ms);
-  return date.toDateString() === new Date().toDateString()
-    ? clock(value)
-    : `${date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${clock(value)}`;
+  const options = { month: 'short', day: 'numeric' };
+  if (date.getFullYear() !== new Date().getFullYear()) options.year = 'numeric';
+  return date.toLocaleDateString(undefined, options);
+}
+
+function when(value) {
+  const ms = toMs(value);
+  if (Number.isNaN(ms)) return '';
+  return new Date(ms).toDateString() === new Date().toDateString() ? clock(value) : `${shortDate(value)}, ${clock(value)}`;
 }
 
 function fullDate(value) {
@@ -310,13 +331,28 @@ function displayPath(path) {
   return /^[A-Za-z]:/.test(value) || value.includes('\\') ? value.replace(/\//g, '\\') : value;
 }
 
+// A long path keeps its first segment and its last two: "C:\…\work\invoice-calc".
+function midPath(path, keep = 2) {
+  const value = displayPath(path);
+  const sep = value.includes('\\') ? '\\' : '/';
+  const parts = value.split(sep);
+  if (parts.length <= keep + 2) return value;
+  return [parts[0], '…', ...parts.slice(-keep)].join(sep);
+}
+
+// Ends a sentence once: a time like "3:55 p.m." already carries its period.
+function sentence(text) {
+  return /[.!?…]$/.test(text) ? text : `${text}.`;
+}
+
 function plural(n, word, many) {
   return `${n} ${n === 1 ? word : (many || `${word}s`)}`;
 }
 
-function humanize(value) {
+// Upper-cases the first letter only: identifiers keep their underscores.
+function capitalize(value) {
   if (value === undefined || value === null || value === '') return '';
-  const text = String(value).replace(/_/g, ' ');
+  const text = String(value);
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
@@ -340,6 +376,22 @@ function isStoppable(run) {
   return isActive(run) || awaitingResume(run);
 }
 
+// Shown with the active tasks (Now, sidebar): running, queued, or waiting to resume.
+function isLive(run) {
+  return isStoppable(run);
+}
+
+// Closed at startup because no executor could pick it back up (RunInterruption).
+function notResumable(run) {
+  return Boolean(run) && run.status === 'failed' && /\(not resumable\)$/.test(String(run.error || ''));
+}
+
+// The dashboard Stop and Telegram /control both record "Stopped" with no engine outcome.
+function stoppedByOwner(run) {
+  return Boolean(run) && run.status === 'stopped' && run.error === 'Stopped'
+    && !(run.outcome && run.outcome.failureHandling);
+}
+
 function awaitingInput(run) {
   return Boolean(run) && run.status === 'running' && Boolean(run.pendingQuestion);
 }
@@ -348,39 +400,52 @@ function isBaseline(run) {
   return Boolean(run) && run.mode === 'a_prime';
 }
 
+// One status vocabulary for the header, rows, sidebar and filters (AB#836).
 const STATUS = {
   running: { label: 'Running', icon: 'dot', cls: 'run' },
   waiting: { label: 'Waiting for you', icon: 'question', cls: 'wait' },
-  succeeded: { label: 'Succeeded', icon: 'check', cls: 'ok' },
-  rejected: { label: 'Rejected', icon: 'x', cls: 'rej' },
-  failed: { label: 'Failed', icon: 'alert', cls: 'fail' },
-  stopped: { label: 'Stopped', icon: 'stop', cls: 'stop' },
   queued: { label: 'Queued', icon: 'clock', cls: 'stop' },
-  resuming: { label: 'Waiting to resume', icon: 'clock', cls: 'stop' },
+  resuming: { label: 'Waiting to resume', icon: 'restart', cls: 'stop' },
+  accepted: { label: 'Accepted', icon: 'check', cls: 'ok' },
+  nochange: { label: 'No changes', icon: 'dash', cls: 'stop' },
+  review: { label: 'Needs review', icon: 'question', cls: 'wait' },
+  rejected: { label: 'Not accepted', icon: 'x', cls: 'fail' },
+  succeeded: { label: 'Succeeded', icon: 'check', cls: 'ok' },
+  failed: { label: 'Failed', icon: 'alert', cls: 'fail' },
+  interrupted: { label: 'Interrupted', icon: 'restart', cls: 'stop' },
+  stopped: { label: 'Stopped', icon: 'stop', cls: 'stop' },
 };
 
 function statusKey(run) {
+  if (!run) return 'stopped';
   if (awaitingInput(run)) return 'waiting';
-  if (run && run.status === 'pending') return 'queued';
+  if (run.status === 'running') return 'running';
+  if (run.status === 'pending') return 'queued';
   if (awaitingResume(run)) return 'resuming';
-  if (judgesRejected(run)) return 'rejected';
-  return own(STATUS, run && run.status) ? run.status : 'stopped';
+  if (run.status === 'succeeded') return verdictKey(run) || 'succeeded';
+  if (notResumable(run)) return 'interrupted';
+  return run.status === 'failed' ? 'failed' : 'stopped';
 }
 
-// The run status is mechanical (the outcome's result). The judges' acceptance is a
-// separate decision: a task can succeed mechanically and still not be accepted.
-// "Rejected" is only that combined state; "Failed" is a mechanical failure
-// (verification failed, contract violated, or an error).
+// The run status is mechanical (the outcome's result); the judges' acceptance is a
+// separate decision. A succeeded task with both gates passing but no file changed is
+// "No changes" (neutral), never a red rejection.
 function acceptanceFor(run) {
   if (!run) return null;
   if (detail && detail.runId === run.runId && detail.acceptance) return detail.acceptance;
   return app.acceptanceById.get(run.runId) || null;
 }
 
-function judgesRejected(run) {
-  if (!run || run.status !== 'succeeded' || isBaseline(run)) return false;
+function verdictKey(run) {
+  if (isBaseline(run)) return null;
   const acceptance = acceptanceFor(run);
-  return Boolean(acceptance) && String(acceptance.verdict) !== 'accepted';
+  if (!acceptance) return null;
+  const verdict = String(acceptance.verdict);
+  if (verdict === 'accepted') return 'accepted';
+  if (verdict === 'review_queue') return 'review';
+  const l1 = Boolean(acceptance.gateL1) && String(acceptance.gateL1.status) === 'pass';
+  const l2 = !acceptance.gateL2 || String(acceptance.gateL2.status) === 'pass';
+  return l1 && l2 && acceptance.evidencePresent === false ? 'nochange' : 'rejected';
 }
 
 
@@ -395,7 +460,23 @@ function statusIcon(key) {
   return h('span', { class: `st-icon c-${s.cls}`, title: s.label }, icon(s.icon, key === 'running' ? 'pulse' : ''), srOnly(s.label));
 }
 
+function srcTag(run) {
+  if (!run || run.source !== 'telegram') return null;
+  return h('span', { class: 'src-tag', title: 'Started from Telegram' }, icon('send'), 'Telegram');
+}
+
+function pathLine(path) {
+  return h('span', { class: 'path-line', title: displayPath(path) }, icon('folder'),
+    h('span', { class: 'p' }, midPath(path)), copyButton(displayPath(path), 'Copy path', 'Copied path'));
+}
+
+// The clock every live figure reads: frozen at the last good poll while offline.
+function nowMs() {
+  return app.offlineSince ? app.lastOkAt : Date.now();
+}
+
 function passBadge(pass) {
+  if (pass === 'none') return h('span', { class: 'status s-stop' }, icon('dash'), 'None');
   return h('span', { class: `status ${pass ? 's-ok' : 's-fail'}` }, icon(pass ? 'check' : 'x'), pass ? 'Pass' : 'Fail');
 }
 
@@ -411,19 +492,46 @@ function noteProgress(runId, progress) {
 function driveStartMs(run) {
   const created = toMs(run.createdAt);
   const start = app.driveStartById.get(run.runId);
-  const end = run.completedAt ? toMs(run.completedAt) : Date.now();
+  const end = run.completedAt ? toMs(run.completedAt) : nowMs();
   return Number.isFinite(start) && start >= created && start <= end ? start : created;
 }
 
-// Working time of the current drive (active) or "took" (finished).
+// Wall time of the current drive (active) or of the last drive (finished).
 function runElapsedMs(run) {
-  const end = run.completedAt ? toMs(run.completedAt) : Date.now();
+  const end = run.completedAt ? toMs(run.completedAt) : nowMs();
   return end - driveStartMs(run);
+}
+
+// The agent's working time on an active task: its drive less the owner's answer waits.
+function workingMs(run) {
+  const elapsed = runElapsedMs(run);
+  return isActive(run) ? Math.max(0, elapsed - ownerWaitMs(progressFor(run), nowMs())) : elapsed;
+}
+
+// "Took" for a finished task: the engine's own duration, else the last drive, else the
+// first step to the end. Never a figure built on a reconciliation's completedAt, and
+// never a day or more measured from createdAt: those are not run times.
+function tookMs(run, ledger) {
+  const total = run.outcome ? Number(run.outcome.totalDurationMs) : NaN;
+  if (total > 0) return total;
+  if (notResumable(run)) return null;
+  const end = run.completedAt ? toMs(run.completedAt) : nowMs();
+  let start = app.driveStartById.get(run.runId);
+  if (!Number.isFinite(start) && Array.isArray(ledger) && ledger.length) start = toMs(ledger[0].startedAt);
+  if (!Number.isFinite(start)) start = toMs(run.createdAt);
+  const took = end - start;
+  return took > 0 && took < DAY_MS ? took : null;
+}
+
+// Finished lists order a task by when it ended; a task closed by a later restart sorts
+// by when it was created, so a months-old ghost never tops the list.
+function sortTime(run) {
+  return notResumable(run) || !run.completedAt ? toMs(run.createdAt) : toMs(run.completedAt);
 }
 
 // How long a queued task has been waiting for a runner.
 function queuedMs(run) {
-  return Date.now() - toMs(run.createdAt);
+  return nowMs() - toMs(run.createdAt);
 }
 
 const MODEL_QUIET_MS = 60000;
@@ -453,27 +561,22 @@ function ownerWaitMs(progress, now) {
 // The engine's time limit covers the Ant loop only, so the task is "over" it only
 // while it is acting, measured from the start of acting in the current drive, less
 // the time spent waiting for the owner.
+// Never while the task waits for the owner: that time is not counted (AB#837).
 function overLimit(run, contract, progress) {
   const limit = timeLimitMs(contract);
-  if (!run || run.status !== 'running' || !Number.isFinite(limit)) return false;
+  if (!run || run.status !== 'running' || awaitingInput(run) || !Number.isFinite(limit)) return false;
   const doc = progress || progressFor(run);
   if (currentStage(run, doc) !== 'acting') return false;
   const acting = phaseMarks(doc).find((m) => m.phase === 'acting');
   const start = acting ? toMs(acting.startedAt) : NaN;
-  const now = Date.now();
+  const now = nowMs();
   return Number.isFinite(start) && now - start - ownerWaitMs(doc, now) > limit;
 }
 
-function elapsedLabel(run, over) {
-  const waited = isActive(run) ? ownerWaitMs(progressFor(run), Date.now()) : 0;
-  const base = over ? 'elapsed · over time limit' : 'elapsed';
-  return waited >= 1000 ? `${base} · ${dur(waited)} waiting for you, not counted` : base;
-}
-
-function answerHint(run) {
-  const doc = progressFor(run);
-  const left = doc ? toMs(doc.answerDeadline) - Date.now() : NaN;
-  return Number.isFinite(left) && left > 0 ? `Answer within ${limitDur(left)} · Ctrl+Enter to send` : 'Ctrl+Enter to send';
+function elapsedLabel(run, over, onCard) {
+  if (app.offlineSince) return `elapsed · as of ${clock(app.lastOkAt)}`;
+  if (awaitingInput(run)) return onCard ? 'elapsed · paused' : 'elapsed · paused while you answer';
+  return over ? 'elapsed · over time limit' : 'elapsed';
 }
 
 function overLimitBadge() {
@@ -489,10 +592,12 @@ function quietMs(run, progress, agent, ledger) {
   const stage = currentStage(run, progress);
   if (!stage || !own(STAGES, stage).actor) return 0;
   const lastStep = Array.isArray(ledger) && ledger.length ? ledger[ledger.length - 1].finishedAt : null;
-  const marks = [progress && progress.phaseStartedAt, agent && agent.lastCallAt, lastStep]
+  const answer = app.answers.get(run.runId);
+  const marks = [progress && progress.phaseStartedAt, agent && agent.lastCallAt, lastStep,
+    app.waitEndedAt.get(run.runId), answer && answer.at]
     .map(toMs).filter(Number.isFinite);
   marks.push(driveStartMs(run));
-  const quiet = Date.now() - Math.max(...marks);
+  const quiet = nowMs() - Math.max(...marks);
   return quiet > MODEL_QUIET_MS ? quiet : 0;
 }
 
@@ -530,11 +635,15 @@ const STOP_REASONS = {
   stuck: 'it kept repeating the same step',
 };
 
-function stopReasonText(run) {
+function stopCondition(run) {
   const handling = run && run.outcome && run.outcome.failureHandling;
-  const condition = handling && handling.stopCondition;
-  if (condition) return own(STOP_REASONS, String(condition).toLowerCase().replace(/[_-]/g, '')) || humanize(condition);
-  return run && run.stopReason ? humanize(run.stopReason) : '';
+  return handling && handling.stopCondition ? String(handling.stopCondition) : '';
+}
+
+// The engine's stop condition in plain words; an unknown one is shown as recorded.
+function stopReasonText(run) {
+  const condition = stopCondition(run);
+  return condition ? own(STOP_REASONS, condition.toLowerCase().replace(/[_-]/g, '')) || condition : '';
 }
 
 // What the page may say about files after a stop with no recorded steps. Only a
@@ -546,25 +655,212 @@ function noStepsFilesText(run) {
     : 'No files were changed.';
 }
 
-// Known engine / transport errors in plain language; the raw text stays behind "Details".
-function friendlyFailure(text) {
-  const raw = String(text || '');
+// Text segments for the reason box: a string, or { code } for an identifier shown as is.
+function segments(...parts) {
+  return parts.flat().filter((p) => p !== null && p !== undefined && p !== '');
+}
+
+function renderSegments(parts) {
+  return (Array.isArray(parts) ? parts : [parts]).map((p) => (typeof p === 'string' ? p : h('code', {}, p.code)));
+}
+
+// A failed task: the cause in plain words, the exact error (identifiers untouched), a
+// visible fix, and the raw text behind "Full error text" when it says more.
+function failedCopy(error) {
+  const raw = String(error || '');
+  const sentences = raw.split(/(?<=[.)])\s+(?=[A-Z])/);
+  let why = 'It failed before it could finish.';
+  let title = sentences[0] || '';
+  let err = null;
+  let fix = sentences.slice(1).join(' ');
+  const secret = /Required secret '([^']+)'/.exec(raw);
   const timeout = /HttpClient\.Timeout of (\d+) seconds/i.exec(raw);
-  if (timeout) {
+  const refused = /actively refused|connection refused|No connection could be made|ECONNREFUSED/i.test(raw);
+  if (secret) {
+    why = "It couldn't start: a required secret is missing.";
+    title = '';
+    err = segments('Required secret ', { code: secret[1] }, ' is missing or empty.');
+    fix = segments('Set the environment variable ', { code: secret[1] }, ' on this computer, restart AQueen, then run the task again.');
+  } else if (/error_max_turns/.test(raw)) {
+    why = 'The model stopped early: Claude CLI hit its turn limit.';
+    title = '';
+    err = segments({ code: 'error_max_turns' }, ' (the model ran out of turns; no action taken)');
+    fix = /retryable/i.test(raw) ? 'Nothing was changed, and the error is marked retryable. Run it again.' : 'Run it again.';
+  } else if (timeout) {
     const seconds = Number(timeout[1]);
-    const span = seconds % 60 === 0 ? plural(seconds / 60, 'minute') : plural(seconds, 'second');
-    return `The model didn't answer within ${span}.`;
+    why = `The model didn't answer within ${seconds % 60 === 0 ? plural(seconds / 60, 'minute') : plural(seconds, 'second')}.`;
+    fix = 'Check that the model server is running, then run the task again.';
+  } else if (refused) {
+    const host = /\(([^()\s]+:\d+)\)/.exec(raw);
+    why = `Couldn't reach the model server${host ? ` at ${host[1]}` : ''}.`;
+    fix = 'Start the model server, then run the task again.';
   }
-  if (/actively refused|connection refused|No connection could be made|ECONNREFUSED/i.test(raw)) {
-    return "Couldn't reach the model server.";
+  const box = { cls: 'fail', icon: 'alert', title, err, fix: fix || null, raw: raw.length > title.length + 2 ? raw : null };
+  return { why, runAgain: 'primary', box: title || err || box.fix || box.raw ? box : null };
+}
+
+// The checks a finished task failed: from its outcome, else from the judges' gate 1.
+function failedChecks(run, acceptance) {
+  const criteria = run.outcome && Array.isArray(run.outcome.successCriteria) ? run.outcome.successCriteria : [];
+  if (criteria.length) {
+    return { total: criteria.length, ids: criteria.filter((c) => String(c.status).toLowerCase() === 'fail').map((c) => c.criterionId) };
   }
-  if (/connection (was )?(reset|closed)|forcibly closed|unexpected end of/i.test(raw)) {
-    return 'The connection to the model server was lost.';
+  const l1 = acceptance && acceptance.gateL1;
+  if (l1 && l1.criteriaTotal) return { total: l1.criteriaTotal, ids: (l1.failures || []).map((f) => f.criterionId) };
+  return { total: 0, ids: [] };
+}
+
+// A task the engine failed without an error text (verification failed, contract violated,
+// a limit): the reason comes from its stop condition and the checks it failed.
+function failedOutcomeCopy(state) {
+  const { run } = state;
+  const condition = stopCondition(run).toLowerCase();
+  const checks = failedChecks(run, state.acceptance);
+  const checksText = checks.ids.length
+    ? `${checks.ids.length} of ${plural(checks.total, 'check')} failed: ${checks.ids.join(', ')}.` : '';
+  const reason = stopReasonText(run);
+  const handling = run.outcome && run.outcome.failureHandling;
+  const verification = handling && handling.verificationFailure;
+  const detail = verification && String(verification.status).toLowerCase() === 'fail' && verification.details ? String(verification.details) : '';
+  let why;
+  if ((condition === 'verificationfailed' || !reason) && checksText) why = checksText;
+  else if (reason) why = sentence(capitalize(reason));
+  else why = 'It failed before it could finish.';
+  const title = why === checksText ? '' : checksText;
+  const box = title || detail
+    ? { cls: 'fail', icon: 'alert', title, err: detail || null, fix: 'Open Steps to see what it tried, then run it again.' }
+    : null;
+  return { why, runAgain: 'primary', box };
+}
+
+const FAILURE_LABELS = {
+  verificationfailed: 'checks failed',
+  contractviolated: 'contract violated',
+  maxstepsexceeded: 'step limit',
+  timeoutexceeded: 'time limit',
+  tokenbudgetexceeded: 'token limit',
+  costbudgetexceeded: 'cost limit',
+  modelerror: 'model error',
+  awaitinginputtimedout: 'no answer in time',
+  stuck: 'kept repeating',
+};
+
+// The short outcome-column label of a failed task.
+function failureLabel(run) {
+  const error = String(run.error || '');
+  if (!error) {
+    const condition = stopCondition(run).toLowerCase().replace(/[_-]/g, '');
+    if (own(FAILURE_LABELS, condition)) return own(FAILURE_LABELS, condition);
+    const checks = failedChecks(run, acceptanceFor(run));
+    return checks.ids.length ? 'checks failed' : 'failed';
   }
-  if (/budget|cost limit/i.test(raw)) return 'The task hit its cost limit.';
-  if (/timed? ?out|time limit|timeout/i.test(raw)) return 'The task hit its time limit.';
-  const sentence = raw.split(/(?<=[.!?])\s/)[0];
-  return humanize(sentence.replace(/workingDir/g, 'folder'));
+  if (/Required secret '/.test(error)) return 'secret missing';
+  if (/error_max_turns|claude CLI/i.test(error)) return 'CLI error';
+  if (/HttpClient\.Timeout/i.test(error)) return 'model timed out';
+  if (/actively refused|connection refused|No connection could be made|ECONNREFUSED/i.test(error)) return 'model server down';
+  return 'error';
+}
+
+function interruptedCopy(run) {
+  const error = String(run.error || '');
+  if (/^Ledger failed verification/.test(error)) {
+    return { why: 'A restart stopped it, and its step log failed its integrity check.', runAgain: 'primary',
+      box: { cls: '', icon: 'restart', title: '', fix: 'Run it again to start over.' } };
+  }
+  if (/^Outcome not backed by ledger/.test(error)) {
+    return { why: 'A restart stopped it, and its result had no step log to back it.', runAgain: 'primary',
+      box: { cls: '', icon: 'restart', title: '', fix: 'Run it again to start over.' } };
+  }
+  return { why: 'A restart stopped it, and it could not be picked back up.', runAgain: 'primary',
+    box: { cls: '', icon: 'restart', title: 'Interrupted by a restart (not resumable).',
+      fix: 'Files it edited before the restart stay in the folder. Run it again to start over.' } };
+}
+
+function checksPassedText(total) {
+  if (total === 1) return 'The check passed';
+  if (total === 2) return 'Both checks passed';
+  return total ? `All ${total} checks passed` : 'The checks passed';
+}
+
+// The header's one reason sentence (never repeating the badge word), its optional reason
+// box, and whether "Run again" is the primary or secondary action. Finished tasks only.
+function explain(state) {
+  const { run, acceptance } = state;
+  const key = statusKey(run);
+  const l1 = acceptance && acceptance.gateL1;
+  const l2 = acceptance && acceptance.gateL2;
+  const scored = Boolean(l2) && typeof l2.score === 'number';
+  const score = scored ? l2.score.toFixed(2) : '';
+  const bar = l2 ? Number(l2.threshold).toFixed(2) : '';
+  switch (key) {
+    case 'accepted':
+      return { why: scored ? `${checksPassedText(l1 ? l1.criteriaTotal : 0)} and the judges scored ${score} (needs ${bar}).` : `${checksPassedText(l1 ? l1.criteriaTotal : 0)}.`, runAgain: null };
+    case 'nochange':
+      return { why: 'Not accepted: it changed no files.', runAgain: 'secondary',
+        box: { cls: '', icon: 'info', title: `${checksPassedText(l1 ? l1.criteriaTotal : 0)} without an edit, so there was nothing to accept.`,
+          fix: 'If the folder already does what you asked, there is nothing to do. Otherwise, reword the goal and run it again.' } };
+    case 'review':
+      return { why: 'The judges could not settle it. Check the changes before you keep them.', runAgain: null };
+    case 'rejected': {
+      if (l1 && String(l1.status) !== 'pass') {
+        return { why: `${l1.criteriaTotal - l1.criteriaPassed} of ${l1.criteriaTotal} checks failed.`, runAgain: 'primary' };
+      }
+      const notes = run.outcome && run.outcome.criticNotes ? String(run.outcome.criticNotes) : '';
+      const first = notes.split(/(?<=\.)\s/)[0];
+      return { why: scored ? `The judges scored ${score}; it needs ${bar}.` : 'The change did not meet the bar.', runAgain: 'primary',
+        box: first ? { cls: '', icon: 'info', title: 'Critic says', fix: codeSegments(first), critic: true } : null };
+    }
+    case 'succeeded': {
+      if (!isBaseline(run) && lateArtifactsPending(state).acceptance) return { why: 'Checking the verdict…', runAgain: null };
+      const checks = checkSummary(state);
+      return { why: checks.judged ? `${checks.passed} of ${checks.total} checks passed. Not judged.` : 'Not judged.', runAgain: null };
+    }
+    case 'failed':
+      return run.error ? failedCopy(run.error) : failedOutcomeCopy(state);
+    case 'interrupted':
+      return interruptedCopy(run);
+    default:
+      return stoppedCopy(state);
+  }
+}
+
+function stoppedCopy(state) {
+  const { run } = state;
+  const at = clock(run.completedAt);
+  if (stoppedByOwner(run)) {
+    if (stoppedBeforeStart(run, true) && stepsRan(state) === 0) {
+      return { why: `${sentence(`Removed from the queue by you at ${at}`)} It never started.`, runAgain: 'secondary' };
+    }
+    const took = tookMs(run, state.ledger);
+    return { why: sentence(`Stopped by you at ${at}${took !== null ? ` after ${dur(took)}` : ''}`), runAgain: 'secondary' };
+  }
+  const reason = stopReasonText(run);
+  if (!reason) return { why: `It stopped at ${at} before it could finish.`, runAgain: 'primary' };
+  const limit = timeLimitMs(state.contract);
+  const extra = /^timeout/i.test(stopCondition(run)) && Number.isFinite(limit) ? ` (limit ${limitDur(limit)})` : '';
+  return { why: `${capitalize(reason)}${extra}.`, runAgain: 'primary' };
+}
+
+// Backtick spans of free text (critic notes) as code segments.
+function codeSegments(text) {
+  return String(text || '').split('`').map((part, i) => (i % 2 ? { code: part } : part)).filter((p) => p !== '');
+}
+
+// The short outcome column of a finished row.
+function outcomeText(run) {
+  const key = statusKey(run);
+  if (key === 'queued') return 'in queue';
+  if (key === 'resuming') return 'waiting to resume';
+  if (key === 'running' || key === 'waiting') return `${dur(workingMs(run))} elapsed`;
+  if (key === 'stopped') {
+    if (stoppedByOwner(run)) return stoppedBeforeStart(run, app.finalProgressFetched.has(run.runId)) ? 'removed from queue' : 'by you';
+    return stopReasonText(run);
+  }
+  if (key === 'nochange') return 'changed no files';
+  if (key === 'interrupted') return 'by a restart';
+  if (key === 'failed') return failureLabel(run);
+  const checks = outcomeChecks(run);
+  return checks ? `${checks.passed}/${checks.total} checks` : '';
 }
 
 // API errors for the two dialogs, in plain text and aimed at the field at fault.
@@ -576,6 +872,11 @@ function friendlyApiError(err) {
     return { field: 'folder', text: /required/i.test(message) ? 'Choose a folder.' : "This folder doesn't exist." };
   }
   if (code === 'ERRRUN004') return { field: 'folder', text: outsideRootsText(message) };
+  const busy = /has (\d+) pending or running task\(s\); its folder cannot change/.exec(message);
+  if (busy) {
+    const n = Number(busy[1]);
+    return { field: 'folder', text: `This project has ${plural(n, 'task')} running. Its folder can change once ${n === 1 ? 'it finishes' : 'they finish'}.` };
+  }
   if (code === 'ERRPRJ409' || (err && err.status === 409)) {
     if (/already used by project/i.test(message)) {
       return { field: 'folder', text: `This folder is already used by project ${quoted ? quoted[1] : 'another project'}.` };
@@ -590,12 +891,13 @@ function friendlyApiError(err) {
     if (/^channelId must be at most/i.test(message)) return { field: 'channel', text: `Use a Telegram chat id of up to ${max ? max[1] : 'a few hundred'} characters.` };
     if (/^channelId/i.test(message)) return { field: 'channel', text: "The Telegram chat id has characters that can't be used." };
     if (/^defaultRunMode/i.test(message)) return { field: 'general', text: 'Pick Governed or Baseline.' };
+    if (/^defaultRiskHint/i.test(message)) return { field: 'general', text: 'Pick a risk hint: none, low, medium or high.' };
     if (/^workingDir must be at most/i.test(message)) return { field: 'folder', text: 'This folder path is too long.' };
     if (/absolute path/i.test(message)) return { field: 'folder', text: 'Use a full folder path, like D:\\Git\\my-project.' };
     if (/network paths/i.test(message)) return { field: 'folder', text: "Network folders aren't supported. Use a folder on this computer." };
   }
   if (code === 'ERRRUN005') return { field: 'general', text: 'Pick Governed or Baseline.' };
-  return { field: 'general', text: humanize(message.replace(/workingDir/g, 'folder')) || 'Something went wrong.' };
+  return { field: 'general', text: capitalize(message.replace(/workingDir/g, 'folder')) || 'Something went wrong.' };
 }
 
 function actorIdFor(stageInfo, run) {
@@ -637,11 +939,15 @@ function modelChip(m, compact) {
   if (loc === 'local') where = compact || !m.host ? 'this computer' : `this computer, ${m.host}`;
   else if (loc === 'cloud') where = 'cloud';
   else if (loc) where = m.host || 'remote';
-  const tip = `${m.modelId}${label ? ` via ${label}` : ' (provider not recorded)'}${m.host ? ` at ${m.host}` : ''}${loc ? ` (${loc})` : ''}`;
+  if (!label && !loc) {
+    return h('span', { class: 'model', title: `${m.modelId} (recorded before AQueen tracked where models run)` },
+      icon('server'), h('span', { class: 'mid' }, m.modelId), h('span', { class: 'where' }, '· where it ran was not recorded'));
+  }
+  const tip = `${m.modelId}${label ? ` via ${label}` : ''}${m.host ? ` at ${m.host}` : ''}${loc ? ` (${loc})` : ''}`;
   return h('span', { class: 'model', title: tip },
     icon(loc === 'local' ? 'computer' : loc === 'cloud' ? 'cloud' : 'server'),
     h('span', { class: 'mid' }, m.modelId),
-    h('span', { class: label ? 'prov' : 'prov faint' }, label || 'provider not recorded'),
+    label ? h('span', { class: 'prov' }, label) : null,
     // Non-breaking spaces keep "· this computer, host" together on one line.
     where ? h('span', { class: 'where' }, `· ${where}`.replace(/ /g, '\u00a0')) : null);
 }
@@ -677,6 +983,15 @@ function copyButton(text, label, announceText) {
 
 function emptyState(iconName, title, text, action) {
   return h('div', { class: 'empty' }, h('div', { class: 'ill' }, icon(iconName)), h('strong', {}, title), text ? h('p', {}, text) : null, action || null);
+}
+
+function reasonBox(box) {
+  return h('div', { class: `reason${box.cls ? ` ${box.cls}` : ''}` }, icon(box.icon),
+    box.title ? h('p', { class: 't' }, box.title) : null,
+    box.err ? h('p', { class: 'err' }, renderSegments(box.err)) : null,
+    box.fix ? h('p', { class: 'fix' }, box.critic ? null : h('span', { class: 'lbl' }, 'What to do: '), renderSegments(box.fix)) : null,
+    box.raw ? h('details', {}, h('summary', {}, 'Full error text'), h('pre', { class: 'pre' }, box.raw),
+      copyButton(box.raw, 'Copy error', 'Copied error')) : null);
 }
 
 // Critic / Grader notes: backtick spans become <code> text nodes.
@@ -757,13 +1072,21 @@ const app = {
   agentsCheckedAt: 0,
   contractById: new Map(), // sealed contracts for Now cards (cost budget); immutable once read
   cancelRequested: new Map(), // task id → when the owner asked to stop it (until it reaches terminal)
-  answers: new Map(), // task id → the answer sent from this page, echoed until the task ends
+  answers: new Map(), // task id → { text, at } of the answer sent from this page, echoed until the task ends
   acceptanceById: new Map(), // finished succeeded task → the judges' decision (null = none recorded)
+  acceptanceTriedAt: new Map(), // fresh finished task → when its /acceptance was last asked
+  waitEndedAt: new Map(), // task id → when its wait for the owner ended (seen here)
   projectsLoaded: false,
   view: 'now', // 'now' (board) or 'all' (every task)
   allFilter: 'all',
   allProject: '',
-  allLimit: RECENT_PAGE,
+  allQuery: '',
+  allLimit: ALL_PAGE,
+  allScroll: 0, // window scroll of All tasks when a task was opened from it
+  failedPolls: 0, // consecutive failed list polls
+  offlineSince: null, // set once OFFLINE_AFTER_FAILS polls in a row failed
+  lastOkAt: Date.now(), // last successful list poll: live figures freeze here while offline
+  backOnlineUntil: 0,
   driveStartById: new Map(), // first progress.history mark per task = start of its current drive
   finalProgressFetched: new Set(), // finished tasks whose progress was read once for "took"
   waitingIds: null, // tasks parked on a question at the last list poll (null before the first)
@@ -799,7 +1122,7 @@ function sortActive(runs) {
 }
 
 function sortRecent(runs) {
-  return [...runs].sort((a, b) => toMs(b.completedAt || b.createdAt) - toMs(a.completedAt || a.createdAt));
+  return [...runs].sort((a, b) => sortTime(b) - sortTime(a));
 }
 
 function agentsTotals(runId) {
@@ -812,7 +1135,10 @@ function loadSession() {
   try {
     const saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) || '{}');
     Object.entries(saved.stops || {}).forEach(([id, at]) => { if (Number.isFinite(at)) app.cancelRequested.set(id, at); });
-    Object.entries(saved.answers || {}).forEach(([id, text]) => { if (typeof text === 'string') app.answers.set(id, text); });
+    Object.entries(saved.answers || {}).forEach(([id, value]) => {
+      if (typeof value === 'string') app.answers.set(id, { text: value, at: 0 });
+      else if (value && typeof value.text === 'string') app.answers.set(id, { text: value.text, at: Number(value.at) || 0 });
+    });
   } catch {
     // Storage unavailable: these are per-tab conveniences only.
   }
@@ -858,17 +1184,26 @@ function parseHash() {
   const params = new URLSearchParams(legacy ? `task=${legacy[1]}` : raw);
   const task = params.get('task') || params.get('run');
   const tab = params.get('tab');
+  const status = params.get('status');
   return {
     project: params.get('project') || null,
     task: task || null,
     tab: TABS.includes(tab) ? tab : 'overview',
     view: params.get('view') === 'all' ? 'all' : 'now',
+    q: (params.get('q') || '').slice(0, 200),
+    status: ALL_FILTERS.some((f) => f[0] === status) ? status : 'all',
   };
 }
 
-function hashFor({ project, task, tab, view }) {
+// All tasks keeps its search, result filter and project in the hash:
+// #view=all&q=<text>&status=<filter>&project=<id>.
+function hashFor({ project, task, tab, view, q, status }) {
   const params = new URLSearchParams();
-  if (view === 'all' && !task) params.set('view', 'all');
+  if (view === 'all' && !task) {
+    params.set('view', 'all');
+    if (q) params.set('q', q);
+    if (status && status !== 'all') params.set('status', status);
+  }
   if (project) params.set('project', project);
   if (task) params.set('task', task);
   if (task && tab && tab !== 'overview') params.set('tab', tab);
@@ -882,16 +1217,27 @@ function navigate(target) {
   else location.hash = hash;
 }
 
+function allHash() {
+  return hashFor({ view: 'all', q: app.allQuery, status: app.allFilter, project: app.allProject });
+}
+
 function applyRoute() {
   const route = parseHash();
   const badId = route.task && !TASK_ID.test(route.task);
   const taskId = badId ? null : route.task;
   const changedTask = taskId !== app.taskId;
-  const enteringAll = route.view === 'all' && app.view !== 'all';
+  const enteringAll = route.view === 'all' && !taskId && app.view !== 'all';
+  // Opening a task from All tasks and coming back keeps the place and the Load-more depth.
+  if (taskId && !app.taskId && app.view === 'all') app.allScroll = window.scrollY;
+  const returningToAll = !taskId && Boolean(app.taskId) && app.view === 'all' && route.view === 'all';
   app.view = taskId ? app.view : route.view;
   if (route.view === 'all' && !taskId) {
-    // The All tasks view filters by project itself; a project in its link presets it.
-    if (enteringAll) { app.allProject = route.project || ''; app.allLimit = RECENT_PAGE; }
+    // The hash is the All tasks state (kept current with replaceState), so a reload or
+    // Back restores the search, the result filter and the project.
+    app.allQuery = route.q;
+    app.allFilter = route.status;
+    app.allProject = route.project || '';
+    if (enteringAll) app.allLimit = ALL_PAGE;
     app.scope = null;
   } else {
     app.scope = route.project;
@@ -900,10 +1246,24 @@ function applyRoute() {
   app.tab = route.tab;
   if (changedTask) selectTask(taskId);
   showError($('route-error'), badId ? 'That link does not point to a task, so you are on Now instead.' : '');
+  if ($('all-search').value !== app.allQuery) $('all-search').value = app.allQuery;
   renderAll();
   if (narrowLayout.matches) setDrawer(false);
   if ((changedTask || enteringAll) && routedOnce) $('main').focus({ preventScroll: true });
+  if (returningToAll) requestAnimationFrame(() => window.scrollTo(0, app.allScroll));
+  else if (enteringAll && routedOnce) window.scrollTo(0, 0);
+  revealCurrentRow();
   routedOnce = true;
+}
+
+// Keeps the sidebar where the owner left it; scrolls only when the current row is out of view.
+function revealCurrentRow() {
+  const side = $('sidebar');
+  const row = side.querySelector('.task-row[aria-current="page"]');
+  if (!row) return;
+  const top = row.offsetTop - side.offsetTop;
+  if (top < side.scrollTop) side.scrollTop = top;
+  else if (top + row.offsetHeight > side.scrollTop + side.clientHeight) side.scrollTop = top + row.offsetHeight - side.clientHeight;
 }
 
 let routedOnce = false;
@@ -941,10 +1301,49 @@ async function refreshRuns() {
     showError($('list-error'), '');
     app.runs = Array.isArray(data) ? data : [];
     app.runsLoaded = true;
+    connectionOk();
     pruneSession();
     announceNewQuestions();
   } catch (err) {
-    showError($('list-error'), `Couldn't load tasks: ${err.message}`);
+    connectionFailed();
+    // A network failure is the connection banner's job; only a server answer is shown here.
+    showError($('list-error'), err.status && !app.offlineSince ? `Couldn't load tasks: ${err.message}` : '');
+  }
+}
+
+// ---------- connection ----------
+
+function connectionOk() {
+  app.failedPolls = 0;
+  app.lastOkAt = Date.now();
+  if (!app.offlineSince) return;
+  app.offlineSince = null;
+  app.backOnlineUntil = Date.now() + BACK_ONLINE_MS;
+  announce('Back online');
+  setTimeout(renderConnection, BACK_ONLINE_MS + 50);
+}
+
+function connectionFailed() {
+  app.failedPolls += 1;
+  if (app.failedPolls < OFFLINE_AFTER_FAILS || app.offlineSince) return;
+  app.offlineSince = Date.now();
+  announce('Connection lost');
+}
+
+function renderConnection() {
+  const node = $('conn');
+  const offline = Boolean(app.offlineSince);
+  const backOnline = !offline && app.backOnlineUntil > Date.now();
+  document.body.classList.toggle('is-offline', offline);
+  setHidden(node, !offline && !backOnline);
+  if (offline) {
+    renderInto(node, `off:${app.lastOkAt}`, () => h('div', { class: 'conn' }, icon('offline'),
+      h('span', {}, h('b', {}, 'Lost connection to AQueen'),
+        ` ${sentence(`at ${clock(app.lastOkAt)}`)} Times and statuses below are as of then. Retrying every ${LIST_POLL_MS / 1000} seconds…`),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn btn-secondary btn-sm', type: 'button', onclick: () => refreshList() }, icon('retry'), 'Retry now')));
+  } else if (backOnline) {
+    renderInto(node, 'ok', () => h('div', { class: 'conn ok' }, icon('check'), h('span', {}, h('b', {}, 'Back online.'))));
   }
 }
 
@@ -952,6 +1351,8 @@ function announceNewQuestions() {
   const waiting = app.runs.filter(awaitingInput);
   const ids = new Set(waiting.map((r) => r.runId));
   if (app.waitingIds) {
+    // A wait that ended restarts the "no new activity" clock: the agent works again from here.
+    app.waitingIds.forEach((id) => { if (!ids.has(id)) app.waitEndedAt.set(id, Date.now()); });
     const fresh = waiting.find((r) => !app.waitingIds.has(r.runId));
     if (fresh) {
       const where = runProjectName(fresh);
@@ -964,7 +1365,8 @@ function announceNewQuestions() {
 async function refreshProjects() {
   app.projectsCheckedAt = Date.now();
   try {
-    const { data } = await getOnce('/api/projects');
+    // Archived projects too: their tasks keep their name, and All tasks can filter by them.
+    const { data } = await getOnce('/api/projects?includeArchived=true');
     app.projectsSupported = true;
     app.projectsLoaded = true;
     app.projects = Array.isArray(data) ? data : [];
@@ -987,10 +1389,6 @@ async function refreshSystemModel() {
   }
 }
 
-// Side data for the Now board: the progress of each running task (its stage when the
-// server does not send currentPhase, and the start of its current drive for elapsed
-// time), its agents rollup (cost + model) and its cost budget, plus the final cost and
-// drive start of the recently finished rows (fetched once — they never change).
 // Side data for the Now board and the All tasks list: the progress of each running
 // task (its stage when the server does not send currentPhase, and the start of its
 // current drive for elapsed time), the agents rollup (cost + model) and cost budget of
@@ -1030,7 +1428,7 @@ async function refreshSideData() {
     const shown = onAll ? allVisible().slice(0, app.allLimit) : null;
     const activeShown = onAll ? shown.filter(isActive) : scopedRuns().filter(isActive);
     const finishedShown = onAll ? shown.filter((r) => !isActive(r))
-      : sortRecent(scopedRuns().filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX);
+      : sortRecent(scopedRuns().filter((r) => !isLive(r))).slice(0, NOW_FINISHED_MAX);
     const agentsDue = Date.now() - app.agentsCheckedAt >= NOW_COST_POLL_MS;
     if (agentsDue) app.agentsCheckedAt = Date.now();
     activeShown.forEach((run) => {
@@ -1041,35 +1439,55 @@ async function refreshSideData() {
         });
       }
     });
+    // Each finished row's side data is read once: the attempt is recorded in a finally, so
+    // a failing endpoint is not asked again on every poll.
     finishedShown.forEach((run) => {
       const known = app.agentsById.get(run.runId);
       if (!(known && known.final)) {
         jobs.push(async () => {
-          const { status, data } = await getOnce(runPath(run.runId, '/agents'));
-          app.agentsById.set(run.runId, { ...(status === 200 && data ? data : { totals: null }), final: true });
+          let rollup = { totals: null };
+          try {
+            const { status, data } = await getOnce(runPath(run.runId, '/agents'));
+            if (status === 200 && data) rollup = data;
+          } finally {
+            app.agentsById.set(run.runId, { ...rollup, final: true });
+          }
         });
       }
-      if (!app.finalProgressFetched.has(run.runId)) {
+      // A row reads its progress only to tell "removed from the queue" from "stopped by you".
+      if (stoppedByOwner(run) && !app.finalProgressFetched.has(run.runId)) {
         jobs.push(async () => {
-          const { status, data } = await getOnce(runPath(run.runId, '/progress'));
-          if (status === 200 && data) noteProgress(run.runId, data);
-          app.finalProgressFetched.add(run.runId);
+          try {
+            const { status, data } = await getOnce(runPath(run.runId, '/progress'));
+            if (status === 200 && data) noteProgress(run.runId, data);
+          } finally {
+            app.finalProgressFetched.add(run.runId);
+          }
         });
       }
     });
   }
   // The judges' decision for finished succeeded tasks the lists show, read once each:
-  // a task can succeed mechanically and still not be accepted ("Rejected").
+  // a task can succeed mechanically and still not be accepted.
   const listed = new Map();
-  sortRecent(scopedRuns().filter((r) => !isActive(r))).slice(0, SIDEBAR_RECENT).forEach((r) => listed.set(r.runId, r));
   if (!app.taskId && app.view !== 'all') sortRecent(scopedRuns().filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX).forEach((r) => listed.set(r.runId, r));
   if (!app.taskId && app.view === 'all') allVisible().slice(0, app.allLimit).forEach((r) => listed.set(r.runId, r));
   listed.forEach((run) => {
     if (run.status !== 'succeeded' || isBaseline(run) || app.acceptanceById.has(run.runId)) return;
+    const triedAt = app.acceptanceTriedAt.get(run.runId);
+    if (triedAt && Date.now() - triedAt < FINAL_AFTER_MS) return;
     jobs.push(async () => {
-      const { status, data } = await getOnce(runPath(run.runId, '/acceptance'));
-      if (status === 200 && data) app.acceptanceById.set(run.runId, data);
-      else if (Date.now() - toMs(run.completedAt) > FINAL_AFTER_MS) app.acceptanceById.set(run.runId, null);
+      try {
+        const { status, data } = await getOnce(runPath(run.runId, '/acceptance'));
+        if (status === 200 && data) app.acceptanceById.set(run.runId, data);
+      } finally {
+        // A task that finished a while ago has written everything it will: one try.
+        // A fresh one may still be writing its decision, so it is asked again later.
+        if (!app.acceptanceById.has(run.runId)) {
+          if (Date.now() - toMs(run.completedAt) > FINAL_AFTER_MS) app.acceptanceById.set(run.runId, null);
+          else app.acceptanceTriedAt.set(run.runId, Date.now());
+        }
+      }
     });
   });
   await runLimited(jobs, SIDE_REQUEST_CONCURRENCY);
@@ -1133,16 +1551,18 @@ function renderSystemModel() {
 function renderProjects() {
   const supported = app.projectsSupported === true;
   setHidden($('new-project-button'), !supported);
-  setHidden($('projects-label'), !supported);
-  const active = app.runs.filter(isActive);
-  const items = [
-    { key: '~now', name: 'Now', active: active.length, waiting: active.filter(awaitingInput).length, home: true },
-    { key: '~all', name: 'All tasks', active: 0, waiting: 0, all: true },
+  setHidden($('projects-section'), !supported);
+  const live = app.runs.filter(isLive);
+  const views = [
+    { key: '~now', name: 'Now', active: live.length, waiting: live.filter(awaitingInput).length, home: true },
+    { key: '~all', name: 'All tasks', active: 0, waiting: 0, all: true, total: app.runsLoaded ? app.runs.length : null },
   ];
+  syncList($('view-list'), views, (p) => p.key, createProjectItem, updateProjectItem);
+  const items = [];
   if (supported) {
     const runsKnowProjects = app.runs.some((r) => r.projectId);
     visibleProjects().forEach((p) => {
-      const mine = active.filter((r) => r.projectId === p.projectId);
+      const mine = live.filter((r) => r.projectId === p.projectId);
       items.push({
         ...p,
         key: p.projectId,
@@ -1174,15 +1594,19 @@ function updateProjectItem(li, project) {
   else { selected = app.view !== 'all' && app.scope === project.projectId; target = { project: project.projectId }; }
   setAttr(link, 'href', hashFor(target));
   setAttr(link, 'aria-current', selected && !app.taskId ? 'page' : null);
-  setAttr(link, 'title', project.workingDir || null);
+  setAttr(link, 'title', project.workingDir ? displayPath(project.workingDir) : null);
   setClass(link, `proj-link${project.all ? ' proj-all' : ''}`);
   setText(name, project.name);
-  renderInto(counts, `${project.active}:${project.waiting}`, () => (project.active ? [
-    h('span', { class: 'count', title: `${project.active} active` }, String(project.active), srOnly(' active')),
-    project.waiting ? h('span', { class: 'count wait', title: `${project.waiting} waiting for you` },
-      icon('question'), String(project.waiting), srOnly(' waiting for you')) : null,
-  ] : []));
-  setHidden(counts, !project.active);
+  const total = Number.isFinite(project.total) ? integerFormat.format(project.total) : '';
+  renderInto(counts, `${project.active}:${project.waiting}:${total}`, () => {
+    if (total) return h('span', { class: 'total num', title: `${total} tasks` }, total);
+    return project.active ? [
+      h('span', { class: 'count', title: `${project.active} active` }, String(project.active), srOnly(' active')),
+      project.waiting ? h('span', { class: 'count wait', title: `${project.waiting} waiting for you` },
+        icon('question'), String(project.waiting), srOnly(' waiting for you')) : null,
+    ] : [];
+  });
+  setHidden(counts, !project.active && !total);
 }
 
 // Where a task works: its project, or "Folder: <name>" for a task on a bare folder.
@@ -1199,25 +1623,14 @@ function contractFor(run) {
 
 function renderTaskList() {
   setHidden($('list-loading'), app.runsLoaded);
-  const runs = scopedRuns();
-  const active = sortActive(runs.filter(isActive));
-  const recentAll = sortRecent(runs.filter((r) => !isActive(r)));
-  const recent = recentAll.slice(0, SIDEBAR_RECENT);
-  const showProject = !app.scope && app.projectsSupported === true;
-
+  const active = sortActive(scopedRuns().filter(isLive));
+  const showProject = !app.scope;
   syncList($('active-list'), active, (r) => r.runId, createTaskRow, (row, r) => updateTaskRow(row, r, showProject));
-  syncList($('recent-list'), recent, (r) => r.runId, createTaskRow, (row, r) => updateTaskRow(row, r, showProject));
   setHidden($('active-empty'), !app.runsLoaded || active.length > 0);
-  setHidden($('recent-empty'), !app.runsLoaded || recent.length > 0);
-
-  const more = recentAll.length - recent.length;
-  setHidden($('more-button'), more <= 0);
-  setText($('more-button'), more > 0 ? `See all ${recentAll.length + active.length} tasks` : '');
   setAttr($('more-button'), 'href', hashFor({ view: 'all', project: app.scope }));
-
   const scopeProject = app.scope ? projectById(app.scope) : null;
-  setText($('tasks-scope'), `· ${scopeProject ? scopeProject.name : 'all projects'}`);
-  setAttr($('tasks-heading'), 'title', scopeProject ? `Tasks · ${scopeProject.name}` : null);
+  setText($('tasks-scope'), scopeProject ? ` · ${scopeProject.name}` : '');
+  setAttr($('tasks-heading'), 'title', scopeProject ? `Active tasks · ${scopeProject.name}` : null);
 }
 
 function createTaskRow() {
@@ -1233,6 +1646,8 @@ function createTaskRow() {
 
 function updateTaskRow(li, run, showProject) {
   const r = li._refs;
+  const sent = app.answers.get(run.runId);
+  const answered = run.status === 'running' && !awaitingInput(run) && Boolean(sent) && Date.now() - sent.at < ANSWER_SENT_MS;
   const key = statusKey(run);
   setAttr(r.link, 'href', hashFor({ project: app.scope, task: run.runId }));
   setAttr(r.link, 'aria-current', run.runId === app.taskId ? 'page' : null);
@@ -1243,10 +1658,13 @@ function updateTaskRow(li, run, showProject) {
   const parts = [];
   if (showProject || !runProjectName(run)) parts.push(placeLabel(run));
   if (key === 'waiting') parts.push(h('span', { class: 'wait-txt' }, 'Needs your answer'));
-  else if (run.status === 'pending') parts.push(`Queued for ${dur(queuedMs(run))}`);
+  else if (answered) parts.push(h('span', { class: 'sent-txt' }, 'Answer sent · resuming'));
+  else if (key === 'queued') parts.push(`Queued ${dur(queuedMs(run))}`);
+  else if (key === 'resuming') parts.push('Waiting to resume');
   else if (isActive(run)) {
     const stage = currentStage(run, app.progressById.get(run.runId));
-    parts.push(`${stage ? phaseLabel(own(STAGES, stage).phase) : own(STATUS, key).label} · ${dur(runElapsedMs(run))}`);
+    const time = dur(workingMs(run));
+    parts.push(`${stage ? phaseLabel(own(STAGES, stage).phase) : own(STATUS, key).label} · ${app.offlineSince ? `${time} as of ${clock(app.lastOkAt)}` : time}`);
     if (overLimit(run, contractFor(run))) parts.push(h('span', { class: 'wait-txt' }, 'Over time limit'));
   } else {
     parts.push(`${own(STATUS, key).label} · ${when(run.completedAt || run.createdAt)}`);
@@ -1260,48 +1678,85 @@ function updateTaskRow(li, run, showProject) {
 function renderNow() {
   const project = app.scope ? projectById(app.scope) : null;
   const runs = scopedRuns();
-  const active = runs.filter(isActive);
+  const live = runs.filter(isLive);
   const groups = {
-    waiting: sortActive(active.filter(awaitingInput)),
-    running: sortActive(active.filter((r) => r.status === 'running' && !awaitingInput(r))),
-    queued: sortActive(active.filter((r) => r.status === 'pending')),
+    waiting: sortActive(live.filter(awaitingInput)),
+    running: sortActive(live.filter((r) => r.status === 'running' && !awaitingInput(r))),
+    resuming: sortActive(live.filter(awaitingResume)),
+    queued: sortActive(live.filter((r) => r.status === 'pending')),
   };
-  const finished = sortRecent(runs.filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX);
+  const finished = sortRecent(runs.filter((r) => !isLive(r))).slice(0, NOW_FINISHED_MAX);
   const showProject = !app.scope && app.projectsSupported === true;
 
   setText($('now-title'), project ? project.name : 'Now');
   const sub = $('now-sub');
   if (project) {
-    renderInto(sub, `p:${project.workingDir}`, () => [
-      h('span', { class: 'folder', title: displayPath(project.workingDir) }, icon('folder'), displayPath(project.workingDir)), ' ',
-      copyButton(project.workingDir, 'Copy path', 'Copied path')]);
+    renderInto(sub, `p:${project.workingDir}`, () => pathLine(project.workingDir));
   } else {
     let text = '';
     if (app.runsLoaded) {
       const parts = [];
       if (groups.running.length) parts.push(`${groups.running.length} running`);
-      if (groups.queued.length) parts.push(`${groups.queued.length} queued`);
       if (groups.waiting.length) parts.push(`${groups.waiting.length} waiting for you`);
-      text = parts.join(' · ') || 'Nothing is running';
+      if (groups.resuming.length) parts.push(`${groups.resuming.length} waiting to resume`);
+      if (groups.queued.length) parts.push(`${groups.queued.length} queued`);
+      text = parts.length
+        ? `${parts.join(' · ')}${groups.waiting.length ? '' : ' · nothing needs you'}`
+        : 'Nothing running · nothing needs you';
     }
     renderInto(sub, `t:${text}`, () => text);
   }
+  const meta = $('now-meta');
+  setHidden(meta, !project);
+  if (project) {
+    renderInto(meta, JSON.stringify([project.channelId, project.defaultRunMode]), () => [
+      h('span', {}, icon('send'), h('span', { class: 'lbl' }, 'Telegram chat'),
+        project.channelId ? h('span', { class: 'mono' }, project.channelId) : h('span', { class: 'faint' }, 'none')),
+      h('span', {}, h('span', { class: 'lbl' }, 'Default mode'), modeLabel(project.defaultRunMode))]);
+  }
+  setHidden($('edit-project-button'), !project);
+  setHidden($('now-new-task'), !project && live.length === 0);
+  setClass($('now-new-task'), `btn ${project ? 'btn-primary' : 'btn-secondary'}`);
 
   Object.entries(groups).forEach(([name, list]) => {
     setHidden($(`now-group-${name}`), list.length === 0);
     syncList($(`now-cards-${name}`), list, (r) => r.runId, createTaskCard, (card, r) => updateTaskCard(card, r, showProject));
   });
-  const empty = app.runsLoaded && active.length === 0;
+  const empty = app.runsLoaded && live.length === 0;
   setHidden($('now-empty'), !empty);
   if (empty) {
     renderInto($('now-empty'), project ? `p:${project.name}` : 'all', () => emptyState('dot',
       project ? `Nothing running in ${project.name}` : 'Nothing is running',
-      'Start a task with New task and the agent working on it shows up here.'));
+      'Start a task and the agent working on it shows up here.',
+      project ? null : h('button', { class: 'btn btn-primary', type: 'button', onclick: () => openTaskDialog() }, icon('plus'), 'New task')));
   }
 
+  setText($('finished-title'), project ? `Recently finished in ${project.name}` : 'Recently finished');
   syncList($('finished-list'), finished, (r) => r.runId, createAllRow, updateAllRow);
   setHidden($('finished-empty'), !app.runsLoaded || finished.length > 0);
   setAttr($('see-all'), 'href', hashFor({ view: 'all', project: app.scope }));
+}
+
+// "Waiting behind <goal> in <place>." — the running task started most recently.
+function queueLine(run, max) {
+  const running = app.runs.filter((r) => r.status === 'running' && r.runId !== run.runId)
+    .sort((a, b) => driveStartMs(b) - driveStartMs(a));
+  if (!running.length) return { sig: '', nodes: ['Starts when a runner is free.'] };
+  const ahead = running[0];
+  return {
+    sig: `${ahead.runId}|${placeLabel(ahead)}`,
+    nodes: ['Waiting behind ', h('b', {}, snippet(ahead.goal, max)), ` in ${placeLabel(ahead)}.`],
+  };
+}
+
+function answerEcho(answer) {
+  const at = answer.at ? ` at ${clock(answer.at)}` : '';
+  const resuming = answer.at && Date.now() - answer.at < RESUMING_ECHO_MS ? ' Ant is resuming.' : '';
+  return [icon('check'), h('span', {}, `${sentence(`You answered “${snippet(answer.text, 160)}”${at}`)}${resuming}`)];
+}
+
+function answerEchoSig(answer) {
+  return `${answer.text}|${answer.at}|${answer.at && Date.now() - answer.at < RESUMING_ECHO_MS}`;
 }
 
 function stageDetail(run, stage, agents) {
@@ -1334,7 +1789,7 @@ function whoLine(run, stage, agents, progress) {
   const actor = actorIdFor(info, run);
   if (run.status === 'pending') return h('div', { class: 'who' }, 'Queued - no agent working yet');
   if (!actor) {
-    return h('div', { class: 'who' }, info ? `${humanize(info.detail)} - no agent working` : 'Starting - no agent working yet');
+    return h('div', { class: 'who' }, info ? `${capitalize(info.detail)} - no agent working` : 'Starting - no agent working yet');
   }
   const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
   const quiet = quietMs(run, progress, agent, null);
@@ -1346,62 +1801,79 @@ function whoLine(run, stage, agents, progress) {
 function createTaskCard(run) {
   const goalId = `tc-${run.runId}`;
   const top = h('div', { class: 'tc-top' });
-  const goalLink = h('a', {});
+  const goalLink = h('a', { class: 'card-link' });
   const main = h('div', { class: 'tc-main' }, h('h3', { class: 'tc-goal', id: goalId }, goalLink));
   const pipe = h('div', {});
   const who = h('div', {});
-  main.append(pipe, who);
+  const queue = h('p', { class: 'queue-line', hidden: true });
+  main.append(pipe, who, queue);
   const figs = h('div', { class: 'tc-figs' });
   const ask = askBox(run.runId, false);
-  const echo = h('p', { class: 'answer-echo', hidden: true });
-  const card = h('article', { class: 'card task-card', 'aria-labelledby': goalId }, top, main, figs, ask.section, echo);
-  card._refs = { top, goalLink, pipe, who, figs, ask, echo };
+  ask.section.classList.add('above');
+  const echo = h('p', { class: 'answer-echo above', hidden: true });
+  const card = h('article', { class: 'card task-card is-link', 'aria-labelledby': goalId }, top, main, figs, ask.section, echo);
+  card._refs = { top, goalLink, pipe, who, queue, figs, ask, echo };
   return card;
 }
 
 function updateTaskCard(card, run) {
   const r = card._refs;
   const key = statusKey(run);
-  setClass(card, `card task-card${key === 'waiting' ? ' is-waiting' : ''}`);
+  setClass(card, `card task-card is-link${key === 'waiting' ? ' is-waiting' : ''}`);
   const projectName = runProjectName(run);
   const contract = app.contractById.get(run.runId);
   const over = overLimit(run, contract);
-  renderInto(r.top, `${projectName}|${run.projectId}|${run.workingDir}|${run.createdAt}|${key}|${over}`, () => [
+  const queued = run.status === 'pending';
+  const resuming = awaitingResume(run);
+  const timeText = queued ? `· queued ${dur(queuedMs(run))} ago` : `· started ${clock(run.createdAt)}`;
+  renderInto(r.top, `${projectName}|${run.projectId}|${run.workingDir}|${timeText}|${key}|${over}|${run.source}`, () => [
     projectName && run.projectId
-      ? h('a', { class: 'proj', href: hashFor({ project: run.projectId }) }, projectName)
-      : h('span', { class: 'proj', title: run.workingDir }, placeLabel(run)),
-    h('span', {}, `· started ${clock(run.createdAt)}`),
+      ? h('a', { class: 'proj above', href: hashFor({ project: run.projectId }) }, projectName)
+      : h('span', { class: 'proj', title: displayPath(run.workingDir) }, placeLabel(run)),
+    h('span', {}, timeText),
+    srcTag(run),
     h('span', { class: 'tc-badges' }, over ? overLimitBadge() : null, statusBadge(key))]);
   setAttr(r.goalLink, 'href', hashFor({ project: app.scope, task: run.runId }));
   setText(r.goalLink, run.goal || '(no goal)');
   setAttr(r.goalLink, 'title', run.goal || null);
 
-  const agents = app.agentsById.get(run.runId) || null;
-  const progress = app.progressById.get(run.runId);
-  const stage = currentStage(run, progress);
-  const pipeSig = `${stage}|${key}|${stageDetail(run, stage, agents)}|${run.mode}`;
-  renderInto(r.pipe, pipeSig, () => miniPipe(run, stage, agents));
-  const actor = actorIdFor(stage ? own(STAGES, stage) : null, run);
-  const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
-  const quiet = quietMs(run, progress, agent, null);
-  renderInto(r.who, `${stage}|${key}|${JSON.stringify(agentModel(agent))}|${dur(quiet)}`, () => whoLine(run, stage, agents, progress));
+  const waitingRoom = queued || resuming;
+  setHidden(r.pipe, waitingRoom);
+  setHidden(r.who, waitingRoom);
+  setHidden(r.queue, !waitingRoom);
+  if (waitingRoom) {
+    const line = resuming
+      ? { sig: 'resuming', nodes: ['A restart interrupted it. It picks up again when a runner is free.'] }
+      : queueLine(run, 70);
+    renderInto(r.queue, line.sig, () => line.nodes);
+    renderInto(r.figs, queued ? `q|${dur(queuedMs(run))}` : 'r', () => (queued ? fig(dur(queuedMs(run)), '', 'in queue') : []));
+  } else {
+    const agents = app.agentsById.get(run.runId) || null;
+    const progress = app.progressById.get(run.runId);
+    const stage = currentStage(run, progress);
+    const pipeSig = `${stage}|${key}|${stageDetail(run, stage, agents)}|${run.mode}`;
+    renderInto(r.pipe, pipeSig, () => miniPipe(run, stage, agents));
+    const actor = actorIdFor(stage ? own(STAGES, stage) : null, run);
+    const agent = agents && Array.isArray(agents.agents) ? agents.agents.find((a) => a.actorId === actor) : null;
+    const quiet = quietMs(run, progress, agent, null);
+    renderInto(r.who, `${stage}|${key}|${JSON.stringify(agentModel(agent))}|${dur(quiet)}`, () => whoLine(run, stage, agents, progress));
 
-  const totals = agents ? agents.totals : null;
-  const budget = contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '';
-  const spent = totals && totals.cost ? money(totals.cost) : money({ amount: 0, currency: 'USD' });
-  const queued = run.status === 'pending';
-  const time = dur(queued ? queuedMs(run) : runElapsedMs(run));
-  const limit = timeLimitMs(contract);
-  const timeSmall = !queued && Number.isFinite(limit) ? ` of ${limitDur(limit)}` : '';
-  const timeLabel = queued ? 'queued' : elapsedLabel(run, false);
-  renderInto(r.figs, `${queued}|${time}|${timeSmall}|${timeLabel}|${over}|${spent}|${budget}`, () => [
-    fig(time, timeSmall, timeLabel, over ? 'wait' : ''), fig(spent, budget, 'cost')]);
+    const totals = agents ? agents.totals : null;
+    const budget = contract && contract.costBudget ? ` of ${money(contract.costBudget)}` : '';
+    const spent = totals && totals.cost ? money(totals.cost) : money({ amount: 0, currency: 'USD' });
+    const time = dur(workingMs(run));
+    const limit = timeLimitMs(contract);
+    const timeSmall = Number.isFinite(limit) ? ` of ${limitDur(limit)}` : '';
+    const timeLabel = elapsedLabel(run, false, true);
+    renderInto(r.figs, `${time}|${timeSmall}|${timeLabel}|${over}|${spent}|${budget}`, () => [
+      fig(time, timeSmall, timeLabel, over ? 'wait' : ''), fig(spent, budget, 'cost')]);
+  }
 
   updateAskBox(r.ask, run);
   const answer = app.answers.get(run.runId);
-  const echo = answer && !awaitingInput(run) ? `You answered: “${snippet(answer, 160)}”` : '';
-  setText(r.echo, echo);
+  const echo = Boolean(answer) && !awaitingInput(run) && isActive(run);
   setHidden(r.echo, !echo);
+  if (echo) renderInto(r.echo, answerEchoSig(answer), () => answerEcho(answer));
 }
 
 // Question box: one per card / one banner on the task page. Created once and only its
@@ -1409,6 +1881,8 @@ function updateTaskCard(card, run) {
 function askBox(runId, banner) {
   const fieldId = `ans-${runId}${banner ? '-b' : ''}`;
   const who = h('span', {}, 'Ant asks');
+  const ago = h('span', { class: 'faint' });
+  const due = h('span', { class: 'due', hidden: true });
   const question = h('p', { class: 'ask-q' });
   const textarea = h('textarea', { class: 'input', id: fieldId, rows: '1', placeholder: 'Your answer', maxlength: '4000' });
   const button = h('button', { class: 'btn btn-primary', type: 'submit' }, icon('send'), 'Send answer');
@@ -1417,8 +1891,8 @@ function askBox(runId, banner) {
     h('label', { class: 'sr-only', for: fieldId }, 'Your answer'), textarea, button);
   const hint = h('p', { class: 'hint ask-hint' }, 'Ctrl+Enter to send');
   const section = h('section', { class: `ask${banner ? ' banner' : ''}`, 'aria-label': 'Ant asks you', hidden: true },
-    h('div', { class: 'ask-head' }, icon('question'), who), question, form, hint, error);
-  const box = { section, who, question, textarea, button, error, hint, runId, banner };
+    h('div', { class: 'ask-head' }, icon('question'), who, ago, due), question, form, hint, error);
+  const box = { section, who, ago, due, question, textarea, button, error, hint, runId, banner };
   form.addEventListener('submit', (event) => { event.preventDefault(); sendAnswer(box); });
   textarea.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); sendAnswer(box); }
@@ -1432,7 +1906,13 @@ function updateAskBox(box, run) {
   if (!waiting) return;
   setText(box.who, 'Ant asks');
   setText(box.question, run.pendingQuestion);
-  setText(box.hint, answerHint(run));
+  // AB#837: when the wait began and when it times out, from the task's progress.
+  const doc = progressFor(run);
+  const since = doc ? toMs(doc.awaitingAnswerSince) : NaN;
+  setText(box.ago, Number.isFinite(since) ? `· ${dur(Math.max(1000, nowMs() - since))} ago` : '');
+  const deadline = doc && doc.answerDeadline ? doc.answerDeadline : null;
+  setText(box.due, deadline ? `Answer by ${when(deadline)}` : '');
+  setHidden(box.due, !deadline);
 }
 
 async function sendAnswer(box) {
@@ -1452,7 +1932,8 @@ async function sendAnswer(box) {
       box.textarea.value = '';
       showError(box.error, '');
     }
-    app.answers.set(runId, answer);
+    app.answers.set(runId, { text: answer, at: Date.now() });
+    app.waitEndedAt.set(runId, Date.now());
     saveSession();
     announce('Answer sent to Ant');
     // Optimistically clear the question; the next poll is authoritative.
@@ -1512,6 +1993,7 @@ function validateScope() {
 
 function renderAll() {
   validateScope();
+  renderConnection();
   renderSystemModel();
   renderProjects();
   renderTaskList();
@@ -1530,24 +2012,71 @@ function renderAll() {
 
 const ALL_FILTERS = [
   ['all', 'All'], ['running', 'Running'], ['queued', 'Queued'], ['succeeded', 'Succeeded'],
-  ['rejected', 'Rejected'], ['failed', 'Failed'], ['stopped', 'Stopped'],
+  ['failed', 'Failed'], ['stopped', 'Stopped'],
 ];
 
+// Result filters over the one status vocabulary. Accepted / Not accepted need every
+// task's verdict, which the task list does not carry, so finished tasks filter by status.
 function filterKey(run) {
   const key = statusKey(run);
   if (key === 'waiting') return 'running';
-  return key === 'resuming' ? 'queued' : key;
+  if (key === 'resuming') return 'queued';
+  if (['accepted', 'nochange', 'review', 'rejected'].includes(key)) return 'succeeded';
+  return key === 'interrupted' ? 'failed' : key;
 }
 
+function runMatches(run, query) {
+  const q = query.toLowerCase();
+  return [run.goal, run.workingDir, displayPath(run.workingDir), runProjectName(run), run.runId]
+    .some((value) => String(value || '').toLowerCase().includes(q));
+}
+
+// The project and search narrowing (the result chips count within it).
 function allRuns() {
-  if (app.allProject === '~none') return app.runs.filter((r) => !r.projectId);
-  if (app.allProject) return app.runs.filter((r) => r.projectId === app.allProject);
-  return app.runs;
+  let runs = app.runs;
+  if (app.allProject === '~none') runs = runs.filter((r) => !r.projectId);
+  else if (app.allProject) runs = runs.filter((r) => r.projectId === app.allProject);
+  const query = app.allQuery.trim();
+  return query ? runs.filter((r) => runMatches(r, query)) : runs;
 }
 
 function allVisible() {
   const runs = allRuns().filter((r) => app.allFilter === 'all' || filterKey(r) === app.allFilter);
-  return [...sortActive(runs.filter(isActive)), ...sortRecent(runs.filter((r) => !isActive(r)))];
+  return [...sortActive(runs.filter(isLive)), ...sortRecent(runs.filter((r) => !isLive(r)))];
+}
+
+// "Today", "Yesterday", "Earlier this week", "Last week", then "September 2026".
+function dateGroup(run) {
+  if (isLive(run)) return 'Active';
+  const day = new Date(sortTime(run));
+  day.setHours(0, 0, 0, 0);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const days = Math.round((today - day) / DAY_MS);
+  if (days <= 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  const sinceMonday = (today.getDay() + 6) % 7;
+  if (days <= sinceMonday) return 'Earlier this week';
+  if (days <= sinceMonday + 7) return 'Last week';
+  return day.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+}
+
+// The match stays visible in a one-line cell: past ~40 characters the text starts
+// 20 characters before it.
+function markMatch(text, query) {
+  let value = String(text);
+  if (!query) return value;
+  let i = value.toLowerCase().indexOf(query.toLowerCase());
+  if (i < 0) return value;
+  if (i > 40) {
+    value = `…${value.slice(i - 20)}`;
+    i = 21;
+  }
+  return [value.slice(0, i), h('mark', {}, value.slice(i, i + query.length)), value.slice(i + query.length)];
+}
+
+function matchCountText(n) {
+  return `${plural(n, 'task')} match${n === 1 ? 'es' : ''}`;
 }
 
 function renderAllTasks() {
@@ -1558,70 +2087,162 @@ function renderAllTasks() {
     (f) => h('button', { type: 'button', class: 'filter-chip', 'data-filter': f[0] }),
     (button, [value, label]) => {
       const n = counts[value] || 0;
-      renderInto(button, `${label}|${n}`, () => [label, h('span', { class: 'n' }, String(n))]);
+      renderInto(button, `${label}|${n}`, () => [label, h('span', { class: 'n' }, integerFormat.format(n))]);
       setAttr(button, 'aria-pressed', app.allFilter === value ? 'true' : 'false');
       setHidden(button, value !== 'all' && n === 0 && app.allFilter !== value);
     });
 
   const select = $('project-filter');
-  const projects = visibleProjects();
-  const sig = JSON.stringify([app.projectsSupported, projects.map((p) => [p.projectId, p.name])]);
+  const archived = app.projects.filter((p) => p.archived);
+  const sig = JSON.stringify([app.projectsSupported, app.projects.map((p) => [p.projectId, p.name, p.archived])]);
   if (select.dataset.sig !== sig) {
     select.dataset.sig = sig;
     select.replaceChildren(h('option', { value: '' }, 'All projects'),
-      ...projects.map((p) => h('option', { value: p.projectId }, p.name)),
+      ...visibleProjects().map((p) => h('option', { value: p.projectId }, p.name)),
+      archived.length ? h('optgroup', { label: 'Archived' }, archived.map((p) => h('option', { value: p.projectId }, p.name))) : null,
       h('option', { value: '~none' }, 'Not in a project'));
+  }
+  // An unknown project in the link is dropped silently once the projects are known.
+  if (app.allProject && app.allProject !== '~none' && app.projectsLoaded && !projectById(app.allProject)) {
+    app.allProject = '';
+    if (app.view === 'all' && !app.taskId) history.replaceState(null, '', allHash());
   }
   if (select.value !== app.allProject) select.value = app.allProject;
   setHidden($('project-filter-wrap'), app.projectsSupported !== true);
+  setHidden($('all-search-clear'), !app.allQuery);
 
   const rows = allVisible();
   const shown = rows.slice(0, app.allLimit);
-  syncList($('all-list'), shown, (r) => r.runId, createAllRow, updateAllRow);
+  const totals = new Map();
+  rows.forEach((r) => { const g = dateGroup(r); totals.set(g, (totals.get(g) || 0) + 1); });
+  const groups = [];
+  shown.forEach((r) => {
+    const name = dateGroup(r);
+    let group = groups.find((g) => g.name === name);
+    if (!group) { group = { name, total: totals.get(name), rows: [] }; groups.push(group); }
+    group.rows.push(r);
+  });
+  syncList($('all-list'), groups, (g) => g.name, createDateGroup, updateDateGroup);
+
+  const query = app.allQuery.trim();
+  const filterLabel = app.allFilter !== 'all' ? (ALL_FILTERS.find((f) => f[0] === app.allFilter) || [])[1] : '';
   const empty = app.runsLoaded && rows.length === 0;
   setHidden($('all-empty'), !empty);
-  if (empty) renderInto($('all-empty'), `${app.allFilter}|${app.allProject}`, () => emptyState('dash', 'No tasks here', 'Try another filter.'));
+  if (empty) {
+    renderInto($('all-empty'), `${query}|${app.allFilter}|${app.allProject}`, () => emptyState(query ? 'search' : 'dash',
+      query ? `No tasks match “${query}”` : 'No tasks here',
+      query ? (filterLabel ? `The ${filterLabel} filter is on too.` : 'Try fewer words, a folder name or a task ID.') : 'Try another filter.',
+      h('div', { class: 'acts' },
+        query ? h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => setAllQuery('') }, 'Clear search') : null,
+        filterLabel ? h('button', { class: query ? 'btn btn-ghost' : 'btn btn-secondary', type: 'button', onclick: () => setAllFilter('all') }, 'Show all results') : null)));
+  }
   const more = rows.length - shown.length;
-  setHidden($('all-more'), more <= 0);
-  setText($('all-more'), more > 0 ? `Show ${Math.min(more, RECENT_PAGE)} more` : '');
-  setText($('all-sub'), app.runsLoaded ? `${plural(rows.length, 'task')}${more > 0 ? `, showing ${shown.length}` : ''}` : 'Loading tasks…');
+  setHidden($('all-more-row'), more <= 0);
+  setText($('all-more'), `Show ${Math.min(more, ALL_PAGE)} more`);
+  setText($('all-showing'), `Showing ${integerFormat.format(shown.length)} of ${integerFormat.format(rows.length)}`);
+  const filtered = Boolean(query) || app.allFilter !== 'all' || Boolean(app.allProject);
+  let sub = 'Loading tasks…';
+  if (app.runsLoaded) sub = filtered ? matchCountText(rows.length) : `${integerFormat.format(rows.length)} ${rows.length === 1 ? 'task' : 'tasks'}`;
+  setText($('all-sub'), sub);
+}
+
+let dateGroupSeq = 0;
+
+function createDateGroup(group) {
+  dateGroupSeq += 1;
+  const id = `date-group-${dateGroupSeq}`;
+  const title = h('span', {});
+  const count = h('span', { class: 'faint' });
+  const list = h('ul', { class: 'rlist' });
+  const section = h('section', { class: 'date-group', 'aria-labelledby': id }, h('h2', { id }, title, count), list);
+  section._refs = { title, count, list };
+  setText(title, group.name);
+  return section;
+}
+
+function updateDateGroup(section, group) {
+  const r = section._refs;
+  setText(r.title, group.name);
+  setText(r.count, integerFormat.format(group.total));
+  syncList(r.list, group.rows, (run) => run.runId, createAllRow, updateAllRow);
+}
+
+let searchTimer = null;
+let searchAnnounceTimer = null;
+
+function onSearchInput() {
+  app.allQuery = $('all-search').value;
+  app.allLimit = ALL_PAGE;
+  renderAllTasks();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    if (app.view === 'all' && !app.taskId) history.replaceState(null, '', allHash());
+    refreshSideData().then(renderAllTasks);
+  }, SEARCH_DEBOUNCE_MS);
+  clearTimeout(searchAnnounceTimer);
+  searchAnnounceTimer = setTimeout(() => {
+    if (app.view === 'all' && !app.taskId) announce(matchCountText(allVisible().length));
+  }, SEARCH_ANNOUNCE_MS);
+}
+
+function setAllQuery(value) {
+  clearTimeout(searchTimer);
+  $('all-search').value = value;
+  app.allQuery = value;
+  app.allLimit = ALL_PAGE;
+  history.replaceState(null, '', allHash());
+  renderAllTasks();
+  $('all-search').focus();
+  refreshSideData().then(renderAllTasks);
+}
+
+function setAllFilter(value) {
+  app.allFilter = value;
+  app.allLimit = ALL_PAGE;
+  history.replaceState(null, '', allHash());
+  renderAllTasks();
+  refreshSideData().then(renderAllTasks);
 }
 
 function createAllRow() {
   const s = h('span', { class: 's' });
-  const g = h('span', { class: 'g' });
+  const gt = h('span', { class: 'gt' });
+  const src = h('span', { class: 'src' });
+  const g = h('span', { class: 'g' }, gt, src);
   const p = h('span', { class: 'p' });
   const w = h('span', { class: 'w' });
-  const k = h('span', { class: 'k num' });
+  const o = h('span', { class: 'o' });
   const c = h('span', { class: 'c num' });
-  const d = h('span', { class: 'd num' });
-  const link = h('a', { class: 'rrow arow' }, s, g, p, w, h('span', { class: 'nums' }, k, c, d));
+  const link = h('a', { class: 'rrow r2' }, s, g, p, w, o, c);
   const li = h('li', {}, link);
-  li._refs = { link, s, g, p, w, k, c, d };
+  li._refs = { link, s, gt, src, p, w, o, c };
   return li;
 }
 
 function updateAllRow(li, run) {
   const r = li._refs;
   const key = statusKey(run);
-  setAttr(r.link, 'href', hashFor({ project: app.view === 'all' ? null : app.scope, task: run.runId }));
-  setAttr(r.link, 'title', run.completedAt ? `Finished ${fullDate(run.completedAt)}` : null);
+  const onAll = app.view === 'all';
+  setAttr(r.link, 'href', hashFor({ project: onAll ? null : app.scope, task: run.runId }));
+  const finishedAt = run.completedAt && !notResumable(run) && !isLive(run);
+  setAttr(r.link, 'title', finishedAt ? `Finished ${fullDate(run.completedAt)}` : `Started ${fullDate(run.createdAt)}`);
   renderInto(r.s, key, () => statusBadge(key));
-  setText(r.g, run.goal || '(no goal)');
-  setAttr(r.g, 'title', run.goal || null);
-  setText(r.p, app.view !== 'all' && app.scope && runProjectName(run) ? '' : placeLabel(run));
-  setText(r.w, isActive(run) ? `started ${when(run.createdAt)}` : when(run.completedAt || run.createdAt));
-  const checks = outcomeChecks(run);
-  setText(r.k, checks ? `${checks.passed}/${checks.total} checks` : isActive(run) ? 'checks pending' : 'no checks');
+  const query = onAll ? app.allQuery.trim() : '';
+  const goal = run.goal || '(no goal)';
+  renderInto(r.gt, `${goal}|${query}`, () => markMatch(goal, query));
+  setAttr(r.gt, 'title', run.goal || null);
+  renderInto(r.src, String(run.source || ''), () => srcTag(run) || []);
+  // Inside a project page the project cell stays empty, so the columns still line up.
+  const place = !onAll && app.scope && runProjectName(run) ? '' : placeLabel(run);
+  setClass(r.p, `p${runProjectName(run) ? '' : ' none'}`);
+  renderInto(r.p, `${place}|${query}`, () => markMatch(place, query));
+  setText(r.w, finishedAt ? when(run.completedAt) : when(run.createdAt));
+  const outcome = outcomeText(run);
+  setText(r.o, outcome);
+  setAttr(r.o, 'title', outcome || null);
   const totals = agentsTotals(run.runId);
   setText(r.c, totals && totals.cost ? money(totals.cost) : '—');
   setAttr(r.c, 'title', 'Cost');
-  let duration;
-  if (run.status === 'pending') duration = `queued ${dur(queuedMs(run))}`;
-  else if (stoppedBeforeStart(run, app.finalProgressFetched.has(run.runId))) duration = 'did not start';
-  else duration = dur(runElapsedMs(run));
-  setText(r.d, duration);
-  setAttr(r.d, 'title', isActive(run) ? 'Elapsed' : 'Duration');
 }
 
 function renderTitles() {
@@ -1750,6 +2371,17 @@ async function pollDetailOnce(state, gen) {
     if (late.diff && !state.diff) state.diffTries += 1;
   }
 
+  // A network failure (no HTTP status) is the connection banner's job, not a panel line.
+  if (failure && !failure.error.status) {
+    // Nothing to show yet and no connection: say so instead of an empty page.
+    const blank = failure.key === 'run' && !state.run;
+    failure = null;
+    if (blank) {
+      showError($('detail-error'), "Can't load this task while the connection is down. It loads as soon as AQueen is back.");
+      scheduleDetail();
+      return;
+    }
+  }
   if (failure && failure.key === 'run') {
     const notFound = failure.error.status === 404;
     showError($('detail-error'), notFound ? 'This task does not exist on this host.' : `Couldn't load the task: ${failure.error.message}`);
@@ -1808,7 +2440,8 @@ function selectTask(taskId) {
   resetList($('checks'));
   resetList($('timeline'));
   resetList($('pipeline'));
-  ['changes', 'verdict', 'detail-figs', 'crumbs', 'about', 'detail-status', 'detail-activity',
+  ['changes', 'verdict', 'detail-figs', 'crumbs', 'about', 'detail-status', 'detail-activity', 'detail-when',
+    'run-problem', 'resumed-note', 'applied-note', 'pipe-none', 'changes-applied', 'answer-echo',
     'steps-empty', 'changes-empty'].forEach((id) => { $(id).replaceChildren(); delete $(id).dataset.sig; });
   showError($('answer-error'), '');
   showError($('detail-error'), '');
@@ -1839,10 +2472,13 @@ function renderDetail(state) {
   announceStatus(state);
 }
 
+// Only meaningful moments are announced: a new question, and a stop.
 function announceStatus(state) {
   const key = statusKey(state.run);
-  if (state.lastStatusKey && state.lastStatusKey !== key) {
-    announce(key === 'waiting' ? 'Ant asks you a question.' : `Task ${own(STATUS, key).label.toLowerCase()}.`);
+  const prev = state.lastStatusKey;
+  if (prev && prev !== key) {
+    if (key === 'waiting') announce('Ant asks you a question.');
+    else if (key === 'stopped' && !state.stopAnnounced && ['running', 'waiting', 'queued', 'resuming'].includes(prev)) announce('Task stopped');
   }
   state.lastStatusKey = key;
 }
@@ -1864,12 +2500,13 @@ function renderHeader(state) {
   const projectId = run.projectId || null;
   const projectName = runProjectName(run);
   const canSave = !projectId && app.projectsSupported === true;
-  renderInto($('crumbs'), `${projectName}|${projectId}|${run.workingDir}|${canSave}`, () => [
+  renderInto($('crumbs'), `${projectName}|${projectId}|${run.workingDir}|${canSave}|${run.source}`, () => [
     projectName
       ? (projectId ? h('a', { href: hashFor({ project: projectId }) }, projectName) : h('span', {}, projectName))
       : h('span', { class: 'crumb-label' }, 'Folder:'),
     h('span', { class: 'folder', title: displayPath(run.workingDir) }, icon('folder'), baseName(run.workingDir)),
-    copyButton(run.workingDir, 'Copy path', 'Copied path'),
+    copyButton(displayPath(run.workingDir), 'Copy path', 'Copied path'),
+    srcTag(run),
     canSave ? h('button', {
       type: 'button', class: 'copy-btn save-project',
       onclick: () => openProjectDialog({ name: baseName(run.workingDir), folder: run.workingDir }),
@@ -1879,40 +2516,58 @@ function renderHeader(state) {
 
   const key = statusKey(run);
   const active = isActive(run);
+  const live = isLive(run);
+  const offline = Boolean(app.offlineSince);
   const over = overLimit(run, contract);
-  renderInto($('detail-status'), `${key}|${over}`, () => (key === 'rejected'
-    ? [statusBadge('succeeded', true), h('span', { class: 'status s-rej lg' }, icon('x'), 'Not accepted by the judges')]
-    : [statusBadge(key, true), over ? overLimitBadge() : null]));
+  renderInto($('detail-status'), `${key}|${over}`, () => [statusBadge(key, true), over ? overLimitBadge() : null]);
 
   const stoppable = isStoppable(run);
   if (!stoppable && app.cancelRequested.delete(run.runId)) saveSession();
   const stopping = active && app.cancelRequested.has(run.runId);
   const confirmOpen = !$('cancel-confirm').hidden;
-  setHidden($('cancel-button'), !stoppable || confirmOpen || stopping);
-  if (!stoppable && confirmOpen) setCancelConfirm(false);
+  setHidden($('cancel-button'), !stoppable || stopping);
+  $('cancel-button').disabled = offline;
+  setAttr($('cancel-button'), 'aria-describedby', offline ? 'stop-why' : null);
+  setHidden($('stop-why'), !(offline && stoppable && !stopping));
+  if (confirmOpen && (!stoppable || stopping || offline)) setCancelConfirm(false);
+
+  const copy = live ? null : explain(state);
+  const again = $('run-again-button');
+  setHidden(again, !copy || !copy.runAgain);
+  if (copy && copy.runAgain) setClass(again, `btn ${copy.runAgain === 'primary' ? 'btn-primary' : 'btn-secondary'}`);
 
   const stage = currentStage(run, state.progress);
   const ran = stepsRan(state);
   const agent = liveAgent(state);
   const waitMs = modelWaitMs(run, state.progress, agent, state.ledger);
-  const stopAt = app.cancelRequested.get(run.runId);
-  const stopAge = stopping && stopAt ? Date.now() - stopAt : 0;
-  const nowSig = [key, stage, stopping, stopAge > STOP_STALE_MS ? dur(stopAge) : '', run.completedAt, ran,
-    JSON.stringify(agentModel(agent)), stopReasonText(run), dur(waitMs), dur(quietMs(run, state.progress, agent, state.ledger)),
-    run.status === 'pending' ? waitingBehindText(run) : '', app.driveStartById.has(run.runId)].join('|');
-  renderInto($('detail-activity'), nowSig, () => nowLine(state, stage, stopping, ran, waitMs));
+  if (copy) {
+    renderInto($('detail-activity'), `f|${copy.why}`, () => copy.why);
+  } else {
+    const stopAt = app.cancelRequested.get(run.runId);
+    const stopAge = stopping && stopAt ? Date.now() - stopAt : 0;
+    const nowSig = [key, stage, stopping, stopAge > STOP_STALE_MS ? dur(stopAge) : '', ran,
+      JSON.stringify(agentModel(agent)), dur(waitMs), dur(quietMs(run, state.progress, agent, state.ledger)),
+      run.status === 'pending' ? queueLine(run, 60).sig : ''].join('|');
+    renderInto($('detail-activity'), nowSig, () => activeWhy(state, stage, stopping, ran, waitMs));
+  }
+  const whenParts = whenLine(state);
+  renderInto($('detail-when'), whenParts.map((p) => (typeof p === 'string' ? p : `<${p.textContent}>`)).join(''), () => whenParts);
 
-  const problem = run.status === 'failed' && run.error ? String(run.error) : '';
-  const plain = problem ? friendlyFailure(problem) : '';
-  renderInto($('run-problem'), problem, () => (problem ? [icon('alert'), h('div', { class: 'problem-text' },
-    h('span', {}, plain),
-    plain !== problem ? h('details', { class: 'problem-raw' }, h('summary', {}, 'Details'), h('pre', { class: 'pre' }, problem)) : null)] : []));
-  setHidden($('run-problem'), !problem);
+  const box = copy && copy.box;
+  setHidden($('run-problem'), !box);
+  if (box) renderInto($('run-problem'), JSON.stringify(box), () => reasonBox(box));
+
+  const resumed = resumeInfo(state);
+  setHidden($('resumed-note'), !resumed);
+  if (resumed) {
+    renderInto($('resumed-note'), JSON.stringify(resumed), () => [icon('restart'), h('span', {},
+      h('b', {}, `Resumed at ${clock(resumed.at)} after a restart.`), ` ${plural(resumed.before, 'step')} ran before it.`)]);
+  }
 
   // Figures: checks, cost of budget, time of limit, steps of max.
   const checks = checkSummary(state);
   let checkFig;
-  if (!contract) checkFig = ['—', null, active ? 'checks appear when the task is planned' : 'no checks recorded'];
+  if (!contract && !checks.total) checkFig = ['—', null, live ? 'checks appear when the task is planned' : 'no checks recorded'];
   else if (!checks.total) checkFig = ['No checks', null, 'set for this task'];
   else if (checks.judged) checkFig = [`${checks.passed} / ${checks.total}`, null, 'checks passed', !active && checks.failed ? 'fail' : ''];
   else if (active) checkFig = [plural(checks.total, 'check'), null, 'verdict after the task finishes'];
@@ -1920,12 +2575,23 @@ function renderHeader(state) {
   const totals = state.agents && state.agents.totals;
   const spent = totals && totals.cost ? totals.cost : { amount: 0, currency: contract && contract.costBudget ? contract.costBudget.currency : 'USD' };
   const limitMs = timeLimitMs(contract);
+  const limitSmall = Number.isFinite(limitMs) ? ` of ${limitDur(limitMs)}` : '';
   const neverStarted = stoppedBeforeStart(run, true) && ran === 0;
-  const timeFig = run.status === 'pending'
-    ? [dur(queuedMs(run)), '', 'queued']
-    : neverStarted ? [dur(toMs(run.completedAt) - toMs(run.createdAt)), '', 'in the queue, never started']
-    : [dur(runElapsedMs(run)), Number.isFinite(limitMs) ? ` of ${limitDur(limitMs)}` : '',
-      over || active ? elapsedLabel(run, over) : 'time', over ? 'wait' : ''];
+  let timeFig;
+  if (run.status === 'pending') timeFig = [dur(queuedMs(run)), '', 'in queue'];
+  else if (awaitingResume(run)) {
+    const ranFor = tookMs(run, state.ledger);
+    timeFig = [ranFor === null ? '—' : dur(ranFor), '', 'waiting to resume · ran before the restart'];
+  } else if (neverStarted) timeFig = [dur(toMs(run.completedAt) - toMs(run.createdAt)), '', 'in queue · never started'];
+  else if (active) timeFig = [dur(workingMs(run)), limitSmall, elapsedLabel(run, over), over ? 'wait' : ''];
+  else {
+    // AB#837: the limit counts the agent's time only, so the owner's waits are shown apart.
+    const took = tookMs(run, state.ledger);
+    const waited = finishedWaitMs(state, took);
+    if (took === null) timeFig = ['—', '', 'time not recorded'];
+    else if (waited) timeFig = [dur(took - waited), limitSmall, `time · ${dur(waited)} waiting for you`];
+    else timeFig = [dur(took), limitSmall, 'time'];
+  }
   const maxSteps = contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '';
   const recorded = stepCount(state);
   // A Baseline task keeps its steps in memory: no step log means "not recorded", not 0.
@@ -1942,6 +2608,49 @@ function renderHeader(state) {
     stepFig,
   ];
   renderInto($('detail-figs'), JSON.stringify(figs), () => figs.map((f) => fig(...f)));
+
+  const files = state.diff && Array.isArray(state.diff.entries) ? state.diff.entries.length : 0;
+  const applied = !live && files > 0;
+  setHidden($('applied-note'), !applied);
+  if (applied) {
+    renderInto($('applied-note'), `${files}|${run.workingDir}|${app.scope}`, () => [icon('files'), h('span', {},
+      h('b', {}, `${plural(files, 'file')} changed`), ' in ', h('span', { class: 'mono' }, baseName(run.workingDir)),
+      ' — applied to the folder, not committed.'),
+    h('a', { href: hashFor({ project: app.scope, task: run.runId, tab: 'changes' }) }, 'See changes')]);
+  }
+}
+
+function whenLine(state) {
+  const { run } = state;
+  if (run.status === 'pending') return [`Queued at ${clock(run.createdAt)} · `, h('b', {}, `${dur(queuedMs(run))} in queue`)];
+  let text;
+  if (isLive(run)) text = `Started ${when(run.createdAt)}`;
+  else if (notResumable(run)) text = `Started ${when(run.createdAt)} · closed on ${shortDate(run.completedAt)} when AQueen restarted`;
+  else if (stoppedByOwner(run) && stoppedBeforeStart(run, true) && stepsRan(state) === 0) text = `Queued at ${when(run.createdAt)}`;
+  else {
+    const took = tookMs(run, state.ledger);
+    const waited = finishedWaitMs(state, took);
+    text = `Finished ${when(run.completedAt)}${took !== null ? ` · took ${dur(took)}` : ''}${waited ? ` · ${dur(waited)} waiting for you` : ''}`;
+  }
+  return [text, app.offlineSince ? ` · last update ${clock(app.lastOkAt)}` : ''];
+}
+
+// Time a finished task spent waiting for the owner's answers (progress.ownerWaitMs);
+// 0 when none was recorded or it does not fit inside the task's own time.
+function finishedWaitMs(state, took) {
+  const waited = state.progress ? Number(state.progress.ownerWaitMs) : NaN;
+  return Number.isFinite(waited) && waited >= 1000 && took !== null && waited < took ? waited : 0;
+}
+
+// A resumed drive restarts progress.history, so ledger steps older than its first mark
+// ran before the restart.
+function resumeInfo(state) {
+  const marks = phaseMarks(state.progress);
+  if (!marks.length || !state.ledger.length) return null;
+  const resumedAt = toMs(marks[0].startedAt);
+  if (!Number.isFinite(resumedAt)) return null;
+  const before = state.ledger.filter((e) => toMs(e.startedAt) < resumedAt).length;
+  return before > 0 ? { at: marks[0].startedAt, before } : null;
 }
 
 // Long goals clamp to three lines with a "Show full goal" toggle.
@@ -1971,13 +2680,7 @@ function resetGoalClamp() {
   setHidden($('goal-toggle'), true);
 }
 
-// "Waiting behind: <task> (<project>)" — the running task most recently started.
-function waitingBehindText(run) {
-  const running = app.runs.filter((r) => r.status === 'running' && r.runId !== run.runId)
-    .sort((a, b) => driveStartMs(b) - driveStartMs(a));
-  if (!running.length) return 'Queued - waiting for a free runner.';
-  return `Queued - waiting behind: ${snippet(running[0].goal, 60)} (${placeLabel(running[0])}).`;
-}
+
 
 function liveAgent(state) {
   if (!isActive(state.run)) return null;
@@ -1988,52 +2691,31 @@ function liveAgent(state) {
   return agents.find((a) => a.actorId === actor) || { actorId: actor };
 }
 
-// "Build · Ant is working · model" / "Finished at… · took…" / "Stopped at… after…".
-// "Build · Ant is working · model" / "Finished at… · took…" / "Stopped at… after…".
-// "Build · Ant is working · model" / "Finished at… · took…" / "Stopped at… after…".
-function nowLine(state, stage, stopping, steps, waitMs) {
+// The reason sentence of an active task: what it is doing, or what it waits for.
+function activeWhy(state, stage, stopping, steps, waitMs) {
   const { run } = state;
   if (stopping) {
     const at = app.cancelRequested.get(run.runId);
     const age = at ? Date.now() - at : 0;
     if (age > STOP_STALE_MS) {
-      return h('span', { class: 'outcome-note c-wait' }, `Stop requested ${dur(age)} ago — the task hasn't responded.`);
+      return h('span', { class: 'c-wait' }, `Stop requested ${dur(age)} ago — the task hasn't responded.`);
     }
-    return h('span', { class: 'outcome-note' }, run.status === 'pending'
-      ? 'Stop requested - it stops as soon as a runner picks it up.'
-      : 'Stopping - stop requested.');
+    return run.status === 'pending' ? 'Stop requested - it stops as soon as a runner picks it up.' : 'Stopping - stop requested.';
   }
-  if (run.status === 'pending') return h('span', { class: 'outcome-note' }, waitingBehindText(run));
-  if (isActive(run)) {
-    const info = stage ? own(STAGES, stage) : null;
-    const agent = liveAgent(state);
-    const parts = [h('b', {}, info ? phaseLabel(info.phase) : 'Plan'), '·'];
-    if (agent) {
-      const quiet = quietMs(run, state.progress, agent, state.ledger);
-      parts.push(h('span', { class: waitMs || quiet ? 'c-wait' : '' }, h('b', {}, actorName(agent.actorId)), workingText(run, waitMs, quiet)));
-      parts.push(modelChip(agentModel(agent), true));
-    } else {
-      parts.push(h('span', {}, info ? info.detail : 'starting'));
-    }
-    return parts;
+  if (run.status === 'pending') return queueLine(run, 60).nodes;
+  if (awaitingResume(run)) return `A restart interrupted it after ${plural(steps, 'step')}. It picks up again when a runner is free.`;
+  if (awaitingInput(run)) return 'Ant needs an answer before it can go on.';
+  const info = stage ? own(STAGES, stage) : null;
+  const agent = liveAgent(state);
+  const parts = [h('b', {}, info ? phaseLabel(info.phase) : 'Plan'), ' · '];
+  if (agent) {
+    const quiet = quietMs(run, state.progress, agent, state.ledger);
+    parts.push(h('span', { class: waitMs || quiet ? 'c-wait' : '' }, h('b', {}, actorName(agent.actorId)), workingText(run, waitMs, quiet)), ' ');
+    parts.push(modelChip(agentModel(agent), true));
+  } else {
+    parts.push(h('span', {}, info ? info.detail : 'starting'));
   }
-  if (awaitingResume(run)) {
-    return h('span', { class: 'outcome-note' }, 'Waiting to resume - a restart interrupted it; it runs again when a runner picks it up.');
-  }
-  const at = when(run.completedAt);
-  const reason = stopReasonText(run);
-  if (run.status === 'stopped') {
-    if (stoppedBeforeStart(run, true) && steps === 0) {
-      return h('span', { class: 'outcome-note' },
-        `Stopped at ${at} before it started (it waited ${dur(toMs(run.completedAt) - toMs(run.createdAt))} in the queue).`);
-    }
-    const why = reason ? ` — ${reason}` : '';
-    const tail = steps === 0 && !isBaseline(run) ? `, before the first step. ${noStepsFilesText(run)}`
-      : steps === 0 ? `. ${noStepsFilesText(run)}` : '.';
-    return h('span', { class: 'outcome-note' }, `Stopped at ${at} after ${dur(runElapsedMs(run))}${why}${tail}`);
-  }
-  const why = reason && run.status === 'failed' ? ` — ${reason}` : '';
-  return h('span', { class: 'outcome-note' }, `Finished at ${at} · took ${dur(runElapsedMs(run))}${why}`);
+  return parts;
 }
 
 function renderQuestion(state) {
@@ -2041,16 +2723,17 @@ function renderQuestion(state) {
   if (!state.ask) {
     // The banner reuses the static #question-panel markup.
     state.ask = {
-      section: $('question-panel'), who: $('question-title'), question: $('question-text'),
-      textarea: $('answer'), button: $('answer-button'), error: $('answer-error'), hint: $('answer-hint'), runId: state.runId,
+      section: $('question-panel'), who: $('question-title'), ago: $('question-ago'), due: $('question-due'),
+      question: $('question-text'), textarea: $('answer'), button: $('answer-button'), error: $('answer-error'),
+      hint: $('answer-hint'), runId: state.runId, banner: true,
     };
   }
   state.ask.runId = state.runId;
   updateAskBox(state.ask, run);
   const answer = app.answers.get(run.runId);
-  const echo = answer && !awaitingInput(run) && isActive(run) ? `You answered: “${snippet(answer, 240)}”` : '';
-  setText($('answer-echo'), echo);
+  const echo = Boolean(answer) && !awaitingInput(run) && isActive(run);
   setHidden($('answer-echo'), !echo);
+  if (echo) renderInto($('answer-echo'), answerEchoSig(answer), () => answerEcho(answer));
 }
 
 // ---- pipeline (4 phases + end) ----
@@ -2068,13 +2751,14 @@ function computePipeline(state) {
   const marks = phaseMarks(state.progress);
   const active = isActive(run);
   const finishedMark = marks.find((m) => m.phase === 'finished');
-  const rejected = !active && !isBaseline(run) && Boolean(state.acceptance)
-    && String(state.acceptance.verdict) !== 'accepted';
+  const key = statusKey(run);
+  const rejected = !active && key === 'rejected';
+  const nothingToJudge = !active && key === 'nochange';
 
   const firstStart = new Map();
   marks.forEach((m) => {
-    const key = own(STAGES, m.phase) ? own(STAGES, m.phase).phase : null;
-    if (key && !firstStart.has(key)) firstStart.set(key, toMs(m.startedAt));
+    const phaseKey = own(STAGES, m.phase) ? own(STAGES, m.phase).phase : null;
+    if (phaseKey && !firstStart.has(phaseKey)) firstStart.set(phaseKey, toMs(m.startedAt));
   });
 
   let reached = -1;
@@ -2093,7 +2777,7 @@ function computePipeline(state) {
     const terminalMark = marks.find((m) => TERMINAL_PHASES.has(m.phase));
     if (terminalMark) return toMs(terminalMark.startedAt);
     if (!active && run.completedAt) return toMs(run.completedAt);
-    return active ? Date.now() : NaN;
+    return active ? nowMs() : NaN;
   };
 
   const items = phases.map((p, i) => {
@@ -2120,18 +2804,38 @@ function computePipeline(state) {
     return { ...p, status, ms };
   });
   // The judges' decision belongs to the Judge phase, whatever the mechanical result.
-  if (rejected) {
-    const judge = items.find((p) => p.key === 'judge');
-    if (judge) judge.status = 'failed';
+  const judge = items.find((p) => p.key === 'judge');
+  if (judge && rejected) judge.status = 'failed';
+  if (judge && nothingToJudge) { judge.status = 'skipped'; judge.nothingToJudge = true; }
+  // A limit (time, steps, tokens, cost, a stall, no answer) ends the Ant loop: the stop is
+  // in Build, whatever ran after it to wrap up. Later phases without a mark were not reached.
+  const limit = own(LIMIT_STOPS, stopCondition(run).toLowerCase().replace(/[_-]/g, ''));
+  if (!active && !awaitingResume(run) && limit) {
+    const buildIndex = items.findIndex((p) => p.key === 'build');
+    if (buildIndex >= 0) {
+      items[buildIndex].status = 'stopped';
+      items[buildIndex].limit = limit;
+      items.slice(buildIndex + 1).forEach((p) => { if (!firstStart.has(p.key)) p.status = 'unreached'; });
+    }
   }
 
   let end;
   if (active) end = { cls: 'faint', icon: null, label: 'Done' };
-  else if (run.status === 'succeeded') end = rejected ? { cls: 'c-rej', icon: 'x', label: 'Not accepted' } : { cls: 'c-ok', icon: 'check', label: 'Done' };
-  else if (run.status === 'failed') end = { cls: 'c-fail', icon: 'alert', label: 'Failed' };
-  else end = { cls: 'c-stop', icon: 'stop', label: 'Stopped' };
+  else {
+    const s = own(STATUS, key);
+    end = { cls: `c-${s.cls}`, icon: s.icon, label: s.label };
+  }
   return { items, end, liveStage, rejected };
 }
+
+const LIMIT_STOPS = {
+  maxstepsexceeded: 'step limit',
+  timeoutexceeded: 'time limit',
+  tokenbudgetexceeded: 'token limit',
+  costbudgetexceeded: 'cost limit',
+  stuck: 'kept repeating',
+  awaitinginputtimedout: 'no answer in time',
+};
 
 const PHASE_SPOKEN = {
   done: 'done', current: 'in progress', todo: 'not started', failed: 'not accepted',
@@ -2140,24 +2844,47 @@ const PHASE_SPOKEN = {
 
 function renderPipeline(state) {
   const { run } = state;
+  const key = statusKey(run);
+  // A finished task without recorded phases (older tasks): one plain row, never four
+  // "not reached" cells for data that was never written.
+  const noHistory = !isLive(run) && phaseMarks(state.progress).length === 0;
+  setHidden($('pipeline'), noHistory);
+  setHidden($('pipe-none'), !noHistory);
+  if (noHistory) {
+    const s = own(STATUS, key);
+    const neverStarted = stoppedByOwner(run) && stoppedBeforeStart(run, true) && stepsRan(state) === 0;
+    renderInto($('pipe-none'), `${key}|${neverStarted}`, () => [
+      h('span', {}, neverStarted ? 'It never started.' : 'Phase history was not recorded for this task (older tasks only).'),
+      h('span', { class: `end-txt c-${s.cls}` }, icon(s.icon), s.label)]);
+    return;
+  }
   const { items, end, liveStage, rejected } = computePipeline(state);
   const waiting = awaitingInput(run);
+  const paused = awaitingResume(run);
   const all = items.map((p) => {
     let sub;
+    let short = null;
     let glyph = null;
     let tone = 'faint';
     if (p.status === 'done') { glyph = 'check'; tone = 'c-ok'; sub = Number.isFinite(p.ms) ? dur(p.ms) : 'done'; }
     else if (p.status === 'current') {
       glyph = 'dot'; tone = waiting ? 'c-wait' : 'c-run';
       const actor = actorIdFor(liveStage ? own(STAGES, liveStage) : null, run);
-      sub = `${waiting ? 'waiting for you' : actor ? `${actorName(actor)} now` : 'now'} · ${dur(p.ms)}`;
+      const who = app.offlineSince ? 'last known' : actor ? `${actorName(actor)} now` : 'now';
+      sub = `${waiting ? 'waiting for you' : who} · ${dur(p.ms)}`;
+      short = `${waiting ? 'waiting' : app.offlineSince ? 'last known' : actor ? actorName(actor) : 'now'} · ${dur(p.ms)}`;
     } else if (p.status === 'failed') { glyph = 'x'; tone = 'c-fail'; sub = rejected && p.key === 'judge' ? 'not accepted' : 'failed here'; }
-    else if (p.status === 'stopped') { glyph = 'stop'; tone = 'c-stop'; sub = 'stopped here'; }
+    else if (p.status === 'stopped' && paused) { glyph = 'restart'; tone = 'c-stop'; sub = 'paused by the restart'; }
+    else if (p.status === 'stopped') { glyph = 'stop'; tone = 'c-stop'; sub = p.limit ? `stopped: ${p.limit}` : 'stopped here'; }
     else if (p.status === 'unreached') { glyph = 'dash'; sub = 'not reached'; }
-    else if (p.status === 'skipped') { glyph = 'dash'; sub = 'skipped'; }
+    else if (p.status === 'skipped') { glyph = 'dash'; sub = p.nothingToJudge ? 'no edit to accept' : 'skipped'; }
     else sub = 'next';
-    const spoken = p.status === 'failed' && !(rejected && p.key === 'judge') ? 'failed here' : PHASE_SPOKEN[p.status];
-    return { key: p.key, label: p.label, cls: `${p.status}${p.status === 'current' && waiting ? ' wait' : ''}`, glyph, tone, sub, spoken };
+    let spoken = PHASE_SPOKEN[p.status];
+    if (p.status === 'failed' && !(rejected && p.key === 'judge')) spoken = 'failed here';
+    if (p.nothingToJudge) spoken = 'no edit to accept';
+    if (p.status === 'stopped' && paused) spoken = 'paused by the restart';
+    if (p.status === 'stopped' && p.limit) spoken = `stopped here: ${p.limit}`;
+    return { key: p.key, label: p.label, cls: `${p.status}${p.status === 'current' && waiting ? ' wait' : ''}`, glyph, tone, sub, short, spoken };
   });
   all.push({ key: 'end', end });
   setClass($('pipeline'), `pipe${isBaseline(run) ? ' pipe-3' : ''}`);
@@ -2170,12 +2897,14 @@ function renderPipeline(state) {
     }
     setClass(li, p.cls);
     setAttr(li, 'aria-label', `${p.label}: ${p.spoken}`);
-    setAttr(li, 'aria-current', p.status === 'current' || p.cls.startsWith('current') ? 'step' : null);
-    renderInto(li, `${p.cls}|${p.glyph}|${p.sub}`, () => [
+    setAttr(li, 'aria-current', p.cls.startsWith('current') ? 'step' : null);
+    // A phone shows the short form of the live label, so the cell stays on one line.
+    renderInto(li, `${p.cls}|${p.glyph}|${p.sub}|${p.short}`, () => [
       h('span', { class: 'bar' }),
       h('span', { class: 'ph' }, p.glyph ? h('span', { class: `st-icon ${p.tone}` },
         icon(p.glyph, p.glyph === 'dot' && !waiting ? 'pulse' : '')) : null, p.label),
-      h('span', { class: 'sub' }, p.sub)]);
+      h('span', { class: 'sub' }, p.short
+        ? [h('span', { class: 'sub-long' }, p.sub), h('span', { class: 'sub-short' }, p.short)] : p.sub)]);
   });
 }
 
@@ -2300,9 +3029,14 @@ function criterionStatuses(state) {
   return statuses;
 }
 
+// The contract names the checks; a task recorded without its contract still has the
+// results (outcome.successCriteria, else the last verified step), so those stand in.
 function checkSummary(state) {
-  const criteria = state.contract && Array.isArray(state.contract.criteria) ? state.contract.criteria : [];
   const statuses = criterionStatuses(state);
+  const contracted = state.contract && Array.isArray(state.contract.criteria) ? state.contract.criteria : [];
+  const criteria = contracted.length || state.contract
+    ? contracted
+    : [...statuses.keys()].map((id) => ({ id, description: id, checkKind: null, holdout: false }));
   let passed = 0;
   let failed = 0;
   criteria.forEach((c) => {
@@ -2326,11 +3060,11 @@ function renderChecks(state) {
     else if (result === 'fail') { glyph = 'x'; text = 'Failed'; cls = 'c-fail'; }
     else if (active) { glyph = 'clock'; text = 'Checked after Build'; cls = 'faint'; }
     else { glyph = 'dash'; text = 'Not checked'; cls = 'faint'; }
-    const kind = own(CHECK_KINDS, c.checkKind) || humanize(c.checkKind);
+    const kind = own(CHECK_KINDS, c.checkKind) || String(c.checkKind || '');
     renderInto(li, JSON.stringify([glyph, c.description, kind, c.holdout]), () => [
       h('span', { class: cls }, icon(glyph)),
       h('div', {}, h('div', { class: 'd' }, c.description || c.id),
-        h('div', { class: 'k' }, h('span', { class: `r ${cls}` }, text), ` · ${kind}`,
+        h('div', { class: 'k' }, h('span', { class: `r ${cls}` }, text), kind ? ` · ${kind}` : '',
           c.holdout ? h('span', { title: 'Withheld from the agent; only the Critic evaluates it.' }, ' · hidden from the agent') : null))]);
   });
   let empty = '';
@@ -2345,19 +3079,31 @@ function renderChecks(state) {
 function renderAbout(state) {
   const { run, contract } = state;
   const projectName = runProjectName(run);
+  // A Telegram task reports to the chat it came from: one row says both.
+  const sameChat = run.source === 'telegram' && Boolean(run.channelId);
+  const sources = {
+    dashboard: 'Dashboard', api: 'API',
+    telegram: sameChat ? `Telegram chat ${run.channelId} (updates go there too)` : 'Telegram',
+  };
+  const neverStarted = stoppedByOwner(run) && stoppedBeforeStart(run, true) && stepsRan(state) === 0;
   const rows = [
     projectName ? ['Project', projectName] : null,
     ['Folder', 'folder'],
-    ['Started', fullDate(run.createdAt)],
-    run.completedAt ? ['Finished', fullDate(run.completedAt)] : null,
+    own(sources, run.source) ? ['Started from', 'source'] : null,
+    run.channelId && !sameChat ? ['Updates go to', `Telegram chat ${run.channelId}`] : null,
+    [neverStarted || run.status === 'pending' ? 'Queued at' : 'Started', fullDate(run.createdAt)],
+    neverStarted && run.completedAt ? ['Removed', fullDate(run.completedAt)] : null,
+    run.completedAt && !neverStarted && !notResumable(run) && !awaitingResume(run) ? ['Finished', fullDate(run.completedAt)] : null,
+    run.completedAt && notResumable(run) ? ['Closed', `${fullDate(run.completedAt)} (after a restart)`] : null,
     ['Mode', modeLabel(run.mode)],
     contract && contract.tokenBudget ? ['Token limit', integerFormat.format(contract.tokenBudget)] : null,
     ['Task ID', 'id'],
   ].filter(Boolean);
-  renderInto($('about'), JSON.stringify([rows, run.workingDir, run.runId]), () => rows.flatMap(([term, value]) => {
+  renderInto($('about'), JSON.stringify([rows, run.workingDir, run.runId, run.source]), () => rows.flatMap(([term, value]) => {
     let dd;
-    if (value === 'folder') dd = h('dd', {}, h('span', { class: 'mono' }, displayPath(run.workingDir)), copyButton(displayPath(run.workingDir), 'Copy', 'Copied path'));
+    if (value === 'folder') dd = h('dd', {}, pathLine(run.workingDir));
     else if (value === 'id') dd = h('dd', {}, copyButton(run.runId, 'Copy task ID', 'Copied task ID'));
+    else if (value === 'source') dd = h('dd', {}, h('span', {}, run.source === 'telegram' ? [icon('send'), ' '] : null, own(sources, run.source)));
     else dd = h('dd', {}, value);
     return [h('dt', {}, term), dd];
   }));
@@ -2419,7 +3165,7 @@ function renderTimeline(state) {
     const ran = stepsRan(state);
     if (ran > 0) { emptyTitle = 'No step details'; emptyText = `${plural(ran, 'step')} ran (details not recorded).`; }
     else if (isBaseline(run)) emptyText = "Steps aren't recorded for Baseline tasks.";
-    else if (stoppedBeforeStart(run, true)) emptyText = 'The task was stopped before it started.';
+    else if (stoppedBeforeStart(run, true)) emptyText = 'It never started.';
     else if (run.status === 'stopped') emptyText = 'The task stopped before the first step.';
     else emptyText = 'Steps were not recorded for this task.';
   }
@@ -2428,17 +3174,26 @@ function renderTimeline(state) {
   setHidden($('steps-panel'), Boolean(emptyTitle));
   if (emptyTitle) renderInto(emptyNode, emptyText, () => emptyState('dash', emptyTitle, emptyText));
 
+  const resumed = resumeInfo(state);
   const quiet = `${dur(modelWaitMs(run, state.progress, liveAgent(state), entries))}/${dur(quietMs(run, state.progress, liveAgent(state), entries))}`;
-  const key = `${entries.length}:${entries.length ? entries[entries.length - 1].finishedAt : ''}:${statusKey(run)}:${quiet}`;
+  const key = `${entries.length}:${entries.length ? entries[entries.length - 1].finishedAt : ''}:${statusKey(run)}:${quiet}:${resumed ? resumed.at : ''}`;
   if (key === state.renderedLedgerKey) return;
   state.renderedLedgerKey = key;
   const items = entries.map((e) => ({ kind: 'step', entry: e }));
+  // AB#836: a divider where AQueen restarted and the task picked up again.
+  if (resumed) items.splice(resumed.before, 0, { kind: 'resume', at: resumed.at });
   if (active && run.status === 'running' && !isBaseline(run)) items.push({ kind: 'live' });
   const lastStep = entries.length ? entries[entries.length - 1].stepNumber : null;
   // Keyed by step number: an expanded step stays expanded across polls.
-  syncList($('timeline'), items, (it) => (it.kind === 'live' ? 'live' : it.entry.stepNumber),
-    (it) => (it.kind === 'live' ? h('li', { class: 'step' }) : createStepRow(it.entry, !active && it.entry.stepNumber === lastStep)),
-    (li, it) => (it.kind === 'live' ? updateLiveStep(li, state) : updateStepRow(li, it.entry)));
+  syncList($('timeline'), items, (it) => (it.kind === 'step' ? it.entry.stepNumber : it.kind),
+    (it) => (it.kind === 'step' ? createStepRow(it.entry, !active && it.entry.stepNumber === lastStep) : h('li', { class: 'step' })),
+    (li, it) => {
+      if (it.kind === 'live') updateLiveStep(li, state);
+      else if (it.kind === 'resume') {
+        renderInto(li, it.at, () => h('div', { class: 'step-live' }, h('span', {}), h('span', { class: 'c-stop' }, icon('restart')),
+          h('span', { class: 'muted' }, `AQueen restarted. ${sentence(`The task resumed at ${clock(it.at)}`)}`), h('span', {})));
+      } else updateStepRow(li, it.entry);
+    });
 }
 
 function updateLiveStep(li, state) {
@@ -2488,7 +3243,7 @@ function updateStepRow(li, entry) {
   li._refs.summary.replaceChildren(
     h('span', { class: 'n' }, `#${entry.stepNumber}`),
     h('span', { class: ok ? 'c-ok' : 'c-fail' }, icon(ok ? 'check' : 'x'), srOnly(ok ? 'ok' : 'failed')),
-    h('span', {}, h('span', { class: 'act' }, own(ACTIONS, action.kind) || humanize(action.kind) || 'Step'),
+    h('span', {}, h('span', { class: 'act' }, own(ACTIONS, action.kind) || action.kind || 'Step'),
       target ? h('span', { class: 'tgt' }, target) : null,
       tags.length ? h('span', { class: 'tags' }, tags.flatMap((t, i) => (i ? [' · ', t] : [t]))) : null),
     h('span', { class: 'right' }, h('span', { class: 'num' }, dur(wall)), cost ? h('span', { class: 'num' }, cost) : null, icon('chev', 'chev')));
@@ -2612,12 +3367,21 @@ function renderChanges(state) {
     }
   } else if (entries.length === 0) {
     empty = ['dash', 'No changes', run.status === 'stopped' && !isBaseline(run) && stepCount(state) === 0
-      ? 'The task stopped before any file was edited.' : 'This task did not change any files.'];
+      ? 'The task stopped before any file was edited.'
+      : statusKey(run) === 'nochange' ? 'The Ant finished without editing any file.' : 'This task did not change any files.'];
   }
   const emptyNode = $('changes-empty');
   setHidden(emptyNode, !empty);
   if (empty) renderInto(emptyNode, empty.join('|'), () => emptyState(...empty));
   setHidden($('changes-truncated'), !(diff && diff.truncated));
+  const applied = !isLive(run) && entries.length > 0;
+  setHidden($('changes-applied'), !applied);
+  if (applied) {
+    renderInto($('changes-applied'), run.workingDir, () => [icon('info'), h('span', {}, 'These edits are already in ',
+      h('span', { class: 'mono', title: displayPath(run.workingDir) }, midPath(run.workingDir)),
+      ', not committed. Review them there with ', h('code', {}, 'git diff'), '.'),
+    copyButton(displayPath(run.workingDir), 'Copy path', 'Copied path')]);
+  }
 
   // File headers render on arrival; each line diff is computed once, and only when
   // the Changes tab is open — never on every poll.
@@ -2632,7 +3396,7 @@ function renderChanges(state) {
 function diffShell(entry) {
   const status = String(entry.status || 'modified');
   const head = h('div', { class: 'files' },
-    h('span', { class: `chip${status === 'added' ? ' s-ok' : status === 'deleted' ? ' s-fail' : ''}` }, humanize(status)),
+    h('span', { class: `chip${status === 'added' ? ' s-ok' : status === 'deleted' ? ' s-fail' : ''}` }, capitalize(status)),
     h('span', { class: 'path' }, entry.path));
   const section = h('section', { class: 'panel diff-panel' }, head);
   section._entry = entry;
@@ -2716,11 +3480,13 @@ function renderVerdict(state) {
   const { acceptance, run } = state;
   const outcome = run.outcome;
   const stage = currentStage(run, state.progress);
-  const sig = JSON.stringify([acceptance, outcome, run.status, run.mode, stage, run.error,
+  const key = statusKey(run);
+  const files = state.diff && Array.isArray(state.diff.entries) ? state.diff.entries.length : null;
+  const sig = JSON.stringify([acceptance, outcome, run.status, run.mode, stage, run.error, key, files,
     state.contract && state.contract.criteria && state.contract.criteria.length]);
   renderInto($('verdict'), sig, () => {
     const panel = (...kids) => h('div', { class: 'panel' }, ...kids);
-    if (isActive(run)) {
+    if (isLive(run)) {
       const judging = stage && own(STAGES, stage).phase === 'judge';
       return panel(emptyState('clock', judging ? 'Being judged now' : 'No verdict yet',
         judging ? 'The Critic is reviewing the change. The verdict appears here when it finishes.'
@@ -2733,38 +3499,44 @@ function renderVerdict(state) {
         h('div', {}, h('h2', {}, 'Not reviewed (baseline)'),
           h('p', {}, 'Baseline tasks run without the Critic and Grader, so there is no verdict.')));
     }
-    if (!acceptance && !outcome) {
-      if (run.status === 'stopped') return panel(emptyState('dash', 'No verdict', 'The task was stopped before it was judged.'));
-      if (run.status === 'failed') return panel(emptyState('x', 'No verdict', 'The task failed before it was judged.'));
-      return panel(emptyState('dash', 'No verdict', 'No verdict was recorded for this task.'));
-    }
-    const blocks = [];
-    const verdict = acceptance ? String(acceptance.verdict) : '';
-    const accepted = verdict === 'accepted' || (!acceptance && run.status === 'succeeded');
-    const review = verdict === 'review_queue';
-    const l1 = acceptance && acceptance.gateL1;
-    const l2 = acceptance && acceptance.gateL2;
-    let sentence;
-    const scored = Boolean(l2) && typeof l2.score === 'number';
-    if (accepted) sentence = scored ? 'All checks passed and the judges scored it above the bar. The task is complete.' : 'All checks passed. The task is complete.';
-    else if (review) sentence = 'The judges could not decide, so it waits for a person to review.';
-    else if (l1 && l2 && typeof l2.score === 'number') {
-      sentence = `${l1.criteriaPassed} of ${l1.criteriaTotal} checks passed and the judges scored ${l2.score.toFixed(2)} (needs ${Number(l2.threshold).toFixed(2)}).`;
-    } else sentence = 'The change did not meet the bar.';
-    blocks.push(h('div', { class: 'panel verdict-hero' },
-      h('span', { class: `big ${accepted ? 's-ok' : review ? 's-wait' : 's-fail'}` }, icon(accepted ? 'check' : review ? 'question' : 'x')),
-      h('div', {}, h('h2', {}, accepted ? 'Accepted' : review ? 'Needs review' : 'Not accepted by the judges'), h('p', {}, sentence))));
-
-    const gates = [];
-    if (l1) gates.push(gateCard('Checks', `${l1.criteriaPassed} of ${l1.criteriaTotal}`, 'passed', String(l1.status) === 'pass'));
-    if (l2 && typeof l2.score === 'number') gates.push(scoreCard(l2.score, Number(l2.threshold), l2.judges || []));
-    else if (l2) gates.push(gateCard('Judges', humanize(l2.status), '', String(l2.status) === 'pass'));
-    if (gates.length) blocks.push(h('div', { class: 'gates gates-flush' }, gates));
-
     const notes = [];
     if (outcome && outcome.criticNotes) notes.push(noteCard('Critic', outcome.criticVerdict, outcome.criticNotes));
     if (outcome && outcome.semanticGradeNotes) notes.push(noteCard('Grader', outcome.semanticGrade, outcome.semanticGradeNotes));
-    if (notes.length) blocks.push(h('div', { class: 'notes' }, notes));
+    const notesBlock = notes.length ? h('div', { class: 'notes' }, notes) : null;
+    if (!acceptance) {
+      if (key === 'succeeded') {
+        return [h('div', { class: 'panel verdict-hero' }, h('span', { class: 'big s-ok' }, icon('check')),
+          h('div', {}, h('h2', {}, 'Succeeded'), h('p', {}, explain(state).why))), notesBlock];
+      }
+      const text = key === 'interrupted' ? 'It was interrupted before it was judged.'
+        : key === 'failed' ? 'It failed before it was judged.'
+          : key === 'stopped' ? 'It stopped before it was judged.' : 'No verdict was recorded for this task.';
+      return [panel(emptyState('dash', 'No verdict', text)), notesBlock];
+    }
+    const s = own(STATUS, key);
+    const l1 = acceptance.gateL1;
+    const l2 = acceptance.gateL2;
+    const scored = Boolean(l2) && typeof l2.score === 'number';
+    const titles = { accepted: 'Accepted', nochange: 'Not accepted: no files changed', rejected: 'Not accepted', review: 'Needs review' };
+    let sentence = explain(state).why;
+    if (key === 'nochange') {
+      const judged = scored ? ` and the judges scored ${l2.score.toFixed(2)} (needs ${Number(l2.threshold).toFixed(2)})` : '';
+      sentence = `${checksPassedText(l1 ? l1.criteriaTotal : 0)}${judged}, but the Ant made no edit, so there was nothing to accept.`;
+    }
+    const blocks = [h('div', { class: 'panel verdict-hero' },
+      h('span', { class: `big s-${s.cls}` }, icon(s.icon)),
+      h('div', {}, h('h2', {}, own(titles, key) || s.label), h('p', {}, sentence)))];
+
+    const gates = [];
+    if (l1) gates.push(gateCard('Checks', `${l1.criteriaPassed} of ${l1.criteriaTotal}`, 'passed', String(l1.status) === 'pass'));
+    if (scored) gates.push(scoreCard(l2.score, Number(l2.threshold), l2.judges || []));
+    else if (l2) gates.push(gateCard('Judges', capitalize(l2.status), '', String(l2.status) === 'pass'));
+    // The evidence rule: an accepted task must have changed at least one file.
+    const changed = files !== null ? files > 0 : acceptance.evidencePresent !== false;
+    gates.push(gateCard('Changes', changed ? (files ? plural(files, 'file') : 'Files') : 'None',
+      changed ? 'edited' : 'needs at least 1 edited file', changed ? true : 'none'));
+    blocks.push(h('div', { class: 'gates gates-flush g3' }, gates));
+    blocks.push(notesBlock);
     return blocks;
   });
 }
@@ -2855,16 +3627,35 @@ function selectedProjectValue() {
 // New task: Project (radio cards) + Goal, with mode / Telegram under "Limits and mode".
 // Falls back to a folder field when the host has no projects API, or when the owner
 // picks "Another folder".
-function openTaskDialog() {
+// New task opens blank every time (only the scope's project preselected); Run again
+// opens prefilled from the task it copies. Escape / Cancel discard either draft.
+// New task opens blank every time (only the scope's project preselected); Run again
+// opens prefilled from the task it copies. Escape / Cancel discard either draft.
+function openTaskDialog(prefill) {
+  const run = prefill && prefill.runId ? prefill : null;
   showError($('start-error'), '');
+  showError($('working-dir-error'), '');
+  setAttr($('working-dir'), 'aria-invalid', null);
+  setText($('task-dialog-title'), run ? 'Run again' : 'New task');
   const supported = app.projectsSupported === true;
   const projects = visibleProjects();
+  const runProject = run && run.projectId && projects.some((p) => p.projectId === run.projectId) ? run.projectId : null;
+  // A task whose project was archived since: neither its folder nor its chat is reused.
+  const projectGone = Boolean(run && run.projectId && !runProject && supported);
+  const archived = projectGone && app.projects.some((p) => p.projectId === run.projectId && p.archived);
+  setHidden($('prefill-note'), !run);
+  if (run) {
+    const verb = notResumable(run) ? 'was interrupted' : run.status === 'failed' ? 'failed' : run.status === 'stopped' ? 'stopped' : 'finished';
+    const gone = projectGone ? ` ${archived ? 'Its project was archived' : 'Its project no longer exists'}, so choose a project or a folder.` : '';
+    renderInto($('prefill-note'), `${run.runId}|${gone}`, () => [icon('retry'),
+      h('span', {}, `${sentence(`Copied from the task that ${verb} at ${when(run.completedAt || run.createdAt)}`)}${gone} Change anything before you start.`)]);
+  }
   const picker = $('task-project');
   setHidden(picker, !supported);
   if (supported) {
-    // Preselect only inside a project scope; from "all projects" the owner chooses.
-    const preferred = app.scope && projects.some((p) => p.projectId === app.scope) ? app.scope
-      : projects.length ? '' : OTHER_FOLDER;
+    let preferred;
+    if (run) preferred = runProject || (projectGone ? '' : OTHER_FOLDER);
+    else preferred = app.scope && projects.some((p) => p.projectId === app.scope) ? app.scope : projects.length ? '' : OTHER_FOLDER;
     const option = (value, name, folderText, folderTitle, activity) => h('label', { class: 'pick-opt' },
       h('input', { type: 'radio', name: 'project', value, checked: value === preferred }),
       h('span', { class: 'n' }, name),
@@ -2880,11 +3671,18 @@ function openTaskDialog() {
       }),
       option(OTHER_FOLDER, 'Another folder', 'for this task only', null, null));
   }
+  const project = runProject ? projectById(runProject) : null;
+  $('goal').value = run ? run.goal || '' : '';
+  $('working-dir').value = run && !runProject && !projectGone ? run.workingDir || '' : '';
+  // The mode is prefilled only where it differs from the default the task would get anyway.
+  const defaultMode = project ? project.defaultRunMode : 'governed';
+  $('run-mode').value = run && own(MODES, run.mode) && run.mode !== defaultMode ? run.mode : '';
+  // A task's chat is reused only for a folder task; a project's task takes the project's
+  // current chat, which is the default when the field is empty.
+  $('channel-id').value = run && !run.projectId && run.channelId ? run.channelId : '';
+  $('task-dialog').querySelector('details.more').open = Boolean(run && ($('run-mode').value || $('channel-id').value));
   syncTaskDialog();
-  const chosen = selectedProjectValue();
-  const first = supported && !chosen ? picker.querySelector('input[name="project"]')
-    : supported && chosen !== OTHER_FOLDER ? $('goal') : $('working-dir');
-  openDialog($('task-dialog'), first);
+  openDialog($('task-dialog'), supported || run ? $('goal') : $('working-dir'));
 }
 
 const MODE_HINTS = {
@@ -2973,15 +3771,92 @@ function clearProjectErrors() {
 }
 
 // Optional prefill ({ name, folder }) for "Save as project" on a folder task.
-function openProjectDialog(prefill) {
+let projectEditing = null; // the project the dialog edits; null for a new project
+
+// New project (optionally prefilled { name, folder } by "Save as project"), or Edit
+// project when `project` is given: the same fields, plus Archive project.
+function openProjectDialog(prefill, project) {
+  projectEditing = project || null;
+  const editing = Boolean(projectEditing);
   clearProjectErrors();
+  setHidden($('archive-confirm'), true);
+  setHidden($('archive-blocked'), true);
+  $('project-button').disabled = false;
+  $('archive-button').disabled = false;
+  setText($('project-dialog-title'), editing ? 'Edit project' : 'New project');
+  setText($('project-button'), editing ? 'Save changes' : 'Add project');
+  setText($('project-folder-hint'), editing
+    ? 'Agents can only read and change files inside this folder. Tasks already run keep their folder.'
+    : 'Agents can only read and change files inside this folder.');
+  setHidden($('archive-button'), !editing);
   const pre = prefill && typeof prefill.folder === 'string' ? prefill : null;
-  if (pre) {
-    $('project-name').value = pre.name || '';
-    $('project-folder').value = pre.folder;
-  }
+  $('project-name').value = editing ? projectEditing.name : (pre && pre.name) || '';
+  $('project-folder').value = editing ? projectEditing.workingDir : pre ? pre.folder : '';
+  $('project-mode').value = editing && own(MODES, projectEditing.defaultRunMode) ? projectEditing.defaultRunMode : 'governed';
+  $('project-risk').value = editing && own(RISK_HINTS, projectEditing.defaultRiskHint) ? projectEditing.defaultRiskHint : '';
+  $('project-channel').value = editing ? projectEditing.channelId || '' : '';
   syncProjectDialog();
   openDialog($('project-dialog'), $('project-name'));
+}
+
+function openArchiveConfirm() {
+  if (!projectEditing) return;
+  clearProjectErrors();
+  setText($('archive-title'), `Archive ${projectEditing.name}?`);
+  setHidden($('archive-blocked'), true);
+  setHidden($('archive-confirm'), false);
+  $('project-button').disabled = true;
+  setHidden($('archive-button'), true);
+  $('archive-keep').focus();
+}
+
+function closeArchiveConfirm() {
+  setHidden($('archive-confirm'), true);
+  setHidden($('archive-blocked'), true);
+  $('project-button').disabled = false;
+  setHidden($('archive-button'), false);
+  $('archive-button').focus();
+}
+
+async function onArchiveConfirmed() {
+  const project = projectEditing;
+  if (!project) return;
+  $('archive-yes').disabled = true;
+  try {
+    await api(`/api/projects/${encodeURIComponent(project.projectId)}`, { method: 'DELETE' });
+    closeDialog($('project-dialog'));
+    dialogReturnFocus = null;
+    app.projectsCheckedAt = 0;
+    await refreshProjects();
+    announce(`${project.name} archived`);
+    navigate({});
+  } catch (err) {
+    if (err.status === 409) {
+      showArchiveBlocked(project, err.message);
+    } else {
+      closeArchiveConfirm();
+      showError($('project-error'), `Couldn't archive the project: ${capitalize(err.message)}`);
+    }
+  } finally {
+    $('archive-yes').disabled = false;
+  }
+}
+
+// DELETE refuses while the project has active tasks: say how many and link each one.
+function showArchiveBlocked(project, message) {
+  const live = app.runs.filter((r) => r.projectId === project.projectId && isLive(r));
+  const counted = /has (\d+) pending or running/.exec(String(message || ''));
+  const n = counted ? Number(counted[1]) : live.length;
+  setText($('archive-blocked-title'), `${project.name} has ${plural(n, 'task')} running`);
+  setText($('archive-blocked-text'), n === 1
+    ? 'Stop it or wait for it to finish, then archive the project.'
+    : 'Stop them or wait for them to finish, then archive the project.');
+  $('archive-blocked-list').replaceChildren(...live.map((r) => h('li', {},
+    h('a', { href: hashFor({ project: project.projectId, task: r.runId }), onclick: () => closeDialog($('project-dialog')) },
+      snippet(r.goal, 80) || '(no goal)'))));
+  setHidden($('archive-confirm'), true);
+  setHidden($('archive-blocked'), false);
+  $('archive-ok').focus();
 }
 
 function syncProjectDialog() {
@@ -3005,31 +3880,37 @@ function outsideRootsText(message) {
 
 
 
-async function onCreateProject(event) {
+async function onSaveProject(event) {
   event.preventDefault();
   clearProjectErrors();
+  const editing = projectEditing;
   const name = $('project-name').value.trim();
   const workingDir = $('project-folder').value.trim();
   if (!name) fieldError($('project-name-error'), $('project-name'), 'Give the project a name.');
   if (!workingDir) fieldError($('project-folder-error'), $('project-folder'), 'Choose the project folder.');
   if (!name || !workingDir) { (name ? $('project-folder') : $('project-name')).focus(); return; }
 
-  const request = { name, workingDir, defaultRunMode: $('project-mode').value };
+  const riskHint = $('project-risk').value;
+  const request = { name, workingDir, defaultRunMode: $('project-mode').value, defaultRiskHint: own(RISK_HINTS, riskHint) ? riskHint : null };
   const channelId = $('project-channel').value.trim();
   if (channelId) request.channelId = channelId;
 
   $('project-button').disabled = true;
   try {
-    const { data } = await api('/api/projects', { method: 'POST', body: JSON.stringify(request) });
-    ['project-name', 'project-folder', 'project-channel'].forEach((id) => { $(id).value = ''; });
-    $('project-mode').value = 'governed';
+    const { data } = editing
+      ? await api(`/api/projects/${encodeURIComponent(editing.projectId)}`, { method: 'PUT', body: JSON.stringify(request) })
+      : await api('/api/projects', { method: 'POST', body: JSON.stringify(request) });
     closeDialog($('project-dialog'));
     dialogReturnFocus = null;
     app.projectsCheckedAt = 0;
     await refreshProjects();
     renderAll();
-    announce('Project added');
-    if (data && data.projectId) navigate({ project: data.projectId });
+    if (editing) {
+      $('main').focus({ preventScroll: true });
+    } else {
+      announce('Project added');
+      if (data && data.projectId) navigate({ project: data.projectId });
+    }
   } catch (err) {
     const friendly = friendlyApiError(err);
     const targets = {
@@ -3041,7 +3922,7 @@ async function onCreateProject(event) {
       fieldError($(targets[0]), $(targets[1]), friendly.text);
       $(targets[1]).focus();
     } else {
-      showError($('project-error'), `Couldn't add the project: ${friendly.text}`);
+      showError($('project-error'), `Couldn't ${editing ? 'save' : 'add'} the project: ${friendly.text}`);
     }
   } finally {
     $('project-button').disabled = false;
@@ -3054,16 +3935,37 @@ let cancelArmedAt = 0;
 
 // The confirming "Stop task" sits exactly where "Stop task" was; clicks in the first
 // 400 ms after opening are ignored so a double click cannot confirm by accident.
+// The stop confirm is a popover under Stop task, worded for what stopping means now.
 function setCancelConfirm(open) {
+  const run = detail && detail.run;
+  if (open && run) {
+    const queued = run.status === 'pending';
+    const resuming = awaitingResume(run);
+    const folder = baseName(run.workingDir);
+    setText($('stop-h'), queued ? 'Remove from queue?' : 'Stop this task?');
+    setText($('stop-d'), queued ? `It hasn't started. Nothing in ${folder} will change.`
+      : resuming ? "It won't resume after the restart."
+        : `Ant stops after the current step. Files it already edited stay changed in ${folder}.`);
+    setText($('cancel-no'), queued ? 'Keep in queue' : resuming ? 'Keep waiting' : 'Keep running');
+    setText($('cancel-yes'), queued ? 'Remove from queue' : 'Stop task');
+    cancelArmedAt = Date.now();
+  }
   setHidden($('cancel-confirm'), !open);
-  if (open) cancelArmedAt = Date.now();
+  setAttr($('cancel-button'), 'aria-expanded', open ? 'true' : 'false');
+  $('task-actions').classList.toggle('has-pop', Boolean(open));
   const cancellable = detail && isStoppable(detail.run) && !app.cancelRequested.has(detail.runId);
-  setHidden($('cancel-button'), open || !cancellable);
+  setHidden($('cancel-button'), !cancellable);
+}
+
+function closeCancelConfirm() {
+  setCancelConfirm(false);
+  if (!$('cancel-button').hidden) $('cancel-button').focus();
 }
 
 async function onCancelConfirmed() {
   const id = app.taskId;
   if (!id || Date.now() - cancelArmedAt < CONFIRM_GUARD_MS) return;
+  const queued = Boolean(detail && detail.runId === id && detail.run && detail.run.status === 'pending');
   $('cancel-yes').disabled = true;
   try {
     const { data } = await api(runPath(id, '/cancel'), { method: 'POST' });
@@ -3081,6 +3983,11 @@ async function onCancelConfirmed() {
       detail.run.status = data.status;
       if (!detail.run.completedAt) detail.run.completedAt = new Date().toISOString();
       if (awaitingResume(detail.run)) detail.run.error = null;
+      if (data.status === 'stopped') {
+        detail.run.error = 'Stopped';
+        detail.stopAnnounced = true;
+        announce(queued ? 'Removed from the queue' : 'Task stopped');
+      }
     }
     showError($('detail-error'), '');
     setCancelConfirm(false);
@@ -3119,32 +4026,57 @@ function syncDrawerInert() {
 document.querySelectorAll('[data-icon-before]').forEach((node) => node.prepend(icon(node.dataset.iconBefore)));
 
 $('start-form').addEventListener('submit', onStart);
-$('project-form').addEventListener('submit', onCreateProject);
-$('task-project').addEventListener('change', syncTaskDialog);
+$('project-form').addEventListener('submit', onSaveProject);
+$('task-project').addEventListener('change', () => { showError($('start-error'), ''); syncTaskDialog(); });
+// A field's error clears as soon as the owner edits that field.
+$('start-form').addEventListener('input', (event) => {
+  if (event.target === $('working-dir')) {
+    showError($('working-dir-error'), '');
+    setAttr($('working-dir'), 'aria-invalid', null);
+  }
+  showError($('start-error'), '');
+});
+$('project-form').addEventListener('input', (event) => {
+  const fields = { 'project-name': 'project-name-error', 'project-folder': 'project-folder-error', 'project-channel': 'project-channel-error' };
+  const errorId = own(fields, event.target.id);
+  if (errorId) {
+    showError($(errorId), '');
+    setAttr(event.target, 'aria-invalid', null);
+  }
+  showError($('project-error'), '');
+});
 $('run-mode').addEventListener('change', syncTaskDialog);
 $('project-mode').addEventListener('change', syncProjectDialog);
 $('goal-toggle').addEventListener('click', toggleGoal);
 $('status-filters').addEventListener('click', (event) => {
   const chip = event.target.closest('[data-filter]');
-  if (!chip) return;
-  app.allFilter = chip.dataset.filter;
-  app.allLimit = RECENT_PAGE;
-  renderAllTasks();
-  refreshSideData().then(renderAllTasks);
+  if (chip) setAllFilter(chip.dataset.filter);
 });
 $('project-filter').addEventListener('change', () => {
   app.allProject = $('project-filter').value;
-  app.allLimit = RECENT_PAGE;
+  app.allLimit = ALL_PAGE;
+  history.replaceState(null, '', allHash());
   renderAllTasks();
   refreshSideData().then(renderAllTasks);
 });
+$('all-search').addEventListener('input', onSearchInput);
+$('all-search-clear').addEventListener('click', () => setAllQuery(''));
 $('all-more').addEventListener('click', () => {
-  app.allLimit += RECENT_PAGE;
+  app.allLimit += ALL_PAGE;
   renderAllTasks();
   refreshSideData().then(renderAllTasks);
 });
-$('new-task-button').addEventListener('click', openTaskDialog);
-$('now-new-task').addEventListener('click', openTaskDialog);
+$('new-task-button').addEventListener('click', () => openTaskDialog());
+$('now-new-task').addEventListener('click', () => openTaskDialog());
+$('run-again-button').addEventListener('click', () => { if (detail && detail.run) openTaskDialog(detail.run); });
+$('edit-project-button').addEventListener('click', () => {
+  const project = app.scope ? projectById(app.scope) : null;
+  if (project) openProjectDialog(null, project);
+});
+$('archive-button').addEventListener('click', openArchiveConfirm);
+$('archive-keep').addEventListener('click', closeArchiveConfirm);
+$('archive-yes').addEventListener('click', onArchiveConfirmed);
+$('archive-ok').addEventListener('click', closeArchiveConfirm);
 $('new-project-button').addEventListener('click', () => openProjectDialog());
 $('start-cancel').addEventListener('click', () => closeDialog($('task-dialog')));
 $('task-dialog-close').addEventListener('click', () => closeDialog($('task-dialog')));
@@ -3159,8 +4091,18 @@ $('answer-form').addEventListener('submit', (event) => {
   event.preventDefault();
   if (detail && detail.ask) sendAnswer(detail.ask);
 });
-$('cancel-button').addEventListener('click', () => { setCancelConfirm(true); $('cancel-no').focus(); });
-$('cancel-no').addEventListener('click', () => { setCancelConfirm(false); $('cancel-button').focus(); });
+$('cancel-button').addEventListener('click', () => {
+  if (!$('cancel-confirm').hidden) { closeCancelConfirm(); return; }
+  setCancelConfirm(true);
+  $('cancel-no').focus();
+});
+$('cancel-no').addEventListener('click', closeCancelConfirm);
+$('cancel-confirm').addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeCancelConfirm();
+});
 $('cancel-yes').addEventListener('click', onCancelConfirmed);
 $('tablist').addEventListener('click', (event) => {
   const tab = event.target.closest('[role="tab"]');

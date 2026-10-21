@@ -62,6 +62,28 @@ public enum RiskClass
     Blocked,
 }
 
+// ADR-0023 D1: the governance profile a governed run executes under. Pascal-cased on the
+// wire so outcome.json, the API and the bench rows share one vocabulary.
+[JsonConverter(typeof(JsonStringEnumConverter<GovernanceLane>))]
+public enum GovernanceLane
+{
+    Full,
+    Light,
+}
+
+// ADR-0023 D3 F1-F6: the deterministic floor rules that raise a contract's effective
+// risk class.
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<RiskFloorRule>))]
+public enum RiskFloorRule
+{
+    ActionSurface,
+    WriteScope,
+    NonIdempotentEffects,
+    HumanGate,
+    ConsequenceOfLoss,
+    NotMachineCheckable,
+}
+
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<CompileRefusalCode>))]
 public enum CompileRefusalCode
 {
@@ -101,6 +123,18 @@ public enum RunMode
 {
     Governed,
     APrime,
+}
+
+// AB#836: where a run was started from, persisted at Register so run history can
+// say "from Telegram". Set by the server, never by the caller: Dashboard for the
+// same-origin web UI, Telegram for an inbox /goal, Api for any other HTTP client.
+// Rows created before the column existed read back as null (unknown).
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<RunSource>))]
+public enum RunSource
+{
+    Dashboard,
+    Telegram,
+    Api,
 }
 
 // AB#812: the pipeline stage a run is in, recorded to runs/<runId>/progress.json as

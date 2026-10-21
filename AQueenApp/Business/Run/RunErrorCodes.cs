@@ -20,6 +20,10 @@ namespace AQueen.App.Business.Run
         // AB#821: GET /api/runs?status= names a filter other than "active".
         public const string UnknownStatusFilter = "ERRRUN006";
 
+        // ADR-0021 D2: the inbound /goal already started a run (a replay or a concurrent
+        // duplicate delivery); no second run was created.
+        public const string DuplicateInboundMessage = "ERRRUN007";
+
         // AB#813: the run exists but the requested artifact is not written yet
         // (or never is for its mode) — surfaces as 204 No Content.
         public const string NotAvailable = "ERRRUN204";

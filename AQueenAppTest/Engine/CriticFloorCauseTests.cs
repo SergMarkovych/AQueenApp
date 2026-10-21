@@ -89,6 +89,25 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        [DataRow(nameof(System.Text.Json.JsonException))]
+        [DataRow(nameof(InvalidDataException))]
+        public void ApplyMemoryFloor_CorruptMemoryStore_IsGovernanceCause(string reason)
+        {
+            // Arrange
+            var mechanical = Critic.ComputeTypedFloor(OutcomeResult.Success, CriticTestBuilders.AllPassCriteria());
+
+            // Act
+            var floor = Critic.ApplyMemoryFloor(mechanical, null, reason);
+
+            // Assert
+            var cause = floor.Causes.Single();
+            Assert.AreEqual(Critic.FloorCauseKind.MemoryStoreCorrupt, cause.Kind);
+            Assert.AreEqual(Critic.FloorCauseClass.Governance, cause.Class);
+            Assert.AreEqual(reason, cause.Detail);
+            Assert.AreEqual(CriticVerdict.Concerns, floor.Verdict);
+        }
+
+        [TestMethod]
         public void ApplyMemoryFloor_SourceMissingClaim_IsGovernanceCause()
             => AssertProvenanceCause(
                 ProvenanceStatus.SourceMissing, Critic.FloorCauseKind.ProvenanceSourceMissing, Critic.FloorCauseClass.Governance);

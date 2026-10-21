@@ -33,6 +33,10 @@ namespace AQueen.App.Migrations
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("DefaultRiskHint")
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("DefaultRunMode")
                         .IsRequired()
                         .HasMaxLength(20)
@@ -56,6 +60,30 @@ namespace AQueen.App.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("Project", (string)null);
+                });
+
+            modelBuilder.Entity("AQueen.App.Data.Runs.InboxReceiptEntity", b =>
+                {
+                    b.Property<Guid>("MessageId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("ProcessedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RunId")
+                        .HasMaxLength(26)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("MessageId");
+
+                    b.HasIndex("ProcessedAtUtc");
+
+                    b.ToTable("InboxReceipt", (string)null);
                 });
 
             modelBuilder.Entity("AQueen.App.Data.Runs.RunBindingEntity", b =>
@@ -123,6 +151,10 @@ namespace AQueen.App.Migrations
 
                     b.Property<string>("ProjectId")
                         .HasMaxLength(26)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Source")
+                        .HasMaxLength(20)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Status")

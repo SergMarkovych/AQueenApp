@@ -28,11 +28,18 @@ namespace AQueen.App.BackgroundTasks
     // else Failed / "Interrupted (not resumable)" (or "Ledger failed verification" when
     // the ledger is why): nothing will ever drive it again, so it must not read as
     // Running. Resume is decided first, so the two never disagree.
-    // Pending rows are left alone: this pass neither re-enqueues nor closes them.
     //
-    // ADR-0021 D1: a resumed run gets its channel / topic / owner-bound caches back
-    // from its binding before it is re-enqueued. No other run is restored: a Pending
-    // row is never re-driven, so restoring it would leave it "active" forever. After
+    // AB#838: a row still Pending (queued, never claimed) is re-enqueued after the
+    // resumed runs, oldest first, when it was created within
+    // RunResumption:PendingRequeueWindow; an older one is Failed with
+    // "stale_pending_on_restart" (conditioned on Pending), never both. Re-enqueueing
+    // writes nothing to the row, so a boot that dies before the executor claims it
+    // enqueues it once more on the next start (the queue starts empty); a row already
+    // failed here is no longer Pending and is only owed its notice.
+    //
+    // ADR-0021 D1: a resumed or re-enqueued run gets its channel / topic / owner-bound
+    // caches back from its binding before it is enqueued. No other run is restored: it
+    // is never re-driven, so restoring it would leave it "active" forever. After
     // the close pass, a background drain sends the notice a bound run is still owed
     // when it ended within MissedNoticeLookback (the host died first) or was
     // interrupted and not resumed here. StartAsync does not wait for it.
@@ -46,12 +53,14 @@ namespace AQueen.App.BackgroundTasks
         IRunCompletionNotifier completionNotifier,
         IServiceScopeFactory scopeFactory,
         IOptions<InboxConsumerOptions> inboxOptions,
+        IOptions<RunResumptionOptions> resumptionOptions,
         TimeProvider clock,
         ILogger<RunResumptionService> logger) : IHostedService, IDisposable
     {
         internal static readonly TimeSpan MissedNoticeLookback = TimeSpan.FromHours(24);
 
         private readonly InboxConsumerOptions _inboxOptions = inboxOptions.Value;
+        private readonly TimeSpan _pendingRequeueWindow = resumptionOptions.Value.PendingRequeueWindow;
         private readonly CancellationTokenSource _stopping = new();
 
         internal TimeSpan NoticeTimeout { get; set; } = RunChannelBinder.CommsCallTimeout;
@@ -130,6 +139,7 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogInformation("Startup resumption re-enqueued {Count} interrupted run(s).", resumed.Count);
             }
 
+            await RequeuePendingRunsAsync(records, awaitingNotice, resumed, ct).ConfigureAwait(false);
             await CloseNotResumedRunsAsync(notResumed, ct).ConfigureAwait(false);
             return (awaitingNotice.Values, resumed);
         }
@@ -142,6 +152,75 @@ namespace AQueen.App.BackgroundTasks
             return bindingStore.GetAwaitingCompletionNotice()
                 .Where(b => runIds.Contains(b.RunId))
                 .ToDictionary(b => b.RunId, StringComparer.Ordinal);
+        }
+
+        // AB#838: Pending rows in creation order (the run id, a ULID, breaks a tie). Each
+        // is either enqueued (and added to `resumed`, so the drain leaves it alone) or
+        // failed, by its age alone. A row whose step throws stays Pending for the next start.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "One bad Pending row must not cost the rest of the pass or host startup.")]
+        private async Task RequeuePendingRunsAsync(
+            IReadOnlyList<RunRecord> records, Dictionary<string, RunBinding> awaitingNotice, HashSet<string> resumed, CancellationToken ct)
+        {
+            var now = clock.GetUtcNow();
+            var pending = records
+                .Where(r => r.Status == RunStatus.Pending)
+                .OrderBy(r => r.CreatedAt)
+                .ThenBy(r => r.RunId, StringComparer.Ordinal);
+            var requeued = 0;
+            foreach (var record in pending)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    if (now - record.CreatedAt <= _pendingRequeueWindow)
+                    {
+                        await RequeuePendingRunAsync(record, awaitingNotice.GetValueOrDefault(record.RunId), ct).ConfigureAwait(false);
+                        resumed.Add(record.RunId);
+                        requeued++;
+                    }
+                    else if (runIndex.Fail(record.RunId, RunInterruption.StalePendingReason, RunStatus.Pending))
+                    {
+                        logger.LogWarning(
+                            "Run {RunId} was still Pending from {CreatedAt}, older than the {Window} re-enqueue window; marked Failed ({Reason}).",
+                            record.RunId, record.CreatedAt, _pendingRequeueWindow, RunInterruption.StalePendingReason);
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Startup pass failed for Pending run {RunId}; it stays Pending.", record.RunId);
+                }
+            }
+
+            if (requeued > 0)
+            {
+                logger.LogInformation("Startup resumption re-enqueued {Count} Pending run(s).", requeued);
+            }
+        }
+
+        private async Task RequeuePendingRunAsync(RunRecord record, RunBinding binding, CancellationToken ct)
+        {
+            RestoreOrRebind(record, binding);
+            if (await queue.TryRequeueAsync(record.RunId, ct).ConfigureAwait(false))
+            {
+                logger.LogInformation("Re-enqueued run {RunId}, still Pending from {CreatedAt}.", record.RunId, record.CreatedAt);
+            }
+        }
+
+        private void RestoreOrRebind(RunRecord record, RunBinding binding)
+        {
+            if (binding is null)
+            {
+                RebindChannel(record);
+            }
+            else
+            {
+                Restore(binding, record.Goal);
+            }
         }
 
         private void Restore(RunBinding binding, string goal)
@@ -250,15 +329,7 @@ namespace AQueen.App.BackgroundTasks
             // WorkingDir (the inverse of ResolveWorkingDir). No/ambiguous match =>
             // skip (Set ignores null), keeping the current single-channel fallback.
             // ADR-0021: a bound run gets its full binding back instead.
-            if (binding is null)
-            {
-                RebindChannel(record);
-            }
-            else
-            {
-                Restore(binding, record.Goal);
-            }
-
+            RestoreOrRebind(record, binding);
             await queue.EnqueueAsync(record.RunId, ct).ConfigureAwait(false);
             logger.LogInformation(
                 "Resuming interrupted run {RunId} (status {Status}); re-enqueued for journal replay.",

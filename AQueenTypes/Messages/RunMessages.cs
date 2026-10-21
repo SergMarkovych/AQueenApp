@@ -70,5 +70,16 @@ namespace AQueen.Messages
         // AB#821: the pipeline stage a Pending / Running run is in (from its
         // progress.json). Null for terminal runs and before the first stage.
         public RunPhase? CurrentPhase { get; set; }
+
+        // AB#836: where the run was started from (dashboard | telegram | api). Null, and
+        // omitted from the wire, for runs recorded before the source was stored.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public RunSource? Source { get; set; }
+
+        // AB#836: the Telegram chat the run reports to. A run started for a project takes
+        // the project's chat, so this alone does not mean "started from Telegram".
+        // Null (omitted) when the run reports nowhere.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string ChannelId { get; set; }
     }
 }

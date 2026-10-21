@@ -529,6 +529,7 @@ namespace AQueen.Tests.Engine
                 AQueen.Tests.TestBase.CompletionNotifiers.None,
                 AQueen.Tests.TestBase.PhaseRecorders.ScopesFor(runStore),
                 Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.InboxConsumerOptions()),
+                Microsoft.Extensions.Options.Options.Create(new AQueen.Types.Configurations.RunResumptionOptions()),
                 TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
@@ -575,7 +576,7 @@ namespace AQueen.Tests.Engine
 
             public RunRecord Get(string runId) => _records.Find(r => r.RunId == runId);
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null)
                 => throw new NotSupportedException();
 
             public bool MarkRunning(string runId) => throw new NotSupportedException();

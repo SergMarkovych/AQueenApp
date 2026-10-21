@@ -239,7 +239,7 @@ public sealed class Critic
         var rationale = judgeResults[matchIndex >= 0 ? matchIndex : 0].Rationale;
 
         var threshold = _policy.L2Threshold;
-        var verdict = CombineScoreOnFloor(floor, score, threshold);
+        var verdict = ApplyEscalationCeiling(CombineScoreOnFloor(floor, score, threshold), effective, mechanicalFloor);
         var notes = ComposeNotes(verdict, score, threshold, rationale, effective, runResult);
 
         // Mechanical floor, deliberately not the lifted one: GateL1 reports the Layer-1
@@ -292,7 +292,8 @@ public sealed class Critic
 
         var mechanical = ComputeTypedFloor(runResult, successCriteria);
         var mechanicalFloor = mechanical.Verdict;
-        var floor = ApplyMemoryFloor(mechanical, provenance, memoryUnavailableReason).Verdict;
+        var effective = ApplyMemoryFloor(mechanical, provenance, memoryUnavailableReason);
+        var floor = effective.Verdict;
 
         var tools = new[]
         {
@@ -328,7 +329,7 @@ public sealed class Critic
             ? ParseToolInput(toolUse.Input)
             : ParseTextFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
 
-        return (ClampToFloor(rawVerdict, floor, mechanicalFloor), rawNotes);
+        return (ApplyEscalationCeiling(ClampToFloor(rawVerdict, floor, mechanicalFloor), effective, mechanicalFloor), rawNotes);
     }
 
     // Layer 1 (deterministic oracle, spec §9 / ADR-003): the mechanical floor.
@@ -378,6 +379,7 @@ public sealed class Critic
         ProvenanceSourceMissing,
         ProvenanceContentMismatch,
         DiskContentMismatch,
+        MemoryStoreCorrupt,
         MemoryUnavailable,
         ProvenanceSourceUnreadable,
         EditUnseen,
@@ -409,7 +411,8 @@ public sealed class Critic
     private static FloorCauseClass ClassOf(FloorCauseKind kind) => kind switch
     {
         FloorCauseKind.CriterionFailed or FloorCauseKind.RunFailure or FloorCauseKind.RunStopped => FloorCauseClass.Mechanical,
-        FloorCauseKind.ProvenanceSourceMissing or FloorCauseKind.ProvenanceContentMismatch or FloorCauseKind.DiskContentMismatch => FloorCauseClass.Governance,
+        FloorCauseKind.ProvenanceSourceMissing or FloorCauseKind.ProvenanceContentMismatch or FloorCauseKind.DiskContentMismatch
+            or FloorCauseKind.MemoryStoreCorrupt => FloorCauseClass.Governance,
         FloorCauseKind.MemoryUnavailable or FloorCauseKind.ProvenanceSourceUnreadable => FloorCauseClass.Infrastructure,
         FloorCauseKind.EditUnseen or FloorCauseKind.TestsIncomplete => FloorCauseClass.Visibility,
     };
@@ -419,6 +422,12 @@ public sealed class Critic
         FloorCauseClass.Infrastructure => true,
         FloorCauseClass.Mechanical or FloorCauseClass.Governance or FloorCauseClass.Visibility => false,
     };
+
+    // AB#776: an unparseable store record is corruption or a planted line, not an outage.
+    private static FloorCauseKind MemoryFailureCause(string reason)
+        => reason is nameof(JsonException) or nameof(InvalidDataException)
+            ? FloorCauseKind.MemoryStoreCorrupt
+            : FloorCauseKind.MemoryUnavailable;
 
     private static FloorCauseKind? ProvenanceCause(ProvenanceStatus status) => status switch
     {
@@ -462,7 +471,7 @@ public sealed class Critic
         var causes = new List<FloorCause>();
         if (memoryUnavailableReason is not null)
         {
-            causes.Add(new FloorCause(FloorCauseKind.MemoryUnavailable, Detail: memoryUnavailableReason));
+            causes.Add(new FloorCause(MemoryFailureCause(memoryUnavailableReason), Detail: memoryUnavailableReason));
         }
         foreach (var group in (provenance ?? []).Select(p => ProvenanceCause(p.Status)).OfType<FloorCauseKind>().GroupBy(k => k).OrderBy(g => g.Key))
         {
@@ -630,6 +639,10 @@ public sealed class Critic
             {
                 reasons.Add($"memory recall armed but unavailable ({c.Detail})");
             }
+            else if (c.Kind == FloorCauseKind.MemoryStoreCorrupt)
+            {
+                reasons.Add($"memory store corrupt ({c.Detail})");
+            }
         }
         var unresolved = floor.CountOf(FloorCauseKind.ProvenanceSourceMissing)
             + floor.CountOf(FloorCauseKind.ProvenanceContentMismatch)
@@ -768,6 +781,18 @@ public sealed class Critic
             return CriticVerdict.Concerns;
         }
         return raised;
+    }
+
+    // AB#776 / ADR-0020 ceiling rule, after the clamp on every path: a cause whose class
+    // CapsEscalation removes the L2 escalation, never the floor.
+    internal static CriticVerdict ApplyEscalationCeiling(CriticVerdict verdict, TypedFloor floor, CriticVerdict mechanicalFloor)
+    {
+        if (!floor.Causes.Any(c => CapsEscalation(c.Class)))
+        {
+            return verdict;
+        }
+        var ceiling = (CriticVerdict)Math.Max((int)mechanicalFloor, (int)CriticVerdict.Concerns);
+        return (CriticVerdict)Math.Min((int)verdict, (int)ceiling);
     }
 
     internal static (double Score, string Rationale) ParseAssessmentInput(JsonElement input)
@@ -951,7 +976,16 @@ public sealed class Critic
         // exception TYPE name, never a message: this text goes to the model and store
         // content is attacker-influenceable. Renders independently of the provenance
         // section below, which is empty by construction on this path.
-        if (memoryUnavailableReason is not null)
+        if (memoryUnavailableReason is not null && MemoryFailureCause(memoryUnavailableReason) == FloorCauseKind.MemoryStoreCorrupt)
+        {
+            sb.Append("\nMemory recall: ARMED but the memory store is CORRUPT (").Append(memoryUnavailableReason).Append(").\n");
+            sb.Append("Memory-rule: the memory store holds a record that cannot be parsed, so NO prior-run ");
+            sb.Append("claims were recalled and none were provenance-checked. Do NOT assume prior-run context ");
+            sb.Append("was consulted, and treat any continuity with earlier runs as unsupported. A corrupt ");
+            sb.Append("store is a governance signal (the store may have been tampered with), not an ");
+            sb.Append("infrastructure outage.\n");
+        }
+        else if (memoryUnavailableReason is not null)
         {
             sb.Append("\nMemory recall: ARMED but UNAVAILABLE (").Append(memoryUnavailableReason).Append(").\n");
             sb.Append("Memory-rule: the memory layer was unavailable for this run, so ");

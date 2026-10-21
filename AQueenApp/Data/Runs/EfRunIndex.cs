@@ -26,7 +26,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null)
         {
             var entity = new RunEntity
             {
@@ -39,11 +39,26 @@ namespace AQueen.App.Data.Runs
                 DomainJson = domain is null ? null : JsonSerializer.Serialize(domain, AQueenJson.Options),
                 Mode = mode,
                 ProjectId = projectId,
+                Source = source,
             };
 
+            // ADR-0021 D2: one SaveChanges is one transaction, so the run and its Goal
+            // receipt commit together or not at all.
             using var context = _contextFactory.CreateDbContext();
             context.Runs.Add(entity);
-            context.SaveChanges();
+            if (inboxMessageId is { } messageId)
+            {
+                context.InboxReceipts.Add(EfInboxReceiptStore.NewEntity(messageId, InboxReceiptKind.Goal, entity.RunId, _clock));
+            }
+
+            try
+            {
+                context.SaveChanges();
+            }
+            catch (DbUpdateException ex) when (inboxMessageId is { } duplicateId && EfInboxReceiptStore.IsDuplicate(ex, _contextFactory, duplicateId))
+            {
+                throw new DuplicateInboundMessageException(inboxMessageId.Value, ex);
+            }
 
             return ToRecord(entity);
         }
@@ -161,6 +176,7 @@ namespace AQueen.App.Data.Runs
                 Domain = domain,
                 Mode = entity.Mode ?? RunMode.Governed,
                 ProjectId = entity.ProjectId,
+                Source = entity.Source,
             };
         }
     }

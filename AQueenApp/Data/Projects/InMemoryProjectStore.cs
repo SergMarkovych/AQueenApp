@@ -1,4 +1,5 @@
 using AQueen.App.Data.Runs;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 
 namespace AQueen.App.Data.Projects
@@ -92,17 +93,7 @@ namespace AQueen.App.Data.Projects
 
                 PinRuns(pinRunIds, projectId);
 
-                _projects[projectId] = new ProjectRecord
-                {
-                    ProjectId = existing.ProjectId,
-                    Name = existing.Name,
-                    WorkingDir = existing.WorkingDir,
-                    NormalizedWorkingDir = existing.NormalizedWorkingDir,
-                    ChannelId = existing.ChannelId,
-                    DefaultRunMode = existing.DefaultRunMode,
-                    CreatedAt = existing.CreatedAt,
-                    Archived = true,
-                };
+                _projects[projectId] = Copy(existing, archived: true, existing.DefaultRiskHint);
                 return true;
             }
         }
@@ -115,6 +106,19 @@ namespace AQueen.App.Data.Projects
             }
         }
 
+        private static ProjectRecord Copy(ProjectRecord existing, bool archived, RiskClass? defaultRiskHint) => new()
+        {
+            ProjectId = existing.ProjectId,
+            Name = existing.Name,
+            WorkingDir = existing.WorkingDir,
+            NormalizedWorkingDir = existing.NormalizedWorkingDir,
+            ChannelId = existing.ChannelId,
+            DefaultRunMode = existing.DefaultRunMode,
+            DefaultRiskHint = defaultRiskHint,
+            CreatedAt = existing.CreatedAt,
+            Archived = archived,
+        };
+
         private static ProjectRecord ToRecord(string projectId, ProjectDraft draft, DateTimeOffset createdAt, bool archived) => new()
         {
             ProjectId = projectId,
@@ -123,6 +127,7 @@ namespace AQueen.App.Data.Projects
             NormalizedWorkingDir = draft.NormalizedWorkingDir,
             ChannelId = draft.ChannelId,
             DefaultRunMode = draft.DefaultRunMode,
+            DefaultRiskHint = draft.DefaultRiskHint,
             CreatedAt = createdAt,
             Archived = archived,
         };

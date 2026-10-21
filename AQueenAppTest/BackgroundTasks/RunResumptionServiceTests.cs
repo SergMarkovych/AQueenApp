@@ -91,8 +91,8 @@ namespace AQueen.Tests.BackgroundTasks
             await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
             var enqueued = await DrainAsync(queue).ConfigureAwait(false);
 
-            // Assert
-            CollectionAssert.AreEquivalent(new[] { resumable, interrupted }, enqueued, "resume is unchanged");
+            // Assert — AB#838: the recent Pending row is re-enqueued too.
+            CollectionAssert.AreEquivalent(new[] { resumable, interrupted, pending }, enqueued, "resume is unchanged");
             Assert.AreEqual(RunStatus.Running, _index.Get(resumable).Status, "a resumed run stays Running for its executor");
             Assert.AreEqual(RunStatus.Stopped, _index.Get(interrupted).Status);
             Assert.AreEqual(RunInterruption.InterruptedReason, _index.Get(interrupted).Error);
@@ -101,7 +101,7 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(RunStatus.Succeeded, _index.Get(finishedOnDisk).Status, "it had recorded its (successful) outcome");
             Assert.IsNotNull(_index.Get(finishedOnDisk).Outcome);
 
-            Assert.AreEqual(RunStatus.Pending, _index.Get(pending).Status, "Pending rows are not this scan's to close");
+            Assert.AreEqual(RunStatus.Pending, _index.Get(pending).Status, "a re-enqueued Pending row is left for its executor to claim");
             Assert.AreEqual(RunStatus.Stopped, _index.Get(ownerStopped).Status);
             Assert.AreEqual(RunInterruption.StoppedReason, _index.Get(ownerStopped).Error);
         }
@@ -435,7 +435,109 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsNull(channelMap.Get(runId), "An unmapped working dir must leave the run unbound.");
         }
 
-        private RunResumptionService Build(RunQueue queue, IRunChannelMap channelMap = null, InboxConsumerOptions options = null)
+        // AB#838: a run still Pending at boot is re-enqueued when it is recent (after the
+        // resumed runs, oldest first) and Failed when it is older than the window. The
+        // window applies to Pending rows only.
+        [TestMethod]
+        public async Task Scan_MixedRunningAndPendingRuns_ResumesThenRequeuesRecentPendingOldestFirst_AndFailsStalePending()
+        {
+            // Arrange — seeded out of creation order; the resumable Running run is old.
+            var now = DateTimeOffset.UtcNow;
+            var resumable = await Seed(RunStatus.Running, error: null, journal: true, outcome: false, createdAt: now.AddDays(-3)).ConfigureAwait(false);
+            var newerPending = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddHours(-1)).ConfigureAwait(false);
+            var stalePending = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddDays(-3)).ConfigureAwait(false);
+            var olderPending = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddHours(-5)).ConfigureAwait(false);
+            var neverStarted = await Seed(RunStatus.Running, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var queue = new RunQueue();
+
+            // Act
+            await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { resumable, olderPending, newerPending }, enqueued);
+            Assert.AreEqual(RunStatus.Pending, _index.Get(olderPending).Status);
+            Assert.AreEqual(RunStatus.Pending, _index.Get(newerPending).Status);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(stalePending).Status);
+            Assert.AreEqual(RunInterruption.StalePendingReason, _index.Get(stalePending).Error);
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(neverStarted).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_PendingRequeueWindow_IsTakenFromOptions()
+        {
+            // Arrange
+            var now = DateTimeOffset.UtcNow;
+            var inside = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddMinutes(-10)).ConfigureAwait(false);
+            var outside = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddHours(-1)).ConfigureAwait(false);
+            var queue = new RunQueue();
+            var options = new RunResumptionOptions { PendingRequeueWindow = TimeSpan.FromMinutes(30) };
+
+            // Act
+            await Build(queue, resumptionOptions: options).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { inside }, enqueued);
+            Assert.AreEqual(RunInterruption.StalePendingReason, _index.Get(outside).Error);
+        }
+
+        // The age compare cannot underflow: the largest window validation allows, and one
+        // that bypasses validation altogether, re-enqueue every Pending run and leave the
+        // AB#828 close pass running.
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task Scan_VeryLargeWindow_RequeuesEveryPendingRun_AndStillClosesNotResumedRuns(bool unvalidatedMaxValue)
+        {
+            // Arrange
+            var now = DateTimeOffset.UtcNow;
+            var old = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddDays(-300)).ConfigureAwait(false);
+            var recent = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddHours(-1)).ConfigureAwait(false);
+            var neverStarted = await Seed(RunStatus.Running, error: null, journal: false, outcome: false).ConfigureAwait(false);
+            var queue = new RunQueue();
+            var window = unvalidatedMaxValue ? TimeSpan.MaxValue : RunResumptionOptions.MaxPendingRequeueWindow;
+            var options = new RunResumptionOptions { PendingRequeueWindow = window };
+
+            // Act
+            await Build(queue, resumptionOptions: options).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { old, recent }, enqueued);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(neverStarted).Status, "the close pass still ran");
+            Assert.AreEqual(RunInterruption.NotResumableReason, _index.Get(neverStarted).Error);
+        }
+
+        // A boot that dies before the executor claims anything leaves a recent Pending row
+        // Pending: the next boot enqueues it exactly once more, and a row already failed as
+        // stale is neither failed again nor enqueued.
+        [TestMethod]
+        public async Task Scan_DoubleBoot_RequeuesARecentPendingRunOncePerBoot_AndNeverRequeuesAStaleOne()
+        {
+            // Arrange
+            var now = DateTimeOffset.UtcNow;
+            var recent = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddHours(-1)).ConfigureAwait(false);
+            var stale = await Seed(RunStatus.Pending, error: null, journal: false, outcome: false, createdAt: now.AddDays(-3)).ConfigureAwait(false);
+            var firstQueue = new RunQueue();
+            var secondQueue = new RunQueue();
+
+            // Act
+            await Build(firstQueue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var first = await DrainAsync(firstQueue).ConfigureAwait(false);
+            await Build(secondQueue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var second = await DrainAsync(secondQueue).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { recent }, first);
+            CollectionAssert.AreEqual(new[] { recent }, second);
+            Assert.AreEqual(RunStatus.Pending, _index.Get(recent).Status);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(stale).Status);
+            Assert.AreEqual(1, _index.FailCalls(stale), "the second boot does not touch the stale run again");
+        }
+
+        private RunResumptionService Build(
+            RunQueue queue, IRunChannelMap channelMap = null, InboxConsumerOptions options = null, RunResumptionOptions resumptionOptions = null)
             => new(
                 _index,
                 _store,
@@ -446,6 +548,7 @@ namespace AQueen.Tests.BackgroundTasks
                 CompletionNotifiers.None,
                 PhaseRecorders.ScopesFor(_store),
                 Options.Create(options ?? new InboxConsumerOptions()),
+                Options.Create(resumptionOptions ?? new RunResumptionOptions()),
                 TimeProvider.System,
                 NullLogger<RunResumptionService>.Instance);
 
@@ -462,10 +565,12 @@ namespace AQueen.Tests.BackgroundTasks
             CriticNotes: "ok",
             FailureHandling: null);
 
-        private async Task<string> Seed(RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd", string channelId = null, RunMode mode = RunMode.Governed)
+        private async Task<string> Seed(
+            RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd", string channelId = null,
+            RunMode mode = RunMode.Governed, DateTimeOffset? createdAt = null)
         {
             var runId = Ulid.New();
-            _index.Add(runId.Value, status, error, workingDir, channelId, mode);
+            _index.Add(runId.Value, status, error, workingDir, channelId, mode, createdAt);
             var dir = _store.RunDirectory(runId);
             Directory.CreateDirectory(dir);
             if (journal)
@@ -508,8 +613,11 @@ namespace AQueen.Tests.BackgroundTasks
         private sealed class SeedableIndex : IRunIndex
         {
             private readonly List<RunRecord> _records = [];
+            private readonly Dictionary<string, int> _failCalls = new(StringComparer.Ordinal);
 
-            public void Add(string runId, RunStatus status, string error, string workingDir = "wd", string channelId = null, RunMode mode = RunMode.Governed)
+            public void Add(
+                string runId, RunStatus status, string error, string workingDir = "wd", string channelId = null,
+                RunMode mode = RunMode.Governed, DateTimeOffset? createdAt = null)
                 => _records.Add(new RunRecord
                 {
                     Mode = mode,
@@ -517,7 +625,7 @@ namespace AQueen.Tests.BackgroundTasks
                     Goal = "goal",
                     WorkingDir = workingDir,
                     ChannelId = channelId,
-                    CreatedAt = DateTimeOffset.UtcNow,
+                    CreatedAt = createdAt ?? DateTimeOffset.UtcNow,
                     Status = status,
                     Error = error,
                 });
@@ -526,7 +634,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             public RunRecord Get(string runId) => _records.Find(r => r.RunId == runId);
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null)
                 => throw new NotSupportedException();
 
             public bool MarkRunning(string runId) => throw new NotSupportedException();
@@ -559,10 +667,14 @@ namespace AQueen.Tests.BackgroundTasks
 
                 record.Status = RunStatus.Failed;
                 record.Error = error;
+                _failCalls[runId] = FailCalls(runId) + 1;
                 return true;
             }
 
             public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
+
+            // Successful Fail transitions recorded against the run.
+            public int FailCalls(string runId) => _failCalls.GetValueOrDefault(runId);
         }
     }
 }

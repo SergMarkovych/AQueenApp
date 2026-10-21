@@ -405,16 +405,39 @@ public class MemoryProvenanceResolverTests
         => Critic.ApplyMemoryFloor(Critic.ComputeTypedFloor(OutcomeResult.Success, []), results, null).Causes.Single().Class;
 
     [TestMethod]
-    public async Task ResolveAsync_OutcomeWithoutContract_SourceUnreadable()
+    public async Task ResolveAsync_OutcomeWithoutContract_ContentMismatch()
     {
+        // AB#776: a real run writes contract.json at start, so a missing one was deleted.
         var store = Store();
         var sourceRunId = Ulid.New();
         await store.WriteOutcomeAsync(MinimalOutcome(sourceRunId), CancellationToken.None);
 
         var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
 
-        Assert.AreEqual(ProvenanceStatus.SourceUnreadable, results[0].Status);
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
         Assert.AreEqual(nameof(FileNotFoundException), results[0].Reason);
+        Assert.AreEqual(Critic.FloorCauseClass.Governance, FloorClassOf(results));
+    }
+
+    [TestMethod]
+    [DataRow(typeof(FileNotFoundException), ProvenanceStatus.ContentMismatch, nameof(Critic.FloorCauseClass.Governance))]
+    [DataRow(typeof(DirectoryNotFoundException), ProvenanceStatus.ContentMismatch, nameof(Critic.FloorCauseClass.Governance))]
+    [DataRow(typeof(IOException), ProvenanceStatus.SourceUnreadable, nameof(Critic.FloorCauseClass.Infrastructure))]
+    [DataRow(typeof(UnauthorizedAccessException), ProvenanceStatus.SourceUnreadable, nameof(Critic.FloorCauseClass.Infrastructure))]
+    public async Task ResolveAsync_ProbeThrows_MissingSourceFileIsGovernance_UnreadableIsInfrastructure(
+        Type exceptionType, ProvenanceStatus expectedStatus, string expectedClass)
+    {
+        // Arrange
+        var sourceRunId = Ulid.New();
+        var resolver = new MemoryProvenanceResolver(new ThrowingProbe(sourceRunId, (Exception)Activator.CreateInstance(exceptionType)));
+
+        // Act
+        var results = await resolver.ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(expectedStatus, results[0].Status);
+        Assert.AreEqual(exceptionType.Name, results[0].Reason);
+        Assert.AreEqual(Enum.Parse<Critic.FloorCauseClass>(expectedClass), FloorClassOf(results));
     }
 
     [TestMethod]

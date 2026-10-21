@@ -2,6 +2,7 @@ using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Deliberation;
 
 namespace AQueen.App.DependencyInjection;
 
@@ -20,9 +21,16 @@ public static partial class ServicesExtensions
         // context per operation via IDbContextFactory). InMemoryProjectStore for tests.
         services.AddSingleton<IProjectStore, EfProjectStore>();
 
+        // ADR-0023: the Queen's project-default risk hint. Stateless over the two singletons above.
+        services.AddSingleton<IRunRiskHintSource, ProjectRiskHintSource>();
+
         // ADR-0021: the durable run -> (channel, topic) binding behind the channel map,
         // topic map and owner-bound set below. Same shape and lifetime as the run index.
         services.AddSingleton<IRunBindingStore, EfRunBindingStore>();
+
+        // ADR-0021 D2: receipts for processed inbound Comms messages, so a replay after a
+        // restart is skipped. Same shape and lifetime as the run index.
+        services.AddSingleton<IInboxReceiptStore, EfInboxReceiptStore>();
         services.AddSingleton<RunQueue>();
 
         // AB#555: the run-mode execution seam. Singleton — it is stateless and

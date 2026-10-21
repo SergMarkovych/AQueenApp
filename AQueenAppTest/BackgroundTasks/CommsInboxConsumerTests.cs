@@ -564,6 +564,63 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("comms", channelMap.Get(starter.LastReturnedRunId));
         }
 
+        // ADR-0021 D2: the goal's Comms message id reaches the run start, which records it
+        // with the run.
+        [TestMethod]
+        public async Task GoalMessage_HandsItsMessageIdToTheStarter()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var goal = Goal("run-1", "make the tests pass");
+            var comms = new FakeCommsClient(Poll("c1", goal), Poll("c1"));
+            var consumer = Build(comms, starter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new Guid?[] { goal.Id }, starter.StartedMessageIds);
+        }
+
+        // ADR-0021 D2: an empty id cannot key a receipt (every such message would look like
+        // a replay of the first), so it is processed every time, undeduplicated.
+        [TestMethod]
+        public async Task GoalsWithoutAMessageId_AreEachStarted()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var comms = new FakeCommsClient(
+                Poll("c1", Goal("run-1", "first") with { Id = Guid.Empty }, Goal("run-2", "second") with { Id = Guid.Empty }),
+                Poll("c1"));
+            var consumer = Build(comms, starter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { "first", "second" }, starter.StartedGoals);
+            CollectionAssert.AreEqual(new Guid?[] { null, null }, starter.StartedMessageIds);
+        }
+
+        // ADR-0021 D2: an answer's receipt is written before it is applied, so the same
+        // message delivered twice resolves the run once.
+        [TestMethod]
+        public async Task AnswerDeliveredTwice_IsAppliedOnce()
+        {
+            // Retrieve
+            var starter = new RecordingRunStarter();
+            var awaiter = new RecordingInputAwaiter();
+            var answer = Answer("run-1", "use the staging env");
+            var comms = new FakeCommsClient(Poll("c1", answer), Poll("c2", answer), Poll("c2"));
+            var consumer = Build(comms, starter, awaiter);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, awaiter.Resolved.Count);
+        }
+
         // The owner-defined v1 project map: channel "comms" -> D:\Git\Comms, channel
         // "aqueen" -> D:\Git\AQueenApp; everything else -> DefaultWorkingDir.
         private static InboxConsumerOptions RoutingOptions()
@@ -609,6 +666,7 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddLogging();
             services.AddSingleton<AQueen.App.Data.Runs.IRunIndex>(runIndex);
             services.AddSingleton<AQueen.App.Data.Runs.IRunBindingStore>(new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System));
+            services.AddSingleton<AQueen.App.Data.Runs.IInboxReceiptStore>(new AQueen.App.Data.Runs.InMemoryInboxReceiptStore(TimeProvider.System));
             services.AddScoped<IRunChannelBinder, RunChannelBinder>();
             var provider = services.BuildServiceProvider();
 
@@ -755,15 +813,18 @@ namespace AQueen.Tests.BackgroundTasks
 
             public List<string> StartedChannelIds { get; } = [];
 
+            public List<Guid?> StartedMessageIds { get; } = [];
+
             public List<CancellationToken> IssuedTokens { get; } = [];
 
             public string LastReturnedRunId { get; private set; }
 
-            public Task<Result<string>> StartAsync(string goal, string workingDir, string channelId, CancellationToken ct)
+            public Task<Result<string>> StartAsync(string goal, string workingDir, string channelId, Guid? inboxMessageId, CancellationToken ct)
             {
                 StartedGoals.Add(goal);
                 StartedWorkingDirs.Add(workingDir);
                 StartedChannelIds.Add(channelId);
+                StartedMessageIds.Add(inboxMessageId);
                 IssuedTokens.Add(ct);
                 if (Failure is not null)
                 {
@@ -834,7 +895,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly ConcurrentDictionary<string, RunStatus> _statuses = new();
 
-            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request)
+            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null)
                 => Task.FromResult(Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
                 {
                     RunId = Guid.NewGuid().ToString(),
