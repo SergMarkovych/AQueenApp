@@ -32,9 +32,11 @@ internal sealed class CriterionCommands
 {
     private const string TrxNamespace = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
 
-    // Options that would move or replace the host's TRX logger.
+    // Options that would move, replace or feed the host's TRX logger: loggers, results
+    // directory, run settings, test adapters, and any VSTest* MSBuild property.
     private static readonly Regex HostOwnedOption = new(
-        @"(?<![\w-])(?:--logger|-l|--results-directory|--settings|-s)(?![\w-])",
+        @"(?<![\w-])(?:--logger|-l|--results-directory|--settings|-s|--test-adapter-path|-a)(?![\w-])"
+            + @"|(?<![\w-])(?:/|-{1,2})(?:p|property):VSTest\w*\s*=",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     private static readonly XmlReaderSettings TrxReaderSettings = new()
@@ -138,15 +140,17 @@ internal sealed class CriterionCommands
                 return new CriterionRun(-1, false, "the results directory is not outside the working dir");
             }
 
-            var trxName = Guid.NewGuid().ToString("N") + ".trx";
-            var bounded = $"{command.Trim()} --logger \"trx;LogFileName={trxName}\" --results-directory \"{resultsDir}\"";
+            // A prefix, not a file name: each test project writes its own TRX
+            // (<prefix>_<tfm>_<timestamp>.trx) instead of overwriting one shared file.
+            var trxPrefix = Guid.NewGuid().ToString("N");
+            var bounded = $"{command.Trim()} --logger \"trx;LogFilePrefix={trxPrefix}\" --results-directory \"{resultsDir}\"";
             var outcome = await ProcessRunner.RunAsync(bounded, workingDir, timeout, ct).ConfigureAwait(false);
             if (outcome.TimedOut)
             {
                 return new CriterionRun(-1, false, $"timed out after {timeout}");
             }
 
-            var (passed, failure) = GradeTrx(Path.Combine(resultsDir, trxName), command);
+            var (passed, failure) = GradeTrx(Directory.GetFiles(resultsDir, trxPrefix + "*.trx"), command);
             return new CriterionRun(outcome.ExitCode, passed, failure);
         }
         finally
@@ -162,41 +166,39 @@ internal sealed class CriterionCommands
         }
     }
 
-    // Passed: the TRX records a test with outcome Passed, and when command filters on test
-    // names, a passed test the filter matches. A missing or unreadable TRX fails.
-    internal static (bool Passed, string Failure) GradeTrx(string trxPath, string command)
+    // Passed: across the union of the run's TRX files (one per test project), a test has
+    // outcome Passed, and when command filters on test names, a passed test the filter
+    // matches. No TRX, or any missing or unreadable one, fails.
+    internal static (bool Passed, string Failure) GradeTrx(IReadOnlyCollection<string> trxPaths, string command)
     {
-        if (!File.Exists(trxPath))
+        ArgumentNullException.ThrowIfNull(trxPaths);
+        if (trxPaths.Count == 0)
         {
             return (false, "no TRX was written");
         }
 
-        XDocument trx;
-        try
+        var passed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var trxPath in trxPaths)
         {
-            using var reader = XmlReader.Create(trxPath, TrxReaderSettings);
-            trx = XDocument.Load(reader);
-        }
-        catch (Exception ex) when (ex is XmlException or IOException or UnauthorizedAccessException)
-        {
-            return (false, "the TRX is unreadable: " + ex.Message);
+            if (!File.Exists(trxPath))
+            {
+                return (false, "no TRX was written");
+            }
+
+            XDocument trx;
+            try
+            {
+                using var reader = XmlReader.Create(trxPath, TrxReaderSettings);
+                trx = XDocument.Load(reader);
+            }
+            catch (Exception ex) when (ex is XmlException or IOException or UnauthorizedAccessException)
+            {
+                return (false, "a TRX is unreadable: " + ex.Message);
+            }
+
+            passed.UnionWith(PassedTestNames(trx));
         }
 
-        XNamespace ns = TrxNamespace;
-        var methodNames = trx.Descendants(ns + "UnitTest")
-            .Where(t => t.Attribute("id") is not null)
-            .GroupBy(t => (string)t.Attribute("id"), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => QualifiedName(g.First(), ns), StringComparer.OrdinalIgnoreCase);
-        var passed = trx.Descendants(ns + "UnitTestResult")
-            .Where(r => string.Equals((string)r.Attribute("outcome"), "Passed", StringComparison.Ordinal))
-            .SelectMany(r => new[]
-            {
-                (string)r.Attribute("testName"),
-                (string)r.Attribute("testId") is { } id && methodNames.TryGetValue(id, out var name) ? name : null,
-            })
-            .Where(n => !string.IsNullOrWhiteSpace(n))
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
         if (passed.Count == 0)
         {
             return (false, "no test passed");
@@ -205,6 +207,23 @@ internal sealed class CriterionCommands
         return TriviallyTrueCriteria.Filter(new ExitCodeCheck(command, 0), passed).Verdict == FilterVerdict.MatchesNothing
             ? (false, "no passed test matches the filter")
             : (true, null);
+    }
+
+    private static IEnumerable<string> PassedTestNames(XDocument trx)
+    {
+        XNamespace ns = TrxNamespace;
+        var methodNames = trx.Descendants(ns + "UnitTest")
+            .Where(t => t.Attribute("id") is not null)
+            .GroupBy(t => (string)t.Attribute("id"), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => QualifiedName(g.First(), ns), StringComparer.OrdinalIgnoreCase);
+        return trx.Descendants(ns + "UnitTestResult")
+            .Where(r => string.Equals((string)r.Attribute("outcome"), "Passed", StringComparison.Ordinal))
+            .SelectMany(r => new[]
+            {
+                (string)r.Attribute("testName"),
+                (string)r.Attribute("testId") is { } id && methodNames.TryGetValue(id, out var name) ? name : null,
+            })
+            .Where(n => !string.IsNullOrWhiteSpace(n));
     }
 
     private static string QualifiedName(XElement unitTest, XNamespace ns)

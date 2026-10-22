@@ -117,6 +117,12 @@ namespace AQueen.Tests.Engine
         [DataRow("dotnet test --filter NegativeAdd -l console")]
         [DataRow("dotnet test --filter NegativeAdd --results-directory out")]
         [DataRow("dotnet test --filter NegativeAdd --settings my.runsettings")]
+        [DataRow("dotnet test --filter NegativeAdd -a adapters")]
+        [DataRow("dotnet test --filter NegativeAdd --test-adapter-path adapters")]
+        [DataRow("dotnet test --filter NegativeAdd /p:VSTestSetting=my.runsettings")]
+        [DataRow("dotnet test --filter NegativeAdd -p:VSTestSetting=my.runsettings")]
+        [DataRow("dotnet test --filter NegativeAdd --property:VSTestSetting=my.runsettings")]
+        [DataRow("dotnet test --filter NegativeAdd -property:vstestsetting=my.runsettings")]
         public async Task RunAsync_CommandThatMovesTheHostLogger_FailsWithoutRunning(string command)
         {
             var run = await CriterionCommands.RunAsync(command, _workingDir, RunTimeout, CancellationToken.None);
@@ -126,9 +132,41 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void GradeTrx_NoTrxFiles_Fails()
+            => Assert.IsFalse(CriterionCommands.GradeTrx([], NegativeAddFilter).Passed);
+
+        // Each test project writes its own TRX; a filter that matches a test in one project
+        // passes whatever the other projects ran (the union is graded).
+        [TestMethod]
+        public async Task FilteredCriterion_TwoTestProjects_MatchInTheFirst_Passes()
+        {
+            WriteNegativeAddTest();
+            var second = Path.Combine(_root, "Second");
+            foreach (var file in Directory.EnumerateFiles(_workingDir, "*", SearchOption.AllDirectories))
+            {
+                var destination = Path.Combine(second, Path.GetRelativePath(_workingDir, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(file, destination);
+            }
+            File.Delete(Path.Combine(second, "tests", "NegativeAddTests.cs"));
+            File.Move(Path.Combine(second, "SampleProject.csproj"), Path.Combine(second, "Second.csproj"));
+            await File.WriteAllTextAsync(
+                Path.Combine(_root, "Two.slnx"),
+                "<Solution>\n  <Project Path=\"SampleProject/SampleProject.csproj\" />\n  <Project Path=\"Second/Second.csproj\" />\n</Solution>\n");
+            var commands = CriterionCommands.For(ContractFactory.IdeContract(_root), 0, (command, ct) =>
+            {
+                _runs.Add(command);
+                return CriterionCommands.RunAsync(command, _root, RunTimeout, ct);
+            });
+
+            Assert.IsTrue(await commands.PassesAsync(new ExitCodeCheck(NegativeAddFilter, 0), CancellationToken.None));
+            CollectionAssert.AreEqual(new[] { NegativeAddFilter }, _runs);
+        }
+
+        [TestMethod]
         public void GradeTrx_MissingTrx_Fails()
         {
-            var (passed, failure) = CriterionCommands.GradeTrx(Path.Combine(_root, "absent.trx"), NegativeAddFilter);
+            var (passed, failure) = CriterionCommands.GradeTrx([Path.Combine(_root, "absent.trx")], NegativeAddFilter);
 
             Assert.IsFalse(passed);
             Assert.IsNotNull(failure);
@@ -140,7 +178,7 @@ namespace AQueen.Tests.Engine
             var path = Path.Combine(_root, "broken.trx");
             await File.WriteAllTextAsync(path, "<TestRun><Results>");
 
-            Assert.IsFalse(CriterionCommands.GradeTrx(path, NegativeAddFilter).Passed);
+            Assert.IsFalse(CriterionCommands.GradeTrx([path], NegativeAddFilter).Passed);
         }
 
         [DataTestMethod]
@@ -156,7 +194,7 @@ namespace AQueen.Tests.Engine
             var path = Path.Combine(_root, "run.trx");
             await File.WriteAllTextAsync(path, Trx(method, outcome));
 
-            Assert.AreEqual(expected, CriterionCommands.GradeTrx(path, command).Passed);
+            Assert.AreEqual(expected, CriterionCommands.GradeTrx([path], command).Passed);
         }
 
         [TestMethod]
@@ -165,7 +203,7 @@ namespace AQueen.Tests.Engine
             var path = Path.Combine(_root, "empty.trx");
             await File.WriteAllTextAsync(path, "<?xml version=\"1.0\"?><TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results /></TestRun>");
 
-            Assert.IsFalse(CriterionCommands.GradeTrx(path, "dotnet test --filter Category=Unit").Passed);
+            Assert.IsFalse(CriterionCommands.GradeTrx([path], "dotnet test --filter Category=Unit").Passed);
         }
 
         private CriterionCommands Commands(int? loopExitCode)
