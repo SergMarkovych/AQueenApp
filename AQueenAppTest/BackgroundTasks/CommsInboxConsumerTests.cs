@@ -607,6 +607,160 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsTrue(cancelled, "The bound run must end by cancellation, not by an answer.");
         }
 
+        // AB#844: an unbound (HTTP-started) run is in scope from any chat, so its short id
+        // names it there too: the answer reaches it with the id stripped.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_ShortIdNamesUnboundAwaitingRun_ResolvesItWithStrippedText()
+        {
+            // Retrieve — production-default options (ChannelId = ""), the run registered unbound.
+            var channelMap = new RunChannelMap();
+            var runIndex = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var unbound = runIndex.Register("ship it", Path.GetTempPath()).RunId;
+            var awaiter = BuildRealAwaiter(channelMap);
+            var parked = awaiter.AwaitAnswerAsync(unbound, "Which env?", TimeSpan.FromSeconds(30), CancellationToken.None);
+            var shortId = RunText.ShortId(unbound);
+            var answer = ChannelAnswer($"{shortId.ToLowerInvariant()} staging", "chan-a", shortId);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", answer), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, channelMap: channelMap,
+                options: new InboxConsumerOptions { Enabled = true }, runIndex: runIndex);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("staging", await parked.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false), "The short id must be stripped.");
+            Assert.AreEqual(0, comms.Notifications.Count, "A resolved answer must not also reply.");
+        }
+
+        // AB#844: a short id prefixing a run bound to this channel AND an unbound awaiting run
+        // is ambiguous: the owner gets both candidates and neither run is answered.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_ShortIdMatchesBoundAndUnboundRun_RepliesWithCandidates_ResolvesNothing()
+        {
+            // Retrieve — the bound run's id shares the unbound run's first 12 characters, then
+            // diverges ('U' is not a Crockford base-32 digit, so no ULID has it).
+            var channelMap = new RunChannelMap();
+            var runIndex = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var unbound = runIndex.Register("ship it", Path.GetTempPath()).RunId;
+            var hint = unbound[..12];
+            var bound = hint + new string('U', unbound.Length - hint.Length);
+            channelMap.Set(bound, "chan-a");
+            var awaiter = BuildRealAwaiter(channelMap);
+            using var parking = new CancellationTokenSource();
+            var parkedBound = awaiter.AwaitAnswerAsync(bound, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var parkedUnbound = awaiter.AwaitAnswerAsync(unbound, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [bound] };
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer($"{hint} staging", "chan-a", hint)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier, channelMap: channelMap,
+                options: new InboxConsumerOptions { Enabled = true }, runIndex: runIndex);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(parkedBound.IsCompleted || parkedUnbound.IsCompleted, "An ambiguous short id must resolve no run.");
+            var reply = comms.Notifications.Single();
+            StringAssert.Contains(reply.Text, $"2 runs match {hint}");
+            StringAssert.Contains(reply.Text, bound[..13]);
+            StringAssert.Contains(reply.Text, unbound[..13]);
+
+            await parking.CancelAsync().ConfigureAwait(false);
+            var cancelled = false;
+            try
+            {
+                await Task.WhenAll(parkedBound, parkedUnbound).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+
+            Assert.IsTrue(cancelled, "The parked runs must end by cancellation, not by an answer.");
+        }
+
+        // AB#844: widening the short-id set to unbound runs keeps bound runs channel-scoped:
+        // a run bound to channel B, awaiting and prefixed by the same short id, is not a
+        // candidate in channel A, so the unbound run is the unique match.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_ShortIdInOtherChannel_BoundRunExcluded_UnboundRunResolvedStripped()
+        {
+            // Retrieve — both runs live in the run index; only one is bound (to chan-b).
+            var channelMap = new RunChannelMap();
+            var runIndex = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var unbound = runIndex.Register("ship it", Path.GetTempPath()).RunId;
+            // Comms only reports a hint of 6+ characters. Ids registered moments apart share
+            // their timestamp prefix; a retry covers the rare tick across a 6-char boundary.
+            string bound;
+            var shared = 0;
+            do
+            {
+                bound = runIndex.Register("ship that", Path.GetTempPath(), "chan-b").RunId;
+                shared = 0;
+                while (shared < unbound.Length && unbound[shared] == bound[shared])
+                {
+                    shared++;
+                }
+            }
+            while (shared < 6);
+
+            channelMap.Set(bound, "chan-b");
+            var hint = unbound[..shared];
+            var awaiter = BuildRealAwaiter(channelMap);
+            using var parking = new CancellationTokenSource();
+            var parkedBound = awaiter.AwaitAnswerAsync(bound, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var parkedUnbound = awaiter.AwaitAnswerAsync(unbound, "q?", TimeSpan.FromSeconds(30), parking.Token);
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [bound] };
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer($"{hint} staging", "chan-a", hint)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier, channelMap: channelMap,
+                options: new InboxConsumerOptions { Enabled = true }, runIndex: runIndex);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("staging", await parkedUnbound.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+            Assert.IsFalse(parkedBound.IsCompleted, "Channel B's run must never be named from channel A.");
+
+            await parking.CancelAsync().ConfigureAwait(false);
+            var cancelled = false;
+            try
+            {
+                await parkedBound.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+
+            Assert.IsTrue(cancelled, "The bound run must end by cancellation, not by an answer.");
+        }
+
+        // AB#844: "unbound" is decided by the durable binding, not the in-memory channel map.
+        // A Paused run bound to "comms" whose map entry was never restored (a failed startup
+        // pass) must not be resumable by its short id from another chat.
+        [TestMethod]
+        public async Task HandleAnswer_NoThread_ShortIdNamesBoundPausedRunWithNoMapEntry_FromOtherChat_DoesNotResumeIt()
+        {
+            // Retrieve — bound in the store, absent from the (empty) channel map.
+            var runIndex = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var runId = runIndex.Register("ship it", Path.GetTempPath(), "comms").RunId;
+            Assert.IsTrue(runIndex.MarkRunning(runId));
+            var now = DateTimeOffset.UtcNow;
+            Assert.IsTrue(runIndex.MarkPaused(runId, new AQueen.App.Data.Runs.RunPause(1, "Which env?", now, now.AddDays(7), "tree-1")));
+            var bindings = new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System);
+            bindings.Bind(runId, "comms");
+            var shortId = RunText.ShortId(runId);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer($"{shortId} staging", "aqueen", shortId)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), BuildRealAwaiter(new RunChannelMap()), channelMap: new RunChannelMap(),
+                options: new InboxConsumerOptions { Enabled = true }, runIndex: runIndex, bindingStore: bindings);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(AQueen.Messages.RunStatus.Paused, runIndex.Get(runId).Status, "A run bound to another chat must not be resumed from this one.");
+        }
+
         // AB#840: two runs awaiting on the answer's channel — the scoped fallback refuses
         // to guess and lists them; a third awaiting on another channel is not counted.
         [TestMethod]
@@ -990,10 +1144,12 @@ namespace AQueen.Tests.BackgroundTasks
             IRunCancellationRegistry cancellation = null,
             IRunChannelMap channelMap = null,
             InboxConsumerOptions options = null,
-            ILogger<CommsInboxConsumer> logger = null)
+            ILogger<CommsInboxConsumer> logger = null,
+            AQueen.App.Data.Runs.InMemoryRunIndex runIndex = null,
+            AQueen.App.Data.Runs.IRunBindingStore bindingStore = null)
         {
             var consumerOptions = Options.Create(options ?? new InboxConsumerOptions { Enabled = true, ChannelId = "owner" });
-            var runIndex = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            runIndex ??= new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
             var services = new ServiceCollection();
             services.AddScoped(_ => comms);
             services.AddScoped(_ => starter);
@@ -1008,7 +1164,7 @@ namespace AQueen.Tests.BackgroundTasks
             services.AddLogging();
             services.AddSingleton<AQueen.App.Data.Runs.IRunIndex>(runIndex);
             services.AddSingleton<IRunPauseService>(AQueen.Tests.TestBase.PauseServices.For(runIndex));
-            services.AddSingleton<AQueen.App.Data.Runs.IRunBindingStore>(new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System));
+            services.AddSingleton(bindingStore ?? new AQueen.App.Data.Runs.InMemoryRunBindingStore(TimeProvider.System));
             services.AddSingleton<AQueen.App.Data.Runs.IInboxReceiptStore>(new AQueen.App.Data.Runs.InMemoryInboxReceiptStore(TimeProvider.System));
             services.AddScoped<IRunChannelBinder, RunChannelBinder>();
             var provider = services.BuildServiceProvider();

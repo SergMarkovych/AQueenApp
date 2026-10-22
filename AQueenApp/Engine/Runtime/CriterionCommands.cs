@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using AQueen.App.Business.Run;
@@ -31,13 +30,6 @@ internal sealed record CriterionRun(int ExitCode, bool TestsPassed, string Failu
 internal sealed class CriterionCommands
 {
     private const string TrxNamespace = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
-
-    // Options that would move, replace or feed the host's TRX logger: loggers, results
-    // directory, run settings, test adapters, and any VSTest* MSBuild property.
-    private static readonly Regex HostOwnedOption = new(
-        @"(?<![\w-])(?:--logger|-l|--results-directory|--settings|-s|--test-adapter-path|-a)(?![\w-])"
-            + @"|(?<![\w-])(?:/|-{1,2})(?:p|property):VSTest\w*\s*=",
-        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     private static readonly XmlReaderSettings TrxReaderSettings = new()
     {
@@ -120,7 +112,7 @@ internal sealed class CriterionCommands
     public static async Task<CriterionRun> RunAsync(string command, string workingDir, TimeSpan timeout, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
-        if (HostOwnedOption.IsMatch(command))
+        if (TriviallyTrueCriteria.SetsHostOwnedOption(command))
         {
             return new CriterionRun(-1, false, "the command sets its own logger, results directory or settings");
         }

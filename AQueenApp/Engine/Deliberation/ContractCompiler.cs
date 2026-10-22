@@ -199,10 +199,12 @@ public sealed class ContractCompiler
         var statedBudget = StatedBudget.Parse(intent);
 
         IReadOnlyList<string> lastViolations = [];
+        var lastDraftTriviallyTrue = false;
 
         for (var attempt = 1; attempt <= _maxAttempts; attempt++)
         {
             ct.ThrowIfCancellationRequested();
+            lastDraftTriviallyTrue = false;
 
             var request = BuildRequest(intent, runId, lastViolations, draftTemperature);
             var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
@@ -239,14 +241,21 @@ public sealed class ContractCompiler
                 return refusal;
             }
 
+            var runTests = TriviallyTrueCriteria.RunTestsCommands(scaffold);
+            var modelTriviallyTrue = OutsideRunTestsBound(draft, runTests)
+                .Where(c => runTests.Count > 0 && AuthorOf(c, intent, pinned) == CriterionAuthor.Model)
+                .ToList();
+
             var shapeViolations = CollectShapeViolations(draft);
             if (testAdditions)
             {
                 shapeViolations.AddRange(TestFreezeContradictions(draft));
             }
+            shapeViolations.AddRange(modelTriviallyTrue.Select(c => TriviallyTrueViolation(c, runTests)));
             if (shapeViolations.Count > 0)
             {
                 lastViolations = shapeViolations;
+                lastDraftTriviallyTrue = modelTriviallyTrue.Count > 0;
                 continue;
             }
 
@@ -275,6 +284,13 @@ public sealed class ContractCompiler
             }
 
             return new CompileOutcome.Compiled(contract);
+        }
+
+        if (lastDraftTriviallyTrue)
+        {
+            return new CompileOutcome.Refused(
+                CompileRefusalCode.GovernanceWeakening,
+                $"draft still adds a trivially-true criterion after {_maxAttempts} attempt(s): {string.Join("; ", lastViolations)}");
         }
 
         return new CompileOutcome.Refused(
@@ -420,14 +436,17 @@ public sealed class ContractCompiler
         List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
     {
         var runTests = TriviallyTrueCriteria.RunTestsCommands(contract);
+        var outsideBound = OutsideRunTestsBound(draft, runTests);
         foreach (var criterion in draft.SuccessCriteria)
         {
             if (criterion.Check is not ExitCodeCheck exitCode || string.IsNullOrWhiteSpace(exitCode.Command))
             {
                 continue;
             }
-            if (!TriviallyTrueCriteria.WithinRunTestsBound(exitCode, runTests))
+            if (outsideBound.Contains(criterion))
             {
+                // Reached only for an owner- or harness-authored criterion: a model-authored
+                // one was already sent back for repair before ambiguities are collected.
                 yield return $"Criterion '{criterion.Id}' runs '{exitCode.Command}' expecting exit {exitCode.Expected}. Only a plain '{string.Join("' or '", runTests)}' run with no shell operators, expecting exit 0, can verify this contract. Which test proves it?";
                 continue;
             }
@@ -437,6 +456,53 @@ public sealed class ContractCompiler
                 yield return $"Criterion '{criterion.Id}' filters tests with '{undecidable.Expression}', which cannot be checked against the known tests. Which existing test does it run?";
             }
         }
+    }
+
+    // ADR-0022 §2 vs §3: who put a criterion outside the RunTests bound decides its class.
+    // Model: the draft is malformed, so repair (regenerate with the violation fed back),
+    // refusing governance_weakening (§4, trivially true) once MaxAttempts is spent.
+    // Owner: the intent itself names the command (and any non-zero exit it expects), so the
+    // problem is the owner's ask and only a clarify can fix it. Harness: a pinned criterion
+    // echoed unchanged, which is not the model's to repair either.
+    private enum CriterionAuthor
+    {
+        Model,
+        Owner,
+        Harness,
+    }
+
+    private static CriterionAuthor AuthorOf(SuccessCriterion criterion, string intent, List<SuccessCriterion> pinned)
+    {
+        if (pinned.Contains(criterion))
+        {
+            return CriterionAuthor.Harness;
+        }
+
+        var check = (ExitCodeCheck)criterion.Check;
+        var text = TestBaseline.NormalizeCommand(intent);
+        var namesCommand = Regex.IsMatch(
+            text,
+            $@"(?<![\w-]){Regex.Escape(TestBaseline.NormalizeCommand(check.Command))}(?![\w-])",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+        var namesExitCode = check.Expected == 0 || Regex.IsMatch(
+            text,
+            $@"\bexit(?:s|ing|\s+code)?\s+{check.Expected}(?![\w-])",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+        return namesCommand && namesExitCode ? CriterionAuthor.Owner : CriterionAuthor.Model;
+    }
+
+    private static List<SuccessCriterion> OutsideRunTestsBound(ContractDraft draft, List<string> runTests)
+        => [.. draft.SuccessCriteria.Where(c =>
+            c.Check is ExitCodeCheck exitCode
+            && !string.IsNullOrWhiteSpace(exitCode.Command)
+            && !TriviallyTrueCriteria.WithinRunTestsBound(exitCode, runTests))];
+
+    private static string TriviallyTrueViolation(SuccessCriterion criterion, List<string> runTests)
+    {
+        var check = (ExitCodeCheck)criterion.Check;
+        return $"successCriteria[{criterion.Id}]: '{check.Command}' expecting exit {check.Expected} can pass without running the tests; "
+            + $"use a plain '{string.Join("' or '", runTests)}' run (optionally --no-build or a double-quoted --filter naming an existing test) "
+            + "with no shell operators, help/list switches or property overrides, expecting exit 0, or drop the criterion";
     }
 
     private static bool IsNewTestCriterion(SuccessCriterion criterion, List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)

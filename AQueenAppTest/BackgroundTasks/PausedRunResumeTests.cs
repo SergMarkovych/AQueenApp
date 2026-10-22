@@ -613,6 +613,33 @@ namespace AQueen.Tests.BackgroundTasks
             StringAssert.StartsWith(second.Comms.Notifications.Single().Text, "Resuming run");
         }
 
+        // AB#844: an unbound (HTTP-started) paused run is in scope from any chat, so its
+        // short id resumes it there, through the pause service, with the id stripped.
+        [TestMethod]
+        public async Task ShortIdAnswer_OnAnUnboundPausedRun_ResumesIt_WithTheIdStripped()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartUnboundRunAsync().ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            Assert.AreEqual(RunStatus.Paused, first.Index.Get(runId).Status);
+            var shortId = RunText.ShortId(runId);
+            var second = StartProcess(RecordingCommsClient.Poll("c1", Answer($"{shortId} use SQLite", threadId: null, runShortId: shortId, channelId: "project-b")));
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            await second.Consumer.PollLoopAsync(string.Empty, second.Comms.DrainToken).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Pending, second.Index.Get(runId).Status);
+            Assert.IsTrue(second.TryDequeue(out var queued));
+            Assert.AreEqual(runId, queued);
+            var answer = (await ReadJournalAsync(runId).ConfigureAwait(false)).Single(e => e.Kind == IdeAnt.AskOwnerKind);
+            Assert.AreEqual("\"use SQLite\"", answer.ResultJson, "the short id is not part of the answer");
+            StringAssert.StartsWith(second.Comms.Notifications.Single().Text, "Resuming run");
+        }
+
         [TestMethod]
         public async Task ShortIdAnswer_OnAPausedRun_AfterTheTreeChanged_IsRefused()
         {
@@ -825,6 +852,14 @@ namespace AQueen.Tests.BackgroundTasks
                 var resumption = _provider.GetRequiredService<RunResumptionService>();
                 await resumption.StartAsync(CancellationToken.None).ConfigureAwait(false);
                 await resumption.NoticeDrain.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            }
+
+            // Registered and enqueued as an HTTP RunFacade.StartRunAsync does: no channel, no binding.
+            public async Task<string> StartUnboundRunAsync()
+            {
+                var runId = Index.Register("ship the feature", Path.GetTempPath()).RunId;
+                await Queue.EnqueueAsync(runId, CancellationToken.None).ConfigureAwait(false);
+                return runId;
             }
 
             // Registered and enqueued as RunFacade.StartRunAsync does, then bound to its topic.

@@ -71,8 +71,9 @@ namespace AQueen.App.Migrations
                 "UPDATE Run SET Status = 'Stopped', Error = 'PauseExpired', CompletedAt = COALESCE(PausedAt, CreatedAt) WHERE Status = 'Paused';");
 
             // Plain DROP COLUMN, not EF's SQLite table rebuild: the rebuild recreates Run from
-            // the previous migration's model, and AddInboxReceipt's model lacks Run.Source
-            // (AddRunSource was merged in parallel), so a rebuild would silently drop Source.
+            // the previous migration's model, and AddInboxReceipt's model lacked Run.Source
+            // (AddRunSource was merged in parallel) until AB#846 patched it; the plain drop keeps
+            // this Down independent of that model.
             foreach (var column in new[] { "PauseExpiresAt", "PauseFingerprint", "PausedAt", "PausedQuestion", "PausedStep", "ResumedAt" })
             {
                 migrationBuilder.Sql($"ALTER TABLE \"Run\" DROP COLUMN \"{column}\";");
