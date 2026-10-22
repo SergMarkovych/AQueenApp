@@ -45,6 +45,30 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, questions.Count, string.Join(" | ", questions));
         }
 
+        [TestMethod]
+        [DataRow("Make GET /users/{id} return the user")]
+        [DataRow("Make GET /users/:id return the user")]
+        [DataRow("Add POST /api/projects/{projectId}/runs to start a run")]
+        [DataRow("Add GET /Program Files/{name} as a demo route")]
+        public void Collisions_RouteTemplate_DoesNotFlag(string intent)
+        {
+            var workingDir = NonSystemDriveWorkingDir();
+
+            var questions = ScopeReferences.Collisions(intent, workingDir, [], ContractCompilerOptions.DefaultAbsolutePathRoots);
+
+            Assert.AreEqual(0, questions.Count, string.Join(" | ", questions));
+        }
+
+        [TestMethod]
+        public void Collisions_UsersFilePath_Flags()
+        {
+            var workingDir = NonSystemDriveWorkingDir();
+
+            var questions = ScopeReferences.Collisions("Read /Users/alice/secrets.txt first", workingDir, [], ContractCompilerOptions.DefaultAbsolutePathRoots);
+
+            AssertFlagged(questions, "/Users/alice/secrets.txt");
+        }
+
         private static void AssertFlagged(IReadOnlyList<string> questions, string token)
         {
             Assert.IsTrue(questions.Any(q => q.Contains($"'{token}'", StringComparison.Ordinal)), string.Join(" | ", questions));

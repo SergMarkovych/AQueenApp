@@ -39,9 +39,12 @@ internal static class ScopeReferences
         var root = Path.GetFullPath(workingDir);
 
         var posix = PosixToken.Matches(original)
+            .Where(m => !IsRouteTemplate(original, m))
             .Select(m => m.Value.TrimEnd(TrailingPunctuation))
             .Where(t => IsFileSystemPath(t, root, absolutePathRoots ?? []));
-        var osRoots = OsRootToken.Matches(original).Select(m => m.Value.TrimEnd(TrailingPunctuation));
+        var osRoots = OsRootToken.Matches(original)
+            .Where(m => !IsRouteTemplate(original, m))
+            .Select(m => m.Value.TrimEnd(TrailingPunctuation));
         var tokens = PathTokens.SelectMany(p => p.Matches(original)).Select(m => m.Value.TrimEnd(TrailingPunctuation)).Concat(posix).Concat(osRoots);
         foreach (var token in tokens.Distinct(StringComparer.Ordinal))
         {
@@ -87,6 +90,17 @@ internal static class ScopeReferences
         var workingDriveRoot = Path.GetPathRoot(root) ?? "/";
         return TopSegmentExists(workingDriveRoot, firstSegment)
             || (SystemDriveRoot.Length > 0 && !string.Equals(SystemDriveRoot, workingDriveRoot, comparison) && TopSegmentExists(SystemDriveRoot, firstSegment));
+    }
+
+    private static bool IsRouteTemplate(string text, Match match)
+    {
+        var end = match.Index + match.Length;
+        while (end < text.Length && !char.IsWhiteSpace(text[end]))
+        {
+            end++;
+        }
+        var run = text.AsSpan(match.Index, end - match.Index);
+        return run.Contains('{') || run.Contains("/:", StringComparison.Ordinal);
     }
 
     private static bool TopSegmentExists(string driveRoot, string firstSegment)
