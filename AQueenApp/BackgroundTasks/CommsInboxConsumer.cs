@@ -553,18 +553,29 @@ namespace AQueen.App.BackgroundTasks
             var channelKey = RunChannel.Resolve(message.ChannelId, _options.ChannelId);
             var (inChannel, activeRunIds) = ChannelRuns(services, channelKey);
 
+            // AB#840: a run with no channel binding (HTTP-started) belongs to no project, so
+            // it is in scope from any chat. Comms always stamps a channel key while the
+            // default InboxConsumer:ChannelId is "", so matching it by channel would strand
+            // it. Bound runs stay strictly scoped to their channel.
+            var channelMap = services.GetRequiredService<IRunChannelMap>();
+            bool IsUnbound(string runId) => string.IsNullOrEmpty(channelMap.Get(runId));
+            bool InFallbackScope(string runId) => IsUnbound(runId) || inChannel(runId);
+
             // AB#840: outside a topic Comms may report the leading token of
             // "/answer <shortId> <text>" as a run short-id HINT (Text stays verbatim). It
-            // only counts as an id when it prefixes a run active on this channel; a hint
-            // naming no run (e.g. "/answer 123456 is the PIN") is just part of the answer
-            // and takes the unchanged path below, unstripped.
+            // only counts as an id when it prefixes a run in scope here: one active on this
+            // channel or (AB#844) an unbound run that accepts an answer. A hint naming no
+            // run (e.g. "/answer 123456 is the PIN") is just part of the answer and takes
+            // the unchanged path below, unstripped.
             var shortIdHint = message.MessageThreadId is null && !string.IsNullOrWhiteSpace(message.RunShortId)
                 ? message.RunShortId
                 : null;
             if (shortIdHint is not null)
             {
                 var matches = activeRunIds
+                    .Concat(UnboundAnswerableRunIds(services, awaiter, IsUnbound))
                     .Where(runId => runId.StartsWith(shortIdHint, StringComparison.OrdinalIgnoreCase))
+                    .Distinct(StringComparer.Ordinal)
                     .ToList();
                 if (matches.Count > 0)
                 {
@@ -577,15 +588,9 @@ namespace AQueen.App.BackgroundTasks
             // topic thread (pins the run even when several are awaiting — the multi-run
             // keystone), then a direct RunId match (back-compat / non-topic correlation),
             // then the AB#451 single-awaiter fallback. AB#840: that fallback counts only
-            // the awaiting runs on THIS channel (the channel each run's question went to),
-            // so an answer in project A's chat can never resolve project B's lone awaiter.
-            // A run with no channel binding (HTTP-started) belongs to no project, so it is
-            // in scope from any chat. Comms always stamps a channel key while the default
-            // InboxConsumer:ChannelId is "", so matching it by channel would strand it.
-            // Bound runs stay strictly scoped, and both kinds count toward "exactly one".
-            var channelMap = services.GetRequiredService<IRunChannelMap>();
-            bool InFallbackScope(string runId) => string.IsNullOrEmpty(channelMap.Get(runId)) || inChannel(runId);
-
+            // the awaiting runs in scope here (InFallbackScope: this channel's, plus the
+            // unbound ones), so an answer in project A's chat can never resolve project B's
+            // lone awaiter. Both kinds count toward "exactly one".
             var topicMap = services.GetRequiredService<IRunTopicMap>();
             var pauses = services.GetRequiredService<IRunPauseService>();
             IReadOnlyList<string> awaitingInChannel = [];
@@ -703,9 +708,19 @@ namespace AQueen.App.BackgroundTasks
             await NotifyOwnerAsync(services, text, Severity.Info, message.ChannelId, message.MessageThreadId, ct).ConfigureAwait(false);
         }
 
-        // AB#840: the hint prefixes at least one active run on the channel, so it IS a run
-        // id. One match resolves that run with the id stripped; several reply with the
-        // candidates and resolve nothing. Never falls back to the single-awaiter guess.
+        // AB#844: the unbound runs a short id can name from any chat: those parked on a
+        // question and those Paused. HTTP-started runs are never registered with the
+        // completion notifier, so they come from the run index.
+        private static IEnumerable<string> UnboundAnswerableRunIds(IServiceProvider services, IRunInputAwaiter awaiter, Func<string, bool> isUnbound)
+            => services.GetRequiredService<IRunIndex>().GetAll()
+                .Where(record => isUnbound(record.RunId)
+                    && (record.Status == RunStatus.Paused || awaiter.TryGetPendingQuestion(record.RunId, out _)))
+                .Select(record => record.RunId);
+
+        // AB#840: the hint prefixes at least one run in scope (AB#844: an active run on the
+        // channel or an answerable unbound run), so it IS a run id. One match resolves that
+        // run with the id stripped; several reply with the candidates and resolve nothing.
+        // Never falls back to the single-awaiter guess.
         private async Task<string> AnswerByShortIdAsync(
             IServiceProvider services,
             IRunInputAwaiter awaiter,
