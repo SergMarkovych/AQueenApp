@@ -103,25 +103,26 @@ internal sealed class FileBaseline
     }
 }
 
-// Evaluates a CheckSpec against state the runtime loop has already gathered:
-// the last test exit code (cached after each test run) and a file baseline.
-// Pure — does not spawn processes itself; the loop runs `dotnet test` once
-// and feeds the result here.
+// Evaluates a CheckSpec in the current working-tree state. An ExitCodeCheck is graded
+// by its own command (CriterionCommands, AB#843); a FileUnchangedCheck against the
+// run-start file baseline; any other spec is false in-loop (ReferenceTestsRunner grades
+// reference tests after the Ant returns).
 internal static class CriteriaEvaluator
 {
-    public static bool Passes(
+    public static async Task<bool> PassesAsync(
         CheckSpec check,
-        int? lastTestExitCode,
+        CriterionCommands commands,
         FileBaseline testBaseline,
-        string workingDir)
+        string workingDir,
+        CancellationToken ct)
     {
-        return check switch
+        ArgumentNullException.ThrowIfNull(commands);
+        if (check is ExitCodeCheck exitCode)
         {
-            ExitCodeCheck exitCode =>
-                lastTestExitCode.HasValue && lastTestExitCode.Value == exitCode.Expected,
-            FileUnchangedCheck fileUnchanged =>
-                !testBaseline.HasChanged(workingDir, fileUnchanged.Glob),
-            _ => false,
-        };
+            return await commands.PassesAsync(exitCode, ct).ConfigureAwait(false);
+        }
+
+        return check is FileUnchangedCheck fileUnchanged
+            && !testBaseline.HasChanged(workingDir, fileUnchanged.Glob);
     }
 }

@@ -419,10 +419,7 @@ public sealed class ContractCompiler
         CompileContext context,
         List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
     {
-        var runTests = contract.AllowedActions
-            .Where(a => a.Kind == ActionKind.RunTests)
-            .SelectMany(a => a.Bounded.OfType<CommandBound>().Select(b => b.Command))
-            .ToList();
+        var runTests = TriviallyTrueCriteria.RunTestsCommands(contract);
         foreach (var criterion in draft.SuccessCriteria)
         {
             if (criterion.Check is not ExitCodeCheck exitCode || string.IsNullOrWhiteSpace(exitCode.Command))

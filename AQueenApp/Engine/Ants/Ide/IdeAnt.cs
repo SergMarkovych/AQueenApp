@@ -74,6 +74,10 @@ public sealed class IdeAnt : IExecutionAnt
     internal const string AskOwnerKind = "ask_owner";
     internal const string AskOwnerPausedKind = "ask_owner_paused";
     internal const string AskOwnerAnsweredKind = "ask_owner_answered";
+
+    // AB#843: the journal kind of one criterion command run, suffixed with the command.
+    private const string CriterionRunKind = "criterion-run ";
+
     private const string Gate1ActorId = "gate1";
     private const string Gate1Tool = "gate_verdict";
 
@@ -386,7 +390,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = EvaluateCriteria(contract, verify.ExitCode, testBaseline, workingDir);
+        var criteria = await EvaluateCriteriaAsync(contract, CriterionCommands.For(contract, verify.ExitCode), testBaseline, workingDir, ct).ConfigureAwait(false);
 
         if (!AllPass(criteria))
         {
@@ -473,7 +477,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = EvaluateCriteria(contract, verify.ExitCode, testBaseline, workingDir);
+        var criteria = await EvaluateCriteriaAsync(contract, CriterionCommands.For(contract, verify.ExitCode), testBaseline, workingDir, ct).ConfigureAwait(false);
 
         if (!AllPass(criteria))
         {
@@ -558,6 +562,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         int? lastTestExitCode = initialVerify.ExitCode;
+        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode);
 
         var observation = BuildObservation(lastTestExitCode, initialVerify.TrimmedOutput ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
@@ -580,7 +585,7 @@ public sealed class IdeAnt : IExecutionAnt
             await _compensator.RollbackAsync(contract.RunId, workingDir, CancellationToken.None).ConfigureAwait(false);
             await _runStore.MarkCompensationCompleteAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
             progress.MarkUnmeasured();
-            var recoveredStop = Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, 0, lastTestExitCode, testBaseline);
+            var recoveredStop = await StopAsync(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, 0, criterionCommands, testBaseline, ct).ConfigureAwait(false);
             return recoveredStop with { CompensationApplied = true };
         }
 
@@ -631,7 +636,7 @@ public sealed class IdeAnt : IExecutionAnt
 
             if (agentClock.Elapsed >= contract.Timeout.Value)
             {
-                return Stop(StopCondition.TimeoutExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
+                return await StopAsync(StopCondition.TimeoutExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, criterionCommands, testBaseline, ct).ConfigureAwait(false);
             }
 
             var request = new ModelRequest(
@@ -661,12 +666,12 @@ public sealed class IdeAnt : IExecutionAnt
 
             if (usage.TotalTokens > contract.TokenBudget)
             {
-                return Stop(StopCondition.TokenBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
+                return await StopAsync(StopCondition.TokenBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, criterionCommands, testBaseline, ct).ConfigureAwait(false);
             }
 
             if (usage.TotalCostUsd > decimal.Parse(contract.CostBudget.Amount, CultureInfo.InvariantCulture))
             {
-                return Stop(StopCondition.CostBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
+                return await StopAsync(StopCondition.CostBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, criterionCommands, testBaseline, ct).ConfigureAwait(false);
             }
 
             var interpretationText = string.Join("\n",
@@ -684,7 +689,7 @@ public sealed class IdeAnt : IExecutionAnt
                 // tool; re-prompt once (bounded) to nudge it back into action
                 // rather than terminating immediately. The consecutive cap
                 // bounds the narrate→nudge loop.
-                var criteria = EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir);
+                var criteria = await EvaluateCriteriaAsync(contract, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 if (AllPass(criteria))
                 {
                     return Success(ledger, criteria, usage, runStart, step - 1);
@@ -705,7 +710,7 @@ public sealed class IdeAnt : IExecutionAnt
                     continue;
                 }
 
-                return Stop(StopCondition.VerificationFailed, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
+                return await StopAsync(StopCondition.VerificationFailed, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step - 1, criterionCommands, testBaseline, ct).ConfigureAwait(false);
             }
 
             // A real tool call was produced — reset the no-tool-use nudge counter.
@@ -743,7 +748,7 @@ public sealed class IdeAnt : IExecutionAnt
                     continue;
                 }
 
-                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                return await StopAsync(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
             }
 
             // A valid tool call was produced — reset the invalid-tool nudge counter.
@@ -772,7 +777,7 @@ public sealed class IdeAnt : IExecutionAnt
                         response.Usage, stepStart);
                     ledger.Add(malformedEntry);
                     await _runStore.AppendLedgerEntryAsync(malformedEntry, ct).ConfigureAwait(false);
-                    return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                    return await StopAsync(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
                 }
 
                 string answer;
@@ -813,7 +818,7 @@ public sealed class IdeAnt : IExecutionAnt
                     await journal
                         .RunActivityAsync(step, AskOwnerPausedKind, _ => Task.FromResult(question), ct)
                         .ConfigureAwait(false);
-                    var paused = Stop(StopCondition.AwaitingInputTimedOut, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                    var paused = await StopAsync(StopCondition.AwaitingInputTimedOut, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
                     return paused with { Pause = new AntPause(step, question) };
                 }
                 finally
@@ -886,7 +891,7 @@ public sealed class IdeAnt : IExecutionAnt
                     ledger.Add(denialEntry);
                     await _runStore.AppendLedgerEntryAsync(denialEntry, ct).ConfigureAwait(false);
 
-                    return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                    return await StopAsync(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
                 }
             }
 
@@ -938,7 +943,14 @@ public sealed class IdeAnt : IExecutionAnt
                 ledger.Add(violationEntry);
                 await _runStore.AppendLedgerEntryAsync(violationEntry, ct).ConfigureAwait(false);
 
-                return Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                return await StopAsync(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
+            }
+
+            // AB#843: a side-effecting action may have changed the tree, so earlier criterion
+            // command runs no longer describe it.
+            if (!IsReadOnlyAction(action.Kind))
+            {
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode);
             }
 
             // Verify: VerificationRules that apply to this action kind.
@@ -968,11 +980,12 @@ public sealed class IdeAnt : IExecutionAnt
                         ct)
                     .ConfigureAwait(false);
                 lastTestExitCode = verifyResult.ExitCode;
-                var rulePass = CriteriaEvaluator.Passes(verificationRule.Check, lastTestExitCode, testBaseline, workingDir);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode);
+                var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
                     rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
                     $"verification rule '{verificationRule.Id}': test command exit {lastTestExitCode}",
-                    EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir));
+                    await EvaluateCriteriaAsync(contract, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false));
             }
             else if (actionResult.Status == ActionResultStatus.Ok && IsReadOnlyAction(action.Kind))
             {
@@ -1001,7 +1014,7 @@ public sealed class IdeAnt : IExecutionAnt
             // where this action already converges the run, a Gate-1 call would be
             // pure waste (its nudge is discarded by the immediate Success return).
             // Evaluate criteria first and skip Gate-1 when the run is done.
-            var allCriteria = EvaluateCriteria(contract, lastTestExitCode, testBaseline, workingDir);
+            var allCriteria = await EvaluateCriteriaAsync(contract, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
             var converged = AllPass(allCriteria);
 
             // AB#532 Gate-1: every N steps run the cheap inline critic, UNLESS this
@@ -1030,12 +1043,12 @@ public sealed class IdeAnt : IExecutionAnt
                 // step - 1 (matching the main model call's pre-entry budget stops).
                 if (usage.TotalTokens > contract.TokenBudget)
                 {
-                    return Stop(StopCondition.TokenBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
+                    return await StopAsync(StopCondition.TokenBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, criterionCommands, testBaseline, ct).ConfigureAwait(false);
                 }
 
                 if (usage.TotalCostUsd > decimal.Parse(contract.CostBudget.Amount, CultureInfo.InvariantCulture))
                 {
-                    return Stop(StopCondition.CostBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, lastTestExitCode, testBaseline);
+                    return await StopAsync(StopCondition.CostBudgetExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step - 1, criterionCommands, testBaseline, ct).ConfigureAwait(false);
                 }
             }
 
@@ -1068,7 +1081,7 @@ public sealed class IdeAnt : IExecutionAnt
             // rollback would mask the very change that triggered the failure.
             if (FailureConditionTriggered(contract, testBaseline, workingDir))
             {
-                var stopResult = Stop(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                var stopResult = await StopAsync(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
                 // Rollback is failure-cleanup: run it on a non-cancellable token so a
                 // run already being torn down via cancellation cannot abort a partial
                 // restore and leave the tree half-rolled-back.
@@ -1117,7 +1130,7 @@ public sealed class IdeAnt : IExecutionAnt
                     lastTestExitCode,
                     $"stall detected: action '{action.Kind}' repeated {consecutiveRepeatedActions} consecutive steps",
                     currentStep: step);
-                return Stop(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                return await StopAsync(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
             }
 
             if (actionResult.Status == ActionResultStatus.Error)
@@ -1130,7 +1143,7 @@ public sealed class IdeAnt : IExecutionAnt
                         lastTestExitCode,
                         $"stall detected: action '{action.Kind}' failed {failureCount} times with identical input",
                         currentStep: step);
-                    return Stop(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, lastTestExitCode, testBaseline);
+                    return await StopAsync(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
                 }
             }
 
@@ -1141,7 +1154,7 @@ public sealed class IdeAnt : IExecutionAnt
                 currentStep: step);
         }
 
-        return Stop(StopCondition.MaxStepsExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, contract.MaxSteps, lastTestExitCode, testBaseline);
+        return await StopAsync(StopCondition.MaxStepsExceeded, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, contract.MaxSteps, criterionCommands, testBaseline, ct).ConfigureAwait(false);
     }
 
     // Renders the per-contract constraint surface so the model sees exactly
@@ -1428,16 +1441,37 @@ public sealed class IdeAnt : IExecutionAnt
         return null;
     }
 
-    private static List<CriterionResult> EvaluateCriteria(
+    // AB#843: criterion commands run as journaled activities keyed by the step whose tree
+    // state they grade, so a resume replays the recorded runs instead of re-running them
+    // against an already-mutated working dir.
+    private static CriterionCommands JournaledCriterionCommands(
+        RunJournalContext journal,
         ExecutionContract contract,
-        int? lastTestExitCode,
+        int step,
+        int? testExitCode)
+    {
+        var workingDir = contract.Environment.WorkingDir;
+        return CriterionCommands.For(contract, testExitCode, async (command, token) =>
+        {
+            var (run, _) = await journal
+                .RunActivityAsync(step, CriterionRunKind + TestBaseline.NormalizeCommand(command),
+                    t => CriterionCommands.RunAsync(command, workingDir, t), token)
+                .ConfigureAwait(false);
+            return run;
+        });
+    }
+
+    private static async Task<List<CriterionResult>> EvaluateCriteriaAsync(
+        ExecutionContract contract,
+        CriterionCommands criterionCommands,
         FileBaseline testBaseline,
-        string workingDir)
+        string workingDir,
+        CancellationToken ct)
     {
         var results = new List<CriterionResult>(contract.SuccessCriteria.Count);
         foreach (var criterion in contract.SuccessCriteria)
         {
-            var pass = CriteriaEvaluator.Passes(criterion.Check, lastTestExitCode, testBaseline, workingDir);
+            var pass = await CriteriaEvaluator.PassesAsync(criterion.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
             results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail));
         }
         return results;
@@ -1477,7 +1511,7 @@ public sealed class IdeAnt : IExecutionAnt
             FailureHandling: null);
     }
 
-    private AntRunResult Stop(
+    private async Task<AntRunResult> StopAsync(
         StopCondition stopCondition,
         OutcomeResult result,
         ExecutionContract contract,
@@ -1486,8 +1520,9 @@ public sealed class IdeAnt : IExecutionAnt
         UsageAccumulator usage,
         DateTimeOffset runStart,
         int steps,
-        int? lastTestExitCode,
-        FileBaseline testBaseline)
+        CriterionCommands criterionCommands,
+        FileBaseline testBaseline,
+        CancellationToken ct)
     {
         var lastActions = ledger
             .TakeLast(5)
@@ -1512,11 +1547,12 @@ public sealed class IdeAnt : IExecutionAnt
         // green test run) and a fresh-vs-fresh baseline (FileUnchangedCheck
         // always PASS even when files changed) — so the reported SuccessCriteria
         // contradicted the real post-edit verification in the ledger.
-        var criteria = EvaluateCriteria(
+        var criteria = await EvaluateCriteriaAsync(
             contract,
-            lastTestExitCode,
+            criterionCommands,
             testBaseline,
-            contract.Environment.WorkingDir);
+            contract.Environment.WorkingDir,
+            ct).ConfigureAwait(false);
 
         return new AntRunResult(
             Result: result,

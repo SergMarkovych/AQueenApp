@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
 
 namespace AQueen.App.Engine.Deliberation;
 
@@ -20,6 +21,19 @@ internal static class TriviallyTrueCriteria
     private static readonly Regex ShellMetacharacter = new(@"[|;&`<>\r\n]|\$\(", RegexOptions.CultureInvariant);
     private static readonly Regex Clause = new(@"^(?:(?<prop>[A-Za-z]+)(?<op>~|=))?(?<value>[^~=]+)$", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
     private static readonly HashSet<string> NameProperties = new(StringComparer.OrdinalIgnoreCase) { "FullyQualifiedName", "Name", "DisplayName" };
+
+    // The commands the contract's run_tests action may run: the allowlist a criterion command is checked against.
+    public static List<string> RunTestsCommands(ExecutionContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        return contract.AllowedActions
+            .Where(a => a.Kind == ActionKind.RunTests)
+            .SelectMany(a => a.Bounded.OfType<CommandBound>().Select(b => b.Command))
+            .ToList();
+    }
+
+    public static bool HasFilter(ExitCodeCheck check)
+        => check is not null && !string.IsNullOrWhiteSpace(check.Command) && FilterFlag.IsMatch(check.Command);
 
     public static bool WithinRunTestsBound(ExitCodeCheck check, IEnumerable<string> runTestsCommands)
     {
@@ -49,7 +63,7 @@ internal static class TriviallyTrueCriteria
 
     public static (FilterVerdict Verdict, string Expression) Filter(ExitCodeCheck check, IReadOnlyCollection<string> knownTests)
     {
-        if (check is null || string.IsNullOrWhiteSpace(check.Command) || !FilterFlag.IsMatch(check.Command))
+        if (!HasFilter(check))
         {
             return (FilterVerdict.NoFilter, null);
         }
