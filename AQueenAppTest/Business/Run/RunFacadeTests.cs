@@ -483,6 +483,22 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        public async Task AnswerAsync_CompileClarify_IsForbidden_AndResolvesNothing()
+        {
+            // Arrange: ADR-0022 Phase 4, a Live compile clarify; the HTTP API has no auth yet.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            _inputAwaiter.ParkOwnerOnly(runId, "Which test fails today?");
+
+            // Act
+            var result = await _facade.AnswerAsync(runId, "also add a test for X").ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.OwnerChannelOnly, result.Error.Code);
+            Assert.AreEqual(0, _inputAwaiter.Resolved.Count);
+        }
+
+        [TestMethod]
         public async Task AnswerAsync_NoPendingQuestion_FailsConflict()
         {
             // Arrange

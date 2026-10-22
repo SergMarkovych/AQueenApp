@@ -508,6 +508,56 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual("01k2abcd use option two", await parked.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
         }
 
+        // ADR-0022 Phase 4: a compile clarify takes its answer only from the run's own owner
+        // channel, and the answer's origin travels with it.
+        [TestMethod]
+        public async Task HandleAnswer_CompileClarify_OnTheRunsOwnChannel_ResolvesWithItsOrigin()
+        {
+            // Retrieve
+            var channelMap = new RunChannelMap();
+            channelMap.Set(ShortIdRunA, "chan-a");
+            var awaiter = BuildRealAwaiter(channelMap);
+            var parked = awaiter.AwaitOwnerAnswerAsync(ShortIdRunA, "Which test fails today?", TimeSpan.FromSeconds(30), CancellationToken.None);
+            var notifier = new RecordingRunCompletionNotifier { ActiveRunIds = [ShortIdRunA] };
+            var answer = ChannelAnswer("OrderTotalTests", "chan-a", null);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", answer), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, notifier: notifier, channelMap: channelMap);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            var resolved = await parked.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            Assert.AreEqual("OrderTotalTests", resolved.Text);
+            Assert.AreEqual("chan-a", resolved.Origin?.ChannelId);
+            Assert.AreEqual(answer.Id.ToString(), resolved.Origin?.InboundMessageId);
+        }
+
+        // ADR-0022 Phase 4: an unbound run's owner channel is the configured one; its compile
+        // clarify is not answerable from any other chat (the ordinary-await rule of AB#840
+        // does not apply), not even by naming its short id.
+        [TestMethod]
+        [DataRow(null, DisplayName = "plain answer")]
+        [DataRow("01K2ABCD", DisplayName = "short id")]
+        public async Task HandleAnswer_CompileClarifyOfAnUnboundRun_IsNotResolvedFromAnotherChat(string shortIdHint)
+        {
+            // Retrieve
+            var channelMap = new RunChannelMap();
+            var awaiter = BuildRealAwaiter(channelMap);
+            var parked = awaiter.AwaitOwnerAnswerAsync(ShortIdRunA, "Which test fails today?", TimeSpan.FromSeconds(30), CancellationToken.None);
+            var runIndex = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var comms = new FakeCommsClient(Poll(NextCursor: "c1", ChannelAnswer("01k2abcd also add a test for X", "aqueen", shortIdHint)), Poll(NextCursor: "c1"));
+            var consumer = Build(comms, new RecordingRunStarter(), awaiter, channelMap: channelMap, runIndex: runIndex);
+
+            // Capture
+            await consumer.PollLoopAsync(string.Empty, Stop(comms)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(parked.IsCompleted, "a compile clarify is answered from the owner channel only");
+            Assert.IsTrue(awaiter.TryResolveFromChannel(ShortIdRunA, "OrderTotalTests", new AnswerOrigin("owner", "m-1")), "the owner channel still can");
+            Assert.AreEqual("owner", (await parked.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false)).Origin?.ChannelId);
+        }
+
         // AB#840: an unbound run (HTTP-started, no channel) belongs to no project, so it is
         // in scope from ANY chat. With the shipped default ChannelId ("") and Comms always
         // stamping a channel key, a strict channel match would strand it until timeout.

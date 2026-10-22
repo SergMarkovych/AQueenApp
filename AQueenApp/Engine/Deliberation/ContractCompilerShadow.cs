@@ -21,6 +21,7 @@ public sealed class ContractCompilerShadow(
     IModelGateway gateway,
     Planner planner,
     RunStore runStore,
+    IKnownTestsLister knownTestsLister,
     IOptions<ContractCompilerOptions> options,
     ILogger<ContractCompiler> compilerLogger,
     ILogger<ContractCompilerShadow> logger) : IContractCompilerShadow
@@ -48,7 +49,17 @@ public sealed class ContractCompilerShadow(
         CompileShadowRecord record;
         try
         {
-            var context = new CompileContext { PinnedCriteria = planner.PinnedCriteria(workingDir, runId) };
+            // ADR-0022 Phase 4: the working dir's tests, so a --filter naming one can be checked;
+            // bounded by the shadow's own envelope as well as the criterion-run timeout.
+            var listing = await knownTestsLister
+                .ListAsync(planContract.Environment.TestCommand, workingDir, settings.ShadowTimeout, ct)
+                .ConfigureAwait(false);
+            var context = new CompileContext
+            {
+                PinnedCriteria = planner.PinnedCriteria(workingDir, runId),
+                KnownTests = listing.Tests,
+                KnownTestsUnavailable = !(listing.Listed && listing.Tests.Count > 0),
+            };
             pinned = context.PinnedCriteria.Count;
             var compiler = new ContractCompiler(shadowGateway, planner, options, compilerLogger);
             var outcome = await CompileWithinAsync(

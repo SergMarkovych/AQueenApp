@@ -107,8 +107,10 @@ public sealed class Queen
 
         // Deliberation: produce and seal the contract. ADR-0022 Phase 4: under Live the compiled
         // contract replaces Plan's; a refusal or an unanswered clarify ends the run from inside
-        // CompileAsync, so nothing below runs for it. Off and Shadow keep Plan.
-        var live = _compilerMode == ContractCompilerMode.Live;
+        // CompileAsync, so nothing below runs for it. Off and Shadow keep Plan. The mode is pinned
+        // per run: a resumed run keeps the path it first deliberated on, whatever the setting now.
+        var pin = await DeliberationPinAsync(runId, ct).ConfigureAwait(false);
+        var live = pin == DeliberationPin.Compiled || (pin == DeliberationPin.Fresh && _compilerMode == ContractCompilerMode.Live);
         ExecutionContract contract;
         if (live)
         {
@@ -117,7 +119,9 @@ public sealed class Queen
         }
         else
         {
-            contract = _planner.Plan(goal, workingDir, runId, domain);
+            contract = pin == DeliberationPin.Planned
+                ? await PlannedContractOnResumeAsync(runId, goal, workingDir, domain, ct).ConfigureAwait(false)
+                : _planner.Plan(goal, workingDir, runId, domain);
         }
 
         // validate_before_execute gate (AB#530): a sealed-but-invalid contract
@@ -155,7 +159,7 @@ public sealed class Queen
 
         // ADR-0022 Phase 3: Plan stays authoritative. The shadow only records what the
         // compiler would have done; it returns nothing, and a fault in it never reaches the run.
-        if (_compilerMode == ContractCompilerMode.Shadow)
+        if (!live && _compilerMode == ContractCompilerMode.Shadow)
         {
             await ObserveCompilerShadowAsync(runId, goal, workingDir, domain, contract, ct).ConfigureAwait(false);
         }
@@ -428,6 +432,62 @@ public sealed class Queen
         {
             _logger.LogError(ex, "Queuing the Light-lane audit for run {RunId} failed (forced: {Forced}).", request.RunId, force);
         }
+    }
+
+    internal enum DeliberationPin
+    {
+        Fresh,
+        Planned,
+        Compiled,
+    }
+
+    // A run that left a compile trace (a control-plane event on its ledger, or a compile record
+    // in its journal) was first deliberated Live; one with a contract.json or a journal and no
+    // such trace was planned; anything else has not deliberated yet. A planted compile trace can
+    // only send a planned run into CompileAsync, which never runs an unverified record.
+    private async Task<DeliberationPin> DeliberationPinAsync(Ulid runId, CancellationToken ct)
+    {
+        var ledger = await _runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+        var journal = await _runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
+        if (ledger.Any(ControlPlaneLedger.IsControlPlane)
+            || journal.Any(e => e.StepNumber == ControlPlaneLedger.StepNumber && e.Kind.StartsWith("compile_", StringComparison.Ordinal)))
+        {
+            return DeliberationPin.Compiled;
+        }
+
+        return journal.Count > 0 || File.Exists(Path.Combine(_runStore.RunDirectory(runId), "contract.json"))
+            ? DeliberationPin.Planned
+            : DeliberationPin.Fresh;
+    }
+
+    // A resumed planned run keeps its sealed contract.json, but only after checking it is what the
+    // Planner produces for this run (ids and seal timestamps aside): contract.json is unsigned and run
+    // code can rewrite it, so one that differs is dropped for a fresh Planner contract.
+    private async Task<ExecutionContract> PlannedContractOnResumeAsync(Ulid runId, string goal, string workingDir, DomainContext domain, CancellationToken ct)
+    {
+        var fresh = _planner.Plan(goal, workingDir, runId, domain);
+        ExecutionContract persisted;
+        try
+        {
+            persisted = await _runStore.ReadContractAsync(runId, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "The sealed contract of resumed run {RunId} could not be read; it continues on a fresh Planner contract.", runId);
+            return fresh;
+        }
+
+        if (persisted is not null)
+        {
+            var aligned = fresh with { ContractId = persisted.ContractId, TaskId = persisted.TaskId, CreatedAt = persisted.CreatedAt, SealedAt = persisted.SealedAt, ExpiresAt = persisted.ExpiresAt };
+            if (string.Equals(AcceptanceRefs.ContractRef(aligned), AcceptanceRefs.ContractRef(persisted), StringComparison.Ordinal))
+            {
+                return persisted;
+            }
+        }
+
+        _logger.LogWarning("The sealed contract of resumed run {RunId} is not the Planner's; it continues on a fresh Planner contract.", runId);
+        return fresh;
     }
 
     // ADR-0023 D2: only a class above the Planner default is a raise; Medium is the default.

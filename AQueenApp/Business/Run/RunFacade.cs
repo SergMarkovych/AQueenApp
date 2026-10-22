@@ -295,6 +295,13 @@ namespace AQueen.App.Business.Run
                 return Result.Fail(RunErrorCodes.AnswerRequired, "answer is required.");
             }
 
+            // ADR-0022 Phase 4: a compile clarify steers the contract, so only the run's owner
+            // channel may answer it; this endpoint has no auth yet.
+            if (inputAwaiter.IsOwnerChannelOnly(runId))
+            {
+                return Result.Fail(RunErrorCodes.OwnerChannelOnly, $"run {runId} is waiting on a contract clarification, which only its owner channel can answer.");
+            }
+
             // TryResolve is false when nothing is parked for the run, or the question
             // was already answered / timed out / cancelled.
             if (inputAwaiter.TryResolve(runId, answer))

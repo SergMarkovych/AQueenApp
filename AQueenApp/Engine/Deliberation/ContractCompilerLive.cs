@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -35,6 +36,7 @@ public sealed class ContractCompilerLive(
     IRunInputAwaiter inputAwaiter,
     IRunPhaseRecorder phaseRecorder,
     ICompilerRefusalNotifier refusalNotifier,
+    IKnownTestsLister knownTestsLister,
     IOptions<ContractCompilerOptions> options,
     ILogger<ContractCompiler> compilerLogger,
     ILogger<ContractCompilerLive> logger) : IContractCompilerLive
@@ -61,15 +63,27 @@ public sealed class ContractCompilerLive(
         var settings = options.Value;
         var journal = await CompileJournal.LoadAsync(runStore, runId, ct).ConfigureAwait(false);
         var pinned = planner.PinnedCriteria(workingDir, runId);
-        var floor = planner.Plan(goal, workingDir, runId, domain).RiskClass;
+        var plan = planner.Plan(goal, workingDir, runId, domain);
+        var floor = plan.RiskClass;
+        KnownTestsListing listing = null;
         var answers = new List<string>();
 
         for (var round = 0; ; round++)
         {
             var clarifyRounds = round;
             var intent = IntentWithClarifications(goal, answers);
-            var (result, _) = await journal
-                .RunAsync(RoundKind + clarifyRounds, token => CompileRoundAsync(runId, intent, workingDir, domain, pinned, clarifyRounds, floor, settings, token), ct)
+
+            // A fault-derived refusal is not journaled, so a resumed run compiles again.
+            var (result, replayed) = await journal
+                .RunAsync(
+                    RoundKind + clarifyRounds,
+                    async token =>
+                    {
+                        listing ??= await ListTestsAsync(plan, workingDir, token).ConfigureAwait(false);
+                        return await CompileRoundAsync(runId, intent, workingDir, domain, pinned, clarifyRounds, floor, listing, settings, token).ConfigureAwait(false);
+                    },
+                    ct,
+                    journalIf: r => !r.Fault)
                 .ConfigureAwait(false);
 
             switch (result.Status)
@@ -77,14 +91,23 @@ public sealed class ContractCompilerLive(
                 case StatusCompiled:
                     // Re-applied on replay too: a journaled contract is held to the same floor.
                     var contract = RaiseToFloor(result.Contract, floor, runId);
-                    await RecordOnceAsync(journal, clarifyRounds, token => AppendAsync(
-                        Entry(runId, contract, ControlPlaneLedger.ContractCompiled, new JsonObject
+                    var contractRef = AcceptanceRefs.ContractRef(contract);
+                    if (replayed)
+                    {
+                        // The journal is unsigned and writable by run code: a journaled contract runs
+                        // only when a signed contract.compiled event on this run's chain names it.
+                        await RequireLedgerBackingAsync(runId, ControlPlaneLedger.ContractCompiled, "contract_ref", contractRef, null, clarifyRounds, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await AppendAsync(Entry(runId, contract, ControlPlaneLedger.ContractCompiled, new JsonObject
                         {
                             ["intent_hash"] = result.IntentHash,
-                            ["contract_ref"] = AcceptanceRefs.ContractRef(contract),
+                            ["contract_ref"] = contractRef,
                             ["drafts"] = result.Drafts,
                             ["clarify_rounds"] = clarifyRounds,
-                        }, VerificationStatus.Pass, "contract compiled"), token), ct).ConfigureAwait(false);
+                        }, VerificationStatus.Pass, "contract compiled"), ct).ConfigureAwait(false);
+                    }
                     logger.LogInformation(
                         "Run {RunId} compiled its contract after {ClarifyRounds} clarify round(s) and {Drafts} draft(s); risk {RiskClass}.",
                         runId, clarifyRounds, result.Drafts, contract.RiskClass);
@@ -104,16 +127,34 @@ public sealed class ContractCompilerLive(
                             ["triggers"] = JsonSerializer.SerializeToNode(result.Triggers ?? [], AQueenJson.Options),
                         }, VerificationStatus.Partial, $"clarify round {asked} of {CompileContext.MaxClarifyRounds} sent to the owner"), token).ConfigureAwait(false);
                     }, ct).ConfigureAwait(false);
-                    var (answer, _) = await journal
-                        .RunAsync(AnswerKind + asked, token => AwaitAnswerAsync(runId, ClarifyMessage(runId, result.Questions, asked), asked, settings.ClarifyTimeout, token), ct)
+
+                    // The answer's ledger event (with its origin) is written before the journal
+                    // entry, so a journaled answer the ledger does not back is a forgery.
+                    var (answer, answerReplayed) = await journal
+                        .RunAsync(AnswerKind + asked, async token =>
+                        {
+                            var owner = await AwaitAnswerAsync(runId, ClarifyMessage(runId, result.Questions, asked), asked, settings.ClarifyTimeout, token).ConfigureAwait(false);
+                            await AppendAsync(Entry(runId, null, ControlPlaneLedger.ClarifyAnswered, new JsonObject
+                            {
+                                ["round"] = asked,
+                                ["answer_hash"] = AcceptanceRefs.ContentRef(owner.Text ?? string.Empty),
+                                ["channel"] = owner.Origin?.ChannelId,
+                                ["inbound_message_id"] = owner.Origin?.InboundMessageId,
+                            }, VerificationStatus.Pass, $"clarify round {asked} answered from the owner channel"), token).ConfigureAwait(false);
+                            return owner.Text;
+                        }, ct)
                         .ConfigureAwait(false);
+                    if (answerReplayed)
+                    {
+                        await RequireLedgerBackingAsync(runId, ControlPlaneLedger.ClarifyAnswered, "answer_hash", AcceptanceRefs.ContentRef(answer ?? string.Empty), asked, clarifyRounds, ct).ConfigureAwait(false);
+                    }
                     answers.Add(answer);
                     continue;
 
                 case StatusRefused:
                     var code = result.RefusalCode ?? CompileRefusalCode.DraftInvalid;
                     var detail = string.IsNullOrWhiteSpace(result.RefusalDetail) ? "refused" : result.RefusalDetail;
-                    await RecordOnceAsync(journal, clarifyRounds, token => AppendAsync(
+                    Func<CancellationToken, Task> appendRefusal = token => AppendAsync(
                         Entry(runId, null, ControlPlaneLedger.ContractRefused, new JsonObject
                         {
                             ["reason_code"] = ContractRefusedException.WireName(code),
@@ -121,7 +162,16 @@ public sealed class ContractCompilerLive(
                             ["intent_hash"] = result.IntentHash,
                             ["drafts"] = result.Drafts,
                             ["clarify_rounds"] = clarifyRounds,
-                        }, VerificationStatus.Fail, $"refused: {ContractRefusedException.WireName(code)}"), token), ct).ConfigureAwait(false);
+                        }, VerificationStatus.Fail, $"refused: {ContractRefusedException.WireName(code)}"), token);
+                    if (result.Fault)
+                    {
+                        // Not journaled, like the round: a retry may compile this round after all.
+                        await appendRefusal(ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await RecordOnceAsync(journal, clarifyRounds, appendRefusal, ct).ConfigureAwait(false);
+                    }
                     if (code == CompileRefusalCode.GovernanceWeakening)
                     {
                         await journal
@@ -134,6 +184,94 @@ public sealed class ContractCompilerLive(
                 default:
                     throw new InvalidOperationException($"journaled compile round {clarifyRounds} of run {runId} has status '{result.Status}', which is outside the ADR-0022 catalogue");
             }
+        }
+    }
+
+    // A replayed compile record (contract or answer) must be named by a signed control-plane
+    // event of this run on a chain that verifies end to end, or the run is refused draft_invalid
+    // and nothing executes. Covers a kill between the journal write and the ledger append too.
+    private async Task RequireLedgerBackingAsync(Ulid runId, string eventName, string field, string expected, int? round, int clarifyRounds, CancellationToken ct)
+    {
+        var reason = await UnbackedReasonAsync(runId, eventName, field, expected, round, ct).ConfigureAwait(false);
+        if (reason is null)
+        {
+            return;
+        }
+
+        var detail = $"compile_replay_unverified: {reason}; the run never executes an unverified compile record";
+        logger.LogError("Run {RunId} replayed a compile record the ledger does not back ({Reason}); refusing.", runId, reason);
+        await AppendAsync(Entry(runId, null, ControlPlaneLedger.ContractRefused, new JsonObject
+        {
+            ["reason_code"] = ContractRefusedException.WireName(CompileRefusalCode.DraftInvalid),
+            ["detail"] = detail,
+            ["clarify_rounds"] = clarifyRounds,
+        }, VerificationStatus.Fail, "refused: draft_invalid"), ct).ConfigureAwait(false);
+        throw new ContractRefusedException(CompileRefusalCode.DraftInvalid, detail);
+    }
+
+    private async Task<string> UnbackedReasonAsync(Ulid runId, string eventName, string field, string expected, int? round, CancellationToken ct)
+    {
+        if (!runStore.HasLedgerSigner)
+        {
+            return "the ledger is not signed, so the journal cannot be checked against it";
+        }
+
+        IReadOnlyList<ExecutionLedgerEntry> ledger;
+        try
+        {
+            ledger = await runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+        }
+        catch (LedgerChainVerificationException)
+        {
+            return "the ledger failed its chain check";
+        }
+
+        if (ledger.Any(e => e.EntryHmac is null))
+        {
+            return "the ledger has unsigned entries";
+        }
+
+        var backed = ledger.Any(e =>
+            ControlPlaneLedger.IsControlPlane(e)
+            && e.RunId.Equals(runId)
+            && string.Equals(e.ObservedState?.SchemaRef, eventName, StringComparison.Ordinal)
+            && string.Equals(PayloadString(e, field), expected, StringComparison.Ordinal)
+            && (round is null || PayloadInt(e, "round") == round));
+        return backed ? null : $"no signed {eventName} event on the ledger names it";
+    }
+
+    private static string PayloadString(ExecutionLedgerEntry entry, string field)
+        => entry.ObservedState?.Payload is { ValueKind: JsonValueKind.Object } payload
+            && payload.TryGetProperty(field, out var value)
+            && value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+
+    private static int? PayloadInt(ExecutionLedgerEntry entry, string field)
+        => entry.ObservedState?.Payload is { ValueKind: JsonValueKind.Object } payload
+            && payload.TryGetProperty(field, out var value)
+            && value.ValueKind == JsonValueKind.Number
+            && value.TryGetInt32(out var number)
+                ? number
+                : null;
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "A listing that cannot run only makes a --filter undecidable (repair class); it must not fail the run.")]
+    private async Task<KnownTestsListing> ListTestsAsync(ExecutionContract plan, string workingDir, CancellationToken ct)
+    {
+        try
+        {
+            return await knownTestsLister.ListAsync(plan.Environment?.TestCommand, workingDir, null, ct).ConfigureAwait(false)
+                ?? KnownTestsListing.Unavailable("no listing");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Listing the tests for the compile failed; --filter criteria are repair-class.");
+            return KnownTestsListing.Unavailable(ex.GetType().Name);
         }
     }
 
@@ -175,12 +313,20 @@ public sealed class ContractCompilerLive(
         IReadOnlyList<SuccessCriterion> pinned,
         int clarifyRounds,
         RiskClass floor,
+        KnownTestsListing listing,
         ContractCompilerOptions settings,
         CancellationToken ct)
     {
         var counting = new DraftCountingGateway(gateway);
         var compiler = new ContractCompiler(counting, planner, options, compilerLogger);
-        var context = new CompileContext { PinnedCriteria = pinned, ClarifyRounds = clarifyRounds };
+        var context = new CompileContext
+        {
+            PinnedCriteria = pinned,
+            ClarifyRounds = clarifyRounds,
+            KnownTests = listing.Tests,
+            KnownTestsUnavailable = !(listing.Listed && listing.Tests.Count > 0),
+        };
+        var intentHash = AcceptanceRefs.ContentRef(intent);
         CompileOutcome outcome;
         try
         {
@@ -192,22 +338,18 @@ public sealed class ContractCompilerLive(
         {
             throw;
         }
-        catch (TimeoutException)
+        catch (TimeoutException ex)
         {
             logger.LogError("The compiler did not finish round {Round} of run {RunId} within {TimeoutSeconds}s; refusing.", clarifyRounds, runId, settings.CompileTimeoutSeconds);
-            outcome = new CompileOutcome.Refused(
-                CompileRefusalCode.DraftInvalid,
-                $"the compiler did not finish within {settings.CompileTimeoutSeconds.ToString(CultureInfo.InvariantCulture)}s; a run never starts on a partial contract");
+            return Fault(ex, $"the compiler did not finish within {settings.CompileTimeoutSeconds.ToString(CultureInfo.InvariantCulture)}s; a run never starts on a partial contract", counting.Calls, intentHash);
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "The compiler failed on round {Round} of run {RunId}; refusing.", clarifyRounds, runId);
-            outcome = new CompileOutcome.Refused(
-                CompileRefusalCode.DraftInvalid,
-                $"the compiler failed ({ex.GetType().Name}); a run never starts on a partial contract");
+            return Fault(ex, "the compiler failed; a run never starts on a partial contract", counting.Calls, intentHash);
         }
 
-        return Describe(outcome, clarifyRounds, floor, counting.Calls, AcceptanceRefs.ContentRef(intent), runId);
+        return Describe(outcome, clarifyRounds, floor, counting.Calls, intentHash, runId);
     }
 
     private CompileRound Describe(CompileOutcome outcome, int clarifyRounds, RiskClass floor, int drafts, string intentHash, Ulid runId)
@@ -263,6 +405,11 @@ public sealed class ContractCompilerLive(
         return contract with { RiskClass = floor };
     }
 
+    // A fault is not the intent's doing: refused draft_invalid now (fail closed), never journaled,
+    // and marked compile_fault:<type> so the bench can tell it from a real refusal.
+    private static CompileRound Fault(Exception ex, string detail, int drafts, string intentHash)
+        => Refused(CompileRefusalCode.DraftInvalid, $"compile_fault:{ex.GetType().Name}: {detail}", drafts, intentHash) with { Fault = true };
+
     private static CompileRound Refused(CompileRefusalCode code, string detail, int drafts, string intentHash) => new()
     {
         Status = StatusRefused,
@@ -272,14 +419,14 @@ public sealed class ContractCompilerLive(
         IntentHash = intentHash,
     };
 
-    private async Task<string> AwaitAnswerAsync(Ulid runId, string message, int round, TimeSpan timeout, CancellationToken ct)
+    private async Task<OwnerAnswer> AwaitAnswerAsync(Ulid runId, string message, int round, TimeSpan timeout, CancellationToken ct)
     {
         var since = DateTimeOffset.UtcNow;
         var waited = Stopwatch.StartNew();
         phaseRecorder.BeginOwnerWait(runId, since, since + timeout);
         try
         {
-            return await inputAwaiter.AwaitAnswerAsync(runId.ToString(), message, timeout, ct).ConfigureAwait(false);
+            return await inputAwaiter.AwaitOwnerAnswerAsync(runId.ToString(), message, timeout, ct).ConfigureAwait(false);
         }
         catch (TimeoutException ex)
         {
@@ -344,6 +491,8 @@ public sealed class ContractCompilerLive(
         public int Drafts { get; init; }
 
         public string IntentHash { get; init; }
+
+        public bool Fault { get; init; }
     }
 
     private sealed class DraftCountingGateway(IModelGateway inner) : IModelGateway
@@ -386,7 +535,7 @@ public sealed class ContractCompilerLive(
             return new CompileJournal(runStore, runId, replay);
         }
 
-        public async Task<(T Value, bool Replayed)> RunAsync<T>(string kind, Func<CancellationToken, Task<T>> activity, CancellationToken ct)
+        public async Task<(T Value, bool Replayed)> RunAsync<T>(string kind, Func<CancellationToken, Task<T>> activity, CancellationToken ct, Func<T, bool> journalIf = null)
         {
             if (_replay.TryGetValue(kind, out var json))
             {
@@ -396,6 +545,11 @@ public sealed class ContractCompilerLive(
             }
 
             var value = await activity(ct).ConfigureAwait(false);
+            if (journalIf is not null && !journalIf(value))
+            {
+                return (value, false);
+            }
+
             var result = JsonSerializer.Serialize(value, AQueenJson.Options);
             await _runStore
                 .AppendActivityAsync(new ActivityJournalEntry(_runId, ControlPlaneLedger.StepNumber, kind, result, DateTimeOffset.UtcNow), ct)

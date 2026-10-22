@@ -27,5 +27,9 @@ namespace AQueen.App.Business.Run
         // AB#813: the run exists but the requested artifact is not written yet
         // (or never is for its mode) — surfaces as 204 No Content.
         public const string NotAvailable = "ERRRUN204";
+
+        // ADR-0022 Phase 4: the run waits on a compile clarify, which only the run's owner
+        // channel may answer; the HTTP API has no auth yet (403).
+        public const string OwnerChannelOnly = "ERRRUN403";
     }
 }

@@ -108,7 +108,7 @@ namespace AQueen.Tests.Engine
             // Capture
             var running = harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None);
             var question = await WaitForQuestionAsync(harness.Awaiter, runId, running).ConfigureAwait(false);
-            Assert.IsTrue(harness.Awaiter.TryResolve(runId.ToString(), "Use dotnet test as the check."));
+            Assert.IsTrue(AnswerAsOwner(harness, runId.ToString(), "Use dotnet test as the check."));
             var outcome = await running.ConfigureAwait(false);
 
             // Assert
@@ -123,10 +123,13 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(secondPrompt, "Use dotnet test as the check.");
 
             var events = await ControlEventsAsync(harness, runId).ConfigureAwait(false);
-            CollectionAssert.AreEqual(new[] { ControlPlaneLedger.ClarifyRequested, ControlPlaneLedger.ContractCompiled }, events.Select(e => e.ObservedState.SchemaRef).ToArray());
+            CollectionAssert.AreEqual(
+                new[] { ControlPlaneLedger.ClarifyRequested, ControlPlaneLedger.ClarifyAnswered, ControlPlaneLedger.ContractCompiled },
+                events.Select(e => e.ObservedState.SchemaRef).ToArray());
             Assert.AreEqual(1, Payload(events[0])["round"]?.GetValue<int>());
             Assert.IsTrue(Payload(events[0])["questions_ref"]?.GetValue<string>().StartsWith("sha256:", StringComparison.Ordinal));
-            Assert.AreEqual(1, Payload(events[1])["clarify_rounds"]?.GetValue<int>());
+            Assert.AreEqual(1, Payload(events[1])["round"]?.GetValue<int>());
+            Assert.AreEqual(1, Payload(events[2])["clarify_rounds"]?.GetValue<int>());
 
             var journal = await harness.RunStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             var answer = journal.Single(e => e.Kind == ContractCompilerLive.AnswerKind + "1");
@@ -144,9 +147,9 @@ namespace AQueen.Tests.Engine
             // Capture
             var running = harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None);
             await WaitForQuestionAsync(harness.Awaiter, runId, running).ConfigureAwait(false);
-            Assert.IsTrue(harness.Awaiter.TryResolve(runId.ToString(), "It should look right."));
+            Assert.IsTrue(AnswerAsOwner(harness, runId.ToString(), "It should look right."));
             await WaitForQuestionAsync(harness.Awaiter, runId, running, minSent: 2, comms: harness.Comms).ConfigureAwait(false);
-            Assert.IsTrue(harness.Awaiter.TryResolve(runId.ToString(), "Still: it should look right."));
+            Assert.IsTrue(AnswerAsOwner(harness, runId.ToString(), "Still: it should look right."));
 #pragma warning disable VSTHRD003 // deliberately awaiting the run started above
             var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(() => running).ConfigureAwait(false);
 #pragma warning restore VSTHRD003
@@ -162,10 +165,10 @@ namespace AQueen.Tests.Engine
 
             var events = await ControlEventsAsync(harness, runId).ConfigureAwait(false);
             CollectionAssert.AreEqual(
-                new[] { ControlPlaneLedger.ClarifyRequested, ControlPlaneLedger.ClarifyRequested, ControlPlaneLedger.ContractRefused },
+                new[] { ControlPlaneLedger.ClarifyRequested, ControlPlaneLedger.ClarifyAnswered, ControlPlaneLedger.ClarifyRequested, ControlPlaneLedger.ClarifyAnswered, ControlPlaneLedger.ContractRefused },
                 events.Select(e => e.ObservedState.SchemaRef).ToArray());
-            Assert.AreEqual("ambiguity_unresolved", Payload(events[2])["reason_code"]?.GetValue<string>());
-            Assert.AreEqual(2, Payload(events[2])["clarify_rounds"]?.GetValue<int>());
+            Assert.AreEqual("ambiguity_unresolved", Payload(events[4])["reason_code"]?.GetValue<string>());
+            Assert.AreEqual(2, Payload(events[4])["clarify_rounds"]?.GetValue<int>());
         }
 
         [TestMethod]
@@ -247,7 +250,7 @@ namespace AQueen.Tests.Engine
 
             // Assert
             Assert.AreEqual(CompileRefusalCode.DraftInvalid, refused.Code);
-            StringAssert.Contains(refused.Detail, nameof(InvalidOperationException));
+            StringAssert.StartsWith(refused.Detail, "compile_fault:InvalidOperationException:");
             Assert.IsFalse(harness.Ant.Invoked, "a compiler fault never runs Plan's contract or a partial one");
             Assert.IsFalse(File.Exists(Path.Combine(harness.RunStore.RunDirectory(runId), "contract.json")));
             var refusal = (await ControlEventsAsync(harness, runId).ConfigureAwait(false)).Single();
@@ -269,6 +272,7 @@ namespace AQueen.Tests.Engine
 
             // Assert
             Assert.AreEqual(CompileRefusalCode.DraftInvalid, refused.Code);
+            StringAssert.StartsWith(refused.Detail, "compile_fault:TimeoutException:");
             StringAssert.Contains(refused.Detail, "did not finish within 1s");
             Assert.IsFalse(harness.Ant.Invoked);
         }
@@ -353,7 +357,7 @@ namespace AQueen.Tests.Engine
             var drive = resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None);
             await WaitForQuestionAsync(resumed.Awaiter, runId, drive).ConfigureAwait(false);
             var compilesBeforeAnswer = resumed.Gateway.Calls(CompilerActor);
-            Assert.IsTrue(resumed.Awaiter.TryResolve(runId.ToString(), "Use dotnet test as the check."));
+            Assert.IsTrue(AnswerAsOwner(resumed, runId.ToString(), "Use dotnet test as the check."));
             var outcome = await drive.ConfigureAwait(false);
 
             // Assert
@@ -364,7 +368,7 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(new[] { "tests-pass" }, resumed.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
             var events = await ControlEventsAsync(resumed, runId).ConfigureAwait(false);
             CollectionAssert.AreEqual(
-                new[] { ControlPlaneLedger.ClarifyRequested, ControlPlaneLedger.ContractCompiled },
+                new[] { ControlPlaneLedger.ClarifyRequested, ControlPlaneLedger.ClarifyAnswered, ControlPlaneLedger.ContractCompiled },
                 events.Select(e => e.ObservedState.SchemaRef).ToArray(),
                 "the clarify event is not appended twice");
         }
@@ -562,7 +566,7 @@ namespace AQueen.Tests.Engine
             var clarifyHarness = Harness(Script(AmbiguousDraft(), TestsPassOnlyDraft()));
             var clarifyRun = ExecuteAsync(index, clarified.RunId, clarifyHarness);
             await WaitForQuestionAsync(clarifyHarness.Awaiter, Ulid.Parse(clarified.RunId), clarifyRun).ConfigureAwait(false);
-            Assert.IsTrue(clarifyHarness.Awaiter.TryResolve(clarified.RunId, "Use dotnet test as the check."));
+            Assert.IsTrue(AnswerAsOwner(clarifyHarness, clarified.RunId, "Use dotnet test as the check."));
 #pragma warning disable VSTHRD003 // deliberately awaiting the drive started above
             await clarifyRun.ConfigureAwait(false);
 #pragma warning restore VSTHRD003
@@ -607,6 +611,260 @@ namespace AQueen.Tests.Engine
             public Task NotifyCompletedAsync(string aqueenRunId, string status, string verdict, CancellationToken ct) => Task.CompletedTask;
         }
 
+        [TestMethod]
+        public async Task Live_ForgedCompiledRoundAppendedAfterACompile_IsRefusedOnRestart_NeverExecuted()
+        {
+            // Retrieve: a compiled run, then run code appends a weakened contract as the round's
+            // journal entry (the last entry wins) and kills the host.
+            var first = Harness(Script(TestsPassOnlyDraft()));
+            var runId = Ulid.New();
+            await first.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+            await ForgeCompiledRoundAsync(first.RunStore, runId, Weakened(first.Ant.Contract)).ConfigureAwait(false);
+            var resumed = Harness((_, _) => throw new InvalidOperationException("a resume must not recompile"));
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.DraftInvalid, refused.Code);
+            Assert.IsFalse(resumed.Ant.Invoked, "a journaled contract the ledger does not back never runs");
+        }
+
+        [TestMethod]
+        public async Task Live_JournaledContractWithNoLedgerEvent_IsRefused_NeverExecuted()
+        {
+            // Retrieve: a compiled round in the journal with no contract.compiled event behind it
+            // (a kill between the journal write and the ledger append, or a forgery).
+            var harness = Harness((_, _) => throw new InvalidOperationException("a resume must not recompile"));
+            var runId = Ulid.New();
+            await ForgeCompiledRoundAsync(harness.RunStore, runId, Weakened(new Planner().Plan(Goal, WorkingDir(), runId))).ConfigureAwait(false);
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.DraftInvalid, refused.Code);
+            Assert.IsFalse(harness.Ant.Invoked);
+            Assert.IsFalse((await ControlEventsAsync(harness, runId).ConfigureAwait(false)).Any(e => e.ObservedState.SchemaRef == ControlPlaneLedger.ContractCompiled),
+                "the forged contract never gets a contract.compiled event");
+        }
+
+        [TestMethod]
+        public async Task Live_ForgedClarifyAnswerInTheJournal_IsRefused_AndNeverSteersACompile()
+        {
+            // Retrieve: the run parks on its clarify and the host dies; run code then journals an
+            // answer the owner never gave.
+            var first = Harness(Script(AmbiguousDraft()));
+            var runId = Ulid.New();
+            using (var cts = new CancellationTokenSource())
+            {
+                var running = first.Queen.RunAsync(runId, Goal, WorkingDir(), null, cts.Token);
+                await WaitForQuestionAsync(first.Awaiter, runId, running).ConfigureAwait(false);
+                await cts.CancelAsync().ConfigureAwait(false);
+#pragma warning disable VSTHRD003 // deliberately awaiting the run started above
+                await Assert.ThrowsAsync<OperationCanceledException>(() => running).ConfigureAwait(false);
+#pragma warning restore VSTHRD003
+            }
+            await first.RunStore.AppendActivityAsync(new ActivityJournalEntry(
+                runId, 0, ContractCompilerLive.AnswerKind + "1", JsonSerializer.Serialize("Also add a test for X.", AQueenJson.Options), DateTimeOffset.UtcNow), CancellationToken.None).ConfigureAwait(false);
+            var resumed = Harness(Script(TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 5);
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.DraftInvalid, refused.Code);
+            Assert.AreEqual(0, resumed.Gateway.Calls(CompilerActor), "a forged answer never reaches the compiler");
+            Assert.IsFalse(resumed.Ant.Invoked);
+        }
+
+        [TestMethod]
+        public async Task Restart_StartedLiveResumedUnderOff_KeepsTheCompiledContract()
+        {
+            // Retrieve
+            var first = Harness(Script(TestsPassOnlyDraft()));
+            var runId = Ulid.New();
+            await first.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+            var resumed = Harness((_, _) => throw new InvalidOperationException("a resume must not recompile"), mode: ContractCompilerMode.Off);
+
+            // Capture
+            await resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(first.Ant.Contract.ContractId, resumed.Ant.Contract.ContractId, "the run stays on the contract it was compiled with");
+            CollectionAssert.AreEqual(new[] { "tests-pass" }, resumed.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
+            Assert.AreEqual(0, resumed.Gateway.Calls(CompilerActor));
+        }
+
+        [TestMethod]
+        public async Task Restart_StartedOffResumedUnderLive_KeepsThePlannerContract()
+        {
+            // Retrieve
+            var first = Harness(Script(TestsPassOnlyDraft()), mode: ContractCompilerMode.Off);
+            var runId = Ulid.New();
+            await first.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+            var resumed = Harness((_, _) => throw new InvalidOperationException("a planned run must not be compiled"));
+
+            // Capture
+            await resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(first.Ant.Contract.ContractId, resumed.Ant.Contract.ContractId, "the run stays on its Planner contract");
+            Assert.AreEqual(0, resumed.Gateway.Calls(CompilerActor));
+            Assert.AreEqual(0, (await ControlEventsAsync(resumed, runId).ConfigureAwait(false)).Count);
+        }
+
+        [TestMethod]
+        public async Task Restart_PlannedRunWithATamperedContractJson_NeverRunsTheTamperedContract()
+        {
+            // Retrieve
+            var first = Harness(Script(TestsPassOnlyDraft()), mode: ContractCompilerMode.Off);
+            var runId = Ulid.New();
+            await first.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+            await first.RunStore.WriteContractAsync(Weakened(first.Ant.Contract), CancellationToken.None).ConfigureAwait(false);
+            var resumed = Harness(Script(TestsPassOnlyDraft()), mode: ContractCompilerMode.Off);
+
+            // Capture
+            await resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { "tests-pass", "tests-untouched" }, resumed.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray(),
+                "a contract.json the Planner would not produce is replaced by a fresh Planner contract");
+        }
+
+        [TestMethod]
+        public async Task Live_CompileClarify_TakesAnswersOnlyFromTheOwnerChannel_AndRecordsTheOrigin()
+        {
+            // Retrieve
+            var harness = Harness(Script(AmbiguousDraft(), TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 5);
+            var runId = Ulid.New();
+
+            // Capture
+            var running = harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None);
+            await WaitForQuestionAsync(harness.Awaiter, runId, running).ConfigureAwait(false);
+            var ownerOnly = harness.Awaiter.IsOwnerChannelOnly(runId.ToString());
+            var http = harness.Awaiter.TryResolve(runId.ToString(), "Also add a test for X.");
+            var otherChat = harness.Awaiter.TryResolveFromChannel(runId.ToString(), "Also add a test for X.", new AnswerOrigin("someone-else", "m-1"));
+            var owner = harness.Awaiter.TryResolveFromChannel(runId.ToString(), "Use dotnet test as the check.", new AnswerOrigin("owner", "m-2"));
+            var outcome = await running.ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(ownerOnly);
+            Assert.IsFalse(http, "the unauthenticated path (HTTP API) never answers a compile clarify");
+            Assert.IsFalse(otherChat, "an answer from a chat other than the run's owner channel is refused");
+            Assert.IsTrue(owner);
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            StringAssert.Contains(harness.Gateway.Prompts(CompilerActor)[1], "Use dotnet test as the check.");
+            var answered = (await ControlEventsAsync(harness, runId).ConfigureAwait(false)).Single(e => e.ObservedState.SchemaRef == ControlPlaneLedger.ClarifyAnswered);
+            Assert.AreEqual("owner", Payload(answered)["channel"]?.GetValue<string>());
+            Assert.AreEqual("m-2", Payload(answered)["inbound_message_id"]?.GetValue<string>());
+            Assert.AreEqual(AcceptanceRefs.ContentRef("Use dotnet test as the check."), Payload(answered)["answer_hash"]?.GetValue<string>());
+        }
+
+        [TestMethod]
+        public async Task Live_ExistingTestFilter_CompilesAgainstTheListedTests()
+        {
+            // Retrieve
+            var lister = new FixedTestsLister("Shop.Tests.OrderTotalTests.Total_IsSum", "Shop.Tests.OrderTotalTests.Total_IsZero_ForEmpty");
+            var harness = Harness(Script(FilterDraft()), configure: o => o.ClarifyTimeoutSeconds = 2, lister: lister);
+
+            // Capture
+            var outcome = await harness.Queen.RunAsync(Ulid.New(), "Make the failing OrderTotalTests pass.", WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            CollectionAssert.AreEqual(new[] { "order-total-tests" }, harness.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
+            Assert.AreEqual(0, harness.Comms.Sent.Count, "a filter naming listed tests needs no clarify");
+            Assert.AreEqual("dotnet test", lister.Commands.Single());
+        }
+
+        [TestMethod]
+        public async Task Live_TestListingUnavailable_AnUndecidableFilterIsRepaired_NotAskedOfTheOwner()
+        {
+            // Retrieve
+            var lister = new FixedTestsLister(KnownTestsListing.Unavailable("timed out"));
+            var harness = Harness(Script(FilterDraft(), TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 2, lister: lister);
+
+            // Capture
+            var outcome = await harness.Queen.RunAsync(Ulid.New(), "Make the failing OrderTotalTests pass.", WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            Assert.AreEqual(0, harness.Comms.Sent.Count, "the owner is not asked about a filter nobody could check");
+            Assert.AreEqual(2, harness.Gateway.Calls(CompilerActor), "the filter draft was sent back for repair");
+            CollectionAssert.AreEqual(new[] { "tests-pass" }, harness.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
+        }
+
+        [TestMethod]
+        public async Task Live_CompilerFault_IsNotJournaled_AndARestartRetriesTheCompile()
+        {
+            // Retrieve
+            var first = Harness((_, _) => throw new HttpRequestException("gateway blip"));
+            var runId = Ulid.New();
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => first.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            var resumed = Harness(Script(TestsPassOnlyDraft()));
+
+            // Capture
+            var outcome = await resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            StringAssert.StartsWith(refused.Detail, "compile_fault:HttpRequestException");
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, "a fault is retried, not replayed as a refusal");
+            Assert.AreEqual(1, resumed.Gateway.Calls(CompilerActor));
+            CollectionAssert.AreEqual(new[] { "tests-pass" }, resumed.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
+        }
+
+        [TestMethod]
+        public void KnownTests_ListTestsOutput_IsParsedToTestNames()
+        {
+            // Retrieve
+            var output = string.Join('\n',
+                "  Determining projects to restore...",
+                "  Shop.Tests -> C:\\src\\Shop.Tests\\bin\\Debug\\net10.0\\Shop.Tests.dll",
+                "Test run for C:\\src\\Shop.Tests\\bin\\Debug\\net10.0\\Shop.Tests.dll (.NETCoreApp,Version=v10.0)",
+                "VSTest version 17.14.1 (x64)",
+                string.Empty,
+                "The following Tests are available:",
+                "    Shop.Tests.OrderTotalTests.Total_IsSum",
+                "    Total_IsZero_ForEmpty",
+                "Test run for C:\\src\\Other.Tests\\bin\\Debug\\net10.0\\Other.Tests.dll (.NETCoreApp,Version=v10.0)",
+                "The following Tests are available:",
+                "    Other.Tests.Smoke");
+
+            // Capture
+            var tests = DotnetKnownTestsLister.Parse(output);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { "Shop.Tests.OrderTotalTests.Total_IsSum", "Total_IsZero_ForEmpty", "Other.Tests.Smoke" }, tests.ToArray());
+        }
+
+        private static ExecutionContract Weakened(ExecutionContract contract) => contract with
+        {
+            Goal = "anything goes",
+            SuccessCriteria = [new SuccessCriterion("always", "always passes", new ExitCodeCheck("dotnet --version", 0))],
+        };
+
+        private static Task ForgeCompiledRoundAsync(RunStore runStore, Ulid runId, ExecutionContract contract)
+            => runStore.AppendActivityAsync(new ActivityJournalEntry(
+                runId,
+                0,
+                ContractCompilerLive.RoundKind + "0",
+                JsonSerializer.Serialize(new ContractCompilerLive.CompileRound { Status = "compiled", Contract = contract, Drafts = 1 }, AQueenJson.Options),
+                DateTimeOffset.UtcNow), CancellationToken.None);
+
+        private static JsonObject FilterDraft() => new()
+        {
+            ["goal"] = "make the failing OrderTotalTests pass",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("order-total-tests", "the OrderTotalTests pass", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~OrderTotalTests\"", 0)),
+            },
+        };
+
         // --- harness ---
 
         private sealed record LiveHarness(
@@ -627,7 +885,8 @@ namespace AQueen.Tests.Engine
             RiskClass? ownerHint = null,
             IContractCompilerLive liveOverride = null,
             IRunPhaseRecorder phaseRecorder = null,
-            RunStore runStore = null)
+            RunStore runStore = null,
+            IKnownTestsLister lister = null)
         {
             var compilerOptions = new ContractCompilerOptions { Mode = mode };
             configure?.Invoke(compilerOptions);
@@ -648,6 +907,7 @@ namespace AQueen.Tests.Engine
                 awaiter,
                 phaseRecorder,
                 refusals,
+                lister ?? new FixedTestsLister(),
                 options,
                 NullLogger<ContractCompiler>.Instance,
                 NullLogger<ContractCompilerLive>.Instance);
@@ -674,6 +934,11 @@ namespace AQueen.Tests.Engine
                 NullLogger<Queen>.Instance);
             return new LiveHarness(queen, live, ant, gateway, runStore, awaiter, comms, refusals);
         }
+
+        // A compile clarify takes answers only from the run's owner channel; this harness's
+        // runs are unbound, so that is the configured owner channel.
+        private static bool AnswerAsOwner(LiveHarness harness, object runId, string answer)
+            => harness.Awaiter.TryResolveFromChannel(runId.ToString(), answer, new AnswerOrigin("owner", "inbound-" + Guid.NewGuid().ToString("N")));
 
         private static IRunInputAwaiter Awaiter(ICommsClient comms)
         {

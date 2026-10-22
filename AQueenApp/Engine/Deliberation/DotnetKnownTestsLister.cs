@@ -1,0 +1,103 @@
+using System.Diagnostics.CodeAnalysis;
+using AQueen.App.Engine.Runtime;
+using AQueen.Types.Configurations;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace AQueen.App.Engine.Deliberation;
+
+// ADR-0022 Phase 4: runs "<test command> --list-tests" in the working dir with the criterion-run
+// bound of AB#843 (ContractBudget:CriterionRunTimeoutMinutes, optionally capped lower; no shell,
+// host secrets scrubbed, the process tree killed on timeout: ProcessRunner). A non-zero exit, a
+// timeout or an output with no test names is Unavailable, never an empty "listed" set.
+public sealed class DotnetKnownTestsLister(IOptions<ContractBudgetOptions> budgets, ILogger<DotnetKnownTestsLister> logger) : IKnownTestsLister
+{
+    private const string ListedHeader = "The following Tests are available:";
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "A listing that cannot run only makes a --filter undecidable; it must not fail the run.")]
+    public async Task<KnownTestsListing> ListAsync(string testCommand, string workingDir, TimeSpan? cap, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(testCommand) || string.IsNullOrWhiteSpace(workingDir))
+        {
+            return KnownTestsListing.Unavailable("no test command or working dir");
+        }
+
+        var timeout = (budgets?.Value ?? new ContractBudgetOptions()).CriterionRunTimeout;
+        if (cap is { } limit && limit > TimeSpan.Zero && limit < timeout)
+        {
+            timeout = limit;
+        }
+
+        try
+        {
+            var outcome = await ProcessRunner.RunAsync($"{testCommand.Trim()} --list-tests", workingDir, timeout, ct).ConfigureAwait(false);
+            if (outcome.TimedOut)
+            {
+                return Unavailable($"listing timed out after {timeout}");
+            }
+            if (outcome.ExitCode != 0)
+            {
+                return Unavailable($"listing exited {outcome.ExitCode}");
+            }
+
+            var tests = Parse(outcome.Stdout);
+            return tests.Count == 0 ? Unavailable("listing named no tests") : new KnownTestsListing(true, tests, null);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Listing the tests in {WorkingDir} failed; --filter criteria cannot be checked.", workingDir);
+            return KnownTestsListing.Unavailable(ex.GetType().Name);
+        }
+
+        KnownTestsListing Unavailable(string reason)
+        {
+            logger.LogWarning("Listing the tests in {WorkingDir} gave no test names ({Reason}); --filter criteria cannot be checked.", workingDir, reason);
+            return KnownTestsListing.Unavailable(reason);
+        }
+    }
+
+    // Each test project prints the header, then one indented test name per line, until the next
+    // unindented line.
+    internal static IReadOnlyList<string> Parse(string output)
+    {
+        var tests = new List<string>();
+        if (string.IsNullOrEmpty(output))
+        {
+            return tests;
+        }
+
+        var inList = false;
+        foreach (var raw in output.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            if (line.Trim().Equals(ListedHeader, StringComparison.Ordinal))
+            {
+                inList = true;
+                continue;
+            }
+            if (!inList)
+            {
+                continue;
+            }
+            var name = line.Trim();
+            if (name.Length == 0)
+            {
+                continue;
+            }
+            if (!char.IsWhiteSpace(line[0]))
+            {
+                inList = false;
+                continue;
+            }
+
+            tests.Add(name);
+        }
+
+        return tests;
+    }
+}

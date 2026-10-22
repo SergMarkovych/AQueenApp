@@ -16,6 +16,8 @@ public static class ControlPlaneLedger
 
     public const string ContractRefused = "contract.refused";
 
+    public const string ClarifyAnswered = "contract.clarify_answered";
+
     private const string ActorPrefix = "control-plane/";
 
     public static bool IsControlPlane(ExecutionLedgerEntry entry)

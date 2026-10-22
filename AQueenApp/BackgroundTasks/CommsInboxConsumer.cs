@@ -553,6 +553,10 @@ namespace AQueen.App.BackgroundTasks
             var channelKey = RunChannel.Resolve(message.ChannelId, _options.ChannelId);
             var (inChannel, activeRunIds) = ChannelRuns(services, channelKey);
 
+            // ADR-0022 Phase 4: every resolve below carries where the answer came from, so a
+            // compile clarify is answered only from its run's owner channel.
+            var origin = new AnswerOrigin(channelKey, message.Id.ToString());
+
             // AB#840: a run with no channel binding (HTTP-started) belongs to no project, so
             // it is in scope from any chat. Comms always stamps a channel key while the
             // default InboxConsumer:ChannelId is "", so matching it by channel would strand
@@ -579,7 +583,7 @@ namespace AQueen.App.BackgroundTasks
                     .ToList();
                 if (matches.Count > 0)
                 {
-                    return await AnswerByShortIdAsync(services, awaiter, message, shortIdHint, matches, ct).ConfigureAwait(false);
+                    return await AnswerByShortIdAsync(services, awaiter, message, origin, shortIdHint, matches, ct).ConfigureAwait(false);
                 }
             }
 
@@ -597,7 +601,7 @@ namespace AQueen.App.BackgroundTasks
             string pausedRunId = null;
             bool AcceptsAnswer(string runId)
             {
-                if (awaiter.TryResolve(runId, message.Text))
+                if (awaiter.TryResolveFromChannel(runId, message.Text, origin))
                 {
                     return true;
                 }
@@ -623,7 +627,7 @@ namespace AQueen.App.BackgroundTasks
                 (out string runId) =>
                 {
                     // One atomic count-check-and-resolve over the channel's awaiting runs.
-                    var resolved = awaiter.TryResolveSingle(message.Text, InFallbackScope, out runId, out var awaiting);
+                    var resolved = awaiter.TryResolveSingle(message.Text, InFallbackScope, origin, out runId, out var awaiting);
                     awaitingInChannel = awaiting;
                     return resolved;
                 });
@@ -730,6 +734,7 @@ namespace AQueen.App.BackgroundTasks
             IServiceProvider services,
             IRunInputAwaiter awaiter,
             InboundMessage message,
+            AnswerOrigin origin,
             string shortId,
             List<string> matches,
             CancellationToken ct)
@@ -751,7 +756,7 @@ namespace AQueen.App.BackgroundTasks
 
             var runId = matches[0];
             var answer = StripLeadingToken(message.Text, shortId);
-            if (awaiter.TryResolve(runId, answer))
+            if (awaiter.TryResolveFromChannel(runId, answer, origin))
             {
                 logger.LogInformation("Answer for run key {RunKey} resolved run {AQueenRunId} via short id {ShortId}.",
                     message.RunId, runId, shortId);
