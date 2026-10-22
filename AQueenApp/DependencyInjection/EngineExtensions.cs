@@ -179,15 +179,16 @@ public static partial class ServicesExtensions
         services.AddScoped<Planner>();
 
         // Intent -> Task Contract compiler (AB#531); reuses Planner.BuildContract for the
-        // contract scaffold. ADR-0022 Phase 3: ContractCompiler:Mode is Off by default; Shadow
-        // runs it beside Plan in the Queen and records it, never acting on it. Live is Phase 4,
-        // so it stops the host at boot instead of running as Off or Shadow.
+        // contract scaffold. ADR-0022: ContractCompiler:Mode is Off by default; Shadow runs it
+        // beside Plan in the Queen and records it, never acting on it; Live (Phase 4) makes the
+        // compiled contract authoritative for governed runs through IContractCompilerLive.
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<ContractCompilerOptions>, ContractCompilerOptionsValidator>());
         services.AddOptions<ContractCompilerOptions>()
             .Bind(configuration.GetSection(ContractCompilerOptions.SectionName))
             .ValidateOnStart();
         services.AddScoped<ContractCompiler>();
         services.AddScoped<IContractCompilerShadow, ContractCompilerShadow>();
+        services.AddScoped<IContractCompilerLive, ContractCompilerLive>();
 
         // AB#751 / ADR-0015: governance-controlled acceptance policy (L2 threshold,
         // sample rate, ensemble aggregation, version). Bound from configuration; the

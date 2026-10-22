@@ -188,6 +188,37 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task Scan_GovernedSuccessBackedOnlyByCompilerEvents_FailsAsUnbacked()
+        {
+            // Arrange — ADR-0022: a step-0 control-plane event (contract.compiled) is not a
+            // step, so it cannot back a Success outcome any more than an empty ledger can.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            var payload = System.Text.Json.JsonSerializer.SerializeToElement(new { @event = ControlPlaneLedger.ContractCompiled });
+            await _store.AppendLedgerEntryAsync(new ExecutionLedgerEntry(
+                EntryId: Ulid.New(), RunId: Ulid.Parse(runId), TaskId: Ulid.Empty, ContractId: Ulid.Empty,
+                StepNumber: ControlPlaneLedger.StepNumber, ActorId: ControlPlaneLedger.CompilerActorId,
+                ObservedState: new Observation(ControlPlaneLedger.ContractCompiled, payload),
+                Interpretation: new Interpretation("contract compiled", []),
+                ChosenAction: new AgentAction(ActionKind.AskOwner, payload),
+                RejectedActions: [],
+                ExpectedResult: new Expectation(ControlPlaneLedger.ContractCompiled, payload),
+                ActualResult: new ActionResult(ActionResultStatus.Ok, payload, null, 0),
+                VerificationResult: new Verification(VerificationStatus.Pass, "contract compiled", []),
+                Confidence: 1m,
+                Usage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0.000000")),
+                StartedAt: DateTimeOffset.UtcNow,
+                FinishedAt: DateTimeOffset.UtcNow), CancellationToken.None).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.OutcomeUnbackedReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
         [DataRow(OutcomeResult.Failure, RunStatus.Failed)]
         [DataRow(OutcomeResult.Stopped, RunStatus.Stopped)]
         public async Task Scan_GovernedRunEndingWithoutAStep_IsCompletedFromItsNonSuccessOutcome(OutcomeResult result, RunStatus expected)

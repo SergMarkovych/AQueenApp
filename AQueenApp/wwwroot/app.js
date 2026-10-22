@@ -2361,7 +2361,7 @@ async function pollDetailOnce(state, gen) {
       const empty = result.value.status === 204 || value === null;
       if (key === 'contract' && empty && terminal) state.contractTries += 1;
       if (!empty) {
-        if (key === 'ledger') state.ledger = Array.isArray(value) ? value : [];
+        if (key === 'ledger') state.ledger = Array.isArray(value) ? value.filter((e) => !isControlPlaneEntry(e)) : [];
         else state[key] = value;
       }
       // 204 for progress/agents/ledger keeps the last known value: the engine's
@@ -2487,6 +2487,13 @@ function announceStatus(state) {
     else if (key === 'stopped' && !state.stopAnnounced && ['running', 'waiting', 'queued', 'resuming'].includes(prev)) announce('Task stopped');
   }
   state.lastStatusKey = key;
+}
+
+// ADR-0022: the compiler's step-0 events share the ledger but are not steps
+// (ControlPlaneLedger.IsControlPlane); every step view reads the ledger without them.
+function isControlPlaneEntry(entry) {
+  return Boolean(entry) && entry.stepNumber === 0
+    && typeof entry.actorId === 'string' && entry.actorId.startsWith('control-plane/');
 }
 
 // Steps the page can show (the ledger) — the one source for the Steps tab, its count

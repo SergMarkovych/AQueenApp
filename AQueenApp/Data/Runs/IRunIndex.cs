@@ -37,6 +37,11 @@ namespace AQueen.App.Data.Runs
         // Failed: the run did not go wrong, the owner never came back to it.
         public const string PauseExpiredReason = "PauseExpired";
 
+        // ADR-0022 Phase 4: a Live run's clarify round got no answer in time (or could not be
+        // delivered). Stopped, not Failed or refused: no answer was guessed and the run may be
+        // submitted again.
+        public const string ClarifyTimedOutReason = "clarify_timeout";
+
         // A run is live while it may still be driven: Pending, Running, or Stopped by a
         // host shutdown (RunResumptionService re-queues those). Every other status is final.
         public static bool IsLive(RunStatus status, string error)

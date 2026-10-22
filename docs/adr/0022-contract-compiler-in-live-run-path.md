@@ -372,6 +372,17 @@ synchronously as a 4xx. **Ruled out** for four reasons:
    - *Verifiable:* integration tests over the facade → executor path for each outcome,
      including answer-resume, timeout, restart-replay and the step-0 chain verifying.
      The default stays `Off` or `Shadow`.
+   - *As built:* a compile round that throws or passes `CompileTimeoutSeconds` is refused
+     `draft_invalid` (fail closed; there is no Planner fallback). Only the owner's answers
+     join the intent: the compiler's own questions would re-trigger its lexicons. The
+     control-plane marker is step 0 plus a `control-plane/` actor
+     (`ControlPlaneLedger.IsControlPlane`); its `chosenAction.kind` is `ask_owner`, the only
+     control-plane action kind, and the event name is `observedState.schemaRef`. Readers
+     audited: the progress pings, the web UI step views, the resume outcome-backing check,
+     the Light-lane audit and aqueen-eval skip these entries. Bench metrics read
+     `outcome.json` and the stall tracker reads the Ant's own steps, so neither sees them.
+     A refused run's outcome is its `contract.refused` event plus the run error
+     `compile_refused:<reason_code>: <detail>`.
 5. **Round-trip eval and default flip.**
    - The gold intent set with 3 paraphrases each, and a live-model round-trip suite run
      as a gated eval.

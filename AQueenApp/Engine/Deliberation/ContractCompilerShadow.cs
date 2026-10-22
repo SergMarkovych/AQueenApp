@@ -103,7 +103,7 @@ public sealed class ContractCompilerShadow(
     // WaitAsync bounds the wait even when a gateway ignores cancellation. A compile still
     // running past the bound is cancelled and left to finish alone; its fault is observed so
     // it never surfaces as an unobserved task exception.
-    private static async Task<CompileOutcome> CompileWithinAsync(
+    internal static async Task<CompileOutcome> CompileWithinAsync(
         Func<CancellationToken, Task<CompileOutcome>> compile,
         TimeSpan timeout,
         CancellationToken ct)

@@ -5,7 +5,7 @@ using Microsoft.Extensions.Options;
 namespace AQueen.App.Engine.Deliberation;
 
 // ADR-0022 Phase 3: fails ContractCompiler options with the message
-// ContractCompilerOptions.Validate builds, so Mode=Live names Phase 4 at boot. Shadow is also
+// ContractCompilerOptions.Validate builds, so a bad value stops the host at boot. Shadow is also
 // refused when a fallback chain is configured: FallbackGateway's provider budgets and circuit
 // breakers are host-wide, so shadow spend or shadow 5xx responses would drain a provider cap
 // or open a breaker for real runs.

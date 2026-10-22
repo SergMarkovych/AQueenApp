@@ -77,6 +77,10 @@ namespace AQueen.Tests.Engine
             // registers the project-backed source; this engine-only graph has no project store.
             services.AddSingleton<IRunRiskHintSource>(FixedRiskHint.None);
 
+            // ADR-0022 Phase 4: the Queen's live compiler sends the governance_weakening review
+            // notice. Register it here too — the same singleton AddRunInfrastructure adds.
+            services.AddSingleton<ICompilerRefusalNotifier, CommsCompilerRefusalNotifier>();
+
             // ValidateOnBuild walks every registration — this is the exact point
             // the ambiguous-constructor error throws if IExecutionAnt is reverted
             // to AddScoped<IExecutionAnt, IdeAnt>(). ValidateScopes mirrors the

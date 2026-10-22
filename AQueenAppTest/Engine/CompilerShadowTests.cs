@@ -400,6 +400,7 @@ namespace AQueen.Tests.Engine
                 LightLanes.Queue(runStore),
                 options,
                 shadowFactory(gateway, options),
+                NoLiveCompiler.Instance,
                 NullLogger<Queen>.Instance);
         }
 

@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Exceptions;
+using AQueen.Messages;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -171,6 +172,20 @@ namespace AQueen.App.BackgroundTasks
             {
                 await PauseRunAsync(runId, paused).ConfigureAwait(false);
             }
+            catch (ClarifyTimedOutException timedOut)
+            {
+                // ADR-0022 §1: an unanswered clarify safe-pauses the run to Stopped (no
+                // refusal, no guessed answer); the owner is told and the topic closed.
+                logger.LogInformation("Run {RunId} stopped: clarify round {Round} got no answer in time.", runId, timedOut.Round);
+                if (runIndex.MarkStopped(runId, RunInterruption.ClarifyTimedOutReason))
+                {
+                    await CleanupCancelledRunAsync(runId, RunStatus.Stopped.ToString(), $"{RunInterruption.ClarifyTimedOutReason}: {timedOut.Message}").ConfigureAwait(false);
+                }
+                else
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
+            }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Run {RunId} threw during execution.", runId);
@@ -275,14 +290,14 @@ namespace AQueen.App.BackgroundTasks
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "Cleanup on the cancel path is best-effort; its failure must "
                 + "not mask the original cancellation or crash the drain loop.")]
-        private async Task CleanupCancelledRunAsync(string runId, string status)
+        private async Task CleanupCancelledRunAsync(string runId, string status, string verdict = null)
         {
             try
             {
                 using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 using var scope = scopeFactory.CreateScope();
                 var notifier = scope.ServiceProvider.GetRequiredService<IRunCompletionNotifier>();
-                await notifier.NotifyCompletedAsync(runId, status, verdict: null, cleanupCts.Token).ConfigureAwait(false);
+                await notifier.NotifyCompletedAsync(runId, status, verdict, cleanupCts.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

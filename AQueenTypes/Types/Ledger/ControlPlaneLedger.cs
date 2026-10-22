@@ -1,0 +1,34 @@
+namespace AQueen.Types.Ledger;
+
+// ADR-0022 §1 / Phase 4: the intent compiler's step-0 ledger events. They share the run's one
+// hash chain with the Ant's steps, so any reader that counts or summarizes steps must skip
+// them; IsControlPlane is the marker they filter on. ChosenAction.Kind is AskOwner, the
+// enum's only control-plane member; the event name is ObservedState.SchemaRef.
+public static class ControlPlaneLedger
+{
+    public const string CompilerActorId = "control-plane/contract-compiler";
+
+    public const int StepNumber = 0;
+
+    public const string ContractCompiled = "contract.compiled";
+
+    public const string ClarifyRequested = "contract.clarify_requested";
+
+    public const string ContractRefused = "contract.refused";
+
+    private const string ActorPrefix = "control-plane/";
+
+    public static bool IsControlPlane(ExecutionLedgerEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        return entry.StepNumber == StepNumber
+            && entry.ActorId is not null
+            && entry.ActorId.StartsWith(ActorPrefix, StringComparison.Ordinal);
+    }
+
+    public static IReadOnlyList<ExecutionLedgerEntry> ExecutionSteps(IEnumerable<ExecutionLedgerEntry> entries)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        return [.. entries.Where(e => !IsControlPlane(e))];
+    }
+}

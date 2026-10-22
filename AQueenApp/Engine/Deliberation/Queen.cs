@@ -48,11 +48,12 @@ public sealed class Queen
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ContractCompilerMode _compilerMode;
     private readonly IContractCompilerShadow _compilerShadow;
+    private readonly IContractCompilerLive _compilerLive;
     private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, IContractCompilerShadow compilerShadow, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, IContractCompilerShadow compilerShadow, IContractCompilerLive compilerLive, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -72,6 +73,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(audits);
         ArgumentNullException.ThrowIfNull(compilerOptions);
         ArgumentNullException.ThrowIfNull(compilerShadow);
+        ArgumentNullException.ThrowIfNull(compilerLive);
         ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
         _critic = critic;
@@ -92,6 +94,7 @@ public sealed class Queen
         _capabilities = compilerOptions.Value.RequireActionCapabilities();
         _compilerMode = compilerOptions.Value.Mode;
         _compilerShadow = compilerShadow;
+        _compilerLive = compilerLive;
         _logger = logger;
     }
 
@@ -102,8 +105,20 @@ public sealed class Queen
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
 
-        // Deliberation: produce and seal the contract.
-        var contract = _planner.Plan(goal, workingDir, runId, domain);
+        // Deliberation: produce and seal the contract. ADR-0022 Phase 4: under Live the compiled
+        // contract replaces Plan's; a refusal or an unanswered clarify ends the run from inside
+        // CompileAsync, so nothing below runs for it. Off and Shadow keep Plan.
+        var live = _compilerMode == ContractCompilerMode.Live;
+        ExecutionContract contract;
+        if (live)
+        {
+            _phaseRecorder.Enter(runId, RunPhase.Planning);
+            contract = await _compilerLive.CompileAsync(runId, goal, workingDir, domain, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            contract = _planner.Plan(goal, workingDir, runId, domain);
+        }
 
         // validate_before_execute gate (AB#530): a sealed-but-invalid contract
         // must never run. Fires BEFORE the contract is persisted and BEFORE the
@@ -120,7 +135,9 @@ public sealed class Queen
         // ADR-0023: the lane is resolved once, here. Phase 2: the run executes Light only when
         // the Light-lane switch is on and the resolved lane is Light at effective Low; with
         // the switch off (the default) every run executes Full, exactly as in Phase 1.
-        var lane = GovernanceLaneResolver.Resolve(contract, new LaneInputs(OwnerHint: OwnerHintFor(runId)));
+        // Under Live the lane reads the compiled contract, and a class the compiler raised above
+        // the Planner default also fills the resolver's compiler_raise slot.
+        var lane = GovernanceLaneResolver.Resolve(contract, new LaneInputs(OwnerHint: OwnerHintFor(runId), CompilerRaise: live ? CompilerRaise(contract) : null));
         var executedLane = GovernanceLaneResolver.Executed(lane, _lightLaneEnabled);
         _logger.LogInformation(
             "Run {RunId} resolves to the {ResolvedLane} lane (effective risk {EffectiveRiskClass}); executing {ExecutedLane}.",
@@ -130,7 +147,10 @@ public sealed class Queen
         // run); only stages that actually run are entered. Planning is entered AFTER the
         // gate above (Plan + Validate are synchronous) so a rejected contract still
         // leaves no run tree.
-        _phaseRecorder.Enter(runId, RunPhase.Planning);
+        if (!live)
+        {
+            _phaseRecorder.Enter(runId, RunPhase.Planning);
+        }
         await _runStore.WriteContractAsync(contract, ct).ConfigureAwait(false);
 
         // ADR-0022 Phase 3: Plan stays authoritative. The shadow only records what the
@@ -409,6 +429,10 @@ public sealed class Queen
             _logger.LogError(ex, "Queuing the Light-lane audit for run {RunId} failed (forced: {Forced}).", request.RunId, force);
         }
     }
+
+    // ADR-0023 D2: only a class above the Planner default is a raise; Medium is the default.
+    internal static RiskClass? CompilerRaise(ExecutionContract contract)
+        => RiskFloor.Rank(contract.RiskClass) > RiskFloor.Rank(RiskClass.Medium) ? contract.RiskClass : null;
 
     // A failed lookup is recorded as no hint, which can only keep the run on Full.
     private RiskClass? OwnerHintFor(Ulid runId)

@@ -172,7 +172,9 @@ public sealed class LightLaneAuditQueue(
         }
 
         var contract = await runStore.ReadContractAsync(runId, ct).ConfigureAwait(false);
-        var ledger = await runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+        // The Queen judged the Ant's steps only; the compiler's step-0 control-plane events are
+        // dropped so the rebuilt evidence (logs ref) matches the bundle the run sealed.
+        var ledger = ControlPlaneLedger.ExecutionSteps(await runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false));
         var diff = await runStore.ReadDiffSnapshotAsync(runId, ct).ConfigureAwait(false);
         var (evidence, _) = AQueen.App.Engine.Deliberation.Queen.BuildEvidenceBundle(runId, contract, diff, ledger, decision.CreatedAt);
         return new LightLaneAuditRequest(
