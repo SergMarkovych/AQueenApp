@@ -153,6 +153,9 @@ public sealed class IdeAnt : IExecutionAnt
     private readonly ICompensator _compensator;
     private readonly IRunPhaseRecorder _phaseRecorder;
 
+    // AB#843: the cap on one criterion command run (ContractBudgets:CriterionRunTimeoutMinutes).
+    private readonly TimeSpan _criterionRunTimeout;
+
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
     // (the pure-spine path stays byte-identical — the delegate is never called).
@@ -184,10 +187,11 @@ public sealed class IdeAnt : IExecutionAnt
         IClaudeCliDelegate? escalationDelegate = null,
         IOptions<EscalationSettings>? escalationOptions = null,
         ICompensator? compensator = null,
-        IRunPhaseRecorder? phaseRecorder = null)
+        IRunPhaseRecorder? phaseRecorder = null,
+        IOptions<ContractBudgetOptions>? budgetOptions = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
             inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
-            phaseRecorder)
+            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout)
     {
     }
 
@@ -240,7 +244,8 @@ public sealed class IdeAnt : IExecutionAnt
         IClaudeCliDelegate? escalationDelegate = null,
         EscalationSettings? escalationSettings = null,
         ICompensator? compensator = null,
-        IRunPhaseRecorder? phaseRecorder = null)
+        IRunPhaseRecorder? phaseRecorder = null,
+        TimeSpan? criterionRunTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -260,6 +265,7 @@ public sealed class IdeAnt : IExecutionAnt
         _escalation = escalationSettings ?? new EscalationSettings();
         _compensator = compensator ?? new Compensator(runStore);
         _phaseRecorder = phaseRecorder ?? new UnrecordedRunPhases();
+        _criterionRunTimeout = criterionRunTimeout is { } cap && cap > TimeSpan.Zero ? cap : CriterionCommands.DefaultRunTimeout;
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -390,7 +396,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = await EvaluateCriteriaAsync(contract, CriterionCommands.For(contract, verify.ExitCode), testBaseline, workingDir, ct).ConfigureAwait(false);
+        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode), testBaseline, workingDir, ct).ConfigureAwait(false);
 
         if (!AllPass(criteria))
         {
@@ -477,7 +483,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = await EvaluateCriteriaAsync(contract, CriterionCommands.For(contract, verify.ExitCode), testBaseline, workingDir, ct).ConfigureAwait(false);
+        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode), testBaseline, workingDir, ct).ConfigureAwait(false);
 
         if (!AllPass(criteria))
         {
@@ -561,8 +567,23 @@ public sealed class IdeAnt : IExecutionAnt
                 },
                 ct)
             .ConfigureAwait(false);
+
+        // AB#528: the timeout budget measures LIVE work time (wall time actually
+        // spent executing steps across the original + any resumed passes), NOT
+        // wall-clock since createdAt. A run killed and resumed minutes later must
+        // not trip the deadline on downtime. Per step we journal the cumulative
+        // live-elapsed recorded BEFORE that step ("clock" activity); on resume a
+        // replayed step returns its ORIGINAL recorded cumulative (not re-timed),
+        // so the accumulator is reconstructed exactly, then live timing resumes
+        // for new steps. For an uninterrupted run cumulative live time ~= wall
+        // clock, so normal-case timeout semantics are unchanged.
+        // AB#837: live time excludes owner waits (AgentClock), so a slow answer
+        // never spends the time limit; the answer timeout bounds the wait instead.
+        var agentClock = new AgentClock(_clock);
+        TimeSpan CriterionRunTimeout() => Min(_criterionRunTimeout, contract.Timeout.Value - agentClock.ElapsedNow);
+
         int? lastTestExitCode = initialVerify.ExitCode;
-        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode);
+        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode, CriterionRunTimeout);
 
         var observation = BuildObservation(lastTestExitCode, initialVerify.TrimmedOutput ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
@@ -602,19 +623,6 @@ public sealed class IdeAnt : IExecutionAnt
         // never builds a streak. Only Error results count, so legitimate re-reads
         // and re-runs never trip it. Rebuilt on resume the same way as the streak.
         var failedActionCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-
-        // AB#528: the timeout budget measures LIVE work time (wall time actually
-        // spent executing steps across the original + any resumed passes), NOT
-        // wall-clock since createdAt. A run killed and resumed minutes later must
-        // not trip the deadline on downtime. Per step we journal the cumulative
-        // live-elapsed recorded BEFORE that step ("clock" activity); on resume a
-        // replayed step returns its ORIGINAL recorded cumulative (not re-timed),
-        // so the accumulator is reconstructed exactly, then live timing resumes
-        // for new steps. For an uninterrupted run cumulative live time ~= wall
-        // clock, so normal-case timeout semantics are unchanged.
-        // AB#837: live time excludes owner waits (AgentClock), so a slow answer
-        // never spends the time limit; the answer timeout bounds the wait instead.
-        var agentClock = new AgentClock(_clock);
 
         for (var step = 1; step <= contract.MaxSteps; step++)
         {
@@ -950,7 +958,7 @@ public sealed class IdeAnt : IExecutionAnt
             // command runs no longer describe it.
             if (!IsReadOnlyAction(action.Kind))
             {
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout);
             }
 
             // Verify: VerificationRules that apply to this action kind.
@@ -980,7 +988,7 @@ public sealed class IdeAnt : IExecutionAnt
                         ct)
                     .ConfigureAwait(false);
                 lastTestExitCode = verifyResult.ExitCode;
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout);
                 var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
                     rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
@@ -1444,22 +1452,35 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#843: criterion commands run as journaled activities keyed by the step whose tree
     // state they grade, so a resume replays the recorded runs instead of re-running them
     // against an already-mutated working dir.
+    // Each run is bounded by runTimeout, read when the run starts: the smaller of the
+    // criterion run cap and the run's remaining time limit.
     private static CriterionCommands JournaledCriterionCommands(
         RunJournalContext journal,
         ExecutionContract contract,
         int step,
-        int? testExitCode)
+        int? testExitCode,
+        Func<TimeSpan> runTimeout)
     {
         var workingDir = contract.Environment.WorkingDir;
         return CriterionCommands.For(contract, testExitCode, async (command, token) =>
         {
             var (run, _) = await journal
                 .RunActivityAsync(step, CriterionRunKind + TestBaseline.NormalizeCommand(command),
-                    t => CriterionCommands.RunAsync(command, workingDir, t), token)
+                    t => CriterionCommands.RunAsync(command, workingDir, runTimeout(), t), token)
                 .ConfigureAwait(false);
             return run;
         });
     }
+
+    // Terminal re-verify and escalation run after the loop, bounded by the cap alone.
+    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode)
+    {
+        var workingDir = contract.Environment.WorkingDir;
+        return CriterionCommands.For(contract, testExitCode,
+            (command, token) => CriterionCommands.RunAsync(command, workingDir, _criterionRunTimeout, token));
+    }
+
+    private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
 
     private static async Task<List<CriterionResult>> EvaluateCriteriaAsync(
         ExecutionContract contract,

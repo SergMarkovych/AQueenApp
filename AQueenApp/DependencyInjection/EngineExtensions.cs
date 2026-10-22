@@ -172,7 +172,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IClaudeCliDelegate>(),
             sp.GetRequiredService<IOptions<EscalationSettings>>(),
             sp.GetRequiredService<ICompensator>(),
-            sp.GetRequiredService<IRunPhaseRecorder>()));
+            sp.GetRequiredService<IRunPhaseRecorder>(),
+            sp.GetRequiredService<IOptions<ContractBudgetOptions>>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
@@ -199,7 +200,7 @@ public static partial class ServicesExtensions
             .Bind(configuration.GetSection(ContractBudgetOptions.SectionName))
             .Validate(
                 options => ContractBudgetOptions.Validate(options) is null,
-                $"{ContractBudgetOptions.SectionName}: CostBudgetUsd and TimeoutMinutes must be positive.")
+                $"{ContractBudgetOptions.SectionName}: CostBudgetUsd, TimeoutMinutes and CriterionRunTimeoutMinutes must be positive.")
             .ValidateOnStart();
 
         services.AddScoped<Critic>();

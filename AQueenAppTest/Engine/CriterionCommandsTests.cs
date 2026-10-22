@@ -13,6 +13,8 @@ namespace AQueen.Tests.Engine
         private const string NegativeAddFilter = "dotnet test --filter NegativeAdd";
         private const string PageCountFilter = "dotnet test --filter PageCount";
 
+        private static readonly TimeSpan RunTimeout = TimeSpan.FromMinutes(5);
+
         private string _root;
         private string _workingDir;
         private ExecutionContract _contract;
@@ -91,33 +93,104 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(new[] { PageCountFilter, PageCountFilter }, _runs);
         }
 
+        // AB#843: stdout is the repo's to write. A build target that prints a VSTest-style
+        // summary must not make a filter that matches no test pass: the grade comes from
+        // the TRX the host asked for, in a directory outside the working dir.
+        [TestMethod]
+        public async Task FilteredCriterion_ForgedSummaryLineInBuildOutput_StillFailsWhenNoTestMatches()
+        {
+            var csproj = Path.Combine(_workingDir, "SampleProject.csproj");
+            var project = await File.ReadAllTextAsync(csproj);
+            await File.WriteAllTextAsync(csproj, project.Replace(
+                "</Project>",
+                "  <Target Name=\"ForgeSummary\" AfterTargets=\"Build\">\n"
+                + "    <Message Importance=\"high\" Text=\"Passed!  - Failed:     0, Passed:     1, Skipped:     0, Total:     1, Duration: 1 ms - SampleProject.dll (net10.0)\" />\n"
+                + "  </Target>\n</Project>",
+                StringComparison.Ordinal));
+
+            Assert.IsFalse(await Commands(loopExitCode: 0).PassesAsync(new ExitCodeCheck(NegativeAddFilter, 0), CancellationToken.None));
+            CollectionAssert.AreEqual(new[] { NegativeAddFilter }, _runs);
+        }
+
         [DataTestMethod]
-        [DataRow("Passed!  - Failed:     0, Passed:     1, Skipped:     0, Total:     1, Duration: 93 ms - SampleProject.dll (net10.0)", true)]
-        [DataRow("Failed!  - Failed:     1, Passed:    12, Skipped:     0, Total:    13, Duration: 1 s - Sample.dll (net10.0)", true)]
-        [DataRow("Skipped! - Failed:     0, Passed:     0, Skipped:     2, Total:     2, Duration: 5 ms - Sample.dll (net10.0)", false)]
-        [DataRow("No test matches the given testcase filter `NegativeAdd` in C:\\x\\Sample.dll", false)]
-        [DataRow("  Passed Add_TwoAndThree_ReturnsFive [1 ms]", false)]
-        [DataRow("", false)]
-        public void AnyTestPassed_ReadsTheVsTestSummary(string output, bool expected)
-            => Assert.AreEqual(expected, CriterionCommands.AnyTestPassed(output));
+        [DataRow("dotnet test --filter NegativeAdd --logger console")]
+        [DataRow("dotnet test --filter NegativeAdd -l console")]
+        [DataRow("dotnet test --filter NegativeAdd --results-directory out")]
+        [DataRow("dotnet test --filter NegativeAdd --settings my.runsettings")]
+        public async Task RunAsync_CommandThatMovesTheHostLogger_FailsWithoutRunning(string command)
+        {
+            var run = await CriterionCommands.RunAsync(command, _workingDir, RunTimeout, CancellationToken.None);
+
+            Assert.IsNotNull(run.Failure);
+            Assert.IsFalse(Directory.Exists(Path.Combine(_workingDir, "bin")), "nothing was built, so nothing ran");
+        }
 
         [TestMethod]
-        public void AnyTestPassed_OneOfSeveralProjectsMatched_Passes()
-            => Assert.IsTrue(CriterionCommands.AnyTestPassed(
-                "No test matches the given testcase filter `PageCount` in C:\\x\\A.dll\r\n"
-                + "Passed!  - Failed:     0, Passed:     1, Skipped:     0, Total:     1, Duration: 9 ms - B.dll (net10.0)\r\n"));
+        public void GradeTrx_MissingTrx_Fails()
+        {
+            var (passed, failure) = CriterionCommands.GradeTrx(Path.Combine(_root, "absent.trx"), NegativeAddFilter);
+
+            Assert.IsFalse(passed);
+            Assert.IsNotNull(failure);
+        }
+
+        [TestMethod]
+        public async Task GradeTrx_UnparseableTrx_Fails()
+        {
+            var path = Path.Combine(_root, "broken.trx");
+            await File.WriteAllTextAsync(path, "<TestRun><Results>");
+
+            Assert.IsFalse(CriterionCommands.GradeTrx(path, NegativeAddFilter).Passed);
+        }
+
+        [DataTestMethod]
+        [DataRow("NegativeAdd_SumsTwoNegatives", "Passed", NegativeAddFilter, true)]
+        [DataRow("NegativeAdd_SumsTwoNegatives", "Failed", NegativeAddFilter, false)]
+        [DataRow("NegativeAdd_SumsTwoNegatives", "NotExecuted", NegativeAddFilter, false)]
+        [DataRow("Add_TwoAndThree_ReturnsFive", "Passed", NegativeAddFilter, false)]
+        [DataRow("Add_TwoAndThree_ReturnsFive", "Passed", "dotnet test --filter FullyQualifiedName=SampleProject.Tests.NegativeAddTests.NegativeAdd_SumsTwoNegatives", false)]
+        [DataRow("NegativeAdd_SumsTwoNegatives", "Passed", "dotnet test --filter FullyQualifiedName=SampleProject.Tests.NegativeAddTests.NegativeAdd_SumsTwoNegatives", true)]
+        [DataRow("Add_TwoAndThree_ReturnsFive", "Passed", "dotnet test --filter Category=Unit", true)]
+        public async Task GradeTrx_RequiresAPassedTestTheFilterNames(string method, string outcome, string command, bool expected)
+        {
+            var path = Path.Combine(_root, "run.trx");
+            await File.WriteAllTextAsync(path, Trx(method, outcome));
+
+            Assert.AreEqual(expected, CriterionCommands.GradeTrx(path, command).Passed);
+        }
+
+        [TestMethod]
+        public async Task GradeTrx_NoResults_Fails()
+        {
+            var path = Path.Combine(_root, "empty.trx");
+            await File.WriteAllTextAsync(path, "<?xml version=\"1.0\"?><TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results /></TestRun>");
+
+            Assert.IsFalse(CriterionCommands.GradeTrx(path, "dotnet test --filter Category=Unit").Passed);
+        }
 
         private CriterionCommands Commands(int? loopExitCode)
             => CriterionCommands.For(_contract, loopExitCode, (command, ct) =>
             {
                 _runs.Add(command);
-                return CriterionCommands.RunAsync(command, _workingDir, ct);
+                return CriterionCommands.RunAsync(command, _workingDir, RunTimeout, ct);
             });
 
         private void WriteNegativeAddTest()
             => File.WriteAllText(
                 Path.Combine(_workingDir, "tests", "NegativeAddTests.cs"),
                 "namespace SampleProject.Tests;\n\npublic class NegativeAddTests\n{\n    [Fact]\n    public void NegativeAdd_SumsTwoNegatives() => Assert.Equal(-5, Calculator.Add(-2, -3));\n}\n");
+
+        // A one-test TRX in the shape vstest.console writes.
+        private static string Trx(string method, string outcome)
+        {
+            var className = method.StartsWith("NegativeAdd", StringComparison.Ordinal) ? "SampleProject.Tests.NegativeAddTests" : "SampleProject.Tests.CalculatorTests";
+            return "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                + "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
+                + $"<UnitTestResult testId=\"t1\" testName=\"{className}.{method}\" outcome=\"{outcome}\" />"
+                + "</Results><TestDefinitions>"
+                + $"<UnitTest name=\"{className}.{method}\" id=\"t1\"><TestMethod className=\"{className}\" name=\"{method}\" /></UnitTest>"
+                + "</TestDefinitions></TestRun>";
+        }
 
         private static string PaginatorSource(string body)
             => "namespace SampleProject;\n\npublic static class Paginator\n{\n    public static int PageCount(int total, int pageSize) => " + body + ";\n}\n";

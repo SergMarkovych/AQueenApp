@@ -113,7 +113,7 @@ namespace AQueen.Tests.Engine
             var commands = CriterionCommands.For(_contract, loopExitCode, (command, _) =>
             {
                 _runs.Add(command);
-                return Task.FromResult(new CriterionRun(0, true));
+                return Task.FromResult(new CriterionRun(0, true, null));
             });
             return CriteriaEvaluator.PassesAsync(check, commands, _baseline, _root, CancellationToken.None);
         }

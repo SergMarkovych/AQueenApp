@@ -1,12 +1,17 @@
 using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
+using AQueen.App.Business.Run;
 using AQueen.App.Engine.Deliberation;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 
 namespace AQueen.App.Engine.Runtime;
 
-// AB#843: what one criterion command did: its exit code, and whether a test-run summary
-// reported at least one passed test.
-internal sealed record CriterionRun(int ExitCode, bool AnyTestPassed);
+// AB#843: what one criterion command did. TestsPassed: the run's TRX shows a passed test,
+// and, for a filter on test names, a passed test the filter names. Failure: why the run
+// cannot pass (timed out, no TRX, refused), null otherwise.
+internal sealed record CriterionRun(int ExitCode, bool TestsPassed, string Failure);
 
 // AB#843: grades the ExitCodeCheck criteria of one working-tree state by running each
 // criterion's own command, never by another command's exit code.
@@ -17,17 +22,26 @@ internal sealed record CriterionRun(int ExitCode, bool AnyTestPassed);
 //   - Any other command must pass the compiler's run_tests allowlist
 //     (TriviallyTrueCriteria.WithinRunTestsBound); outside it the criterion fails and
 //     nothing is started.
-//   - A filtered run passes only when a test passed: VSTest exits 0 when the filter
-//     matches no test.
+//   - A run passes on its exit code AND the TRX the host asked VSTest to write into a
+//     host-owned directory outside the working dir: stdout is the repo's to forge, and
+//     VSTest exits 0 when a filter matches nothing.
 //   - Each distinct command (whitespace-normalized) runs once per instance, one at a
 //     time: runs in one working tree share bin/obj.
 // One instance per tree state; not thread-safe.
 internal sealed class CriterionCommands
 {
-    // VSTest's per-project summary, e.g. "Passed!  - Failed:     0, Passed:     1, Skipped: ...".
-    private static readonly Regex RunSummary = new(
-        @"^[ \t]*(?:Passed|Failed|Skipped)![ \t]+-[ \t]+Failed:[ \t]*\d+,[ \t]*Passed:[ \t]*(?<passed>\d+),",
-        RegexOptions.CultureInvariant | RegexOptions.Multiline | RegexOptions.ExplicitCapture);
+    private const string TrxNamespace = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
+
+    // Options that would move or replace the host's TRX logger.
+    private static readonly Regex HostOwnedOption = new(
+        @"(?<![\w-])(?:--logger|-l|--results-directory|--settings|-s)(?![\w-])",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    private static readonly XmlReaderSettings TrxReaderSettings = new()
+    {
+        DtdProcessing = DtdProcessing.Prohibit,
+        XmlResolver = null,
+    };
 
     private readonly HashSet<string> _plainTestCommands;
     private readonly int? _testExitCode;
@@ -51,9 +65,11 @@ internal sealed class CriterionCommands
         _run = run;
     }
 
+    public static TimeSpan DefaultRunTimeout { get; } = new ContractBudgetOptions().CriterionRunTimeout;
+
     // testExitCode: the exit code of the loop's own run of the contract's test command in
     // this tree state, null when unknown. run: how a criterion command is executed; by
-    // default ProcessRunner in the contract's working dir.
+    // default RunAsync in the contract's working dir, bounded by DefaultRunTimeout.
     public static CriterionCommands For(
         ExecutionContract contract,
         int? testExitCode,
@@ -65,7 +81,7 @@ internal sealed class CriterionCommands
             contract.Environment.TestCommand,
             testExitCode,
             TriviallyTrueCriteria.RunTestsCommands(contract),
-            run ?? ((command, ct) => RunAsync(command, workingDir, ct)));
+            run ?? ((command, ct) => RunAsync(command, workingDir, DefaultRunTimeout, ct)));
     }
 
     public async Task<bool> PassesAsync(ExitCodeCheck check, CancellationToken ct)
@@ -93,17 +109,108 @@ internal sealed class CriterionCommands
             _runs[command] = run;
         }
 
-        return run.ExitCode == check.Expected && (run.AnyTestPassed || !TriviallyTrueCriteria.HasFilter(check));
+        return run.Failure is null && run.TestsPassed && run.ExitCode == check.Expected;
     }
 
-    // Spawns the command (no shell, host secrets scrubbed: ProcessRunner) in workingDir.
-    public static async Task<CriterionRun> RunAsync(string command, string workingDir, CancellationToken ct)
+    // Runs the command (no shell, host secrets scrubbed, process tree killed on timeout or
+    // cancellation: ProcessRunner) with a TRX logger the host appends, writing into a fresh
+    // temp directory outside workingDir that is deleted afterwards.
+    public static async Task<CriterionRun> RunAsync(string command, string workingDir, TimeSpan timeout, CancellationToken ct)
     {
-        var outcome = await ProcessRunner.RunAsync(command, workingDir, ct).ConfigureAwait(false);
-        return new CriterionRun(outcome.ExitCode, AnyTestPassed(outcome.Stdout));
+        ArgumentException.ThrowIfNullOrWhiteSpace(command);
+        if (HostOwnedOption.IsMatch(command))
+        {
+            return new CriterionRun(-1, false, "the command sets its own logger, results directory or settings");
+        }
+        if (timeout <= TimeSpan.Zero)
+        {
+            return new CriterionRun(-1, false, "timed out: no run time left");
+        }
+
+        var resultsDir = Path.Combine(Path.GetTempPath(), "aqueen-criterion-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(resultsDir);
+        try
+        {
+            var realResults = WorkingDirPolicy.RealPathOf(resultsDir);
+            var realWorkingDir = WorkingDirPolicy.RealPathOf(workingDir);
+            if (realResults is null || realWorkingDir is null || WorkingDirPolicy.IsSameOrUnder(realResults, realWorkingDir))
+            {
+                return new CriterionRun(-1, false, "the results directory is not outside the working dir");
+            }
+
+            var trxName = Guid.NewGuid().ToString("N") + ".trx";
+            var bounded = $"{command.Trim()} --logger \"trx;LogFileName={trxName}\" --results-directory \"{resultsDir}\"";
+            var outcome = await ProcessRunner.RunAsync(bounded, workingDir, timeout, ct).ConfigureAwait(false);
+            if (outcome.TimedOut)
+            {
+                return new CriterionRun(-1, false, $"timed out after {timeout}");
+            }
+
+            var (passed, failure) = GradeTrx(Path.Combine(resultsDir, trxName), command);
+            return new CriterionRun(outcome.ExitCode, passed, failure);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(resultsDir, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Best-effort cleanup of a temp directory; the verdict is already decided.
+            }
+        }
     }
 
-    internal static bool AnyTestPassed(string output)
-        => !string.IsNullOrEmpty(output)
-            && RunSummary.Matches(output).Any(m => m.Groups["passed"].Value.Any(digit => digit != '0'));
+    // Passed: the TRX records a test with outcome Passed, and when command filters on test
+    // names, a passed test the filter matches. A missing or unreadable TRX fails.
+    internal static (bool Passed, string Failure) GradeTrx(string trxPath, string command)
+    {
+        if (!File.Exists(trxPath))
+        {
+            return (false, "no TRX was written");
+        }
+
+        XDocument trx;
+        try
+        {
+            using var reader = XmlReader.Create(trxPath, TrxReaderSettings);
+            trx = XDocument.Load(reader);
+        }
+        catch (Exception ex) when (ex is XmlException or IOException or UnauthorizedAccessException)
+        {
+            return (false, "the TRX is unreadable: " + ex.Message);
+        }
+
+        XNamespace ns = TrxNamespace;
+        var methodNames = trx.Descendants(ns + "UnitTest")
+            .Where(t => t.Attribute("id") is not null)
+            .GroupBy(t => (string)t.Attribute("id"), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => QualifiedName(g.First(), ns), StringComparer.OrdinalIgnoreCase);
+        var passed = trx.Descendants(ns + "UnitTestResult")
+            .Where(r => string.Equals((string)r.Attribute("outcome"), "Passed", StringComparison.Ordinal))
+            .SelectMany(r => new[]
+            {
+                (string)r.Attribute("testName"),
+                (string)r.Attribute("testId") is { } id && methodNames.TryGetValue(id, out var name) ? name : null,
+            })
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (passed.Count == 0)
+        {
+            return (false, "no test passed");
+        }
+
+        return TriviallyTrueCriteria.Filter(new ExitCodeCheck(command, 0), passed).Verdict == FilterVerdict.MatchesNothing
+            ? (false, "no passed test matches the filter")
+            : (true, null);
+    }
+
+    private static string QualifiedName(XElement unitTest, XNamespace ns)
+        => unitTest.Element(ns + "TestMethod") is { } method
+            && (string)method.Attribute("className") is { Length: > 0 } className
+            && (string)method.Attribute("name") is { Length: > 0 } methodName
+                ? className + "." + methodName
+                : (string)unitTest.Attribute("name");
 }
