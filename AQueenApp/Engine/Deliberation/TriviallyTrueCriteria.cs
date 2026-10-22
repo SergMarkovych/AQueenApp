@@ -18,6 +18,15 @@ internal static class TriviallyTrueCriteria
         @"(?<![\w-])--filter(?:[=:]|\s+)(?:""(?<quoted>[^""]*)""|'(?<quoted>[^']*)'|(?<bare>[^\s""']+))",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture);
     private static readonly Regex ShellMetacharacter = new(@"[|;&`<>\r\n]|\$\(", RegexOptions.CultureInvariant);
+    private static readonly Regex EnvironmentExpansion = new(@"%[^%]+%|\$", RegexOptions.CultureInvariant);
+    private static readonly HashSet<string> NonRunningSwitches = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "--help", "-h", "-?", "/?", "/h", "/help", "-help", "--list-tests", "-t", "-p", "/p", "--property", "-property", "/property",
+    };
+    private static readonly string[] OverridingSwitchPrefixes =
+    [
+        "-p:", "/p:", "--property:", "-property:", "/property:", "-t:", "/t:", "--target:", "-target:", "/target:",
+    ];
     private static readonly Regex Clause = new(@"^(?:(?<prop>[A-Za-z]+)(?<op>~|=))?(?<value>[^~=]+)$", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
     private static readonly HashSet<string> NameProperties = new(StringComparer.OrdinalIgnoreCase) { "FullyQualifiedName", "Name", "DisplayName" };
 
@@ -29,13 +38,24 @@ internal static class TriviallyTrueCriteria
             return false;
         }
 
+        if (EnvironmentExpansion.IsMatch(check.Command))
+        {
+            return false;
+        }
+
+        // Only a double-quoted filter is lifted out before the metacharacter scan: cmd.exe
+        // treats single quotes as literal characters, so a single-quoted filter stays live shell.
         var unquoted = check.Command;
         var filter = FilterArgument.Match(check.Command);
-        if (filter.Success && filter.Groups["quoted"].Success)
+        if (filter.Success && filter.Groups["quoted"].Success && check.Command[filter.Index + filter.Length - 1] == '"')
         {
             unquoted = check.Command.Remove(filter.Index, filter.Length);
         }
         if (ShellMetacharacter.IsMatch(unquoted) || unquoted.Contains('"', StringComparison.Ordinal) || unquoted.Contains('\'', StringComparison.Ordinal))
+        {
+            return false;
+        }
+        if (unquoted.Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Any(IsNonRunningSwitch))
         {
             return false;
         }
@@ -85,6 +105,10 @@ internal static class TriviallyTrueCriteria
         var anyMatch = knownTests.Any(test => groups.Exists(clauses => clauses.TrueForAll(c => Satisfies(test, c.Exact, c.Value))));
         return (anyMatch ? FilterVerdict.Matches : FilterVerdict.MatchesNothing, expression);
     }
+
+    private static bool IsNonRunningSwitch(string token)
+        => NonRunningSwitches.Contains(token)
+            || Array.Exists(OverridingSwitchPrefixes, prefix => token.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
     private static bool Satisfies(string test, bool exact, string value)
         => exact
