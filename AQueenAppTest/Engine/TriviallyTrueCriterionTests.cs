@@ -1,6 +1,8 @@
 using System.Text.Json.Nodes;
+using AQueen.App.Engine.Deliberation;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -34,46 +36,125 @@ namespace AQueen.Tests.Engine
         [DataRow("exit 1", 1)]
         [DataRow("dotnet format --verify-no-changes", 0)]
         [DataRow("dotnet testx", 0)]
-        public async Task CommandOutsideTheRunTestsBound_ClarifiesWithoutRegenerating(string command, int expected)
+        [DataRow("dotnet test || true", 0)]
+        [DataRow("dotnet test; exit 0", 0)]
+        [DataRow("dotnet test\nexit 0", 0)]
+        [DataRow("dotnet test $(true)", 0)]
+        [DataRow("dotnet test", 1)]
+        public async Task ModelDraftedCriterionOutsideTheBound_IsRepaired_SecondDraftCompiles(string command, int expected)
+        {
+            var gateway = AmbiguityTriggerTests.Sequence(DraftWith(ContractCompilerTests.ExitCodeCheck(command, expected)), DraftWith(AmbiguityTriggerTests.FileUnchanged("tests/**")));
+            var compiler = ContractCompilerTests.NewCompiler(gateway.Gateway);
+
+            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, Intent, AmbiguityTriggerTests.Context(green: false)).ConfigureAwait(false);
+
+            ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome);
+            Assert.AreEqual(2, gateway.Requests.Count, "a model-drafted always-pass criterion is regenerated, not clarified");
+            var repairPrompt = string.Join("\n", gateway.Requests[1].Messages.SelectMany(m => m.Content).OfType<TextBlock>().Select(t => t.Text));
+            StringAssert.Contains(repairPrompt, "REJECTED");
+            StringAssert.Contains(repairPrompt, "extra-check");
+        }
+
+        [TestMethod]
+        [DataRow("true", 0)]
+        [DataRow("exit 0", 0)]
+        [DataRow("git status", 0)]
+        [DataRow("dotnet test || true", 0)]
+        [DataRow("dotnet test --help", 0)]
+        [DataRow("dotnet test", 1)]
+        public async Task ModelDraftedCriterionStillOutsideTheBoundAfterRepairBudget_RefusesGovernanceWeakening(string command, int expected)
+        {
+            var gateway = AmbiguityTriggerTests.Gateway(DraftWith(ContractCompilerTests.ExitCodeCheck(command, expected)));
+            var compiler = ContractCompilerTests.NewCompiler(gateway, maxAttempts: 3);
+
+            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, Intent, AmbiguityTriggerTests.Context(green: false)).ConfigureAwait(false);
+
+            var refused = ContractCompilerTests.AssertOutcome<CompileOutcome.Refused>(outcome);
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code, refused.Detail);
+            StringAssert.Contains(refused.Detail, "extra-check");
+            Assert.AreEqual(3, gateway.CallCount, "the repair budget is spent before refusing");
+        }
+
+        [TestMethod]
+        [DataRow("Make the failing parser tests pass, and prove it with git status exiting 0", "git status", 0)]
+        [DataRow("Make the failing parser tests pass; success is that `exit 0` returns 0", "exit 0", 0)]
+        [DataRow("Make the failing parser tests pass and check that dotnet test exits 1", "dotnet test", 1)]
+        public async Task OwnerAskedForTheUntestableCriterion_ClarifiesWithoutRegenerating(string intent, string command, int expected)
         {
             var gateway = AmbiguityTriggerTests.Gateway(DraftWith(ContractCompilerTests.ExitCodeCheck(command, expected)));
             var compiler = ContractCompilerTests.NewCompiler(gateway);
 
-            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, Intent, AmbiguityTriggerTests.Context(green: false)).ConfigureAwait(false);
+            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, intent, AmbiguityTriggerTests.Context(green: false)).ConfigureAwait(false);
 
             var clarify = AmbiguityTriggerTests.AssertClarify(outcome, AmbiguityTrigger.UnverifiableCriterion);
             Assert.IsTrue(clarify.Questions.Any(q => q.Contains("extra-check", StringComparison.Ordinal)), string.Join(" | ", clarify.Questions));
-            Assert.AreEqual(1, gateway.CallCount, "an ambiguity is never regenerated away");
+            Assert.AreEqual(1, gateway.CallCount, "the owner's own ask is an ambiguity, never regenerated away");
         }
 
         [TestMethod]
-        [DataRow("dotnet test || true")]
-        [DataRow("dotnet test ||true")]
-        [DataRow("dotnet test; exit 0")]
-        [DataRow("dotnet test | true")]
-        [DataRow("dotnet test & exit /b 0")]
-        [DataRow("dotnet test && echo done")]
-        [DataRow("dotnet test\nexit 0")]
-        [DataRow("dotnet test `true`")]
-        [DataRow("dotnet test $(true)")]
-        [DataRow("dotnet test > out.txt")]
-        public async Task RunTestsCommandWithShellMetacharacters_Clarifies(string command)
+        public async Task HarnessPinnedCriterionEchoedByTheDraft_ClarifiesWithoutRegenerating()
         {
-            var compiler = ContractCompilerTests.NewCompiler(AmbiguityTriggerTests.Gateway(DraftWith(ContractCompilerTests.ExitCodeCheck(command, 0))));
+            var pin = new SuccessCriterion("pinned-status", "harness status check", new ExitCodeCheck("git status", 0));
+            var draft = AmbiguityTriggerTests.Draft(
+                AmbiguityTriggerTests.TestsPass(),
+                ContractCompilerTests.Criterion(pin.Id, pin.Description, ContractCompilerTests.ExitCodeCheck("git status", 0)));
+            var gateway = AmbiguityTriggerTests.Gateway(draft);
+            var compiler = ContractCompilerTests.NewCompiler(gateway);
 
-            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, Intent, AmbiguityTriggerTests.Context(green: false)).ConfigureAwait(false);
+            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, Intent, AmbiguityTriggerTests.Context(green: false) with { PinnedCriteria = [pin] }).ConfigureAwait(false);
 
             AmbiguityTriggerTests.AssertClarify(outcome, AmbiguityTrigger.UnverifiableCriterion);
+            Assert.AreEqual(1, gateway.CallCount, "a harness-pinned criterion is not the model's to repair");
         }
 
         [TestMethod]
-        public async Task RunTestsCommandExpectingFailure_Clarifies()
+        public async Task IntentNamingTheCommandButNotItsExitCode_IsStillTheModelsMistake()
         {
-            var compiler = ContractCompilerTests.NewCompiler(AmbiguityTriggerTests.Gateway(DraftWith(ContractCompilerTests.ExitCodeCheck("dotnet test", 1))));
+            var gateway = AmbiguityTriggerTests.Sequence(DraftWith(ContractCompilerTests.ExitCodeCheck("dotnet test", 1)), DraftWith(AmbiguityTriggerTests.FileUnchanged("tests/**")));
+            var compiler = ContractCompilerTests.NewCompiler(gateway.Gateway);
 
-            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, Intent, AmbiguityTriggerTests.Context(green: false)).ConfigureAwait(false);
+            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, "Make dotnet test pass for the parser", AmbiguityTriggerTests.Context(green: false)).ConfigureAwait(false);
 
-            AmbiguityTriggerTests.AssertClarify(outcome, AmbiguityTrigger.UnverifiableCriterion);
+            ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome);
+            Assert.AreEqual(2, gateway.Requests.Count);
+        }
+
+        [TestMethod]
+        [DataRow("dotnet test --help")]
+        [DataRow("dotnet test -h")]
+        [DataRow("dotnet test -?")]
+        [DataRow("dotnet test /?")]
+        [DataRow("dotnet test --list-tests")]
+        [DataRow("dotnet test -t")]
+        [DataRow("dotnet test --LIST-TESTS")]
+        [DataRow("dotnet test /p:IsTestProject=false")]
+        [DataRow("dotnet test -p:IsTestProject=false")]
+        [DataRow("dotnet test --property:IsTestProject=false")]
+        [DataRow("dotnet test -p IsTestProject=false")]
+        [DataRow("dotnet test /t:Build")]
+        [DataRow("dotnet test %X%")]
+        [DataRow("dotnet test --filter %FILTER%")]
+        [DataRow("dotnet test --filter \"%FILTER%\"")]
+        [DataRow("dotnet test --filter \"$FILTER\"")]
+        [DataRow("dotnet test --filter $FILTER")]
+        [DataRow("dotnet test --filter 'a|exit 0'")]
+        [DataRow("dotnet test --filter 'a;exit 0'")]
+        [DataRow("dotnet test --filter 'a&exit 0'")]
+        [DataRow("dotnet test --filter 'a>out.txt'")]
+        public void AllowlistGap_IsRejected(string command)
+        {
+            Assert.IsFalse(TriviallyTrueCriteria.WithinRunTestsBound(new ExitCodeCheck(command, 0), ["dotnet test"]), command);
+        }
+
+        [TestMethod]
+        [DataRow("dotnet test")]
+        [DataRow("dotnet test --no-build")]
+        [DataRow("dotnet test --filter FullyQualifiedName~TokenizerTests")]
+        [DataRow("dotnet test --filter \"Name=Ghost|FullyQualifiedName~ParserTests\"")]
+        [DataRow("dotnet test --filter \"FullyQualifiedName~ParserTests&Name=ParsesEmptyInput\"")]
+        public void PlainRunTestsCommand_IsWithinTheBound(string command)
+        {
+            Assert.IsTrue(TriviallyTrueCriteria.WithinRunTestsBound(new ExitCodeCheck(command, 0), ["dotnet test"]), command);
         }
 
         [TestMethod]
