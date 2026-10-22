@@ -19,7 +19,8 @@ namespace AQueen.App.Engine.Deliberation;
 // ambiguity (the five §3 triggers) clarifies and never regenerates; refusal refuses at
 // once. The LLM only proposes Goal + SuccessCriteria (+ an upward-only risk class);
 // Planner.BuildContract builds the scaffold and CompileContext carries the harness-pinned
-// criteria. Standalone — NOT wired into Queen/RunExecutionService.
+// criteria. Queen calls it only in Shadow mode (ADR-0022 Phase 3), through ContractCompilerShadow,
+// which records the result and never acts on it.
 public sealed class ContractCompiler
 {
     private const string CallerActorId = "contract-compiler";

@@ -127,7 +127,8 @@ across spaces and tokens leak into other positional parameters.
   `resolvedLane` and `effectiveRiskClass` (the lane and class the risk
   policy resolved, recorded in shadow from Phase 1; null for APrime and for
   older runtimes) and `costUsd`
-  (run-wide total from `GET /api/runs/{id}/agents`; null when unavailable).
+  (run-wide total from `GET /api/runs/{id}/agents`, less any `compiler-shadow`
+  spend (AB#766); null when unavailable).
   `metrics.ps1` adds a per-tier table (pass@1, pass^k, false-completion with
   the 3/n bound when zero, median cost and latency) and the paired capability
   tax against the A-prime config (`-TaxBaselineConfig`, defaulting to the
@@ -135,6 +136,26 @@ across spaces and tokens leak into other positional parameters.
   McNemar over per-run pairs, non-inferiority at `-NonInferiorityMarginPp`
   (5; issued only with >= 10 paired fixtures, else `INCONCLUSIVE (n<10)`),
   and the cost ratio. Tests: `tier-metrics.Tests.ps1`.
+- **Compiler shadow (AB#766, ADR-0022 Phase 3).** With the host started on
+  `ContractCompiler__Mode=Shadow`, every Governed run also compiles its goal and
+  writes `runs/<runId>/compile-shadow.json`; Plan still decides. The driver reads
+  that file from `-RunsRoot` (default `D:\git\AQueenApp\AQueenApp\runs`, the host's
+  cwd-relative run tree) and adds, never renames: `compileShadowStatus`
+  (`compiled | clarify | refused | failed | timed_out | budget_exhausted`),
+  `compileShadowParity`, `compileShadowDifferences`, `compileShadowRefusalCode`,
+  `compileShadowTriggers`, `compileShadowModelCalls` and `shadowCostUsd`. All are
+  null for Off and APrime runs. The shadow's model calls carry the
+  `compiler-shadow` actor in `model-calls.jsonl` and are taken out of `costUsd`, so
+  `costUsd` stays what the run itself spent (unchanged under Off). Pass
+  `-CompilerMode Shadow` (and `-ShadowTimeoutSec` if the host's
+  `ContractCompiler:ShadowTimeoutSeconds` is not 120) so the driver's per-run
+  deadline covers the shadow compile; Governed runs then wait
+  `-PerRunTimeoutSec + -ShadowTimeoutSec`. Records that name another run or an
+  unknown `schemaVersion` are dropped (null columns); until AB#845 seals them,
+  same-user code can still forge one. `metrics.ps1`
+  adds a "Compiler shadow" table (parity, clarify and refuse rates, refusal codes,
+  no-outcome count, median shadow cost) only when some row recorded a shadow
+  compile. Tests: `compile-shadow.Tests.ps1`.
 
 ## Unattended real-chore run (ADR-0012 gate)
 

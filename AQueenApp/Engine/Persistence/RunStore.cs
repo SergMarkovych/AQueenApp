@@ -18,6 +18,7 @@ namespace AQueen.App.Engine.Persistence;
 //   runs/<runId>/outcome.json    — machine-readable summary (canon)
 //   runs/<runId>/outcome.md      — deterministic rendering of outcome.json
 //   runs/<runId>/artifacts/      — captured failures, snapshots
+//   runs/<runId>/compile-shadow.json — ADR-0022 Phase 3 shadow compile (Shadow mode only)
 //
 // model-calls.jsonl is written separately by JsonlAuditor.
 public sealed class RunStore
@@ -73,6 +74,17 @@ public sealed class RunStore
         Directory.CreateDirectory(dir);
         var json = JsonSerializer.Serialize(recall, AQueenJson.Indented);
         await File.WriteAllTextAsync(Path.Combine(dir, "recall.json"), json, Utf8NoBom, ct)
+            .ConfigureAwait(false);
+    }
+
+    // ADR-0022 Phase 3: the compiler shadow's counterfactual, kept off the ledger.
+    public async Task WriteCompileShadowAsync(CompileShadowRecord record, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var dir = RunDirectory(record.RunId);
+        Directory.CreateDirectory(dir);
+        var json = JsonSerializer.Serialize(record, AQueenJson.Indented);
+        await WriteAtomicAsync(Path.Combine(dir, CompileShadowRecord.FileName), json, ct)
             .ConfigureAwait(false);
     }
 

@@ -178,6 +178,7 @@ namespace AQueen.Tests.Engine
                 LightLanes.Off,
                 LightLanes.Queue(runStore),
                 Options.Create(new ContractCompilerOptions()),
+                NoCompilerShadow.Instance,
                 NullLogger<Queen>.Instance);
             var runId = Ulid.New();
 

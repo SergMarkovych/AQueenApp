@@ -46,11 +46,13 @@ public sealed class Queen
     private readonly bool _lightLaneEnabled;
     private readonly ILightLaneAuditQueue _audits;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
+    private readonly ContractCompilerMode _compilerMode;
+    private readonly IContractCompilerShadow _compilerShadow;
     private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, IContractCompilerShadow compilerShadow, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -69,6 +71,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(laneOptions);
         ArgumentNullException.ThrowIfNull(audits);
         ArgumentNullException.ThrowIfNull(compilerOptions);
+        ArgumentNullException.ThrowIfNull(compilerShadow);
         ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
         _critic = critic;
@@ -87,6 +90,8 @@ public sealed class Queen
         _lightLaneEnabled = laneOptions.Value.LightLaneEnabled;
         _audits = audits;
         _capabilities = compilerOptions.Value.RequireActionCapabilities();
+        _compilerMode = compilerOptions.Value.Mode;
+        _compilerShadow = compilerShadow;
         _logger = logger;
     }
 
@@ -127,6 +132,13 @@ public sealed class Queen
         // leaves no run tree.
         _phaseRecorder.Enter(runId, RunPhase.Planning);
         await _runStore.WriteContractAsync(contract, ct).ConfigureAwait(false);
+
+        // ADR-0022 Phase 3: Plan stays authoritative. The shadow only records what the
+        // compiler would have done; it returns nothing, and a fault in it never reaches the run.
+        if (_compilerMode == ContractCompilerMode.Shadow)
+        {
+            await ObserveCompilerShadowAsync(runId, goal, workingDir, domain, contract, ct).ConfigureAwait(false);
+        }
 
         // AB#746: governed cross-run recall. Null when disarmed (default-OFF) — the
         // ant then behaves exactly as before. Best-effort: recall is illumination, not
@@ -366,6 +378,22 @@ public sealed class Queen
         }
 
         return outcome;
+    }
+
+    private async Task ObserveCompilerShadowAsync(Ulid runId, string goal, string workingDir, DomainContext domain, ExecutionContract contract, CancellationToken ct)
+    {
+        try
+        {
+            await _compilerShadow.ObserveAsync(runId, goal, workingDir, domain, contract, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "The compiler shadow failed for run {RunId}; the run continues on the Plan contract.", runId);
+        }
     }
 
     // The run's outcome and decision are already sealed, so a failure to queue its audit is

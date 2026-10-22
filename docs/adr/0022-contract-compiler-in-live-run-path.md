@@ -267,7 +267,10 @@ trigger 3 has matched a test deliverable, and never on lexically flagged weakeni
   - the round-trip property holds on the gold intent set;
   - zero emitted contracts carry an unverifiable, unflagged criterion (a CI check);
   - shadow parity with `Plan` on the standard bench fixtures, whose default goal is
-    "make the failing tests pass", where any divergence is explained;
+    "make the failing tests pass", where any divergence is explained. The bench drops a
+    `compile-shadow.json` that names another run or an unknown `schemaVersion`. That
+    catches accidents, not forgery: until AB#845 seals shadow records, code running as the
+    same user can still write one, so parity evidence is only as trusted as the host;
   - bench pass^k and the false-pass rate under `Live` are not worse than under `Off`.
 
 ## Options considered

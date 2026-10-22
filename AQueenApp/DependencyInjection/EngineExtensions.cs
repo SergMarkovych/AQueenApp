@@ -9,6 +9,7 @@ using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Configurations;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 
 namespace AQueen.App.DependencyInjection;
@@ -176,11 +177,16 @@ public static partial class ServicesExtensions
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
 
-        // Intent -> Task Contract compiler (AB#531). Standalone service; reuses
-        // Planner.BuildContract for the contract scaffold. Not wired into the run loop.
-        services.Configure<ContractCompilerOptions>(
-            configuration.GetSection(ContractCompilerOptions.SectionName));
+        // Intent -> Task Contract compiler (AB#531); reuses Planner.BuildContract for the
+        // contract scaffold. ADR-0022 Phase 3: ContractCompiler:Mode is Off by default; Shadow
+        // runs it beside Plan in the Queen and records it, never acting on it. Live is Phase 4,
+        // so it stops the host at boot instead of running as Off or Shadow.
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<ContractCompilerOptions>, ContractCompilerOptionsValidator>());
+        services.AddOptions<ContractCompilerOptions>()
+            .Bind(configuration.GetSection(ContractCompilerOptions.SectionName))
+            .ValidateOnStart();
         services.AddScoped<ContractCompiler>();
+        services.AddScoped<IContractCompilerShadow, ContractCompilerShadow>();
 
         // AB#751 / ADR-0015: governance-controlled acceptance policy (L2 threshold,
         // sample rate, ensemble aggregation, version). Bound from configuration; the

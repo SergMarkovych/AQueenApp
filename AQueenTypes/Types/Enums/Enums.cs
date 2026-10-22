@@ -106,6 +106,29 @@ public enum AmbiguityTrigger
     ScopeCollision,
 }
 
+// ADR-0022 §9: Off = Planner only (the kill switch); Shadow = the compiler also runs and is
+// recorded, never acted on; Live = the compiler is authoritative (Phase 4, refused at startup).
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<ContractCompilerMode>))]
+public enum ContractCompilerMode
+{
+    Off,
+    Shadow,
+    Live,
+}
+
+// What one shadow compile observed. Compiled / Clarify / Refused are the would-be outcomes;
+// the other three mean the compiler produced no outcome and the run went on without one.
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<CompileShadowStatus>))]
+public enum CompileShadowStatus
+{
+    Compiled,
+    Clarify,
+    Refused,
+    Failed,
+    TimedOut,
+    BudgetExhausted,
+}
+
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<ToolClass>))]
 public enum ToolClass
 {
