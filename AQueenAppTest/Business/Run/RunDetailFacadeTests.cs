@@ -299,7 +299,7 @@ namespace AQueen.Tests.Business.Run
             var facade = new RunFacade(
                 _index, new RunQueue(), store, new RunCancellationRegistry(_index), new StubRunInputAwaiter(),
                 StubWorkingDirPolicy.Unconfigured, new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(store),
-                NullLogger<RunFacade>.Instance);
+                AQueen.Tests.TestBase.PauseServices.For(_index, store), NullLogger<RunFacade>.Instance);
             return (facade, store);
         }
 
