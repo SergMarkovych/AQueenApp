@@ -17,6 +17,12 @@ internal static class ScopeReferences
 
     private static readonly Regex PosixToken = new(@"(?<![\w:/.~\\])/[A-Za-z0-9._-]+/" + PathChars + "*", RegexOptions.CultureInvariant);
 
+    private static readonly Regex OsRootToken = new(
+        @"(?<![\w:/.~\\])/(?:Windows|Program Files \(x86\)|Program Files|ProgramData|Users)/" + PathChars + "*",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    private static readonly string SystemDriveRoot = SystemRoot();
+
     private static readonly char[] TrailingPunctuation = ['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"'];
 
     public static IReadOnlyList<string> Collisions(
@@ -33,9 +39,13 @@ internal static class ScopeReferences
         var root = Path.GetFullPath(workingDir);
 
         var posix = PosixToken.Matches(original)
+            .Where(m => !IsRouteTemplate(original, m))
             .Select(m => m.Value.TrimEnd(TrailingPunctuation))
             .Where(t => IsFileSystemPath(t, root, absolutePathRoots ?? []));
-        var tokens = PathTokens.SelectMany(p => p.Matches(original)).Select(m => m.Value.TrimEnd(TrailingPunctuation)).Concat(posix);
+        var osRoots = OsRootToken.Matches(original)
+            .Where(m => !IsRouteTemplate(original, m))
+            .Select(m => m.Value.TrimEnd(TrailingPunctuation));
+        var tokens = PathTokens.SelectMany(p => p.Matches(original)).Select(m => m.Value.TrimEnd(TrailingPunctuation)).Concat(posix).Concat(osRoots);
         foreach (var token in tokens.Distinct(StringComparer.Ordinal))
         {
             if (token.Length > 0 && !ResolvesInside(token, root))
@@ -77,15 +87,39 @@ internal static class ScopeReferences
         {
             return false;
         }
+        var workingDriveRoot = Path.GetPathRoot(root) ?? "/";
+        return TopSegmentExists(workingDriveRoot, firstSegment)
+            || (SystemDriveRoot.Length > 0 && !string.Equals(SystemDriveRoot, workingDriveRoot, comparison) && TopSegmentExists(SystemDriveRoot, firstSegment));
+    }
+
+    private static bool IsRouteTemplate(string text, Match match)
+    {
+        var end = match.Index + match.Length;
+        while (end < text.Length && !char.IsWhiteSpace(text[end]))
+        {
+            end++;
+        }
+        var run = text.AsSpan(match.Index, end - match.Index);
+        return run.Contains('{') || run.Contains("/:", StringComparison.Ordinal);
+    }
+
+    private static bool TopSegmentExists(string driveRoot, string firstSegment)
+    {
         try
         {
-            var top = Path.Combine(Path.GetPathRoot(root) ?? "/", firstSegment);
+            var top = Path.Combine(driveRoot, firstSegment);
             return Directory.Exists(top) || File.Exists(top);
         }
         catch (ArgumentException)
         {
             return false;
         }
+    }
+
+    private static string SystemRoot()
+    {
+        var systemDirectory = Environment.SystemDirectory;
+        return string.IsNullOrEmpty(systemDirectory) ? string.Empty : Path.GetPathRoot(systemDirectory) ?? string.Empty;
     }
 
     private static bool MentionsPath(string normalizedIntent, string path)
