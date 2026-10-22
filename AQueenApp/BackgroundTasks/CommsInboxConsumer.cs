@@ -710,12 +710,17 @@ namespace AQueen.App.BackgroundTasks
 
         // AB#844: the unbound runs a short id can name from any chat: those parked on a
         // question and those Paused. HTTP-started runs are never registered with the
-        // completion notifier, so they come from the run index.
+        // completion notifier, so they come from the run index. The channel map is only a
+        // fast path: a bound run whose map entry a failed startup pass never restored looks
+        // unbound there, so the durable binding (no row, or "" for no channel) decides.
         private static IEnumerable<string> UnboundAnswerableRunIds(IServiceProvider services, IRunInputAwaiter awaiter, Func<string, bool> isUnbound)
-            => services.GetRequiredService<IRunIndex>().GetAll()
-                .Where(record => isUnbound(record.RunId)
-                    && (record.Status == RunStatus.Paused || awaiter.TryGetPendingQuestion(record.RunId, out _)))
+        {
+            var bindings = services.GetRequiredService<IRunBindingStore>();
+            return services.GetRequiredService<IRunIndex>().GetAll()
+                .Where(record => record.Status == RunStatus.Paused || awaiter.TryGetPendingQuestion(record.RunId, out _))
+                .Where(record => isUnbound(record.RunId) && string.IsNullOrEmpty(bindings.Get(record.RunId)?.ChannelId))
                 .Select(record => record.RunId);
+        }
 
         // AB#840: the hint prefixes at least one run in scope (AB#844: an active run on the
         // channel or an answerable unbound run), so it IS a run id. One match resolves that
