@@ -120,12 +120,19 @@ namespace AQueen.App.BackgroundTasks
             }
 
             var ledger = await runFacade.GetLedgerAsync(runId, ct).ConfigureAwait(false);
-            if (!ledger.IsSuccess || ledger.Value.Count == 0)
+            if (!ledger.IsSuccess)
             {
                 return;
             }
 
-            var last = ledger.Value[^1];
+            // ADR-0022: the compiler's step-0 control-plane events are not steps to ping.
+            var steps = ControlPlaneLedger.ExecutionSteps(ledger.Value);
+            if (steps.Count == 0)
+            {
+                return;
+            }
+
+            var last = steps[^1];
             var lastPinged = _lastPingedStep.GetValueOrDefault(runId);
             if (last.StepNumber <= lastPinged)
             {

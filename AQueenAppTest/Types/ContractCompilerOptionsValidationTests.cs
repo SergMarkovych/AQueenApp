@@ -1,3 +1,4 @@
+using AQueen.App.BackgroundTasks;
 using AQueen.App.DependencyInjection;
 using AQueen.App.Engine.Deliberation;
 using AQueen.Types.Configurations;
@@ -9,8 +10,8 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Types
 {
-    // ADR-0022 Phase 3 (AB#766): ContractCompiler:Mode is Off by default, Shadow is accepted,
-    // and Live (Phase 4) must stop the host at boot rather than run as something else.
+    // ADR-0022 (AB#766): ContractCompiler:Mode is Off by default; Shadow (Phase 3) and Live
+    // (Phase 4) are accepted. The default stays Off until the Phase 5 gate.
     [TestClass]
     public class ContractCompilerOptionsValidationTests
     {
@@ -42,7 +43,7 @@ namespace AQueen.Tests.Types
         }
 
         [TestMethod]
-        public void Validate_Live_NamesPhase4()
+        public void Validate_Live_IsValid()
         {
             // Retrieve
             var options = new ContractCompilerOptions { Mode = ContractCompilerMode.Live };
@@ -51,9 +52,45 @@ namespace AQueen.Tests.Types
             var error = ContractCompilerOptions.Validate(options);
 
             // Assert
+            Assert.IsNull(error);
+        }
+
+        [TestMethod]
+        [DataRow(0, 900, "CompileTimeoutSeconds")]
+        [DataRow(-1, 900, "CompileTimeoutSeconds")]
+        [DataRow(120, 0, "ClarifyTimeoutSeconds")]
+        [DataRow(120, -30, "ClarifyTimeoutSeconds")]
+        public void Validate_NonPositiveLiveTimeouts_AreRejected(int compileSeconds, int clarifySeconds, string field)
+        {
+            // Retrieve
+            var options = new ContractCompilerOptions
+            {
+                Mode = ContractCompilerMode.Live,
+                CompileTimeoutSeconds = compileSeconds,
+                ClarifyTimeoutSeconds = clarifySeconds,
+            };
+
+            // Capture
+            var error = ContractCompilerOptions.Validate(options);
+
+            // Assert
             Assert.IsNotNull(error);
-            StringAssert.Contains(error, "ContractCompiler:Mode=Live");
-            StringAssert.Contains(error, "Phase 4");
+            StringAssert.Contains(error, field);
+            StringAssert.Contains(error, "must be positive");
+        }
+
+        [TestMethod]
+        public void LiveClarifyTimeout_DefaultsShorterThanTheAskTimeout()
+        {
+            // Retrieve
+            var compiler = new ContractCompilerOptions();
+            var inbox = new InboxConsumerOptions();
+
+            // Capture
+            var clarify = compiler.ClarifyTimeoutSeconds;
+
+            // Assert
+            Assert.IsTrue(clarify > 0 && clarify < inbox.AnswerTimeoutSeconds, "a clarify wait holds the serial executor, so it is bounded below the ask timeout");
         }
 
         [TestMethod]
@@ -90,21 +127,43 @@ namespace AQueen.Tests.Types
 
             // Assert
             Assert.IsNotNull(error);
-            StringAssert.Contains(error, "Off or Shadow");
+            StringAssert.Contains(error, "Off, Shadow or Live");
         }
 
         [TestMethod]
-        public void AddAgentEngine_ModeLive_FailsStartupValidation()
+        public void AddAgentEngine_ModeLive_StartsAndResolvesTheLiveCompiler()
         {
             // Retrieve
-            using var provider = BuildEngineProvider("Live");
+            var services = EngineServices("Live");
+            services.AddRunInfrastructure();
+            using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
 
             // Capture
-            var thrown = Assert.ThrowsExactly<OptionsValidationException>(
-                () => provider.GetRequiredService<IStartupValidator>().Validate());
+            provider.GetRequiredService<IStartupValidator>().Validate();
+            var live = scope.ServiceProvider.GetRequiredService<IContractCompilerLive>();
 
             // Assert
-            StringAssert.Contains(thrown.Message, "Phase 4");
+            Assert.IsInstanceOfType<ContractCompilerLive>(live);
+            Assert.IsInstanceOfType<CommsCompilerRefusalNotifier>(provider.GetRequiredService<ICompilerRefusalNotifier>());
+            Assert.AreEqual(
+                ServiceLifetime.Scoped,
+                services.Single(d => d.ServiceType == typeof(IContractCompilerLive)).Lifetime,
+                "scoped like the Queen and the Planner it reads");
+            Assert.AreEqual(ContractCompilerMode.Live, provider.GetRequiredService<IOptions<ContractCompilerOptions>>().Value.Mode);
+        }
+
+        [TestMethod]
+        public void AddAgentEngine_ModeLiveWithAFallbackChain_Starts()
+        {
+            // Retrieve: Live spend IS the run's spend, so the Shadow-only fallback-chain guard does not apply.
+            using var provider = EngineServices("Live", withFallbackChain: true).BuildServiceProvider();
+
+            // Capture
+            provider.GetRequiredService<IStartupValidator>().Validate();
+
+            // Assert
+            Assert.AreEqual(ContractCompilerMode.Live, provider.GetRequiredService<IOptions<ContractCompilerOptions>>().Value.Mode);
         }
 
         [TestMethod]
@@ -157,8 +216,6 @@ namespace AQueen.Tests.Types
             // Assert
             Assert.AreEqual(ContractCompilerMode.Off, provider.GetRequiredService<IOptions<ContractCompilerOptions>>().Value.Mode);
         }
-
-        private static ServiceProvider BuildEngineProvider(string mode) => EngineServices(mode).BuildServiceProvider();
 
         private static ServiceCollection EngineServices(string mode, bool withFallbackChain = false)
         {

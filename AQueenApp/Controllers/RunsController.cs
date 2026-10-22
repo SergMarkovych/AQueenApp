@@ -160,6 +160,7 @@ namespace AQueen.App.Controllers
         {
             RunErrorCodes.NotFound => NotFound(error),
             RunErrorCodes.Conflict => Conflict(error),
+            RunErrorCodes.OwnerChannelOnly => StatusCode(StatusCodes.Status403Forbidden, error),
             RunErrorCodes.NotAvailable => NoContent(),
             _ => BadRequest(error),
         };

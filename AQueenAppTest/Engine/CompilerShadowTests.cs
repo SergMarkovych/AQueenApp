@@ -123,6 +123,56 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task Shadow_ListedTests_ReachTheCompile_SoAnExistingTestFilterCompiles()
+        {
+            // Retrieve
+            var draft = new JsonObject
+            {
+                ["goal"] = "make the failing OrderTotalTests pass",
+                ["successCriteria"] = new JsonArray
+                {
+                    ContractCompilerTests.Criterion("order-total-tests", "the OrderTotalTests pass", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~OrderTotalTests\"", 0)),
+                },
+            };
+            var lister = new FixedTestsLister("Shop.Tests.OrderTotalTests.Total_IsSum");
+
+            // Capture
+            var shadow = await RunAsync(ContractCompilerMode.Shadow, RealShadow(lister), Compiles(draft), goal: "Make the failing OrderTotalTests pass.").ConfigureAwait(false);
+
+            // Assert
+            var record = await ReadRecordAsync(shadow.RunDir).ConfigureAwait(false);
+            Assert.AreEqual(CompileShadowStatus.Compiled, record.Status, string.Join(" | ", record.Questions ?? []));
+            Assert.AreEqual("dotnet test", lister.Commands.Single());
+        }
+
+        [TestMethod]
+        public async Task Shadow_ListingAndCompile_ShareOneShadowTimeout()
+        {
+            // Retrieve: the listing takes most of the budget and the compile never answers.
+            var lister = new SlowLister(TimeSpan.FromMilliseconds(800));
+            var started = System.Diagnostics.Stopwatch.StartNew();
+
+            // Capture
+            var shadow = await RunAsync(ContractCompilerMode.Shadow, RealShadow(lister), Hangs(), configure: o => o.ShadowTimeoutSeconds = 1).ConfigureAwait(false);
+            var elapsed = started.Elapsed;
+
+            // Assert
+            var record = await ReadRecordAsync(shadow.RunDir).ConfigureAwait(false);
+            Assert.AreEqual(CompileShadowStatus.TimedOut, record.Status);
+            Assert.IsTrue(record.DurationMs <= 1300, $"the shadow observation took {record.DurationMs} ms against a 1000 ms budget");
+            Assert.IsTrue(elapsed < TimeSpan.FromMilliseconds(1700), $"the run waited {elapsed} for a 1 s shadow budget");
+        }
+
+        private sealed class SlowLister(TimeSpan delay) : IKnownTestsLister
+        {
+            public async Task<KnownTestsListing> ListAsync(string testCommand, string workingDir, TimeSpan? cap, CancellationToken ct)
+            {
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+                return new KnownTestsListing(true, ["Shop.Tests.OrderTotalTests.Total_IsSum"], null);
+            }
+        }
+
+        [TestMethod]
         public async Task Shadow_CompileMatchingPlan_RecordsParity()
         {
             // Retrieve
@@ -400,13 +450,15 @@ namespace AQueen.Tests.Engine
                 LightLanes.Queue(runStore),
                 options,
                 shadowFactory(gateway, options),
+                NoLiveCompiler.Instance,
                 NullLogger<Queen>.Instance);
         }
 
-        private ShadowFactory RealShadow() => (gateway, options) => new ContractCompilerShadow(
+        private ShadowFactory RealShadow(IKnownTestsLister lister = null) => (gateway, options) => new ContractCompilerShadow(
             gateway,
             new Planner(),
             new RunStore(_runsRoot),
+            lister ?? new FixedTestsLister(),
             options,
             NullLogger<ContractCompiler>.Instance,
             NullLogger<ContractCompilerShadow>.Instance);

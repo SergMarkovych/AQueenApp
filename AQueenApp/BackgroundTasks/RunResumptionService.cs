@@ -600,7 +600,9 @@ namespace AQueen.App.BackgroundTasks
                 return RunInterruption.LedgerFailedReason;
             }
 
-            if (entries.Count == 0 && outcome.Result == OutcomeResult.Success)
+            // ADR-0022: the compiler's step-0 control-plane events are not steps; a Success
+            // backed only by them is as unbacked as one with an empty ledger.
+            if (ControlPlaneLedger.ExecutionSteps(entries).Count == 0 && outcome.Result == OutcomeResult.Success)
             {
                 logger.LogError("Run {RunId} has a Success outcome but no ledger entries; the outcome is not trusted.", record.RunId);
                 return RunInterruption.OutcomeUnbackedReason;

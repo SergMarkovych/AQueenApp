@@ -227,6 +227,11 @@ def _extract_file_edit(action: dict) -> FileEdit | None:
     )
 
 
+def _is_control_plane(d: dict) -> bool:
+    actor = d.get("actorId")
+    return d.get("stepNumber") == 0 and isinstance(actor, str) and actor.startswith("control-plane/")
+
+
 def _parse_ledger_entry(d: dict) -> LedgerEntry:
     action = d["chosenAction"]
     return LedgerEntry(
@@ -275,7 +280,13 @@ def load_run(run_dir: Path) -> Run:
     outcome = _parse_outcome(_read_json(run_dir / "outcome.json"))
     ledger_path = run_dir / "ledger.jsonl"
     model_calls_path = run_dir / "model-calls.jsonl"
-    ledger = [_parse_ledger_entry(d) for d in _read_jsonl(ledger_path)] if ledger_path.exists() else []
+    # ADR-0022: the compiler's step-0 control-plane events are not steps; skip them like
+    # ControlPlaneLedger.IsControlPlane does, so step and action-kind counts are unchanged.
+    ledger = [
+        _parse_ledger_entry(d)
+        for d in _read_jsonl(ledger_path)
+        if not _is_control_plane(d)
+    ] if ledger_path.exists() else []
     model_calls = [_parse_model_call(d) for d in _read_jsonl(model_calls_path)] if model_calls_path.exists() else []
     return Run(
         run_id=outcome.run_id,

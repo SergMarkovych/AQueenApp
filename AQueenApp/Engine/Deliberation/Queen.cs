@@ -48,11 +48,12 @@ public sealed class Queen
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ContractCompilerMode _compilerMode;
     private readonly IContractCompilerShadow _compilerShadow;
+    private readonly IContractCompilerLive _compilerLive;
     private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, IContractCompilerShadow compilerShadow, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, IContractCompilerShadow compilerShadow, IContractCompilerLive compilerLive, ILogger<Queen> logger)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -72,6 +73,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(audits);
         ArgumentNullException.ThrowIfNull(compilerOptions);
         ArgumentNullException.ThrowIfNull(compilerShadow);
+        ArgumentNullException.ThrowIfNull(compilerLive);
         ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
         _critic = critic;
@@ -92,6 +94,7 @@ public sealed class Queen
         _capabilities = compilerOptions.Value.RequireActionCapabilities();
         _compilerMode = compilerOptions.Value.Mode;
         _compilerShadow = compilerShadow;
+        _compilerLive = compilerLive;
         _logger = logger;
     }
 
@@ -102,8 +105,27 @@ public sealed class Queen
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
 
-        // Deliberation: produce and seal the contract.
-        var contract = _planner.Plan(goal, workingDir, runId, domain);
+        // Deliberation: produce and seal the contract. ADR-0022 Phase 4: under Live the compiled
+        // contract replaces Plan's; a refusal or an unanswered clarify ends the run from inside
+        // CompileAsync, so nothing below runs for it. Off and Shadow keep Plan. The mode is pinned
+        // per run: a resumed run keeps the path it first deliberated on, whatever the setting now.
+        var pin = await DeliberationPinAsync(runId, ct).ConfigureAwait(false);
+        var live = pin is DeliberationPin.Compiled or DeliberationPin.CompiledReplayOnly
+            || (pin == DeliberationPin.Fresh && _compilerMode == ContractCompilerMode.Live);
+        ExecutionContract contract;
+        if (live)
+        {
+            _phaseRecorder.Enter(runId, RunPhase.Planning);
+            contract = await _compilerLive
+                .CompileAsync(runId, goal, workingDir, domain, replayOnly: pin == DeliberationPin.CompiledReplayOnly, ct)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            contract = pin == DeliberationPin.Planned
+                ? await PlannedContractOnResumeAsync(runId, goal, workingDir, domain, ct).ConfigureAwait(false)
+                : _planner.Plan(goal, workingDir, runId, domain);
+        }
 
         // validate_before_execute gate (AB#530): a sealed-but-invalid contract
         // must never run. Fires BEFORE the contract is persisted and BEFORE the
@@ -120,7 +142,9 @@ public sealed class Queen
         // ADR-0023: the lane is resolved once, here. Phase 2: the run executes Light only when
         // the Light-lane switch is on and the resolved lane is Light at effective Low; with
         // the switch off (the default) every run executes Full, exactly as in Phase 1.
-        var lane = GovernanceLaneResolver.Resolve(contract, new LaneInputs(OwnerHint: OwnerHintFor(runId)));
+        // Under Live the lane reads the compiled contract, and a class the compiler raised above
+        // the Planner default also fills the resolver's compiler_raise slot.
+        var lane = GovernanceLaneResolver.Resolve(contract, new LaneInputs(OwnerHint: OwnerHintFor(runId), CompilerRaise: live ? CompilerRaise(contract) : null));
         var executedLane = GovernanceLaneResolver.Executed(lane, _lightLaneEnabled);
         _logger.LogInformation(
             "Run {RunId} resolves to the {ResolvedLane} lane (effective risk {EffectiveRiskClass}); executing {ExecutedLane}.",
@@ -130,12 +154,15 @@ public sealed class Queen
         // run); only stages that actually run are entered. Planning is entered AFTER the
         // gate above (Plan + Validate are synchronous) so a rejected contract still
         // leaves no run tree.
-        _phaseRecorder.Enter(runId, RunPhase.Planning);
+        if (!live)
+        {
+            _phaseRecorder.Enter(runId, RunPhase.Planning);
+        }
         await _runStore.WriteContractAsync(contract, ct).ConfigureAwait(false);
 
         // ADR-0022 Phase 3: Plan stays authoritative. The shadow only records what the
         // compiler would have done; it returns nothing, and a fault in it never reaches the run.
-        if (_compilerMode == ContractCompilerMode.Shadow)
+        if (!live && _compilerMode == ContractCompilerMode.Shadow)
         {
             await ObserveCompilerShadowAsync(runId, goal, workingDir, domain, contract, ct).ConfigureAwait(false);
         }
@@ -409,6 +436,79 @@ public sealed class Queen
             _logger.LogError(ex, "Queuing the Light-lane audit for run {RunId} failed (forced: {Forced}).", request.RunId, force);
         }
     }
+
+    internal enum DeliberationPin
+    {
+        Fresh,
+        Planned,
+        Compiled,
+        CompiledReplayOnly,
+    }
+
+    // The pin is read only from the chain-verified ledger: the journal and contract.json are
+    // unsigned, so a planted journal key can never route a run into the compiler. Under Live, any
+    // signed control-plane event pins the run Compiled. Under Off or Shadow (the kill switch) only
+    // a signed contract.compiled does, and then as a replay of that verified contract; nothing is
+    // compiled or asked afresh. A run with a contract.json or Ant journal entries and no such
+    // event is Planned; anything else has not deliberated yet.
+    private async Task<DeliberationPin> DeliberationPinAsync(Ulid runId, CancellationToken ct)
+    {
+        var ledger = await _runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+        var signed = _runStore.HasLedgerSigner && ledger.All(e => e.EntryHmac is not null);
+        var events = signed
+            ? ledger.Where(e => ControlPlaneLedger.IsControlPlane(e) && e.RunId.Equals(runId)).ToList()
+            : [];
+
+        if (_compilerMode == ContractCompilerMode.Live && events.Count > 0)
+        {
+            return DeliberationPin.Compiled;
+        }
+        if (_compilerMode != ContractCompilerMode.Live
+            && events.Exists(e => string.Equals(e.ObservedState?.SchemaRef, ControlPlaneLedger.ContractCompiled, StringComparison.Ordinal)))
+        {
+            return DeliberationPin.CompiledReplayOnly;
+        }
+
+        var journal = await _runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
+        var antStarted = journal.Any(e => !(e.StepNumber == ControlPlaneLedger.StepNumber && e.Kind.StartsWith("compile_", StringComparison.Ordinal)));
+        return antStarted || File.Exists(Path.Combine(_runStore.RunDirectory(runId), "contract.json"))
+            ? DeliberationPin.Planned
+            : DeliberationPin.Fresh;
+    }
+
+    // A resumed planned run keeps its sealed contract.json, but only after checking it is what the
+    // Planner produces for this run (ids and seal timestamps aside): contract.json is unsigned and run
+    // code can rewrite it, so one that differs is dropped for a fresh Planner contract.
+    private async Task<ExecutionContract> PlannedContractOnResumeAsync(Ulid runId, string goal, string workingDir, DomainContext domain, CancellationToken ct)
+    {
+        var fresh = _planner.Plan(goal, workingDir, runId, domain);
+        ExecutionContract persisted;
+        try
+        {
+            persisted = await _runStore.ReadContractAsync(runId, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "The sealed contract of resumed run {RunId} could not be read; it continues on a fresh Planner contract.", runId);
+            return fresh;
+        }
+
+        if (persisted is not null)
+        {
+            var aligned = fresh with { ContractId = persisted.ContractId, TaskId = persisted.TaskId, CreatedAt = persisted.CreatedAt, SealedAt = persisted.SealedAt, ExpiresAt = persisted.ExpiresAt };
+            if (string.Equals(AcceptanceRefs.ContractRef(aligned), AcceptanceRefs.ContractRef(persisted), StringComparison.Ordinal))
+            {
+                return persisted;
+            }
+        }
+
+        _logger.LogWarning("The sealed contract of resumed run {RunId} is not the Planner's; it continues on a fresh Planner contract.", runId);
+        return fresh;
+    }
+
+    // ADR-0023 D2: only a class above the Planner default is a raise; Medium is the default.
+    internal static RiskClass? CompilerRaise(ExecutionContract contract)
+        => RiskFloor.Rank(contract.RiskClass) > RiskFloor.Rank(RiskClass.Medium) ? contract.RiskClass : null;
 
     // A failed lookup is recorded as no hint, which can only keep the run on Full.
     private RiskClass? OwnerHintFor(Ulid runId)

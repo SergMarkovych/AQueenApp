@@ -105,6 +105,11 @@ namespace AQueen.App.BackgroundTasks
                 RecordTerminal(phaseRecorder, runId, RunPhase.Stopped);
                 throw;
             }
+            catch (ClarifyTimedOutException)
+            {
+                RecordTerminal(phaseRecorder, runId, RunPhase.Stopped);
+                throw;
+            }
             catch (Exception ex) when (ex is not RunPausedException)
             {
                 RecordTerminal(phaseRecorder, runId, RunPhase.Failed);

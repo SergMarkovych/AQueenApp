@@ -43,18 +43,27 @@ namespace AQueen.App.BackgroundTasks
         private readonly Lock _gate = new();
 
         public async Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+            => (await AwaitCoreAsync(runId, question, timeout, ownerChannelOnly: false, ct).ConfigureAwait(false)).Text;
+
+        // ADR-0022 Phase 4: a compile clarify. Same send, park and safe-pause contract, but only
+        // an answer from the run's owner channel (TryResolveFromChannel / the origin-aware
+        // single fallback) resolves it, and the answer comes back with its origin.
+        public Task<OwnerAnswer> AwaitOwnerAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+            => AwaitCoreAsync(runId, question, timeout, ownerChannelOnly: true, ct);
+
+        private async Task<OwnerAnswer> AwaitCoreAsync(string runId, string question, TimeSpan timeout, bool ownerChannelOnly, CancellationToken ct)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(runId);
             ArgumentException.ThrowIfNullOrWhiteSpace(question);
 
-            var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tcs = new TaskCompletionSource<OwnerAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             // A second concurrent await on the same runId would silently orphan the
             // first awaiter's TCS. Reject it loudly rather than lose a run. Under the
             // gate so TryResolveSingle never sees a half-applied count.
             lock (_gate)
             {
-                if (!_pending.TryAdd(runId, new PendingAnswer(tcs, question)))
+                if (!_pending.TryAdd(runId, new PendingAnswer(tcs, question, ownerChannelOnly)))
                 {
                     throw new InvalidOperationException($"Run {runId} already has a pending answer await.");
                 }
@@ -117,9 +126,56 @@ namespace AQueen.App.BackgroundTasks
                 return false;
             }
 
+            // ADR-0022 Phase 4: this path carries no origin (the HTTP API, an unmatched short
+            // id), so it never answers a compile clarify.
+            if (pending.OwnerChannelOnly)
+            {
+                logger.LogWarning("Run {RunId} waits on a compile clarify; an answer with no owner-channel origin was refused.", runId);
+                return false;
+            }
+
             // TrySetResult is false if the TCS was already completed (a duplicate
             // /answer racing the timeout) — treat that as "nothing resolved".
-            return pending.Completion.TrySetResult(answer);
+            return pending.Completion.TrySetResult(new OwnerAnswer(answer, null));
+        }
+
+        public bool TryResolveFromChannel(string runId, string answer, AnswerOrigin origin)
+        {
+            if (string.IsNullOrWhiteSpace(runId) || !_pending.TryGetValue(runId, out var pending))
+            {
+                return false;
+            }
+
+            if (pending.OwnerChannelOnly && !IsOwnerChannel(runId, origin))
+            {
+                logger.LogWarning(
+                    "Run {RunId} waits on a compile clarify; an answer from channel '{ChannelId}', not the run's owner channel, was refused.",
+                    runId, origin?.ChannelId);
+                return false;
+            }
+
+            return pending.Completion.TrySetResult(new OwnerAnswer(answer, origin));
+        }
+
+        public bool IsOwnerChannelOnly(string runId)
+            => !string.IsNullOrWhiteSpace(runId)
+                && _pending.TryGetValue(runId, out var pending)
+                && pending.OwnerChannelOnly
+                && !pending.Completion.Task.IsCompleted;
+
+        // The run's owner channel is the one it is bound to, else the configured owner channel
+        // (where its question went). An empty key matches nothing, so an unbound run on a host
+        // with no owner ChannelId cannot be clarified and safe-pauses on its timeout.
+        private bool IsOwnerChannel(string runId, AnswerOrigin origin)
+        {
+            if (origin is null)
+            {
+                return false;
+            }
+
+            var expected = RunChannel.Resolve(channelMap.Get(runId), _options.ChannelId);
+            var actual = RunChannel.Resolve(origin.ChannelId, _options.ChannelId);
+            return !string.IsNullOrEmpty(expected) && string.Equals(expected, actual, StringComparison.Ordinal);
         }
 
         public bool TryGetPendingQuestion(string runId, out string question)
@@ -140,6 +196,13 @@ namespace AQueen.App.BackgroundTasks
         }
 
         public bool TryResolveSingle(string answer, Func<string, bool> inScope, out string runId, out IReadOnlyList<string> awaitingRunIds)
+            => ResolveSingle(answer, inScope, origin: null, out runId, out awaitingRunIds);
+
+        public bool TryResolveSingle(string answer, Func<string, bool> inScope, AnswerOrigin origin, out string runId, out IReadOnlyList<string> awaitingRunIds)
+            => ResolveSingle(answer, inScope, origin, out runId, out awaitingRunIds);
+
+        // A compile clarify is a candidate only when the answer came from its owner channel.
+        private bool ResolveSingle(string answer, Func<string, bool> inScope, AnswerOrigin origin, out string runId, out IReadOnlyList<string> awaitingRunIds)
         {
             ArgumentNullException.ThrowIfNull(inScope);
 
@@ -150,10 +213,11 @@ namespace AQueen.App.BackgroundTasks
             lock (_gate)
             {
                 var awaiting = _pending
-                    .Where(entry => !entry.Value.Completion.Task.IsCompleted && inScope(entry.Key))
+                    .Where(entry => !entry.Value.Completion.Task.IsCompleted && inScope(entry.Key)
+                        && (!entry.Value.OwnerChannelOnly || IsOwnerChannel(entry.Key, origin)))
                     .ToList();
                 awaitingRunIds = [.. awaiting.Select(entry => entry.Key)];
-                if (awaiting.Count == 1 && awaiting[0].Value.Completion.TrySetResult(answer))
+                if (awaiting.Count == 1 && awaiting[0].Value.Completion.TrySetResult(new OwnerAnswer(answer, origin)))
                 {
                     runId = awaiting[0].Key;
                     return true;
@@ -222,6 +286,6 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        private sealed record PendingAnswer(TaskCompletionSource<string> Completion, string Question);
+        private sealed record PendingAnswer(TaskCompletionSource<OwnerAnswer> Completion, string Question, bool OwnerChannelOnly);
     }
 }

@@ -19,8 +19,8 @@ namespace AQueen.App.Engine.Deliberation;
 // ambiguity (the five §3 triggers) clarifies and never regenerates; refusal refuses at
 // once. The LLM only proposes Goal + SuccessCriteria (+ an upward-only risk class);
 // Planner.BuildContract builds the scaffold and CompileContext carries the harness-pinned
-// criteria. Queen calls it only in Shadow mode (ADR-0022 Phase 3), through ContractCompilerShadow,
-// which records the result and never acts on it.
+// criteria. Queen reaches it through ContractCompilerShadow (Shadow: recorded, never acted on)
+// or ContractCompilerLive (Live, ADR-0022 Phase 4: authoritative).
 public sealed class ContractCompiler
 {
     private const string CallerActorId = "contract-compiler";
@@ -252,6 +252,10 @@ public sealed class ContractCompiler
                 shapeViolations.AddRange(TestFreezeContradictions(draft));
             }
             shapeViolations.AddRange(modelTriviallyTrue.Select(c => TriviallyTrueViolation(c, runTests)));
+            if (context.KnownTestsUnavailable)
+            {
+                shapeViolations.AddRange(UnlistedFilterViolations(draft, context, deliverables, runTests));
+            }
             if (shapeViolations.Count > 0)
             {
                 lastViolations = shapeViolations;
@@ -450,7 +454,8 @@ public sealed class ContractCompiler
                 yield return $"Criterion '{criterion.Id}' runs '{exitCode.Command}' expecting exit {exitCode.Expected}. Only a plain '{string.Join("' or '", runTests)}' run with no shell operators, expecting exit 0, can verify this contract. Which test proves it?";
                 continue;
             }
-            if (!IsNewTestCriterion(criterion, deliverables)
+            if (!context.KnownTestsUnavailable
+                && !IsNewTestCriterion(criterion, deliverables)
                 && TriviallyTrueCriteria.Filter(exitCode, context.KnownTests) is { Verdict: FilterVerdict.Undecidable } undecidable)
             {
                 yield return $"Criterion '{criterion.Id}' filters tests with '{undecidable.Expression}', which cannot be checked against the known tests. Which existing test does it run?";
@@ -504,6 +509,20 @@ public sealed class ContractCompiler
             + $"use a plain '{string.Join("' or '", runTests)}' run (optionally --no-build or a double-quoted --filter naming an existing test) "
             + "with no shell operators, help/list switches or property overrides, expecting exit 0, or drop the criterion";
     }
+
+    // ADR-0022 Phase 4: with no test listing, a --filter nobody can check is the draft's fault
+    // (repair class), not a question for the owner.
+    private static IEnumerable<string> UnlistedFilterViolations(
+        ContractDraft draft,
+        CompileContext context,
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables,
+        List<string> runTests)
+        => draft.SuccessCriteria
+            .Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables))
+            .Select(c => (Criterion: c, Filter: TriviallyTrueCriteria.Filter((ExitCodeCheck)c.Check, context.KnownTests)))
+            .Where(f => f.Filter.Verdict == FilterVerdict.Undecidable)
+            .Select(f => $"successCriteria[{f.Criterion.Id}]: the filter '{f.Filter.Expression}' cannot be checked because the working dir's tests could not be listed; "
+                + $"use a plain '{string.Join("' or '", runTests)}' run with no --filter");
 
     private static bool IsNewTestCriterion(SuccessCriterion criterion, List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
         => deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Test && Covers(d, [criterion]));

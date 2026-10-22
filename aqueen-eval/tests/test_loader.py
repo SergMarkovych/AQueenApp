@@ -154,6 +154,24 @@ def test_file_edits_extracts_path_and_content_from_edit_action(tmp_path):
     assert run.ledger[1].file_edit.new_content == "return x + y;"
 
 
+def test_load_run_skips_compiler_control_plane_entries(tmp_path):
+    """ADR-0022: the compiler's step-0 events share ledger.jsonl but are not steps, so
+    step and action-kind counts must not see them."""
+    run_dir = tmp_path / "01TESTEDIT01234567890000AB"
+    run_dir.mkdir()
+    for name in ("contract.json", "outcome.json"):
+        (run_dir / name).write_text((SUCCESS_RUN / name).read_text(encoding="utf-8"), encoding="utf-8")
+    control = _ledger_entry(0, {"kind": "ask_owner", "input": {"event": "contract.compiled"}})
+    control["actorId"] = "control-plane/contract-compiler"
+    ledger = [control, _ledger_entry(1, {"kind": "read_file", "input": {"path": "src/Calculator.cs"}})]
+    (run_dir / "ledger.jsonl").write_text("\n".join(json.dumps(e) for e in ledger), encoding="utf-8")
+
+    run = load_run(run_dir)
+
+    assert len(run.ledger) == 1
+    assert run.ledger[0].chosen_action_kind == "read_file"
+
+
 def test_file_edits_handles_replace_in_file_string_fields(tmp_path):
     """`replace_in_file` carries the changed fragment under oldString/newString
     rather than oldContent/newContent — both kinds must normalize identically."""

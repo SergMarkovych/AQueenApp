@@ -372,6 +372,48 @@ synchronously as a 4xx. **Ruled out** for four reasons:
    - *Verifiable:* integration tests over the facade → executor path for each outcome,
      including answer-resume, timeout, restart-replay and the step-0 chain verifying.
      The default stays `Off` or `Shadow`.
+   - *As built:* a compile round that throws or passes `CompileTimeoutSeconds` is refused
+     `draft_invalid` (fail closed; there is no Planner fallback). Only the owner's answers
+     join the intent: the compiler's own questions would re-trigger its lexicons. The
+     control-plane marker is step 0 plus a `control-plane/` actor
+     (`ControlPlaneLedger.IsControlPlane`); its `chosenAction.kind` is `ask_owner`, the only
+     control-plane action kind, and the event name is `observedState.schemaRef`. Readers
+     audited: the progress pings, the web UI step views, the resume outcome-backing check,
+     the Light-lane audit and aqueen-eval skip these entries. Bench metrics read
+     `outcome.json` and the stall tracker reads the Ant's own steps, so neither sees them.
+     A refused run's outcome is its `contract.refused` event plus the run error
+     `compile_refused:<reason_code>: <detail>`.
+   - *Hardening (PR #219 review):* `journal.jsonl` is unsigned, so a replayed compiled
+     contract runs only when a signed `contract.compiled` event on a fully signed chain
+     names its `contract_ref`. A replayed clarify answer runs only when a signed
+     `contract.clarify_answered` event names its `answer_hash`. Anything else is refused
+     `draft_invalid` (`compile_replay_unverified`) and never executes. The deliberation
+     mode is pinned per run: a run with a compile trace resumes on its verified compiled
+     contract, and a planned run resumes on its `contract.json` only if that matches what
+     the Planner produces. A compile clarify is answered only from the run's owner
+     channel, and the event records the channel and the Comms inbound message id (Comms
+     reports no sender user id). `POST /api/runs/{id}/answer` returns 403 for a compile
+     clarify until the API has auth. Before Live and Shadow compiles, `<test command>
+     --list-tests` runs under the criterion-run bound and its output fills `KnownTests`.
+     If the listing fails, an undecidable `--filter` is repair-class. A compiler fault is
+     refused with the detail `compile_fault:<type>` and is not journaled, so a re-drive
+     compiles again.
+   - *Hardening, round 2:* the pin is read only from chain-verified ledger events, never
+     from the unsigned journal. Under `Live`, any signed control-plane event pins the run
+     to the compiler. Under `Off` or `Shadow`, only a signed `contract.compiled` does, and
+     then only as a replay: nothing is compiled or asked afresh
+     (`compile_replay_only`). `Mode=Live` without `AQUEEN_LEDGER_HMAC_KEY` stops the
+     host at startup. In Shadow, the test listing and the compile share one
+     `ShadowTimeout` budget.
+   - **Clarify channels must be private owner chats.** Comms reports no sender id, so the
+     run's owner channel is the only identity check on a compile clarify. In a group bound
+     to that channel, any member could answer and steer the contract. Bind Live runs only
+     to private one-to-one chats with the owner. Checking the Telegram `from.id` of the
+     sender is a follow-up.
+   - **Hard precondition for Phase 5:** the Live compile must get the run-start test
+     baseline (trigger 1, the AB#520 baseline-green guarantee) before `Live` can become
+     the default. As built, Live and Shadow compile with `TestBaseline.NotCaptured`, so
+     the baseline-green probe cannot fire.
 5. **Round-trip eval and default flip.**
    - The gold intent set with 3 paraphrases each, and a live-model round-trip suite run
      as a gated eval.

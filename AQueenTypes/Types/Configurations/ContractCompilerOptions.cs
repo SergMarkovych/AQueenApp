@@ -158,17 +158,26 @@ namespace AQueen.Types.Configurations
 
         public TimeSpan ShadowTimeout => TimeSpan.FromSeconds(ShadowTimeoutSeconds);
 
+        // ADR-0022 Phase 4 (Live). One compile round gets this long; a round that does not
+        // finish is refused (draft_invalid), never run on a partial contract.
+        public int CompileTimeoutSeconds { get; set; } = 120;
+
+        // How long a clarify round waits for the owner's answers before the run safe-pauses
+        // to Stopped. Kept shorter than InboxConsumer:AnswerTimeoutSeconds (default 3600)
+        // because the wait holds the serial executor (owner decision 4).
+        public int ClarifyTimeoutSeconds { get; set; } = 900;
+
+        public TimeSpan CompileTimeout => TimeSpan.FromSeconds(CompileTimeoutSeconds);
+
+        public TimeSpan ClarifyTimeout => TimeSpan.FromSeconds(ClarifyTimeoutSeconds);
+
         // Null when usable; otherwise why the host must not start with these values.
         public static string Validate(ContractCompilerOptions options)
         {
             ArgumentNullException.ThrowIfNull(options);
             if (!Enum.IsDefined(options.Mode))
             {
-                return $"{SectionName}:{nameof(Mode)} must be Off or Shadow; got {(int)options.Mode}.";
-            }
-            if (options.Mode == ContractCompilerMode.Live)
-            {
-                return $"{SectionName}:{nameof(Mode)}=Live is not available yet: the authoritative compiler is ADR-0022 Phase 4 (AB#766). Use Off or Shadow.";
+                return $"{SectionName}:{nameof(Mode)} must be Off, Shadow or Live; got {(int)options.Mode}.";
             }
             if (options.ShadowTimeoutSeconds <= 0)
             {
@@ -177,6 +186,14 @@ namespace AQueen.Types.Configurations
             if (options.ShadowCostBudgetUsd <= 0m)
             {
                 return $"{SectionName}:{nameof(ShadowCostBudgetUsd)} must be positive; got {options.ShadowCostBudgetUsd}.";
+            }
+            if (options.CompileTimeoutSeconds <= 0)
+            {
+                return $"{SectionName}:{nameof(CompileTimeoutSeconds)} must be positive; got {options.CompileTimeoutSeconds}.";
+            }
+            if (options.ClarifyTimeoutSeconds <= 0)
+            {
+                return $"{SectionName}:{nameof(ClarifyTimeoutSeconds)} must be positive; got {options.ClarifyTimeoutSeconds}.";
             }
             return null;
         }

@@ -46,5 +46,30 @@ namespace AQueen.App.BackgroundTasks
             awaitingRunIds = [];
             return false;
         }
+
+        // ADR-0022 Phase 4: an owner-channel-only await (a compile clarify). Only
+        // TryResolveFromChannel / the origin-aware TryResolveSingle with an answer that arrived
+        // on the run's own owner channel can resolve it; the unauthenticated TryResolve (HTTP
+        // API, short-id path without a channel match) never does. The default refuses, so an
+        // awaiter that cannot check origins never takes such an answer.
+        Task<OwnerAnswer> AwaitOwnerAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+            => Task.FromException<OwnerAnswer>(new NotSupportedException("this awaiter cannot take owner-channel-only answers"));
+
+        // An answer that arrived on a Comms channel. Resolves an ordinary await exactly like
+        // TryResolve; resolves an owner-channel-only await only from the run's owner channel.
+        bool TryResolveFromChannel(string runId, string answer, AnswerOrigin origin) => TryResolve(runId, answer);
+
+        // The single-awaiter fallback for an answer with a known origin (same channel rule).
+        bool TryResolveSingle(string answer, Func<string, bool> inScope, AnswerOrigin origin, out string runId, out IReadOnlyList<string> awaitingRunIds)
+            => TryResolveSingle(answer, inScope, out runId, out awaitingRunIds);
+
+        // True while runId is parked on an owner-channel-only await.
+        bool IsOwnerChannelOnly(string runId) => false;
     }
+
+    // Where an answer came from: the Comms channel key it arrived on and the Comms inbound
+    // message id. Comms reports no sender user id, so the message id is the provenance kept.
+    public sealed record AnswerOrigin(string ChannelId, string InboundMessageId);
+
+    public sealed record OwnerAnswer(string Text, AnswerOrigin Origin);
 }

@@ -107,7 +107,7 @@ public enum AmbiguityTrigger
 }
 
 // ADR-0022 §9: Off = Planner only (the kill switch); Shadow = the compiler also runs and is
-// recorded, never acted on; Live = the compiler is authoritative (Phase 4, refused at startup).
+// recorded, never acted on; Live = the compiler is authoritative (Phase 4). The default stays Off.
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<ContractCompilerMode>))]
 public enum ContractCompilerMode
 {
