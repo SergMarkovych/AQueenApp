@@ -55,6 +55,7 @@ public sealed class ContractCompilerLive(
         string goal,
         string workingDir,
         DomainContext domain,
+        bool replayOnly,
         CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
@@ -72,6 +73,11 @@ public sealed class ContractCompilerLive(
         {
             var clarifyRounds = round;
             var intent = IntentWithClarifications(goal, answers);
+
+            if (replayOnly && !journal.Contains(RoundKind + clarifyRounds))
+            {
+                await RefuseReplayOnlyAsync(runId, clarifyRounds, $"compile round {clarifyRounds} has no journaled result", ct).ConfigureAwait(false);
+            }
 
             // A fault-derived refusal is not journaled, so a resumed run compiles again.
             var (result, replayed) = await journal
@@ -127,6 +133,11 @@ public sealed class ContractCompilerLive(
                             ["triggers"] = JsonSerializer.SerializeToNode(result.Triggers ?? [], AQueenJson.Options),
                         }, VerificationStatus.Partial, $"clarify round {asked} of {CompileContext.MaxClarifyRounds} sent to the owner"), token).ConfigureAwait(false);
                     }, ct).ConfigureAwait(false);
+
+                    if (replayOnly && !journal.Contains(AnswerKind + asked))
+                    {
+                        await RefuseReplayOnlyAsync(runId, clarifyRounds, $"clarify round {asked} has no journaled answer", ct).ConfigureAwait(false);
+                    }
 
                     // The answer's ledger event (with its origin) is written before the journal
                     // entry, so a journaled answer the ledger does not back is a forgery.
@@ -200,6 +211,21 @@ public sealed class ContractCompilerLive(
 
         var detail = $"compile_replay_unverified: {reason}; the run never executes an unverified compile record";
         logger.LogError("Run {RunId} replayed a compile record the ledger does not back ({Reason}); refusing.", runId, reason);
+        await AppendAsync(Entry(runId, null, ControlPlaneLedger.ContractRefused, new JsonObject
+        {
+            ["reason_code"] = ContractRefusedException.WireName(CompileRefusalCode.DraftInvalid),
+            ["detail"] = detail,
+            ["clarify_rounds"] = clarifyRounds,
+        }, VerificationStatus.Fail, "refused: draft_invalid"), ct).ConfigureAwait(false);
+        throw new ContractRefusedException(CompileRefusalCode.DraftInvalid, detail);
+    }
+
+    // ContractCompiler:Mode=Off is the kill switch: a run pinned to its verified compiled
+    // contract may replay it, but nothing is compiled or asked afresh.
+    private async Task RefuseReplayOnlyAsync(Ulid runId, int clarifyRounds, string reason, CancellationToken ct)
+    {
+        var detail = $"compile_replay_only: ContractCompiler:Mode is not Live and {reason}; nothing is compiled or asked afresh";
+        logger.LogError("Run {RunId} needs a fresh compile step while ContractCompiler:Mode is not Live ({Reason}); refusing.", runId, reason);
         await AppendAsync(Entry(runId, null, ControlPlaneLedger.ContractRefused, new JsonObject
         {
             ["reason_code"] = ContractRefusedException.WireName(CompileRefusalCode.DraftInvalid),
@@ -331,7 +357,7 @@ public sealed class ContractCompilerLive(
         try
         {
             outcome = await ContractCompilerShadow
-                .CompileWithinAsync(token => compiler.CompileAsync(intent, workingDir, runId, domain, context, token), settings.CompileTimeout, ct)
+                .WithinAsync(token => compiler.CompileAsync(intent, workingDir, runId, domain, context, token), settings.CompileTimeout, ct)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -534,6 +560,8 @@ public sealed class ContractCompilerLive(
             }
             return new CompileJournal(runStore, runId, replay);
         }
+
+        public bool Contains(string kind) => _replay.ContainsKey(kind);
 
         public async Task<(T Value, bool Replayed)> RunAsync<T>(string kind, Func<CancellationToken, Task<T>> activity, CancellationToken ct, Func<T, bool> journalIf = null)
         {

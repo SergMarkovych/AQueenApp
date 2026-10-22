@@ -20,7 +20,7 @@ namespace AQueen.Tests.TestBase
     {
         public static NoLiveCompiler Instance { get; } = new();
 
-        public Task<ExecutionContract> CompileAsync(Ulid runId, string goal, string workingDir, DomainContext domain, CancellationToken ct)
+        public Task<ExecutionContract> CompileAsync(Ulid runId, string goal, string workingDir, DomainContext domain, bool replayOnly, CancellationToken ct)
             => throw new InvalidOperationException("this Queen is not configured for ContractCompiler:Mode=Live");
     }
 

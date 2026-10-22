@@ -110,12 +110,15 @@ public sealed class Queen
         // CompileAsync, so nothing below runs for it. Off and Shadow keep Plan. The mode is pinned
         // per run: a resumed run keeps the path it first deliberated on, whatever the setting now.
         var pin = await DeliberationPinAsync(runId, ct).ConfigureAwait(false);
-        var live = pin == DeliberationPin.Compiled || (pin == DeliberationPin.Fresh && _compilerMode == ContractCompilerMode.Live);
+        var live = pin is DeliberationPin.Compiled or DeliberationPin.CompiledReplayOnly
+            || (pin == DeliberationPin.Fresh && _compilerMode == ContractCompilerMode.Live);
         ExecutionContract contract;
         if (live)
         {
             _phaseRecorder.Enter(runId, RunPhase.Planning);
-            contract = await _compilerLive.CompileAsync(runId, goal, workingDir, domain, ct).ConfigureAwait(false);
+            contract = await _compilerLive
+                .CompileAsync(runId, goal, workingDir, domain, replayOnly: pin == DeliberationPin.CompiledReplayOnly, ct)
+                .ConfigureAwait(false);
         }
         else
         {
@@ -439,23 +442,36 @@ public sealed class Queen
         Fresh,
         Planned,
         Compiled,
+        CompiledReplayOnly,
     }
 
-    // A run that left a compile trace (a control-plane event on its ledger, or a compile record
-    // in its journal) was first deliberated Live; one with a contract.json or a journal and no
-    // such trace was planned; anything else has not deliberated yet. A planted compile trace can
-    // only send a planned run into CompileAsync, which never runs an unverified record.
+    // The pin is read only from the chain-verified ledger: the journal and contract.json are
+    // unsigned, so a planted journal key can never route a run into the compiler. Under Live, any
+    // signed control-plane event pins the run Compiled. Under Off or Shadow (the kill switch) only
+    // a signed contract.compiled does, and then as a replay of that verified contract; nothing is
+    // compiled or asked afresh. A run with a contract.json or Ant journal entries and no such
+    // event is Planned; anything else has not deliberated yet.
     private async Task<DeliberationPin> DeliberationPinAsync(Ulid runId, CancellationToken ct)
     {
         var ledger = await _runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
-        var journal = await _runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
-        if (ledger.Any(ControlPlaneLedger.IsControlPlane)
-            || journal.Any(e => e.StepNumber == ControlPlaneLedger.StepNumber && e.Kind.StartsWith("compile_", StringComparison.Ordinal)))
+        var signed = _runStore.HasLedgerSigner && ledger.All(e => e.EntryHmac is not null);
+        var events = signed
+            ? ledger.Where(e => ControlPlaneLedger.IsControlPlane(e) && e.RunId.Equals(runId)).ToList()
+            : [];
+
+        if (_compilerMode == ContractCompilerMode.Live && events.Count > 0)
         {
             return DeliberationPin.Compiled;
         }
+        if (_compilerMode != ContractCompilerMode.Live
+            && events.Exists(e => string.Equals(e.ObservedState?.SchemaRef, ControlPlaneLedger.ContractCompiled, StringComparison.Ordinal)))
+        {
+            return DeliberationPin.CompiledReplayOnly;
+        }
 
-        return journal.Count > 0 || File.Exists(Path.Combine(_runStore.RunDirectory(runId), "contract.json"))
+        var journal = await _runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
+        var antStarted = journal.Any(e => !(e.StepNumber == ControlPlaneLedger.StepNumber && e.Kind.StartsWith("compile_", StringComparison.Ordinal)));
+        return antStarted || File.Exists(Path.Combine(_runStore.RunDirectory(runId), "contract.json"))
             ? DeliberationPin.Planned
             : DeliberationPin.Fresh;
     }

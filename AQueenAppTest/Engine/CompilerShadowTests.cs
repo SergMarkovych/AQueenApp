@@ -146,6 +146,33 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task Shadow_ListingAndCompile_ShareOneShadowTimeout()
+        {
+            // Retrieve: the listing takes most of the budget and the compile never answers.
+            var lister = new SlowLister(TimeSpan.FromMilliseconds(800));
+            var started = System.Diagnostics.Stopwatch.StartNew();
+
+            // Capture
+            var shadow = await RunAsync(ContractCompilerMode.Shadow, RealShadow(lister), Hangs(), configure: o => o.ShadowTimeoutSeconds = 1).ConfigureAwait(false);
+            var elapsed = started.Elapsed;
+
+            // Assert
+            var record = await ReadRecordAsync(shadow.RunDir).ConfigureAwait(false);
+            Assert.AreEqual(CompileShadowStatus.TimedOut, record.Status);
+            Assert.IsTrue(record.DurationMs <= 1300, $"the shadow observation took {record.DurationMs} ms against a 1000 ms budget");
+            Assert.IsTrue(elapsed < TimeSpan.FromMilliseconds(1700), $"the run waited {elapsed} for a 1 s shadow budget");
+        }
+
+        private sealed class SlowLister(TimeSpan delay) : IKnownTestsLister
+        {
+            public async Task<KnownTestsListing> ListAsync(string testCommand, string workingDir, TimeSpan? cap, CancellationToken ct)
+            {
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+                return new KnownTestsListing(true, ["Shop.Tests.OrderTotalTests.Total_IsSum"], null);
+            }
+        }
+
+        [TestMethod]
         public async Task Shadow_CompileMatchingPlan_RecordsParity()
         {
             // Retrieve

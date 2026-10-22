@@ -700,6 +700,72 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task Off_PlantedCompileJournalKeyOnAPlannedRun_NeverCompiles()
+        {
+            // Retrieve: a planned run, then run code plants a step-0 compile_* journal key.
+            var first = Harness(Script(TestsPassOnlyDraft()), mode: ContractCompilerMode.Off);
+            var runId = Ulid.New();
+            await first.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+            await PlantCompileKeyAsync(first.RunStore, runId).ConfigureAwait(false);
+            var counting = new CountingLiveCompiler();
+            var resumed = Harness(Script(TestsPassOnlyDraft()), mode: ContractCompilerMode.Off, liveOverride: counting);
+
+            // Capture
+            await resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, counting.Calls, "the kill switch holds: an unsigned journal key never starts a compile");
+            Assert.AreEqual(first.Ant.Contract.ContractId, resumed.Ant.Contract.ContractId);
+        }
+
+        [TestMethod]
+        public async Task Off_PlantedCompileJournalKeyOnAFreshRun_NeverCompiles()
+        {
+            // Retrieve
+            var counting = new CountingLiveCompiler();
+            var harness = Harness(Script(TestsPassOnlyDraft()), mode: ContractCompilerMode.Off, liveOverride: counting);
+            var runId = Ulid.New();
+            await PlantCompileKeyAsync(harness.RunStore, runId).ConfigureAwait(false);
+
+            // Capture
+            await harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, counting.Calls);
+            CollectionAssert.AreEqual(new[] { "tests-pass", "tests-untouched" }, harness.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
+        }
+
+        [TestMethod]
+        public async Task Off_LiveRunParkedOnClarify_IsNeverCompiledAfresh()
+        {
+            // Retrieve: a Live run parked on its clarify when the host died; the owner then
+            // flipped the kill switch. It has no verified compiled contract to replay.
+            var first = Harness(Script(AmbiguousDraft()));
+            var runId = Ulid.New();
+            using (var cts = new CancellationTokenSource())
+            {
+                var running = first.Queen.RunAsync(runId, Goal, WorkingDir(), null, cts.Token);
+                await WaitForQuestionAsync(first.Awaiter, runId, running).ConfigureAwait(false);
+                await cts.CancelAsync().ConfigureAwait(false);
+#pragma warning disable VSTHRD003 // deliberately awaiting the run started above
+                await Assert.ThrowsAsync<OperationCanceledException>(() => running).ConfigureAwait(false);
+#pragma warning restore VSTHRD003
+            }
+            var resumed = Harness(Script(TestsPassOnlyDraft()), mode: ContractCompilerMode.Off, configure: o => o.ClarifyTimeoutSeconds = 2);
+
+            // Capture
+            await resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, resumed.Gateway.Calls(CompilerActor), "Mode=Off never compiles");
+            Assert.AreEqual(0, resumed.Comms.Sent.Count, "Mode=Off never asks a clarify");
+            CollectionAssert.AreEqual(new[] { "tests-pass", "tests-untouched" }, resumed.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
+        }
+
+        private static Task PlantCompileKeyAsync(RunStore runStore, Ulid runId)
+            => runStore.AppendActivityAsync(new ActivityJournalEntry(runId, 0, "compile_x", "true", DateTimeOffset.UtcNow), CancellationToken.None);
+
+        [TestMethod]
         public async Task Restart_StartedOffResumedUnderLive_KeepsThePlannerContract()
         {
             // Retrieve
@@ -1107,7 +1173,7 @@ namespace AQueen.Tests.Engine
 
             public int Calls => Volatile.Read(ref _calls);
 
-            public Task<ExecutionContract> CompileAsync(Ulid runId, string goal, string workingDir, DomainContext domain, CancellationToken ct)
+            public Task<ExecutionContract> CompileAsync(Ulid runId, string goal, string workingDir, DomainContext domain, bool replayOnly, CancellationToken ct)
             {
                 Interlocked.Increment(ref _calls);
                 throw new InvalidOperationException("the live compiler must not be reached in this mode");

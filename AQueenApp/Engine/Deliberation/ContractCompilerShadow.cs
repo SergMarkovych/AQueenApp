@@ -49,11 +49,14 @@ public sealed class ContractCompilerShadow(
         CompileShadowRecord record;
         try
         {
-            // ADR-0022 Phase 4: the working dir's tests, so a --filter naming one can be checked;
-            // bounded by the shadow's own envelope as well as the criterion-run timeout.
-            var listing = await knownTestsLister
-                .ListAsync(planContract.Environment.TestCommand, workingDir, settings.ShadowTimeout, ct)
-                .ConfigureAwait(false);
+            // ADR-0022 Phase 4: the working dir's tests, so a --filter naming one can be checked.
+            // The listing and the compile share ONE ShadowTimeout budget, so the shadow never
+            // holds the run longer than that before the Ant starts.
+            var budget = settings.ShadowTimeout;
+            var listing = await WithinAsync(
+                token => knownTestsLister.ListAsync(planContract.Environment.TestCommand, workingDir, budget, token),
+                budget,
+                ct).ConfigureAwait(false);
             var context = new CompileContext
             {
                 PinnedCriteria = planner.PinnedCriteria(workingDir, runId),
@@ -62,9 +65,14 @@ public sealed class ContractCompilerShadow(
             };
             pinned = context.PinnedCriteria.Count;
             var compiler = new ContractCompiler(shadowGateway, planner, options, compilerLogger);
-            var outcome = await CompileWithinAsync(
+            var remaining = budget - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw new TimeoutException("the test listing used the whole shadow budget");
+            }
+            var outcome = await WithinAsync(
                 token => compiler.CompileAsync(goal, workingDir, runId, domain, context, token),
-                settings.ShadowTimeout,
+                remaining,
                 ct).ConfigureAwait(false);
             record = Describe(outcome, planContract);
         }
@@ -114,13 +122,13 @@ public sealed class ContractCompilerShadow(
     // WaitAsync bounds the wait even when a gateway ignores cancellation. A compile still
     // running past the bound is cancelled and left to finish alone; its fault is observed so
     // it never surfaces as an unobserved task exception.
-    internal static async Task<CompileOutcome> CompileWithinAsync(
-        Func<CancellationToken, Task<CompileOutcome>> compile,
+    internal static async Task<T> WithinAsync<T>(
+        Func<CancellationToken, Task<T>> work,
         TimeSpan timeout,
         CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var task = compile(cts.Token);
+        var task = work(cts.Token);
         try
         {
             return await task.WaitAsync(timeout, ct).ConfigureAwait(false);

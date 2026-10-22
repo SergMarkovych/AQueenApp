@@ -189,6 +189,7 @@ public static partial class ServicesExtensions
         services.AddScoped<ContractCompiler>();
         services.AddScoped<IContractCompilerShadow, ContractCompilerShadow>();
         services.AddScoped<IContractCompilerLive, ContractCompilerLive>();
+        services.AddHostedService<LiveCompilerStartupGuard>();
         services.AddSingleton<IKnownTestsLister, DotnetKnownTestsLister>();
 
         // AB#751 / ADR-0015: governance-controlled acceptance policy (L2 threshold,

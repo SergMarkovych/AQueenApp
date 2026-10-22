@@ -398,6 +398,18 @@ synchronously as a 4xx. **Ruled out** for four reasons:
      If the listing fails, an undecidable `--filter` is repair-class. A compiler fault is
      refused with the detail `compile_fault:<type>` and is not journaled, so a re-drive
      compiles again.
+   - *Hardening, round 2:* the pin is read only from chain-verified ledger events, never
+     from the unsigned journal. Under `Live`, any signed control-plane event pins the run
+     to the compiler. Under `Off` or `Shadow`, only a signed `contract.compiled` does, and
+     then only as a replay: nothing is compiled or asked afresh
+     (`compile_replay_only`). `Mode=Live` without `AQUEEN_LEDGER_HMAC_KEY` stops the
+     host at startup. In Shadow, the test listing and the compile share one
+     `ShadowTimeout` budget.
+   - **Clarify channels must be private owner chats.** Comms reports no sender id, so the
+     run's owner channel is the only identity check on a compile clarify. In a group bound
+     to that channel, any member could answer and steer the contract. Bind Live runs only
+     to private one-to-one chats with the owner. Checking the Telegram `from.id` of the
+     sender is a follow-up.
    - **Hard precondition for Phase 5:** the Live compile must get the run-start test
      baseline (trigger 1, the AB#520 baseline-green guarantee) before `Live` can become
      the default. As built, Live and Shadow compile with `TestBaseline.NotCaptured`, so
