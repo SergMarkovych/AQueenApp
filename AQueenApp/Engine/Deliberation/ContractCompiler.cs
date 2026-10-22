@@ -241,7 +241,7 @@ public sealed class ContractCompiler
                 return refusal;
             }
 
-            var runTests = RunTestsCommands(scaffold);
+            var runTests = TriviallyTrueCriteria.RunTestsCommands(scaffold);
             var modelTriviallyTrue = OutsideRunTestsBound(draft, runTests)
                 .Where(c => runTests.Count > 0 && AuthorOf(c, intent, pinned) == CriterionAuthor.Model)
                 .ToList();
@@ -435,7 +435,7 @@ public sealed class ContractCompiler
         CompileContext context,
         List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
     {
-        var runTests = RunTestsCommands(contract);
+        var runTests = TriviallyTrueCriteria.RunTestsCommands(contract);
         var outsideBound = OutsideRunTestsBound(draft, runTests);
         foreach (var criterion in draft.SuccessCriteria)
         {
@@ -490,11 +490,6 @@ public sealed class ContractCompiler
             RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
         return namesCommand && namesExitCode ? CriterionAuthor.Owner : CriterionAuthor.Model;
     }
-
-    private static List<string> RunTestsCommands(ExecutionContract contract)
-        => [.. contract.AllowedActions
-            .Where(a => a.Kind == ActionKind.RunTests)
-            .SelectMany(a => a.Bounded.OfType<CommandBound>().Select(b => b.Command))];
 
     private static List<SuccessCriterion> OutsideRunTestsBound(ContractDraft draft, List<string> runTests)
         => [.. draft.SuccessCriteria.Where(c =>

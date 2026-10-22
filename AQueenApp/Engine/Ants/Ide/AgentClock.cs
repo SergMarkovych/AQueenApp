@@ -14,6 +14,22 @@ internal sealed class AgentClock(TimeProvider time)
 
     public TimeSpan Elapsed { get; private set; }
 
+    // AB#843: Elapsed plus the live part of the current lap, for bounding work inside a step.
+    public TimeSpan ElapsedNow
+    {
+        get
+        {
+            if (_lapStart is not { } start)
+            {
+                return Elapsed;
+            }
+
+            var now = time.GetUtcNow();
+            var paused = _pausedSinceLap + (_pausedAt is { } pausedAt ? now - pausedAt : TimeSpan.Zero);
+            return Elapsed + (now - start - paused);
+        }
+    }
+
     public DateTimeOffset Lap()
     {
         var now = time.GetUtcNow();

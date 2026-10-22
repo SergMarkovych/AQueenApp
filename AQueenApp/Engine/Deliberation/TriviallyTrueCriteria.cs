@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
 
 namespace AQueen.App.Engine.Deliberation;
 
@@ -27,8 +28,30 @@ internal static class TriviallyTrueCriteria
     [
         "-p:", "/p:", "--property:", "-property:", "/property:", "-t:", "/t:", "--target:", "-target:", "/target:",
     ];
+    // AB#843: options that would move, replace or feed the host's TRX logger on a criterion
+    // run: loggers, results directory, run settings, test adapters, any VSTest* property.
+    private static readonly Regex HostOwnedOption = new(
+        @"(?<![\w-])(?:--logger|-l|--results-directory|--settings|-s|--test-adapter-path|-a)(?![\w-])"
+            + @"|(?<![\w-])(?:/|-{1,2})(?:p|property):VSTest\w*\s*=",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex Clause = new(@"^(?:(?<prop>[A-Za-z]+)(?<op>~|=))?(?<value>[^~=]+)$", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
     private static readonly HashSet<string> NameProperties = new(StringComparer.OrdinalIgnoreCase) { "FullyQualifiedName", "Name", "DisplayName" };
+
+    // The commands the contract's run_tests action may run: the allowlist a criterion command is checked against.
+    public static List<string> RunTestsCommands(ExecutionContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        return contract.AllowedActions
+            .Where(a => a.Kind == ActionKind.RunTests)
+            .SelectMany(a => a.Bounded.OfType<CommandBound>().Select(b => b.Command))
+            .ToList();
+    }
+
+    public static bool SetsHostOwnedOption(string command)
+        => !string.IsNullOrWhiteSpace(command) && HostOwnedOption.IsMatch(command);
+
+    public static bool HasFilter(ExitCodeCheck check)
+        => check is not null && !string.IsNullOrWhiteSpace(check.Command) && FilterFlag.IsMatch(check.Command);
 
     public static bool WithinRunTestsBound(ExitCodeCheck check, IEnumerable<string> runTestsCommands)
     {
@@ -38,7 +61,7 @@ internal static class TriviallyTrueCriteria
             return false;
         }
 
-        if (EnvironmentExpansion.IsMatch(check.Command))
+        if (EnvironmentExpansion.IsMatch(check.Command) || SetsHostOwnedOption(check.Command))
         {
             return false;
         }
@@ -69,7 +92,7 @@ internal static class TriviallyTrueCriteria
 
     public static (FilterVerdict Verdict, string Expression) Filter(ExitCodeCheck check, IReadOnlyCollection<string> knownTests)
     {
-        if (check is null || string.IsNullOrWhiteSpace(check.Command) || !FilterFlag.IsMatch(check.Command))
+        if (!HasFilter(check))
         {
             return (FilterVerdict.NoFilter, null);
         }

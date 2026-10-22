@@ -16,6 +16,10 @@ namespace AQueen.Types.Configurations
 
         public int TimeoutMinutes { get; set; } = 5;
 
+        // AB#843: the cap on one success-criterion command run; a run is also bounded by the
+        // run's remaining time limit.
+        public int CriterionRunTimeoutMinutes { get; set; } = 10;
+
         // Null when usable; otherwise why the values would seal a contract that
         // stops on its first step or never stops on cost.
         public static string? Validate(ContractBudgetOptions options)
@@ -29,6 +33,10 @@ namespace AQueen.Types.Configurations
             {
                 return $"{SectionName}:TimeoutMinutes must be positive; got {options.TimeoutMinutes.ToString(CultureInfo.InvariantCulture)}.";
             }
+            if (options.CriterionRunTimeoutMinutes <= 0)
+            {
+                return $"{SectionName}:CriterionRunTimeoutMinutes must be positive; got {options.CriterionRunTimeoutMinutes.ToString(CultureInfo.InvariantCulture)}.";
+            }
             return null;
         }
 
@@ -37,5 +45,7 @@ namespace AQueen.Types.Configurations
             => CostBudgetUsd.ToString("0.00##########", CultureInfo.InvariantCulture);
 
         public TimeSpan Timeout => TimeSpan.FromMinutes(TimeoutMinutes);
+
+        public TimeSpan CriterionRunTimeout => TimeSpan.FromMinutes(CriterionRunTimeoutMinutes);
     }
 }

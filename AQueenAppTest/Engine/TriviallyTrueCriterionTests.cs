@@ -141,6 +141,13 @@ namespace AQueen.Tests.Engine
         [DataRow("dotnet test --filter 'a;exit 0'")]
         [DataRow("dotnet test --filter 'a&exit 0'")]
         [DataRow("dotnet test --filter 'a>out.txt'")]
+        [DataRow("dotnet test --logger console")]
+        [DataRow("dotnet test -l console")]
+        [DataRow("dotnet test --results-directory out")]
+        [DataRow("dotnet test --settings my.runsettings")]
+        [DataRow("dotnet test -s my.runsettings")]
+        [DataRow("dotnet test -a adapters")]
+        [DataRow("dotnet test --test-adapter-path adapters")]
         public void AllowlistGap_IsRejected(string command)
         {
             Assert.IsFalse(TriviallyTrueCriteria.WithinRunTestsBound(new ExitCodeCheck(command, 0), ["dotnet test"]), command);
