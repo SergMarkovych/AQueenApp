@@ -18,7 +18,8 @@ namespace AQueen.App.Business.SystemModel
         IOptions<ClaudeCliSettings> claudeCli,
         IOptions<ClaudeCliDelegateSettings> claudeCliDelegate,
         IOptions<EscalationSettings> escalation,
-        ModelPricingTable pricing) : ISystemFacade
+        ModelPricingTable pricing,
+        IHostStartTime hostStart) : ISystemFacade
     {
         public Result<SystemModelMessage> GetModel()
         {
@@ -48,6 +49,7 @@ namespace AQueen.App.Business.SystemModel
                     Provider = ModelProviders.ClaudeCli,
                     ModelId = string.IsNullOrWhiteSpace(delegateModel) ? null : delegateModel,
                 },
+                HostStartedAt = hostStart.StartedAt,
             });
         }
 

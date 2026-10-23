@@ -454,6 +454,8 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool ResumePaused(string runId) => inner.ResumePaused(runId);
 
+            public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary) => inner.RecordAcceptance(runId, summary);
+
             private static void Fire(Action hook) => hook?.Invoke();
         }
     }

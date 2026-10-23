@@ -151,7 +151,7 @@ namespace AQueen.App.Business.Run
             return Task.FromResult(Result<RunMessage>.Ok(ToMessage(record, attribution)));
         }
 
-        public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false)
+        public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false, AcceptanceVerdict? verdict = null)
         {
             var attribution = new RunProjectAttribution(projectStore.GetAll(), workingDirPolicy);
             var messages = new List<RunMessage>();
@@ -163,6 +163,11 @@ namespace AQueen.App.Business.Run
                 }
 
                 if (projectId is not null && !string.Equals(attribution.ProjectIdOf(record), projectId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (verdict is { } wanted && record.Acceptance?.Verdict != wanted)
                 {
                     continue;
                 }
@@ -478,6 +483,9 @@ namespace AQueen.App.Business.Run
                 CurrentPhase = currentPhase,
                 Source = record.Source,
                 ChannelId = string.IsNullOrWhiteSpace(record.ChannelId) ? null : record.ChannelId,
+                Verdict = record.Acceptance?.Verdict,
+                VerdictReason = record.Acceptance?.Reason,
+                EvidencePresent = record.Acceptance?.EvidencePresent,
             };
         }
     }

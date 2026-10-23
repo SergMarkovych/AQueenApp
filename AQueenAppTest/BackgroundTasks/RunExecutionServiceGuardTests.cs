@@ -161,6 +161,8 @@ namespace AQueen.Tests.BackgroundTasks
             public bool MarkPaused(string id, RunPause pause) => throw new NotSupportedException();
 
             public bool ResumePaused(string id) => throw new NotSupportedException();
+
+            public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary) => throw new NotSupportedException();
         }
     }
 }

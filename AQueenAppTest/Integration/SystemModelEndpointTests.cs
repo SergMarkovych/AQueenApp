@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using AQueen.App.Business.SystemModel;
 using AQueen.App.Data;
 using AQueen.Helper;
 using AQueen.Messages;
@@ -77,6 +78,21 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual("anthropic", root.GetProperty("fallback").GetProperty("provider").GetString());
             Assert.AreEqual("cloud", root.GetProperty("fallback").GetProperty("location").GetString());
             Assert.AreEqual("claude-cli", root.GetProperty("escalation").GetProperty("provider").GetString());
+        }
+
+        [TestMethod]
+        public async Task GetSystemModel_CarriesTheHostStartTime()
+        {
+            // Arrange
+            var started = _factory.Services.GetRequiredService<IHostStartTime>().StartedAt;
+
+            // Act
+            using var body = JsonDocument.Parse(await _client.GetStringAsync(new Uri("/api/system/model", UriKind.Relative)));
+
+            // Assert
+            var served = body.RootElement.GetProperty("hostStartedAt").GetDateTimeOffset();
+            Assert.AreEqual(started, served);
+            Assert.IsTrue(served <= DateTimeOffset.UtcNow, $"started in the future: {served:O}");
         }
 
         [TestMethod]

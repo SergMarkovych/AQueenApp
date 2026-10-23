@@ -4,6 +4,7 @@ using AQueen.App.DependencyInjection;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Tests.TestBase;
 using Microsoft.Extensions.Configuration;
@@ -80,6 +81,10 @@ namespace AQueen.Tests.Engine
             // ADR-0022 Phase 4: the Queen's live compiler sends the governance_weakening review
             // notice. Register it here too — the same singleton AddRunInfrastructure adds.
             services.AddSingleton<ICompilerRefusalNotifier, CommsCompilerRefusalNotifier>();
+
+            // AB#839: the Queen and the auditor record the run list's acceptance summary.
+            // AddRunInfrastructure registers the run-index-backed recorder; there is no index here.
+            services.AddSingleton<IRunAcceptanceRecorder>(new RecordingAcceptanceRecorder());
 
             // ValidateOnBuild walks every registration — this is the exact point
             // the ambiguous-constructor error throws if IExecutionAnt is reverted

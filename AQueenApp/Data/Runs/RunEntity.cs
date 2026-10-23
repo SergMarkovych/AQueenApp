@@ -1,4 +1,5 @@
 using AQueen.Messages;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Enums;
 
 namespace AQueen.App.Data.Runs
@@ -66,5 +67,14 @@ namespace AQueen.App.Data.Runs
         // ADR-0021 D3: when the run last went Paused -> Pending on the owner's answer. The
         // startup pass judges a Pending run's staleness from this, not from CreatedAt.
         public DateTimeOffset? ResumedAt { get; set; }
+
+        // AB#839: the acceptance summary (RunAcceptanceSummary), set when the run's decision is
+        // written; the verdict is stored as the enum string. Null on runs with no decision and
+        // on rows created before the columns existed.
+        public AcceptanceVerdict? Verdict { get; set; }
+
+        public string VerdictReason { get; set; }
+
+        public bool? EvidencePresent { get; set; }
     }
 }

@@ -1,7 +1,9 @@
+using System.Text.Json;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Enums;
 using Microsoft.AspNetCore.Mvc;
 
@@ -15,6 +17,10 @@ namespace AQueen.App.Controllers
     {
         private const string ActiveStatusFilter = "active";
         private const string SecFetchSite = "Sec-Fetch-Site";
+
+        // The verdict's wire names (snake_case, as AcceptanceVerdict serializes).
+        private static readonly Dictionary<string, AcceptanceVerdict> VerdictFilters = Enum.GetValues<AcceptanceVerdict>()
+            .ToDictionary(v => JsonNamingPolicy.SnakeCaseLower.ConvertName(v.ToString()), StringComparer.Ordinal);
 
         // POST /api/runs — register a run and return 202 + the run id.
         // Execution happens off-thread; poll GET /api/runs/{runId} for status.
@@ -47,9 +53,10 @@ namespace AQueen.App.Controllers
 
         // GET /api/runs — registered runs, most-recent-first. AB#821: ?projectId= keeps
         // the project's runs (empty for an unknown id); ?status=active keeps Pending /
-        // Running runs. Any other status is 400.
+        // Running runs. Any other status is 400. AB#839: ?verdict= (accepted | rejected |
+        // review_queue) keeps the runs with that stored verdict; any other value is 400.
         [HttpGet]
-        public async Task<IActionResult> GetRuns([FromQuery] string projectId = null, [FromQuery] string status = null)
+        public async Task<IActionResult> GetRuns([FromQuery] string projectId = null, [FromQuery] string status = null, [FromQuery] string verdict = null)
         {
             var activeOnly = string.Equals(status, ActiveStatusFilter, StringComparison.OrdinalIgnoreCase);
             if (!activeOnly && !string.IsNullOrEmpty(status))
@@ -61,8 +68,23 @@ namespace AQueen.App.Controllers
                 });
             }
 
+            AcceptanceVerdict? verdictFilter = null;
+            if (!string.IsNullOrEmpty(verdict))
+            {
+                if (!VerdictFilters.TryGetValue(verdict, out var wanted))
+                {
+                    return BadRequest(new ResultError
+                    {
+                        Code = RunErrorCodes.UnknownVerdictFilter,
+                        Message = $"verdict filter must be one of {string.Join(", ", VerdictFilters.Keys)}: {verdict}",
+                    });
+                }
+
+                verdictFilter = wanted;
+            }
+
             var projectFilter = string.IsNullOrWhiteSpace(projectId) ? null : projectId;
-            var result = await runFacade.GetRunsAsync(projectFilter, activeOnly).ConfigureAwait(false);
+            var result = await runFacade.GetRunsAsync(projectFilter, activeOnly, verdictFilter).ConfigureAwait(false);
             return result.IsSuccess ? Ok(result.Value) : BadRequest(result.Error);
         }
 

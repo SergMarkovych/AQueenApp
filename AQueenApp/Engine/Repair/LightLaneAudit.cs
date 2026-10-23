@@ -198,6 +198,7 @@ public interface ILightLaneAuditor
 public sealed class LightLaneAuditor(
     Critic critic,
     RunStore runStore,
+    IRunAcceptanceRecorder acceptance,
     IOptions<AcceptancePolicy> policy,
     ILogger<LightLaneAuditor> logger) : ILightLaneAuditor
 {
@@ -235,8 +236,24 @@ public sealed class LightLaneAuditor(
             Decision: superseding,
             Tampered: tampered);
 
+        // AB#839: a superseding record changes the verdict the run API serves only once it
+        // verifies against the sealed decision, so the run row is cleared first and then set
+        // to whichever verdict the API will serve.
+        if (superseding is not null)
+        {
+            acceptance.Clear(request.RunId);
+        }
+
         var sealedRecord = await runStore.WriteAcceptanceAuditAsync(request.RunId, record, ct, replaceUnverified: tampered)
             .ConfigureAwait(false);
+        if (superseding is not null)
+        {
+            var honoured = await runStore.VerifyAcceptanceAuditAsync(request.Decision, sealedRecord, ct).ConfigureAwait(false);
+            acceptance.Record(request.RunId, honoured
+                ? RunAcceptanceSummary.From(superseding, RunAcceptanceReasons.AuditFinding)
+                : RunAcceptanceSummary.From(request.Decision));
+        }
+
         if (tampered)
         {
             logger.LogWarning(

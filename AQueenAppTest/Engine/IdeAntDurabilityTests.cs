@@ -602,6 +602,8 @@ namespace AQueen.Tests.Engine
             public bool MarkPaused(string runId, RunPause pause) => throw new NotSupportedException();
 
             public bool ResumePaused(string runId) => throw new NotSupportedException();
+
+            public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary) => throw new NotSupportedException();
         }
 
         private IdeAnt BuildAnt(IModelGateway gateway, SpyEditFileHandler spyEdit, RunStore runStore)

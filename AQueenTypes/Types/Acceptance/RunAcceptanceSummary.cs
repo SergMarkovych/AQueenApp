@@ -1,0 +1,46 @@
+namespace AQueen.Types.Acceptance;
+
+// AB#839: the run list's copy of a run's acceptance decision, kept on the run row so a list
+// shows the verdict without reading acceptance.json. Reason is one of RunAcceptanceReasons.
+public sealed record RunAcceptanceSummary(AcceptanceVerdict Verdict, string Reason, bool EvidencePresent)
+{
+    public const int MaxReasonLength = 64;
+
+    // Reason null derives it from the gates, with the dashboard's split of "not accepted":
+    // both gates passing (a skipped judge counts) but no evidence is NoChanges.
+    public static RunAcceptanceSummary From(AcceptanceDecision decision, string reason = null)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        var evidencePresent = decision.FalseCompletionGuard.EvidencePresent;
+        return new RunAcceptanceSummary(decision.Verdict, reason ?? ReasonOf(decision, evidencePresent), evidencePresent);
+    }
+
+    private static string ReasonOf(AcceptanceDecision decision, bool evidencePresent) => decision.Verdict switch
+    {
+        AcceptanceVerdict.Accepted => RunAcceptanceReasons.Passed,
+        AcceptanceVerdict.ReviewQueue => RunAcceptanceReasons.AttemptsExhausted,
+        _ when decision.GateL1.Status != GateStatus.Pass => RunAcceptanceReasons.ChecksFailed,
+        _ when decision.GateL2 is { Status: not (GateL2Status.Pass or GateL2Status.Skipped) } => RunAcceptanceReasons.JudgeBelowBar,
+        _ when !evidencePresent => RunAcceptanceReasons.NoChanges,
+        _ => RunAcceptanceReasons.NotAccepted,
+    };
+}
+
+public static class RunAcceptanceReasons
+{
+    public const string Passed = "passed";
+
+    public const string ChecksFailed = "checks_failed";
+
+    public const string JudgeBelowBar = "judge_below_bar";
+
+    public const string NoChanges = "no_changes";
+
+    public const string NotAccepted = "not_accepted";
+
+    // Rejected on the last allowed attempt: the Critic sends it to human review.
+    public const string AttemptsExhausted = "attempts_exhausted";
+
+    // ADR-0023 D5: a post-hoc Light-lane audit superseded the decision into review.
+    public const string AuditFinding = "audit_finding";
+}

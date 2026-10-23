@@ -144,6 +144,9 @@ namespace AQueen.App.Migrations
                     b.Property<string>("Error")
                         .HasColumnType("TEXT");
 
+                    b.Property<bool?>("EvidencePresent")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("Goal")
                         .HasMaxLength(2000)
                         .HasColumnType("TEXT");
@@ -186,6 +189,14 @@ namespace AQueen.App.Migrations
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Verdict")
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VerdictReason")
+                        .HasMaxLength(64)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("WorkingDir")

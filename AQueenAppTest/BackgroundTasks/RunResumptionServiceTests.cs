@@ -709,6 +709,8 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool ResumePaused(string runId) => throw new NotSupportedException();
 
+            public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary) => throw new NotSupportedException();
+
             // Successful Fail transitions recorded against the run.
             public int FailCalls(string runId) => _failCalls.GetValueOrDefault(runId);
         }

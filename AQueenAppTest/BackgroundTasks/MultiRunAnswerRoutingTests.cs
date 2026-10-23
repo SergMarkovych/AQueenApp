@@ -241,7 +241,7 @@ namespace AQueen.Tests.BackgroundTasks
             public Task<Result<RunMessage>> GetRunAsync(string runId)
                 => throw new NotSupportedException("Unused in the answer path.");
 
-            public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false)
+            public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false, AQueen.Types.Acceptance.AcceptanceVerdict? verdict = null)
                 => throw new NotSupportedException("Unused in the answer path.");
 
             public Task<string> GetChannelIdAsync(string runId)

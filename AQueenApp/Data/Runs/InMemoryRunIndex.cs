@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AQueen.Messages;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
@@ -137,6 +138,21 @@ namespace AQueen.App.Data.Runs
                 record.Pause = null;
                 record.ResumedAt = _clock.GetUtcNow();
             });
+
+        public bool RecordAcceptance(string runId, RunAcceptanceSummary summary)
+        {
+            if (!_runs.TryGetValue(runId, out var record))
+            {
+                return false;
+            }
+
+            lock (_transitionGate)
+            {
+                record.Acceptance = summary;
+            }
+
+            return true;
+        }
 
         // The in-memory compare-and-swap: one lock makes the status check and the write a
         // single step, the same guarantee EfRunIndex gets from a conditioned UPDATE.
