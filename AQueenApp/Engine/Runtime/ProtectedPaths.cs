@@ -14,6 +14,13 @@ namespace AQueen.App.Engine.Runtime;
 // the working dir is caught. A path that cannot be normalized is treated as
 // protected.
 //
+// AB#850: .git at any depth is protected too, the directory and everything under it
+// and a ".git" file (a gitdir: pointer to another repo). Repo config there names
+// programs git runs (core.fsmonitor, hooks, filter drivers), and no agent action needs
+// to write it. Each segment is compared with its stream suffix and trailing dots /
+// spaces cut, on the lexical path and again on the real path of the parent, so a link
+// into a .git directory is caught.
+//
 // tests/ (where ReferenceTestsRunner mirrors the hidden suite) is deliberately not
 // on this list: ambiguous-goal contracts expect the agent to author tests there,
 // the runner overwrites it at run end anyway, and the standard contract already
@@ -22,7 +29,11 @@ internal static class ProtectedPaths
 {
     internal const string FixtureMarkerFileName = "aqueen-fixture.json";
 
+    private const string GitDirName = ".git";
+
     private static readonly string[] WorkingDirRootFiles = [FixtureMarkerFileName];
+
+    private static readonly char[] SegmentSeparators = [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar];
 
     internal static bool IsProtected(string workingDir, string relativePath)
     {
@@ -44,14 +55,12 @@ internal static class ProtectedPaths
             return true;
         }
 
-        var name = Path.GetFileName(fullPath);
-        var streamSeparator = name.IndexOf(':', StringComparison.Ordinal);
-        if (streamSeparator >= 0)
+        if (IsInGitDir(root, fullPath))
         {
-            name = name[..streamSeparator];
+            return true;
         }
 
-        name = name.TrimEnd('.', ' ');
+        var name = SegmentName(Path.GetFileName(fullPath));
         if (!WorkingDirRootFiles.Any(protectedName => string.Equals(name, protectedName, StringComparison.OrdinalIgnoreCase)))
         {
             return false;
@@ -73,5 +82,38 @@ internal static class ProtectedPaths
         return realParent is null
             || realRoot is null
             || string.Equals(realParent, realRoot, WorkingDirPolicy.PathComparison);
+    }
+
+    // A path that cannot be resolved to its real location is treated as inside .git.
+    private static bool IsInGitDir(string root, string fullPath)
+    {
+        if (HasGitSegment(Path.GetRelativePath(root, fullPath)))
+        {
+            return true;
+        }
+
+        var parent = Path.GetDirectoryName(fullPath);
+        if (parent is null)
+        {
+            return false;
+        }
+
+        var realParent = WorkingDirPolicy.RealPathOf(parent);
+        var realRoot = WorkingDirPolicy.RealPathOf(root);
+        return realParent is null
+            || realRoot is null
+            || HasGitSegment(Path.GetRelativePath(realRoot, realParent));
+    }
+
+    private static bool HasGitSegment(string relativePath)
+        => relativePath
+            .Split(SegmentSeparators, StringSplitOptions.RemoveEmptyEntries)
+            .Any(segment => string.Equals(SegmentName(segment), GitDirName, StringComparison.OrdinalIgnoreCase));
+
+    // A segment without an alternate data stream suffix or trailing dots / spaces.
+    private static string SegmentName(string segment)
+    {
+        var streamSeparator = segment.IndexOf(':', StringComparison.Ordinal);
+        return (streamSeparator >= 0 ? segment[..streamSeparator] : segment).TrimEnd('.', ' ');
     }
 }
