@@ -24,7 +24,8 @@ namespace AQueen.App.Engine.ModelGateway;
 // can. That residual is accepted per owner sign-off for controlled-repo experiments
 // only (AB#545), and the protected-path backstop at least flags an out-of-sandbox
 // write after the fact. Inside the sandbox, the before/after diff is also checked
-// against ProtectedPaths (e.g. aqueen-fixture.json): any such change fails the run.
+// against ProtectedPaths (e.g. aqueen-fixture.json): any such change sets EscapeDetected
+// and fails the run, and the protected files are restored to their pre-run bytes.
 public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 {
     private readonly IClaudeCliProcess _process;
@@ -56,30 +57,48 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         }
 
         var beforeSandbox = SnapshotTree(sandboxRoot);
+        var protectedOriginals = CaptureProtectedOriginals(beforeSandbox.Keys, sandboxRoot);
         var protectedRoots = ResolveProtectedRoots(sandboxRoot);
         var beforeProtected = SnapshotProtected(protectedRoots, sandboxRoot);
 
         var request = BuildProcessRequest(taskPrompt, sandboxRoot);
-        var result = await _process.RunAsync(request, ct).ConfigureAwait(false);
+        ClaudeCliProcessResult result;
+        try
+        {
+            result = await _process.RunAsync(request, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // The CLI failed or was cancelled part-way: put protected sandbox files back
+            // before the exception leaves, so a tampered marker cannot outlive the run.
+            RestoreAfterFault(beforeSandbox, protectedOriginals, sandboxRoot);
+            throw;
+        }
 
         var afterSandbox = SnapshotTree(sandboxRoot);
         var afterProtected = SnapshotProtected(protectedRoots, sandboxRoot);
 
         var diff = DiffTrees(beforeSandbox, afterSandbox);
-        var escapeDetected = ProtectedChanged(beforeProtected, afterProtected);
         var protectedInSandbox = ProtectedSandboxChanges(diff, sandboxRoot);
+        var escapeDetected = ProtectedChanged(beforeProtected, afterProtected) || protectedInSandbox.Count > 0;
 
         var (envelopeOk, notes, costUsd, numTurns) = ClassifyEnvelope(result);
         if (protectedInSandbox.Count > 0)
         {
-            var reason = "protected path changed: " + string.Join(", ", protectedInSandbox);
+            var restoreFailures = RestoreProtectedSandbox(protectedInSandbox, protectedOriginals, sandboxRoot);
+            var reason = "protected path changed: " + string.Join(", ", protectedInSandbox.Select(c => c.RelativePath));
+            if (restoreFailures.Count > 0)
+            {
+                reason += "; protected path restore failed: " + string.Join(", ", restoreFailures);
+            }
+
             notes = notes is null ? reason : reason + "; " + notes;
         }
 
         // A protected path changing forces failure regardless of what the CLI reported:
         // the run cannot be trusted once it has touched something outside the sandbox,
         // or a file inside it that ActionDispatcher's protected-path rule denies.
-        var succeeded = envelopeOk && !escapeDetected && protectedInSandbox.Count == 0;
+        var succeeded = envelopeOk && !escapeDetected;
 
         return new DelegateResult(
             Succeeded: succeeded,
@@ -275,11 +294,98 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
     // AB#830: sandbox changes the agent's own write tools would have been denied —
     // the same ProtectedPaths rule ActionDispatcher applies, with the sandbox as the
     // working dir. Added, modified and deleted entries all count.
-    private static IReadOnlyList<string> ProtectedSandboxChanges(IReadOnlyList<FileChange> diff, string sandboxRoot)
+    private static IReadOnlyList<FileChange> ProtectedSandboxChanges(IReadOnlyList<FileChange> diff, string sandboxRoot)
         => diff
             .Where(c => ProtectedPaths.IsProtected(sandboxRoot, c.RelativePath))
-            .Select(c => c.RelativePath)
             .ToList();
+
+    // The sandbox is the contract's real working dir, and the next run reads the
+    // fixture marker from it, so the pre-run bytes of every protected sandbox file
+    // are kept for a restore. A file that cannot be read keeps a null entry.
+    private static Dictionary<string, byte[]?> CaptureProtectedOriginals(IEnumerable<string> relativePaths, string sandboxRoot)
+    {
+        var originals = new Dictionary<string, byte[]?>(StringComparer.Ordinal);
+        foreach (var rel in relativePaths)
+        {
+            if (!ProtectedPaths.IsProtected(sandboxRoot, rel))
+            {
+                continue;
+            }
+
+            try
+            {
+                originals[rel] = File.ReadAllBytes(Path.Combine(sandboxRoot, rel));
+            }
+            catch (Exception ex) when (IsRestoreIoFailure(ex))
+            {
+                originals[rel] = null;
+            }
+        }
+
+        return originals;
+    }
+
+    // Best-effort, per file; returns "<path> (<reason>)" for every file it could not
+    // put back. Added entries are removed first: on a case-insensitive file system an
+    // added case variant is the same file as a deleted original, and removing it after
+    // the original is rewritten would delete the restore.
+    private static IReadOnlyList<string> RestoreProtectedSandbox(
+        IReadOnlyList<FileChange> changes,
+        IReadOnlyDictionary<string, byte[]?> originals,
+        string sandboxRoot)
+    {
+        var failures = new List<string>();
+        foreach (var change in changes.Where(c => c.Kind == FileChangeKind.Added))
+        {
+            try
+            {
+                File.Delete(Path.Combine(sandboxRoot, change.RelativePath));
+            }
+            catch (Exception ex) when (IsRestoreIoFailure(ex))
+            {
+                failures.Add($"{change.RelativePath} ({ex.Message})");
+            }
+        }
+
+        foreach (var change in changes.Where(c => c.Kind != FileChangeKind.Added))
+        {
+            if (!originals.TryGetValue(change.RelativePath, out var bytes) || bytes is null)
+            {
+                failures.Add($"{change.RelativePath} (original contents were not readable)");
+                continue;
+            }
+
+            try
+            {
+                File.WriteAllBytes(Path.Combine(sandboxRoot, change.RelativePath), bytes);
+            }
+            catch (Exception ex) when (IsRestoreIoFailure(ex))
+            {
+                failures.Add($"{change.RelativePath} ({ex.Message})");
+            }
+        }
+
+        return failures;
+    }
+
+    // Fault path: never throws, so the CLI's own exception is what leaves RunAsync.
+    private static void RestoreAfterFault(
+        IReadOnlyDictionary<string, string> beforeSandbox,
+        IReadOnlyDictionary<string, byte[]?> originals,
+        string sandboxRoot)
+    {
+        try
+        {
+            var changes = ProtectedSandboxChanges(DiffTrees(beforeSandbox, SnapshotTree(sandboxRoot)), sandboxRoot);
+            RestoreProtectedSandbox(changes, originals, sandboxRoot);
+        }
+        catch (Exception ex) when (IsRestoreIoFailure(ex))
+        {
+        }
+    }
+
+    private static bool IsRestoreIoFailure(Exception ex)
+        => ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException;
 
     private static IReadOnlyList<FileChange> DiffTrees(
         IReadOnlyDictionary<string, string> before,
