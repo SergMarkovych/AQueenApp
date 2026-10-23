@@ -7,6 +7,12 @@ namespace AQueen.App.Engine.Runtime;
 //
 // Removed (names compared case-insensitively):
 //   - ANTHROPIC_* and AQUEEN_LEDGER_HMAC_KEY;
+//   - managed-identity and workload-identity variables (AB#850): IDENTITY_ENDPOINT /
+//     IDENTITY_HEADER (App Service), MSI_ENDPOINT / MSI_SECRET (older App Service,
+//     Cloud Shell), IDENTITY_SERVER_THUMBPRINT (Service Fabric), IMDS_ENDPOINT (Arc),
+//     AZURE_FEDERATED_TOKEN_FILE and the AZURE_CLIENT_CERTIFICATE_* pair. With them a
+//     child could mint the app's Entra token (names from MSAL's and Azure.Identity's
+//     EnvironmentVariables);
 //   - configuration sections CommsClient / Comms / Telegram ("__" or ":" form);
 //   - any name containing ApiKey, BotToken, HmacKey, Secret, Password, Passwd,
 //     Credential or Token, matched with '_' and ':' ignored, so COMMS_API_KEY and
@@ -18,8 +24,8 @@ namespace AQueen.App.Engine.Runtime;
 // (restore and its private-feed credentials), checked before every rule;
 // DOTNET_* is removed only when the name after "DOTNET_" matches a rule above.
 //
-// IsHostCredential is the AQueen-specific subset (ledger key, Comms / Telegram
-// configuration, HmacKey / BotToken) with no exemptions and no ANTHROPIC_ rule, for
+// IsHostCredential is the AQueen-specific subset (ledger key, managed identity, Comms /
+// Telegram configuration, HmacKey / BotToken) with no exemptions and no ANTHROPIC_ rule, for
 // child processes that keep their own broader scrub (ClaudeCliProcess).
 internal static class ChildEnvironment
 {
@@ -29,7 +35,19 @@ internal static class ChildEnvironment
 
     private static readonly string[] HostConfigurationPrefixes = ["DOTNET_", "ASPNETCORE_"];
 
-    private static readonly string[] HostCredentialNames = ["AQUEEN_LEDGER_HMAC_KEY"];
+    private static readonly string[] HostCredentialNames =
+    [
+        "AQUEEN_LEDGER_HMAC_KEY",
+        "IDENTITY_ENDPOINT",
+        "IDENTITY_HEADER",
+        "IDENTITY_SERVER_THUMBPRINT",
+        "IMDS_ENDPOINT",
+        "MSI_ENDPOINT",
+        "MSI_SECRET",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "AZURE_CLIENT_CERTIFICATE_PATH",
+        "AZURE_CLIENT_CERTIFICATE_PASSWORD",
+    ];
 
     private static readonly string[] HostCredentialPrefixes =
         ["CommsClient__", "CommsClient:", "Comms__", "Comms:", "Telegram__", "Telegram:"];
