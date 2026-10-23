@@ -57,39 +57,48 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         }
 
         var beforeSandbox = SnapshotTree(sandboxRoot);
-        var protectedOriginals = CaptureProtectedOriginals(beforeSandbox.Keys, sandboxRoot);
+        var protectedOriginals = CaptureProtectedOriginals(sandboxRoot);
         var protectedRoots = ResolveProtectedRoots(sandboxRoot);
         var beforeProtected = SnapshotProtected(protectedRoots, sandboxRoot);
 
         var request = BuildProcessRequest(taskPrompt, sandboxRoot);
         ClaudeCliProcessResult result;
+        Dictionary<string, string> afterSandbox;
+        Dictionary<string, string> afterProtected;
+        ProtectedRestore restore;
         try
         {
             result = await _process.RunAsync(request, ct).ConfigureAwait(false);
+            afterSandbox = SnapshotTree(sandboxRoot);
+            afterProtected = SnapshotProtected(protectedRoots, sandboxRoot);
         }
-        catch
+        finally
         {
-            // The CLI failed or was cancelled part-way: put protected sandbox files back
-            // before the exception leaves, so a tampered marker cannot outlive the run.
-            RestoreAfterFault(beforeSandbox, protectedOriginals, sandboxRoot);
-            throw;
+            // Runs on every exit, including a CLI fault and an after-run snapshot that
+            // throws (e.g. a subdirectory the agent made unlistable). Protected files only
+            // live at the sandbox root, so the restore lists the root alone and never
+            // depends on the recursive walk. It does not throw: any exception from the try
+            // block is what leaves RunAsync, after the protected files are put back.
+            restore = RestoreProtectedRoot(protectedOriginals, sandboxRoot);
         }
-
-        var afterSandbox = SnapshotTree(sandboxRoot);
-        var afterProtected = SnapshotProtected(protectedRoots, sandboxRoot);
 
         var diff = DiffTrees(beforeSandbox, afterSandbox);
-        var protectedInSandbox = ProtectedSandboxChanges(diff, sandboxRoot);
-        var escapeDetected = ProtectedChanged(beforeProtected, afterProtected) || protectedInSandbox.Count > 0;
+        var protectedInSandbox = ProtectedSandboxChanges(diff, sandboxRoot)
+            .Concat(restore.Changed)
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        var escapeDetected = ProtectedChanged(beforeProtected, afterProtected)
+            || protectedInSandbox.Count > 0
+            || restore.Failures.Count > 0;
 
         var (envelopeOk, notes, costUsd, numTurns) = ClassifyEnvelope(result);
-        if (protectedInSandbox.Count > 0)
+        if (protectedInSandbox.Count > 0 || restore.Failures.Count > 0)
         {
-            var restoreFailures = RestoreProtectedSandbox(protectedInSandbox, protectedOriginals, sandboxRoot);
-            var reason = "protected path changed: " + string.Join(", ", protectedInSandbox.Select(c => c.RelativePath));
-            if (restoreFailures.Count > 0)
+            var reason = "protected path changed: " + string.Join(", ", protectedInSandbox);
+            if (restore.Failures.Count > 0)
             {
-                reason += "; protected path restore failed: " + string.Join(", ", restoreFailures);
+                reason += "; protected path restore failed: " + string.Join(", ", restore.Failures);
             }
 
             notes = notes is null ? reason : reason + "; " + notes;
@@ -294,93 +303,118 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
     // AB#830: sandbox changes the agent's own write tools would have been denied —
     // the same ProtectedPaths rule ActionDispatcher applies, with the sandbox as the
     // working dir. Added, modified and deleted entries all count.
-    private static IReadOnlyList<FileChange> ProtectedSandboxChanges(IReadOnlyList<FileChange> diff, string sandboxRoot)
+    private static IEnumerable<string> ProtectedSandboxChanges(IReadOnlyList<FileChange> diff, string sandboxRoot)
         => diff
             .Where(c => ProtectedPaths.IsProtected(sandboxRoot, c.RelativePath))
+            .Select(c => c.RelativePath);
+
+    private readonly record struct ProtectedRestore(IReadOnlyList<string> Changed, IReadOnlyList<string> Failures);
+
+    private static List<string> ListProtectedRoot(string sandboxRoot)
+        => Directory.EnumerateFiles(sandboxRoot, "*", SearchOption.TopDirectoryOnly)
+            .Select(Path.GetFileName)
+            .OfType<string>()
+            .Where(name => ProtectedPaths.IsProtected(sandboxRoot, name))
             .ToList();
 
     // The sandbox is the contract's real working dir, and the next run reads the
-    // fixture marker from it, so the pre-run bytes of every protected sandbox file
-    // are kept for a restore. A file that cannot be read keeps a null entry.
-    private static Dictionary<string, byte[]?> CaptureProtectedOriginals(IEnumerable<string> relativePaths, string sandboxRoot)
+    // fixture marker from it, so the pre-run bytes of every protected file at the
+    // sandbox root are kept for a restore. A file that cannot be read keeps null.
+    private static Dictionary<string, byte[]?> CaptureProtectedOriginals(string sandboxRoot)
     {
         var originals = new Dictionary<string, byte[]?>(StringComparer.Ordinal);
-        foreach (var rel in relativePaths)
+        foreach (var name in ListProtectedRoot(sandboxRoot))
         {
-            if (!ProtectedPaths.IsProtected(sandboxRoot, rel))
-            {
-                continue;
-            }
-
             try
             {
-                originals[rel] = File.ReadAllBytes(Path.Combine(sandboxRoot, rel));
+                originals[name] = File.ReadAllBytes(Path.Combine(sandboxRoot, name));
             }
             catch (Exception ex) when (IsRestoreIoFailure(ex))
             {
-                originals[rel] = null;
+                originals[name] = null;
             }
         }
 
         return originals;
     }
 
-    // Best-effort, per file; returns "<path> (<reason>)" for every file it could not
-    // put back. Added entries are removed first: on a case-insensitive file system an
-    // added case variant is the same file as a deleted original, and removing it after
-    // the original is rewritten would delete the restore.
-    private static IReadOnlyList<string> RestoreProtectedSandbox(
-        IReadOnlyList<FileChange> changes,
-        IReadOnlyDictionary<string, byte[]?> originals,
-        string sandboxRoot)
+    // Best-effort, per file, never throws. Compares a fresh root-only listing with the
+    // saved originals: a protected name that was not there before is removed, and an
+    // original that is missing or whose bytes differ is rewritten. Added names are
+    // removed first: on a case-insensitive file system an added case variant is the
+    // same file as a deleted original, and removing it after the rewrite would delete
+    // the restore. An original that was unreadable before the run is left to the diff.
+    private static ProtectedRestore RestoreProtectedRoot(IReadOnlyDictionary<string, byte[]?> originals, string sandboxRoot)
     {
+        var changed = new List<string>();
         var failures = new List<string>();
-        foreach (var change in changes.Where(c => c.Kind == FileChangeKind.Added))
-        {
-            try
-            {
-                File.Delete(Path.Combine(sandboxRoot, change.RelativePath));
-            }
-            catch (Exception ex) when (IsRestoreIoFailure(ex))
-            {
-                failures.Add($"{change.RelativePath} ({ex.Message})");
-            }
-        }
-
-        foreach (var change in changes.Where(c => c.Kind != FileChangeKind.Added))
-        {
-            if (!originals.TryGetValue(change.RelativePath, out var bytes) || bytes is null)
-            {
-                failures.Add($"{change.RelativePath} (original contents were not readable)");
-                continue;
-            }
-
-            try
-            {
-                File.WriteAllBytes(Path.Combine(sandboxRoot, change.RelativePath), bytes);
-            }
-            catch (Exception ex) when (IsRestoreIoFailure(ex))
-            {
-                failures.Add($"{change.RelativePath} ({ex.Message})");
-            }
-        }
-
-        return failures;
-    }
-
-    // Fault path: never throws, so the CLI's own exception is what leaves RunAsync.
-    private static void RestoreAfterFault(
-        IReadOnlyDictionary<string, string> beforeSandbox,
-        IReadOnlyDictionary<string, byte[]?> originals,
-        string sandboxRoot)
-    {
+        List<string> present;
         try
         {
-            var changes = ProtectedSandboxChanges(DiffTrees(beforeSandbox, SnapshotTree(sandboxRoot)), sandboxRoot);
-            RestoreProtectedSandbox(changes, originals, sandboxRoot);
+            present = ListProtectedRoot(sandboxRoot);
         }
         catch (Exception ex) when (IsRestoreIoFailure(ex))
         {
+            failures.Add($"sandbox root could not be listed ({ex.Message})");
+            return new ProtectedRestore(changed, failures);
+        }
+
+        foreach (var name in present.Where(n => !originals.ContainsKey(n)))
+        {
+            changed.Add(name);
+            try
+            {
+                File.Delete(Path.Combine(sandboxRoot, name));
+            }
+            catch (Exception ex) when (IsRestoreIoFailure(ex))
+            {
+                failures.Add($"{name} ({ex.Message})");
+            }
+        }
+
+        foreach (var (name, bytes) in originals)
+        {
+            var path = Path.Combine(sandboxRoot, name);
+            var stillPresent = present.Contains(name, StringComparer.Ordinal);
+            if (bytes is null)
+            {
+                if (!stillPresent)
+                {
+                    changed.Add(name);
+                    failures.Add($"{name} (original contents were not readable)");
+                }
+
+                continue;
+            }
+
+            if (stillPresent && ContentEquals(path, bytes))
+            {
+                continue;
+            }
+
+            changed.Add(name);
+            try
+            {
+                File.WriteAllBytes(path, bytes);
+            }
+            catch (Exception ex) when (IsRestoreIoFailure(ex))
+            {
+                failures.Add($"{name} ({ex.Message})");
+            }
+        }
+
+        return new ProtectedRestore(changed, failures);
+    }
+
+    private static bool ContentEquals(string path, byte[] expected)
+    {
+        try
+        {
+            return File.ReadAllBytes(path).AsSpan().SequenceEqual(expected);
+        }
+        catch (Exception ex) when (IsRestoreIoFailure(ex))
+        {
+            return false;
         }
     }
 

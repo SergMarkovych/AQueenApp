@@ -263,6 +263,110 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task AfterRunSnapshotThrows_RestoresOriginalBytes_AndRethrows()
+        {
+            // The agent arms the marker, then creates a subdirectory it denies itself
+            // listing on, so the after-run recursive walk throws. The restore must not
+            // depend on that walk.
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var locked = Path.Combine(_sandbox, "locked");
+            var lockApplied = false;
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"), "{\"armed\":true}");
+                    Directory.CreateDirectory(locked);
+                    File.WriteAllText(Path.Combine(locked, "Hidden.cs"), "x");
+                    lockApplied = TryDenyListing(locked);
+                });
+            var sut = Build(process, _protectedDir);
+
+            try
+            {
+                Exception? thrown = null;
+                try
+                {
+                    await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    thrown = ex;
+                }
+
+                if (!lockApplied || thrown is null)
+                {
+                    Assert.Inconclusive("listing could not be denied on this host (e.g. running as root).");
+                }
+
+                Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+            }
+            finally
+            {
+                AllowListing(locked);
+            }
+        }
+
+        private static bool TryDenyListing(string dir)
+        {
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    SetWindowsListDeny(dir, deny: true);
+                }
+                else
+                {
+                    File.SetUnixFileMode(dir, UnixFileMode.None);
+                }
+
+                Directory.EnumerateFiles(dir).ToList();
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        private static void AllowListing(string dir)
+        {
+            if (!Directory.Exists(dir))
+            {
+                return;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                SetWindowsListDeny(dir, deny: false);
+            }
+            else
+            {
+                File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        private static void SetWindowsListDeny(string dir, bool deny)
+        {
+            var info = new DirectoryInfo(dir);
+            var security = info.GetAccessControl();
+            var rule = new System.Security.AccessControl.FileSystemAccessRule(
+                System.Security.Principal.WindowsIdentity.GetCurrent().User!,
+                System.Security.AccessControl.FileSystemRights.ListDirectory,
+                System.Security.AccessControl.AccessControlType.Deny);
+            if (deny)
+            {
+                security.AddAccessRule(rule);
+            }
+            else
+            {
+                security.RemoveAccessRule(rule);
+            }
+
+            info.SetAccessControl(security);
+        }
+
+        [TestMethod]
         public async Task SourceEditWithUntouchedFixtureMarker_StillSucceeds_WithDiff()
         {
             await File.WriteAllTextAsync(Path.Combine(_sandbox, "aqueen-fixture.json"), "{\"original\":true}").ConfigureAwait(false);
