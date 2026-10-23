@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AQueen.App.Engine.Runtime;
 using AQueen.Types.Configurations;
 using AQueen.Types.Gateway;
 using Microsoft.Extensions.Options;
@@ -22,7 +23,8 @@ namespace AQueen.App.Engine.ModelGateway;
 // agent run arbitrary shell commands, which can read or write anywhere the OS user
 // can. That residual is accepted per owner sign-off for controlled-repo experiments
 // only (AB#545), and the protected-path backstop at least flags an out-of-sandbox
-// write after the fact.
+// write after the fact. Inside the sandbox, the before/after diff is also checked
+// against ProtectedPaths (e.g. aqueen-fixture.json): any such change fails the run.
 public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 {
     private readonly IClaudeCliProcess _process;
@@ -65,12 +67,19 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 
         var diff = DiffTrees(beforeSandbox, afterSandbox);
         var escapeDetected = ProtectedChanged(beforeProtected, afterProtected);
+        var protectedInSandbox = ProtectedSandboxChanges(diff, sandboxRoot);
 
         var (envelopeOk, notes, costUsd, numTurns) = ClassifyEnvelope(result);
+        if (protectedInSandbox.Count > 0)
+        {
+            var reason = "protected path changed: " + string.Join(", ", protectedInSandbox);
+            notes = notes is null ? reason : reason + "; " + notes;
+        }
 
         // A protected path changing forces failure regardless of what the CLI reported:
-        // the run cannot be trusted once it has touched something outside the sandbox.
-        var succeeded = envelopeOk && !escapeDetected;
+        // the run cannot be trusted once it has touched something outside the sandbox,
+        // or a file inside it that ActionDispatcher's protected-path rule denies.
+        var succeeded = envelopeOk && !escapeDetected && protectedInSandbox.Count == 0;
 
         return new DelegateResult(
             Succeeded: succeeded,
@@ -262,6 +271,15 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 
         return false;
     }
+
+    // AB#830: sandbox changes the agent's own write tools would have been denied —
+    // the same ProtectedPaths rule ActionDispatcher applies, with the sandbox as the
+    // working dir. Added, modified and deleted entries all count.
+    private static IReadOnlyList<string> ProtectedSandboxChanges(IReadOnlyList<FileChange> diff, string sandboxRoot)
+        => diff
+            .Where(c => ProtectedPaths.IsProtected(sandboxRoot, c.RelativePath))
+            .Select(c => c.RelativePath)
+            .ToList();
 
     private static IReadOnlyList<FileChange> DiffTrees(
         IReadOnlyDictionary<string, string> before,

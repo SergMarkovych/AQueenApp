@@ -141,6 +141,72 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(result.Succeeded);
         }
 
+        // AB#830: the fixture marker inside the sandbox is protected by the same rule
+        // ActionDispatcher applies (ProtectedPaths). A delegate that touches it fails.
+        [TestMethod]
+        public async Task SandboxFixtureMarkerModified_FailsRun_ReportsProtectedPath()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_sandbox, "aqueen-fixture.json"), "{\"original\":true}").ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req => File.WriteAllText(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"), "{\"armed\":true}"));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded, "a delegate that rewrites the fixture marker must not be trusted.");
+            StringAssert.Contains(result.Notes!, "protected path changed: aqueen-fixture.json");
+            Assert.AreEqual(FileChangeKind.Modified, result.Diff.Single(c => c.RelativePath == "aqueen-fixture.json").Kind);
+        }
+
+        [TestMethod]
+        public async Task SandboxFixtureMarkerAdded_FailsRun_ReportsProtectedPath()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req => File.WriteAllText(Path.Combine(req.WorkingDirectory, "AQUEEN-FIXTURE.JSON"), "{\"armed\":true}"));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            StringAssert.Contains(result.Notes!, "protected path changed: AQUEEN-FIXTURE.JSON");
+        }
+
+        [TestMethod]
+        public async Task SandboxFixtureMarkerDeleted_FailsRun_ReportsProtectedPath()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_sandbox, "aqueen-fixture.json"), "{\"original\":true}").ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req => File.Delete(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json")));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            StringAssert.Contains(result.Notes!, "protected path changed: aqueen-fixture.json");
+        }
+
+        [TestMethod]
+        public async Task SourceEditWithUntouchedFixtureMarker_StillSucceeds_WithDiff()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_sandbox, "aqueen-fixture.json"), "{\"original\":true}").ConfigureAwait(false);
+            Directory.CreateDirectory(Path.Combine(_sandbox, "sub"));
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("fixed it"))
+                .OnRun(req =>
+                {
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "Code.cs"), "fixed");
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "sub", "aqueen-fixture.json"), "not the root marker");
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(result.Succeeded);
+            Assert.IsFalse(result.EscapeDetected);
+            Assert.AreEqual("fixed it", result.Notes);
+            Assert.AreEqual(FileChangeKind.Modified, result.Diff.Single(c => c.RelativePath == "Code.cs").Kind);
+            Assert.IsFalse(result.Diff.Any(c => c.RelativePath == "aqueen-fixture.json"));
+        }
+
         [TestMethod]
         public async Task Invocation_IncludesSkipPermissions_OmitsAddDir_SetsSandboxWorkingDir()
         {
