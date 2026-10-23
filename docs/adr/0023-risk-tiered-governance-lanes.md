@@ -373,6 +373,7 @@ a cost saving with pass@1 unchanged is still a net gain.
 - The reason is that `run_tests` code, and anything it spawns, runs as the host OS user. Same-user code can read host secrets, for example the `AQUEEN_LEDGER_HMAC_KEY` User environment variable that `scripts/run-local.ps1` sets. With that key it can predict the keyed audit sample and forge the audit records the Light lane relies on.
 - The host enforces this. `LightLaneEnabled=true` fails startup unless `GovernanceLanes:RunCodeIsolationAttested=true` is also set. The operator sets the attestation only once isolation is in place.
 - The default is OFF, so this changes nothing until then.
+- **Bench-only override (owner decision 2026-10-23).** So the Phase 3 bench can run before AB#845, `GovernanceLanes:BenchNonIsolatedOverride=true` lets `LightLaneEnabled=true` start without the attestation, on a host whose environment is Development only; any other environment fails startup, and setting it beside the attestation is refused as contradictory. Every governed run on such a host is stamped `isolation: non-isolated` on outcome.json and in the bench row, and the bench report carries a banner: Light-lane results measured without run-code isolation (AB#845), non-adversarial fixtures only.
 
 **Phase 3: the MVP measurement batch.**
 

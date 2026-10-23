@@ -77,6 +77,15 @@ $aprime = Get-OutcomeLaneFields -Outcome ('{"result":"success"}' | ConvertFrom-J
 Assert-Equal $null $aprime.lane 'APrime has no lane'
 Assert-Equal 'Full' (Get-OutcomeLaneFields -Outcome $null -RunMode 'Governed').lane 'Governed run with no outcome -> Full'
 
+Write-Host 'isolation stamp (AB#715 Phase 3)' -ForegroundColor Cyan
+Assert-Equal $null $shadow.isolation 'outcome without isolation -> row isolation null'
+$iso = Get-OutcomeLaneFields -Outcome ('{"result":"success","lane":"Light","isolation":"non-isolated"}' | ConvertFrom-Json) -RunMode 'Governed'
+Assert-Equal 'non-isolated' $iso.isolation 'bench-override outcome -> row isolation non-isolated'
+Assert-True (Test-RowNonIsolated ([pscustomobject]@{ isolation = 'non-isolated' })) 'non-isolated row detected'
+Assert-True (-not (Test-RowNonIsolated ([pscustomobject]@{ isolation = $null }))) 'null isolation is not non-isolated'
+Assert-True (-not (Test-RowNonIsolated ([pscustomobject]@{ fixture = 'x' }))) 'legacy row without the field is not non-isolated'
+Assert-Equal $null (Get-NonIsolatedBanner -Rows @([pscustomobject]@{ config = 'a'; isolation = $null })) 'no non-isolated row -> no banner'
+
 Write-Host 'rule of three, median, McNemar' -ForegroundColor Cyan
 Assert-Equal 5.8   (Get-RuleOfThreeUpperPct -N 52) '0 of 52 -> <= 5.8% (ADR-0023 D6 example)'
 Assert-Equal 100.0 (Get-RuleOfThreeUpperPct -N 2) 'bound capped at 100%'
@@ -195,6 +204,21 @@ try {
     Assert-True ($out -match 'tier gov\s+low\s+lane=Full') 'console prints per-tier lines'
     Assert-True ($md.Contains('Estimator: the mean over those fixtures of the per-fixture pass-rate difference')) 'report header states the tax estimator'
     Assert-True (-not ($md -match 'yes \(5 pp\)|no \(5 pp\)')) 'no verdict issued for any tier below min-n'
+    Assert-True (-not $md.Contains('measured without run-code isolation')) 'no non-isolated row -> no isolation banner'
+
+    # AB#715 Phase 3: one row measured under the bench-only override puts the banner on the report.
+    $isoBatch = Join-Path $resultsRoot 'iso-batch'
+    New-Item -ItemType Directory -Force -Path $isoBatch | Out-Null
+    $script:lines = @()
+    Add-Row lane Governed A01_MultiStepOrderTotal 1 PASS $false @{ riskTier = 'low'; lane = 'Light'; isolation = 'non-isolated' }
+    $lines | Set-Content -LiteralPath (Join-Path $isoBatch 'results.jsonl') -Encoding utf8
+    $isoOut = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'metrics.ps1') -ResultsRoot $resultsRoot -K 2 -OutFile $mdPath -FixturesRoot $FixturesRoot 2>&1 | Out-String)
+    Assert-Equal 0 $LASTEXITCODE 'metrics.ps1 exits 0 with a non-isolated row'
+    $isoMd = Get-Content -LiteralPath $mdPath -Raw
+    Assert-True ($isoMd.Contains('Light-lane results measured without run-code isolation (AB#845): non-adversarial fixtures only.')) 'non-isolated row -> banner on the report'
+    Assert-True ($isoMd.Contains('1 row(s) in `lane`')) 'banner names the count and the config'
+    Assert-True ($isoMd -match '\| lane \| low \| Governed \| Light \(non-isolated\) \|') 'per-tier lane cell flags non-isolated'
+    Assert-True ($isoOut.Contains('measured without run-code isolation')) 'console prints the banner'
 
     $bad = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'metrics.ps1') -ResultsRoot $resultsRoot -K 2 -OutFile $mdPath -FixturesRoot $FixturesRoot -TaxBaselineConfig nope 2>&1 | Out-String)
     Assert-True ($LASTEXITCODE -ne 0) 'unknown -TaxBaselineConfig fails loud'

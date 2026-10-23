@@ -71,6 +71,15 @@ public enum GovernanceLane
     Light,
 }
 
+// AB#715 Phase 3: the run-code isolation a governed run executed under, as stamped on
+// outcome.json. Only the bench-only override stamps it (non-isolated); absent = no claim.
+[JsonConverter(typeof(JsonStringEnumConverter<RunIsolation>))]
+public enum RunIsolation
+{
+    [JsonStringEnumMemberName("non-isolated")]
+    NonIsolated,
+}
+
 // ADR-0023 D3 F1-F6: the deterministic floor rules that raise a contract's effective
 // risk class.
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<RiskFloorRule>))]

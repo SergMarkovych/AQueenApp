@@ -290,6 +290,12 @@ foreach ($cfg in $configs) {
 $md = @()
 $md += "# Gate metrics (pass@1 / pass^k / false-completion)"
 $md += ''
+# AB#715 Phase 3: rows measured under the bench-only non-isolated override are flagged up front.
+$nonIsolatedBanner = Get-NonIsolatedBanner -Rows $rows
+if ($nonIsolatedBanner) {
+    $md += $nonIsolatedBanner
+    $md += ''
+}
 $md += ("Generated {0} · k={1} · {2} run(s) across {3} config(s)." -f (Get-Date -Format o), $K, $rows.Count, $configs.Count)
 $md += ''
 $md += "Definitions: docs/06-metrics-contract.md. Rates are over PURE-SPINE valid runs only — driver-errors/aborts are excluded (AB#543) and escalation runs (spine+delegate, AB#547) are segregated out so they never inflate the pass^k baseline; the escalated column reports them separately. pass^k = fraction of fixtures with >=k pure-spine valid trials that passed every trial. PASS = visible verifier green AND held-out hidden tests green (AB#799; hidden only where the fixture ships them). false-completion = declared success but the VISIBLE verifier red. green-hidden-fail = visible green but hidden red, over runs whose fixture was hidden-scored. regime = visible | visible+hidden | mixed, derived from the rows; a GATE comparison across regimes is REGIME-MISMATCH. Escalated runs are never hidden-trusted (verdict PASS-UNTRUSTED). claim-then-stall = non-success runs whose agent's last turn before the stop claimed completion, over pure-spine valid non-success runs that recorded the signal (spec 08 §4, AB#790); n/a when no row recorded it. It is NOT part of false-completion."
@@ -513,7 +519,7 @@ foreach ($cfg in $configs) {
             Rows        = $tRows
             Metrics     = $tm
             Modes       = (@($tRows | ForEach-Object { Get-RowRunMode $_ } | Sort-Object -Unique) -join '/')
-            Lanes       = (@($tRows | ForEach-Object { Resolve-RowLane $_ } | Sort-Object -Unique) -join '/')
+            Lanes       = (@($tRows | ForEach-Object { Resolve-RowLane $_ } | Sort-Object -Unique) -join '/') + $(if (@($tRows | Where-Object { Test-RowNonIsolated $_ }).Count) { ' (non-isolated)' } else { '' })
             CostN       = $costs.Count
             MedianCost  = Get-Median $costs
             MedianMs    = Get-Median @($pureT | ForEach-Object { $_.totalDurationMs })
@@ -615,6 +621,7 @@ foreach ($d in $batchDirs) { $md += "- ``$(Split-Path -Leaf $d)``" }
 $md -join "`n" | Set-Content -LiteralPath $OutFile -Encoding utf8
 
 $modeTag = if ($RunMode) { "  runMode=$RunMode" } else { '' }
+if ($nonIsolatedBanner) { Write-Host 'Light-lane results measured without run-code isolation (AB#845): non-adversarial fixtures only.' -ForegroundColor Yellow }
 Write-Host "k=$K  rows=$($rows.Count)  configs: $($configs -join ', ')$modeTag" -ForegroundColor Cyan
 foreach ($cfg in $configs) {
     $m = $metrics[$cfg]

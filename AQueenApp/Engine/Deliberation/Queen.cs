@@ -44,6 +44,7 @@ public sealed class Queen
     private readonly IRunPhaseRecorder _phaseRecorder;
     private readonly IRunRiskHintSource _riskHints;
     private readonly bool _lightLaneEnabled;
+    private readonly RunIsolation? _isolation;
     private readonly ILightLaneAuditQueue _audits;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ContractCompilerMode _compilerMode;
@@ -90,6 +91,7 @@ public sealed class Queen
         _phaseRecorder = phaseRecorder;
         _riskHints = riskHints;
         _lightLaneEnabled = laneOptions.Value.LightLaneEnabled;
+        _isolation = GovernanceLaneOptions.IsolationStamp(laneOptions.Value);
         _audits = audits;
         _capabilities = compilerOptions.Value.RequireActionCapabilities();
         _compilerMode = compilerOptions.Value.Mode;
@@ -371,7 +373,8 @@ public sealed class Queen
             ResolvedLane: lane.Lane,
             EffectiveRiskClass: lane.EffectiveRiskClass,
             RiskFloorRules: lane.FloorRules,
-            FloorCauseClasses: review.FloorCauseClasses);
+            FloorCauseClasses: review.FloorCauseClasses,
+            Isolation: _isolation);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 

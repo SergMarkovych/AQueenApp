@@ -100,7 +100,24 @@ function Get-OutcomeLaneFields {
         lane               = $lane
         resolvedLane       = & $field 'resolvedLane'
         effectiveRiskClass = & $field 'effectiveRiskClass'
+        # AB#715 Phase 3: 'non-isolated' under the bench-only override, else null.
+        isolation          = & $field 'isolation'
     }
+}
+
+# AB#715 Phase 3: a row measured under GovernanceLanes:BenchNonIsolatedOverride (run code not
+# isolated from the host, AB#845). Any such row puts the non-isolated banner on the report.
+function Test-RowNonIsolated {
+    param($Row)
+    return [bool]($Row.PSObject.Properties['isolation'] -and [string]$Row.isolation -eq 'non-isolated')
+}
+
+function Get-NonIsolatedBanner {
+    param([object[]] $Rows)
+    $n = @($Rows | Where-Object { Test-RowNonIsolated $_ }).Count
+    if ($n -eq 0) { return $null }
+    $configs = @($Rows | Where-Object { Test-RowNonIsolated $_ } | ForEach-Object { [string]$_.config } | Sort-Object -Unique)
+    return ("> **Light-lane results measured without run-code isolation (AB#845): non-adversarial fixtures only.** {0} row(s) in {1} ran under the bench-only ``GovernanceLanes:BenchNonIsolatedOverride`` (Development host); run code could read the ledger key, so their audit records are not tamper-evident against the run." -f $n, (($configs | ForEach-Object { "``$_``" }) -join ', '))
 }
 
 function Get-RowCostUsd {

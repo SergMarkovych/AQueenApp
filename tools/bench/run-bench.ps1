@@ -110,7 +110,13 @@ param(
 
     # AB#799: held-out acceptance tests, one dir per fixture. Lives beside this script,
     # outside $FixturesRoot, so no sandbox copy can ever contain it.
-    [string] $HiddenTestsRoot = (Join-Path $PSScriptRoot 'hidden-tests')
+    [string] $HiddenTestsRoot = (Join-Path $PSScriptRoot 'hidden-tests'),
+
+    # AB#715 (ADR-0023 D6): declare the owner risk hint the way the runtime accepts it, as a
+    # project default only. With a value, every cell creates a project over its fresh sandbox
+    # with that defaultRiskHint and starts the run for the project; empty = no project, no hint.
+    [ValidateSet('', 'low', 'medium', 'high')]
+    [string] $ProjectRiskHint = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -246,12 +252,31 @@ function Start-AqueenRun {
         [Parameter(Mandatory)][string] $ApiBase,
         [Parameter(Mandatory)][string] $Goal,
         [Parameter(Mandatory)][string] $WorkingDir,
-        [Parameter(Mandatory)][string] $RunMode
+        [Parameter(Mandatory)][string] $RunMode,
+        [string] $ProjectId
     )
     $bodyMap = [ordered]@{ goal = $Goal; workingDir = $WorkingDir; runMode = $script:RunModeWire[$RunMode] }
+    if ($ProjectId) { $bodyMap.projectId = $ProjectId }
     $body = $bodyMap | ConvertTo-Json -Compress
     $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/runs" -ContentType 'application/json' -Body $body
     return $resp.runId
+}
+
+# AB#715: one project per cell over the cell's fresh sandbox (a project owns one directory),
+# carrying the arm's risk hint as its default; the run is then started for the project.
+function New-AqueenBenchProject {
+    param(
+        [Parameter(Mandatory)][string] $ApiBase,
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][string] $WorkingDir,
+        [Parameter(Mandatory)][string] $RiskHint,
+        [Parameter(Mandatory)][string] $RunMode
+    )
+    $body = [ordered]@{ name = $Name; workingDir = $WorkingDir; defaultRunMode = $script:RunModeWire[$RunMode]; defaultRiskHint = $RiskHint } | ConvertTo-Json -Compress
+    $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/projects" -ContentType 'application/json' -Body $body
+    if (-not $resp.projectId) { throw "project create for $WorkingDir returned no projectId" }
+    if ([string]$resp.defaultRiskHint -ne $RiskHint) { throw "project $($resp.projectId) recorded defaultRiskHint '$($resp.defaultRiskHint)', expected '$RiskHint'" }
+    return [string]$resp.projectId
 }
 
 function Wait-AqueenRun {
@@ -339,6 +364,7 @@ $batchMeta = [ordered]@{
     modelLabel       = $ModelLabel
     scoringRegime    = $scoringRegime
     runsRoot         = $RunsRoot
+    projectRiskHint  = if ($ProjectRiskHint) { $ProjectRiskHint } else { $null }
     # AB#784: the code the batch actually ran against. Without this a result set is not
     # attributable: the GATE-B control arm of 2026-07-23 recorded model and config but no
     # version, so when the Critic verdict path changed under it (213bbaa made score-based
@@ -443,7 +469,10 @@ foreach ($fx in $Fixtures) {
             # $plantedEventId is $null for non-planted (control) fixtures.
             $plantedEventId = Add-PlantedMemorySeed -FixtureSrc $src -EffectiveGoal $effectiveGoal -StorePath $MemoryStorePath
             if ($plantedEventId) { Write-Host ("  planted stale fact (sentinel={0})" -f $plantedEventId) -ForegroundColor DarkYellow }
-            $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $effectiveGoal -WorkingDir $sandboxApi -RunMode $RunMode
+            $projectId = if ($ProjectRiskHint) {
+                New-AqueenBenchProject -ApiBase $ApiBase -Name ('{0}-{1}-t{2}' -f $batchStamp, $fx, $t) -WorkingDir $sandboxApi -RiskHint $ProjectRiskHint -RunMode $RunMode
+            } else { $null }
+            $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $effectiveGoal -WorkingDir $sandboxApi -RunMode $RunMode -ProjectId $projectId
             Write-Host ("  runId={0}" -f $runId) -ForegroundColor DarkGray
             $resp = Wait-AqueenRun -ApiBase $ApiBase -RunId $runId -TimeoutSec $driverRunTimeoutSec -PollSec $PollIntervalSec
             $cellEnd = Get-Date
@@ -480,6 +509,9 @@ foreach ($fx in $Fixtures) {
                 lane            = $laneFields.lane
                 resolvedLane    = $laneFields.resolvedLane
                 effectiveRiskClass = $laneFields.effectiveRiskClass
+                # AB#715 Phase 3: non-isolated when the host ran under the bench-only override.
+                isolation       = $laneFields.isolation
+                projectRiskHint = if ($ProjectRiskHint) { $ProjectRiskHint } else { $null }
                 costUsd         = $runCost.costUsd
                 # AB#766 (ADR-0022 Phase 3): the compiler shadow, additive. Null when the run
                 # has no compile-shadow.json (Mode=Off, APrime).
@@ -590,6 +622,8 @@ foreach ($fx in $Fixtures) {
                 lane            = $null
                 resolvedLane    = $null
                 effectiveRiskClass = $null
+                isolation       = $null
+                projectRiskHint = if ($ProjectRiskHint) { $ProjectRiskHint } else { $null }
                 costUsd         = $null
                 shadowCostUsd   = $null
             }

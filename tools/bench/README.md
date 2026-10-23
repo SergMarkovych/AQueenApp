@@ -136,6 +136,18 @@ across spaces and tokens leak into other positional parameters.
   McNemar over per-run pairs, non-inferiority at `-NonInferiorityMarginPp`
   (5; issued only with >= 10 paired fixtures, else `INCONCLUSIVE (n<10)`),
   and the cost ratio. Tests: `tier-metrics.Tests.ps1`.
+- **Lane arms (AB#715, ADR-0023 Phase 3).** `-ProjectRiskHint low|medium|high`
+  declares the owner hint the only way the runtime accepts it, as a project
+  default: each cell creates a project over its fresh sandbox with that
+  `defaultRiskHint` and starts the run for the project (rows record
+  `projectRiskHint`). Until run code is isolated (AB#845) the Light lane can
+  only be benched on a Development host started with
+  `GovernanceLanes__LightLaneEnabled=true` and
+  `GovernanceLanes__BenchNonIsolatedOverride=true`; any other environment
+  fails startup. Every governed run on such a host has `isolation:
+  non-isolated` on outcome.json and the row, and `metrics.ps1` then opens the
+  report with the "measured without run-code isolation (AB#845):
+  non-adversarial fixtures only" banner.
 - **Compiler shadow (AB#766, ADR-0022 Phase 3).** With the host started on
   `ContractCompiler__Mode=Shadow`, every Governed run also compiles its goal and
   writes `runs/<runId>/compile-shadow.json`; Plan still decides. The driver reads

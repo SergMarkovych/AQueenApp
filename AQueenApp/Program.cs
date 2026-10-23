@@ -32,6 +32,16 @@ namespace AQueenApp
                     logger.LogInformation("Approval gate: gated action kinds = {GatedActionKinds}.", string.Join(", ", gatedKinds));
                 }
 
+                // AB#715 Phase 3: reading the options validates them, so a bench-only override on a
+                // host that is not Development fails here, before the migration below.
+                var laneOptions = scope.ServiceProvider.GetRequiredService<IOptions<GovernanceLaneOptions>>().Value;
+                if (laneOptions.BenchNonIsolatedOverride)
+                {
+                    logger.LogWarning(
+                        "{Section}:{Setting} is ON (bench only): the Light lane runs WITHOUT run-code isolation (AB#845) and every governed run is stamped non-isolated. Light lane enabled: {LightLaneEnabled}.",
+                        GovernanceLaneOptions.SectionName, nameof(GovernanceLaneOptions.BenchNonIsolatedOverride), laneOptions.LightLaneEnabled);
+                }
+
                 // AB#809: the run working-dir allowlist. Off is a back-compat default, so
                 // say so loudly; on, flag an inbox default that /goal runs would be denied.
                 var workingDirPolicy = scope.ServiceProvider.GetRequiredService<IWorkingDirPolicy>();

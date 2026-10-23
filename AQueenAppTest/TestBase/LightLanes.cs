@@ -16,6 +16,10 @@ namespace AQueen.Tests.TestBase
         public static IOptions<GovernanceLaneOptions> Switch(bool lightLaneEnabled)
             => Options.Create(new GovernanceLaneOptions { LightLaneEnabled = lightLaneEnabled });
 
+        // AB#715 Phase 3: the Light lane on under the bench-only non-isolated override.
+        public static IOptions<GovernanceLaneOptions> BenchOverride { get; } =
+            Options.Create(new GovernanceLaneOptions { LightLaneEnabled = true, BenchNonIsolatedOverride = true });
+
         public static LightLaneAuditQueue Queue(RunStore runStore, double sampleRate = 0.2)
             => new(Options.Create(new AcceptancePolicy { SampleRate = sampleRate }), Signer(), runStore, NullLogger<LightLaneAuditQueue>.Instance);
 
