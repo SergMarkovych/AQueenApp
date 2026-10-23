@@ -72,6 +72,8 @@ namespace AQueen.Tests.Engine
             var sources = args.ToList().IndexOf("--setting-sources");
             Assert.IsTrue(sources >= 0, "--setting-sources must be passed");
             Assert.AreEqual(string.Empty, args[sources + 1], "no user / project / local settings source may load");
+
+            CollectionAssert.Contains(args.ToList(), "--no-session-persistence");
         }
 
         private static void AssertScrubbedEnvironment(IDictionary<string, string> environment)
@@ -110,7 +112,7 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public async Task Runner_RunsInFreshTempDirectory_NotHostCwd_AndDeletesIt()
+        public async Task Runner_RunsInOneStableAQueenDirectory_NotHostCwd()
         {
             if (!OperatingSystem.IsWindows())
             {
@@ -118,22 +120,28 @@ namespace AQueen.Tests.Engine
                 return;
             }
 
+            var first = await RunnerCwdAsync().ConfigureAwait(false);
+            var second = await RunnerCwdAsync().ConfigureAwait(false);
+
+            var expected = Path.TrimEndingDirectorySeparator(Path.Combine(Path.GetTempPath(), "aqueen-claudecli-cwd"));
+            Assert.AreEqual(expected, first, ignoreCase: true, "the runner must run in the stable AQueen-owned directory");
+            Assert.AreEqual(first, second, ignoreCase: true, "a per-call directory would add a CLI project entry on every call");
+            Assert.IsFalse(
+                string.Equals(Path.TrimEndingDirectorySeparator(Directory.GetCurrentDirectory()), first, StringComparison.OrdinalIgnoreCase),
+                "the runner must not inherit the host cwd");
+            Assert.IsTrue(Directory.Exists(first), "the stable working directory is kept between calls");
+        }
+
+        private static async Task<string> RunnerCwdAsync()
+        {
             var stdout = await Runner("cmd")
                 .RunAsync(string.Empty, "echo CWD=%CD%\r\nexit 0\r\n", CancellationToken.None)
                 .ConfigureAwait(false);
 
-            var cwd = stdout
+            return Path.TrimEndingDirectorySeparator(stdout
                 .Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries)
                 .Select(line => line.Trim())
-                .First(line => line.StartsWith("CWD=", StringComparison.Ordinal))["CWD=".Length..];
-            Assert.IsFalse(
-                string.Equals(
-                    Path.TrimEndingDirectorySeparator(Directory.GetCurrentDirectory()),
-                    Path.TrimEndingDirectorySeparator(cwd),
-                    StringComparison.OrdinalIgnoreCase),
-                "the runner must not inherit the host cwd");
-            StringAssert.StartsWith(cwd, Path.Combine(Path.GetTempPath(), "aqueen-claudecli-cwd-"), StringComparison.OrdinalIgnoreCase);
-            Assert.IsFalse(Directory.Exists(cwd), "the per-call working directory must be deleted after the call");
+                .First(line => line.StartsWith("CWD=", StringComparison.Ordinal))["CWD=".Length..]);
         }
 
         [TestMethod]

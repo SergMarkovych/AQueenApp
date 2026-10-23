@@ -8,7 +8,7 @@ internal static class ClaudeCliIsolation
     internal const string EmptyMcpConfig = """{"mcpServers":{}}""";
 
     internal static IReadOnlyList<string> Arguments { get; } =
-        ["--strict-mcp-config", "--mcp-config", EmptyMcpConfig, "--setting-sources", string.Empty];
+        ["--strict-mcp-config", "--mcp-config", EmptyMcpConfig, "--setting-sources", string.Empty, "--no-session-persistence"];
 
     internal static Dictionary<string, string?> BuildEnvironment(IDictionary source)
     {
