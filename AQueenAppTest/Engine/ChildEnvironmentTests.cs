@@ -1,3 +1,4 @@
+using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -36,6 +37,17 @@ namespace AQueen.Tests.Engine
         [DataRow("gh_pat")]
         [DataRow("MY_PASSWD")]
         [DataRow("AZURE_CREDENTIAL_FILE")]
+        [DataRow("IDENTITY_ENDPOINT")]
+        [DataRow("IDENTITY_HEADER")]
+        [DataRow("identity_header")]
+        [DataRow("IDENTITY_SERVER_THUMBPRINT")]
+        [DataRow("IMDS_ENDPOINT")]
+        [DataRow("MSI_ENDPOINT")]
+        [DataRow("MSI_SECRET")]
+        [DataRow("AZURE_FEDERATED_TOKEN_FILE")]
+        [DataRow("AZURE_CLIENT_CERTIFICATE_PATH")]
+        [DataRow("AZURE_CLIENT_CERTIFICATE_PASSWORD")]
+        [DataRow("DOTNET_IDENTITY_HEADER")]
         public void Scrub_SecretName_Removed(string name)
         {
             // Retrieve
@@ -80,6 +92,33 @@ namespace AQueen.Tests.Engine
             // Assert
             Assert.AreEqual(0, removed.Count);
             Assert.IsTrue(environment.ContainsKey(name));
+        }
+
+        // AB#850: with these a child could mint the app's managed-identity token. The
+        // Claude CLI delegate keeps its own scrub, which takes the host-credential subset.
+        [TestMethod]
+        [DataRow("IDENTITY_ENDPOINT")]
+        [DataRow("IDENTITY_HEADER")]
+        [DataRow("IDENTITY_SERVER_THUMBPRINT")]
+        [DataRow("IMDS_ENDPOINT")]
+        [DataRow("MSI_ENDPOINT")]
+        [DataRow("MSI_SECRET")]
+        [DataRow("AZURE_FEDERATED_TOKEN_FILE")]
+        [DataRow("AZURE_CLIENT_CERTIFICATE_PATH")]
+        [DataRow("AZURE_CLIENT_CERTIFICATE_PASSWORD")]
+        public void ManagedIdentityName_IsHostCredential_AndClaudeCliScrubsIt(string name)
+        {
+            // Retrieve
+            var environment = new System.Collections.Specialized.StringDictionary { [name] = "x", ["PATH"] = "p" };
+
+            // Capture
+            var isHostCredential = ChildEnvironment.IsHostCredential(name);
+            ClaudeCliProcess.ScrubSensitiveEnv(environment);
+
+            // Assert
+            Assert.IsTrue(isHostCredential);
+            Assert.IsFalse(environment.ContainsKey(name));
+            Assert.IsTrue(environment.ContainsKey("PATH"));
         }
 
         [TestMethod]
