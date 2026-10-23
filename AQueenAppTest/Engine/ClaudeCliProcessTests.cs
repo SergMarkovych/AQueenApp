@@ -135,7 +135,8 @@ namespace AQueen.Tests.Engine
                     Arguments: ["/c", "set"],
                     StdinPrompt: string.Empty,
                     WorkingDirectory: dir,
-                    TimeoutSeconds: 30);
+                    TimeoutSeconds: 30,
+                    Environment: ClaudeCliIsolation.BuildEnvironment(Environment.GetEnvironmentVariables()));
 
                 var result = await new ClaudeCliProcess().RunAsync(request, CancellationToken.None).ConfigureAwait(false);
 

@@ -85,6 +85,9 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
     // sandbox). --dangerously-skip-permissions lets the agent actually use Edit/Bash
     // without an interactive approval prompt (there is no human at the console).
     internal ClaudeCliProcessRequest BuildProcessRequest(string taskPrompt, string sandboxRoot)
+        => BuildProcessRequest(taskPrompt, sandboxRoot, Environment.GetEnvironmentVariables());
+
+    internal ClaudeCliProcessRequest BuildProcessRequest(string taskPrompt, string sandboxRoot, System.Collections.IDictionary sourceEnvironment)
     {
         var args = new List<string>
         {
@@ -95,6 +98,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             "--max-turns",
             _settings.MaxTurns.ToString(System.Globalization.CultureInfo.InvariantCulture),
         };
+        args.AddRange(ClaudeCliIsolation.Arguments);
         if (!string.IsNullOrWhiteSpace(_settings.Model))
         {
             args.Add("--model");
@@ -106,7 +110,8 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             Arguments: args,
             StdinPrompt: taskPrompt,
             WorkingDirectory: sandboxRoot,
-            TimeoutSeconds: _settings.TimeoutSeconds);
+            TimeoutSeconds: _settings.TimeoutSeconds,
+            Environment: ClaudeCliIsolation.BuildEnvironment(sourceEnvironment));
     }
 
     // (ok, notes, costUsd, numTurns). A non-zero exit, an is_error envelope, a

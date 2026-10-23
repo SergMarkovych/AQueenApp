@@ -19,7 +19,8 @@ public sealed record ClaudeCliProcessRequest(
     IReadOnlyList<string> Arguments,
     string StdinPrompt,
     string WorkingDirectory,
-    int TimeoutSeconds);
+    int TimeoutSeconds,
+    IReadOnlyDictionary<string, string?> Environment);
 
 public sealed record ClaudeCliProcessResult(
     int ExitCode,

@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -24,6 +25,13 @@ namespace AQueen.App.Engine.ModelGateway;
 // running multi-turn tool use. (--allowedTools is the auto-APPROVE list, NOT a
 // restriction.) Stdout carries the result envelope; stderr is folded into the
 // failure message so a non-zero exit is diagnosable.
+// ISOLATION (AB#833, ClaudeCliIsolation, shared with ClaudeCliDelegate): the prompt
+// carries repo content, so the owner's user-level Claude configuration must not reach
+// the child. --strict-mcp-config with an empty --mcp-config loads no MCP server
+// (~/.claude.json, plugins, project); --setting-sources "" skips user / project / local
+// settings (hooks, permissions, plugins). Auth lives in the CLI's credentials store, so
+// it is unaffected. The child gets a fresh empty temp WorkingDirectory per call (never
+// the host cwd) and an environment without host secrets; ANTHROPIC_* / CLAUDE_* stay.
 public sealed class ClaudeCliRunner : IClaudeCliRunner
 {
     private readonly ClaudeCliSettings _settings;
@@ -40,11 +48,24 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         ArgumentNullException.ThrowIfNull(userPrompt);
         ct.ThrowIfCancellationRequested();
 
-        string? sysFile = null;
+        var workingDirectory = Path.Combine(Path.GetTempPath(), $"aqueen-claudecli-cwd-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workingDirectory);
+        try
+        {
+            return await RunInDirectoryAsync(systemPrompt, userPrompt, workingDirectory, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            TryDeleteDirectory(workingDirectory);
+        }
+    }
 
+    internal ProcessStartInfo BuildStartInfo(string? systemPromptFile, string workingDirectory, IDictionary sourceEnvironment)
+    {
         var psi = new ProcessStartInfo
         {
             FileName = _settings.ExePath,
+            WorkingDirectory = workingDirectory,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -58,20 +79,37 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         psi.ArgumentList.Add(string.Empty);
         psi.ArgumentList.Add("--max-turns");
         psi.ArgumentList.Add("1");
-        if (!string.IsNullOrEmpty(systemPrompt))
+        foreach (var arg in ClaudeCliIsolation.Arguments)
         {
-            // Written to a temp file (not --system-prompt) so a ~39k system prompt
-            // doesn't re-hit the argv length cap. UTF-8 no BOM (File default).
-            sysFile = Path.Combine(Path.GetTempPath(), $"aqueen-claudecli-sys-{Guid.NewGuid():N}.txt");
-            await File.WriteAllTextAsync(sysFile, systemPrompt, ct).ConfigureAwait(false);
+            psi.ArgumentList.Add(arg);
+        }
+        if (systemPromptFile is not null)
+        {
             psi.ArgumentList.Add("--system-prompt-file");
-            psi.ArgumentList.Add(sysFile);
+            psi.ArgumentList.Add(systemPromptFile);
         }
         if (!string.IsNullOrWhiteSpace(_settings.Model))
         {
             psi.ArgumentList.Add("--model");
             psi.ArgumentList.Add(_settings.Model);
         }
+
+        ClaudeCliIsolation.ApplyEnvironment(psi.Environment, ClaudeCliIsolation.BuildEnvironment(sourceEnvironment));
+        return psi;
+    }
+
+    private async Task<string> RunInDirectoryAsync(string systemPrompt, string userPrompt, string workingDirectory, CancellationToken ct)
+    {
+        string? sysFile = null;
+        if (!string.IsNullOrEmpty(systemPrompt))
+        {
+            // Written to a temp file (not --system-prompt) so a ~39k system prompt
+            // doesn't re-hit the argv length cap. UTF-8 no BOM (File default).
+            sysFile = Path.Combine(Path.GetTempPath(), $"aqueen-claudecli-sys-{Guid.NewGuid():N}.txt");
+            await File.WriteAllTextAsync(sysFile, systemPrompt, ct).ConfigureAwait(false);
+        }
+
+        var psi = BuildStartInfo(sysFile, workingDirectory, Environment.GetEnvironmentVariables());
 
         using var process = new Process { StartInfo = psi };
 
@@ -265,6 +303,17 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         catch
         {
             // Best-effort temp cleanup; a leaked temp file is not worth failing the call.
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        catch
+        {
         }
     }
 

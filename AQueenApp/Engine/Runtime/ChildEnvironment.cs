@@ -21,6 +21,9 @@ namespace AQueen.App.Engine.Runtime;
 // IsHostCredential is the AQueen-specific subset (ledger key, Comms / Telegram
 // configuration, HmacKey / BotToken) with no exemptions and no ANTHROPIC_ rule, for
 // child processes that keep their own broader scrub (ClaudeCliProcess).
+//
+// IsSecretForClaudeCli (AB#833) is IsSecret for a claude CLI child: ANTHROPIC_* and
+// CLAUDE_* are kept because the CLI reads its own configuration from them.
 internal static class ChildEnvironment
 {
     private const string PersonalAccessTokenSuffix = "_PAT";
@@ -37,6 +40,8 @@ internal static class ChildEnvironment
     private static readonly string[] HostCredentialFragments = ["HMACKEY", "BOTTOKEN"];
 
     private static readonly string[] SecretPrefixes = ["ANTHROPIC_"];
+
+    private static readonly string[] ClaudeCliPrefixes = ["ANTHROPIC_", "CLAUDE_"];
 
     private static readonly string[] SecretFragments = ["APIKEY", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "TOKEN"];
 
@@ -66,6 +71,9 @@ internal static class ChildEnvironment
             || ContainsFragment(candidate, SecretFragments)
             || candidate.EndsWith(PersonalAccessTokenSuffix, StringComparison.OrdinalIgnoreCase));
     }
+
+    internal static bool IsSecretForClaudeCli(string name)
+        => IsSecret(name) && !ClaudeCliPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
     internal static bool IsHostCredential(string name)
         => !string.IsNullOrEmpty(name) && MatchesInAnyForm(name, MatchesHostCredential);
