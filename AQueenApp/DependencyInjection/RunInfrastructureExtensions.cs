@@ -50,6 +50,7 @@ public static partial class ServicesExtensions
         // ADR-0021 D3: the Paused lifecycle (pause, answer-resume, stop, expiry). Singleton:
         // it holds the gate that serializes those transitions, over singleton dependencies.
         // The sweeper is its periodic expiry leg.
+        services.AddProcessLauncher();
         services.AddSingleton<IWorkingTreeFingerprint, WorkingTreeFingerprint>();
         services.AddSingleton<IRunPauseService, RunPauseService>();
         services.AddHostedService<PausedRunSweeper>();

@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using AQueen.App.Engine.Runtime;
@@ -24,9 +23,14 @@ namespace AQueen.App.BackgroundTasks
     // Bounded: the work runs while a resume holds the pause gate and inside the inbox loop,
     // so past MaxFiles paths or MaxBytes of content to hash it gives up and returns null
     // (the tree is too large to verify, which refuses the resume). Cancellation is honoured.
-    // Singleton: stateless.
-    public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger) : IWorkingTreeFingerprint
+    // Singleton: stateless. git runs through the process launcher (AB#845, ADR-0024 D1: the
+    // host's own git too), in a kill-on-close job like every other child.
+    public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger, IProcessLauncher launcher = null) : IWorkingTreeFingerprint
     {
+        private static readonly Dictionary<string, string> GitEnvironment = new(StringComparer.Ordinal) { ["GIT_OPTIONAL_LOCKS"] = "0" };
+
+        private readonly IProcessLauncher _launcher = launcher ?? ProcessLauncher.Shared;
+
         internal static readonly TimeSpan GitTimeout = TimeSpan.FromSeconds(30);
 
         public const int DefaultMaxFiles = 5_000;
@@ -64,7 +68,7 @@ namespace AQueen.App.BackgroundTasks
         }
 
         // Null when the dir is not inside a git work tree with a commit (or git is missing).
-        private static async Task<string> GitFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
+        private async Task<string> GitFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
         {
             var revParse = await RunGitAsync(workingDir, ["rev-parse", "--show-toplevel", "--verify", "HEAD"], ct).ConfigureAwait(false);
             if (revParse is null)
@@ -174,68 +178,34 @@ namespace AQueen.App.BackgroundTasks
 
         // Stdout of a git command that exited 0, else null. No shell; the host's secrets are
         // scrubbed from git's environment as for every child the runtime starts.
-        private static async Task<string> RunGitAsync(string workingDir, string[] arguments, CancellationToken ct)
+        private async Task<string> RunGitAsync(string workingDir, string[] arguments, CancellationToken ct)
         {
-            var psi = new ProcessStartInfo("git")
+            var launch = new ProcessLaunch
             {
+                FileName = "git",
+                ArgumentList = arguments,
                 WorkingDirectory = workingDir,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
+                Timeout = GitTimeout,
+                OutputEncoding = Encoding.UTF8,
+                EnvironmentOverrides = GitEnvironment,
             };
-            foreach (var argument in arguments)
-            {
-                psi.ArgumentList.Add(argument);
-            }
 
-            ChildEnvironment.Scrub(psi.Environment);
-            psi.Environment["GIT_OPTIONAL_LOCKS"] = "0";
-
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(GitTimeout);
-            using var process = new Process { StartInfo = psi };
+            ProcessOutcome outcome;
             try
             {
-                process.Start();
+                outcome = await _launcher.RunAsync(launch, ct).ConfigureAwait(false);
             }
             catch (Win32Exception)
             {
                 return null;
             }
 
-            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
-            var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
-            try
+            if (outcome.TimedOut)
             {
-                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-                var output = await stdout.ConfigureAwait(false);
-                await stderr.ConfigureAwait(false);
-                return process.ExitCode == 0 ? output : null;
-            }
-            catch (OperationCanceledException)
-            {
-                Kill(process);
-                if (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-
                 throw new InvalidOperationException($"git {arguments[0]} did not finish within {GitTimeout}.");
             }
-        }
 
-        private static void Kill(Process process)
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-                // It exited meanwhile.
-            }
+            return outcome.ExitCode == 0 ? outcome.Stdout : null;
         }
     }
 }

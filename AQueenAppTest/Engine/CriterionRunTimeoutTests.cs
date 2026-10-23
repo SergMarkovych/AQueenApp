@@ -29,7 +29,7 @@ namespace AQueen.Tests.Engine
                 "namespace SampleProject.Tests;\n\npublic class HangTests\n{\n    [Fact]\n    public void Hang()\n    {\n"
                 + $"        System.IO.File.WriteAllText(@\"{_pidFile}\", System.Environment.ProcessId.ToString());\n"
                 + "        System.Threading.Thread.Sleep(System.TimeSpan.FromMinutes(10));\n    }\n}\n");
-            var build = await ProcessRunner.RunAsync("dotnet build", _workingDir, CancellationToken.None);
+            var build = await ProcessLauncher.Shared.RunAsync(ProcessLaunch.ForCommand("dotnet build", _workingDir, TimeSpan.FromMinutes(10)), CancellationToken.None);
             Assert.AreEqual(0, build.ExitCode, build.Stdout + build.Stderr);
         }
 
@@ -49,7 +49,7 @@ namespace AQueen.Tests.Engine
             CriterionRun run = null;
             var commands = CriterionCommands.For(ContractFactory.IdeContract(_workingDir), 0, async (command, ct) =>
             {
-                run = await CriterionCommands.RunAsync(command, _workingDir, timeout, ct);
+                run = await CriterionCommands.RunAsync(ProcessLauncher.Shared, command, _workingDir, timeout, ct);
                 return run;
             });
             var clock = Stopwatch.StartNew();
@@ -67,7 +67,7 @@ namespace AQueen.Tests.Engine
         public async Task CancelledCriterionRun_KillsTheProcessTree()
         {
             using var cts = new CancellationTokenSource();
-            var running = CriterionCommands.RunAsync(HangFilter, _workingDir, TimeSpan.FromMinutes(5), cts.Token);
+            var running = CriterionCommands.RunAsync(ProcessLauncher.Shared, HangFilter, _workingDir, TimeSpan.FromMinutes(5), cts.Token);
             var waited = Stopwatch.StartNew();
             while (!File.Exists(_pidFile) && waited.Elapsed < TimeSpan.FromSeconds(90) && !running.IsCompleted)
             {
