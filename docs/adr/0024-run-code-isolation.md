@@ -1,6 +1,7 @@
 # ADR 0024 — Run-code isolation: agent-executed code runs as a separate identity, in a kill-on-close job, with the secret and the run tree out of its reach
 
-- Status: **Proposed** (2026-10-23)
+- Status: **Accepted** (2026-10-23). Option A was approved, with the owner decisions
+  listed in "Owner decisions" below.
 - Date: 2026-10-23
 - Deciders: Serg
 - Tracking: AB#845
@@ -31,6 +32,34 @@ host process's memory, which holds the key after first use. Phase 2 removes the
 *persisted, every-process* copy in HKCU and prepares Phase 3. Only a different
 identity, in Phase 3, makes the key unreachable. The same applies to (b): no ACL can
 separate two processes that run as the same SID.
+
+## Owner decisions (2026-10-23)
+
+1. **Run account: approved.** Create a hidden local run account on MYSERVER and add a
+   deny-write ACE for it on `D:\Git`. Phase 3 changes system accounts and ACLs, so
+   the owner confirms again at execution time, before the setup script runs.
+2. **No feed PAT goes to run code.** The host restores packages before the run. The
+   run builds **offline** from the package cache the host populated, which the run
+   user can only read. Private-feed restore inside a run is refused. Consequences:
+   - The run user gets no feed credential and no network package source.
+   - A package reference the agent adds mid-run fails the build. The run reports
+     that; it never falls back to an online restore.
+   - Because the cache is read-only to the run user, cross-run cache poisoning is
+     closed, not just accepted.
+   - **Condition:** restore evaluates the repo's MSBuild files, so the host runs it
+     only on a tree that run code and the agent have not yet written. That means at
+     run start, before the first action. A resume does not restore again. The
+     host's restore of the owner's pre-run tree carries the same trust as the
+     owner's own build today, and nothing more.
+3. **Data move: approved.** `runs/` and `memory/` move once, offline, into a host-only
+   folder under the host's local app-data.
+4. **App Service is not a target this quarter.** `RunCodeIsolationAttested` stays
+   false there. Option C as a cloud job offload, and the Key Vault runtime fetch,
+   get their own ADR later.
+5. **Claude CLI delegate.** It keeps the owner's identity, so it gets no identity
+   isolation. It runs job-contained through the launcher. `EscalationSettings:Enabled`
+   is forced off whenever `GovernanceLanes:LightLaneEnabled` is true: startup
+   validation fails on the combination.
 
 ## Context
 
@@ -164,9 +193,9 @@ it needs batch logon, which is exactly the escape route this option denies.
 - **Build/test cost.** The toolchain runs unmodified under a normal profile. The run
   user gets its own NuGet cache: cold on the first run, warm afterwards, and kept
   apart from the owner's cache, so the owner's builds can no longer be poisoned.
-  **Feed auth must be re-provisioned.** The owner's `NuGet.Config` password is
-  DPAPI-user-encrypted and will not decrypt for another user. The run user needs its
-  own credential, which run code can then read (open question 2).
+  **Feed auth.** The owner's `NuGet.Config` password is DPAPI-user-encrypted and will
+  not decrypt for another user. Resolved by owner decision 2: the host restores, the
+  run builds offline, and the run user holds no credential.
 - **Startup latency.** Expect tens to hundreds of ms per command for logon and job
   assignment, and seconds for the first profile load. Measure this in the Phase 3
   spike. Build servers are disabled per command, which costs some warm-build time.
@@ -176,8 +205,8 @@ it needs batch logon, which is exactly the escape route this option denies.
   with an inherited deny-write ACE on `D:\Git`, and an explicit allow on the allowed
   working roots. Explicit allows on a child beat inherited denies. The owner's own
   access is unchanged.
-- **Trade-off:** one admin-time machine change (an account plus ACLs) and a second
-  feed credential buy a real SID boundary with the toolchain unmodified.
+- **Trade-off:** one admin-time machine change (an account plus ACLs) and a host-side
+  pre-run restore buy a real SID boundary with the toolchain unmodified.
 
 ### Option B — same user, restricted token + Low IL, or AppContainer (RULED OUT)
 
@@ -233,7 +262,7 @@ container kills the whole tree.
 | Owner's box (Win 11 Home) | yes, one-time admin | yes | spike | Linux/WSL2 only |
 | App Service (Linux) | no (uid analog, unconfirmed) | no | no | only as cloud job offload |
 | `dotnet` toolchain | unmodified | redirect writable dirs | unproven | Linux SDK image |
-| Feed auth | second credential | owner's (exposed) | must be granted | injected |
+| Feed auth | none: host pre-run restore, offline build | owner's (exposed) | must be granted | injected |
 | Per-command latency | ~10²ms (measure) | ~0 | ~0 | ~1–3 s |
 | Reads owner profile / HKCU | no | **yes** | no | no |
 | Writes run tree | no (host-only dir) | no | no | no |
@@ -286,7 +315,7 @@ regression test assert that no other spawn site exists.
   app-setting reference, because those become environment variables. The scrub also
   removes `IDENTITY_ENDPOINT` / `IDENTITY_HEADER` / `MSI_*`. This adds the Azure SDK
   as a runtime dependency, which is a stop rule, so it is **deferred until App
-  Service is a real target** (open question 4). The scrub additions ship in Phase 2
+  Service is a real target** (owner decision 4: not this quarter). The scrub additions ship in Phase 2
   regardless.
 - **The key never lives in an environment variable in strict mode.** `ISecretProvider`
   resolves the ledger key from the store. The env-var provider stays as an explicit
@@ -317,8 +346,8 @@ regression test assert that no other spawn site exists.
 | Per-run scratch (TEMP, TMP, DOTNET_CLI_HOME) | creates it, deletes it after the run | read/write | n/a (shares owner's) |
 | Reference-test holdout roots | read (mirror source) | **none** | read |
 | Other repos under `D:\Git`, Comms config | owner's | **none** (deny-write; no read on secrets) | read/write |
-| NuGet cache | owner's | run user's own | owner's (poisonable) |
-| Feed credential | owner's | run user's own, Packaging-read scope | owner's |
+| NuGet package cache for runs | populates it (pre-run restore) | **read only**, offline | owner's (poisonable) |
+| Feed credential | owner's | **none** (owner decision 2) | owner's |
 | .NET SDK, Program Files | read | read | read |
 
 - **The run root becomes an absolute, configured, host-only path,** defaulting under
@@ -398,8 +427,11 @@ first Light-lane run.
    deny ACE and the allowed-root allows. The run tree and memory move to a host-only
    dir. The launcher starts commands as the run user, with per-run scratch, the
    results-dir copy-after-close, read-only `.git` (and `.git/` in the agent's
-   protected paths), hardened host git, and the run user's own NuGet cache and feed
-   credential. Verifiable: the D6 canary, run by
+   protected paths), and hardened host git. The host restores the pre-run tree into
+   the runs' package cache, and run commands build offline from it, read-only, with
+   no feed credential (owner decision 2). Escalation is refused with the Light lane
+   (owner decision 5). The setup script runs only after the owner confirms at
+   execution time (owner decision 1). Verifiable: the D6 canary, run by
    hand, fails on every probe, and a real governed run on a private-feed repo passes
    end to end. Latency is measured against today. Before the PR, a one-day spike
    confirms job assignment for logon-launched children and the desktop-ACL
@@ -422,7 +454,7 @@ depends on Phase 3.
   seam replaces the five separate copies of the process machinery. The owner's NuGet cache and
   other repos stop being writable by agent code. The key stops sitting in HKCU for
   every process on the box.
-- **Negative.** A one-time admin setup on each dev box, a second feed credential, a
+- **Negative.** A one-time admin setup on each dev box, a host-side pre-run restore, a
   data move of `runs/` and `memory/`, measurable per-command latency, and colder
   builds without build servers. App Service gets no isolation from this ADR.
 - **Residual risks (accepted).**
@@ -430,9 +462,10 @@ depends on Phase 3.
     by hidden reference tests and L2, not by isolation.
   - Run code can reach localhost services: the AQueen API and Comms. Mitigated by
     their own auth; a network boundary is a non-goal.
-  - The run user's shared NuGet cache can be poisoned across runs: accepted
-    within one owner's runs.
-  - The Claude CLI delegate needs the owner's `~/.claude` auth (open question 5).
+  - The host's pre-run restore evaluates the repo's MSBuild as the host. It is
+    limited to the unwritten pre-run tree (owner decision 2).
+  - The Claude CLI delegate runs as the owner, job-contained only. It is never
+    enabled together with the Light lane (owner decision 5).
 
 ## Risks
 
@@ -447,18 +480,17 @@ depends on Phase 3.
 - **Build latency regresses past tolerance.** Mitigation: Phase 3 measures it. Build
   servers could come back inside the run user's job if the cold cost dominates.
 
-## Open questions for the owner
+## Open questions (resolved 2026-10-23)
 
-1. May the Phase 3 setup create a hidden local standard account on MYSERVER and add a
-   deny-write ACE for it on `D:\Git`? This is a one-time admin change, and your own
-   access is untouched.
-2. Feed auth for run code: issue a separate Packaging-read-only PAT that run code
-   *can* read, or refuse private-feed restores inside runs?
-3. Moving the run tree and `memory/` to a host-only directory under your local
-   app-data: is that location acceptable, and may existing `runs/` move once, offline?
-4. Is App Service a target within the next quarter? If yes, Option C (per-run cloud
-   job) and the Key Vault runtime fetch need their own ADR. Until then,
-   `RunCodeIsolationAttested` stays false there.
-5. The Claude CLI delegate runs with the owner's `~/.claude` auth. Keep it as the host
-   identity (job-contained only) and require `EscalationSettings:Enabled=false`
-   whenever the Light lane is on? Or provision Claude auth for the run user?
+All five were answered by the owner. See "Owner decisions" at the top.
+
+1. Run account and `D:\Git` deny ACE: approved, with confirmation again at Phase 3
+   execution time.
+2. Feed auth: no PAT for run code. Host pre-run restore, offline build, in-run
+   private-feed restore refused.
+3. `runs/` and `memory/` move once, offline, to a host-only folder under local
+   app-data: approved.
+4. App Service: not a target this quarter. The attestation flag stays false there,
+   and it gets its own ADR later.
+5. Claude CLI delegate: owner identity, job-contained, and escalation forced off
+   with the Light lane.
