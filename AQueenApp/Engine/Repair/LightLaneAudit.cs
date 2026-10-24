@@ -49,6 +49,7 @@ public sealed class LightLaneAuditQueue(
     IOptions<AcceptancePolicy> policy,
     ILedgerChainSigner signer,
     RunStore runStore,
+    IRunAcceptanceRecorder acceptance,
     ILogger<LightLaneAuditQueue> logger) : ILightLaneAuditQueue
 {
     internal const int Capacity = 256;
@@ -159,6 +160,8 @@ public sealed class LightLaneAuditQueue(
         var (exists, existing) = await runStore.ReadAcceptanceAuditAsync(runId, ct).ConfigureAwait(false);
         if (exists && await runStore.VerifyAcceptanceAuditAsync(decision, existing, ct).ConfigureAwait(false))
         {
+            // AB#839: the audit ran, but the host may have died before the run row was set.
+            acceptance.Record(runId, RunAcceptanceSummary.Served(decision, existing));
             return null;
         }
 
@@ -198,6 +201,7 @@ public interface ILightLaneAuditor
 public sealed class LightLaneAuditor(
     Critic critic,
     RunStore runStore,
+    IRunAcceptanceRecorder acceptance,
     IOptions<AcceptancePolicy> policy,
     ILogger<LightLaneAuditor> logger) : ILightLaneAuditor
 {
@@ -212,6 +216,8 @@ public sealed class LightLaneAuditor(
         var (exists, existing) = await runStore.ReadAcceptanceAuditAsync(request.RunId, ct).ConfigureAwait(false);
         if (exists && await runStore.VerifyAcceptanceAuditAsync(request.Decision, existing, ct).ConfigureAwait(false))
         {
+            // AB#839: the audit ran, but the host may have died before the run row was set.
+            acceptance.Record(request.RunId, RunAcceptanceSummary.Served(request.Decision, existing));
             return existing!;
         }
         var tampered = exists;
@@ -235,8 +241,22 @@ public sealed class LightLaneAuditor(
             Decision: superseding,
             Tampered: tampered);
 
+        // AB#839: a superseding record changes the verdict the run API serves only once it
+        // verifies against the sealed decision, so the run row is cleared first and then set
+        // to whichever verdict the API will serve.
+        if (superseding is not null)
+        {
+            acceptance.Clear(request.RunId);
+        }
+
         var sealedRecord = await runStore.WriteAcceptanceAuditAsync(request.RunId, record, ct, replaceUnverified: tampered)
             .ConfigureAwait(false);
+        if (superseding is not null)
+        {
+            var honoured = await runStore.VerifyAcceptanceAuditAsync(request.Decision, sealedRecord, ct).ConfigureAwait(false);
+            acceptance.Record(request.RunId, RunAcceptanceSummary.Served(request.Decision, honoured ? sealedRecord : null));
+        }
+
         if (tampered)
         {
             logger.LogWarning(

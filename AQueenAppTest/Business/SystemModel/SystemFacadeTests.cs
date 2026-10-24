@@ -208,7 +208,8 @@ namespace AQueen.Tests.Business.SystemModel
                 Options.Create(config.ClaudeCli),
                 Options.Create(config.Delegate),
                 Options.Create(config.Escalation),
-                new ModelPricingTable());
+                new ModelPricingTable(),
+                new HostStartTime(TimeProvider.System));
         }
 
         private sealed class Config

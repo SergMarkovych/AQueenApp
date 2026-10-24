@@ -451,6 +451,7 @@ namespace AQueen.Tests.Engine
                 options,
                 shadowFactory(gateway, options),
                 NoLiveCompiler.Instance,
+                new RecordingAcceptanceRecorder(),
                 NullLogger<Queen>.Instance);
         }
 

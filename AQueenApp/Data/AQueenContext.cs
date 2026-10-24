@@ -1,5 +1,6 @@
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
+using AQueen.Types.Acceptance;
 using Microsoft.EntityFrameworkCore;
 
 namespace AQueen.App.Data
@@ -39,6 +40,8 @@ namespace AQueen.App.Data
                 entity.Property(x => x.Source).HasConversion<string>().HasMaxLength(20);
                 entity.Property(x => x.PausedQuestion).HasMaxLength(4000);
                 entity.Property(x => x.PauseFingerprint).HasMaxLength(100);
+                entity.Property(x => x.Verdict).HasConversion<string>().HasMaxLength(20);
+                entity.Property(x => x.VerdictReason).HasMaxLength(RunAcceptanceSummary.MaxReasonLength);
                 entity.HasIndex(x => x.Status);
                 entity.HasIndex(x => x.CreatedAt);
                 entity.HasIndex(x => x.ProjectId);

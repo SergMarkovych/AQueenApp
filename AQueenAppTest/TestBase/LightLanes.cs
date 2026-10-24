@@ -16,8 +16,8 @@ namespace AQueen.Tests.TestBase
         public static IOptions<GovernanceLaneOptions> Switch(bool lightLaneEnabled)
             => Options.Create(new GovernanceLaneOptions { LightLaneEnabled = lightLaneEnabled });
 
-        public static LightLaneAuditQueue Queue(RunStore runStore, double sampleRate = 0.2)
-            => new(Options.Create(new AcceptancePolicy { SampleRate = sampleRate }), Signer(), runStore, NullLogger<LightLaneAuditQueue>.Instance);
+        public static LightLaneAuditQueue Queue(RunStore runStore, double sampleRate = 0.2, IRunAcceptanceRecorder acceptance = null)
+            => new(Options.Create(new AcceptancePolicy { SampleRate = sampleRate }), Signer(), runStore, acceptance ?? new RecordingAcceptanceRecorder(), NullLogger<LightLaneAuditQueue>.Instance);
 
         public static ILedgerChainSigner Signer(string key = "light-lane-test-key")
             => new HmacLedgerChainSigner(new FixedSecretProvider(HmacLedgerChainSigner.KeyName, key));

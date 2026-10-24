@@ -1504,7 +1504,7 @@ namespace AQueen.Tests.BackgroundTasks
                     Status = _statuses.GetValueOrDefault(runId, RunStatus.Running),
                 }));
 
-            public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false)
+            public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false, AQueen.Types.Acceptance.AcceptanceVerdict? verdict = null)
                 => Task.FromResult(Result<IReadOnlyList<RunMessage>>.Ok([]));
 
             public Task<string> GetChannelIdAsync(string runId) => Task.FromResult<string>(null);

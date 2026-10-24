@@ -3,6 +3,7 @@ using AQueen.App.Business.Run;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Persistence;
 
 namespace AQueen.App.DependencyInjection;
 
@@ -23,6 +24,9 @@ public static partial class ServicesExtensions
 
         // ADR-0023: the Queen's project-default risk hint. Stateless over the two singletons above.
         services.AddSingleton<IRunRiskHintSource, ProjectRiskHintSource>();
+
+        // AB#839: the Queen's and the Light-lane auditor's acceptance summary for the run list.
+        services.AddSingleton<IRunAcceptanceRecorder, RunIndexAcceptanceRecorder>();
 
         // ADR-0021: the durable run -> (channel, topic) binding behind the channel map,
         // topic map and owner-bound set below. Same shape and lifetime as the run index.
@@ -46,6 +50,10 @@ public static partial class ServicesExtensions
         // the AB#528 journal replay.
         services.AddHostedService<RunResumptionService>();
         services.AddHostedService<RunExecutionService>();
+
+        // AB#839: fills the run list's verdict for succeeded runs that have none. After the
+        // resumption pass, which may close runs as succeeded.
+        services.AddHostedService<RunAcceptanceReconciler>();
 
         // ADR-0021 D3: the Paused lifecycle (pause, answer-resume, stop, expiry). Singleton:
         // it holds the gate that serializes those transitions, over singleton dependencies.

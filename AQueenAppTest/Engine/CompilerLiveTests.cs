@@ -997,6 +997,7 @@ namespace AQueen.Tests.Engine
                 options,
                 NoCompilerShadow.Instance,
                 liveOverride ?? live,
+                new RecordingAcceptanceRecorder(),
                 NullLogger<Queen>.Instance);
             return new LiveHarness(queen, live, ant, gateway, runStore, awaiter, comms, refusals);
         }
