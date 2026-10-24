@@ -34,6 +34,7 @@ public sealed class ClaudeCliProcess : IClaudeCliProcess
         // tools), so the child must NOT inherit the host service's credentials — a
         // prompt-injected agent could otherwise read and exfiltrate them. Strip
         // credential-shaped env vars before launch (AB#571, escalation security review).
+        ClaudeCliIsolation.ApplyEnvironment(psi.Environment, request.Environment);
         ScrubSensitiveEnv(psi.EnvironmentVariables);
 
         using var process = new Process { StartInfo = psi };
