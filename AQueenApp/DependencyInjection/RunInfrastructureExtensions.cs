@@ -51,6 +51,10 @@ public static partial class ServicesExtensions
         services.AddHostedService<RunResumptionService>();
         services.AddHostedService<RunExecutionService>();
 
+        // AB#839: fills the run list's verdict for succeeded runs that have none. After the
+        // resumption pass, which may close runs as succeeded.
+        services.AddHostedService<RunAcceptanceReconciler>();
+
         // ADR-0021 D3: the Paused lifecycle (pause, answer-resume, stop, expiry). Singleton:
         // it holds the gate that serializes those transitions, over singleton dependencies.
         // The sweeper is its periodic expiry leg.

@@ -64,6 +64,27 @@ namespace AQueen.Tests.Data.Runs
             Assert.IsNull(index.Get(runId).Acceptance);
         }
 
+        // The startup reconcile fills only a missing summary, so a verdict recorded meanwhile
+        // (a Light-lane audit finding) is never overwritten with an older one.
+        public static void OnlyIfUnrecorded_FillsAMissingSummary_AndKeepsARecordedOne(IRunIndex index)
+        {
+            // Arrange
+            var missing = index.Register("missing", "wd").RunId;
+            var recorded = index.Register("recorded", "wd").RunId;
+            var auditFinding = new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true);
+            index.RecordAcceptance(recorded, auditFinding);
+
+            // Act
+            var filled = index.RecordAcceptance(missing, NoChanges, onlyIfUnrecorded: true);
+            var overwritten = index.RecordAcceptance(recorded, NoChanges, onlyIfUnrecorded: true);
+
+            // Assert
+            Assert.IsTrue(filled);
+            Assert.IsFalse(overwritten);
+            Assert.AreEqual(NoChanges, index.Get(missing).Acceptance);
+            Assert.AreEqual(auditFinding, index.Get(recorded).Acceptance);
+        }
+
         public static void UnknownRun_ReturnsFalse(IRunIndex index)
             => Assert.IsFalse(index.RecordAcceptance(Ulid.New().Value, NoChanges));
 
@@ -99,6 +120,10 @@ namespace AQueen.Tests.Data.Runs
         [TestMethod]
         public void RecordAcceptance_UnknownRun_ReturnsFalse()
             => RunAcceptanceSummaryChecks.UnknownRun_ReturnsFalse(Index());
+
+        [TestMethod]
+        public void RecordAcceptance_OnlyIfUnrecorded_FillsOnlyAMissingSummary()
+            => RunAcceptanceSummaryChecks.OnlyIfUnrecorded_FillsAMissingSummary_AndKeepsARecordedOne(Index());
 
         [TestMethod]
         public void RecordAcceptance_StoresTheVerdictAsTheEnumName()
@@ -139,6 +164,10 @@ namespace AQueen.Tests.Data.Runs
         [TestMethod]
         public void RecordAcceptance_UnknownRun_ReturnsFalse()
             => RunAcceptanceSummaryChecks.UnknownRun_ReturnsFalse(new InMemoryRunIndex(TimeProvider.System));
+
+        [TestMethod]
+        public void RecordAcceptance_OnlyIfUnrecorded_FillsOnlyAMissingSummary()
+            => RunAcceptanceSummaryChecks.OnlyIfUnrecorded_FillsAMissingSummary_AndKeepsARecordedOne(new InMemoryRunIndex(TimeProvider.System));
 
         [TestMethod]
         public void RunIndexAcceptanceRecorder_RecordsAndClearsThroughTheIndex()

@@ -139,7 +139,7 @@ namespace AQueen.App.Data.Runs
                 record.ResumedAt = _clock.GetUtcNow();
             });
 
-        public bool RecordAcceptance(string runId, RunAcceptanceSummary summary)
+        public bool RecordAcceptance(string runId, RunAcceptanceSummary summary, bool onlyIfUnrecorded = false)
         {
             if (!_runs.TryGetValue(runId, out var record))
             {
@@ -148,6 +148,11 @@ namespace AQueen.App.Data.Runs
 
             lock (_transitionGate)
             {
+                if (onlyIfUnrecorded && record.Acceptance is not null)
+                {
+                    return false;
+                }
+
                 record.Acceptance = summary;
             }
 

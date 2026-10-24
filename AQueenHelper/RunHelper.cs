@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Ledger;
 
 namespace AQueen.Helper
@@ -41,9 +43,12 @@ namespace AQueen.Helper
                 .ConfigureAwait(false);
         }
 
-        public async Task<IReadOnlyList<RunMessage>> GetRunsAsync(string projectId, bool activeOnly, CancellationToken ct = default)
+        public Task<IReadOnlyList<RunMessage>> GetRunsAsync(string projectId, bool activeOnly, CancellationToken ct = default)
+            => GetRunsAsync(projectId, activeOnly, null, ct);
+
+        public async Task<IReadOnlyList<RunMessage>> GetRunsAsync(string projectId, bool activeOnly, AcceptanceVerdict? verdict, CancellationToken ct = default)
         {
-            var query = new List<string>(2);
+            var query = new List<string>(3);
             if (!string.IsNullOrWhiteSpace(projectId))
             {
                 query.Add($"projectId={Uri.EscapeDataString(projectId)}");
@@ -52,6 +57,11 @@ namespace AQueen.Helper
             if (activeOnly)
             {
                 query.Add("status=active");
+            }
+
+            if (verdict is { } wanted)
+            {
+                query.Add($"verdict={JsonNamingPolicy.SnakeCaseLower.ConvertName(wanted.ToString())}");
             }
 
             var path = query.Count == 0 ? "api/runs" : $"api/runs?{string.Join('&', query)}";

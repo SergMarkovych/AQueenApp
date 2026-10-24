@@ -237,7 +237,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool ResumePaused(string runId) => throw new NotSupportedException();
 
-            public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary) => throw new NotSupportedException();
+            public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false) => throw new NotSupportedException();
         }
     }
 }

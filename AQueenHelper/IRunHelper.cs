@@ -1,5 +1,6 @@
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Ledger;
 
 namespace AQueen.Helper
@@ -17,6 +18,9 @@ namespace AQueen.Helper
         // AB#821: GET /api/runs?projectId=&status=active. A null projectId does not
         // filter by project; activeOnly keeps Pending / Running runs.
         Task<IReadOnlyList<RunMessage>> GetRunsAsync(string projectId, bool activeOnly, CancellationToken ct = default);
+
+        // AB#839: GET /api/runs?verdict= as well; a null verdict does not filter on it.
+        Task<IReadOnlyList<RunMessage>> GetRunsAsync(string projectId, bool activeOnly, AcceptanceVerdict? verdict, CancellationToken ct = default);
 
         Task<IReadOnlyList<ExecutionLedgerEntry>> GetLedgerAsync(string runId, CancellationToken ct = default);
 

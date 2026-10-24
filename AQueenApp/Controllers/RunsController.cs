@@ -18,9 +18,10 @@ namespace AQueen.App.Controllers
         private const string ActiveStatusFilter = "active";
         private const string SecFetchSite = "Sec-Fetch-Site";
 
-        // The verdict's wire names (snake_case, as AcceptanceVerdict serializes).
+        // The verdict's wire names (snake_case, as AcceptanceVerdict serializes), in any case
+        // like the status filter.
         private static readonly Dictionary<string, AcceptanceVerdict> VerdictFilters = Enum.GetValues<AcceptanceVerdict>()
-            .ToDictionary(v => JsonNamingPolicy.SnakeCaseLower.ConvertName(v.ToString()), StringComparer.Ordinal);
+            .ToDictionary(v => JsonNamingPolicy.SnakeCaseLower.ConvertName(v.ToString()), StringComparer.OrdinalIgnoreCase);
 
         // POST /api/runs — register a run and return 202 + the run id.
         // Execution happens off-thread; poll GET /api/runs/{runId} for status.

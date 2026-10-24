@@ -309,6 +309,44 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, acceptance.Calls.Count);
         }
 
+        // AB#839: an audit that already ran (a restart after its write, before the row was set)
+        // records the verdict the run API serves instead of leaving the row cleared.
+        [TestMethod]
+        public async Task LightLaneAudit_AlreadyAudited_RecordsTheServedSummary()
+        {
+            // Arrange
+            var (runStore, runId, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            await Auditor(runStore, score: 0.1, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+            var acceptance = new RecordingAcceptanceRecorder();
+
+            // Act
+            await Auditor(runStore, score: 0.1, [], acceptance).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var call = acceptance.Calls.Single();
+            Assert.AreEqual(RecordingAcceptanceRecorder.Record, call.Op);
+            Assert.AreEqual(runId, call.RunId);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true), call.Summary);
+        }
+
+        [TestMethod]
+        public async Task LightLaneAuditQueue_Rederive_VerifiedAudit_RecordsTheServedSummary()
+        {
+            // Arrange
+            var (runStore, runId, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            await Auditor(runStore, score: 0.1, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+            var acceptance = new RecordingAcceptanceRecorder();
+            var restarted = LightLanes.Queue(runStore, sampleRate: 1.0, acceptance);
+
+            // Act
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived, "a verified audit is not run again");
+            var call = acceptance.Calls.Single(c => c.RunId == runId);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true), call.Summary);
+        }
+
         // AB#839: the run API honours a finding only when it verifies against the sealed
         // decision. One that does not (no chain signer here) leaves the sealed verdict, so
         // the row goes back to it.

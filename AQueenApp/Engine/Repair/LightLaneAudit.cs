@@ -49,6 +49,7 @@ public sealed class LightLaneAuditQueue(
     IOptions<AcceptancePolicy> policy,
     ILedgerChainSigner signer,
     RunStore runStore,
+    IRunAcceptanceRecorder acceptance,
     ILogger<LightLaneAuditQueue> logger) : ILightLaneAuditQueue
 {
     internal const int Capacity = 256;
@@ -159,6 +160,8 @@ public sealed class LightLaneAuditQueue(
         var (exists, existing) = await runStore.ReadAcceptanceAuditAsync(runId, ct).ConfigureAwait(false);
         if (exists && await runStore.VerifyAcceptanceAuditAsync(decision, existing, ct).ConfigureAwait(false))
         {
+            // AB#839: the audit ran, but the host may have died before the run row was set.
+            acceptance.Record(runId, RunAcceptanceSummary.Served(decision, existing));
             return null;
         }
 
@@ -213,6 +216,8 @@ public sealed class LightLaneAuditor(
         var (exists, existing) = await runStore.ReadAcceptanceAuditAsync(request.RunId, ct).ConfigureAwait(false);
         if (exists && await runStore.VerifyAcceptanceAuditAsync(request.Decision, existing, ct).ConfigureAwait(false))
         {
+            // AB#839: the audit ran, but the host may have died before the run row was set.
+            acceptance.Record(request.RunId, RunAcceptanceSummary.Served(request.Decision, existing));
             return existing!;
         }
         var tampered = exists;
@@ -249,9 +254,7 @@ public sealed class LightLaneAuditor(
         if (superseding is not null)
         {
             var honoured = await runStore.VerifyAcceptanceAuditAsync(request.Decision, sealedRecord, ct).ConfigureAwait(false);
-            acceptance.Record(request.RunId, honoured
-                ? RunAcceptanceSummary.From(superseding, RunAcceptanceReasons.AuditFinding)
-                : RunAcceptanceSummary.From(request.Decision));
+            acceptance.Record(request.RunId, RunAcceptanceSummary.Served(request.Decision, honoured ? sealedRecord : null));
         }
 
         if (tampered)

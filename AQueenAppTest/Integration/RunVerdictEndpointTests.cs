@@ -3,6 +3,7 @@ using System.Text.Json;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Data;
 using AQueen.App.Data.Runs;
+using AQueen.Helper;
 using AQueen.Types.Acceptance;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -132,6 +133,42 @@ namespace AQueen.Tests.Integration
             CollectionAssert.DoesNotContain(IdsOf(onlyRejected), accepted);
             Assert.IsTrue(VerdictsOf(onlyRejected).All(v => v == "rejected"), onlyRejected.RootElement.GetRawText());
             CollectionAssert.IsSubsetOf(new[] { accepted, rejected, unjudged }, IdsOf(all));
+        }
+
+        [TestMethod]
+        public async Task GetRuns_VerdictFilter_IgnoresCase()
+        {
+            // Arrange
+            var review = Index.Register("review", "wd").RunId;
+            Index.RecordAcceptance(review, new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AttemptsExhausted, true));
+
+            // Act
+            using var list = await GetJsonAsync("/api/runs?verdict=Review_Queue");
+
+            // Assert
+            CollectionAssert.Contains(IdsOf(list), review);
+            Assert.IsTrue(VerdictsOf(list).All(v => v == "review_queue"), list.RootElement.GetRawText());
+        }
+
+        [TestMethod]
+        public async Task RunHelper_GetRunsWithAVerdict_KeepsOnlyThatVerdict()
+        {
+            // Arrange
+            var review = Index.Register("review", "wd").RunId;
+            Index.RecordAcceptance(review, new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true));
+            var accepted = Index.Register("accepted", "wd").RunId;
+            Index.RecordAcceptance(accepted, new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.Passed, true));
+            var helper = new RunHelper(_client);
+
+            // Act
+            var runs = await helper.GetRunsAsync(projectId: null, activeOnly: false, verdict: AcceptanceVerdict.ReviewQueue);
+
+            // Assert
+            var ids = runs.Select(r => r.RunId).ToList();
+            CollectionAssert.Contains(ids, review);
+            CollectionAssert.DoesNotContain(ids, accepted);
+            Assert.IsTrue(runs.All(r => r.Verdict == AcceptanceVerdict.ReviewQueue));
+            Assert.AreEqual(RunAcceptanceReasons.AuditFinding, runs.Single(r => r.RunId == review).VerdictReason);
         }
 
         [TestMethod]

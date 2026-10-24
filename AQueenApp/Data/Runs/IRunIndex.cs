@@ -191,7 +191,8 @@ namespace AQueen.App.Data.Runs
         bool ResumePaused(string runId);
 
         // AB#839: stores the run's acceptance summary whatever the run's status (a decision is
-        // written while the run is Running); null clears it. False only for an unknown run.
-        bool RecordAcceptance(string runId, RunAcceptanceSummary summary);
+        // written while the run is Running); null clears it. False for an unknown run, and,
+        // with onlyIfUnrecorded, for a run that already has a summary (left as it is).
+        bool RecordAcceptance(string runId, RunAcceptanceSummary summary, bool onlyIfUnrecorded = false);
     }
 }

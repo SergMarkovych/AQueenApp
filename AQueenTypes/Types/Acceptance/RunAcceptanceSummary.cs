@@ -15,6 +15,13 @@ public sealed record RunAcceptanceSummary(AcceptanceVerdict Verdict, string Reas
         return new RunAcceptanceSummary(decision.Verdict, reason ?? ReasonOf(decision, evidencePresent), evidencePresent);
     }
 
+    // ADR-0023 D5: what a run serves given its sealed decision and an audit record already
+    // verified against it (null when none): a superseding ReviewQueue decision replaces it.
+    public static RunAcceptanceSummary Served(AcceptanceDecision sealedDecision, AcceptanceAuditRecord verifiedAudit)
+        => verifiedAudit?.Decision is { Verdict: AcceptanceVerdict.ReviewQueue } superseding
+            ? From(superseding, RunAcceptanceReasons.AuditFinding)
+            : From(sealedDecision);
+
     private static string ReasonOf(AcceptanceDecision decision, bool evidencePresent) => decision.Verdict switch
     {
         AcceptanceVerdict.Accepted => RunAcceptanceReasons.Passed,

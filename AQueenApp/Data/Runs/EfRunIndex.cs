@@ -173,14 +173,20 @@ namespace AQueen.App.Data.Runs
                     .SetProperty(x => x.PauseFingerprint, (string)null)) == 1;
         }
 
-        public bool RecordAcceptance(string runId, RunAcceptanceSummary summary)
+        public bool RecordAcceptance(string runId, RunAcceptanceSummary summary, bool onlyIfUnrecorded = false)
         {
             var verdict = summary?.Verdict;
             var reason = summary?.Reason;
             var evidencePresent = summary?.EvidencePresent;
 
             using var context = _contextFactory.CreateDbContext();
-            return context.Runs.Where(x => x.RunId == runId)
+            var row = context.Runs.Where(x => x.RunId == runId);
+            if (onlyIfUnrecorded)
+            {
+                row = row.Where(x => x.Verdict == null);
+            }
+
+            return row
                 .ExecuteUpdate(s => s
                     .SetProperty(x => x.Verdict, verdict)
                     .SetProperty(x => x.VerdictReason, reason)

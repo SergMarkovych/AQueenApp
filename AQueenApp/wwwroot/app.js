@@ -2075,10 +2075,13 @@ function renderAll() {
 
 // ---------- All tasks ----------
 
-// Result filters in the badges' vocabulary (AB#839). "Succeeded" is left for tasks not
-// judged: baselines, and older tasks whose verdict is not read yet.
+// Result filters in the badges' vocabulary (AB#839). The succeeded filter is left for tasks
+// with no verdict (baselines, tasks the judges never decided), so it says so; it is hidden
+// at 0 like every other chip.
 const ALL_FILTERS = [['all', 'All'],
-  ...['running', 'queued', 'accepted', 'nochange', 'review', 'rejected', 'succeeded', 'failed', 'stopped'].map((k) => [k, STATUS[k].label])];
+  ...['running', 'queued', 'accepted', 'nochange', 'review', 'rejected'].map((k) => [k, STATUS[k].label]),
+  ['succeeded', `${STATUS.succeeded.label} · no verdict`],
+  ...['failed', 'stopped'].map((k) => [k, STATUS[k].label])];
 
 function filterKey(run) {
   const key = statusKey(run);
