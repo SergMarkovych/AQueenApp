@@ -32,6 +32,7 @@ namespace AQueen.Tests.Engine
         [DataRow("ALLUSERSPROFILE")]
         [DataRow("PUBLIC")]
         [DataRow("DriverData")]
+        [DataRow("PSModuleAnalysisCachePath")]
         [DataRow("DOTNET_HOST_PATH")]
         [DataRow("DOTNET_gcServer")]
         public void Scrub_AllowlistedName_Kept(string name)

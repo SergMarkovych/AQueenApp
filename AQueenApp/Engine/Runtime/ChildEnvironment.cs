@@ -12,7 +12,7 @@ namespace AQueen.App.Engine.Runtime;
 // Allowed: OS basics (PATH, PATHEXT, SystemRoot, SystemDrive, windir, ComSpec, TEMP, TMP,
 // TMPDIR, USERPROFILE, HOME, HOMEDRIVE, HOMEPATH, USERNAME, USERDOMAIN, COMPUTERNAME, OS,
 // APPDATA, LOCALAPPDATA, ProgramData, ALLUSERSPROFILE, PUBLIC, DriverData, PSModulePath,
-// the ProgramFiles / CommonProgramFiles family,
+// PSModuleAnalysisCachePath, the ProgramFiles / CommonProgramFiles family,
 // NUMBER_OF_PROCESSORS, PROCESSOR_*), locale (LANG, LC_*), and the toolchain prefixes
 // DOTNET_, ASPNETCORE_ (host configuration), NUGET_, VSS_NUGET_ and
 // NuGetPackageSourceCredentials_ (restore and its private-feed credentials).
@@ -21,7 +21,9 @@ namespace AQueen.App.Engine.Runtime;
 // ProgramFiles(x86) or ProgramFiles (NuGet machine-wide config), SystemRoot (Winsock, for
 // vstest's socket). MSBuild* is not needed and is not inherited. PSModulePath and the
 // profile names (ALLUSERSPROFILE, PUBLIC, DriverData) are kept for PowerShell children:
-// repo scripts load modules from PSModulePath.
+// repo scripts load modules from PSModulePath. PSModuleAnalysisCachePath: the hosted CI
+// image points it at a pre-warmed cache; without it Windows PowerShell's first command
+// rescans every module.
 // A DOTNET_ / ASPNETCORE_ name with "__" or ":" after the prefix is host configuration
 // (DOTNET_ConnectionStrings__Redis binds ConnectionStrings:Redis) and is not inherited.
 //
@@ -64,7 +66,7 @@ internal static class ChildEnvironment
         "USERNAME", "USERDOMAIN", "COMPUTERNAME", "OS", "APPDATA", "LOCALAPPDATA", "ProgramData",
         "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
         "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432",
-        "NUMBER_OF_PROCESSORS", "ALLUSERSPROFILE", "PUBLIC", "DriverData", "PSModulePath", "LANG",
+        "NUMBER_OF_PROCESSORS", "ALLUSERSPROFILE", "PUBLIC", "DriverData", "PSModulePath", "PSModuleAnalysisCachePath", "LANG",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private static readonly string[] AllowedPrefixes = [.. HostConfigurationPrefixes, .. ExemptPrefixes, "PROCESSOR_", "LC_"];
