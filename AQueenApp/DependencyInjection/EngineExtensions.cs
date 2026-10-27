@@ -24,7 +24,14 @@ public static partial class ServicesExtensions
     {
         // Infrastructure shared by every provider.
         services.AddProcessLauncher();
-        services.AddSingleton<ISecretProvider, EnvVarSecretProvider>();
+        // ADR-0024 D3: the ledger HMAC key comes from the host-only DPAPI store; the
+        // environment variable is a fallback, refused under RunCodeIsolationAttested. The
+        // guard is registered before every hosted service that reads the key, so a refused
+        // key source stops startup first.
+        services.AddSingleton<IHostSecretStore>(_ => new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory));
+        services.AddSingleton<ISecretProvider, HostSecretProvider>();
+        services.AddSingleton<IUserEnvironmentVariables, UserEnvironmentVariables>();
+        services.AddHostedService<LedgerKeySourceStartupGuard>();
         services.AddSingleton<ModelPricingTable>();
 
         // AB#754: the ledger hash-chain signer. Keyed by a secret resolved lazily via

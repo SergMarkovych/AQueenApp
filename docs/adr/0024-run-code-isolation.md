@@ -478,6 +478,38 @@ using these routes: `Process`, `ProcessStartInfo`, `CreateProcess*`, `ShellExecu
 `Microsoft.VisualBasic`'s `Interaction.Shell`, across every shipped project. It cannot
 constrain repo code that the commands run.
 
+### Phase 2 (AB#845, as implemented)
+
+- **Store.** `DpapiHostSecretStore`: one DPAPI CurrentUser blob per secret under
+  `%LOCALAPPDATA%\AQueen\secrets`. The directory and each file carry a protected ACL that
+  grants only the host user, so the inherited Authenticated Users ACE does not apply. The
+  secret name is the DPAPI entropy, so a blob renamed to another secret does not decrypt.
+  DPAPI is called through P/Invoke, so no package was added. The store is Windows-only;
+  elsewhere it is empty, and the environment fallback applies (App Service stays
+  unattested, owner decision 4).
+- **Resolution.** `HostSecretProvider` is the registered `ISecretProvider`. The ledger key
+  comes from the store first. The environment variable is the fallback, refused under
+  `RunCodeIsolationAttested`. The model API key is unchanged.
+- **Startup.** With `RunCodeIsolationAttested=true`, `LedgerKeySourceStartupGuard` fails
+  startup when the key is in the host's environment, persisted in the User or Machine
+  environment scope, or missing from the store. Without it,
+  an environment-sourced key still works, with a warning to migrate. **This deviates from
+  D3's "fails with the migration instruction":** an unattested host warns and does not
+  fail, so the owner's box keeps running until the owner runs the migration. Strict mode
+  fails.
+- **Migration.** `scripts/migrate-ledger-key.ps1` runs `AQueenApp ledger-key migrate`. It
+  stores the key, re-verifies every chained ledger, not one picked by write time, with the key read back from the
+  store, and only then deletes the HKCU variable. A failure deletes nothing and rolls back a
+  store entry it created. It is idempotent. `-Init` generates a key straight into the store
+  on a new host, and is refused when any key or chained ledger exists.
+- **Scripts.** Once the store holds the key, `run-local.ps1` neither reads HKCU nor injects
+  the key, and removes the variable from the host's environment. Before migration it
+  still injects the key, with a warning. The bench replay script no longer reads HKCU.
+- **Not in this phase.** The scrub additions (`IDENTITY_*`, `MSI_*`) shipped earlier with
+  AB#850. The `aqueen-run` password goes into the same store in Phase 3. **Same-user code
+  can still decrypt the store** and read the key from host memory (framing correction);
+  Phase 3 closes that.
+
 ## Consequences
 
 - **Positive.** The Light-lane prerequisite becomes checkable, not asserted. One spawn

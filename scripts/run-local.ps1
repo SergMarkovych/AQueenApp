@@ -11,10 +11,15 @@
     3. Waits; Ctrl+C stops AQueen and the Comms instance this script started.
 
     Secrets are never printed: the Comms admin key is read at runtime from
-    <CommsRepo>/CommsApp/appsettings.Development.json (Comms:ApiKey) and the ledger
-    HMAC key from the AQUEEN_LEDGER_HMAC_KEY User env var. Both are placed in the
-    environment only for the AQueen child process start, then restored, so they do
+    <CommsRepo>/CommsApp/appsettings.Development.json (Comms:ApiKey) and placed in the
+    environment only for the AQueen child process start, then restored, so it does
     not linger in the calling shell.
+
+    Ledger HMAC key (ADR-0024 D3): once the host-only store holds it
+    (%LOCALAPPDATA%\AQueen\secrets, written by scripts/migrate-ledger-key.ps1), this
+    script never reads the AQUEEN_LEDGER_HMAC_KEY User env var and removes the variable
+    from the AQueen child's environment; the host reads the store itself. Before the
+    migration it still injects the User env var, with a warning to migrate.
 
     Telegram usage and what comes back: .claude/runbooks/local-hitl-loop.md section 6.
 
@@ -164,12 +169,28 @@ if (-not (Test-Path -LiteralPath $commsScript -PathType Leaf)) {
 }
 
 $commsApiKey = Get-CommsApiKey
-$hmacKey = [Environment]::GetEnvironmentVariable('AQUEEN_LEDGER_HMAC_KEY', 'User')
-if ([string]::IsNullOrWhiteSpace($hmacKey)) {
-    $hmacKey = $env:AQUEEN_LEDGER_HMAC_KEY
+
+# ADR-0024 D3. With the key in the host-only store, nothing here reads it: the child gets
+# the variable REMOVED ($null), so the host sources the key from the store only. Checking
+# whether the HKCU value still exists reads its name, never its value.
+$hmacKeyName = 'AQUEEN_LEDGER_HMAC_KEY'
+$hmacKeyStore = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "AQueen/secrets/$hmacKeyName.dpapi"
+$hmacKeyInUserEnv = (Get-Item -LiteralPath 'HKCU:\Environment').GetValueNames() -contains $hmacKeyName
+$hmacKey = $null
+if (Test-Path -LiteralPath $hmacKeyStore -PathType Leaf) {
+    if ($hmacKeyInUserEnv) {
+        Write-Warning "The ledger key is in the host-only store, but the $hmacKeyName User env var still exists. Run ./scripts/migrate-ledger-key.ps1 to delete it."
+    }
 }
-if ([string]::IsNullOrWhiteSpace($hmacKey)) {
-    throw "AQUEEN_LEDGER_HMAC_KEY is not set (User env var). Runs fail closed without it. Set it once: [Environment]::SetEnvironmentVariable('AQUEEN_LEDGER_HMAC_KEY','<random key>','User')"
+else {
+    $hmacKey = [Environment]::GetEnvironmentVariable($hmacKeyName, 'User')
+    if ([string]::IsNullOrWhiteSpace($hmacKey)) {
+        $hmacKey = [Environment]::GetEnvironmentVariable($hmacKeyName, 'Process')
+    }
+    if ([string]::IsNullOrWhiteSpace($hmacKey)) {
+        throw "No ledger HMAC key: the host-only store ($hmacKeyStore) is empty and $hmacKeyName is not set. Runs fail closed without it. On a new host run ./scripts/migrate-ledger-key.ps1 -Init."
+    }
+    Write-Warning "The ledger key comes from the $hmacKeyName env var, which every process you run can read. Run ./scripts/migrate-ledger-key.ps1 to move it into the host-only store (ADR-0024)."
 }
 
 if (Test-Healthy -BaseUrl $AQueenUrl) {
@@ -185,7 +206,7 @@ $aqueenEnv = [ordered]@{
     'InboxConsumer__DefaultWorkingDir' = $DefaultWorkingDir
     'CommsClient__BaseAddress'         = $commsBase
     'CommsClient__ApiKey'              = $commsApiKey
-    'AQUEEN_LEDGER_HMAC_KEY'           = $hmacKey
+    $hmacKeyName                       = $hmacKey
     'ModelGateway__Provider'           = $Provider
 }
 # Indexed array binding. Every inherited env var that could add a root (any index, the
