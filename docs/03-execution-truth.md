@@ -262,6 +262,7 @@ runs/<runId>/
   contract.json        ExecutionContract sealed at run start (immutable)
   ledger.jsonl         one entry per loop iteration, append-only
   outcome.json         machine-readable summary, written at run end
+  outcome.json.sig     HMAC-SHA256 of outcome.json under the ledger key (AB#832)
   outcome.md           human-readable summary, generated from outcome.json
   artifacts/           captured files (test logs, snapshots of edited files)
 ```
@@ -325,6 +326,8 @@ Outcome {
 ```
 
 `outcome.json` is the canonical form. `outcome.md` is a deterministic rendering of `outcome.json` for human reading; it MUST be regeneratable from the JSON alone (no hand-editing).
+
+`outcome.json.sig` (AB#832) is the lowercase-hex HMAC-SHA256, under the ledger key `AQUEEN_LEDGER_HMAC_KEY`, of `aqueen-outcome-v1\n<runId>\n` followed by the exact bytes of `outcome.json`. It is written after `outcome.json`, so a kill between the two leaves an outcome that does not verify. Startup reconciliation completes a crashed run from `outcome.json` only when the signature verifies, and a recalled memory claim resolves only against a verifying outcome. `GET /api/runs/{id}` still serves an outcome that does not verify (for example one written before AB#832) and reports `outcomeVerified: false`. Without the key, outcomes are not written, the same fail-closed rule as the ledger.
 
 `lane?`, `resolvedLane?`, `effectiveRiskClass?` and `riskFloorRules?` (ADR-0023 Phase 1) record the risk-tiered lane on every governed outcome. `resolvedLane` (`Full` | `Light`) is the lane the policy selects from `max(declared, compiler raise, deterministic floor, scorecard demotion)`; `riskFloorRules` lists the floor rules that fired. `lane` is the lane the run executed. It is `Light` only when the `GovernanceLanes:LightLaneEnabled` switch is on (default off) and the resolved lane is `Light` at effective risk `low`; otherwise it is `Full`, exactly as in Phase 1. All four are omitted on A-prime outcomes.
 

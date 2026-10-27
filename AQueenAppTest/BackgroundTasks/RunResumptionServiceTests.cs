@@ -34,7 +34,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void Setup()
         {
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-resume-{Guid.NewGuid():N}");
-            _store = new RunStore(_runsRoot);
+            _store = SignedRunStores.Create(_runsRoot);
             _index = new SeedableIndex();
         }
 
@@ -248,6 +248,89 @@ namespace AQueen.Tests.BackgroundTasks
 
             // Assert
             Assert.AreEqual(RunStatus.Succeeded, _index.Get(runId).Status);
+        }
+
+        [TestMethod]
+        public async Task Scan_APrimeRunWithTamperedOutcome_IsNotCompleted_AndFailsAsUnbacked()
+        {
+            // Arrange — AB#832: a signed Failure rewritten to Success after the fact.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false, mode: RunMode.APrime).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, OutcomeResult.Failure), CancellationToken.None).ConfigureAwait(false);
+            await PlantOutcomeAsync(runId, OutcomeFor(runId, OutcomeResult.Success)).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.OutcomeUnbackedReason, _index.Get(runId).Error);
+            Assert.IsNull(_index.Get(runId).Outcome);
+        }
+
+        [TestMethod]
+        public async Task Scan_APrimeRunWithUnsignedOutcome_IsNotCompleted_AndFailsAsUnbacked()
+        {
+            // Arrange — no outcome.json.sig: written before AB#832, planted, or the host died
+            // between the outcome.json and outcome.json.sig swaps.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false, mode: RunMode.APrime).ConfigureAwait(false);
+            await PlantOutcomeAsync(runId, OutcomeFor(runId, OutcomeResult.Success)).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.OutcomeUnbackedReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_GovernedRunWithVerifyingLedgerButUnsignedOutcome_IsNotCompleted_AndFailsAsUnbacked()
+        {
+            // Arrange — AB#832: the ledger chain alone no longer vouches for outcome.json.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(runId), 1), CancellationToken.None).ConfigureAwait(false);
+            await PlantOutcomeAsync(runId, OutcomeFor(runId, OutcomeResult.Success)).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.OutcomeUnbackedReason, _index.Get(runId).Error);
+            Assert.IsNull(_index.Get(runId).Outcome);
+        }
+
+        [TestMethod]
+        public async Task Scan_GovernedRunWithTamperedOutcome_IsNotCompleted_AndFailsAsUnbacked()
+        {
+            // Arrange — the signed outcome stays beside a rewritten outcome.json.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(runId), 1), CancellationToken.None).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, OutcomeResult.Failure), CancellationToken.None).ConfigureAwait(false);
+            await PlantOutcomeAsync(runId, OutcomeFor(runId, OutcomeResult.Success)).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.OutcomeUnbackedReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_GovernedRunWithBrokenLedger_StillFailsOnTheLedger_EvenWithASignedOutcome()
+        {
+            // Arrange — AB#828's ledger check is unchanged: a signed outcome does not excuse it.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await new RunStore(_runsRoot).AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(runId), 1), CancellationToken.None).ConfigureAwait(false);
+            await _store.WriteOutcomeAsync(OutcomeFor(runId, OutcomeResult.Success), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Build(new RunQueue()).StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — the entry is unsigned, so the ledger fails before the signature is consulted.
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.LedgerFailedReason, _index.Get(runId).Error);
         }
 
         [TestMethod]
@@ -596,6 +679,13 @@ namespace AQueen.Tests.BackgroundTasks
             CriticVerdict: CriticVerdict.Pass,
             CriticNotes: "ok",
             FailureHandling: null);
+
+        // Overwrites outcome.json the way an actor with write access to the run tree would,
+        // leaving any outcome.json.sig in place.
+        private Task PlantOutcomeAsync(string runId, Outcome outcome)
+            => File.WriteAllTextAsync(
+                Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), "outcome.json"),
+                System.Text.Json.JsonSerializer.Serialize(outcome, AQueen.Types.Serialization.AQueenJson.Indented));
 
         private async Task<string> Seed(
             RunStatus status, string error, bool journal, bool outcome, string workingDir = "wd", string channelId = null,

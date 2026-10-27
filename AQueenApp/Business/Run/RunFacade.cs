@@ -139,16 +139,24 @@ namespace AQueen.App.Business.Run
             });
         }
 
-        public Task<Result<RunMessage>> GetRunAsync(string runId)
+        public async Task<Result<RunMessage>> GetRunAsync(string runId)
         {
             var record = runIndex.Get(runId);
             if (record is null)
             {
-                return Task.FromResult(Result<RunMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}"));
+                return Result<RunMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
             var attribution = new RunProjectAttribution(projectStore.GetAll(), workingDirPolicy);
-            return Task.FromResult(Result<RunMessage>.Ok(ToMessage(record, attribution)));
+            var message = ToMessage(record, attribution);
+
+            // AB#832: display only. A legacy unsigned outcome is still served, flagged false.
+            if (record.Outcome is not null && Ulid.TryParse(runId, out var runUlid))
+            {
+                message.OutcomeVerified = await runStore.VerifyOutcomeAsync(runUlid, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            return Result<RunMessage>.Ok(message);
         }
 
         public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false, AcceptanceVerdict? verdict = null)

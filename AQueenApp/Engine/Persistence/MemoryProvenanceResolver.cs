@@ -18,6 +18,10 @@ namespace AQueen.App.Engine.Persistence;
 // outcome.json via OutcomeMemoryProjection, Subject equal to contract.json's Goal. That is
 // all a claim records, so this verifies the claim against the run's recorded outcome
 // SUMMARY — not against the ledger, and not that the outcome itself is true.
+//
+// AB#832: Resolved also requires outcome.json's signature to verify, so a claim cannot be
+// backed by an outcome planted or rewritten in the run tree. A run recorded before AB#832
+// has no signature and backs no claim.
 public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IMemoryProvenanceResolver
 {
     internal const string NoCompletedRunReason = "no completed run tree for source run id";
@@ -27,6 +31,7 @@ public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IM
     internal const string KindMismatchReason = "claim kind does not match the source run's outcome";
     internal const string SubjectMismatchReason = "claim subject does not match the source run's goal";
     internal const string ContentMismatchReason = "claim content does not match the source run's outcome";
+    internal const string OutcomeUnverifiedReason = "source run's outcome.json is unsigned or its signature does not verify";
 
     private readonly IRunOutcomeProbe _outcomeProbe = outcomeProbe ?? throw new ArgumentNullException(nameof(outcomeProbe));
 
@@ -54,9 +59,14 @@ public sealed class MemoryProvenanceResolver(IRunOutcomeProbe outcomeProbe) : IM
                 return Result(claim, ProvenanceStatus.SourceMissing, NoCompletedRunReason);
             }
 
-            var outcome = await _outcomeProbe.ReadOutcomeAsync(claim.SourceRunId, ct).ConfigureAwait(false);
+            var recorded = await _outcomeProbe.ReadOutcomeAsync(claim.SourceRunId, ct).ConfigureAwait(false);
             var contract = await _outcomeProbe.ReadContractAsync(claim.SourceRunId, ct).ConfigureAwait(false);
-            var (status, reason) = Reconcile(claim, outcome, contract);
+            var (status, reason) = Reconcile(claim, recorded.Outcome, contract);
+            if (status == ProvenanceStatus.Resolved && !recorded.Verified)
+            {
+                // AB#832: an outcome.json that does not verify under the ledger key grants nothing.
+                return Result(claim, ProvenanceStatus.ContentMismatch, OutcomeUnverifiedReason);
+            }
             return Result(claim, status, reason);
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)

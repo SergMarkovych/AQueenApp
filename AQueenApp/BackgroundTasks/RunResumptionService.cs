@@ -25,7 +25,8 @@ namespace AQueen.App.BackgroundTasks
     // cross-restart duplicate enqueue, and each candidate is enqueued exactly once.
     //
     // AB#828: the same pass then closes every Running row it did NOT re-enqueue —
-    // completed from its outcome.json when the run had recorded one its ledger backs,
+    // completed from its outcome.json when the run had recorded one its ledger backs
+    // and whose signature verifies (AB#832),
     // else Failed / "Interrupted (not resumable)" (or "Ledger failed verification" when
     // the ledger is why): nothing will ever drive it again, so it must not read as
     // Running. Resume is decided first, so the two never disagree.
@@ -527,18 +528,19 @@ namespace AQueen.App.BackgroundTasks
             var hasId = Ulid.TryParse(runId, out var runUlid);
             if (hasId && reason == RunInterruption.NotResumableReason && runStore.HasOutcome(runUlid))
             {
-                var outcome = runStore.TryReadOutcome(runUlid);
-                if (outcome is null)
+                var read = await runStore.TryReadOutcomeAsync(runUlid, ct).ConfigureAwait(false);
+                if (read is null)
                 {
                     logger.LogWarning(
                         "Run {RunId} has an outcome.json that is unreadable, oversized or not its own; not trusted.", runId);
                 }
-                else if (await OutcomeDistrustReasonAsync(record, runUlid, outcome, ct).ConfigureAwait(false) is { } distrust)
+                else if (await OutcomeDistrustReasonAsync(record, runUlid, read, ct).ConfigureAwait(false) is { } distrust)
                 {
                     reason = distrust;
                 }
                 else
                 {
+                    var outcome = read.Outcome;
                     if (runIndex.Complete(runId, outcome))
                     {
                         phaseRecorder.AppendIfRunStarted(runUlid, RunPhase.Finished);
@@ -565,17 +567,19 @@ namespace AQueen.App.BackgroundTasks
                 "Run {RunId} was Running with nothing to resume it; marked Failed ({Reason}).", runId, reason);
         }
 
-        // outcome.json is not signed (AB#832), so a governed run's outcome — its steps are
-        // recorded in the HMAC-chained ledger — is trusted only when that ledger verifies
-        // end to end: with a signer configured every entry must be signed (the resume
-        // path's tolerance of unsigned legacy entries does not apply here). An empty ledger
-        // can back a run that ended without a step, but never a Success. A-prime keeps no
-        // ledger, so there is nothing to check. Null when the outcome may be trusted.
-        private async Task<string> OutcomeDistrustReasonAsync(RunRecord record, Ulid runUlid, Outcome outcome, CancellationToken ct)
+        // A governed run's outcome — its steps are recorded in the HMAC-chained ledger — is
+        // trusted only when that ledger verifies end to end: with a signer configured every
+        // entry must be signed (the resume path's tolerance of unsigned legacy entries does
+        // not apply here). An empty ledger can back a run that ended without a step, but
+        // never a Success. A-prime keeps no ledger, so there is nothing to check. AB#832:
+        // every run's outcome.json must also carry a signature that verifies; one written
+        // before AB#832 does not. Null when the outcome may be trusted.
+        private async Task<string> OutcomeDistrustReasonAsync(RunRecord record, Ulid runUlid, OutcomeReadResult read, CancellationToken ct)
         {
+            var outcome = read.Outcome;
             if (record.Mode != RunMode.Governed)
             {
-                return null;
+                return OutcomeSignatureDistrustReason(record, read);
             }
 
             IReadOnlyList<ExecutionLedgerEntry> entries;
@@ -608,7 +612,18 @@ namespace AQueen.App.BackgroundTasks
                 return RunInterruption.OutcomeUnbackedReason;
             }
 
-            return null;
+            return OutcomeSignatureDistrustReason(record, read);
+        }
+
+        private string OutcomeSignatureDistrustReason(RunRecord record, OutcomeReadResult read)
+        {
+            if (read.Verified)
+            {
+                return null;
+            }
+
+            logger.LogError("Run {RunId} has an outcome.json whose signature is missing or does not verify; the outcome is not trusted.", record.RunId);
+            return RunInterruption.OutcomeUnbackedReason;
         }
 
         // AB#729: re-bind a resumed run to its project channel by reverse-mapping its

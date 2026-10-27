@@ -1,4 +1,3 @@
-using AQueen.Types;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
 
@@ -11,11 +10,12 @@ namespace AQueen.App.Engine.Persistence;
 // RunStoreOutcomeProbe is the production delegate.
 // AB#770: the same seam reads the recorded outcome and contract the claim's content is
 // reconciled against. The read methods throw on a missing or unreadable document.
+// AB#832: the outcome read also says whether outcome.json's signature verifies.
 public interface IRunOutcomeProbe
 {
     bool HasOutcome(Ulid runId);
 
-    Task<Outcome> ReadOutcomeAsync(Ulid runId, CancellationToken ct);
+    Task<OutcomeReadResult> ReadOutcomeAsync(Ulid runId, CancellationToken ct);
 
     Task<ExecutionContract> ReadContractAsync(Ulid runId, CancellationToken ct);
 }
