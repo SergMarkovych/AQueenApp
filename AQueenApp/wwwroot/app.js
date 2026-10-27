@@ -16,6 +16,8 @@ const ALL_PAGE = 100;
 const DAY_MS = 86400000;
 const OFFLINE_AFTER_FAILS = 2;
 const BACK_ONLINE_MS = 4000;
+const RESTART_NOTE_MS = 10000;
+const FETCH_TIMEOUT_MS = 15000;
 const SEARCH_DEBOUNCE_MS = 250;
 const SEARCH_ANNOUNCE_MS = 500;
 const ANSWER_SENT_MS = 8000;
@@ -445,13 +447,22 @@ function acceptanceFor(run) {
 function verdictKey(run) {
   if (isBaseline(run)) return null;
   const acceptance = acceptanceFor(run);
-  if (!acceptance) return null;
+  if (!acceptance) return storedVerdictKey(run);
   const verdict = String(acceptance.verdict);
   if (verdict === 'accepted') return 'accepted';
   if (verdict === 'review_queue') return 'review';
   const l1 = Boolean(acceptance.gateL1) && String(acceptance.gateL1.status) === 'pass';
   const l2 = !acceptance.gateL2 || ['pass', 'skipped'].includes(String(acceptance.gateL2.status));
   return l1 && l2 && acceptance.evidencePresent === false ? 'nochange' : 'rejected';
+}
+
+// AB#839: the verdict /api/runs carries for a run judged after the server stored it.
+// Older runs have none and are read from /acceptance instead.
+function storedVerdictKey(run) {
+  if (!run.verdict) return null;
+  if (run.verdict === 'accepted') return 'accepted';
+  if (run.verdict === 'review_queue') return 'review';
+  return run.verdictReason === 'no_changes' ? 'nochange' : 'rejected';
 }
 
 
@@ -1007,13 +1018,29 @@ function codeText(text) {
 
 // ---------- API ----------
 
+// A request with no answer in FETCH_TIMEOUT_MS is aborted. Like a network failure it
+// throws an error without a status: callers leave both to the connection banner.
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    cache: 'no-store',
-    ...options,
-  });
-  const body = response.status === 204 ? '' : await response.text();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  let response;
+  let body;
+  try {
+    response = await fetch(path, {
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      cache: 'no-store',
+      ...options,
+      signal: controller.signal,
+    });
+    body = response.status === 204 ? '' : await response.text();
+  } catch (err) {
+    if (!controller.signal.aborted) throw err;
+    const timeout = new Error(`AQueen did not answer within ${FETCH_TIMEOUT_MS / 1000} seconds.`);
+    timeout.timeout = true;
+    throw timeout;
+  } finally {
+    clearTimeout(timer);
+  }
   let data = null;
   if (body) {
     try { data = JSON.parse(body); } catch { data = null; }
@@ -1093,6 +1120,9 @@ const app = {
   offlineSince: null, // set once OFFLINE_AFTER_FAILS polls in a row failed
   lastOkAt: Date.now(), // last successful list poll: live figures freeze here while offline
   backOnlineUntil: 0,
+  reconnected: false, // the banner window follows a lost connection (not only a restart)
+  hostStartedAt: 0, // the server's start time as last read from /api/system/model
+  restartedAt: null, // set while the banner reports a server restart
   driveStartById: new Map(), // first progress.history mark per task = start of its current drive
   finalProgressFetched: new Set(), // finished tasks whose progress was read once for "took"
   waitingIds: null, // tasks parked on a question at the last list poll (null before the first)
@@ -1311,22 +1341,45 @@ async function refreshRuns() {
     pruneSession();
     announceNewQuestions();
   } catch (err) {
-    connectionFailed();
-    // A network failure is the connection banner's job; only a server answer is shown here.
-    showError($('list-error'), err.status && !app.offlineSince ? `Couldn't load tasks: ${err.message}` : '');
+    // A network failure or a timeout is the connection banner's job. An HTTP error is an
+    // answer: the server is up, so it is shown here and the banner stays down.
+    if (err.status) connectionOk(false);
+    else connectionFailed();
+    let text = '';
+    if (err.status >= 500) text = `Server error (${err.status}): couldn't load tasks. Retrying every ${LIST_POLL_MS / 1000} seconds…`;
+    else if (err.status) text = `Couldn't load tasks: ${err.message}`;
+    showError($('list-error'), text);
   }
 }
 
 // ---------- connection ----------
 
-function connectionOk() {
+// fresh: the list was read. An HTTP error answers too, but leaves the list as it was.
+function connectionOk(fresh = true) {
   app.failedPolls = 0;
-  app.lastOkAt = Date.now();
+  if (fresh) app.lastOkAt = Date.now();
   if (!app.offlineSince) return;
   app.offlineSince = null;
+  app.reconnected = true;
+  app.restartedAt = null;
   app.backOnlineUntil = Date.now() + BACK_ONLINE_MS;
   announce('Back online');
   setTimeout(renderConnection, BACK_ONLINE_MS + 50);
+  // The host start time tells a server restart from a dropped connection.
+  refreshSystemModel().then(renderConnection);
+}
+
+// AB#839: a host start other than the one seen before means the server restarted.
+function noteHostStart(value) {
+  const started = toMs(value);
+  if (Number.isNaN(started)) return;
+  if (app.hostStartedAt && started !== app.hostStartedAt) {
+    app.restartedAt = started;
+    app.backOnlineUntil = Math.max(app.backOnlineUntil, Date.now() + RESTART_NOTE_MS);
+    announce(`Server restarted at ${clock(started)}`);
+    setTimeout(renderConnection, RESTART_NOTE_MS + 50);
+  }
+  app.hostStartedAt = started;
 }
 
 function connectionFailed() {
@@ -1349,7 +1402,12 @@ function renderConnection() {
       h('span', { class: 'spacer' }),
       h('button', { class: 'btn btn-secondary btn-sm', type: 'button', onclick: () => refreshList() }, icon('retry'), 'Retry now')));
   } else if (backOnline) {
-    renderInto(node, 'ok', () => h('div', { class: 'conn ok' }, icon('check'), h('span', {}, h('b', {}, 'Back online.'))));
+    const restart = app.restartedAt ? sentence(`Server restarted at ${clock(app.restartedAt)}`) : '';
+    renderInto(node, `ok:${app.reconnected}:${restart}`, () => h('div', { class: 'conn ok' }, icon(restart ? 'restart' : 'check'),
+      h('span', {}, app.reconnected ? [h('b', {}, 'Back online.'), restart ? ` ${restart}` : ''] : h('b', {}, restart))));
+  } else {
+    app.reconnected = false;
+    app.restartedAt = null;
   }
 }
 
@@ -1390,6 +1448,7 @@ async function refreshSystemModel() {
   try {
     const { data } = await getOnce('/api/system/model');
     app.systemModel = data && data.modelId ? data : null;
+    if (data) noteHostStart(data.hostStartedAt);
   } catch (err) {
     if (err.status === 404) app.systemModel = null;
   }
@@ -1479,7 +1538,7 @@ async function refreshSideData() {
   if (!app.taskId && app.view !== 'all') sortRecent(scopedRuns().filter((r) => !isActive(r))).slice(0, NOW_FINISHED_MAX).forEach((r) => listed.set(r.runId, r));
   if (!app.taskId && app.view === 'all') allVisible().slice(0, app.allLimit).forEach((r) => listed.set(r.runId, r));
   listed.forEach((run) => {
-    if (run.status !== 'succeeded' || isBaseline(run) || app.acceptanceById.has(run.runId)) return;
+    if (run.status !== 'succeeded' || isBaseline(run) || run.verdict || app.acceptanceById.has(run.runId)) return;
     const triedAt = app.acceptanceTriedAt.get(run.runId);
     if (triedAt && Date.now() - triedAt < FINAL_AFTER_MS) return;
     jobs.push(async () => {
@@ -2016,18 +2075,18 @@ function renderAll() {
 
 // ---------- All tasks ----------
 
-const ALL_FILTERS = [
-  ['all', 'All'], ['running', 'Running'], ['queued', 'Queued'], ['succeeded', 'Succeeded'],
-  ['failed', 'Failed'], ['stopped', 'Stopped'],
-];
+// Result filters in the badges' vocabulary (AB#839). The succeeded filter is left for tasks
+// with no verdict (baselines, tasks the judges never decided), so it says so; it is hidden
+// at 0 like every other chip.
+const ALL_FILTERS = [['all', 'All'],
+  ...['running', 'queued', 'accepted', 'nochange', 'review', 'rejected'].map((k) => [k, STATUS[k].label]),
+  ['succeeded', `${STATUS.succeeded.label} · no verdict`],
+  ...['failed', 'stopped'].map((k) => [k, STATUS[k].label])];
 
-// Result filters over the one status vocabulary. Accepted / Not accepted need every
-// task's verdict, which the task list does not carry, so finished tasks filter by status.
 function filterKey(run) {
   const key = statusKey(run);
   if (key === 'waiting') return 'running';
   if (key === 'resuming') return 'queued';
-  if (['accepted', 'nochange', 'review', 'rejected'].includes(key)) return 'succeeded';
   return key === 'interrupted' ? 'failed' : key;
 }
 
@@ -3640,10 +3699,9 @@ function selectedProjectValue() {
 // New task: Project (radio cards) + Goal, with mode / Telegram under "Limits and mode".
 // Falls back to a folder field when the host has no projects API, or when the owner
 // picks "Another folder".
-// New task opens blank every time (only the scope's project preselected); Run again
-// opens prefilled from the task it copies. Escape / Cancel discard either draft.
-// New task opens blank every time (only the scope's project preselected); Run again
-// opens prefilled from the task it copies. Escape / Cancel discard either draft.
+// New task opens blank every time (only the scope's project, or the only project,
+// preselected); Run again opens prefilled from the task it copies. Escape / Cancel
+// discard either draft.
 function openTaskDialog(prefill) {
   const run = prefill && prefill.runId ? prefill : null;
   showError($('start-error'), '');
@@ -3668,7 +3726,9 @@ function openTaskDialog(prefill) {
   if (supported) {
     let preferred;
     if (run) preferred = runProject || (projectGone ? '' : OTHER_FOLDER);
-    else preferred = app.scope && projects.some((p) => p.projectId === app.scope) ? app.scope : projects.length ? '' : OTHER_FOLDER;
+    else if (app.scope && projects.some((p) => p.projectId === app.scope)) preferred = app.scope;
+    else if (projects.length === 1) preferred = projects[0].projectId;
+    else preferred = projects.length ? '' : OTHER_FOLDER;
     const option = (value, name, folderText, folderTitle, activity) => h('label', { class: 'pick-opt' },
       h('input', { type: 'radio', name: 'project', value, checked: value === preferred }),
       h('span', { class: 'n' }, name),
@@ -3712,7 +3772,7 @@ function syncTaskDialog() {
   if (project) { showError($('working-dir-error'), ''); setAttr($('working-dir'), 'aria-invalid', null); }
   setText($('run-mode-default'), project
     ? `Project default (${modeLabel(project.defaultRunMode)})`
-    : 'Governed (default)');
+    : `Default (${modeLabel('governed')})`);
   const mode = $('run-mode').value || (project ? project.defaultRunMode : 'governed');
   setText($('run-mode-hint'), own(MODE_HINTS, mode) || MODE_HINTS.governed);
   $('channel-id').placeholder = project && project.channelId ? project.channelId : '';

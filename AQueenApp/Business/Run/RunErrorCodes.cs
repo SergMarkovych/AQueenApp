@@ -24,6 +24,9 @@ namespace AQueen.App.Business.Run
         // duplicate delivery); no second run was created.
         public const string DuplicateInboundMessage = "ERRRUN007";
 
+        // AB#839: GET /api/runs?verdict= names no acceptance verdict.
+        public const string UnknownVerdictFilter = "ERRRUN008";
+
         // AB#813: the run exists but the requested artifact is not written yet
         // (or never is for its mode) — surfaces as 204 No Content.
         public const string NotAvailable = "ERRRUN204";

@@ -1,3 +1,4 @@
+using AQueen.App.Business.SystemModel;
 using AQueen.App.DependencyInjection;
 using AQueen.App.Middleware;
 using System.Text.Json.Serialization;
@@ -69,6 +70,9 @@ namespace AQueenApp
 
         public void Configure(IApplicationBuilder app, IWebHostEnvironment env)
         {
+            // AB#839: built here, so the singleton reads the clock at startup, not at first use.
+            app.ApplicationServices.GetRequiredService<IHostStartTime>();
+
             // AB#805: the web UI (wwwroot/index.html + app.js) is served same-origin
             // ahead of routing, so "/" resolves to index.html and the static files
             // short-circuit before MVC. No CORS: the UI only calls its own origin.

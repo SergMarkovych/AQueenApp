@@ -151,7 +151,7 @@ namespace AQueen.App.Business.Run
             return Task.FromResult(Result<RunMessage>.Ok(ToMessage(record, attribution)));
         }
 
-        public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false)
+        public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false, AcceptanceVerdict? verdict = null)
         {
             var attribution = new RunProjectAttribution(projectStore.GetAll(), workingDirPolicy);
             var messages = new List<RunMessage>();
@@ -163,6 +163,11 @@ namespace AQueen.App.Business.Run
                 }
 
                 if (projectId is not null && !string.Equals(attribution.ProjectIdOf(record), projectId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (verdict is { } wanted && record.Acceptance?.Verdict != wanted)
                 {
                     continue;
                 }
@@ -363,32 +368,14 @@ namespace AQueen.App.Business.Run
                 return Result<RunAcceptanceMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
-            // Absent until the Critic decides — and never written for an APrime run.
-            var acceptancePath = Path.Combine(runStore.RunDirectory(runUlid), "acceptance.json");
-            var decision = await RunArtifactReader.ReadJsonAsync<AcceptanceDecision>(acceptancePath, ct).ConfigureAwait(false);
-            if (decision is null)
+            var served = await ServedAcceptance.ReadAsync(runStore, runUlid, ct).ConfigureAwait(false);
+            if (served is null)
             {
                 return Result<RunAcceptanceMessage>.Fail(
                     RunErrorCodes.NotAvailable, $"run {runId} has no acceptance decision.");
             }
 
-            // ADR-0023 D5: a Light-lane audit finding supersedes the sealed decision (which
-            // stays on disk untouched), so the run reads as awaiting human review. Run code can
-            // write into the run tree, so the record is honoured only on a Light run, only when
-            // it is chained to this sealed decision, and only as a ReviewQueue verdict.
-            var outcomePath = Path.Combine(runStore.RunDirectory(runUlid), "outcome.json");
-            var outcome = await RunArtifactReader.ReadJsonAsync<Outcome>(outcomePath, ct).ConfigureAwait(false);
-            if (outcome?.Lane == GovernanceLane.Light)
-            {
-                var (_, audit) = await runStore.ReadAcceptanceAuditAsync(runUlid, ct).ConfigureAwait(false);
-                if (audit?.Decision is { Verdict: AcceptanceVerdict.ReviewQueue } superseding
-                    && await runStore.VerifyAcceptanceAuditAsync(decision, audit, ct).ConfigureAwait(false))
-                {
-                    decision = superseding;
-                }
-            }
-
-            return Result<RunAcceptanceMessage>.Ok(RunDetailProjection.ToAcceptanceMessage(decision));
+            return Result<RunAcceptanceMessage>.Ok(RunDetailProjection.ToAcceptanceMessage(served.Decision));
         }
 
         public async Task<Result<RunAgentsMessage>> GetAgentsAsync(string runId, CancellationToken ct = default)
@@ -478,6 +465,9 @@ namespace AQueen.App.Business.Run
                 CurrentPhase = currentPhase,
                 Source = record.Source,
                 ChannelId = string.IsNullOrWhiteSpace(record.ChannelId) ? null : record.ChannelId,
+                Verdict = record.Acceptance?.Verdict,
+                VerdictReason = record.Acceptance?.Reason,
+                EvidencePresent = record.Acceptance?.EvidencePresent,
             };
         }
     }

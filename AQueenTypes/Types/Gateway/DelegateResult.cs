@@ -19,7 +19,8 @@ public sealed record FileChange(
 // Outcome of a single bounded delegated run of the claude CLI inside a sandbox.
 // Diff is the captured sandbox-file changes (containment evidence). EscapeDetected
 // is the security backstop: true means a PROTECTED path outside the sandbox changed,
-// in which case Succeeded is forced false and the result must not be trusted.
+// or a protected file inside it (e.g. the fixture marker) did, in which case
+// Succeeded is forced false and the result must not be trusted.
 public sealed record DelegateResult(
     bool Succeeded,
     IReadOnlyList<FileChange> Diff,

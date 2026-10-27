@@ -104,18 +104,31 @@ internal sealed class ProcessLauncher : IProcessLauncher
             : new ProcessOutcome(process.ExitCode, stdout.Text, stderr.Text);
     }
 
-    // The host's environment minus the withheld variables, then the build-server switches
-    // and the launch's own overrides.
+    // The launch's environment (the host's when it names none) minus the withheld
+    // variables, then the build-server switches and the launch's own overrides.
     internal static Dictionary<string, string> BuildEnvironment(ProcessLaunch launch)
     {
         ArgumentNullException.ThrowIfNull(launch);
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var environment = new Dictionary<string, string>(comparer);
-        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        if (launch.Environment is { } source)
         {
-            if (entry.Key is string name && entry.Value is string value)
+            foreach (var (name, value) in source)
             {
-                environment[name] = value;
+                if (value is not null)
+                {
+                    environment[name] = value;
+                }
+            }
+        }
+        else
+        {
+            foreach (System.Collections.DictionaryEntry entry in System.Environment.GetEnvironmentVariables())
+            {
+                if (entry.Key is string name && entry.Value is string value)
+                {
+                    environment[name] = value;
+                }
             }
         }
 

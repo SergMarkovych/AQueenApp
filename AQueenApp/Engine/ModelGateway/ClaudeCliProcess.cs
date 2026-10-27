@@ -29,6 +29,7 @@ public sealed class ClaudeCliProcess(IProcessLauncher launcher = null) : IClaude
             WorkingDirectory = request.WorkingDirectory,
             StandardInput = request.StdinPrompt,
             Timeout = TimeSpan.FromSeconds(request.TimeoutSeconds),
+            Environment = request.Environment,
             WithholdVariable = IsSensitive,
         };
 

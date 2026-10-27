@@ -4,6 +4,7 @@ using AQueen.App.Data.Runs;
 using AQueen.Messages;
 using AQueen.Tests.TestBase;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
@@ -70,8 +71,13 @@ namespace AQueen.Tests.Data.Runs
             Assert.IsNull(resumedRecord.Pause);
             index.MarkRunning(running.RunId);
 
+            // AB#839: the acceptance summary is written before the run completes and survives it.
+            var accepted = new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.Passed, true);
+            Assert.IsTrue(index.RecordAcceptance(completed.RunId, accepted));
+
             index.Complete(completed.RunId, MinimalOutcome(OutcomeResult.Success));
             Assert.AreEqual(RunStatus.Succeeded, index.Get(completed.RunId).Status);
+            Assert.AreEqual(accepted, index.Get(completed.RunId).Acceptance);
 
             index.Fail(failed.RunId, "boom");
             var failedRecord = index.Get(failed.RunId);

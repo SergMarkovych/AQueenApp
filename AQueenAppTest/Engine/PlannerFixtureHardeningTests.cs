@@ -180,6 +180,7 @@ namespace AQueen.Tests.Engine
                 Options.Create(new ContractCompilerOptions()),
                 NoCompilerShadow.Instance,
                 NoLiveCompiler.Instance,
+                new RecordingAcceptanceRecorder(),
                 NullLogger<Queen>.Instance);
             var runId = Ulid.New();
 

@@ -38,7 +38,10 @@ public sealed record ProcessLaunch
     // Null: the console's output code page, as Process uses by default.
     public Encoding OutputEncoding { get; init; }
 
-    // Variables of the host's environment to withhold from the child. Default: the AB#818
+    // The variables the child starts from. Null: the host's environment.
+    public IReadOnlyDictionary<string, string> Environment { get; init; }
+
+    // Variables of that environment to withhold from the child. Default: the AB#818
     // repo-code scrub.
     public Func<string, bool> WithholdVariable { get; init; } = ChildEnvironment.IsSecret;
 

@@ -1,3 +1,4 @@
+using System.Collections;
 using System.ComponentModel;
 using System.IO;
 using System.Text;
@@ -25,13 +26,22 @@ namespace AQueen.App.Engine.ModelGateway;
 // running multi-turn tool use. (--allowedTools is the auto-APPROVE list, NOT a
 // restriction.) Stdout carries the result envelope; stderr is folded into the
 // failure message so a non-zero exit is diagnosable.
+// ISOLATION (AB#833, ClaudeCliIsolation, shared with ClaudeCliDelegate): the prompt
+// carries repo content, so the owner's user-level Claude configuration must not reach
+// the child. --strict-mcp-config with an empty --mcp-config loads no MCP server
+// (~/.claude.json, plugins, project); --setting-sources "" skips user / project / local
+// settings (hooks, permissions, plugins); --no-session-persistence writes no transcript.
+// Auth lives in the CLI's credentials store, so it is unaffected. The child runs in one
+// stable, empty, AQueen-owned temp WorkingDirectory (never the host cwd; stable so the
+// CLI does not record a new project per call) with an environment without host secrets;
+// ANTHROPIC_* / CLAUDE_* stay.
 // The CLI runs through the process launcher (AB#845): its tree is in a kill-on-close job.
-// It inherits the host's environment unscrubbed, as before: with no tools it runs no
-// agent code, and its own auth may live in the environment.
 public sealed class ClaudeCliRunner : IClaudeCliRunner
 {
     private readonly ClaudeCliSettings _settings;
     private readonly IProcessLauncher _launcher;
+
+    internal static string WorkingDirectory { get; } = Path.Combine(Path.GetTempPath(), "aqueen-claudecli-cwd");
 
     public ClaudeCliRunner(IOptions<ClaudeCliSettings> settings, IProcessLauncher launcher = null)
     {
@@ -47,8 +57,6 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         ct.ThrowIfCancellationRequested();
 
         string? sysFile = null;
-
-        List<string> arguments = ["-p", "--output-format", "json", "--tools", string.Empty, "--max-turns", "1"];
         ProcessOutcome outcome;
         try
         {
@@ -58,14 +66,9 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
                 // doesn't re-hit the argv length cap. UTF-8 no BOM (File default).
                 sysFile = Path.Combine(Path.GetTempPath(), $"aqueen-claudecli-sys-{Guid.NewGuid():N}.txt");
                 await File.WriteAllTextAsync(sysFile, systemPrompt, ct).ConfigureAwait(false);
-                arguments.Add("--system-prompt-file");
-                arguments.Add(sysFile);
             }
-            if (!string.IsNullOrWhiteSpace(_settings.Model))
-            {
-                arguments.Add("--model");
-                arguments.Add(_settings.Model);
-            }
+
+            Directory.CreateDirectory(WorkingDirectory);
 
             // The prompt goes on STDIN, not as a CLI argument. A real gateway prompt is
             // ~39k chars; passing it as an argv entry fails with "Argument list too long"
@@ -74,16 +77,8 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
             // it reads the output (no full-pipe deadlock), then closes stdin. A broken-pipe
             // write (CLI errored before reading) is swallowed — the exit code + stderr
             // below are the real diagnosis.
-            outcome = await _launcher.RunAsync(
-                new ProcessLaunch
-                {
-                    FileName = _settings.ExePath,
-                    ArgumentList = arguments,
-                    StandardInput = userPrompt,
-                    Timeout = TimeSpan.FromSeconds(_settings.TimeoutSeconds),
-                    WithholdVariable = static _ => false,
-                },
-                ct).ConfigureAwait(false);
+            var launch = BuildLaunch(sysFile, WorkingDirectory, Environment.GetEnvironmentVariables()) with { StandardInput = userPrompt };
+            outcome = await _launcher.RunAsync(launch, ct).ConfigureAwait(false);
         }
         catch (Win32Exception ex)
         {
@@ -154,6 +149,32 @@ public sealed class ClaudeCliRunner : IClaudeCliRunner
         }
 
         return stdout;
+    }
+
+    // The environment is the scrubbed source only (ClaudeCliIsolation), never the host's.
+    internal ProcessLaunch BuildLaunch(string? systemPromptFile, string workingDirectory, IDictionary sourceEnvironment)
+    {
+        List<string> arguments = ["-p", "--output-format", "json", "--tools", string.Empty, "--max-turns", "1", .. ClaudeCliIsolation.Arguments];
+        if (systemPromptFile is not null)
+        {
+            arguments.Add("--system-prompt-file");
+            arguments.Add(systemPromptFile);
+        }
+        if (!string.IsNullOrWhiteSpace(_settings.Model))
+        {
+            arguments.Add("--model");
+            arguments.Add(_settings.Model);
+        }
+
+        return new ProcessLaunch
+        {
+            FileName = _settings.ExePath,
+            ArgumentList = arguments,
+            WorkingDirectory = workingDirectory,
+            Timeout = TimeSpan.FromSeconds(_settings.TimeoutSeconds),
+            Environment = ClaudeCliIsolation.BuildEnvironment(sourceEnvironment),
+            WithholdVariable = ChildEnvironment.IsSecretForClaudeCli,
+        };
     }
 
     // Heuristic over the CLI's stderr for the two hard-cap classes that a retry

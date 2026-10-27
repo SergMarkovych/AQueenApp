@@ -225,25 +225,60 @@ namespace AQueen.Tests.Engine
             }
         }
 
-        // ADR-0024 D1: the launcher is the only place a process is created. A new spawn site
-        // anywhere else in the app fails this test.
+        // ADR-0024 D1: the launcher is the only place a process is created. A new spawn site in
+        // any shipped project fails this test: Process / ProcessStartInfo / CreateProcess /
+        // ShellExecute, WMI (System.Management, Win32_Process), Process reached by reflection,
+        // and Microsoft.VisualBasic's Interaction.Shell.
         [TestMethod]
         public void NoProcessIsStarted_OutsideTheLauncher()
         {
-            var appDir = Path.Combine(RepoRoot(), "AQueenApp");
+            var root = RepoRoot();
+            string[] sourceProjects = ["AQueenApp", "AQueenHelper", "AQueenTypes", "AQueenTester", "AQueenNuGet"];
             string[] launcherFiles = ["ProcessLauncher.cs", "WindowsProcessSpawn.cs", "PortableProcessSpawn.cs", "NativeMethods.cs"];
-            var spawn = new Regex(@"\bProcess\.Start\b|\bnew\s+Process\b|\bProcessStartInfo\b|\bCreateProcess\w*\b|\bShellExecute\w*\b", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(5));
+            var spawn = SpawnPattern();
 
-            var offenders = Directory.EnumerateFiles(appDir, "*.cs", SearchOption.AllDirectories)
+            var sources = sourceProjects
+                .Select(project => Path.Combine(root, project))
+                .Where(Directory.Exists)
+                .SelectMany(dir => Directory.EnumerateFiles(dir, "*.*", SearchOption.AllDirectories))
+                .Where(path => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
                 .Where(path => !IsBuildOutput(path) && !launcherFiles.Contains(Path.GetFileName(path), StringComparer.OrdinalIgnoreCase))
+                .ToList();
+            Assert.IsTrue(sources.Count > 100, $"the scan must cover the source tree; found {sources.Count} files");
+
+            var offenders = sources
                 .SelectMany(path => File.ReadLines(path)
                     .Select((line, index) => (path, line, index))
                     .Where(entry => !entry.line.TrimStart().StartsWith("//", StringComparison.Ordinal) && spawn.IsMatch(entry.line)))
-                .Select(entry => $"{Path.GetRelativePath(appDir, entry.path)}:{entry.index + 1}: {entry.line.Trim()}")
+                .Select(entry => $"{Path.GetRelativePath(root, entry.path)}:{entry.index + 1}: {entry.line.Trim()}")
                 .ToList();
 
             Assert.AreEqual(0, offenders.Count, "spawn outside the launcher:\n" + string.Join('\n', offenders));
         }
+
+        // The guard's patterns catch each spawn route it names (a pattern that matched nothing
+        // would pass the scan above vacuously).
+        [TestMethod]
+        [DataRow("Process.Start(\"git\");")]
+        [DataRow("using var p = new Process();")]
+        [DataRow("var psi = new ProcessStartInfo(\"cmd\");")]
+        [DataRow("using System.Management;")]
+        [DataRow("new ManagementClass(\"Win32_Process\").InvokeMethod(\"Create\", args);")]
+        [DataRow("var t = Type.GetType(\"System.Diagnostics.Process, System.Diagnostics.Process\");")]
+        [DataRow("Microsoft.VisualBasic.Interaction.Shell(\"calc\");")]
+        [DataRow("<PackageReference Include=\"System.Management\" />")]
+        public void SpawnGuard_Patterns_MatchEachRoute(string line)
+        {
+            Assert.IsTrue(SpawnPattern().IsMatch(line), line);
+        }
+
+        private static Regex SpawnPattern() => new(
+                @"\bProcess\.Start\b|\bnew\s+Process\b|\bProcessStartInfo\b|\bCreateProcess\w*\b|\bShellExecute\w*\b"
+                + @"|\bSystem\.Management\b|\bWin32_Process\b|\bManagementClass\b"
+                + @"|GetType\s*\(\s*""System\.Diagnostics\.Process|typeof\s*\(\s*(System\.Diagnostics\.)?Process\s*\)"
+                + @"|\bMicrosoft\.VisualBasic\b|\bInteraction\.Shell\b",
+                RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture,
+                TimeSpan.FromSeconds(5));
 
         private ProcessLaunch Detaching(bool stayAlive, TimeSpan timeout)
         {

@@ -1,5 +1,6 @@
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Enums;
 using AQueen.Types.Ledger;
 
@@ -20,8 +21,9 @@ namespace AQueen.App.Business.Run
 
         // Registered runs, most-recent-first. AB#821: projectId keeps only the runs
         // attributed to that project (none for an unknown id); activeOnly keeps only
-        // Pending / Running runs.
-        Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false);
+        // Pending / Running runs. AB#839: verdict keeps only the runs whose stored acceptance
+        // verdict is that one (a run with no stored verdict never matches).
+        Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false, AcceptanceVerdict? verdict = null);
 
         // AB#821: the Comms channel the run was registered with — the request's, or its
         // project's default. Null when it has none or the run is unknown.

@@ -254,6 +254,120 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(record.Decision);
         }
 
+        // AB#839: the run list reads the verdict from the run row. The Queen records it right
+        // after sealing the decision.
+        [TestMethod]
+        public async Task Queen_LightRun_Accepted_RecordsTheAcceptanceSummary()
+        {
+            // Arrange
+            var acceptance = new RecordingAcceptanceRecorder();
+
+            // Act
+            var (_, runId, _) = await RunSampledLightRunAsync(acceptance).ConfigureAwait(false);
+
+            // Assert
+            var call = acceptance.Calls.Single();
+            Assert.AreEqual(RecordingAcceptanceRecorder.Record, call.Op);
+            Assert.AreEqual(runId, call.RunId);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.Passed, true), call.Summary);
+        }
+
+        // AB#839: a finding supersedes the verdict the run API serves, so the row follows it.
+        // It is cleared before the record is written: a crash between the two leaves no
+        // summary (the list then reads the decision itself), never a stale "accepted".
+        [TestMethod]
+        public async Task LightLaneAudit_Finding_ClearsThenRecordsTheReviewQueueSummary()
+        {
+            // Arrange
+            var (runStore, runId, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            var acceptance = new RecordingAcceptanceRecorder();
+
+            // Act
+            await Auditor(runStore, score: 0.1, [], acceptance).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(
+                new[] { RecordingAcceptanceRecorder.Clear, RecordingAcceptanceRecorder.Record },
+                acceptance.Calls.Select(c => c.Op).ToList());
+            Assert.IsTrue(acceptance.Calls.All(c => c.RunId == runId));
+            Assert.AreEqual(
+                new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true),
+                acceptance.Calls[1].Summary);
+        }
+
+        [TestMethod]
+        public async Task LightLaneAudit_Agreement_LeavesTheSummaryAlone()
+        {
+            // Arrange
+            var (runStore, _, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            var acceptance = new RecordingAcceptanceRecorder();
+
+            // Act
+            await Auditor(runStore, score: 0.95, [], acceptance).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, acceptance.Calls.Count);
+        }
+
+        // AB#839: an audit that already ran (a restart after its write, before the row was set)
+        // records the verdict the run API serves instead of leaving the row cleared.
+        [TestMethod]
+        public async Task LightLaneAudit_AlreadyAudited_RecordsTheServedSummary()
+        {
+            // Arrange
+            var (runStore, runId, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            await Auditor(runStore, score: 0.1, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+            var acceptance = new RecordingAcceptanceRecorder();
+
+            // Act
+            await Auditor(runStore, score: 0.1, [], acceptance).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var call = acceptance.Calls.Single();
+            Assert.AreEqual(RecordingAcceptanceRecorder.Record, call.Op);
+            Assert.AreEqual(runId, call.RunId);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true), call.Summary);
+        }
+
+        [TestMethod]
+        public async Task LightLaneAuditQueue_Rederive_VerifiedAudit_RecordsTheServedSummary()
+        {
+            // Arrange
+            var (runStore, runId, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            await Auditor(runStore, score: 0.1, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+            var acceptance = new RecordingAcceptanceRecorder();
+            var restarted = LightLanes.Queue(runStore, sampleRate: 1.0, acceptance);
+
+            // Act
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived, "a verified audit is not run again");
+            var call = acceptance.Calls.Single(c => c.RunId == runId);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true), call.Summary);
+        }
+
+        // AB#839: the run API honours a finding only when it verifies against the sealed
+        // decision. One that does not (no chain signer here) leaves the sealed verdict, so
+        // the row goes back to it.
+        [TestMethod]
+        public async Task LightLaneAudit_FindingThatDoesNotVerify_RestoresTheSealedSummary()
+        {
+            // Arrange
+            var (_, _, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
+            var unsigned = new RunStore(_runsRoot);
+            var acceptance = new RecordingAcceptanceRecorder();
+
+            // Act
+            await Auditor(unsigned, score: 0.1, [], acceptance).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.AreEqual(
+                new[] { RecordingAcceptanceRecorder.Clear, RecordingAcceptanceRecorder.Record },
+                acceptance.Calls.Select(c => c.Op).ToList());
+            Assert.AreEqual(RunAcceptanceSummary.From(request.Decision), acceptance.Calls[1].Summary);
+        }
+
         // Should-fix 3: the sample is keyed by the server secret (an HMAC derived from the
         // ledger key), so run code cannot compute whether its run will be audited.
         [TestMethod]
@@ -438,13 +552,13 @@ namespace AQueen.Tests.Engine
 
         private static ILedgerChainSigner ChainSigner() => LightLanes.Signer();
 
-        private async Task<(RunStore Store, Ulid RunId, LightLaneAuditRequest Request)> RunSampledLightRunAsync()
+        private async Task<(RunStore Store, Ulid RunId, LightLaneAuditRequest Request)> RunSampledLightRunAsync(IRunAcceptanceRecorder acceptance = null)
         {
             var runStore = new RunStore(_runsRoot, ChainSigner());
             var audits = LightLanes.Queue(runStore, sampleRate: 1.0);
             var queen = BuildQueen(
                 new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),
-                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: audits);
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: audits, acceptance: acceptance);
             var runId = Ulid.New();
             var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
             Assert.AreEqual(OutcomeResult.Success, outcome.Result, "precondition: " + outcome.CriticNotes);
@@ -452,7 +566,7 @@ namespace AQueen.Tests.Engine
             return (runStore, runId, request);
         }
 
-        private static LightLaneAuditor Auditor(RunStore runStore, double score, List<string> calls)
+        private static LightLaneAuditor Auditor(RunStore runStore, double score, List<string> calls, IRunAcceptanceRecorder acceptance = null)
         {
             var gateway = new FakeModelGateway(req =>
             {
@@ -462,7 +576,7 @@ namespace AQueen.Tests.Engine
                     new JsonObject { ["score"] = score, ["rationale"] = "audit judge" }, "audit");
             });
             return new LightLaneAuditor(
-                new Critic(gateway), runStore, Options.Create(new AcceptancePolicy()), NullLogger<LightLaneAuditor>.Instance);
+                new Critic(gateway), runStore, acceptance ?? new RecordingAcceptanceRecorder(), Options.Create(new AcceptancePolicy()), NullLogger<LightLaneAuditor>.Instance);
         }
 
         private static async Task<(AcceptanceDecision Decision, JsonObject Json)> ReadAcceptanceAsync(RunStore runStore, Ulid runId)
