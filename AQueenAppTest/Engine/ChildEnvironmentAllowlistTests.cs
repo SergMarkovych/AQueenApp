@@ -28,6 +28,10 @@ namespace AQueen.Tests.Engine
         [DataRow("NUMBER_OF_PROCESSORS")]
         [DataRow("LANG")]
         [DataRow("LC_ALL")]
+        [DataRow("PSModulePath")]
+        [DataRow("ALLUSERSPROFILE")]
+        [DataRow("PUBLIC")]
+        [DataRow("DriverData")]
         [DataRow("DOTNET_HOST_PATH")]
         [DataRow("DOTNET_gcServer")]
         public void Scrub_AllowlistedName_Kept(string name)
@@ -50,7 +54,6 @@ namespace AQueen.Tests.Engine
         [DataRow("MY_PATH")]
         [DataRow("LD_LIBRARY_PATH")]
         [DataRow("MSBuildExtensionsPath")]
-        [DataRow("PSModulePath")]
         [DataRow("AQUEEN_RUNS_ROOT")]
         [DataRow("ConnectionStrings__Default")]
         public void Scrub_UnlistedName_Removed(string name)
