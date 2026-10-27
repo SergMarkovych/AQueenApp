@@ -16,7 +16,7 @@ ask -> the question times out -> the run is `paused` (no outcome, topic open) ->
 
 ## 1. Prerequisites
 
-Everything in `local-hitl-loop.md` section 6 (Comms `appsettings.Development.json`, the `AQUEEN_LEDGER_HMAC_KEY` User env var, a forum supergroup whose bot can manage topics). The run's working dir must be a git repo you do not touch during the smoke: a resume is refused when the working tree changed since the pause.
+Everything in `local-hitl-loop.md` section 6 (Comms `appsettings.Development.json`, the ledger HMAC key in the host-only store (`./scripts/migrate-ledger-key.ps1`), a forum supergroup whose bot can manage topics). The run's working dir must be a git repo you do not touch during the smoke: a resume is refused when the working tree changed since the pause.
 
 ## 2. Procedure
 

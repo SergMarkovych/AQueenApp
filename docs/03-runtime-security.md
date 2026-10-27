@@ -177,14 +177,13 @@ public interface ISecretProvider
 }
 ```
 
-v1 ships exactly one implementation, `EnvVarSecretProvider`. Phase 5+ will add:
+The registered implementation is `HostSecretProvider` (ADR-0024 D3). Host-only secrets (today the ledger HMAC key, `AQUEEN_LEDGER_HMAC_KEY`) resolve from `IHostSecretStore` first: `DpapiHostSecretStore`, one DPAPI CurrentUser blob per secret under `%LOCALAPPDATA%\AQueen\secrets`, with the directory and file ACL'd to the host user only and inheritance cut; the secret name is the DPAPI entropy. The `EnvVarSecretProvider` fallback stays for tests and CI and is refused for host-only secrets when `GovernanceLanes:RunCodeIsolationAttested=true`. `LedgerKeySourceStartupGuard` fails startup in that mode when the key is in the host's environment or missing from the store, and otherwise warns while the key comes from the environment. Every other secret (the model API key) still comes from the environment. The owner moves the key with `scripts/migrate-ledger-key.ps1` (`AQueenApp ledger-key migrate`): store, re-verify the newest chained ledger with the stored key, then delete the HKCU variable. Same-user code can still decrypt the store; ADR-0024 Phase 3 closes that. Still to come:
 
-- `DpapiSecretProvider` (Windows local dev)
 - `KeychainSecretProvider` (macOS)
 - `LibSecretProvider` (Linux)
-- `AzureKeyVaultSecretProvider` (cloud)
+- `AzureKeyVaultSecretProvider` (cloud, ADR-0024 D3: fetched at runtime with the managed identity, deferred until App Service is a target)
 
-No other component takes a dependency on `ISecretProvider`. Only the Gateway resolves it.
+Only the Gateway and the ledger signer (AB#754) resolve `ISecretProvider`.
 
 ### 7.3 Disallowed at any phase
 
