@@ -18,6 +18,8 @@ namespace AQueen.App.Engine.Runtime;
 // else C:\Windows), USERPROFILE and APPDATA or LOCALAPPDATA (NuGet settings),
 // ProgramFiles(x86) or ProgramFiles (NuGet machine-wide config), SystemRoot (Winsock, for
 // vstest's socket). MSBuild* and PSModulePath are not needed and are not inherited.
+// A DOTNET_ / ASPNETCORE_ name with "__" or ":" after the prefix is host configuration
+// (DOTNET_ConnectionStrings__Redis binds ConnectionStrings:Redis) and is not inherited.
 //
 // An allowed name is still removed when IsSecret matches it:
 //   - ANTHROPIC_* and AQUEEN_LEDGER_HMAC_KEY;
@@ -101,11 +103,20 @@ internal static class ChildEnvironment
         return removed;
     }
 
-    // Allowlisted and not secret-shaped.
+    // Allowlisted, not a prefixed configuration section, and not secret-shaped.
     internal static bool IsInherited(string name)
         => !string.IsNullOrEmpty(name)
             && (AllowedNames.Contains(name) || AllowedPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+            && !IsHostConfigurationSection(name)
             && !IsSecret(name);
+
+    // DOTNET_ConnectionStrings__Redis binds ConnectionStrings:Redis in the host; toolchain
+    // knobs (DOTNET_ROOT, DOTNET_gcServer, ASPNETCORE_ENVIRONMENT) have no section separator.
+    private static bool IsHostConfigurationSection(string name)
+        => HostConfigurationPrefixes
+            .Where(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(prefix => name[prefix.Length..])
+            .Any(rest => rest.Contains("__", StringComparison.Ordinal) || rest.Contains(':', StringComparison.Ordinal));
 
     internal static bool IsSecret(string name)
     {

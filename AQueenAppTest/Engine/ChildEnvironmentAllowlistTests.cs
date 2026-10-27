@@ -28,6 +28,8 @@ namespace AQueen.Tests.Engine
         [DataRow("NUMBER_OF_PROCESSORS")]
         [DataRow("LANG")]
         [DataRow("LC_ALL")]
+        [DataRow("DOTNET_HOST_PATH")]
+        [DataRow("DOTNET_gcServer")]
         public void Scrub_AllowlistedName_Kept(string name)
         {
             // Retrieve
@@ -84,6 +86,26 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(environment.ContainsKey("PATH"));
         }
 
+        // The host reads DOTNET_ / ASPNETCORE_ names as configuration, so a prefixed
+        // configuration section (any "__" or ":" after the prefix) is not inherited.
+        [TestMethod]
+        [DataRow("DOTNET_ConnectionStrings__Redis")]
+        [DataRow("ASPNETCORE_ConnectionStrings__Default")]
+        [DataRow("DOTNET_ConnectionStrings:Redis")]
+        [DataRow("ASPNETCORE_ConnectionStrings:Default")]
+        public void Scrub_PrefixedConfigurationSection_Removed(string name)
+        {
+            // Retrieve
+            var environment = Environment(name, "PATH");
+
+            // Capture
+            var removed = ChildEnvironment.Scrub(environment);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { name }, removed.ToArray());
+            Assert.IsTrue(environment.ContainsKey("PATH"));
+        }
+
         // cmd.exe adds PROMPT to its own environment when it is missing.
         [TestMethod]
         public async Task ProcessRunner_RealChild_SeesOnlyAllowlistedNames()
@@ -94,7 +116,8 @@ namespace AQueen.Tests.Engine
             var secret = $"AQT_{id}_ApiKey";
             var dotNet = $"DOTNET_AQT_{id}";
             var nuGet = $"NUGET_AQT_{id}_TOKEN";
-            string[] planted = [unlisted, secret, dotNet, nuGet];
+            var configurationSection = $"DOTNET_ConnectionStrings__AQT{id}";
+            string[] planted = [unlisted, secret, dotNet, nuGet, configurationSection];
             foreach (var name in planted)
             {
                 System.Environment.SetEnvironmentVariable(name, "1");
@@ -125,6 +148,7 @@ namespace AQueen.Tests.Engine
                 CollectionAssert.Contains(seen, nuGet);
                 CollectionAssert.DoesNotContain(seen, unlisted);
                 CollectionAssert.DoesNotContain(seen, secret);
+                CollectionAssert.DoesNotContain(seen, configurationSection);
                 Assert.AreEqual(0, unexpected.Count, "not allowlisted: " + string.Join(", ", unexpected));
             }
             finally
