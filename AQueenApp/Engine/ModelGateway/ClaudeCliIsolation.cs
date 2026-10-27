@@ -25,15 +25,4 @@ internal static class ClaudeCliIsolation
 
         return environment;
     }
-
-    internal static void ApplyEnvironment(IDictionary<string, string?> target, IReadOnlyDictionary<string, string?> environment)
-    {
-        ArgumentNullException.ThrowIfNull(target);
-        ArgumentNullException.ThrowIfNull(environment);
-        target.Clear();
-        foreach (var (name, value) in environment)
-        {
-            target[name] = value;
-        }
-    }
 }

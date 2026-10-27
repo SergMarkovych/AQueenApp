@@ -7,7 +7,7 @@ namespace AQueen.Tests.Engine
 {
     // AB#818: a child that runs repo code (run_tests, criteria verification, reference
     // tests) must not inherit host secrets, while restore / SDK variables survive.
-    // Only ProcessStartInfo objects are built here; no process is started.
+    // Only launch environments are built here; no process is started.
     [TestClass]
     public class ChildEnvironmentTests
     {
@@ -122,7 +122,7 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void ProcessRunner_CreateStartInfo_ScrubsInheritedSecrets()
+        public void ProcessLauncher_BuildEnvironment_ScrubsInheritedSecrets()
         {
             // Retrieve
             var names = InheritedNames();
@@ -130,10 +130,10 @@ namespace AQueen.Tests.Engine
             try
             {
                 // Capture
-                var psi = ProcessRunner.CreateStartInfo("dotnet test", Path.GetTempPath());
+                var environment = ProcessLauncher.BuildEnvironment(ProcessLaunch.ForCommand("dotnet test", Path.GetTempPath(), TimeSpan.FromMinutes(1)));
 
                 // Assert
-                AssertScrubbed(psi.Environment, names);
+                AssertScrubbed(environment, names);
             }
             finally
             {
@@ -142,7 +142,7 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void ReferenceTestsRunner_CreateStartInfo_ScrubsInheritedSecrets()
+        public void ReferenceTestsRunner_CreateLaunch_ScrubsInheritedSecrets()
         {
             // Retrieve
             var names = InheritedNames();
@@ -150,13 +150,14 @@ namespace AQueen.Tests.Engine
             try
             {
                 // Capture
-                var psi = ReferenceTestsRunner.CreateStartInfo(
+                var launch = ReferenceTestsRunner.CreateLaunch(
                     Path.GetTempPath(),
-                    new ReferenceTestsInvocation(Path.GetTempPath(), "dotnet", ["test"]));
+                    new ReferenceTestsInvocation(Path.GetTempPath(), "dotnet", ["test"]),
+                    TimeSpan.FromMinutes(1));
 
                 // Assert
-                AssertScrubbed(psi.Environment, names);
-                CollectionAssert.AreEqual(new[] { "test" }, psi.ArgumentList.ToArray());
+                AssertScrubbed(ProcessLauncher.BuildEnvironment(launch), names);
+                CollectionAssert.AreEqual(new[] { "test" }, launch.ArgumentList.ToArray());
             }
             finally
             {

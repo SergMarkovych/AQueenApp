@@ -75,7 +75,7 @@ internal sealed class CriterionCommands
             contract.Environment.TestCommand,
             testExitCode,
             TriviallyTrueCriteria.RunTestsCommands(contract),
-            run ?? ((command, ct) => RunAsync(command, workingDir, DefaultRunTimeout, ct)));
+            run ?? ((command, ct) => RunAsync(ProcessLauncher.Shared, command, workingDir, DefaultRunTimeout, ct)));
     }
 
     public async Task<bool> PassesAsync(ExitCodeCheck check, CancellationToken ct)
@@ -106,11 +106,12 @@ internal sealed class CriterionCommands
         return run.Failure is null && run.TestsPassed && run.ExitCode == check.Expected;
     }
 
-    // Runs the command (no shell, host secrets scrubbed, process tree killed on timeout or
-    // cancellation: ProcessRunner) with a TRX logger the host appends, writing into a fresh
+    // Runs the command through the launcher (no shell, host secrets scrubbed, the whole process
+    // tree in a kill-on-close job: AB#845) with a TRX logger the host appends, writing into a fresh
     // temp directory outside workingDir that is deleted afterwards.
-    public static async Task<CriterionRun> RunAsync(string command, string workingDir, TimeSpan timeout, CancellationToken ct)
+    public static async Task<CriterionRun> RunAsync(IProcessLauncher launcher, string command, string workingDir, TimeSpan timeout, CancellationToken ct)
     {
+        ArgumentNullException.ThrowIfNull(launcher);
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
         if (TriviallyTrueCriteria.SetsHostOwnedOption(command))
         {
@@ -136,7 +137,7 @@ internal sealed class CriterionCommands
             // (<prefix>_<tfm>_<timestamp>.trx) instead of overwriting one shared file.
             var trxPrefix = Guid.NewGuid().ToString("N");
             var bounded = $"{command.Trim()} --logger \"trx;LogFilePrefix={trxPrefix}\" --results-directory \"{resultsDir}\"";
-            var outcome = await ProcessRunner.RunAsync(bounded, workingDir, timeout, ct).ConfigureAwait(false);
+            var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(bounded, workingDir, timeout), ct).ConfigureAwait(false);
             if (outcome.TimedOut)
             {
                 return new CriterionRun(-1, false, $"timed out after {timeout}");

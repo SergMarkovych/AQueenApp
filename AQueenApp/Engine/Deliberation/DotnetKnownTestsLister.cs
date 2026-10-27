@@ -8,9 +8,10 @@ namespace AQueen.App.Engine.Deliberation;
 
 // ADR-0022 Phase 4: runs "<test command> --list-tests" in the working dir with the criterion-run
 // bound of AB#843 (ContractBudget:CriterionRunTimeoutMinutes, optionally capped lower; no shell,
-// host secrets scrubbed, the process tree killed on timeout: ProcessRunner). A non-zero exit, a
-// timeout or an output with no test names is Unavailable, never an empty "listed" set.
-public sealed class DotnetKnownTestsLister(IOptions<ContractBudgetOptions> budgets, ILogger<DotnetKnownTestsLister> logger) : IKnownTestsLister
+// host secrets scrubbed, the whole process tree in a kill-on-close job: IProcessLauncher, AB#845).
+// A non-zero exit, a timeout or an output with no test names is Unavailable, never an empty
+// "listed" set.
+public sealed class DotnetKnownTestsLister(IOptions<ContractBudgetOptions> budgets, ILogger<DotnetKnownTestsLister> logger, IProcessLauncher launcher = null) : IKnownTestsLister
 {
     private const string ListedHeader = "The following Tests are available:";
 
@@ -31,7 +32,9 @@ public sealed class DotnetKnownTestsLister(IOptions<ContractBudgetOptions> budge
 
         try
         {
-            var outcome = await ProcessRunner.RunAsync($"{testCommand.Trim()} --list-tests", workingDir, timeout, ct).ConfigureAwait(false);
+            var outcome = await (launcher ?? ProcessLauncher.Shared)
+                .RunAsync(ProcessLaunch.ForCommand($"{testCommand.Trim()} --list-tests", workingDir, timeout), ct)
+                .ConfigureAwait(false);
             if (outcome.TimedOut)
             {
                 return Unavailable($"listing timed out after {timeout}");

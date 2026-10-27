@@ -23,9 +23,12 @@ namespace AQueen.App.BackgroundTasks
     // Bounded: the work runs while a resume holds the pause gate and inside the inbox loop,
     // so past MaxFiles paths or MaxBytes of content to hash it gives up and returns null
     // (the tree is too large to verify, which refuses the resume). Cancellation is honoured.
-    // Singleton: stateless.
-    public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger) : IWorkingTreeFingerprint
+    // Singleton: stateless. git runs through the process launcher (AB#845, ADR-0024 D1: the
+    // host's own git too), in a kill-on-close job like every other child.
+    public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger, IProcessLauncher launcher = null) : IWorkingTreeFingerprint
     {
+        private readonly IProcessLauncher _launcher = launcher ?? ProcessLauncher.Shared;
+
         internal static readonly TimeSpan GitTimeout = TimeSpan.FromSeconds(30);
 
         public const int DefaultMaxFiles = 5_000;
@@ -63,7 +66,7 @@ namespace AQueen.App.BackgroundTasks
         }
 
         // Null when the dir is not inside a git work tree with a commit (or git is missing).
-        private static async Task<string> GitFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
+        private async Task<string> GitFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
         {
             var revParse = await RunGitAsync(workingDir, ["rev-parse", "--show-toplevel", "--verify", "HEAD"], ct).ConfigureAwait(false);
             if (revParse is null)
@@ -176,8 +179,8 @@ namespace AQueen.App.BackgroundTasks
         private static string Sha256(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
         // AB#850: every host git call goes through HostGit, which keeps repo config from
-        // running a program as the host.
-        private static Task<string> RunGitAsync(string workingDir, string[] arguments, CancellationToken ct)
-            => HostGit.RunAsync(workingDir, arguments, GitTimeout, ct);
+        // running a program as the host; AB#845: HostGit starts git through the launcher.
+        private Task<string> RunGitAsync(string workingDir, string[] arguments, CancellationToken ct)
+            => HostGit.RunAsync(_launcher, workingDir, arguments, GitTimeout, ct);
     }
 }

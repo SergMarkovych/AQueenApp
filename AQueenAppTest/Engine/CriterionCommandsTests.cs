@@ -125,7 +125,7 @@ namespace AQueen.Tests.Engine
         [DataRow("dotnet test --filter NegativeAdd -property:vstestsetting=my.runsettings")]
         public async Task RunAsync_CommandThatMovesTheHostLogger_FailsWithoutRunning(string command)
         {
-            var run = await CriterionCommands.RunAsync(command, _workingDir, RunTimeout, CancellationToken.None);
+            var run = await CriterionCommands.RunAsync(ProcessLauncher.Shared, command, _workingDir, RunTimeout, CancellationToken.None);
 
             Assert.IsNotNull(run.Failure);
             Assert.IsFalse(Directory.Exists(Path.Combine(_workingDir, "bin")), "nothing was built, so nothing ran");
@@ -156,7 +156,7 @@ namespace AQueen.Tests.Engine
             var commands = CriterionCommands.For(ContractFactory.IdeContract(_root), 0, (command, ct) =>
             {
                 _runs.Add(command);
-                return CriterionCommands.RunAsync(command, _root, RunTimeout, ct);
+                return CriterionCommands.RunAsync(ProcessLauncher.Shared, command, _root, RunTimeout, ct);
             });
 
             Assert.IsTrue(await commands.PassesAsync(new ExitCodeCheck(NegativeAddFilter, 0), CancellationToken.None));
@@ -210,7 +210,7 @@ namespace AQueen.Tests.Engine
             => CriterionCommands.For(_contract, loopExitCode, (command, ct) =>
             {
                 _runs.Add(command);
-                return CriterionCommands.RunAsync(command, _workingDir, RunTimeout, ct);
+                return CriterionCommands.RunAsync(ProcessLauncher.Shared, command, _workingDir, RunTimeout, ct);
             });
 
         private void WriteNegativeAddTest()

@@ -23,6 +23,7 @@ public static partial class ServicesExtensions
     public static void AddAgentEngine(this IServiceCollection services, IConfiguration configuration)
     {
         // Infrastructure shared by every provider.
+        services.AddProcessLauncher();
         services.AddSingleton<ISecretProvider, EnvVarSecretProvider>();
         services.AddSingleton<ModelPricingTable>();
 
@@ -173,7 +174,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IOptions<EscalationSettings>>(),
             sp.GetRequiredService<ICompensator>(),
             sp.GetRequiredService<IRunPhaseRecorder>(),
-            sp.GetRequiredService<IOptions<ContractBudgetOptions>>()));
+            sp.GetRequiredService<IOptions<ContractBudgetOptions>>(),
+            sp.GetRequiredService<IProcessLauncher>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();

@@ -448,6 +448,36 @@ Phases 1 and 2 are independent of each other and of the machine change. Phase 3
 depends on Phase 2, because the run user's password lives in the store. Phase 4
 depends on Phase 3.
 
+### Phase 1 limitations (AB#845, as implemented)
+
+**Phase 1 is tree-kill hygiene, not containment.** It makes sure that whatever a command
+starts *the ordinary way* (as a descendant through `CreateProcess`, which is how build
+servers, test hosts and stray helpers start) dies with the command. Code that runs as the
+same user and *wants* to outlive the command has the following open escapes. Phase 3's
+separate run user closes every one of them. Nothing before Phase 3 does.
+
+- **A stolen job handle.** Same-user code can `OpenProcess` the host, then
+  `DuplicateHandle` the job handle into itself. That lets it terminate the job early, or
+  keep the job open past the host. Kill-on-close fires only when the last handle closes,
+  so a duplicated handle held by a process outside the job keeps the tree alive. Assigning
+  processes to the job, or reading its limits, needs only that handle.
+- **Starting a process that is not a descendant.** None of these routes creates the
+  process as a child of the command, so the job never sees it:
+  - WMI `Win32_Process.Create` (the process is created by the WMI provider host);
+  - `schtasks` / the Task Scheduler (created by the Task Scheduler service);
+  - Shell COM `ShellExecute`, for example through `Shell.Application` (created by
+    `explorer.exe`);
+  - the HKCU `Run` key (the program starts at the next logon).
+- **Linux: `setsid`.** The fallback kills the command's process group. A descendant that
+  calls `setsid()` (or `setpgid`) leaves the group and is never signalled. A host crash
+  does not reach the group either.
+
+The guard test (`NoProcessIsStarted_OutsideTheLauncher`) keeps the *host's own* code from
+using these routes: `Process`, `ProcessStartInfo`, `CreateProcess*`, `ShellExecute*`,
+`System.Management` / `Win32_Process`, `Process` reached through reflection, and
+`Microsoft.VisualBasic`'s `Interaction.Shell`, across every shipped project. It cannot
+constrain repo code that the commands run.
+
 ## Consequences
 
 - **Positive.** The Light-lane prerequisite becomes checkable, not asserted. One spawn
