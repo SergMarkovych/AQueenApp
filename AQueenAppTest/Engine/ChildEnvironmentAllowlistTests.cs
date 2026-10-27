@@ -1,0 +1,142 @@
+using AQueen.App.Engine.Runtime;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    // AB#831: a child that runs repo code inherits only allowlisted host variables, and an
+    // allowlisted name is still dropped when it is secret-shaped. One test starts
+    // `cmd /c set` (`env` off Windows) through ProcessRunner to read a real child's
+    // environment.
+    [TestClass]
+    public class ChildEnvironmentAllowlistTests
+    {
+        [TestMethod]
+        [DataRow("Path")]
+        [DataRow("PATHEXT")]
+        [DataRow("SystemRoot")]
+        [DataRow("SYSTEMROOT")]
+        [DataRow("windir")]
+        [DataRow("ComSpec")]
+        [DataRow("TMP")]
+        [DataRow("TMPDIR")]
+        [DataRow("HOME")]
+        [DataRow("APPDATA")]
+        [DataRow("LOCALAPPDATA")]
+        [DataRow("ProgramFiles")]
+        [DataRow("ProgramFiles(x86)")]
+        [DataRow("PROCESSOR_ARCHITECTURE")]
+        [DataRow("NUMBER_OF_PROCESSORS")]
+        [DataRow("LANG")]
+        [DataRow("LC_ALL")]
+        public void Scrub_AllowlistedName_Kept(string name)
+        {
+            // Retrieve
+            var environment = Environment(name);
+
+            // Capture
+            var removed = ChildEnvironment.Scrub(environment);
+
+            // Assert
+            Assert.AreEqual(0, removed.Count);
+            Assert.IsTrue(environment.ContainsKey(name));
+        }
+
+        // A host variable nobody listed is not inherited, secret-shaped or not.
+        [TestMethod]
+        [DataRow("MY_NEW_SERVICE_KEY_VALUE")]
+        [DataRow("FOO_BAR")]
+        [DataRow("MY_PATH")]
+        [DataRow("LD_LIBRARY_PATH")]
+        [DataRow("MSBuildExtensionsPath")]
+        [DataRow("PSModulePath")]
+        [DataRow("AQUEEN_RUNS_ROOT")]
+        [DataRow("ConnectionStrings__Default")]
+        public void Scrub_UnlistedName_Removed(string name)
+        {
+            // Retrieve
+            var environment = Environment(name, "PATH");
+
+            // Capture
+            var removed = ChildEnvironment.Scrub(environment);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { name }, removed.ToArray());
+            Assert.IsFalse(environment.ContainsKey(name));
+            Assert.IsTrue(environment.ContainsKey("PATH"));
+        }
+
+        // An allowlisted name or prefix is still checked against the secret rules.
+        [TestMethod]
+        [DataRow("DOTNET_MY_SECRET")]
+        [DataRow("ASPNETCORE_Kestrel__Certificates__Default__Password")]
+        [DataRow("PROCESSOR_API_KEY")]
+        [DataRow("LC_TOKEN")]
+        public void Scrub_AllowlistedNameWithSecretPattern_Removed(string name)
+        {
+            // Retrieve
+            var environment = Environment(name, "PATH");
+
+            // Capture
+            var removed = ChildEnvironment.Scrub(environment);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { name }, removed.ToArray());
+            Assert.IsTrue(environment.ContainsKey("PATH"));
+        }
+
+        // cmd.exe adds PROMPT to its own environment when it is missing.
+        [TestMethod]
+        public async Task ProcessRunner_RealChild_SeesOnlyAllowlistedNames()
+        {
+            // Retrieve
+            var id = Guid.NewGuid().ToString("N")[..8].ToUpperInvariant();
+            var unlisted = $"AQT_{id}_FOO_BAR";
+            var secret = $"AQT_{id}_ApiKey";
+            var dotNet = $"DOTNET_AQT_{id}";
+            var nuGet = $"NUGET_AQT_{id}_TOKEN";
+            string[] planted = [unlisted, secret, dotNet, nuGet];
+            foreach (var name in planted)
+            {
+                System.Environment.SetEnvironmentVariable(name, "1");
+            }
+
+            try
+            {
+                // Capture
+                var outcome = await ProcessRunner.RunAsync(
+                    OperatingSystem.IsWindows() ? "cmd /c set" : "env",
+                    Path.GetTempPath(),
+                    TimeSpan.FromSeconds(60),
+                    CancellationToken.None);
+                var seen = outcome.Stdout
+                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                    .Where(line => line.IndexOf('=', StringComparison.Ordinal) > 0)
+                    .Select(line => line[..line.IndexOf('=', StringComparison.Ordinal)])
+                    .ToList();
+                var unexpected = seen
+                    .Where(name => !string.Equals(name, "PROMPT", StringComparison.OrdinalIgnoreCase))
+                    .Where(name => !ChildEnvironment.IsInherited(name))
+                    .ToList();
+
+                // Assert
+                Assert.AreEqual(0, outcome.ExitCode, outcome.Stderr);
+                Assert.IsTrue(seen.Exists(name => string.Equals(name, "PATH", StringComparison.OrdinalIgnoreCase)), "PATH must survive");
+                CollectionAssert.Contains(seen, dotNet);
+                CollectionAssert.Contains(seen, nuGet);
+                CollectionAssert.DoesNotContain(seen, unlisted);
+                CollectionAssert.DoesNotContain(seen, secret);
+                Assert.AreEqual(0, unexpected.Count, "not allowlisted: " + string.Join(", ", unexpected));
+            }
+            finally
+            {
+                foreach (var name in planted)
+                {
+                    System.Environment.SetEnvironmentVariable(name, null);
+                }
+            }
+        }
+
+        private static Dictionary<string, string> Environment(params string[] names)
+            => names.ToDictionary(name => name, _ => "x", StringComparer.OrdinalIgnoreCase);
+    }
+}

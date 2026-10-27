@@ -75,10 +75,6 @@ namespace AQueen.Tests.Engine
         [DataRow("VSS_NUGET_ACCESSTOKEN")]
         [DataRow("VSS_NUGET_EXTERNAL_FEED_ENDPOINTS")]
         [DataRow("ASPNETCORE_ENVIRONMENT")]
-        [DataRow("MSBuildExtensionsPath")]
-        [DataRow("PSModulePath")]
-        [DataRow("MY_PATH")]
-        [DataRow("LD_LIBRARY_PATH")]
         [DataRow("NuGetPackageSourceCredentials_myfeed")]
         [DataRow("NUGETPACKAGESOURCECREDENTIALS_MYFEED")]
         public void Scrub_ToolchainName_Kept(string name)
