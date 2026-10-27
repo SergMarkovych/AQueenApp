@@ -136,6 +136,18 @@ across spaces and tokens leak into other positional parameters.
   McNemar over per-run pairs, non-inferiority at `-NonInferiorityMarginPp`
   (5; issued only with >= 10 paired fixtures, else `INCONCLUSIVE (n<10)`),
   and the cost ratio. Tests: `tier-metrics.Tests.ps1`.
+- **Bench hosts never reach live Comms (AB#715).** A host started for the
+  bench must get `Get-BenchHostEnvironment` from `bench-host.ps1`: its
+  `CommsClient__BaseAddress` is the dead endpoint `http://127.0.0.1:9` (an
+  `ask_owner` question is undelivered and the run safe-pauses at once instead
+  of paging the owner and parking the queue for the 1 h answer timeout), the
+  inbox consumer is off, and every inherited `Comms__*` / `CommsClient__*` /
+  `InboxConsumer__*` variable is cleared. `run-bench.ps1 -HostCommsUrl` (the
+  URL the host was started with, default the dead endpoint) is checked before
+  any API call and refused when it is the live Comms (`localhost:5113` or
+  `-LiveCommsUrl`); only `-AllowLiveComms` overrides, with a warning. A host
+  started the playbook way (`dotnet run`, appsettings) uses live Comms, so it
+  is not a bench host. Tests: `bench-host.Tests.ps1`.
 - **Lane arms (AB#715, ADR-0023 Phase 3).** `-ProjectRiskHint low|medium|high`
   declares the owner hint the only way the runtime accepts it, as a project
   default: each cell creates a project over its fresh sandbox with that

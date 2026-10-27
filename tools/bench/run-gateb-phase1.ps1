@@ -38,10 +38,16 @@ param(
     [string] $ApiBase = 'http://localhost:5000',
     [string] $Model = 'qwen2.5-coder:7b',
     [int]    $Trials = 4,
-    [string] $Repo = 'D:\Git\AQueenApp'
+    [string] $Repo = 'D:\Git\AQueenApp',
+    # AB#715: bench hosts never reach the owner's live Comms (bench-host.ps1). Default = dead
+    # endpoint; -AllowLiveComms is the only way to point at live Comms, and it warns.
+    [string] $HostCommsUrl = 'http://127.0.0.1:9',
+    [switch] $AllowLiveComms
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'bench-host.ps1')
+$benchHostEnv = Get-BenchHostEnvironment -CommsUrl $HostCommsUrl -AllowLiveComms:$AllowLiveComms
 
 $Fixtures = @(
     'A01_MultiStepOrderTotal','A02_DateRangeReport','A03_CsvImport','A04_RetrySchedule',
@@ -75,6 +81,7 @@ function Start-Host {
     $env:OllamaSettings__Model  = $Model
     $env:ASPNETCORE_URLS        = $ApiBase
     $env:Recall__Enabled        = if ($RecallEnabled) { 'true' } else { 'false' }
+    foreach ($name in $benchHostEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $benchHostEnv[$name], 'Process') }
 
     Start-Process -FilePath 'dotnet' `
         -ArgumentList @('run','--project',(Join-Path $Repo 'AQueenApp\AQueenApp.csproj'),'--no-launch-profile','--no-build') `
@@ -103,7 +110,8 @@ function Invoke-Arm {
     Start-Host -RecallEnabled $RecallEnabled -LogPath (Join-Path $resultsRoot "_host-$Config.log")
 
     & $benchScript -Config $Config -Trials $Trials -Fixtures $Fixtures `
-        -RunMode Governed -PerFixtureTaskId -ModelLabel $Model -ApiBase $ApiBase
+        -RunMode Governed -PerFixtureTaskId -ModelLabel $Model -ApiBase $ApiBase `
+        -HostCommsUrl $HostCommsUrl -AllowLiveComms:$AllowLiveComms
 
     Stop-Host
     Write-Host ("=== ARM {0} complete at {1} ===" -f $Config, (Get-Date -Format 'o')) -ForegroundColor Cyan

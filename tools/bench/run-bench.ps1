@@ -116,7 +116,15 @@ param(
     # project default only. With a value, every cell creates a project over its fresh sandbox
     # with that defaultRiskHint and starts the run for the project; empty = no project, no hint.
     [ValidateSet('', 'low', 'medium', 'high')]
-    [string] $ProjectRiskHint = ''
+    [string] $ProjectRiskHint = '',
+
+    # AB#715: the CommsClient:BaseAddress the host under test was started with (the driver cannot
+    # read it from the host). Default = the dead endpoint bench-host.ps1 gives every bench host.
+    # The live Comms (localhost:5113 or -LiveCommsUrl) is refused before anything runs: every
+    # ask_owner would page the owner and park the run queue. -AllowLiveComms overrides, loudly.
+    [string] $HostCommsUrl = 'http://127.0.0.1:9',
+    [string] $LiveCommsUrl = 'http://localhost:5113',
+    [switch] $AllowLiveComms
 )
 
 $ErrorActionPreference = 'Stop'
@@ -129,6 +137,9 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'tier-metrics.ps1')
 # AB#766: compiler shadow columns and the shadow/run cost split (ADR-0022 Phase 3).
 . (Join-Path $PSScriptRoot 'compile-shadow.ps1')
+# AB#715: a bench host never reaches the owner's live Comms. Preflight before any API call.
+. (Join-Path $PSScriptRoot 'bench-host.ps1')
+Assert-BenchCommsSafe -CommsUrl $HostCommsUrl -LiveCommsUrl $LiveCommsUrl -AllowLiveComms:$AllowLiveComms
 
 # pwsh -File passes array args as separate string tokens with literal commas;
 # normalize so both `-Fixtures a, b, c, d` and `-Fixtures a,b,c,d` work.
@@ -365,6 +376,8 @@ $batchMeta = [ordered]@{
     scoringRegime    = $scoringRegime
     runsRoot         = $RunsRoot
     projectRiskHint  = if ($ProjectRiskHint) { $ProjectRiskHint } else { $null }
+    hostCommsUrl     = $HostCommsUrl
+    allowLiveComms   = [bool]$AllowLiveComms
     # AB#784: the code the batch actually ran against. Without this a result set is not
     # attributable: the GATE-B control arm of 2026-07-23 recorded model and config but no
     # version, so when the Critic verdict path changed under it (213bbaa made score-based
