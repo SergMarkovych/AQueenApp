@@ -22,7 +22,7 @@ public sealed record LedgerKeyMigrationResult(LedgerKeyMigrationOutcome Outcome,
 // (HKCU) into the host-only store. Order is load-bearing:
 //   1. read the key from the User variable;
 //   2. write it to the store (never overwriting a different stored key);
-//   3. re-verify the newest chained ledger with the key READ BACK FROM THE STORE;
+//   3. re-verify EVERY chained ledger with the key READ BACK FROM THE STORE;
 //   4. only then delete the User variable.
 // Any failure before step 4 deletes nothing and rolls back a store entry this run created,
 // so the host is left as it was found. Idempotent: a re-run after success verifies and
@@ -72,13 +72,13 @@ public sealed class LedgerKeyMigration(IHostSecretStore store, IUserEnvironmentV
                 }
             }
 
-            var verification = await VerifyNewestChainedLedgerAsync(runsRoot, ct).ConfigureAwait(false);
+            var verification = await VerifyAllChainedLedgersAsync(runsRoot, ct).ConfigureAwait(false);
             if (verification.Failure is not null)
             {
                 return Aborted($"{verification.Failure} Nothing was deleted; the {Name} User variable is unchanged.");
             }
 
-            if (verification.RunId is null && !allowNoLedger)
+            if (verification.Ledgers == 0 && !allowNoLedger)
             {
                 return Aborted(
                     $"No chained ledger under {runsRoot} to re-verify the stored key against. Nothing was deleted. Pass the host's "
@@ -86,9 +86,9 @@ public sealed class LedgerKeyMigration(IHostSecretStore store, IUserEnvironmentV
             }
 
             keep = true;
-            var evidence = verification.RunId is null
+            var evidence = verification.Ledgers == 0
                 ? "no chained ledger exists (--allow-no-ledger); the store round-trip matched"
-                : $"the newest chained ledger (run {verification.RunId}, {verification.Entries} entries) verifies with the stored key";
+                : $"all {verification.Ledgers} chained ledgers under {runsRoot} ({verification.Entries} entries) verify with the stored key";
 
             if (!hasLegacy)
             {
@@ -138,7 +138,7 @@ public sealed class LedgerKeyMigration(IHostSecretStore store, IUserEnvironmentV
             return Aborted($"The {Name} User variable already holds a ledger key. Run 'ledger-key migrate' to move it; init would orphan its ledgers.");
         }
 
-        if (await FindNewestChainedLedgerAsync(runsRoot, ct).ConfigureAwait(false) is { } runId)
+        if ((await ChainedLedgersAsync(runsRoot, stopAtFirst: true, ct).ConfigureAwait(false)) is [var runId, ..])
         {
             return Aborted(
                 $"A chained ledger already exists under {runsRoot} (run {runId.Value}); a new key would make it unverifiable. "
@@ -160,50 +160,66 @@ public sealed class LedgerKeyMigration(IHostSecretStore store, IUserEnvironmentV
             $"Generated a new ledger key into the host-only store ({store.Location}). No User variable was created.");
     }
 
-    private async Task<(string RunId, int Entries, string Failure)> VerifyNewestChainedLedgerAsync(string runsRoot, CancellationToken ct)
+    // Verifies EVERY chained ledger under the runs root with the key read back from the store.
+    // Not one ledger picked by write time: run code could plant a ledger chained with its own
+    // key, put that key in HKCU and give the plant the newest mtime. Every real ledger then
+    // fails under the planted key, so the migration aborts.
+    private async Task<(int Ledgers, int Entries, string Failure)> VerifyAllChainedLedgersAsync(string runsRoot, CancellationToken ct)
     {
-        if (await FindNewestChainedLedgerAsync(runsRoot, ct).ConfigureAwait(false) is not { } runId)
-        {
-            return (null, 0, null);
-        }
-
         // The signer reads the key back from the store only; the environment is refused.
         var fromStore = new RunStore(runsRoot, new HmacLedgerChainSigner(
             new HostSecretProvider(store, refuseEnvironment: true, new EnvVarSecretProvider())));
-        try
+        var ledgers = 0;
+        var entries = 0;
+        var failed = new List<string>();
+        string firstFailure = null;
+
+        foreach (var runId in await ChainedLedgersAsync(runsRoot, stopAtFirst: false, ct).ConfigureAwait(false))
         {
-            var entries = await fromStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
-            return (runId.Value, entries.Count, null);
+            try
+            {
+                var verified = await fromStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+                ledgers++;
+                entries += verified.Count;
+            }
+            catch (LedgerChainVerificationException ex)
+            {
+                failed.Add(runId.Value);
+                firstFailure ??= ex.Message;
+            }
         }
-        catch (LedgerChainVerificationException ex)
+
+        if (failed.Count > 0)
         {
-            return (runId.Value, 0, $"The newest chained ledger (run {runId.Value}) does not verify with the stored key: {ex.Message}");
+            return (ledgers, entries, $"{failed.Count} of {failed.Count + ledgers} chained ledgers under {runsRoot} do not verify with the "
+                + $"stored key (runs {string.Join(", ", failed.Take(5))}{(failed.Count > 5 ? ", ..." : string.Empty)}; first: {firstFailure}).");
         }
+
+        return (ledgers, entries, null);
     }
 
-    // Newest by ledger.jsonl write time. Legacy (unchained) and unreadable ledgers prove
-    // nothing about the key, so they are skipped.
-    private static async Task<Ulid?> FindNewestChainedLedgerAsync(string runsRoot, CancellationToken ct)
+    // Run dirs in ULID order. Legacy (unchained) and unreadable ledgers prove nothing about the
+    // key, so they are skipped.
+    private static async Task<IReadOnlyList<Ulid>> ChainedLedgersAsync(string runsRoot, bool stopAtFirst, CancellationToken ct)
     {
+        var chained = new List<Ulid>();
         if (!Directory.Exists(runsRoot))
         {
-            return null;
+            return chained;
         }
 
         var unverified = new RunStore(runsRoot);
-        var candidates = Directory.EnumerateDirectories(runsRoot)
-            .Select(directory => (RunDirectory: Path.GetFileName(directory), Ledger: Path.Combine(directory, "ledger.jsonl")))
-            .Where(candidate => File.Exists(candidate.Ledger))
-            .OrderByDescending(candidate => File.GetLastWriteTimeUtc(candidate.Ledger))
+        var runIds = Directory.EnumerateDirectories(runsRoot)
+            .Where(directory => File.Exists(Path.Combine(directory, "ledger.jsonl")))
+            .Select(directory => Ulid.TryParse(Path.GetFileName(directory), out var runId) ? runId : (Ulid?)null)
+            .Where(runId => runId is not null)
+            .Select(runId => runId.Value)
+            .OrderBy(runId => runId.Value, StringComparer.Ordinal)
             .ToList();
 
-        foreach (var candidate in candidates)
+        foreach (var runId in runIds)
         {
-            if (!Ulid.TryParse(candidate.RunDirectory, out var runId))
-            {
-                continue;
-            }
-
+            ct.ThrowIfCancellationRequested();
             IReadOnlyList<ExecutionLedgerEntry> entries;
             try
             {
@@ -216,11 +232,15 @@ public sealed class LedgerKeyMigration(IHostSecretStore store, IUserEnvironmentV
 
             if (entries.Any(entry => entry.EntryHmac is not null))
             {
-                return runId;
+                chained.Add(runId);
+                if (stopAtFirst)
+                {
+                    break;
+                }
             }
         }
 
-        return null;
+        return chained;
     }
 
     private static bool SameKey(string expected, string actual)

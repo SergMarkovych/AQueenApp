@@ -230,8 +230,76 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, logger.Warnings.Count);
         }
 
-        private static LedgerKeySourceStartupGuard Guard(bool attested, IHostSecretStore store, string environmentKey, WarningLogger logger)
-            => new(store, attested, name => string.Equals(name, LedgerKey, StringComparison.Ordinal) ? environmentKey : null, logger);
+        [TestMethod]
+        public async Task Attested_WithTheKeyInTheUserScope_StopsStartup_EvenWhenTheProcessEnvironmentIsClean()
+        {
+            // Setup: a shell started before the HKCU variable was set passes the process check.
+            var persisted = new InMemoryUserEnvironmentVariables().With(LedgerKey, "hkcu-key");
+            var guard = Guard(attested: true, new InMemoryHostSecretStore().With(LedgerKey, "stored"), environmentKey: null, new WarningLogger(), persisted);
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => guard.StartAsync(CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            StringAssert.Contains(thrown.Message, "User");
+            StringAssert.Contains(thrown.Message, "migrate-ledger-key.ps1");
+        }
+
+        [TestMethod]
+        public async Task Attested_WithTheKeyInTheMachineScope_StopsStartup()
+        {
+            // Setup
+            var persisted = new InMemoryUserEnvironmentVariables().WithMachine(LedgerKey, "hklm-key");
+            var guard = Guard(attested: true, new InMemoryHostSecretStore().With(LedgerKey, "stored"), environmentKey: null, new WarningLogger(), persisted);
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => guard.StartAsync(CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            StringAssert.Contains(thrown.Message, "Machine");
+        }
+
+        [TestMethod]
+        public async Task NotAttested_NeverReadsThePersistedScopes()
+        {
+            // Setup
+            var persisted = new ThrowingPersistedEnvironment();
+            var guard = Guard(attested: false, new InMemoryHostSecretStore().With(LedgerKey, "stored"), environmentKey: null, new WarningLogger(), persisted);
+
+            // Retrieve
+            await guard.StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, persisted.Reads);
+        }
+
+        private static LedgerKeySourceStartupGuard Guard(
+            bool attested, IHostSecretStore store, string environmentKey, WarningLogger logger, IUserEnvironmentVariables persisted = null)
+            => new(
+                store,
+                attested,
+                name => string.Equals(name, LedgerKey, StringComparison.Ordinal) ? environmentKey : null,
+                persisted ?? new InMemoryUserEnvironmentVariables(),
+                logger);
+
+        private sealed class ThrowingPersistedEnvironment : IUserEnvironmentVariables
+        {
+            public int Reads { get; private set; }
+
+            public string Get(string name)
+            {
+                Reads++;
+                throw new InvalidOperationException("The unattested guard must not read HKCU.");
+            }
+
+            public string GetMachine(string name)
+            {
+                Reads++;
+                throw new InvalidOperationException("The unattested guard must not read HKLM.");
+            }
+
+            public void Remove(string name) => throw new InvalidOperationException("The guard never deletes.");
+        }
 
         private sealed class WarningLogger : ILogger<LedgerKeySourceStartupGuard>
         {

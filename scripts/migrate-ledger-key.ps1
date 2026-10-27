@@ -8,8 +8,9 @@
     Runs `AQueenApp ledger-key migrate`, which:
       1. reads the key from the User env var;
       2. writes it to %LOCALAPPDATA%\AQueen\secrets (DPAPI CurrentUser, ACL'd to you only);
-      3. re-verifies the newest chained ledger under -RunsRoot with the key read back from
-         the store;
+      3. re-verifies EVERY chained ledger under -RunsRoot with the key read back from the
+         store, and prints how many verified (a planted ledger chained with another key
+         makes it abort);
       4. only then deletes the User env var.
     Any failure before step 4 deletes nothing and leaves the store as it was. Idempotent:
     re-running after success reports AlreadyMigrated. The key is never printed.

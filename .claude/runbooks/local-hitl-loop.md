@@ -69,11 +69,11 @@ Sections 2-3 in one step. Prereqs: Comms' `appsettings.Development.json` filled 
 **Ledger key (ADR-0024 D3).** The key lives in a DPAPI CurrentUser store at `%LOCALAPPDATA%\AQueen\secrets`, ACL'd to your user only. Move it there once from the old `AQUEEN_LEDGER_HMAC_KEY` **User** env var:
 
 ```powershell
-./scripts/migrate-ledger-key.ps1          # store it, re-verify the newest chained ledger with the stored key, then delete the User env var
+./scripts/migrate-ledger-key.ps1          # store it, re-verify every chained ledger with the stored key, then delete the User env var
 ./scripts/migrate-ledger-key.ps1 -Init    # new host with no key anywhere: generate one straight into the store
 ```
 
-The migration deletes nothing unless the stored key verifies the newest chained ledger under `AQueenApp/runs` (`-RunsRoot` to point elsewhere, `-AllowNoLedger` for a host that never wrote one). Re-running it is safe. Restart shells started before it: they still hold the old copy. Until you migrate, `run-local.ps1` still injects the User env var and warns. With `GovernanceLanes:RunCodeIsolationAttested=true` the host refuses to start while the key is in its environment or missing from the store. Limit: code running as your own user can still decrypt the store; Phase 3 (a separate run identity) closes that.
+The migration deletes nothing unless the stored key verifies every chained ledger under `AQueenApp/runs` (it prints the count; a ledger chained with another key aborts it) (`-RunsRoot` to point elsewhere, `-AllowNoLedger` for a host that never wrote one). Re-running it is safe. Restart shells started before it: they still hold the old copy. Until you migrate, `run-local.ps1` still injects the User env var and warns. With `GovernanceLanes:RunCodeIsolationAttested=true` the host refuses to start while the key is in its environment, persisted in the User or Machine env scope, or missing from the store. Limit: code running as your own user can still decrypt the store; Phase 3 (a separate run identity) closes that.
 
 ```powershell
 ./scripts/run-local.ps1 -DefaultWorkingDir D:/Git/SomeRepo                    # claude-cli (sonnet, $5 / 15 min budget)

@@ -491,13 +491,14 @@ constrain repo code that the commands run.
   comes from the store first. The environment variable is the fallback, refused under
   `RunCodeIsolationAttested`. The model API key is unchanged.
 - **Startup.** With `RunCodeIsolationAttested=true`, `LedgerKeySourceStartupGuard` fails
-  startup when the key is in the host's environment or missing from the store. Without it,
+  startup when the key is in the host's environment, persisted in the User or Machine
+  environment scope, or missing from the store. Without it,
   an environment-sourced key still works, with a warning to migrate. **This deviates from
   D3's "fails with the migration instruction":** an unattested host warns and does not
   fail, so the owner's box keeps running until the owner runs the migration. Strict mode
   fails.
 - **Migration.** `scripts/migrate-ledger-key.ps1` runs `AQueenApp ledger-key migrate`. It
-  stores the key, re-verifies the newest chained ledger with the key read back from the
+  stores the key, re-verifies every chained ledger, not one picked by write time, with the key read back from the
   store, and only then deletes the HKCU variable. A failure deletes nothing and rolls back a
   store entry it created. It is idempotent. `-Init` generates a key straight into the store
   on a new host, and is refused when any key or chained ledger exists.

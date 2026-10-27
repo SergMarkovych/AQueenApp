@@ -10,7 +10,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace AQueen.Tests.Engine
 {
     // ADR-0024 D3 migration: read the key from the User environment, write it to the host-only
-    // store, re-verify the newest chained ledger with the STORED key, and only then delete the
+    // store, re-verify every chained ledger with the STORED key, and only then delete the
     // User variable. Every test uses an in-memory User environment and a temp DPAPI store, never
     // the owner's real HKCU or store.
     [TestClass]
@@ -105,6 +105,49 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task Migrate_Aborts_WhenAnyChainedLedgerDoesNotVerify_WhateverItsWriteTime(bool plantedIsNewest)
+        {
+            // Setup: run code planted a ledger chained with ITS key and put that key in HKCU. The
+            // owner's real ledgers were signed with the real key.
+            const string AttackerKey = "attacker-chosen-key-0123456789";
+            await WriteChainedLedgerAsync(Key).ConfigureAwait(false);
+            await WriteChainedLedgerAsync(Key).ConfigureAwait(false);
+            var planted = await WriteChainedLedgerAsync(AttackerKey).ConfigureAwait(false);
+            File.SetLastWriteTimeUtc(
+                Path.Combine(_runsRoot, planted.Value, "ledger.jsonl"),
+                plantedIsNewest ? DateTime.UtcNow.AddHours(1) : DateTime.UtcNow.AddYears(-1));
+            var user = new InMemoryUserEnvironmentVariables().With(LedgerKey, AttackerKey);
+
+            // Retrieve
+            var result = await new LedgerKeyMigration(_store, user).MigrateAsync(_runsRoot, allowNoLedger: false, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(LedgerKeyMigrationOutcome.Aborted, result.Outcome, result.Message);
+            Assert.AreEqual(AttackerKey, user.Get(LedgerKey), "HKCU is untouched.");
+            Assert.AreEqual(0, user.RemoveCalls);
+            Assert.IsFalse(_store.Contains(LedgerKey), "The attacker's key is not left in the store.");
+        }
+
+        [TestMethod]
+        public async Task Migrate_ReportsHowManyChainedLedgersVerified()
+        {
+            // Setup
+            await WriteChainedLedgerAsync(Key).ConfigureAwait(false);
+            await WriteChainedLedgerAsync(Key).ConfigureAwait(false);
+            await WriteChainedLedgerAsync(Key).ConfigureAwait(false);
+            var user = new InMemoryUserEnvironmentVariables().With(LedgerKey, Key);
+
+            // Retrieve
+            var result = await new LedgerKeyMigration(_store, user).MigrateAsync(_runsRoot, allowNoLedger: false, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(LedgerKeyMigrationOutcome.Migrated, result.Outcome, result.Message);
+            StringAssert.Contains(result.Message, "all 3 chained ledgers");
+        }
+
+        [TestMethod]
         public async Task Migrate_IsIdempotent()
         {
             // Setup
@@ -187,7 +230,7 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public async Task Migrate_VerifiesTheNewestChainedLedger_SkippingUnchainedOnes()
+        public async Task Migrate_SkipsUnchainedLedgers()
         {
             // Setup: an older chained ledger, then a newer legacy (unchained) one.
             await WriteChainedLedgerAsync(Key).ConfigureAwait(false);

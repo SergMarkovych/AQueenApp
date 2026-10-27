@@ -2,13 +2,22 @@ using AQueen.App.Engine.ModelGateway;
 
 namespace AQueen.Tests.Mocks
 {
-    // ADR-0024 Phase 2: stands in for HKCU\Environment, so no test reads or writes the
+    // ADR-0024 Phase 2: stands in for HKCU\Environment (and the Machine scope), so no test reads or writes the
     // owner's real User environment variables.
     internal sealed class InMemoryUserEnvironmentVariables : IUserEnvironmentVariables
     {
         private readonly Dictionary<string, string> _values = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _machine = new(StringComparer.OrdinalIgnoreCase);
 
         public int RemoveCalls { get; private set; }
+
+        public InMemoryUserEnvironmentVariables WithMachine(string name, string value)
+        {
+            _machine[name] = value;
+            return this;
+        }
+
+        public string GetMachine(string name) => _machine.TryGetValue(name, out var value) ? value : null;
 
         public InMemoryUserEnvironmentVariables With(string name, string value)
         {

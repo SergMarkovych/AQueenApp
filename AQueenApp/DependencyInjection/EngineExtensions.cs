@@ -30,6 +30,7 @@ public static partial class ServicesExtensions
         // key source stops startup first.
         services.AddSingleton<IHostSecretStore>(_ => new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory));
         services.AddSingleton<ISecretProvider, HostSecretProvider>();
+        services.AddSingleton<IUserEnvironmentVariables, UserEnvironmentVariables>();
         services.AddHostedService<LedgerKeySourceStartupGuard>();
         services.AddSingleton<ModelPricingTable>();
 
