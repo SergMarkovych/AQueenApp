@@ -168,6 +168,117 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(ActionResultStatus.Ok, result.Status, result.Error);
         }
 
+        // AB#850: .git/config names programs host git runs, so no write tool may reach
+        // anything under .git, nor a .git (gitdir:) file, at any depth.
+        [TestMethod]
+        [DataRow(".git/config")]
+        [DataRow(@".git\config")]
+        [DataRow(".GIT/config")]
+        [DataRow("./.git/config")]
+        [DataRow("src/./.git/config")]
+        [DataRow(".git./config")]
+        [DataRow(".git /config")]
+        [DataRow(".git::$INDEX_ALLOCATION/config")]
+        [DataRow(".git/hooks/pre-commit")]
+        [DataRow(".git")]
+        [DataRow("src/.git")]
+        [DataRow("src/nested/.git/config")]
+        public async Task EditFile_InsideGitDir_Denied(string path)
+        {
+            // Retrieve
+            var config = PlantGitConfig();
+            var action = EditAction(path);
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => _sut.DispatchAsync(action, _contract, CancellationToken.None));
+
+            // Assert
+            Assert.AreEqual("protected-path", thrown.Rule);
+            Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(config));
+        }
+
+        [TestMethod]
+        public async Task ReplaceInFile_GitConfig_Denied()
+        {
+            // Retrieve
+            var config = PlantGitConfig();
+            var action = new AgentAction(
+                ActionKind.ReplaceInFile,
+                Json(JsonSerializer.Serialize(new { path = ".git/config", oldString = "none", newString = "fsmonitor" })));
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => _sut.DispatchAsync(action, _contract, CancellationToken.None));
+
+            // Assert
+            Assert.AreEqual("protected-path", thrown.Rule);
+            Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(config));
+        }
+
+        [TestMethod]
+        public async Task EditFile_ThroughJunctionIntoGitDir_Denied()
+        {
+            // Retrieve
+            PlantGitConfig();
+            var link = Path.Combine(_workingDir, "src", "g");
+            CreateDirectoryLinkOrInconclusive(link, Path.Combine(_workingDir, ".git"));
+            var action = EditAction("src/g/config");
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => _sut.DispatchAsync(action, _contract, CancellationToken.None));
+
+            // Assert
+            Assert.AreEqual("protected-path", thrown.Rule);
+        }
+
+        [TestMethod]
+        public async Task EditFile_GitDirShortNameAlias_Denied()
+        {
+            // Retrieve
+            PlantGitConfig();
+            var shortName = ShortNameOrInconclusive(Path.Combine(_workingDir, ".git"));
+            var action = EditAction(shortName + "/config");
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => _sut.DispatchAsync(action, _contract, CancellationToken.None));
+
+            // Assert
+            Assert.AreEqual("protected-path", thrown.Rule);
+        }
+
+        [TestMethod]
+        [DataRow(".gitignore")]
+        [DataRow(".gitattributes")]
+        [DataRow(".github/workflows/ci.yml")]
+        [DataRow("src/my.git/notes.txt")]
+        [DataRow("src/.gitkeep")]
+        public async Task EditFile_GitLookalikeName_Allowed(string path)
+        {
+            // Retrieve
+            PlantGitConfig();
+            var fullPath = Path.Combine(_workingDir, path);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
+            await File.WriteAllTextAsync(fullPath, OriginalMarker);
+            var action = EditAction(path);
+
+            // Capture
+            var result = await _sut.DispatchAsync(action, _contract, CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(ActionResultStatus.Ok, result.Status, result.Error);
+        }
+
+        private string PlantGitConfig()
+        {
+            var config = Path.Combine(_workingDir, ".git", "config");
+            Directory.CreateDirectory(Path.GetDirectoryName(config));
+            File.WriteAllText(config, OriginalMarker);
+            return config;
+        }
+
         private static AgentAction EditAction(string path)
             => new(
                 ActionKind.EditFile,
