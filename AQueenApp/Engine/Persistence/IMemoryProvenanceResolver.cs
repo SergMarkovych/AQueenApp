@@ -11,8 +11,9 @@ namespace AQueen.App.Engine.Persistence;
 //
 // AB#770 closed the AB#747 residual (a real run id copied onto forged content): Resolved
 // now also requires the claim to equal the memory event that run's recorded outcome and
-// contract goal produce. Still open: outcome.json and contract.json are not tamper-evident,
-// so an actor who can write the run tree as well as memory can forge both consistently.
+// contract goal produce. AB#832: outcome.json is signed and must verify. Still open:
+// contract.json is not tamper-evident, so an actor who can write the run tree as well as
+// memory can still rewrite the goal a claim's subject is checked against.
 public interface IMemoryProvenanceResolver
 {
     Task<IReadOnlyList<ProvenanceCheckResult>> ResolveAsync(RecallContext recall, CancellationToken ct);

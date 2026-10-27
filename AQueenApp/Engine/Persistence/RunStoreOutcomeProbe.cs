@@ -1,4 +1,3 @@
-using AQueen.Types;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ids;
 
@@ -12,7 +11,7 @@ public sealed class RunStoreOutcomeProbe(RunStore runStore) : IRunOutcomeProbe
 
     public bool HasOutcome(Ulid runId) => _runStore.HasOutcome(runId);
 
-    public Task<Outcome> ReadOutcomeAsync(Ulid runId, CancellationToken ct) => _runStore.ReadOutcomeAsync(runId, ct);
+    public Task<OutcomeReadResult> ReadOutcomeAsync(Ulid runId, CancellationToken ct) => _runStore.ReadOutcomeWithVerificationAsync(runId, ct);
 
     public Task<ExecutionContract> ReadContractAsync(Ulid runId, CancellationToken ct) => _runStore.ReadContractAsync(runId, ct);
 }

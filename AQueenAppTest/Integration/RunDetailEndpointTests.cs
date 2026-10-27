@@ -4,10 +4,14 @@ using AQueen.App.Data;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Helper;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
+using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -34,9 +38,11 @@ namespace AQueen.Tests.Integration
         {
             _dbPath = Path.Combine(Path.GetTempPath(), $"aqueen-detail-{Guid.NewGuid():N}.db");
 
+            // AB#832: a ledger key, so the production RunStore signs outcome.json.
             _factory = new WebApplicationFactory<AQueenApp.Program>()
-                .WithWebHostBuilder(b =>
-                    b.UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}"));
+                .WithWebHostBuilder(b => b
+                    .UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}")
+                    .ConfigureTestServices(services => services.AddSingleton(SignedRunStores.LedgerSigner())));
 
             var dbFactory = _factory.Services.GetRequiredService<IDbContextFactory<AQueenContext>>();
             using (var context = dbFactory.CreateDbContext())
@@ -262,6 +268,84 @@ namespace AQueen.Tests.Integration
             Assert.IsTrue(body.RootElement.GetProperty("completedAt").TryGetDateTimeOffset(out _),
                 "a terminal run must carry its persisted CompletedAt");
         }
+
+        [TestMethod]
+        public async Task GetRun_SignedOutcome_IsVerified()
+        {
+            // Arrange
+            var runId = CompleteRun();
+            await WriteOutcomeAsync(_factory.Services.GetRequiredService<RunStore>(), runId);
+
+            // Act
+            using var body = await GetRunBodyAsync(runId);
+
+            // Assert
+            Assert.IsTrue(body.RootElement.GetProperty("outcomeVerified").GetBoolean());
+        }
+
+        [TestMethod]
+        public async Task GetRun_LegacyUnsignedOutcome_IsServedButNotVerified()
+        {
+            // Arrange — outcome.json written before AB#832 (no outcome.json.sig).
+            var runId = CompleteRun();
+            var runsRoot = Path.GetDirectoryName(_factory.Services.GetRequiredService<RunStore>().RunDirectory(Ulid.Parse(runId)));
+            await WriteOutcomeAsync(new RunStore(runsRoot), runId);
+
+            // Act
+            using var body = await GetRunBodyAsync(runId);
+
+            // Assert
+            Assert.IsFalse(body.RootElement.GetProperty("outcomeVerified").GetBoolean());
+            Assert.AreEqual(JsonValueKind.Object, body.RootElement.GetProperty("outcome").ValueKind, "a legacy outcome is still served");
+        }
+
+        [TestMethod]
+        public async Task GetRun_NoOutcome_OmitsOutcomeVerified()
+        {
+            // Arrange
+            var runId = RegisterRun();
+
+            // Act
+            using var body = await GetRunBodyAsync(runId);
+
+            // Assert
+            Assert.IsFalse(body.RootElement.TryGetProperty("outcomeVerified", out _));
+        }
+
+        private string CompleteRun()
+        {
+            var index = _factory.Services.GetRequiredService<IRunIndex>();
+            var runId = index.Register("detail goal", "wd").RunId;
+            index.MarkRunning(runId);
+            index.Complete(runId, OutcomeFor(runId));
+            return runId;
+        }
+
+        private async Task WriteOutcomeAsync(RunStore store, string runId)
+        {
+            _runDirectories.Add(store.RunDirectory(Ulid.Parse(runId)));
+            await store.WriteOutcomeAsync(OutcomeFor(runId), CancellationToken.None);
+        }
+
+        private async Task<JsonDocument> GetRunBodyAsync(string runId)
+        {
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}", UriKind.Relative));
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        }
+
+        private static Outcome OutcomeFor(string runId) => new(
+            RunId: Ulid.Parse(runId),
+            ContractId: Ulid.New(),
+            TaskId: Ulid.New(),
+            Result: OutcomeResult.Success,
+            TotalSteps: 1,
+            TotalDurationMs: 1,
+            TotalUsage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0")),
+            SuccessCriteria: [],
+            CriticVerdict: CriticVerdict.Pass,
+            CriticNotes: "ok",
+            FailureHandling: null);
 
         private string RegisterRun()
             => _factory.Services.GetRequiredService<IRunIndex>().Register("detail goal", "wd").RunId;

@@ -28,6 +28,7 @@ namespace AQueen.App.Data.Runs
 
         // AB#828: a governed run with a Success outcome.json but an empty ledger. A real
         // run can end with no ledger entries, but never successfully, so it is not trusted.
+        // AB#832: also any run whose outcome.json.sig is missing or does not verify.
         public const string OutcomeUnbackedReason = "Outcome not backed by ledger (not resumable)";
 
         // AB#838: a run still Pending at startup that was queued longer ago than

@@ -56,6 +56,12 @@ namespace AQueen.Messages
         // Set when the run finished (Succeeded / Failed / Stopped via the engine).
         public Outcome Outcome { get; set; }
 
+        // AB#832: whether the run's outcome.json carries a signature that verifies under the
+        // ledger key. False for a run recorded before AB#832, whose outcome is still served.
+        // Set by GET /api/runs/{runId} only; null (omitted) when there is no outcome.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public bool? OutcomeVerified { get; set; }
+
         // Set when the background execution itself threw before producing an Outcome.
         public string Error { get; set; }
 
