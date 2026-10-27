@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Enums;
 
 namespace AQueen.Messages
@@ -55,6 +56,12 @@ namespace AQueen.Messages
         // Set when the run finished (Succeeded / Failed / Stopped via the engine).
         public Outcome Outcome { get; set; }
 
+        // AB#832: whether the run's outcome.json carries a signature that verifies under the
+        // ledger key. False for a run recorded before AB#832, whose outcome is still served.
+        // Set by GET /api/runs/{runId} only; null (omitted) when there is no outcome.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public bool? OutcomeVerified { get; set; }
+
         // Set when the background execution itself threw before producing an Outcome.
         public string Error { get; set; }
 
@@ -91,5 +98,18 @@ namespace AQueen.Messages
         // Null (omitted) when the run reports nowhere.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string ChannelId { get; set; }
+
+        // AB#839: the acceptance verdict stored on the run when its decision was written, the
+        // reason code (RunAcceptanceReasons) and whether evidence was present. Null, and
+        // omitted from the wire, for a run with no decision or one recorded before AB#839;
+        // GET /api/runs/{runId}/acceptance stays the full record.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public AcceptanceVerdict? Verdict { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string VerdictReason { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public bool? EvidencePresent { get; set; }
     }
 }

@@ -1,5 +1,7 @@
 using AQueen.App.Business.Run;
+using AQueen.App.Cli;
 using AQueen.App.Data;
+using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Repair;
 using AQueen.Types.Configurations;
 using Microsoft.EntityFrameworkCore;
@@ -13,6 +15,15 @@ namespace AQueenApp
     {
         public static void Main(string[] args)
         {
+            // ADR-0024 D3: the owner-run ledger-key verbs run before, and instead of, the host.
+            if (LedgerKeyCommand.IsInvocation(args))
+            {
+                Environment.ExitCode = LedgerKeyCommand.RunAsync(
+                    args, new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory), new UserEnvironmentVariables(), Console.Out, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                return;
+            }
+
             var host = CreateHostBuilder(args).Build();
 
             using (var scope = host.Services.CreateScope())

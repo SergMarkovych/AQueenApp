@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AQueen.Messages;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
@@ -172,6 +173,26 @@ namespace AQueen.App.Data.Runs
                     .SetProperty(x => x.PauseFingerprint, (string)null)) == 1;
         }
 
+        public bool RecordAcceptance(string runId, RunAcceptanceSummary summary, bool onlyIfUnrecorded = false)
+        {
+            var verdict = summary?.Verdict;
+            var reason = summary?.Reason;
+            var evidencePresent = summary?.EvidencePresent;
+
+            using var context = _contextFactory.CreateDbContext();
+            var row = context.Runs.Where(x => x.RunId == runId);
+            if (onlyIfUnrecorded)
+            {
+                row = row.Where(x => x.Verdict == null);
+            }
+
+            return row
+                .ExecuteUpdate(s => s
+                    .SetProperty(x => x.Verdict, verdict)
+                    .SetProperty(x => x.VerdictReason, reason)
+                    .SetProperty(x => x.EvidencePresent, evidencePresent)) == 1;
+        }
+
         // The compare half of every compare-and-swap: the row, only while it is live
         // (RunInterruption.IsLive), or only while it is exactly the expected live status.
         private static IQueryable<RunEntity> Live(AQueenContext context, string runId, RunStatus? expected)
@@ -216,6 +237,9 @@ namespace AQueen.App.Data.Runs
                 ProjectId = entity.ProjectId,
                 Source = entity.Source,
                 ResumedAt = entity.ResumedAt,
+                Acceptance = entity.Verdict is { } verdict
+                    ? new RunAcceptanceSummary(verdict, entity.VerdictReason, entity.EvidencePresent ?? false)
+                    : null,
                 Pause = entity is { Status: RunStatus.Paused, PausedStep: { } step, PausedAt: { } pausedAt, PauseExpiresAt: { } expiresAt }
                     ? new RunPause(step, entity.PausedQuestion ?? string.Empty, pausedAt, expiresAt, entity.PauseFingerprint)
                     : null,

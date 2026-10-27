@@ -50,11 +50,12 @@ public sealed class Queen
     private readonly ContractCompilerMode _compilerMode;
     private readonly IContractCompilerShadow _compilerShadow;
     private readonly IContractCompilerLive _compilerLive;
+    private readonly IRunAcceptanceRecorder _acceptance;
     private readonly ILogger<Queen> _logger;
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, IContractCompilerShadow compilerShadow, IContractCompilerLive compilerLive, ILogger<Queen> logger, BenchNonIsolatedSwitch benchSwitch = null)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, IContractCompilerShadow compilerShadow, IContractCompilerLive compilerLive, IRunAcceptanceRecorder acceptance, ILogger<Queen> logger, BenchNonIsolatedSwitch benchSwitch = null)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -75,6 +76,7 @@ public sealed class Queen
         ArgumentNullException.ThrowIfNull(compilerOptions);
         ArgumentNullException.ThrowIfNull(compilerShadow);
         ArgumentNullException.ThrowIfNull(compilerLive);
+        ArgumentNullException.ThrowIfNull(acceptance);
         ArgumentNullException.ThrowIfNull(logger);
         _planner = planner;
         _critic = critic;
@@ -97,6 +99,7 @@ public sealed class Queen
         _compilerMode = compilerOptions.Value.Mode;
         _compilerShadow = compilerShadow;
         _compilerLive = compilerLive;
+        _acceptance = acceptance;
         _logger = logger;
     }
 
@@ -384,6 +387,7 @@ public sealed class Queen
         // entries it judged (RunStore.cs SignAsync; covered by
         // LedgerChainTests.AcceptanceDecision_LedgerEventRef_IsPopulated_AndChainsToLedgerHead).
         var sealedDecision = await _runStore.WriteAcceptanceAsync(review.Decision, runId, ct).ConfigureAwait(false);
+        RecordAcceptance(runId, sealedDecision);
 
         if (finalFailureHandling is { } failure)
         {
@@ -423,6 +427,20 @@ public sealed class Queen
         catch (Exception ex)
         {
             _logger.LogError(ex, "The compiler shadow failed for run {RunId}; the run continues on the Plan contract.", runId);
+        }
+    }
+
+    // AB#839: the run list's copy of the sealed verdict. The decision is already sealed, so a
+    // failed write is logged rather than failing the run; the list then reads the decision.
+    private void RecordAcceptance(Ulid runId, AcceptanceDecision decision)
+    {
+        try
+        {
+            _acceptance.Record(runId, RunAcceptanceSummary.From(decision));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex, "Recording the acceptance summary of run {RunId} failed; the run list reads its decision instead.", runId);
         }
     }
 

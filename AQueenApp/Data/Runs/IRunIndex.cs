@@ -1,5 +1,6 @@
 using AQueen.Messages;
 using AQueen.Types;
+using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 
@@ -27,6 +28,7 @@ namespace AQueen.App.Data.Runs
 
         // AB#828: a governed run with a Success outcome.json but an empty ledger. A real
         // run can end with no ledger entries, but never successfully, so it is not trusted.
+        // AB#832: also any run whose outcome.json.sig is missing or does not verify.
         public const string OutcomeUnbackedReason = "Outcome not backed by ledger (not resumable)";
 
         // AB#838: a run still Pending at startup that was queued longer ago than
@@ -122,6 +124,10 @@ namespace AQueen.App.Data.Runs
         // age since then, not since CreatedAt, is what makes a Pending run stale.
         public DateTimeOffset? ResumedAt { get; set; }
 
+        // AB#839: the run's acceptance verdict as last recorded (RecordAcceptance); null when no
+        // decision was recorded for it.
+        public RunAcceptanceSummary Acceptance { get; set; }
+
         // The moment the run last asked for an executor: its creation, or its latest resume.
         public DateTimeOffset QueuedAt => ResumedAt is { } resumed && resumed > CreatedAt ? resumed : CreatedAt;
     }
@@ -184,5 +190,10 @@ namespace AQueen.App.Data.Runs
         // ADR-0021 D3: a Paused run whose answer is journaled goes back to Pending (the pause
         // is cleared, ResumedAt is stamped), ready to be enqueued for journal replay.
         bool ResumePaused(string runId);
+
+        // AB#839: stores the run's acceptance summary whatever the run's status (a decision is
+        // written while the run is Running); null clears it. False for an unknown run, and,
+        // with onlyIfUnrecorded, for a run that already has a summary (left as it is).
+        bool RecordAcceptance(string runId, RunAcceptanceSummary summary, bool onlyIfUnrecorded = false);
     }
 }

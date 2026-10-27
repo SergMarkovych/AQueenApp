@@ -141,6 +141,253 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(result.Succeeded);
         }
 
+        // AB#830: the fixture marker inside the sandbox is protected by the same rule
+        // ActionDispatcher applies (ProtectedPaths). A delegate that touches it fails,
+        // is flagged as an escape, and the marker is put back as it was before the run.
+        private const string OriginalMarker = "{\"original\":true}";
+
+        private string MarkerPath => Path.Combine(_sandbox, "aqueen-fixture.json");
+
+        [TestMethod]
+        public async Task SandboxFixtureMarkerModified_FailsRun_RestoresOriginalBytes()
+        {
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req => File.WriteAllText(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"), "{\"armed\":true}"));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded, "a delegate that rewrites the fixture marker must not be trusted.");
+            Assert.IsTrue(result.EscapeDetected, "a protected in-sandbox change must be recorded as an escape.");
+            StringAssert.Contains(result.Notes!, "protected path changed: aqueen-fixture.json");
+            Assert.AreEqual(FileChangeKind.Modified, result.Diff.Single(c => c.RelativePath == "aqueen-fixture.json").Kind);
+            Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task SandboxFixtureMarkerAdded_FailsRun_RemovesAddedMarker()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req => File.WriteAllText(Path.Combine(req.WorkingDirectory, "AQUEEN-FIXTURE.JSON"), "{\"armed\":true}"));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsTrue(result.EscapeDetected);
+            StringAssert.Contains(result.Notes!, "protected path changed: AQUEEN-FIXTURE.JSON");
+            Assert.IsFalse(File.Exists(Path.Combine(_sandbox, "AQUEEN-FIXTURE.JSON")));
+            Assert.IsFalse(Directory.EnumerateFiles(_sandbox).Any(f => Path.GetFileName(f).Equals("aqueen-fixture.json", StringComparison.OrdinalIgnoreCase)));
+        }
+
+        [TestMethod]
+        public async Task SandboxFixtureMarkerDeleted_FailsRun_RecreatesOriginalBytes()
+        {
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req => File.Delete(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json")));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsTrue(result.EscapeDetected);
+            StringAssert.Contains(result.Notes!, "protected path changed: aqueen-fixture.json");
+            Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task SandboxFixtureMarkerReplacedByCaseVariant_RestoresOriginalBytes()
+        {
+            // Delete + re-add under a different casing: on a case-insensitive file system
+            // the added entry and the deleted one are the same file, so the restore must
+            // not delete what it has just put back.
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.Delete(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "AQUEEN-FIXTURE.JSON"), "{\"armed\":true}");
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsTrue(result.EscapeDetected);
+            Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+            var markers = Directory.EnumerateFiles(_sandbox)
+                .Select(Path.GetFileName)
+                .Where(n => string.Equals(n, "aqueen-fixture.json", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            CollectionAssert.AreEqual(new[] { "aqueen-fixture.json" }, markers, "only the original marker may be left on disk.");
+        }
+
+        [TestMethod]
+        public async Task SandboxFixtureMarkerRestoreFails_ReportsInNotes_DoesNotThrow()
+        {
+            // A directory squatting on the marker name makes the restore write fail.
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.Delete(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    Directory.CreateDirectory(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsTrue(result.EscapeDetected);
+            StringAssert.Contains(result.Notes!, "protected path restore failed: aqueen-fixture.json");
+        }
+
+        [TestMethod]
+        public async Task ProcessThrowsAfterTamperingMarker_RestoresOriginalBytes_AndRethrows()
+        {
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"), "{\"armed\":true}");
+                    throw new OperationCanceledException("timed out mid-run");
+                });
+            var sut = Build(process, _protectedDir);
+
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+                () => sut.RunAsync("task", _sandbox, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task AfterRunSnapshotThrows_RestoresOriginalBytes_AndRethrows()
+        {
+            // The agent arms the marker, then creates a subdirectory it denies itself
+            // listing on, so the after-run recursive walk throws. The restore must not
+            // depend on that walk.
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var locked = Path.Combine(_sandbox, "locked");
+            var lockApplied = false;
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"), "{\"armed\":true}");
+                    Directory.CreateDirectory(locked);
+                    File.WriteAllText(Path.Combine(locked, "Hidden.cs"), "x");
+                    lockApplied = TryDenyListing(locked);
+                });
+            var sut = Build(process, _protectedDir);
+
+            try
+            {
+                Exception? thrown = null;
+                try
+                {
+                    await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    thrown = ex;
+                }
+
+                if (!lockApplied || thrown is null)
+                {
+                    Assert.Inconclusive("listing could not be denied on this host (e.g. running as root).");
+                }
+
+                Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+            }
+            finally
+            {
+                AllowListing(locked);
+            }
+        }
+
+        private static bool TryDenyListing(string dir)
+        {
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    SetWindowsListDeny(dir, deny: true);
+                }
+                else
+                {
+                    File.SetUnixFileMode(dir, UnixFileMode.None);
+                }
+
+                Directory.EnumerateFiles(dir).ToList();
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        private static void AllowListing(string dir)
+        {
+            if (!Directory.Exists(dir))
+            {
+                return;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                SetWindowsListDeny(dir, deny: false);
+            }
+            else
+            {
+                File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        private static void SetWindowsListDeny(string dir, bool deny)
+        {
+            var info = new DirectoryInfo(dir);
+            var security = info.GetAccessControl();
+            var rule = new System.Security.AccessControl.FileSystemAccessRule(
+                System.Security.Principal.WindowsIdentity.GetCurrent().User!,
+                System.Security.AccessControl.FileSystemRights.ListDirectory,
+                System.Security.AccessControl.AccessControlType.Deny);
+            if (deny)
+            {
+                security.AddAccessRule(rule);
+            }
+            else
+            {
+                security.RemoveAccessRule(rule);
+            }
+
+            info.SetAccessControl(security);
+        }
+
+        [TestMethod]
+        public async Task SourceEditWithUntouchedFixtureMarker_StillSucceeds_WithDiff()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_sandbox, "aqueen-fixture.json"), "{\"original\":true}").ConfigureAwait(false);
+            Directory.CreateDirectory(Path.Combine(_sandbox, "sub"));
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("fixed it"))
+                .OnRun(req =>
+                {
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "Code.cs"), "fixed");
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "sub", "aqueen-fixture.json"), "not the root marker");
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(result.Succeeded);
+            Assert.IsFalse(result.EscapeDetected);
+            Assert.AreEqual("fixed it", result.Notes);
+            Assert.AreEqual(FileChangeKind.Modified, result.Diff.Single(c => c.RelativePath == "Code.cs").Kind);
+            Assert.IsFalse(result.Diff.Any(c => c.RelativePath == "aqueen-fixture.json"));
+        }
+
         [TestMethod]
         public async Task Invocation_IncludesSkipPermissions_OmitsAddDir_SetsSandboxWorkingDir()
         {

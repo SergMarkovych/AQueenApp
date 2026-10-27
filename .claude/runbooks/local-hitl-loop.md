@@ -64,7 +64,16 @@ For auth the hook sends `X-Comms-Api-Key`, preferring the `COMMS_API_KEY` env va
 
 ## 6. Telegram v1: one-command bring-up (AB#806)
 
-Sections 2-3 in one step. Prereqs: Comms' `appsettings.Development.json` filled in (section 2) and the `AQUEEN_LEDGER_HMAC_KEY` **User** env var set (runs fail closed without it).
+Sections 2-3 in one step. Prereqs: Comms' `appsettings.Development.json` filled in (section 2) and the ledger HMAC key in the host-only store (runs fail closed without it).
+
+**Ledger key (ADR-0024 D3).** The key lives in a DPAPI CurrentUser store at `%LOCALAPPDATA%\AQueen\secrets`, ACL'd to your user only. Move it there once from the old `AQUEEN_LEDGER_HMAC_KEY` **User** env var:
+
+```powershell
+./scripts/migrate-ledger-key.ps1          # store it, re-verify every chained ledger with the stored key, then delete the User env var
+./scripts/migrate-ledger-key.ps1 -Init    # new host with no key anywhere: generate one straight into the store
+```
+
+The migration deletes nothing unless the stored key verifies every chained ledger under `AQueenApp/runs` (it prints the count; a ledger chained with another key aborts it) (`-RunsRoot` to point elsewhere, `-AllowNoLedger` for a host that never wrote one). Re-running it is safe. Restart shells started before it: they still hold the old copy. Until you migrate, `run-local.ps1` still injects the User env var and warns. With `GovernanceLanes:RunCodeIsolationAttested=true` the host refuses to start while the key is in its environment, persisted in the User or Machine env scope, or missing from the store. Limit: code running as your own user can still decrypt the store; Phase 3 (a separate run identity) closes that.
 
 ```powershell
 ./scripts/run-local.ps1 -DefaultWorkingDir D:/Git/SomeRepo                    # claude-cli (sonnet, $5 / 15 min budget)
@@ -96,4 +105,4 @@ Runs started from the UI/API report to Telegram the same way when `POST /api/run
 - Port is **5113 everywhere** — if you see `5080`/`5001` in any config, it predates AB#549/AB#550; fix it to 5113.
 - All three actors must share the same `ApiKey`; a mismatch fails closed (401), it does not fall open.
 - **Compile clarifies (ADR-0022, `ContractCompiler:Mode=Live`) must go to private owner chats.** A compile clarify accepts its answer only from the run's owner channel: the channel it is bound to, or `InboxConsumer:ChannelId` for an unbound run. Comms reports no sender id, so the channel is the only identity check. In a group bound to a channel, any member could answer and steer the compiled contract. Bind runs only to private one-to-one chats with the owner, and set `InboxConsumer:ChannelId` to one before using Live. With an empty `ChannelId`, an HTTP-started Live run cannot be clarified and stops on `clarify_timeout`. `POST /api/runs/{id}/answer` returns 403 for a compile clarify. Checking the Telegram `from.id` of the sender is a follow-up.
-- `ContractCompiler:Mode=Live` also requires `AQUEEN_LEDGER_HMAC_KEY`; without it the host refuses to start.
+- `ContractCompiler:Mode=Live` also requires the ledger HMAC key (host-only store, or the `AQUEEN_LEDGER_HMAC_KEY` env var before migration); without it the host refuses to start.

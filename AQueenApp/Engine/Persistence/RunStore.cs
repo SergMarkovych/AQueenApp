@@ -17,6 +17,7 @@ namespace AQueen.App.Engine.Persistence;
 //   runs/<runId>/contract.json   — sealed contract (immutable)
 //   runs/<runId>/ledger.jsonl    — append-only, one entry per loop iteration
 //   runs/<runId>/outcome.json    — machine-readable summary (canon)
+//   runs/<runId>/outcome.json.sig — AB#832 HMAC over outcome.json's exact bytes (ledger key)
 //   runs/<runId>/outcome.md      — deterministic rendering of outcome.json
 //   runs/<runId>/artifacts/      — captured failures, snapshots
 //   runs/<runId>/compile-shadow.json — ADR-0022 Phase 3 shadow compile (Shadow mode only)
@@ -38,6 +39,11 @@ public sealed class RunStore
     // AB#828: outcome.json is read back only by the startup scan; a real one is a few KB.
     internal const int MaxOutcomeBytes = 1024 * 1024;
 
+    // AB#832: a signature is 64 hex characters; anything longer is not one.
+    private const int MaxOutcomeSignatureBytes = 256;
+
+    public const string OutcomeSignatureFileName = "outcome.json.sig";
+
     private readonly string _runsRoot;
 
     // AB#754: when present, ledger appends are HMAC hash-chained and reads/resume
@@ -46,11 +52,16 @@ public sealed class RunStore
     // production DI graph, which always injects the signer.
     private readonly ILedgerChainSigner? _chainSigner;
 
-    public RunStore(string runsRoot, ILedgerChainSigner? chainSigner = null)
+    // AB#832: signs outcome.json. Production always injects it; when null (test instances
+    // only) outcomes are written unsigned and never read back as verified.
+    private readonly IOutcomeSigner? _outcomeSigner;
+
+    public RunStore(string runsRoot, ILedgerChainSigner? chainSigner = null, IOutcomeSigner? outcomeSigner = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(runsRoot);
         _runsRoot = runsRoot;
         _chainSigner = chainSigner;
+        _outcomeSigner = outcomeSigner;
     }
 
     public string RunDirectory(Ulid runId) => Path.Combine(_runsRoot, runId.Value);
@@ -414,8 +425,18 @@ public sealed class RunStore
 
         // Atomic: the dispatcher rewrites an existing outcome.json to record a failed
         // post-verdict memory write, and a torn rewrite must never destroy the canon.
-        var json = JsonSerializer.Serialize(outcome, AQueenJson.Indented);
+        // AB#832: signed over the exact bytes written, before anything is written, so a
+        // missing key fails loud without leaving an unsigned outcome. The .sig lands after
+        // outcome.json: a kill between the two swaps leaves an outcome that does not verify.
+        var json = Utf8NoBom.GetBytes(JsonSerializer.Serialize(outcome, AQueenJson.Indented));
+        var signature = _outcomeSigner is null
+            ? null
+            : await _outcomeSigner.SignAsync(outcome.RunId, json, ct).ConfigureAwait(false);
         await WriteAtomicAsync(Path.Combine(dir, "outcome.json"), json, ct).ConfigureAwait(false);
+        if (signature is not null)
+        {
+            await WriteAtomicAsync(Path.Combine(dir, OutcomeSignatureFileName), signature, ct).ConfigureAwait(false);
+        }
 
         var markdown = RenderMarkdown(outcome);
         await WriteAtomicAsync(Path.Combine(dir, "outcome.md"), markdown, ct).ConfigureAwait(false);
@@ -645,12 +666,15 @@ public sealed class RunStore
     // AB#813: contract.json / acceptance.json / diff.json are read by the run API while
     // the run is live. These artifacts are execution truth: a failed write or swap
     // removes the stray .tmp and rethrows — never best-effort.
-    private static async Task WriteAtomicAsync(string path, string contents, CancellationToken ct)
+    private static Task WriteAtomicAsync(string path, string contents, CancellationToken ct)
+        => WriteAtomicAsync(path, Utf8NoBom.GetBytes(contents), ct);
+
+    private static async Task WriteAtomicAsync(string path, byte[] contents, CancellationToken ct)
     {
         var tmp = path + ".tmp";
         try
         {
-            await File.WriteAllTextAsync(tmp, contents, Utf8NoBom, ct).ConfigureAwait(false);
+            await File.WriteAllBytesAsync(tmp, contents, ct).ConfigureAwait(false);
             SwapIntoPlace(tmp, path);
         }
         catch
@@ -726,28 +750,100 @@ public sealed class RunStore
     }
 
     // AB#828: the run's recorded Outcome, or null when outcome.json is missing, empty,
-    // larger than MaxOutcomeBytes, unreadable, or not this run's outcome. WriteOutcomeAsync writes in place, so a
-    // kill mid-write can leave a torn document; that reads as no outcome.
-    public Outcome? TryReadOutcome(Ulid runId)
+    // larger than MaxOutcomeBytes, unreadable, or not this run's outcome. AB#832: Verified
+    // says whether outcome.json.sig verifies over the exact bytes that were parsed.
+    public async Task<OutcomeReadResult?> TryReadOutcomeAsync(Ulid runId, CancellationToken ct)
     {
-        var path = Path.Combine(RunDirectory(runId), "outcome.json");
-        if (!File.Exists(path))
+        var json = await TryReadSharedAsync(Path.Combine(RunDirectory(runId), "outcome.json"), MaxOutcomeBytes, ct)
+            .ConfigureAwait(false);
+        if (json is null)
         {
             return null;
         }
 
+        Outcome? outcome;
         try
         {
-            using var stream = OpenProgressForRead(path);
-            if (stream.Length == 0 || stream.Length > MaxOutcomeBytes)
-            {
-                return null;
-            }
-
-            var outcome = JsonSerializer.Deserialize<Outcome>(stream, AQueenJson.Options);
-            return outcome is not null && outcome.RunId == runId && Enum.IsDefined(outcome.Result) ? outcome : null;
+            outcome = JsonSerializer.Deserialize<Outcome>(json, AQueenJson.Options);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        if (outcome is null || outcome.RunId != runId || !Enum.IsDefined(outcome.Result))
+        {
+            return null;
+        }
+
+        return new OutcomeReadResult(outcome, await OutcomeSignatureVerifiesAsync(runId, json, ct).ConfigureAwait(false));
+    }
+
+    // AB#832: true only when outcome.json and outcome.json.sig are both there and the
+    // signature verifies. An unreadable file or an unconfigured key reads as false.
+    public async Task<bool> VerifyOutcomeAsync(Ulid runId, CancellationToken ct)
+    {
+        var json = await TryReadSharedAsync(Path.Combine(RunDirectory(runId), "outcome.json"), MaxOutcomeBytes, ct)
+            .ConfigureAwait(false);
+        return json is not null && await OutcomeSignatureVerifiesAsync(runId, json, ct).ConfigureAwait(false);
+    }
+
+    // AB#832: ReadOutcomeAsync plus the signature check over the same bytes. Throws on a
+    // missing, unreadable or null document, as ReadOutcomeAsync does.
+    public async Task<OutcomeReadResult> ReadOutcomeWithVerificationAsync(Ulid runId, CancellationToken ct)
+    {
+        var json = await File.ReadAllBytesAsync(Path.Combine(RunDirectory(runId), "outcome.json"), ct).ConfigureAwait(false);
+        var outcome = JsonSerializer.Deserialize<Outcome>(json, AQueenJson.Options)
+            ?? throw new InvalidDataException($"outcome.json for run {runId.Value} deserialized to null.");
+        return new OutcomeReadResult(outcome, await OutcomeSignatureVerifiesAsync(runId, json, ct).ConfigureAwait(false));
+    }
+
+    private async Task<bool> OutcomeSignatureVerifiesAsync(Ulid runId, byte[] outcomeJson, CancellationToken ct)
+    {
+        if (_outcomeSigner is null)
+        {
+            return false;
+        }
+
+        var signature = await TryReadSharedAsync(
+            Path.Combine(RunDirectory(runId), OutcomeSignatureFileName), MaxOutcomeSignatureBytes, ct).ConfigureAwait(false);
+        if (signature is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            return await _outcomeSigner.VerifyAsync(runId, outcomeJson, Encoding.ASCII.GetString(signature), ct)
+                .ConfigureAwait(false);
+        }
+        catch (InvalidOperationException)
+        {
+            // The ledger key is not configured, so nothing verifies (fail closed).
+            return false;
+        }
+    }
+
+    // The file's bytes, or null when it is missing, empty, larger than maxBytes or
+    // unreadable. Opened like the progress reader, so a concurrent swap is never blocked.
+    private static async Task<byte[]?> TryReadSharedAsync(string path, int maxBytes, CancellationToken ct)
+    {
+        try
+        {
+            var stream = OpenProgressForRead(path);
+            await using (stream.ConfigureAwait(false))
+            {
+                if (stream.Length == 0 || stream.Length > maxBytes)
+                {
+                    return null;
+                }
+
+                var bytes = new byte[stream.Length];
+                await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+                return bytes;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
         }

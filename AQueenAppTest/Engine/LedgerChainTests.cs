@@ -253,9 +253,9 @@ namespace AQueen.Tests.EnginePersistence
         [DataRow(false, RunStatus.Succeeded)]
         public async Task Close_RunningRunWithOutcome_TrustsTheOutcomeOnlyWhenItsLedgerVerifies(bool tamper, RunStatus expected)
         {
-            // Arrange — the run recorded a Success outcome; its ledger is clean or tampered.
+            // Arrange — the run recorded a signed (AB#832) Success outcome; its ledger is clean or tampered.
             var runId = await SeedResumableRun(tamper).ConfigureAwait(false);
-            var runStore = new RunStore(_runsRoot, Signer());
+            var runStore = new RunStore(_runsRoot, Signer(), new HmacOutcomeSigner(Signer()));
             await runStore.WriteOutcomeAsync(
                 AQueen.Tests.TestBase.LedgerEntries.Outcome(Ulid.Parse(runId), OutcomeResult.Success), CancellationToken.None)
                 .ConfigureAwait(false);
@@ -464,6 +464,8 @@ namespace AQueen.Tests.EnginePersistence
             public bool MarkPaused(string runId, RunPause pause) => throw new NotSupportedException();
 
             public bool ResumePaused(string runId) => throw new NotSupportedException();
+
+            public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false) => throw new NotSupportedException();
         }
     }
 }

@@ -1,3 +1,4 @@
+using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -6,7 +7,7 @@ namespace AQueen.Tests.Engine
 {
     // AB#818: a child that runs repo code (run_tests, criteria verification, reference
     // tests) must not inherit host secrets, while restore / SDK variables survive.
-    // Only ProcessStartInfo objects are built here; no process is started.
+    // Only launch environments are built here; no process is started.
     [TestClass]
     public class ChildEnvironmentTests
     {
@@ -36,6 +37,17 @@ namespace AQueen.Tests.Engine
         [DataRow("gh_pat")]
         [DataRow("MY_PASSWD")]
         [DataRow("AZURE_CREDENTIAL_FILE")]
+        [DataRow("IDENTITY_ENDPOINT")]
+        [DataRow("IDENTITY_HEADER")]
+        [DataRow("identity_header")]
+        [DataRow("IDENTITY_SERVER_THUMBPRINT")]
+        [DataRow("IMDS_ENDPOINT")]
+        [DataRow("MSI_ENDPOINT")]
+        [DataRow("MSI_SECRET")]
+        [DataRow("AZURE_FEDERATED_TOKEN_FILE")]
+        [DataRow("AZURE_CLIENT_CERTIFICATE_PATH")]
+        [DataRow("AZURE_CLIENT_CERTIFICATE_PASSWORD")]
+        [DataRow("DOTNET_IDENTITY_HEADER")]
         public void Scrub_SecretName_Removed(string name)
         {
             // Retrieve
@@ -82,8 +94,35 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(environment.ContainsKey(name));
         }
 
+        // AB#850: with these a child could mint the app's managed-identity token. The
+        // Claude CLI delegate keeps its own scrub, which takes the host-credential subset.
         [TestMethod]
-        public void ProcessRunner_CreateStartInfo_ScrubsInheritedSecrets()
+        [DataRow("IDENTITY_ENDPOINT")]
+        [DataRow("IDENTITY_HEADER")]
+        [DataRow("IDENTITY_SERVER_THUMBPRINT")]
+        [DataRow("IMDS_ENDPOINT")]
+        [DataRow("MSI_ENDPOINT")]
+        [DataRow("MSI_SECRET")]
+        [DataRow("AZURE_FEDERATED_TOKEN_FILE")]
+        [DataRow("AZURE_CLIENT_CERTIFICATE_PATH")]
+        [DataRow("AZURE_CLIENT_CERTIFICATE_PASSWORD")]
+        public void ManagedIdentityName_IsHostCredential_AndClaudeCliScrubsIt(string name)
+        {
+            // Retrieve
+            var environment = new System.Collections.Specialized.StringDictionary { [name] = "x", ["PATH"] = "p" };
+
+            // Capture
+            var isHostCredential = ChildEnvironment.IsHostCredential(name);
+            ClaudeCliProcess.ScrubSensitiveEnv(environment);
+
+            // Assert
+            Assert.IsTrue(isHostCredential);
+            Assert.IsFalse(environment.ContainsKey(name));
+            Assert.IsTrue(environment.ContainsKey("PATH"));
+        }
+
+        [TestMethod]
+        public void ProcessLauncher_BuildEnvironment_ScrubsInheritedSecrets()
         {
             // Retrieve
             var names = InheritedNames();
@@ -91,10 +130,10 @@ namespace AQueen.Tests.Engine
             try
             {
                 // Capture
-                var psi = ProcessRunner.CreateStartInfo("dotnet test", Path.GetTempPath());
+                var environment = ProcessLauncher.BuildEnvironment(ProcessLaunch.ForCommand("dotnet test", Path.GetTempPath(), TimeSpan.FromMinutes(1)));
 
                 // Assert
-                AssertScrubbed(psi.Environment, names);
+                AssertScrubbed(environment, names);
             }
             finally
             {
@@ -103,7 +142,7 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void ReferenceTestsRunner_CreateStartInfo_ScrubsInheritedSecrets()
+        public void ReferenceTestsRunner_CreateLaunch_ScrubsInheritedSecrets()
         {
             // Retrieve
             var names = InheritedNames();
@@ -111,13 +150,14 @@ namespace AQueen.Tests.Engine
             try
             {
                 // Capture
-                var psi = ReferenceTestsRunner.CreateStartInfo(
+                var launch = ReferenceTestsRunner.CreateLaunch(
                     Path.GetTempPath(),
-                    new ReferenceTestsInvocation(Path.GetTempPath(), "dotnet", ["test"]));
+                    new ReferenceTestsInvocation(Path.GetTempPath(), "dotnet", ["test"]),
+                    TimeSpan.FromMinutes(1));
 
                 // Assert
-                AssertScrubbed(psi.Environment, names);
-                CollectionAssert.AreEqual(new[] { "test" }, psi.ArgumentList.ToArray());
+                AssertScrubbed(ProcessLauncher.BuildEnvironment(launch), names);
+                CollectionAssert.AreEqual(new[] { "test" }, launch.ArgumentList.ToArray());
             }
             finally
             {

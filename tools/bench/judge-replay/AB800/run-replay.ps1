@@ -1,6 +1,6 @@
 param([string]$Manifest, [string]$Out, [int]$Parallelism = 4, [string]$Variants = "current,adversarial")
 $ErrorActionPreference = 'Stop'
-$env:AQUEEN_LEDGER_HMAC_KEY = [Environment]::GetEnvironmentVariable('AQUEEN_LEDGER_HMAC_KEY', 'User')
+# ADR-0024 D3: the ledger key comes from the host-only store (scripts/migrate-ledger-key.ps1), not the User env var.
 $env:ModelGateway__Provider = 'claude-cli'
 $env:ClaudeCliSettings__Model = 'sonnet'
 $env:ClaudeCliSettings__TimeoutSeconds = '240'

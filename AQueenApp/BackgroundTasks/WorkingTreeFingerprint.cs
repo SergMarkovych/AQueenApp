@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using AQueen.App.Engine.Runtime;
@@ -24,9 +23,12 @@ namespace AQueen.App.BackgroundTasks
     // Bounded: the work runs while a resume holds the pause gate and inside the inbox loop,
     // so past MaxFiles paths or MaxBytes of content to hash it gives up and returns null
     // (the tree is too large to verify, which refuses the resume). Cancellation is honoured.
-    // Singleton: stateless.
-    public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger) : IWorkingTreeFingerprint
+    // Singleton: stateless. git runs through the process launcher (AB#845, ADR-0024 D1: the
+    // host's own git too), in a kill-on-close job like every other child.
+    public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger, IProcessLauncher launcher = null) : IWorkingTreeFingerprint
     {
+        private readonly IProcessLauncher _launcher = launcher ?? ProcessLauncher.Shared;
+
         internal static readonly TimeSpan GitTimeout = TimeSpan.FromSeconds(30);
 
         public const int DefaultMaxFiles = 5_000;
@@ -64,7 +66,7 @@ namespace AQueen.App.BackgroundTasks
         }
 
         // Null when the dir is not inside a git work tree with a commit (or git is missing).
-        private static async Task<string> GitFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
+        private async Task<string> GitFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
         {
             var revParse = await RunGitAsync(workingDir, ["rev-parse", "--show-toplevel", "--verify", "HEAD"], ct).ConfigureAwait(false);
             if (revParse is null)
@@ -79,9 +81,13 @@ namespace AQueen.App.BackgroundTasks
             }
 
             var (topLevel, head) = (lines[0], lines[1]);
+
+            // --ignore-submodules=dirty: a submodule's own work tree would be statused by a
+            // child git whose filter drivers HostGit never neutralised (AB#850). A moved
+            // submodule commit still shows; edits inside a submodule do not.
             var status = await RunGitAsync(
                     workingDir,
-                    ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
+                    ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=dirty", "--", "."],
                     ct)
                 .ConfigureAwait(false)
                 ?? throw new InvalidOperationException("git status failed in a git work tree.");
@@ -172,70 +178,9 @@ namespace AQueen.App.BackgroundTasks
 
         private static string Sha256(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
-        // Stdout of a git command that exited 0, else null. No shell; the host's secrets are
-        // scrubbed from git's environment as for every child the runtime starts.
-        private static async Task<string> RunGitAsync(string workingDir, string[] arguments, CancellationToken ct)
-        {
-            var psi = new ProcessStartInfo("git")
-            {
-                WorkingDirectory = workingDir,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-            };
-            foreach (var argument in arguments)
-            {
-                psi.ArgumentList.Add(argument);
-            }
-
-            ChildEnvironment.Scrub(psi.Environment);
-            psi.Environment["GIT_OPTIONAL_LOCKS"] = "0";
-
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(GitTimeout);
-            using var process = new Process { StartInfo = psi };
-            try
-            {
-                process.Start();
-            }
-            catch (Win32Exception)
-            {
-                return null;
-            }
-
-            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
-            var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
-            try
-            {
-                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-                var output = await stdout.ConfigureAwait(false);
-                await stderr.ConfigureAwait(false);
-                return process.ExitCode == 0 ? output : null;
-            }
-            catch (OperationCanceledException)
-            {
-                Kill(process);
-                if (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-
-                throw new InvalidOperationException($"git {arguments[0]} did not finish within {GitTimeout}.");
-            }
-        }
-
-        private static void Kill(Process process)
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-                // It exited meanwhile.
-            }
-        }
+        // AB#850: every host git call goes through HostGit, which keeps repo config from
+        // running a program as the host; AB#845: HostGit starts git through the launcher.
+        private Task<string> RunGitAsync(string workingDir, string[] arguments, CancellationToken ct)
+            => HostGit.RunAsync(_launcher, workingDir, arguments, GitTimeout, ct);
     }
 }

@@ -26,6 +26,10 @@ namespace AQueen.Messages
 
         // The last-resort claude-cli escalation delegate (AB#546).
         public SystemModelEscalationMessage Escalation { get; set; }
+
+        // AB#839: when the host process started (UTC). A value other than the one a client
+        // saw before means the server restarted in between.
+        public DateTimeOffset HostStartedAt { get; set; }
     }
 
     public class SystemModelFallbackMessage

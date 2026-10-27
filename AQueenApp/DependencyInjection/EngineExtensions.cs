@@ -23,7 +23,15 @@ public static partial class ServicesExtensions
     public static void AddAgentEngine(this IServiceCollection services, IConfiguration configuration)
     {
         // Infrastructure shared by every provider.
-        services.AddSingleton<ISecretProvider, EnvVarSecretProvider>();
+        services.AddProcessLauncher();
+        // ADR-0024 D3: the ledger HMAC key comes from the host-only DPAPI store; the
+        // environment variable is a fallback, refused under RunCodeIsolationAttested. The
+        // guard is registered before every hosted service that reads the key, so a refused
+        // key source stops startup first.
+        services.AddSingleton<IHostSecretStore>(_ => new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory));
+        services.AddSingleton<ISecretProvider, HostSecretProvider>();
+        services.AddSingleton<IUserEnvironmentVariables, UserEnvironmentVariables>();
+        services.AddHostedService<LedgerKeySourceStartupGuard>();
         services.AddSingleton<ModelPricingTable>();
 
         // AB#754: the ledger hash-chain signer. Keyed by a secret resolved lazily via
@@ -31,9 +39,13 @@ public static partial class ServicesExtensions
         // a run that appends to the ledger fails loud (fail-closed) if it is unset.
         services.AddSingleton<ILedgerChainSigner, HmacLedgerChainSigner>();
 
+        // AB#832: outcome.json is signed with the same key, through the ledger signer.
+        services.AddSingleton<IOutcomeSigner, HmacOutcomeSigner>();
+
         // AB#754: RunStore is chained in production (signer injected); AB#753: the
         // content-addressed blob store shares the same runs/ tree.
-        services.AddSingleton(sp => new RunStore("runs", sp.GetRequiredService<ILedgerChainSigner>()));
+        services.AddSingleton(sp => new RunStore(
+            "runs", sp.GetRequiredService<ILedgerChainSigner>(), sp.GetRequiredService<IOutcomeSigner>()));
         services.AddSingleton<IContentStore>(_ => new FileContentStore("runs"));
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
         services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();
@@ -173,7 +185,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IOptions<EscalationSettings>>(),
             sp.GetRequiredService<ICompensator>(),
             sp.GetRequiredService<IRunPhaseRecorder>(),
-            sp.GetRequiredService<IOptions<ContractBudgetOptions>>()));
+            sp.GetRequiredService<IOptions<ContractBudgetOptions>>(),
+            sp.GetRequiredService<IProcessLauncher>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
