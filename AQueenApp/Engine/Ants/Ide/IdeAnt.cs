@@ -156,6 +156,9 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#843: the cap on one criterion command run (ContractBudgets:CriterionRunTimeoutMinutes).
     private readonly TimeSpan _criterionRunTimeout;
 
+    // AB#845: every test / criterion run goes through the launcher (kill-on-close job).
+    private readonly IProcessLauncher _launcher;
+
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
     // (the pure-spine path stays byte-identical — the delegate is never called).
@@ -188,10 +191,11 @@ public sealed class IdeAnt : IExecutionAnt
         IOptions<EscalationSettings>? escalationOptions = null,
         ICompensator? compensator = null,
         IRunPhaseRecorder? phaseRecorder = null,
-        IOptions<ContractBudgetOptions>? budgetOptions = null)
+        IOptions<ContractBudgetOptions>? budgetOptions = null,
+        IProcessLauncher? processLauncher = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
             inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
-            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout)
+            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher)
     {
     }
 
@@ -245,7 +249,8 @@ public sealed class IdeAnt : IExecutionAnt
         EscalationSettings? escalationSettings = null,
         ICompensator? compensator = null,
         IRunPhaseRecorder? phaseRecorder = null,
-        TimeSpan? criterionRunTimeout = null)
+        TimeSpan? criterionRunTimeout = null,
+        IProcessLauncher? processLauncher = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -266,6 +271,7 @@ public sealed class IdeAnt : IExecutionAnt
         _compensator = compensator ?? new Compensator(runStore);
         _phaseRecorder = phaseRecorder ?? new UnrecordedRunPhases();
         _criterionRunTimeout = criterionRunTimeout is { } cap && cap > TimeSpan.Zero ? cap : CriterionCommands.DefaultRunTimeout;
+        _launcher = processLauncher ?? ProcessLauncher.Shared;
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -383,8 +389,8 @@ public sealed class IdeAnt : IExecutionAnt
 
         var workingDir = contract.Environment.WorkingDir;
 
-        var verify = await ProcessRunner
-            .RunAsync(contract.Environment.TestCommand, workingDir, ct)
+        var verify = await _launcher
+            .RunAsync(ProcessLaunch.ForCommand(contract.Environment.TestCommand, workingDir, _criterionRunTimeout), ct)
             .ConfigureAwait(false);
 
         var fileUnchangedGlob = FindFileUnchangedGlob(contract);
@@ -467,8 +473,8 @@ public sealed class IdeAnt : IExecutionAnt
         // test command for a fresh exit code, then evaluate the contract's success
         // criteria against the run-start baseline. No weaker "exit 0" shortcut —
         // AllPass is the same gate a converged loop step passes through.
-        var verify = await ProcessRunner
-            .RunAsync(contract.Environment.TestCommand, workingDir, ct)
+        var verify = await _launcher
+            .RunAsync(ProcessLaunch.ForCommand(contract.Environment.TestCommand, workingDir, _criterionRunTimeout), ct)
             .ConfigureAwait(false);
         var fileUnchangedGlob = FindFileUnchangedGlob(contract);
         // Re-verify the tests-untouched criterion against the ORIGINAL run-start
@@ -560,8 +566,8 @@ public sealed class IdeAnt : IExecutionAnt
             .RunActivityAsync(0, "verify",
                 async token =>
                 {
-                    var run = await ProcessRunner
-                        .RunAsync(contract.Environment.TestCommand, workingDir, token)
+                    var run = await _launcher
+                        .RunAsync(ProcessLaunch.ForCommand(contract.Environment.TestCommand, workingDir, _criterionRunTimeout), token)
                         .ConfigureAwait(false);
                     return new VerifyResult(run.ExitCode, TrimOutput(run));
                 },
@@ -980,8 +986,8 @@ public sealed class IdeAnt : IExecutionAnt
                     .RunActivityAsync(step, "verify",
                         async token =>
                         {
-                            var verifyTest = await ProcessRunner
-                                .RunAsync(contract.Environment.TestCommand, workingDir, token)
+                            var verifyTest = await _launcher
+                                .RunAsync(ProcessLaunch.ForCommand(contract.Environment.TestCommand, workingDir, _criterionRunTimeout), token)
                                 .ConfigureAwait(false);
                             return new VerifyResult(verifyTest.ExitCode, null);
                         },
@@ -1454,7 +1460,7 @@ public sealed class IdeAnt : IExecutionAnt
     // against an already-mutated working dir.
     // Each run is bounded by runTimeout, read when the run starts: the smaller of the
     // criterion run cap and the run's remaining time limit.
-    private static CriterionCommands JournaledCriterionCommands(
+    private CriterionCommands JournaledCriterionCommands(
         RunJournalContext journal,
         ExecutionContract contract,
         int step,
@@ -1466,7 +1472,7 @@ public sealed class IdeAnt : IExecutionAnt
         {
             var (run, _) = await journal
                 .RunActivityAsync(step, CriterionRunKind + TestBaseline.NormalizeCommand(command),
-                    t => CriterionCommands.RunAsync(command, workingDir, runTimeout(), t), token)
+                    t => CriterionCommands.RunAsync(_launcher, command, workingDir, runTimeout(), t), token)
                 .ConfigureAwait(false);
             return run;
         });
@@ -1477,7 +1483,7 @@ public sealed class IdeAnt : IExecutionAnt
     {
         var workingDir = contract.Environment.WorkingDir;
         return CriterionCommands.For(contract, testExitCode,
-            (command, token) => CriterionCommands.RunAsync(command, workingDir, _criterionRunTimeout, token));
+            (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token));
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
@@ -1776,7 +1782,7 @@ public sealed class IdeAnt : IExecutionAnt
     private static string FormatExitCode(int? exitCode)
         => exitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
 
-    private static string TrimOutput(ProcessRunner.ProcessOutcome outcome)
+    private static string TrimOutput(ProcessOutcome outcome)
     {
         var combined = outcome.Stdout + outcome.Stderr;
         const int max = 4000;

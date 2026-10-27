@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using AQueen.App.Business.Run;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types.Configurations;
@@ -20,8 +19,11 @@ namespace AQueen.App.Engine.Repair;
 //   3. Mirrors the contents of `Source` into `<workingDir>/tests/`
 //      (overwriting agent-authored tests), skipping symlinks / junctions and
 //      refusing any target that resolves outside the working dir.
-//   4. Spawns the allowed command (no shell, host secrets removed from the
-//      child environment by ChildEnvironment) with `<workingDir>` as cwd.
+//   4. Runs the allowed command through the process launcher (no shell, host
+//      secrets removed from the child environment by ChildEnvironment, the whole
+//      process tree in a kill-on-close job, AB#845) with `<workingDir>` as cwd,
+//      bounded by the criterion-run cap (ContractBudgets:CriterionRunTimeoutMinutes);
+//      a run that hits it fails the criterion.
 //   5. Compares the exit code to `Expected`; writes Pass / Fail into
 //      the criterion-result for that criterion.
 //
@@ -37,7 +39,9 @@ namespace AQueen.App.Engine.Repair;
 public sealed class ReferenceTestsRunner(
     IReferenceTestsPolicy policy,
     IOptions<ContractCompilerOptions> compilerOptions,
-    ILogger<ReferenceTestsRunner> logger) : IReferenceTestsRunner
+    ILogger<ReferenceTestsRunner> logger,
+    IOptions<ContractBudgetOptions> budgets = null,
+    IProcessLauncher launcher = null) : IReferenceTestsRunner
 {
     private static readonly EnumerationOptions MirrorEnumeration = new()
     {
@@ -50,6 +54,8 @@ public sealed class ReferenceTestsRunner(
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities =
         (compilerOptions ?? throw new ArgumentNullException(nameof(compilerOptions))).Value.RequireActionCapabilities();
     private readonly ILogger<ReferenceTestsRunner> _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+    private readonly TimeSpan _timeout = (budgets?.Value ?? new ContractBudgetOptions()).CriterionRunTimeout;
+    private readonly IProcessLauncher _launcher = launcher ?? ProcessLauncher.Shared;
 
     // No holdout roots: any reference-test criterion fails. For call sites built
     // without DI whose contracts carry no reference tests.
@@ -158,54 +164,30 @@ public sealed class ReferenceTestsRunner(
             return false;
         }
 
-        var psi = CreateStartInfo(workingDir, invocation);
-        using var proc = Process.Start(psi);
-        if (proc is null) { return false; }
-
-        // Drain stdout/stderr IN PARALLEL with the wait. RedirectStandardOutput
-        // (set above) fills the OS pipe buffer (~4 KB on Windows) and deadlocks
-        // WaitForExit if the parent never reads. `dotnet test` output routinely
-        // exceeds 4 KB. See:
-        // https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.process.standardoutput#remarks
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-        try
+        var outcome = await _launcher.RunAsync(CreateLaunch(workingDir, invocation, _timeout), ct).ConfigureAwait(false);
+        if (outcome.TimedOut)
         {
-            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
-            await stdoutTask.ConfigureAwait(false);
-            await stderrTask.ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            try { proc.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-            throw;
+            _logger.LogWarning("Reference tests timed out after {Timeout} in {WorkingDir}.", _timeout, LogText.Escape(workingDir));
+            return false;
         }
 
-        return proc.ExitCode == expected;
+        return outcome.ExitCode == expected;
     }
 
     // The policy split the command on whitespace and allowlisted the executable +
     // verb; arguments go through ArgumentList, never a shell. The child runs the
-    // repo's build and tests, so host secrets are scrubbed (ChildEnvironment).
-    internal static ProcessStartInfo CreateStartInfo(string workingDir, ReferenceTestsInvocation invocation)
+    // repo's build and tests, so host secrets are scrubbed (the launcher's default
+    // ChildEnvironment withholding).
+    internal static ProcessLaunch CreateLaunch(string workingDir, ReferenceTestsInvocation invocation, TimeSpan timeout)
     {
         ArgumentNullException.ThrowIfNull(invocation);
-        var psi = new ProcessStartInfo
+        return new ProcessLaunch
         {
             FileName = invocation.Executable,
+            ArgumentList = [.. invocation.Arguments],
             WorkingDirectory = workingDir,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
+            Timeout = timeout,
         };
-        foreach (var argument in invocation.Arguments)
-        {
-            psi.ArgumentList.Add(argument);
-        }
-
-        ChildEnvironment.Scrub(psi.Environment);
-        return psi;
     }
 
     // Recursive copy — preserves directory structure. Files in dst with

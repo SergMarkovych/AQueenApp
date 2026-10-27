@@ -4,7 +4,8 @@ namespace AQueen.App.Engine.Runtime;
 
 // AB#818 / AB#831: the environment a child process that runs repo code (dotnet test via
 // run_tests / criteria verification / reference tests) inherits from the host. That code
-// is the repo's own MSBuild targets and tests, so Scrub keeps an allowlist: a host
+// is the repo's own MSBuild targets and tests, so IsInherited is an allowlist (the
+// launcher withholds every name it refuses by default; HostGit also drops GIT_*): a host
 // variable nobody listed (a new secret under an unexpected name included) is not
 // inherited. Names are compared case-insensitively.
 //
@@ -44,7 +45,7 @@ namespace AQueen.App.Engine.Runtime;
 //
 // IsSecretForClaudeCli (AB#833) is IsSecret for a claude CLI child: ANTHROPIC_* and
 // CLAUDE_* are kept because the CLI reads its own configuration from them. It stays a
-// denylist; the allowlist is Scrub's only.
+// denylist; the allowlist is for repo-code children and host git only.
 internal static class ChildEnvironment
 {
     private const string PersonalAccessTokenSuffix = "_PAT";
@@ -89,19 +90,6 @@ internal static class ChildEnvironment
     private static readonly string[] ClaudeCliPrefixes = ["ANTHROPIC_", "CLAUDE_"];
 
     private static readonly string[] SecretFragments = ["APIKEY", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "TOKEN"];
-
-    // Removes every variable that is not inherited, in place; returns the removed names.
-    internal static IReadOnlyList<string> Scrub(IDictionary<string, string> environment)
-    {
-        ArgumentNullException.ThrowIfNull(environment);
-        var removed = environment.Keys.Where(name => !IsInherited(name)).ToList();
-        foreach (var name in removed)
-        {
-            environment.Remove(name);
-        }
-
-        return removed;
-    }
 
     // Allowlisted, not a prefixed configuration section, and not secret-shaped.
     internal static bool IsInherited(string name)

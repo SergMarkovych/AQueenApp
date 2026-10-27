@@ -88,27 +88,78 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void Runner_StartInfo_CarriesIsolationArguments()
+        public void Runner_Launch_CarriesIsolationArguments()
         {
-            var psi = Runner().BuildStartInfo("sys.txt", _sandbox, HostEnvironment());
+            var launch = Runner().BuildLaunch("sys.txt", _sandbox, HostEnvironment());
 
-            AssertIsolationArguments(psi.ArgumentList.ToList());
+            AssertIsolationArguments(launch.ArgumentList.ToList());
+        }
+
+        // What the child is actually started with: the launcher's environment for the launch.
+        [TestMethod]
+        public void Runner_Launch_EnvironmentDropsHostSecrets_KeepsPathAndAnthropic()
+        {
+            var launch = Runner().BuildLaunch(null, _sandbox, HostEnvironment());
+
+            AssertScrubbedEnvironment(ProcessLauncher.BuildEnvironment(launch));
         }
 
         [TestMethod]
-        public void Runner_StartInfo_EnvironmentDropsHostSecrets_KeepsPathAndAnthropic()
+        public void Runner_Launch_EnvironmentIsBuiltFromTheSourceOnly()
         {
-            var psi = Runner().BuildStartInfo(null, _sandbox, HostEnvironment());
+            var launch = Runner().BuildLaunch(null, _sandbox, new Hashtable { ["ONLY_VAR"] = "1" });
 
-            AssertScrubbedEnvironment(psi.Environment.ToDictionary(e => e.Key, e => e.Value, StringComparer.OrdinalIgnoreCase));
+            var environment = ProcessLauncher.BuildEnvironment(launch);
+
+            var unexpected = environment.Keys.Where(name => name != "ONLY_VAR" && !ProcessLauncher.BuildServerOverrides.ContainsKey(name)).ToList();
+            Assert.AreEqual(0, unexpected.Count, "the host process environment must not leak in beside the scrubbed source: " + string.Join(", ", unexpected));
+            Assert.AreEqual("1", environment["ONLY_VAR"]);
         }
 
+        // AB#845 security review: the gateway CLI gets agent-influenced prompt content, so a
+        // real child (cmd as the stand-in, dumping its environment) must see neither the
+        // ledger key, the Comms key nor the managed-identity variables, while the CLI's own
+        // ANTHROPIC_* / CLAUDE_* configuration still reaches it.
         [TestMethod]
-        public void Runner_StartInfo_EnvironmentIsBuiltFromTheSourceOnly()
+        public async Task Runner_Child_LacksHostCredentials_AndIdentityVariables_KeepsCliAuth()
         {
-            var psi = Runner().BuildStartInfo(null, _sandbox, new Hashtable { ["ONLY_VAR"] = "1" });
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("uses cmd.exe as a stand-in for claude to dump its environment; Windows-only.");
+                return;
+            }
 
-            Assert.AreEqual(1, psi.Environment.Count, "the host process environment must not leak in beside the scrubbed source");
+            string[] withheld = ["AQUEEN_LEDGER_HMAC_KEY", "COMMS_API_KEY", "IDENTITY_ENDPOINT", "IDENTITY_HEADER", "MSI_ENDPOINT", "MSI_SECRET"];
+            string[] kept = ["ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
+            var saved = withheld.Concat(kept).ToDictionary(name => name, Environment.GetEnvironmentVariable);
+            try
+            {
+                foreach (var name in withheld.Concat(kept))
+                {
+                    Environment.SetEnvironmentVariable(name, $"SENTINEL_AB845_{name}");
+                }
+
+                var stdout = await Runner("cmd")
+                    .RunAsync(string.Empty, "set\r\nexit 0\r\n", CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                foreach (var name in withheld)
+                {
+                    Assert.IsFalse(stdout.Contains($"SENTINEL_AB845_{name}", StringComparison.Ordinal), $"{name} must not reach the gateway CLI");
+                }
+
+                foreach (var name in kept)
+                {
+                    StringAssert.Contains(stdout, $"{name}=SENTINEL_AB845_{name}", $"{name} is CLI configuration and must reach it");
+                }
+            }
+            finally
+            {
+                foreach (var (name, value) in saved)
+                {
+                    Environment.SetEnvironmentVariable(name, value);
+                }
+            }
         }
 
         [TestMethod]

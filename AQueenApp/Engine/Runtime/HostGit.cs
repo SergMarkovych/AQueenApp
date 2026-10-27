@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Text;
 
 namespace AQueen.App.Engine.Runtime;
@@ -21,7 +20,8 @@ namespace AQueen.App.Engine.Runtime;
 //     the residual race.
 // The host's GIT_* variables are dropped, system and global config are off
 // (GIT_CONFIG_GLOBAL is the null device, so no host file can be tampered with), and
-// host secrets are scrubbed as for every child.
+// host secrets are scrubbed as for every child. git starts through the process launcher
+// (AB#845), in a kill-on-close job like every other child.
 //
 // Not neutralised: textconv and diff drivers, merge drivers, checkout. Callers that
 // diff, merge or check out must extend this first. A caller of status passes
@@ -53,8 +53,9 @@ internal static class HostGit
     // Stdout of a git command that exited 0, else null (also when git is missing or the
     // repo names more filter drivers than can be neutralised). Throws
     // InvalidOperationException past the timeout; cancellation is rethrown.
-    internal static async Task<string> RunAsync(string workingDir, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken ct)
+    internal static async Task<string> RunAsync(IProcessLauncher launcher, string workingDir, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken ct)
     {
+        ArgumentNullException.ThrowIfNull(launcher);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
         ArgumentNullException.ThrowIfNull(arguments);
         if (arguments.Count == 0)
@@ -62,22 +63,22 @@ internal static class HostGit
             throw new ArgumentException("A git subcommand is required.", nameof(arguments));
         }
 
-        var drivers = await FilterDriversAsync(workingDir, timeout, ct).ConfigureAwait(false);
+        var drivers = await FilterDriversAsync(launcher, workingDir, timeout, ct).ConfigureAwait(false);
         if (drivers is null)
         {
             return null;
         }
 
-        var result = await StartAsync(CreateStartInfo(workingDir, arguments, drivers), arguments[0], timeout, ct).ConfigureAwait(false);
+        var result = await StartAsync(launcher, CreateLaunch(workingDir, arguments, drivers, timeout), arguments[0], ct).ConfigureAwait(false);
         return result is { ExitCode: 0 } ? result.Value.Output : null;
     }
 
     // Subsection names of every filter.<name>.<key> in the config git would read here.
     // Null when the read fails or the list is too long to pass. Exit 1 is "none set".
-    private static async Task<IReadOnlyCollection<string>> FilterDriversAsync(string workingDir, TimeSpan timeout, CancellationToken ct)
+    private static async Task<IReadOnlyCollection<string>> FilterDriversAsync(IProcessLauncher launcher, string workingDir, TimeSpan timeout, CancellationToken ct)
     {
         string[] arguments = ["config", "--null", "--name-only", "--get-regexp", @"^filter\."];
-        var result = await StartAsync(CreateStartInfo(workingDir, arguments, []), arguments[0], timeout, ct).ConfigureAwait(false);
+        var result = await StartAsync(launcher, CreateLaunch(workingDir, arguments, [], timeout), arguments[0], ct).ConfigureAwait(false);
         if (result is not { ExitCode: 0 or 1 } listed)
         {
             return null;
@@ -96,29 +97,12 @@ internal static class HostGit
         return drivers.Count > MaxFilterDrivers ? null : drivers;
     }
 
-    private static ProcessStartInfo CreateStartInfo(string workingDir, IReadOnlyList<string> arguments, IReadOnlyCollection<string> filterDrivers)
+    // The launcher withholds the host's secrets and every GIT_* variable, then sets these.
+    internal static ProcessLaunch CreateLaunch(string workingDir, IReadOnlyList<string> arguments, IReadOnlyCollection<string> filterDrivers, TimeSpan timeout)
     {
-        var psi = new ProcessStartInfo("git")
-        {
-            WorkingDirectory = workingDir,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-        };
-        foreach (var argument in HardeningOptions.Concat(arguments))
-        {
-            psi.ArgumentList.Add(argument);
-        }
-
-        var environment = psi.Environment;
-        ChildEnvironment.Scrub(environment);
-        foreach (var name in environment.Keys.Where(name => name.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToList())
-        {
-            environment.Remove(name);
-        }
-
+        ArgumentNullException.ThrowIfNull(arguments);
+        ArgumentNullException.ThrowIfNull(filterDrivers);
+        var environment = new Dictionary<string, string>(StringComparer.Ordinal);
         environment["GIT_CONFIG_NOSYSTEM"] = "1";
         environment["GIT_CONFIG_GLOBAL"] = NullDevice;
         environment["GIT_ATTR_NOSYSTEM"] = "1";
@@ -141,54 +125,36 @@ internal static class HostGit
             environment["GIT_CONFIG_COUNT"] = index.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
-        return psi;
+        return new ProcessLaunch
+        {
+            FileName = "git",
+            ArgumentList = [.. HardeningOptions, .. arguments],
+            WorkingDirectory = workingDir,
+            Timeout = timeout,
+            OutputEncoding = Encoding.UTF8,
+            WithholdVariable = name => !ChildEnvironment.IsInherited(name) || name.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase),
+            EnvironmentOverrides = environment,
+        };
     }
 
-    private static async Task<GitResult?> StartAsync(ProcessStartInfo psi, string subcommand, TimeSpan timeout, CancellationToken ct)
+    private static async Task<GitResult?> StartAsync(IProcessLauncher launcher, ProcessLaunch launch, string subcommand, CancellationToken ct)
     {
-        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutSource.CancelAfter(timeout);
-        using var process = new Process { StartInfo = psi };
+        ProcessOutcome outcome;
         try
         {
-            process.Start();
+            outcome = await launcher.RunAsync(launch, ct).ConfigureAwait(false);
         }
         catch (Win32Exception)
         {
             return null;
         }
 
-        var stdout = process.StandardOutput.ReadToEndAsync(timeoutSource.Token);
-        var stderr = process.StandardError.ReadToEndAsync(timeoutSource.Token);
-        try
+        if (outcome.TimedOut)
         {
-            await process.WaitForExitAsync(timeoutSource.Token).ConfigureAwait(false);
-            var output = await stdout.ConfigureAwait(false);
-            await stderr.ConfigureAwait(false);
-            return new GitResult(process.ExitCode, output);
+            throw new InvalidOperationException($"git {subcommand} did not finish within {launch.Timeout}.");
         }
-        catch (OperationCanceledException)
-        {
-            Kill(process);
-            if (ct.IsCancellationRequested)
-            {
-                throw;
-            }
 
-            throw new InvalidOperationException($"git {subcommand} did not finish within {timeout}.");
-        }
-    }
-
-    private static void Kill(Process process)
-    {
-        try
-        {
-            process.Kill(entireProcessTree: true);
-        }
-        catch (InvalidOperationException)
-        {
-            // It exited meanwhile.
-        }
+        return new GitResult(outcome.ExitCode, outcome.Stdout);
     }
 
     private readonly record struct GitResult(int ExitCode, string Output);

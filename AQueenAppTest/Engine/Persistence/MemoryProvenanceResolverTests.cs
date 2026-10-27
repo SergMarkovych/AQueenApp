@@ -2,6 +2,7 @@ using System.Text.Json;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
@@ -40,7 +41,7 @@ public class MemoryProvenanceResolverTests
         try { Directory.Delete(_root, recursive: true); } catch (IOException) { }
     }
 
-    private RunStore Store() => new(_root);
+    private RunStore Store() => SignedRunStores.Create(_root);
 
     private static MemoryProvenanceResolver Resolver(RunStore store) => new(new RunStoreOutcomeProbe(store));
 
@@ -115,6 +116,36 @@ public class MemoryProvenanceResolverTests
         Assert.IsTrue(results[0].Resolved);
         Assert.AreEqual(ProvenanceStatus.Resolved, results[0].Status);
         Assert.AreEqual(sourceRunId, results[0].SourceRunId);
+    }
+
+    [TestMethod]
+    public async Task ResolveAsync_GenuineClaimFromUnsignedSourceOutcome_ContentMismatchUnverified()
+    {
+        // AB#832: the claim matches the source outcome, but that outcome carries no signature
+        // (written before AB#832, or planted together with the claim), so it grants nothing.
+        var sourceRunId = Ulid.New();
+        await WriteSourceRunAsync(new RunStore(_root), MinimalOutcome(sourceRunId));
+
+        var results = await Resolver(Store()).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
+
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
+        Assert.AreEqual(MemoryProvenanceResolver.OutcomeUnverifiedReason, results[0].Reason);
+    }
+
+    [TestMethod]
+    public async Task ResolveAsync_GenuineClaimFromRewrittenSourceOutcome_ContentMismatchUnverified()
+    {
+        // AB#832: outcome.json rewritten after signing — here without changing what the claim
+        // reconciles against — no longer verifies.
+        var store = Store();
+        var sourceRunId = Ulid.New();
+        await WriteSourceRunAsync(store, MinimalOutcome(sourceRunId));
+        await File.AppendAllTextAsync(Path.Combine(store.RunDirectory(sourceRunId), "outcome.json"), "\n");
+
+        var results = await Resolver(store).ResolveAsync(new RecallContext([Claim(sourceRunId)]), CancellationToken.None);
+
+        Assert.AreEqual(ProvenanceStatus.ContentMismatch, results[0].Status);
+        Assert.AreEqual(MemoryProvenanceResolver.OutcomeUnverifiedReason, results[0].Reason);
     }
 
     [TestMethod]
@@ -517,8 +548,8 @@ public class MemoryProvenanceResolverTests
             return true;
         }
 
-        public Task<Outcome> ReadOutcomeAsync(Ulid runId, CancellationToken ct)
-            => Task.FromResult(MinimalOutcome(runId));
+        public Task<OutcomeReadResult> ReadOutcomeAsync(Ulid runId, CancellationToken ct)
+            => Task.FromResult(new OutcomeReadResult(MinimalOutcome(runId), Verified: true));
 
         public Task<ExecutionContract> ReadContractAsync(Ulid runId, CancellationToken ct)
             => Task.FromResult(Contract(runId));

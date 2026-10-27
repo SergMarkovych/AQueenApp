@@ -23,6 +23,7 @@ public static partial class ServicesExtensions
     public static void AddAgentEngine(this IServiceCollection services, IConfiguration configuration)
     {
         // Infrastructure shared by every provider.
+        services.AddProcessLauncher();
         services.AddSingleton<ISecretProvider, EnvVarSecretProvider>();
         services.AddSingleton<ModelPricingTable>();
 
@@ -31,9 +32,13 @@ public static partial class ServicesExtensions
         // a run that appends to the ledger fails loud (fail-closed) if it is unset.
         services.AddSingleton<ILedgerChainSigner, HmacLedgerChainSigner>();
 
+        // AB#832: outcome.json is signed with the same key, through the ledger signer.
+        services.AddSingleton<IOutcomeSigner, HmacOutcomeSigner>();
+
         // AB#754: RunStore is chained in production (signer injected); AB#753: the
         // content-addressed blob store shares the same runs/ tree.
-        services.AddSingleton(sp => new RunStore("runs", sp.GetRequiredService<ILedgerChainSigner>()));
+        services.AddSingleton(sp => new RunStore(
+            "runs", sp.GetRequiredService<ILedgerChainSigner>(), sp.GetRequiredService<IOutcomeSigner>()));
         services.AddSingleton<IContentStore>(_ => new FileContentStore("runs"));
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
         services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();
@@ -173,7 +178,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IOptions<EscalationSettings>>(),
             sp.GetRequiredService<ICompensator>(),
             sp.GetRequiredService<IRunPhaseRecorder>(),
-            sp.GetRequiredService<IOptions<ContractBudgetOptions>>()));
+            sp.GetRequiredService<IOptions<ContractBudgetOptions>>(),
+            sp.GetRequiredService<IProcessLauncher>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();

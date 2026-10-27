@@ -5,7 +5,7 @@ namespace AQueen.Tests.Engine
 {
     // AB#831: a child that runs repo code inherits only allowlisted host variables, and an
     // allowlisted name is still dropped when it is secret-shaped. One test starts
-    // `cmd /c set` (`env` off Windows) through ProcessRunner to read a real child's
+    // `cmd /c set` (`env` off Windows) through the process launcher to read a real child's
     // environment.
     [TestClass]
     public class ChildEnvironmentAllowlistTests
@@ -36,7 +36,7 @@ namespace AQueen.Tests.Engine
             var environment = Environment(name);
 
             // Capture
-            var removed = ChildEnvironment.Scrub(environment);
+            var removed = ChildEnvironmentTests.Withhold(environment);
 
             // Assert
             Assert.AreEqual(0, removed.Count);
@@ -59,7 +59,7 @@ namespace AQueen.Tests.Engine
             var environment = Environment(name, "PATH");
 
             // Capture
-            var removed = ChildEnvironment.Scrub(environment);
+            var removed = ChildEnvironmentTests.Withhold(environment);
 
             // Assert
             CollectionAssert.AreEqual(new[] { name }, removed.ToArray());
@@ -79,7 +79,7 @@ namespace AQueen.Tests.Engine
             var environment = Environment(name, "PATH");
 
             // Capture
-            var removed = ChildEnvironment.Scrub(environment);
+            var removed = ChildEnvironmentTests.Withhold(environment);
 
             // Assert
             CollectionAssert.AreEqual(new[] { name }, removed.ToArray());
@@ -99,16 +99,35 @@ namespace AQueen.Tests.Engine
             var environment = Environment(name, "PATH");
 
             // Capture
-            var removed = ChildEnvironment.Scrub(environment);
+            var removed = ChildEnvironmentTests.Withhold(environment);
 
             // Assert
             CollectionAssert.AreEqual(new[] { name }, removed.ToArray());
             Assert.IsTrue(environment.ContainsKey("PATH"));
         }
 
-        // cmd.exe adds PROMPT to its own environment when it is missing.
         [TestMethod]
-        public async Task ProcessRunner_RealChild_SeesOnlyAllowlistedNames()
+        public void ProcessLauncher_BuildEnvironment_DropsUnlistedName_KeepsPath()
+        {
+            // Retrieve
+            var launch = ProcessLaunch.ForCommand("dotnet test", Path.GetTempPath(), TimeSpan.FromMinutes(1)) with
+            {
+                Environment = new Dictionary<string, string> { ["FOO_BAR"] = "1", ["PATH"] = "p" },
+            };
+
+            // Capture
+            var environment = ProcessLauncher.BuildEnvironment(launch);
+
+            // Assert
+            Assert.IsFalse(environment.ContainsKey("FOO_BAR"));
+            Assert.IsTrue(environment.ContainsKey("PATH"));
+        }
+
+        // A real child started through the launcher. cmd.exe adds PROMPT to its own
+        // environment when it is missing; the launcher sets its build-server switches after
+        // the withholding.
+        [TestMethod]
+        public async Task ProcessLauncher_RealChild_SeesOnlyAllowlistedNames()
         {
             // Retrieve
             var id = Guid.NewGuid().ToString("N")[..8].ToUpperInvariant();
@@ -117,7 +136,9 @@ namespace AQueen.Tests.Engine
             var dotNet = $"DOTNET_AQT_{id}";
             var nuGet = $"NUGET_AQT_{id}_TOKEN";
             var configurationSection = $"DOTNET_ConnectionStrings__AQT{id}";
-            string[] planted = [unlisted, secret, dotNet, nuGet, configurationSection];
+            var aspNetConfigurationSection = $"ASPNETCORE_ConnectionStrings__AQT{id}";
+            string[] planted = [unlisted, secret, dotNet, nuGet, configurationSection, aspNetConfigurationSection];
+            var launcher = new ProcessLauncher(ProcessContainment.ForCurrentPlatform());
             foreach (var name in planted)
             {
                 System.Environment.SetEnvironmentVariable(name, "1");
@@ -126,10 +147,8 @@ namespace AQueen.Tests.Engine
             try
             {
                 // Capture
-                var outcome = await ProcessRunner.RunAsync(
-                    OperatingSystem.IsWindows() ? "cmd /c set" : "env",
-                    Path.GetTempPath(),
-                    TimeSpan.FromSeconds(60),
+                var outcome = await launcher.RunAsync(
+                    ProcessLaunch.ForCommand(OperatingSystem.IsWindows() ? "cmd /c set" : "env", Path.GetTempPath(), TimeSpan.FromSeconds(60)),
                     CancellationToken.None);
                 var seen = outcome.Stdout
                     .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
@@ -138,6 +157,7 @@ namespace AQueen.Tests.Engine
                     .ToList();
                 var unexpected = seen
                     .Where(name => !string.Equals(name, "PROMPT", StringComparison.OrdinalIgnoreCase))
+                    .Where(name => !ProcessLauncher.BuildServerOverrides.ContainsKey(name))
                     .Where(name => !ChildEnvironment.IsInherited(name))
                     .ToList();
 
@@ -149,6 +169,7 @@ namespace AQueen.Tests.Engine
                 CollectionAssert.DoesNotContain(seen, unlisted);
                 CollectionAssert.DoesNotContain(seen, secret);
                 CollectionAssert.DoesNotContain(seen, configurationSection);
+                CollectionAssert.DoesNotContain(seen, aspNetConfigurationSection);
                 Assert.AreEqual(0, unexpected.Count, "not allowlisted: " + string.Join(", ", unexpected));
             }
             finally
