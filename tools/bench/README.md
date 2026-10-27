@@ -142,12 +142,15 @@ across spaces and tokens leak into other positional parameters.
   `defaultRiskHint` and starts the run for the project (rows record
   `projectRiskHint`). Until run code is isolated (AB#845) the Light lane can
   only be benched on a Development host started with
-  `GovernanceLanes__LightLaneEnabled=true` and
-  `GovernanceLanes__BenchNonIsolatedOverride=true`; any other environment
-  fails startup. Every governed run on such a host has `isolation:
-  non-isolated` on outcome.json and the row, and `metrics.ps1` then opens the
-  report with the "measured without run-code isolation (AB#845):
-  non-adversarial fixtures only" banner.
+  `GovernanceLanes__LightLaneEnabled=true` and the `--bench-non-isolated`
+  command-line switch (never configuration: a `GovernanceLanes:BenchNonIsolatedOverride`
+  key or env var fails startup); the switch on any other environment fails
+  startup. Every governed outcome carries a positive stamp, `isolation:
+  isolated-attested` or `isolation: non-isolated`, copied to the row. A
+  Light-lane row stamped non-isolated puts the "measured without run-code
+  isolation (AB#845): non-adversarial fixtures only" banner on the
+  `metrics.ps1` report; a Light-lane row with no valid stamp was stripped and
+  is reported as TAMPERED and excluded from every metric.
 - **Compiler shadow (AB#766, ADR-0022 Phase 3).** With the host started on
   `ContractCompiler__Mode=Shadow`, every Governed run also compiles its goal and
   writes `runs/<runId>/compile-shadow.json`; Plan still decides. The driver reads

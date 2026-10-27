@@ -43,8 +43,11 @@ public static partial class ServicesExtensions
         // ADR-0023 Phase 2: the Light-lane switch, default OFF. A misspelled key would leave
         // the lane silently off while the operator believes it is on, so it crashes startup.
         // Turning it on without the run-code isolation attestation also crashes startup, unless
-        // the bench-only non-isolated override is set, which itself crashes any host whose
-        // environment is not Development (AB#715 Phase 3; the validator reads the environment).
+        // the host was started with the bench-only --bench-non-isolated switch, which itself
+        // crashes any host whose environment is not Development (AB#715 Phase 3; the validator
+        // reads the environment and the switch). The switch is never configuration: run code
+        // under the owner's user can set env vars, so the old config key crashes startup.
+        ThrowIfBenchOverrideConfigured(configuration);
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<GovernanceLaneOptions>, GovernanceLaneOptionsValidator>());
         services.AddOptions<GovernanceLaneOptions>()
             .Bind(configuration.GetSection(GovernanceLaneOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
@@ -79,6 +82,20 @@ public static partial class ServicesExtensions
         services.AddOptions<ReferenceTestsOptions>()
             .Bind(configuration.GetSection(ReferenceTestsOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
             .ValidateOnStart();
+    }
+
+    internal static void ThrowIfBenchOverrideConfigured(IConfiguration configuration)
+    {
+        var key = $"{GovernanceLaneOptions.SectionName}:{GovernanceLaneOptions.RemovedBenchOverrideKey}";
+        if (!configuration.GetSection(key).Exists())
+        {
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"{key} is not a setting: configuration and environment variables can never turn the non-isolated Light-lane "
+            + $"bench override on, because run code under the same OS user can set them. Remove it; a Development bench host "
+            + $"is started with the {BenchNonIsolatedSwitch.Argument} command-line switch instead (AB#715, AB#845).");
     }
 
     internal static void ValidateRunWorkspaceShape(IConfiguration configuration)

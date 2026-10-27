@@ -10,8 +10,12 @@ namespace AQueen.Types.Configurations
     {
         public const string SectionName = "GovernanceLanes";
 
-        // The host environment the bench-only override is allowed in.
+        // The host environment the bench-only switch is allowed in.
         public const string BenchEnvironmentName = "Development";
+
+        // The configuration key the bench override used to be. It is refused at startup: the
+        // override exists only as the --bench-non-isolated host switch (BenchNonIsolatedSwitch).
+        public const string RemovedBenchOverrideKey = "BenchNonIsolatedOverride";
 
         public bool LightLaneEnabled { get; set; }
 
@@ -21,28 +25,25 @@ namespace AQueen.Types.Configurations
         // sample and forge audit records, so the Light lane may not be enabled without it.
         public bool RunCodeIsolationAttested { get; set; }
 
-        // AB#715 Phase 3 (owner decision 2026-10-23): lets the bench enable the Light lane
-        // before run code is isolated (AB#845). Development host only; every governed run
-        // under it is stamped non-isolated so its results cannot pass for isolated ones.
-        public bool BenchNonIsolatedOverride { get; set; }
-
         // Null when the configuration may start in that host environment, else why it may not.
-        public static string Validate(GovernanceLaneOptions options, string environmentName)
+        // benchSwitch is the --bench-non-isolated host switch (AB#715 Phase 3, owner decision
+        // 2026-10-23): Light without the attestation, on a Development host only.
+        public static string Validate(GovernanceLaneOptions options, string environmentName, bool benchSwitch)
         {
             ArgumentNullException.ThrowIfNull(options);
-            if (options.BenchNonIsolatedOverride)
+            if (benchSwitch)
             {
                 if (!string.Equals(environmentName, BenchEnvironmentName, StringComparison.OrdinalIgnoreCase))
                 {
-                    return $"{SectionName}:{nameof(BenchNonIsolatedOverride)}=true is a bench-only override and is allowed only when the "
+                    return $"{BenchNonIsolatedSwitch.Argument} is a bench-only host switch and is allowed only when the "
                         + $"host environment is {BenchEnvironmentName}; this host's environment is '{environmentName ?? "unknown"}'. "
-                        + $"Remove the override, or isolate run code (AB#845) and set {SectionName}:{nameof(RunCodeIsolationAttested)}=true; "
+                        + $"Remove the switch, or isolate run code (AB#845) and set {SectionName}:{nameof(RunCodeIsolationAttested)}=true; "
                         + "see docs/adr/0023-risk-tiered-governance-lanes.md, \"Enablement prerequisite\".";
                 }
 
                 return options.RunCodeIsolationAttested
-                    ? $"{SectionName}:{nameof(BenchNonIsolatedOverride)}=true contradicts {SectionName}:{nameof(RunCodeIsolationAttested)}=true: "
-                        + "the override stamps every run non-isolated. Set one or the other."
+                    ? $"{BenchNonIsolatedSwitch.Argument} contradicts {SectionName}:{nameof(RunCodeIsolationAttested)}=true: "
+                        + "the switch stamps every run non-isolated. Use one or the other."
                     : null;
             }
 
@@ -51,16 +52,17 @@ namespace AQueen.Types.Configurations
                     + "run_tests code runs as the host OS user and can read the AQUEEN_LEDGER_HMAC_KEY secret, predict the keyed "
                     + "Light-lane audit sample and forge audit records. Isolate run code (a separate OS user or a container) "
                     + "before enabling the Light lane; see docs/adr/0023-risk-tiered-governance-lanes.md, \"Enablement prerequisite\". "
-                    + $"For a {BenchEnvironmentName} bench only, {SectionName}:{nameof(BenchNonIsolatedOverride)}=true runs it non-isolated."
+                    + $"For a {BenchEnvironmentName} bench only, the {BenchNonIsolatedSwitch.Argument} host switch runs it non-isolated."
                 : null;
         }
 
-        // The isolation stamp of a governed run executed under these options: NonIsolated under
-        // the bench override, else null (no claim recorded).
-        public static RunIsolation? IsolationStamp(GovernanceLaneOptions options)
+        // The positive isolation stamp of every governed run: isolated-attested only on an attested
+        // host without the bench switch, non-isolated otherwise. Never absent, so a missing stamp
+        // means the record was stripped.
+        public static RunIsolation IsolationStamp(GovernanceLaneOptions options, bool benchSwitch)
         {
             ArgumentNullException.ThrowIfNull(options);
-            return options.BenchNonIsolatedOverride ? RunIsolation.NonIsolated : null;
+            return options.RunCodeIsolationAttested && !benchSwitch ? RunIsolation.IsolatedAttested : RunIsolation.NonIsolated;
         }
     }
 }

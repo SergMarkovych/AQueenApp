@@ -134,6 +134,14 @@ if ($RunMode) {
     if ($rows.Count -eq 0) { throw "No result rows with runMode '$RunMode'." }
 }
 
+# AB#715 Phase 3: a Light-lane row without a valid isolation stamp was stripped. It is TAMPERED:
+# listed in the report and excluded from every metric below.
+$tamperedRows = @($rows | Where-Object { Test-RowIsolationTampered $_ })
+if ($tamperedRows.Count) {
+    $rows = @($rows | Where-Object { -not (Test-RowIsolationTampered $_) })
+    if ($rows.Count -eq 0) { throw "Every result row is TAMPERED (Light lane without an isolation stamp)." }
+}
+
 # A run only measures task capability if it produced a real terminal outcome.
 # driver_error rows (service died / never ran) and aborted runs both carry a
 # null result; counting them as task failures contaminates pass@1/pass^k (AB#543).
@@ -294,6 +302,11 @@ $md += ''
 $nonIsolatedBanner = Get-NonIsolatedBanner -Rows $rows
 if ($nonIsolatedBanner) {
     $md += $nonIsolatedBanner
+    $md += ''
+}
+if ($tamperedRows.Count) {
+    $md += ("> **TAMPERED: {0} Light-lane row(s) carry no isolation stamp** (every governed outcome is stamped ``isolated-attested`` or ``non-isolated``, so the stamp was stripped). They are excluded from every metric in this report:" -f $tamperedRows.Count)
+    foreach ($t in $tamperedRows) { $md += ("> - ``{0}`` {1} trial {2} run ``{3}`` (isolation: ``{4}``)" -f $t.config, $t.fixture, $t.trial, $t.runId, $(if ($t.PSObject.Properties['isolation'] -and $t.isolation) { $t.isolation } else { 'missing' })) }
     $md += ''
 }
 $md += ("Generated {0} · k={1} · {2} run(s) across {3} config(s)." -f (Get-Date -Format o), $K, $rows.Count, $configs.Count)
@@ -519,7 +532,7 @@ foreach ($cfg in $configs) {
             Rows        = $tRows
             Metrics     = $tm
             Modes       = (@($tRows | ForEach-Object { Get-RowRunMode $_ } | Sort-Object -Unique) -join '/')
-            Lanes       = (@($tRows | ForEach-Object { Resolve-RowLane $_ } | Sort-Object -Unique) -join '/') + $(if (@($tRows | Where-Object { Test-RowNonIsolated $_ }).Count) { ' (non-isolated)' } else { '' })
+            Lanes       = (@($tRows | ForEach-Object { Resolve-RowLane $_ } | Sort-Object -Unique) -join '/') + $(if (@($tRows | Where-Object { (Test-RowLight $_) -and (Test-RowNonIsolated $_) }).Count) { ' (non-isolated)' } else { '' })
             CostN       = $costs.Count
             MedianCost  = Get-Median $costs
             MedianMs    = Get-Median @($pureT | ForEach-Object { $_.totalDurationMs })
@@ -621,6 +634,7 @@ foreach ($d in $batchDirs) { $md += "- ``$(Split-Path -Leaf $d)``" }
 $md -join "`n" | Set-Content -LiteralPath $OutFile -Encoding utf8
 
 $modeTag = if ($RunMode) { "  runMode=$RunMode" } else { '' }
+if ($tamperedRows.Count) { Write-Host ("TAMPERED: {0} Light-lane row(s) without an isolation stamp excluded from every metric." -f $tamperedRows.Count) -ForegroundColor Red }
 if ($nonIsolatedBanner) { Write-Host 'Light-lane results measured without run-code isolation (AB#845): non-adversarial fixtures only.' -ForegroundColor Yellow }
 Write-Host "k=$K  rows=$($rows.Count)  configs: $($configs -join ', ')$modeTag" -ForegroundColor Cyan
 foreach ($cfg in $configs) {

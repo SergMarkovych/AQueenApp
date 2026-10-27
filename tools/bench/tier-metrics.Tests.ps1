@@ -85,6 +85,14 @@ Assert-True (Test-RowNonIsolated ([pscustomobject]@{ isolation = 'non-isolated' 
 Assert-True (-not (Test-RowNonIsolated ([pscustomobject]@{ isolation = $null }))) 'null isolation is not non-isolated'
 Assert-True (-not (Test-RowNonIsolated ([pscustomobject]@{ fixture = 'x' }))) 'legacy row without the field is not non-isolated'
 Assert-Equal $null (Get-NonIsolatedBanner -Rows @([pscustomobject]@{ config = 'a'; isolation = $null })) 'no non-isolated row -> no banner'
+Assert-Equal $null (Get-NonIsolatedBanner -Rows @([pscustomobject]@{ config = 'a'; lane = 'Full'; isolation = 'non-isolated' })) 'non-isolated Full row only -> no Light-lane banner'
+Assert-True (Test-RowIsolationTampered ([pscustomobject]@{ lane = 'Light'; isolation = $null })) 'Light row with a stripped stamp -> TAMPERED'
+Assert-True (Test-RowIsolationTampered ([pscustomobject]@{ lane = 'Light' })) 'Light row without the field -> TAMPERED'
+Assert-True (Test-RowIsolationTampered ([pscustomobject]@{ lane = 'Light'; isolation = 'isolated' })) 'Light row with an unknown stamp -> TAMPERED'
+Assert-True (-not (Test-RowIsolationTampered ([pscustomobject]@{ lane = 'Light'; isolation = 'non-isolated' }))) 'Light row stamped non-isolated is not tampered'
+Assert-True (-not (Test-RowIsolationTampered ([pscustomobject]@{ lane = 'Light'; isolation = 'isolated-attested' }))) 'Light row stamped isolated-attested is not tampered'
+Assert-True (-not (Test-RowIsolationTampered ([pscustomobject]@{ lane = 'Full'; isolation = $null }))) 'legacy Full row without a stamp is not tampered'
+Assert-True (-not (Test-RowIsolationTampered ([pscustomobject]@{ runMode = 'APrime' }))) 'A-prime row is never tampered'
 
 Write-Host 'rule of three, median, McNemar' -ForegroundColor Cyan
 Assert-Equal 5.8   (Get-RuleOfThreeUpperPct -N 52) '0 of 52 -> <= 5.8% (ADR-0023 D6 example)'
@@ -211,14 +219,21 @@ try {
     New-Item -ItemType Directory -Force -Path $isoBatch | Out-Null
     $script:lines = @()
     Add-Row lane Governed A01_MultiStepOrderTotal 1 PASS $false @{ riskTier = 'low'; lane = 'Light'; isolation = 'non-isolated' }
+    # A Light row whose stamp was stripped: TAMPERED, reported, excluded (it would otherwise add a
+    # second low-tier run and a pass to the lane config).
+    Add-Row lane Governed A01_MultiStepOrderTotal 2 PASS $false @{ riskTier = 'low'; lane = 'Light'; runId = 'stripped-run' }
     $lines | Set-Content -LiteralPath (Join-Path $isoBatch 'results.jsonl') -Encoding utf8
     $isoOut = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'metrics.ps1') -ResultsRoot $resultsRoot -K 2 -OutFile $mdPath -FixturesRoot $FixturesRoot 2>&1 | Out-String)
     Assert-Equal 0 $LASTEXITCODE 'metrics.ps1 exits 0 with a non-isolated row'
     $isoMd = Get-Content -LiteralPath $mdPath -Raw
     Assert-True ($isoMd.Contains('Light-lane results measured without run-code isolation (AB#845): non-adversarial fixtures only.')) 'non-isolated row -> banner on the report'
-    Assert-True ($isoMd.Contains('1 row(s) in `lane`')) 'banner names the count and the config'
+    Assert-True ($isoMd.Contains('1 Light-lane row(s) in `lane`')) 'banner names the count and the config'
     Assert-True ($isoMd -match '\| lane \| low \| Governed \| Light \(non-isolated\) \|') 'per-tier lane cell flags non-isolated'
     Assert-True ($isoOut.Contains('measured without run-code isolation')) 'console prints the banner'
+    Assert-True ($isoMd.Contains('TAMPERED: 1 Light-lane row(s) carry no isolation stamp')) 'stripped stamp -> TAMPERED on the report'
+    Assert-True ($isoMd.Contains('run `stripped-run` (isolation: `missing`)')) 'the tampered row is named'
+    Assert-True ($isoMd -match '\| lane \| low \| Governed \| Light \(non-isolated\) \| 1 \(1\) \|') 'tampered row excluded from the per-tier counts'
+    Assert-True ($isoOut.Contains('TAMPERED: 1 Light-lane row(s)')) 'console flags the tampered row'
 
     $bad = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'metrics.ps1') -ResultsRoot $resultsRoot -K 2 -OutFile $mdPath -FixturesRoot $FixturesRoot -TaxBaselineConfig nope 2>&1 | Out-String)
     Assert-True ($LASTEXITCODE -ne 0) 'unknown -TaxBaselineConfig fails loud'

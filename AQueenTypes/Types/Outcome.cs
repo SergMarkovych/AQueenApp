@@ -61,7 +61,7 @@ public sealed record Outcome(
     // Pass, so over-rejection can be reported without infrastructure-tainted runs. Null
     // (omitted from JSON) for a clean floor and for every outcome.json written before the field.
     IReadOnlyList<FloorCauseClass>? FloorCauseClasses = null,
-    // AB#715 Phase 3: non-isolated when the run executed under the bench-only
-    // GovernanceLanes:BenchNonIsolatedOverride (run code not isolated, AB#845). Null (omitted
-    // from JSON) otherwise, on A-prime outcomes, and on every outcome.json written before it.
+    // AB#715 Phase 3: always set on a governed outcome, isolated-attested on an attested host and
+    // non-isolated on every other (AB#845), so a governed outcome without it was stripped. Null
+    // (omitted) only on A-prime outcomes and on every outcome.json written before the field.
     RunIsolation? Isolation = null);

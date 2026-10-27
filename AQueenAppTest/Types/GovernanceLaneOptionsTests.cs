@@ -119,15 +119,16 @@ namespace AQueen.Tests.Types
                 CancellationToken.None).ConfigureAwait(false);
         }
 
-        // AB#715 Phase 3: the bench-only override turns the Light lane on without the isolation
-        // attestation, on a Development host only.
+        // AB#715 Phase 3: the bench-only override exists ONLY as the host's --bench-non-isolated
+        // switch, and only on a Development host. Same-user run code can set env vars, so no
+        // configuration key may turn it on: the old key fails startup.
         [TestMethod]
         [DataRow("Development")]
         [DataRow("development")]
-        public void Startup_BenchOverride_Development_LightLaneIsOn_AndRunsAreStampedNonIsolated(string environmentName)
+        public void Startup_BenchSwitch_Development_LightLaneIsOn_AndRunsAreStampedNonIsolated(string environmentName)
         {
             // Retrieve
-            using var provider = Build(BenchOverride(), environmentName);
+            using var provider = Build(LightOn(), environmentName, benchSwitch: true);
 
             // Capture
             provider.GetRequiredService<IStartupValidator>().Validate();
@@ -136,24 +137,24 @@ namespace AQueen.Tests.Types
             // Assert
             Assert.IsTrue(options.LightLaneEnabled);
             Assert.IsFalse(options.RunCodeIsolationAttested);
-            Assert.AreEqual(RunIsolation.NonIsolated, GovernanceLaneOptions.IsolationStamp(options));
+            Assert.AreEqual(RunIsolation.NonIsolated, GovernanceLaneOptions.IsolationStamp(options, benchSwitch: true));
         }
 
         [TestMethod]
         [DataRow("Production")]
         [DataRow("Staging")]
         [DataRow("Test")]
-        public void Startup_BenchOverride_OutsideDevelopment_Fails(string environmentName)
+        public void Startup_BenchSwitch_OutsideDevelopment_Fails(string environmentName)
         {
             // Retrieve
-            using var provider = Build(BenchOverride(), environmentName);
+            using var provider = Build(LightOn(), environmentName, benchSwitch: true);
 
             // Capture
             var thrown = Assert.Throws<Exception>(() => provider.GetRequiredService<IStartupValidator>().Validate());
 
             // Assert
             var message = thrown.ToString();
-            StringAssert.Contains(message, "GovernanceLanes:BenchNonIsolatedOverride");
+            StringAssert.Contains(message, BenchNonIsolatedSwitch.Argument);
             StringAssert.Contains(message, "Development");
             StringAssert.Contains(message, $"'{environmentName}'");
             StringAssert.Contains(message, "AB#845");
@@ -161,25 +162,25 @@ namespace AQueen.Tests.Types
 
         // Program.Main reads the options before the migration, so the host stops there too.
         [TestMethod]
-        public void BenchOverride_Production_ReadingTheOptions_Fails()
+        public void BenchSwitch_Production_ReadingTheOptions_Fails()
         {
             // Retrieve
-            using var provider = Build(BenchOverride(), "Production");
+            using var provider = Build(LightOn(), "Production", benchSwitch: true);
 
             // Capture
             var thrown = Assert.ThrowsExactly<OptionsValidationException>(
                 () => provider.GetRequiredService<IOptions<GovernanceLaneOptions>>().Value);
 
             // Assert
-            StringAssert.Contains(thrown.Message, "GovernanceLanes:BenchNonIsolatedOverride");
+            StringAssert.Contains(thrown.Message, BenchNonIsolatedSwitch.Argument);
         }
 
         // A container with no host environment cannot prove it is Development: fail closed.
         [TestMethod]
-        public void Startup_BenchOverride_NoHostEnvironment_Fails()
+        public void Startup_BenchSwitch_NoHostEnvironment_Fails()
         {
             // Retrieve
-            using var provider = Build(BenchOverride());
+            using var provider = Build(LightOn(), environmentName: null, benchSwitch: true);
 
             // Capture
             var thrown = Assert.Throws<Exception>(() => provider.GetRequiredService<IStartupValidator>().Validate());
@@ -188,91 +189,165 @@ namespace AQueen.Tests.Types
             StringAssert.Contains(thrown.ToString(), "'unknown'");
         }
 
-        // Override on but Light lane off: allowed in Development, still stamps (the host runs
-        // under the override), still refused anywhere else.
         [TestMethod]
-        public void Startup_BenchOverride_LightLaneOff_Development_Starts()
+        public void Startup_BenchSwitch_WithIsolationAttested_Fails()
         {
             // Retrieve
-            using var provider = Build(new Dictionary<string, string> { ["GovernanceLanes:BenchNonIsolatedOverride"] = "true" }, "Development");
-
-            // Capture
-            provider.GetRequiredService<IStartupValidator>().Validate();
-            var options = provider.GetRequiredService<IOptions<GovernanceLaneOptions>>().Value;
-
-            // Assert
-            Assert.IsFalse(options.LightLaneEnabled);
-            Assert.AreEqual(RunIsolation.NonIsolated, GovernanceLaneOptions.IsolationStamp(options));
-        }
-
-        [TestMethod]
-        public void Startup_BenchOverride_WithIsolationAttested_Fails()
-        {
-            // Retrieve
-            var values = BenchOverride();
+            var values = LightOn();
             values["GovernanceLanes:RunCodeIsolationAttested"] = "true";
-            using var provider = Build(values, "Development");
+            using var provider = Build(values, "Development", benchSwitch: true);
 
             // Capture
             var thrown = Assert.Throws<Exception>(() => provider.GetRequiredService<IStartupValidator>().Validate());
 
             // Assert
             var message = thrown.ToString();
-            StringAssert.Contains(message, "GovernanceLanes:BenchNonIsolatedOverride=true contradicts");
+            StringAssert.Contains(message, $"{BenchNonIsolatedSwitch.Argument} contradicts");
             StringAssert.Contains(message, "GovernanceLanes:RunCodeIsolationAttested=true");
         }
 
-        // Without the override the attestation requirement is unchanged, Development included.
+        // The removed config key, from appsettings or an env var, never turns the override on: its
+        // mere presence fails startup, in every environment, whatever its value.
+        [TestMethod]
+        [DataRow("true", "Development")]
+        [DataRow("false", "Development")]
+        [DataRow("true", "Production")]
+        public void AddConfigurations_BenchOverrideConfigKey_FailsStartup(string value, string environmentName)
+        {
+            // Retrieve
+            var values = LightOn();
+            values["GovernanceLanes:BenchNonIsolatedOverride"] = value;
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+            var services = new ServiceCollection();
+            services.AddSingleton<IHostEnvironment>(new TestHostEnvironment(environmentName));
+
+            // Capture
+            var thrown = Assert.ThrowsExactly<InvalidOperationException>(() => services.AddConfigurations(configuration));
+
+            // Assert
+            StringAssert.Contains(thrown.Message, "GovernanceLanes:BenchNonIsolatedOverride");
+            StringAssert.Contains(thrown.Message, BenchNonIsolatedSwitch.Argument);
+        }
+
+        [TestMethod]
+        public void AddConfigurations_BenchOverrideEnvVar_FailsStartup()
+        {
+            // Retrieve
+            const string name = "GovernanceLanes__BenchNonIsolatedOverride";
+            var previous = Environment.GetEnvironmentVariable(name);
+            Environment.SetEnvironmentVariable(name, "true");
+            try
+            {
+                var configuration = new ConfigurationBuilder().AddInMemoryCollection(LightOn()).AddEnvironmentVariables().Build();
+
+                // Capture
+                var thrown = Assert.ThrowsExactly<InvalidOperationException>(() => new ServiceCollection().AddConfigurations(configuration));
+
+                // Assert
+                StringAssert.Contains(thrown.Message, BenchNonIsolatedSwitch.Argument);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(name, previous);
+            }
+        }
+
+        // Without the switch the attestation requirement is unchanged, Development included.
         [TestMethod]
         [DataRow("none")]
         [DataRow("Development")]
         [DataRow("Production")]
-        public void Startup_NoOverride_LightLaneWithoutAttestation_StillFails(string environmentName)
+        public void Startup_NoSwitch_LightLaneWithoutAttestation_StillFails(string environmentName)
         {
             // Retrieve
-            using var provider = Build(new Dictionary<string, string> { ["GovernanceLanes:LightLaneEnabled"] = "true" }, environmentName == "none" ? null : environmentName);
+            using var provider = Build(LightOn(), environmentName == "none" ? null : environmentName);
 
             // Capture
             var thrown = Assert.Throws<Exception>(() => provider.GetRequiredService<IStartupValidator>().Validate());
 
             // Assert
-            var message = thrown.ToString();
-            StringAssert.Contains(message, "GovernanceLanes:LightLaneEnabled=true requires GovernanceLanes:RunCodeIsolationAttested=true");
+            StringAssert.Contains(thrown.ToString(), "GovernanceLanes:LightLaneEnabled=true requires GovernanceLanes:RunCodeIsolationAttested=true");
+        }
+
+        // The stamp is always positive: attested hosts say so, every other host says non-isolated.
+        [TestMethod]
+        [DataRow(true, false, RunIsolation.IsolatedAttested)]
+        [DataRow(false, false, RunIsolation.NonIsolated)]
+        [DataRow(false, true, RunIsolation.NonIsolated)]
+        public void IsolationStamp_IsAlwaysPositive(bool attested, bool benchSwitch, RunIsolation expected)
+        {
+            // Retrieve
+            var options = new GovernanceLaneOptions { RunCodeIsolationAttested = attested };
+
+            // Capture
+            var stamp = GovernanceLaneOptions.IsolationStamp(options, benchSwitch);
+
+            // Assert
+            Assert.AreEqual(expected, stamp);
         }
 
         [TestMethod]
-        [DataRow("Development")]
-        [DataRow("Production")]
-        public void Startup_NoOverride_Attested_Starts_AndRecordsNoIsolation(string environmentName)
+        public void BenchSwitch_FromArgs_StripsTheSwitchAndKeepsTheRest()
         {
             // Retrieve
-            using var provider = Build(new Dictionary<string, string>
-            {
-                ["GovernanceLanes:LightLaneEnabled"] = "true",
-                ["GovernanceLanes:RunCodeIsolationAttested"] = "true",
-            }, environmentName);
+            string[] args = ["--urls", "http://localhost:5101", BenchNonIsolatedSwitch.Argument, "--contentRoot", "x"];
 
             // Capture
-            provider.GetRequiredService<IStartupValidator>().Validate();
-            var options = provider.GetRequiredService<IOptions<GovernanceLaneOptions>>().Value;
+            var parsed = BenchNonIsolatedSwitch.FromArgs(args, out var remaining);
+            var absent = BenchNonIsolatedSwitch.FromArgs(["--urls", "http://localhost:5101"], out var untouched);
 
             // Assert
-            Assert.IsNull(GovernanceLaneOptions.IsolationStamp(options));
+            Assert.IsTrue(parsed.Present);
+            CollectionAssert.AreEqual(new[] { "--urls", "http://localhost:5101", "--contentRoot", "x" }, remaining);
+            Assert.IsFalse(absent.Present);
+            CollectionAssert.AreEqual(new[] { "--urls", "http://localhost:5101" }, untouched);
         }
 
-        private static Dictionary<string, string> BenchOverride() => new()
+        [TestMethod]
+        [DataRow("--bench-non-isolated=true")]
+        [DataRow("--bench-non-isolated=false")]
+        public void BenchSwitch_FromArgs_WithAValue_Fails(string arg)
         {
-            ["GovernanceLanes:LightLaneEnabled"] = "true",
-            ["GovernanceLanes:BenchNonIsolatedOverride"] = "true",
-        };
+            // Capture
+            var thrown = Assert.ThrowsExactly<InvalidOperationException>(() => BenchNonIsolatedSwitch.FromArgs([arg], out _));
 
-        private static ServiceProvider Build(Dictionary<string, string> values, string environmentName = null)
+            // Assert
+            StringAssert.Contains(thrown.Message, "takes no value");
+        }
+
+        // The real host builder registers the switch it read from its args, and the switch never
+        // reaches the configuration providers.
+        [TestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public void CreateHostBuilder_RegistersTheSwitchFromArgs(bool present)
+        {
+            // Retrieve
+            string[] args = present ? ["--environment", "Development", BenchNonIsolatedSwitch.Argument] : ["--environment", "Development"];
+            using var host = AQueenApp.Program.CreateHostBuilder(args).Build();
+
+            // Capture
+            var registered = host.Services.GetRequiredService<BenchNonIsolatedSwitch>();
+            var configuration = host.Services.GetRequiredService<IConfiguration>();
+
+            // Assert
+            Assert.AreEqual(present, registered.Present);
+            Assert.IsNull(configuration["bench-non-isolated"], "the switch is not configuration");
+        }
+
+        private static Dictionary<string, string> LightOn() => new() { ["GovernanceLanes:LightLaneEnabled"] = "true" };
+
+        private static ServiceProvider Build(Dictionary<string, string> values, string environmentName = null, bool benchSwitch = false)
         {
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
             var services = new ServiceCollection();
             if (environmentName is not null)
             {
                 services.AddSingleton<IHostEnvironment>(new TestHostEnvironment(environmentName));
+            }
+            if (benchSwitch)
+            {
+                services.AddSingleton(new BenchNonIsolatedSwitch(true));
             }
             services.AddConfigurations(configuration);
             return services.BuildServiceProvider();
