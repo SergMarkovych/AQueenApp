@@ -12,6 +12,8 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Tests.TestBase;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -112,6 +114,25 @@ namespace AQueen.Tests.Engine
             AssertGolden(contract, gateway, escalation);
         }
 
+        [TestMethod]
+        [DataRow(TaskKind.FixBug, false, DisplayName = "fix-bug, flag off")]
+        [DataRow(TaskKind.FixBug, true, DisplayName = "fix-bug, flag on")]
+        [DataRow(TaskKind.AddFeature, false, DisplayName = "stored add-feature, flag off")]
+        public async Task FixBugOrFlagOff_SendsTheGoldenPrompts(TaskKind storedKind, bool featureTasksEnabled)
+        {
+            // Arrange
+            var contract = ScriptedRun.Contract(_workingDir, Ulid.New());
+            var gateway = new ScriptedRun.Gateway();
+            var escalation = new ScriptedRun.CapturingDelegate();
+            var ant = ScriptedRun.Ant(gateway, new RunStore(_runsRoot), escalation, ScriptedRun.Prompts(storedKind, featureTasksEnabled));
+
+            // Act
+            await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            AssertGolden(contract, gateway, escalation);
+        }
+
         internal static void AssertGolden(ExecutionContract contract, ScriptedRun.Gateway gateway, ScriptedRun.CapturingDelegate escalation)
         {
             var step1 = gateway.Main(1);
@@ -152,7 +173,7 @@ namespace AQueen.Tests.Engine
                 };
             }
 
-            public static IdeAnt Ant(IModelGateway gateway, RunStore runStore, CapturingDelegate escalation)
+            public static IdeAnt Ant(IModelGateway gateway, RunStore runStore, CapturingDelegate escalation, IAntPromptTemplateResolver prompts = null)
                 => new(
                     gateway,
                     Dispatcher(),
@@ -163,7 +184,13 @@ namespace AQueen.Tests.Engine
                     new AnsweringAwaiter(),
                     TimeSpan.FromSeconds(30),
                     escalation,
-                    new EscalationSettings { Enabled = true });
+                    new EscalationSettings { Enabled = true },
+                    promptTemplates: prompts);
+
+            public static IAntPromptTemplateResolver Prompts(TaskKind storedKind, bool featureTasksEnabled)
+                => new AntPromptTemplateResolver(
+                    new FixedTaskKind(storedKind),
+                    Options.Create(new FeatureTasksOptions { Enabled = featureTasksEnabled }));
 
             private static ActionDispatcher Dispatcher() => new(
             [

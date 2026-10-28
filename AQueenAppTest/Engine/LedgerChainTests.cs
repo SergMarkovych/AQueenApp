@@ -428,7 +428,7 @@ namespace AQueen.Tests.EnginePersistence
 
             public RunRecord Get(string runId) => _records.Find(r => r.RunId == runId);
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null, AQueen.Types.Enums.TaskKind kind = AQueen.Types.Enums.TaskKind.FixBug)
                 => throw new NotSupportedException();
 
             public RunRecord FindByIdempotencyKey(string idempotencyKey) => throw new NotSupportedException();

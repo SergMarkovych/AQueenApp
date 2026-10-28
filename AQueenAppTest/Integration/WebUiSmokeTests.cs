@@ -125,6 +125,26 @@ namespace AQueen.Tests.Integration
             StringAssert.Contains(script, "reason ? h('div', { class: 'k check-reason' }, reason) : null");
         }
 
+        // ADR-0025: the New task dialog asks "What kind of task?" only while the server has feature
+        // tasks on, sends the choice as the run's kind, and the task page names the kind.
+        [TestMethod]
+        public async Task TaskDialog_OffersTheTaskKind_OnlyWhenFeatureTasksAreOn()
+        {
+            // Act
+            var body = await _client.GetStringAsync(new Uri("/", UriKind.Relative));
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            StringAssert.Contains(body, "<fieldset id=\"task-kind\" class=\"pick task-kind spaced\" hidden>");
+            StringAssert.Contains(body, "<legend>What kind of task?</legend>");
+            StringAssert.Contains(body, "<input type=\"radio\" name=\"kind\" value=\"fix-bug\" checked>");
+            StringAssert.Contains(body, "<input type=\"radio\" name=\"kind\" value=\"add-feature\">");
+            StringAssert.Contains(script, "return Boolean(app.limits && app.limits.featureTasksEnabled === true);");
+            StringAssert.Contains(script, "setHidden($('task-kind'), !featureTasksOn());");
+            StringAssert.Contains(script, "if (featureTasksOn()) request.kind = selectedKind();");
+            StringAssert.Contains(script, "own(TASK_KINDS, run.kind) ? ['Kind of task', own(TASK_KINDS, run.kind)] : null,");
+        }
+
         [TestMethod]
         [DataRow("judged: 'Judged by the reviewer'")]
         [DataRow("if (checkKind === 'judged') return { glyph: 'dash', text: kind, cls: 'faint', kind: '' };")]

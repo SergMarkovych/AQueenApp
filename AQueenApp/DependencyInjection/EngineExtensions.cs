@@ -189,7 +189,12 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IOptions<ContractBudgetOptions>>(),
             sp.GetRequiredService<IProcessLauncher>(),
             sp.GetRequiredService<IKnownTestsLister>(),
-            sp.GetRequiredService<IRunStartBaseline>()));
+            sp.GetRequiredService<IRunStartBaseline>(),
+            sp.GetRequiredService<IAntPromptTemplateResolver>()));
+
+        // ADR-0025 D3: the IDE Ant's prompt template per task kind. Singleton: stateless over the
+        // FeatureTasks options and the singleton task-kind source (AddRunInfrastructure).
+        services.AddSingleton<IAntPromptTemplateResolver, AntPromptTemplateResolver>();
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();

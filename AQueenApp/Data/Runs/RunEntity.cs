@@ -83,6 +83,10 @@ namespace AQueen.App.Data.Runs
 
         public string FollowsRunId { get; set; }
 
+        // ADR-0025: what the owner asked the run to do, persisted as the enum string. Null on rows
+        // created before the column existed, which read back as FixBug.
+        public TaskKind? Kind { get; set; }
+
         // ADR-0025 Ship: the owner's Keep or Discard of the finished run (enum string), the
         // task branch Keep created, the branch the folder was on before it, Keep's commit
         // and when the state was last set. Null until the owner ships, and on older rows.

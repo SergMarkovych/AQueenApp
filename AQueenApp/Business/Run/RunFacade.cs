@@ -8,12 +8,14 @@ using AQueen.Dto;
 using AQueen.Messages;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
+using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Business.Run
 {
@@ -29,7 +31,8 @@ namespace AQueen.App.Business.Run
         IRunPauseService pauses,
         ILogger<RunFacade> logger,
         TimeProvider clock = null,
-        IShipFolderGate shipGate = null) : IRunFacade
+        IShipFolderGate shipGate = null,
+        IOptions<FeatureTasksOptions> featureTasks = null) : IRunFacade
     {
         // AB#857: how long a repeated Idempotency-Key returns the run it started.
         internal static readonly TimeSpan IdempotencyWindow = TimeSpan.FromHours(24);
@@ -38,6 +41,8 @@ namespace AQueen.App.Business.Run
         private const int MaxIdempotencyKeyLength = 64;
 
         private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+
+        private bool FeatureTasksEnabled => featureTasks?.Value.Enabled == true;
 
         // Default payload for a domain selected without an explicit payload —
         // the pack rules still get scored; the empty object is opaque to the
@@ -73,9 +78,28 @@ namespace AQueen.App.Business.Run
             }
 
             var followsRunId = string.IsNullOrWhiteSpace(request.FollowsRunId) ? null : request.FollowsRunId.Trim();
-            if (followsRunId is not null && runIndex.Get(followsRunId) is null)
+            var followed = followsRunId is null ? null : runIndex.Get(followsRunId);
+            if (followsRunId is not null && followed is null)
             {
                 return Result<RunAcceptedMessage>.Fail(RunErrorCodes.FollowsRunNotFound, $"followsRunId names no run: {followsRunId}");
+            }
+
+            // ADR-0025: a follow-up without a kind continues the kind of the task it follows, as
+            // long as feature tasks are on; everything else defaults to fixing a bug.
+            TaskKind kind;
+            if (string.IsNullOrWhiteSpace(request.Kind))
+            {
+                kind = followed?.Kind == TaskKind.AddFeature && FeatureTasksEnabled ? TaskKind.AddFeature : TaskKind.FixBug;
+            }
+            else if (!TaskKindNames.TryParse(request.Kind.Trim(), out kind))
+            {
+                return Result<RunAcceptedMessage>.Fail(
+                    RunErrorCodes.UnknownTaskKind, $"kind must be \"{TaskKindNames.FixBug}\" or \"{TaskKindNames.AddFeature}\".");
+            }
+            else if (kind == TaskKind.AddFeature && !FeatureTasksEnabled)
+            {
+                return Result<RunAcceptedMessage>.Fail(
+                    RunErrorCodes.FeatureTasksOff, $"Adding a feature is turned off on this server. Start the task as \"{TaskKindNames.FixBug}\" instead.");
             }
 
             var workingDir = request.WorkingDir;
@@ -163,7 +187,7 @@ namespace AQueen.App.Business.Run
             try
             {
                 record = runIndex.Register(
-                    request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source, inboxMessageId, idempotencyKey, followsRunId);
+                    request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source, inboxMessageId, idempotencyKey, followsRunId, kind);
             }
             catch (DuplicateInboundMessageException ex)
             {
@@ -317,6 +341,7 @@ namespace AQueen.App.Business.Run
                 && (request.RunMode is not { } mode || holder.Mode == mode)
                 && (string.IsNullOrWhiteSpace(request.ChannelId) || string.Equals(holder.ChannelId, request.ChannelId, StringComparison.Ordinal))
                 && string.Equals(holder.FollowsRunId, string.IsNullOrWhiteSpace(request.FollowsRunId) ? null : request.FollowsRunId.Trim(), StringComparison.Ordinal)
+                && (string.IsNullOrWhiteSpace(request.Kind) || (TaskKindNames.TryParse(request.Kind.Trim(), out var kind) && holder.Kind == kind))
                 && IsSameDomain(holder.Domain, request);
         }
 
@@ -591,6 +616,7 @@ namespace AQueen.App.Business.Run
                 VerdictReason = record.Acceptance?.Reason,
                 EvidencePresent = record.Acceptance?.EvidencePresent,
                 FollowsRunId = record.FollowsRunId,
+                Kind = record.Kind,
                 ShipState = record.Ship?.State,
                 ShipBranch = record.Ship?.Branch,
                 ShipBaseBranch = record.Ship?.BaseBranch,

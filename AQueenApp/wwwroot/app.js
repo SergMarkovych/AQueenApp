@@ -106,6 +106,7 @@ const CHECK_KINDS = {
 };
 
 const MODES = { governed: 'Governed', a_prime: 'Baseline' };
+const TASK_KINDS = { 'fix-bug': 'Fix a bug', 'add-feature': 'Add a feature' };
 const RISK_HINTS = { low: 'Low', medium: 'Medium', high: 'High' };
 
 const $ = (id) => document.getElementById(id);
@@ -369,6 +370,21 @@ function capitalize(value) {
 
 function modeLabel(mode) {
   return own(MODES, mode) || MODES.governed;
+}
+
+// ADR-0025: "Add a feature" is offered only while the server has feature tasks on.
+function featureTasksOn() {
+  return Boolean(app.limits && app.limits.featureTasksEnabled === true);
+}
+
+function selectedKind() {
+  const checked = $('task-kind').querySelector('input[name="kind"]:checked');
+  return checked && own(TASK_KINDS, checked.value) ? checked.value : 'fix-bug';
+}
+
+function setKind(kind) {
+  const value = own(TASK_KINDS, kind) ? kind : 'fix-bug';
+  $('task-kind').querySelectorAll('input[name="kind"]').forEach((input) => { input.checked = input.value === value; });
 }
 
 // ---------- task (run) semantics ----------
@@ -3276,6 +3292,7 @@ function renderAbout(state) {
     run.completedAt && !neverStarted && !notResumable(run) && !awaitingResume(run) ? ['Finished', fullDate(run.completedAt)] : null,
     run.completedAt && notResumable(run) ? ['Closed', `${fullDate(run.completedAt)} (after a restart)`] : null,
     ['Mode', modeLabel(run.mode)],
+    own(TASK_KINDS, run.kind) ? ['Kind of task', own(TASK_KINDS, run.kind)] : null,
     run.followsRunId ? ['Follows up on', { follows: run.followsRunId, label: followsLabel(run.followsRunId) }] : null,
     contract && contract.tokenBudget ? ['Token limit', integerFormat.format(contract.tokenBudget)] : null,
     ['Task ID', 'id'],
@@ -4068,6 +4085,7 @@ function openTaskDialog(prefill, followUp = false) {
   // The mode is prefilled only where it differs from the default the task would get anyway.
   const defaultMode = project ? project.defaultRunMode : 'governed';
   $('run-mode').value = run && own(MODES, run.mode) && run.mode !== defaultMode ? run.mode : '';
+  setKind(run ? run.kind : 'fix-bug');
   // A task's chat is reused only for a folder task; a project's task takes the project's
   // current chat, which is the default when the field is empty.
   $('channel-id').value = run && !run.projectId && run.channelId ? run.channelId : '';
@@ -4145,6 +4163,7 @@ function syncTaskDialog() {
     : `Default (${modeLabel('governed')})`);
   const mode = $('run-mode').value || (project ? project.defaultRunMode : 'governed');
   setText($('run-mode-hint'), own(MODE_HINTS, mode) || MODE_HINTS.governed);
+  setHidden($('task-kind'), !featureTasksOn());
   $('channel-id').placeholder = project && project.channelId ? project.channelId : '';
   setText($('channel-hint'), project && project.channelId
     ? `Where progress and questions go. Leave empty to use the project's chat (${project.channelId}).`
@@ -4228,6 +4247,7 @@ async function onStart(event) {
   const channelId = $('channel-id').value.trim();
   if (channelId) request.channelId = channelId;
   if (taskFollows) request.followsRunId = taskFollows.runId;
+  if (featureTasksOn()) request.kind = selectedKind();
 
   // AB#857: one Idempotency-Key per request: pressing Start again for the same request
   // (after a timeout) can't start it twice. Changing the request starts a new one.
@@ -4239,6 +4259,7 @@ async function onStart(event) {
     $('goal').value = '';
     $('channel-id').value = '';
     $('run-mode').value = '';
+    setKind('fix-bug');
     startDraft = null;
     taskFollows = null;
     setStartStatus('');

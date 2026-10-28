@@ -53,6 +53,14 @@ public static partial class ServicesExtensions
             .Bind(configuration.GetSection(GovernanceLaneOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
             .ValidateOnStart();
 
+        // ADR-0025: the "Add a feature" switch, default OFF. A misspelled key would leave feature
+        // tasks silently off, and the flag without ContractCompiler:Mode=Live is refused (D8);
+        // both crash startup.
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<FeatureTasksOptions>, FeatureTasksOptionsValidator>());
+        services.AddOptions<FeatureTasksOptions>()
+            .Bind(configuration.GetSection(FeatureTasksOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
+            .ValidateOnStart();
+
         // AB#809: the run working-dir allowlist is a safety boundary, so a relative or
         // missing root must stop the host at boot rather than silently admit or reject
         // runs. Empty/absent leaves the guard off (WorkingDirPolicy). A wrong-shaped

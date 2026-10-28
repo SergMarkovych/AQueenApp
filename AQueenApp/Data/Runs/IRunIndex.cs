@@ -126,6 +126,9 @@ namespace AQueen.App.Data.Runs
         // AB#857: the run this one follows up on; null for a run started on its own.
         public string FollowsRunId { get; init; }
 
+        // ADR-0025: what the owner asked the run to do; FixBug for rows created before it was recorded.
+        public TaskKind Kind { get; init; }
+
         // ADR-0021 D3: what the run paused on; set only while it is Paused.
         public RunPause Pause { get; set; }
 
@@ -174,7 +177,7 @@ namespace AQueen.App.Data.Runs
         // creates no run. AB#857: an idempotencyKey another run already holds throws
         // DuplicateIdempotencyKeyException and creates no run (a unique index, so two
         // concurrent registrations with one key cannot both commit).
-        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null);
+        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null, TaskKind kind = TaskKind.FixBug);
 
         // AB#857: the run registered with this Idempotency-Key, or null.
         RunRecord FindByIdempotencyKey(string idempotencyKey);
