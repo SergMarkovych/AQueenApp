@@ -34,5 +34,57 @@ namespace AQueen.App.Business.Run
         // ADR-0022 Phase 4: the run waits on a compile clarify, which only the run's owner
         // channel may answer; the HTTP API has no auth yet (403).
         public const string OwnerChannelOnly = "ERRRUN403";
+
+        // AB#857: an Idempotency-Key reused for a different request, or after its window (409).
+        public const string IdempotencyKeyConflict = "ERRRUN009";
+
+        // AB#857: an Idempotency-Key that is not 8-64 letters, digits, '-' or '_'.
+        public const string InvalidIdempotencyKey = "ERRRUN010";
+
+        // AB#857: followsRunId names no run.
+        public const string FollowsRunNotFound = "ERRRUN011";
+
+        // ADR-0025 Ship refusals (all 409): the request is valid, the folder or run is not in a
+        // state to Keep / Discard. Each message says why in plain words.
+        public const string ShipRunActive = "ERRRUN012";
+
+        public const string ShipNothingChanged = "ERRRUN013";
+
+        public const string ShipNotGitRepo = "ERRRUN014";
+
+        public const string ShipDetachedHead = "ERRRUN015";
+
+        // A merge, rebase, cherry-pick or revert is in progress.
+        public const string ShipGitBusy = "ERRRUN016";
+
+        public const string ShipNoCommit = "ERRRUN017";
+
+        // The owner must say yes first; repeat the request with confirm: true.
+        public const string ShipConfirmRequired = "ERRRUN018";
+
+        // A task file changed since the task (Discard), or after Keep (Discard of a kept task).
+        public const string ShipFilesEdited = "ERRRUN019";
+
+        // Another task is running in the same folder.
+        public const string ShipFolderBusy = "ERRRUN020";
+
+        // A git command failed; the message carries git's own first line.
+        public const string ShipGitFailed = "ERRRUN021";
+
+        // The run's ledger or ship ledger does not verify, so its file list is not trusted.
+        public const string ShipRecordsUnverified = "ERRRUN022";
+
+        // The task branch has commits that are not Keep's.
+        public const string ShipBranchMoved = "ERRRUN023";
+
+        // A Keep or Discard holds the folder, so a task cannot start in it now (POST /api/runs, 409).
+        public const string ShipInProgress = "ERRRUN024";
+
+        // A Discard of this task did not finish; it must be finished before a Keep.
+        public const string ShipDiscardUnfinished = "ERRRUN025";
+
+        public static bool IsShipRefusal(string code) => code is ShipRunActive or ShipNothingChanged or ShipNotGitRepo
+            or ShipDetachedHead or ShipGitBusy or ShipNoCommit or ShipConfirmRequired or ShipFilesEdited or ShipFolderBusy
+            or ShipGitFailed or ShipRecordsUnverified or ShipBranchMoved or ShipInProgress or ShipDiscardUnfinished;
     }
 }

@@ -8,6 +8,7 @@ using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
+using AQueen.App.Engine.Runtime;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Configurations;
@@ -36,7 +37,7 @@ public sealed class ContractCompilerLive(
     IRunInputAwaiter inputAwaiter,
     IRunPhaseRecorder phaseRecorder,
     ICompilerRefusalNotifier refusalNotifier,
-    IKnownTestsLister knownTestsLister,
+    IRunStartBaseline runStartBaseline,
     IOptions<ContractCompilerOptions> options,
     ILogger<ContractCompiler> compilerLogger,
     ILogger<ContractCompilerLive> logger) : IContractCompilerLive
@@ -66,7 +67,7 @@ public sealed class ContractCompilerLive(
         var pinned = planner.PinnedCriteria(workingDir, runId);
         var plan = planner.Plan(goal, workingDir, runId, domain);
         var floor = plan.RiskClass;
-        KnownTestsListing listing = null;
+        RunStartBaseline baseline = null;
         var answers = new List<string>();
 
         for (var round = 0; ; round++)
@@ -85,8 +86,13 @@ public sealed class ContractCompilerLive(
                     RoundKind + clarifyRounds,
                     async token =>
                     {
-                        listing ??= await ListTestsAsync(plan, workingDir, token).ConfigureAwait(false);
-                        return await CompileRoundAsync(runId, intent, workingDir, domain, pinned, clarifyRounds, floor, listing, settings, token).ConfigureAwait(false);
+                        // A fresh round after an answered clarify captures again: the owner may
+                        // have added the test the answer names.
+                        if (baseline is null || baseline.Point != clarifyRounds)
+                        {
+                            baseline = await CaptureBaselineAsync(runId, plan, workingDir, clarifyRounds, token).ConfigureAwait(false);
+                        }
+                        return await CompileRoundAsync(runId, intent, workingDir, domain, pinned, clarifyRounds, floor, baseline, settings, token).ConfigureAwait(false);
                     },
                     ct,
                     journalIf: r => !r.Fault)
@@ -281,14 +287,30 @@ public sealed class ContractCompilerLive(
                 ? number
                 : null;
 
+    // AB#766 (ADR-0022 Phase 5 precondition): the run-start test baseline, captured before each
+    // fresh round (point = its clarify round) and journaled, so IdeAnt's initial verify replays
+    // the last capture and never runs the tests again. A capture that cannot be read is
+    // Unavailable (fail closed: trigger 1 then asks), never an empty green baseline. The listing
+    // fills KnownTests as before.
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-        Justification = "A listing that cannot run only makes a --filter undecidable (repair class); it must not fail the run.")]
-    private async Task<KnownTestsListing> ListTestsAsync(ExecutionContract plan, string workingDir, CancellationToken ct)
+        Justification = "A baseline that cannot be captured fails closed in the compiler (trigger 1 asks); it must not fail the run here.")]
+    private async Task<RunStartBaseline> CaptureBaselineAsync(Ulid runId, ExecutionContract plan, string workingDir, int point, CancellationToken ct)
     {
+        var testCommand = plan.Environment?.TestCommand;
+        if (string.IsNullOrWhiteSpace(testCommand))
+        {
+            logger.LogWarning("Run {RunId} has no test command, so its run-start test baseline cannot be captured.", runId);
+            return RunStartBaseline.Unavailable(testCommand, "no test command") with { Point = point };
+        }
+
+        RunStartBaseline baseline;
         try
         {
-            return await knownTestsLister.ListAsync(plan.Environment?.TestCommand, workingDir, null, ct).ConfigureAwait(false)
-                ?? KnownTestsListing.Unavailable("no listing");
+            // No contract exists yet: the commands come from the test command and the run_tests
+            // bound, which the compiled contract shares with the Planner's scaffold.
+            baseline = await runStartBaseline
+                .CaptureAsync(runId, testCommand, TriviallyTrueCriteria.RunTestsCommands(plan), workingDir, point, listTests: true, ct)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -296,9 +318,15 @@ public sealed class ContractCompilerLive(
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Listing the tests for the compile failed; --filter criteria are repair-class.");
-            return KnownTestsListing.Unavailable(ex.GetType().Name);
+            logger.LogWarning(ex, "Capturing the run-start test baseline of run {RunId} failed; trigger 1 fails closed and --filter criteria are repair-class.", runId);
+            return RunStartBaseline.Unavailable(testCommand, ex.GetType().Name) with { Point = point };
         }
+
+        if (!baseline.Captured)
+        {
+            logger.LogWarning("The run-start test baseline of run {RunId} was not captured ({Failure}); trigger 1 fails closed.", runId, baseline.Failure);
+        }
+        return baseline;
     }
 
     internal static string IntentWithClarifications(string goal, IReadOnlyList<string> answers)
@@ -339,7 +367,7 @@ public sealed class ContractCompilerLive(
         IReadOnlyList<SuccessCriterion> pinned,
         int clarifyRounds,
         RiskClass floor,
-        KnownTestsListing listing,
+        RunStartBaseline baseline,
         ContractCompilerOptions settings,
         CancellationToken ct)
     {
@@ -349,8 +377,11 @@ public sealed class ContractCompilerLive(
         {
             PinnedCriteria = pinned,
             ClarifyRounds = clarifyRounds,
-            KnownTests = listing.Tests,
-            KnownTestsUnavailable = !(listing.Listed && listing.Tests.Count > 0),
+            KnownTests = baseline.TestIds,
+            KnownTestsUnavailable = !baseline.TestsListed,
+            Baseline = baseline.ToTestBaseline(),
+            BaselineUnavailable = !baseline.Captured,
+            NoTestsAtStart = baseline.NoTestsAtStart,
         };
         var intentHash = AcceptanceRefs.ContentRef(intent);
         CompileOutcome outcome;
@@ -453,6 +484,11 @@ public sealed class ContractCompilerLive(
         try
         {
             return await inputAwaiter.AwaitOwnerAnswerAsync(runId.ToString(), message, timeout, ct).ConfigureAwait(false);
+        }
+        catch (QuestionUndeliveredException ex)
+        {
+            logger.LogWarning("Run {RunId} could not deliver clarify round {Round} to the owner; it stops without a guessed answer.", runId, round);
+            throw new ClarifyTimedOutException(round, ex, undelivered: true);
         }
         catch (TimeoutException ex)
         {

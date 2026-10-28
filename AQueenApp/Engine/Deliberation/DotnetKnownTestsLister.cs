@@ -9,8 +9,10 @@ namespace AQueen.App.Engine.Deliberation;
 // ADR-0022 Phase 4: runs "<test command> --list-tests" in the working dir with the criterion-run
 // bound of AB#843 (ContractBudget:CriterionRunTimeoutMinutes, optionally capped lower; no shell,
 // host secrets scrubbed, the whole process tree in a kill-on-close job: IProcessLauncher, AB#845).
-// A non-zero exit, a timeout or an output with no test names is Unavailable, never an empty
-// "listed" set.
+// A non-zero exit or a timeout is Unavailable. AB#766: a listing that exited 0 and named no
+// test is listed with an empty set (a repo with no tests yet) only on positive evidence: the
+// list header with no entry under it, or no test project in the working dir (the discovery
+// the editable glob uses). Anything else is an output the host cannot read: Unavailable.
 public sealed class DotnetKnownTestsLister(IOptions<ContractBudgetOptions> budgets, ILogger<DotnetKnownTestsLister> logger, IProcessLauncher launcher = null) : IKnownTestsLister
 {
     private const string ListedHeader = "The following Tests are available:";
@@ -45,7 +47,23 @@ public sealed class DotnetKnownTestsLister(IOptions<ContractBudgetOptions> budge
             }
 
             var tests = Parse(outcome.Stdout);
-            return tests.Count == 0 ? Unavailable("listing named no tests") : new KnownTestsListing(true, tests, null);
+            if (tests.Count > 0)
+            {
+                return new KnownTestsListing(true, tests, null);
+            }
+
+            // Callers that need tests check the count (the TestSuiteBaseline fallbacks).
+            if (HasHeader(outcome.Stdout))
+            {
+                logger.LogInformation("Listing the tests in {WorkingDir} named no test.", workingDir);
+                return new KnownTestsListing(true, [], null);
+            }
+            return Planner.CountTestProjects(workingDir) switch
+            {
+                0 => new KnownTestsListing(true, [], null),
+                null => Unavailable("the listing printed no test list and the project files could not be read"),
+                var count => Unavailable($"the listing printed no test list, yet the working dir has {count} test project(s)"),
+            };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -63,6 +81,10 @@ public sealed class DotnetKnownTestsLister(IOptions<ContractBudgetOptions> budge
             return KnownTestsListing.Unavailable(reason);
         }
     }
+
+    private static bool HasHeader(string output)
+        => !string.IsNullOrEmpty(output)
+            && output.Split('\n').Any(line => line.Trim().Equals(ListedHeader, StringComparison.Ordinal));
 
     // Each test project prints the header, then one indented test name per line, until the next
     // unindented line.

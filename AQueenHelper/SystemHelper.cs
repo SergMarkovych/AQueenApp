@@ -16,5 +16,12 @@ namespace AQueen.Helper
                 .GetFromJsonAsync<SystemModelMessage>("api/system/model", ct)
                 .ConfigureAwait(false);
         }
+
+        public async Task<RunLimitsMessage> GetLimitsAsync(CancellationToken ct = default)
+        {
+            return await httpClient
+                .GetFromJsonAsync<RunLimitsMessage>("api/system/limits", ct)
+                .ConfigureAwait(false);
+        }
     }
 }

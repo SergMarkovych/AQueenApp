@@ -11,6 +11,14 @@ namespace AQueen.Helper
     {
         Task<RunAcceptedMessage> StartRunAsync(RunRequestDto request, CancellationToken ct = default);
 
+        // AB#857: POST /api/runs with an Idempotency-Key. Repeating the same request with the
+        // same key returns the run the first one started (Replayed); throws
+        // HttpRequestException (409) when the key was used for a different request.
+        Task<RunAcceptedMessage> StartRunAsync(RunRequestDto request, string idempotencyKey, CancellationToken ct = default);
+
+        // AB#857: GET /api/runs/by-key/{idempotencyKey}. Null when no run was started with it.
+        Task<RunMessage> GetRunByIdempotencyKeyAsync(string idempotencyKey, CancellationToken ct = default);
+
         Task<RunMessage> GetRunAsync(string runId, CancellationToken ct = default);
 
         Task<IReadOnlyList<RunMessage>> GetRunsAsync(CancellationToken ct = default);
@@ -45,5 +53,14 @@ namespace AQueen.Helper
         // Answers the question the run is parked on (200). Throws
         // HttpRequestException on 400 (blank) / 404 (unknown) / 409 (no question).
         Task AnswerRunAsync(string runId, string answer, CancellationToken ct = default);
+
+        // ADR-0025 Ship: GET /api/runs/{runId}/ship. Throws HttpRequestException on 404.
+        Task<RunShipMessage> GetShipAsync(string runId, CancellationToken ct = default);
+
+        // POST /api/runs/{runId}/keep and /discard. Throw HttpRequestException on 404 and on
+        // 409 (a refusal; ERRRUN018 asks for confirm: true).
+        Task<RunShipMessage> KeepRunAsync(string runId, bool confirm = false, CancellationToken ct = default);
+
+        Task<RunShipMessage> DiscardRunAsync(string runId, bool confirm = false, CancellationToken ct = default);
     }
 }

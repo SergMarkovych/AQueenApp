@@ -1,4 +1,5 @@
 using AQueen.App.BackgroundTasks;
+using AQueen.App.Business.Project;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
@@ -60,6 +61,13 @@ public static partial class ServicesExtensions
         // The sweeper is its periodic expiry leg.
         services.AddProcessLauncher();
         services.AddSingleton<IWorkingTreeFingerprint, WorkingTreeFingerprint>();
+
+        // AB#857: the New task dialog's uncommitted-changes warning. Singleton: stateless.
+        services.AddSingleton<IUncommittedChangesProbe, UncommittedChangesProbe>();
+
+        // ADR-0025 Ship: one Keep / Discard per folder at a time. Singleton: the gates
+        // outlive the scoped ShipFacade that takes them.
+        services.AddSingleton<IShipFolderGate, ShipFolderGate>();
         services.AddSingleton<IRunPauseService, RunPauseService>();
         services.AddHostedService<PausedRunSweeper>();
 
@@ -102,6 +110,11 @@ public static partial class ServicesExtensions
         // POST /api/runs carrying a ChannelId. Scoped: it takes the scoped ICommsClient.
         // Always-on so the HTTP path can bind regardless of the inbox flag.
         services.AddScoped<IRunChannelBinder, RunChannelBinder>();
+
+        // AB#857: POST /api/runs records the binding and leaves the Comms calls (topic,
+        // start ack) to this queue's hosted drainer, so a slow Comms never holds the start.
+        services.AddSingleton<RunAnnouncementQueue>();
+        services.AddHostedService<RunAnnouncementService>();
 
         // Per-run cancellation registry (AB#502). Singleton for the same reason as
         // IRunInputAwaiter: the executor registers a run's linked token on start and

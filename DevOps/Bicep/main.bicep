@@ -94,6 +94,9 @@ resource fileShare 'Microsoft.Storage/storageAccounts/fileServices/shares@2023-0
   }
 }
 
+// The site's own default hostname, plus loopback for in-container probes (Kudu SSH curl).
+var allowedHosts = '${appServiceName}.azurewebsites.net;localhost;127.0.0.1;[::1]'
+
 // ---------------------------------------------------------------------------
 // App Service — Linux, system-assigned managed identity
 // ---------------------------------------------------------------------------
@@ -117,6 +120,13 @@ resource appService 'Microsoft.Web/sites@2023-01-01' = {
         {
           name: 'ASPNETCORE_ENVIRONMENT'
           value: 'Production'
+        }
+        // Host-header allowlist (AB#866). appsettings.json allows only loopback, which would
+        // answer 400 to every request here. Built from the name, not defaultHostName (a
+        // self-reference). Append a custom domain here if one is bound.
+        {
+          name: 'AllowedHosts'
+          value: allowedHosts
         }
         // SQLite Data Source points to the Azure Files mount path.
         // WAL mode must be enabled in app code (pragma journal_mode=WAL on first open).

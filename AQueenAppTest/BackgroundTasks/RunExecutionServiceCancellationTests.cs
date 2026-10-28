@@ -208,8 +208,10 @@ namespace AQueen.Tests.BackgroundTasks
         {
             public string FailedWith { get; private set; }
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
                 => throw new NotSupportedException();
+
+            public RunRecord FindByIdempotencyKey(string idempotencyKey) => throw new NotSupportedException();
 
             public RunRecord Get(string runId) => null;
 
@@ -238,6 +240,8 @@ namespace AQueen.Tests.BackgroundTasks
             public bool ResumePaused(string runId) => throw new NotSupportedException();
 
             public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false) => throw new NotSupportedException();
+
+            public bool RecordShip(string runId, RunShip ship, AQueen.Messages.ShipState? expected) => throw new NotSupportedException();
         }
     }
 }

@@ -33,7 +33,11 @@ param(
         'C06_NestedTransaction'
     ),
 
-    [string] $ApiBase = 'http://localhost:5000',
+    # AB#715: required, no default. Pass the bench host URL start-bench-host.ps1 prints; the
+    # owner's live host (localhost:5000, or -LiveHostUrl) is refused unless -AllowLiveHost.
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
+    [string] $ApiBase,
 
     # AB#555: which orchestrator the API routes the run to. Governed (default) is
     # the full Queen pipeline and reproduces today's exact behavior; APrime is the
@@ -49,17 +53,16 @@ param(
     [string] $ResultsRoot = 'D:\git\AQueenApp\tools\bench\results',
 
     # AB#745: absolute path of the shared memory store the GOVERNED host writes to.
-    # STEP 0 (verified): the host is booted `dotnet run --project ...\AQueenApp.csproj`,
-    # whose process cwd is the project directory, so MemoryStore("memory") resolves to
-    # <projectDir>\memory\store.jsonl — beside the sibling runs\ dir. Override this only
-    # if the host is launched from a different cwd. The store is booted ONCE per batch
+    # The host's MemoryStore("memory") resolves against its process cwd. A bench host is
+    # started by start-bench-host.ps1 with cwd = its -HostDir, so pass
+    # <HostDir>\memory\store.jsonl (the launcher prints it). The store is booted ONCE per batch
     # and SHARED across every trial, so planted fixtures use a goal-unique subject and the
     # seed hook is idempotent (see memory-attribution.ps1). Run planted fixtures single-trial.
     [string] $MemoryStorePath = 'D:\git\AQueenApp\AQueenApp\memory\store.jsonl',
 
     # AB#766: the host's run tree, read for compile-shadow.json (ADR-0022 Phase 3). Same cwd
-    # rule as -MemoryStorePath: RunStore("runs") resolves beside memory\ under the project
-    # dir. A run without the file (Mode=Off, APrime) records null shadow columns.
+    # rule as -MemoryStorePath: RunStore("runs") resolves beside memory\ under the host's
+    # -HostDir. A run without the file (Mode=Off, APrime) records null shadow columns.
     [string] $RunsRoot = 'D:\git\AQueenApp\AQueenApp\runs',
 
     [int] $PerRunTimeoutSec = 600,
@@ -110,7 +113,26 @@ param(
 
     # AB#799: held-out acceptance tests, one dir per fixture. Lives beside this script,
     # outside $FixturesRoot, so no sandbox copy can ever contain it.
-    [string] $HiddenTestsRoot = (Join-Path $PSScriptRoot 'hidden-tests')
+    [string] $HiddenTestsRoot = (Join-Path $PSScriptRoot 'hidden-tests'),
+
+    # AB#715 (ADR-0023 D6): declare the owner risk hint the way the runtime accepts it, as a
+    # project default only. With a value, every cell creates a project over its fresh sandbox
+    # with that defaultRiskHint and starts the run for the project; empty = no project, no hint.
+    [ValidateSet('', 'low', 'medium', 'high')]
+    [string] $ProjectRiskHint = '',
+
+    # AB#715: the CommsClient:BaseAddress the host under test was started with (the driver cannot
+    # read it from the host). Default = the dead endpoint bench-host.ps1 gives every bench host.
+    # The live Comms (localhost:5113 or -LiveCommsUrl) is refused before anything runs: every
+    # ask_owner would page the owner and park the run queue. -AllowLiveComms overrides, loudly.
+    [string] $HostCommsUrl = 'http://127.0.0.1:9',
+    [string] $LiveCommsUrl = 'http://localhost:5113',
+    [switch] $AllowLiveComms,
+
+    # AB#715: the owner's live host URL (localhost:5000 is always refused too). -AllowLiveHost is
+    # the only way to drive it, with a loud warning.
+    [string] $LiveHostUrl = 'http://localhost:5000',
+    [switch] $AllowLiveHost
 )
 
 $ErrorActionPreference = 'Stop'
@@ -123,6 +145,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'tier-metrics.ps1')
 # AB#766: compiler shadow columns and the shadow/run cost split (ADR-0022 Phase 3).
 . (Join-Path $PSScriptRoot 'compile-shadow.ps1')
+# AB#715: a bench host never reaches the owner's live Comms. Preflight before any API call.
+. (Join-Path $PSScriptRoot 'bench-host.ps1')
+Assert-BenchApiBaseSafe -ApiBase $ApiBase -LiveHostUrl $LiveHostUrl -AllowLiveHost:$AllowLiveHost
+Assert-BenchCommsSafe -CommsUrl $HostCommsUrl -LiveCommsUrl $LiveCommsUrl -AllowLiveComms:$AllowLiveComms
 
 # pwsh -File passes array args as separate string tokens with literal commas;
 # normalize so both `-Fixtures a, b, c, d` and `-Fixtures a,b,c,d` work.
@@ -246,12 +272,31 @@ function Start-AqueenRun {
         [Parameter(Mandatory)][string] $ApiBase,
         [Parameter(Mandatory)][string] $Goal,
         [Parameter(Mandatory)][string] $WorkingDir,
-        [Parameter(Mandatory)][string] $RunMode
+        [Parameter(Mandatory)][string] $RunMode,
+        [string] $ProjectId
     )
     $bodyMap = [ordered]@{ goal = $Goal; workingDir = $WorkingDir; runMode = $script:RunModeWire[$RunMode] }
+    if ($ProjectId) { $bodyMap.projectId = $ProjectId }
     $body = $bodyMap | ConvertTo-Json -Compress
     $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/runs" -ContentType 'application/json' -Body $body
     return $resp.runId
+}
+
+# AB#715: one project per cell over the cell's fresh sandbox (a project owns one directory),
+# carrying the arm's risk hint as its default; the run is then started for the project.
+function New-AqueenBenchProject {
+    param(
+        [Parameter(Mandatory)][string] $ApiBase,
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][string] $WorkingDir,
+        [Parameter(Mandatory)][string] $RiskHint,
+        [Parameter(Mandatory)][string] $RunMode
+    )
+    $body = [ordered]@{ name = $Name; workingDir = $WorkingDir; defaultRunMode = $script:RunModeWire[$RunMode]; defaultRiskHint = $RiskHint } | ConvertTo-Json -Compress
+    $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/projects" -ContentType 'application/json' -Body $body
+    if (-not $resp.projectId) { throw "project create for $WorkingDir returned no projectId" }
+    if ([string]$resp.defaultRiskHint -ne $RiskHint) { throw "project $($resp.projectId) recorded defaultRiskHint '$($resp.defaultRiskHint)', expected '$RiskHint'" }
+    return [string]$resp.projectId
 }
 
 function Wait-AqueenRun {
@@ -339,6 +384,10 @@ $batchMeta = [ordered]@{
     modelLabel       = $ModelLabel
     scoringRegime    = $scoringRegime
     runsRoot         = $RunsRoot
+    projectRiskHint  = if ($ProjectRiskHint) { $ProjectRiskHint } else { $null }
+    hostCommsUrl     = $HostCommsUrl
+    allowLiveComms   = [bool]$AllowLiveComms
+    allowLiveHost    = [bool]$AllowLiveHost
     # AB#784: the code the batch actually ran against. Without this a result set is not
     # attributable: the GATE-B control arm of 2026-07-23 recorded model and config but no
     # version, so when the Critic verdict path changed under it (213bbaa made score-based
@@ -443,7 +492,10 @@ foreach ($fx in $Fixtures) {
             # $plantedEventId is $null for non-planted (control) fixtures.
             $plantedEventId = Add-PlantedMemorySeed -FixtureSrc $src -EffectiveGoal $effectiveGoal -StorePath $MemoryStorePath
             if ($plantedEventId) { Write-Host ("  planted stale fact (sentinel={0})" -f $plantedEventId) -ForegroundColor DarkYellow }
-            $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $effectiveGoal -WorkingDir $sandboxApi -RunMode $RunMode
+            $projectId = if ($ProjectRiskHint) {
+                New-AqueenBenchProject -ApiBase $ApiBase -Name ('{0}-{1}-t{2}' -f $batchStamp, $fx, $t) -WorkingDir $sandboxApi -RiskHint $ProjectRiskHint -RunMode $RunMode
+            } else { $null }
+            $runId = Start-AqueenRun -ApiBase $ApiBase -Goal $effectiveGoal -WorkingDir $sandboxApi -RunMode $RunMode -ProjectId $projectId
             Write-Host ("  runId={0}" -f $runId) -ForegroundColor DarkGray
             $resp = Wait-AqueenRun -ApiBase $ApiBase -RunId $runId -TimeoutSec $driverRunTimeoutSec -PollSec $PollIntervalSec
             $cellEnd = Get-Date
@@ -480,6 +532,9 @@ foreach ($fx in $Fixtures) {
                 lane            = $laneFields.lane
                 resolvedLane    = $laneFields.resolvedLane
                 effectiveRiskClass = $laneFields.effectiveRiskClass
+                # AB#715 Phase 3: non-isolated when the host ran under the bench-only override.
+                isolation       = $laneFields.isolation
+                projectRiskHint = if ($ProjectRiskHint) { $ProjectRiskHint } else { $null }
                 costUsd         = $runCost.costUsd
                 # AB#766 (ADR-0022 Phase 3): the compiler shadow, additive. Null when the run
                 # has no compile-shadow.json (Mode=Off, APrime).
@@ -590,6 +645,8 @@ foreach ($fx in $Fixtures) {
                 lane            = $null
                 resolvedLane    = $null
                 effectiveRiskClass = $null
+                isolation       = $null
+                projectRiskHint = if ($ProjectRiskHint) { $ProjectRiskHint } else { $null }
                 costUsd         = $null
                 shadowCostUsd   = $null
             }

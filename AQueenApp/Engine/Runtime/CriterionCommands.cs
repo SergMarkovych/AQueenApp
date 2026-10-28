@@ -14,7 +14,8 @@ namespace AQueen.App.Engine.Runtime;
 // AB#861: TestsRan counts the TRX results; RanTests and PassedTests name them (TRX test name
 // and Class.Method), and NotExecutedTests the skipped ones (outcome NotExecuted). RunAborted: a
 // TRX ResultSummary says the run did not complete (Aborted, Error, Timeout). A journal
-// entry from before AB#861 replays them as 0 and null.
+// entry from before AB#861 replays them as 0 and null. AB#766: FailedTests names the results
+// with outcome Failed (null before AB#766), so a red run-start suite is told from a build error.
 internal sealed record CriterionRun(
     int ExitCode,
     bool TestsPassed,
@@ -23,12 +24,13 @@ internal sealed record CriterionRun(
     IReadOnlyList<string> RanTests = null,
     IReadOnlyList<string> PassedTests = null,
     IReadOnlyList<string> NotExecutedTests = null,
-    bool RunAborted = false);
+    bool RunAborted = false,
+    IReadOnlyList<string> FailedTests = null);
 
 // What a run's TRX files hold. Results counts UnitTestResult elements; Ran, Passed and
 // NotExecuted hold each result's test name and the Class.Method of its test definition. Aborted:
 // some TRX's ResultSummary outcome is Aborted, Error or Timeout (e.g. the testhost crashed).
-internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed, IReadOnlySet<string> NotExecuted, bool Aborted);
+internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed, IReadOnlySet<string> NotExecuted, bool Aborted, IReadOnlySet<string> Failed = null);
 
 // AB#843: grades the ExitCodeCheck criteria of one working-tree state by running each
 // criterion's own command, never by another command's exit code.
@@ -168,7 +170,8 @@ internal sealed class CriterionCommands
             return Fail(command, shortfall);
         }
 
-        if (ProjectViolations(strict: !listing.Listed) is { Count: > 0 } violations)
+        // An empty listing (no test at run start) keeps the unavailable-listing fallback.
+        if (ProjectViolations(strict: listing is not { Listed: true, Tests.Count: > 0 }) is { Count: > 0 } violations)
         {
             return Fail(command, "a project file changed which tests are built or run: " + string.Join("; ", violations));
         }
@@ -227,7 +230,7 @@ internal sealed class CriterionCommands
 
         var ran = (run.RanTests ?? []).ToHashSet(StringComparer.Ordinal);
         var passed = (run.PassedTests ?? []).ToHashSet(StringComparer.Ordinal);
-        if (listing is not { Listed: true })
+        if (listing is not { Listed: true, Tests.Count: > 0 })
         {
             return passed.Count > 0
                 ? null
@@ -256,16 +259,22 @@ internal sealed class CriterionCommands
     // tree in a kill-on-close job: AB#845) with a TRX logger the host appends, writing into a fresh
     // temp directory outside workingDir that is deleted afterwards.
     public static async Task<CriterionRun> RunAsync(IProcessLauncher launcher, string command, string workingDir, TimeSpan timeout, CancellationToken ct)
+        => (await RunCapturingAsync(launcher, command, workingDir, timeout, ct).ConfigureAwait(false)).Run;
+
+    // AB#766: RunAsync plus what the launch printed, for the run-start capture (IdeAnt's first
+    // observation). Outcome is null when nothing was launched; its output has the lines naming
+    // the host's results directory removed, so the prompt matches a run without the logger.
+    internal static async Task<(CriterionRun Run, ProcessOutcome Outcome)> RunCapturingAsync(IProcessLauncher launcher, string command, string workingDir, TimeSpan timeout, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(launcher);
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
         if (TriviallyTrueCriteria.SetsHostOwnedOption(command))
         {
-            return new CriterionRun(-1, false, "the command sets its own logger, results directory or settings");
+            return (new CriterionRun(-1, false, "the command sets its own logger, results directory or settings"), null);
         }
         if (timeout <= TimeSpan.Zero)
         {
-            return new CriterionRun(-1, false, "timed out: no run time left");
+            return (new CriterionRun(-1, false, "timed out: no run time left"), null);
         }
 
         var resultsDir = Path.Combine(Path.GetTempPath(), "aqueen-criterion-" + Guid.NewGuid().ToString("N"));
@@ -276,22 +285,23 @@ internal sealed class CriterionCommands
             var realWorkingDir = WorkingDirPolicy.RealPathOf(workingDir);
             if (realResults is null || realWorkingDir is null || WorkingDirPolicy.IsSameOrUnder(realResults, realWorkingDir))
             {
-                return new CriterionRun(-1, false, "the results directory is not outside the working dir");
+                return (new CriterionRun(-1, false, "the results directory is not outside the working dir"), null);
             }
 
             // A prefix, not a file name: each test project writes its own TRX
             // (<prefix>_<tfm>_<timestamp>.trx) instead of overwriting one shared file.
             var trxPrefix = Guid.NewGuid().ToString("N");
             var bounded = $"{command.Trim()} --logger \"trx;LogFilePrefix={trxPrefix}\" --results-directory \"{resultsDir}\"";
-            var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(bounded, workingDir, timeout), ct).ConfigureAwait(false);
+            var launched = await launcher.RunAsync(ProcessLaunch.ForCommand(bounded, workingDir, timeout), ct).ConfigureAwait(false);
+            var outcome = launched with { Stdout = WithoutLinesNaming(launched.Stdout, resultsDir), Stderr = WithoutLinesNaming(launched.Stderr, resultsDir) };
             if (outcome.TimedOut)
             {
-                return new CriterionRun(-1, false, $"timed out after {timeout}");
+                return (new CriterionRun(-1, false, $"timed out after {timeout}"), outcome);
             }
 
             var (results, readFailure) = ReadTrx(Directory.GetFiles(resultsDir, trxPrefix + "*.trx"));
             var (passed, failure) = readFailure is null ? Grade(results, command) : (false, readFailure);
-            return new CriterionRun(
+            return (new CriterionRun(
                 outcome.ExitCode,
                 passed,
                 failure,
@@ -299,7 +309,8 @@ internal sealed class CriterionCommands
                 results is null ? null : [.. results.Ran.Order(StringComparer.Ordinal)],
                 results is null ? null : [.. results.Passed.Order(StringComparer.Ordinal)],
                 results is null ? null : [.. results.NotExecuted.Order(StringComparer.Ordinal)],
-                results?.Aborted ?? false);
+                results?.Aborted ?? false,
+                results is null ? null : [.. (results.Failed ?? new HashSet<string>()).Order(StringComparer.Ordinal)]), outcome);
         }
         finally
         {
@@ -337,6 +348,7 @@ internal sealed class CriterionCommands
         var ran = new HashSet<string>(StringComparer.Ordinal);
         var passed = new HashSet<string>(StringComparer.Ordinal);
         var notExecuted = new HashSet<string>(StringComparer.Ordinal);
+        var failed = new HashSet<string>(StringComparer.Ordinal);
         var aborted = false;
         foreach (var trxPath in trxPaths)
         {
@@ -375,10 +387,14 @@ internal sealed class CriterionCommands
                 {
                     notExecuted.UnionWith(names);
                 }
+                else if (string.Equals((string)result.Attribute("outcome"), "Failed", StringComparison.Ordinal))
+                {
+                    failed.UnionWith(names);
+                }
             }
         }
 
-        return (new TrxResults(count, ran, passed, notExecuted, aborted), null);
+        return (new TrxResults(count, ran, passed, notExecuted, aborted, failed), null);
     }
 
     private static (bool Passed, string Failure) Grade(TrxResults results, string command)
@@ -388,10 +404,20 @@ internal sealed class CriterionCommands
             return (false, "no test passed");
         }
 
-        return TriviallyTrueCriteria.Filter(new ExitCodeCheck(command, 0), results.Passed).Verdict == FilterVerdict.MatchesNothing
-            ? (false, "no passed test matches the filter")
-            : (true, null);
+        // AB#766: a filter the host cannot read (Category=, parentheses, negation) names no test
+        // it can check, so it never passes on "some test passed".
+        return TriviallyTrueCriteria.Filter(new ExitCodeCheck(command, 0), results.Passed).Verdict switch
+        {
+            FilterVerdict.MatchesNothing => (false, "no passed test matches the filter"),
+            FilterVerdict.Undecidable => (false, "the filter cannot be checked against the tests that passed"),
+            _ => (true, null),
+        };
     }
+
+    private static string WithoutLinesNaming(string text, string path)
+        => string.IsNullOrEmpty(text) || !text.Contains(path, StringComparison.OrdinalIgnoreCase)
+            ? text
+            : string.Join('\n', text.Split('\n').Where(line => !line.Contains(path, StringComparison.OrdinalIgnoreCase)));
 
     private static string[] TestNames(XElement result, Dictionary<string, string> methodNames)
         => new[]

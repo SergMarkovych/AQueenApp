@@ -105,6 +105,9 @@ public sealed class ContractCompiler
 
     private const string NewTestProbePath = "tests/__aqueen_new_test__.cs";
 
+    // A known-test list of one, so a filter is judged on its expression alone.
+    private const string NewTestFilterProbe = "Aqueen.Probe.NewTestFilterProbe";
+
     private static readonly Regex Word = new(@"[\p{L}\p{N}]+", RegexOptions.CultureInvariant);
 
     private readonly IModelGateway _gateway;
@@ -256,6 +259,7 @@ public sealed class ContractCompiler
             {
                 shapeViolations.AddRange(UnlistedFilterViolations(draft, context, deliverables, runTests));
             }
+            shapeViolations.AddRange(NewTestFilterViolations(draft, deliverables));
             if (shapeViolations.Count > 0)
             {
                 lastViolations = shapeViolations;
@@ -319,7 +323,7 @@ public sealed class ContractCompiler
         ambiguities.AddRange(ExitCodeQuestions(draft, contract, context, deliverables).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
 
         var refactorCovered = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Refactor && Covers(d, draft.SuccessCriteria));
-        var alreadyGreen = refactorCovered ? null : AlreadyGreenQuestion(context.Baseline, draft, contract, pinned);
+        var alreadyGreen = refactorCovered ? null : AlreadyGreenQuestion(context, draft, contract, pinned, deliverables);
         if (alreadyGreen is not null)
         {
             ambiguities.Add((AmbiguityTrigger.UnverifiableCriterion, alreadyGreen));
@@ -342,22 +346,110 @@ public sealed class ContractCompiler
         return ambiguities;
     }
 
-    private static string AlreadyGreenQuestion(TestBaseline baseline, ContractDraft draft, ExecutionContract contract, List<SuccessCriterion> pinned)
+    private static string AlreadyGreenQuestion(
+        CompileContext context,
+        ContractDraft draft,
+        ExecutionContract contract,
+        List<SuccessCriterion> pinned,
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
     {
+        var runTests = TriviallyTrueCriteria.RunTestsCommands(contract);
         var draftIds = draft.SuccessCriteria.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
         var binds = contract.SuccessCriteria.Any(c =>
             pinned.Exists(p => string.Equals(p.Id, c.Id, StringComparison.Ordinal))
             || (c.Check is DomainCheck && !draftIds.Contains(c.Id))
-            || baseline.Verdict(c.Check) == BaselineVerdict.Red);
+            || BaselineVerdictOf(c, context, runTests, deliverables) == BaselineVerdict.Red);
         if (binds)
         {
             return null;
         }
 
-        var green = draft.SuccessCriteria.Where(c => baseline.Verdict(c.Check) == BaselineVerdict.Green).Select(c => $"'{c.Id}'").ToList();
+        var machineChecks = draft.SuccessCriteria
+            .Where(c => c.Check is ExitCodeCheck or FileUnchangedCheck && CriterionVerifiability.HasExecutableCheck(c.Check))
+            .ToList();
+        if (context.BaselineUnavailable && !context.Baseline.IsCaptured)
+        {
+            return machineChecks.Count == 0
+                ? null
+                : $"The test run before any work could not be read (it timed out, did not start, or failed without a failing test), so nothing shows that these checks fail today ({Ids(machineChecks)}), and a check that already passes cannot show the task was done. Which test fails today and passes once the work is done?";
+        }
+        if (!context.Baseline.IsCaptured)
+        {
+            // No baseline was attempted (Shadow, a direct compile): trigger 1 is not evaluated.
+            return null;
+        }
+
+        // AB#766: a run_tests check the baseline cannot read (an inexact command such as
+        // --no-build or -v q, or a filter whose run-start outcomes are unknown) is unproven, not
+        // green or red, so it is asked about like a missing baseline.
+        var green = machineChecks.Where(c => BaselineVerdictOf(c, context, runTests, deliverables) == BaselineVerdict.Green).ToList();
+        var unproven = machineChecks
+            .Where(c => c.Check is ExitCodeCheck e
+                && TriviallyTrueCriteria.WithinRunTestsBound(e, runTests)
+                && BaselineVerdictOf(c, context, runTests, deliverables) == BaselineVerdict.Unknown)
+            .ToList();
+        if (unproven.Count > 0)
+        {
+            return $"Nothing in the test run before any work shows that these checks fail today ({Ids(unproven)}), and a check that already passes cannot show the task was done. Which test fails today and passes once the work is done?";
+        }
         return green.Count == 0
             ? null
-            : $"Every check here already passes before any work ({string.Join(", ", green)}), so none of them can show the task was done. Which test fails today and passes once the work is done?";
+            : $"Every check here already passes before any work ({Ids(green)}), so none of them can show the task was done. Which test fails today and passes once the work is done?";
+    }
+
+    private static string Ids(IEnumerable<SuccessCriterion> criteria) => string.Join(", ", criteria.Select(c => $"'{c.Id}'"));
+
+    // AB#766: the run-start baseline is one TRX run of the plain test command plus the test ids
+    // listed then; the compiler never runs a check itself. A --filter check the baseline does not
+    // name exactly is read from those: a new test the listing does not have cannot pass before
+    // the work (red); a filter over listed tests is red when one of them failed at run start and
+    // green when all of them passed (or, with no per-test outcomes, when the whole suite did).
+    private static BaselineVerdict BaselineVerdictOf(
+        SuccessCriterion criterion,
+        CompileContext context,
+        List<string> runTests,
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
+    {
+        var exact = context.Baseline.Verdict(criterion.Check);
+        if (exact == BaselineVerdict.Unknown
+            && context.NoTestsAtStart
+            && criterion.Check is ExitCodeCheck newTest
+            && TriviallyTrueCriteria.HasFilter(newTest)
+            && TriviallyTrueCriteria.WithinRunTestsBound(newTest, runTests)
+            && IsNewTestCriterion(criterion, deliverables))
+        {
+            // The working dir has no test, so a new test's filter matches nothing before the work.
+            return BaselineVerdict.Red;
+        }
+        if (exact != BaselineVerdict.Unknown
+            || criterion.Check is not ExitCodeCheck exitCode
+            || context.KnownTestsUnavailable
+            || !TriviallyTrueCriteria.WithinRunTestsBound(exitCode, runTests))
+        {
+            return exact;
+        }
+
+        var (filter, _) = TriviallyTrueCriteria.Filter(exitCode, context.KnownTests);
+        if (filter == FilterVerdict.MatchesNothing && IsNewTestCriterion(criterion, deliverables))
+        {
+            return BaselineVerdict.Red;
+        }
+        if (filter != FilterVerdict.Matches)
+        {
+            return BaselineVerdict.Unknown;
+        }
+        if (!context.Baseline.HasTestOutcomes)
+        {
+            var suiteGreen = runTests.Exists(command => context.Baseline.Verdict(new ExitCodeCheck(command, 0)) == BaselineVerdict.Green);
+            return suiteGreen ? BaselineVerdict.Green : BaselineVerdict.Unknown;
+        }
+
+        var verdicts = TriviallyTrueCriteria.MatchingTests(exitCode, context.KnownTests).Select(context.Baseline.TestVerdict).ToList();
+        if (verdicts.Contains(BaselineVerdict.Red))
+        {
+            return BaselineVerdict.Red;
+        }
+        return verdicts.Count > 0 && verdicts.TrueForAll(v => v == BaselineVerdict.Green) ? BaselineVerdict.Green : BaselineVerdict.Unknown;
     }
 
     private CompileOutcome Ambiguous(List<(AmbiguityTrigger Trigger, string Question)> ambiguities, int clarifyRounds)
@@ -521,8 +613,22 @@ public sealed class ContractCompiler
             .Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables))
             .Select(c => (Criterion: c, Filter: TriviallyTrueCriteria.Filter((ExitCodeCheck)c.Check, context.KnownTests)))
             .Where(f => f.Filter.Verdict == FilterVerdict.Undecidable)
-            .Select(f => $"successCriteria[{f.Criterion.Id}]: the filter '{f.Filter.Expression}' cannot be checked because the working dir's tests could not be listed; "
-                + $"use a plain '{string.Join("' or '", runTests)}' run with no --filter");
+            .Select(f => $"successCriteria[{f.Criterion.Id}]: the filter '{f.Filter.Expression}' cannot be checked because "
+                + (context.NoTestsAtStart ? "the working dir has no tests yet, so it matches nothing before the work; " : "the working dir's tests could not be listed; ")
+                + $"use a plain '{string.Join("' or '", runTests)}' run with no --filter"
+                + (context.NoTestsAtStart ? ", or a filter on a new test the work adds" : string.Empty));
+
+    // AB#766: a new test's filter the host cannot read (Category=, parentheses, negation) can
+    // never be shown to name the added test, so the draft is sent back (repair class).
+    private static IEnumerable<string> NewTestFilterViolations(
+        ContractDraft draft,
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
+        => draft.SuccessCriteria
+            .Where(c => c.Check is ExitCodeCheck e && TriviallyTrueCriteria.HasFilter(e) && IsNewTestCriterion(c, deliverables))
+            .Select(c => (Criterion: c, Filter: TriviallyTrueCriteria.Filter((ExitCodeCheck)c.Check, [NewTestFilterProbe])))
+            .Where(f => f.Filter.Verdict == FilterVerdict.Undecidable)
+            .Select(f => $"successCriteria[{f.Criterion.Id}]: the new test's filter '{f.Filter.Expression}' cannot be checked; "
+                + "filter on the new test's name (e.g. --filter \"FullyQualifiedName~NewTestName\") with no Category, parentheses or negation");
 
     private static bool IsNewTestCriterion(SuccessCriterion criterion, List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
         => deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Test && Covers(d, [criterion]));

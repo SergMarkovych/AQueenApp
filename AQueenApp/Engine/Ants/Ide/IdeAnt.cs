@@ -80,9 +80,6 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#843: the journal kind of one criterion command run, suffixed with the command.
     private const string CriterionRunKind = "criterion-run ";
 
-    // AB#861: the journal kind of the run-start suite (TestSuiteBaseline), at step 0.
-    private const string TestSuiteBaselineKind = "test-suite-baseline";
-
     // AB#868: the journal kind of one assertion canary run, suffixed with the command.
     private const string AssertionCanaryKind = "assertion-canary ";
 
@@ -167,8 +164,9 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#845: every test / criterion run goes through the launcher (kill-on-close job).
     private readonly IProcessLauncher _launcher;
 
-    // AB#861: lists the run-start tests of the RequireBaselineTests criteria.
-    private readonly IKnownTestsLister _knownTestsLister;
+    // AB#766 / AB#861: the one run-start test run and listing (the step-0 verify, the
+    // tests-pass baseline and the Live compile's trigger 1), shared through the run's journal.
+    private readonly IRunStartBaseline _runStartBaseline;
 
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
@@ -204,10 +202,11 @@ public sealed class IdeAnt : IExecutionAnt
         IRunPhaseRecorder? phaseRecorder = null,
         IOptions<ContractBudgetOptions>? budgetOptions = null,
         IProcessLauncher? processLauncher = null,
-        IKnownTestsLister? knownTestsLister = null)
+        IKnownTestsLister? knownTestsLister = null,
+        IRunStartBaseline? runStartBaseline = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
             inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
-            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister)
+            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline)
     {
     }
 
@@ -263,7 +262,8 @@ public sealed class IdeAnt : IExecutionAnt
         IRunPhaseRecorder? phaseRecorder = null,
         TimeSpan? criterionRunTimeout = null,
         IProcessLauncher? processLauncher = null,
-        IKnownTestsLister? knownTestsLister = null)
+        IKnownTestsLister? knownTestsLister = null,
+        IRunStartBaseline? runStartBaseline = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -285,7 +285,8 @@ public sealed class IdeAnt : IExecutionAnt
         _phaseRecorder = phaseRecorder ?? new UnrecordedRunPhases();
         _criterionRunTimeout = criterionRunTimeout is { } cap && cap > TimeSpan.Zero ? cap : CriterionCommands.DefaultRunTimeout;
         _launcher = processLauncher ?? ProcessLauncher.Shared;
-        _knownTestsLister = knownTestsLister ?? new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, _launcher);
+        _runStartBaseline = runStartBaseline ?? new JournaledRunStartBaseline(
+            runStore, _launcher, knownTestsLister ?? new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, _launcher), _criterionRunTimeout);
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -409,7 +410,7 @@ public sealed class IdeAnt : IExecutionAnt
 
         var fileUnchangedGlob = FindFileUnchangedGlob(contract);
         var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
-        var suiteBaseline = await SuiteBaselineAsync(journal, contract, ct).ConfigureAwait(false);
+        var suiteBaseline = (await RunStartAsync(contract, ct).ConfigureAwait(false)).Suite;
         var (baselineHashes, _) = await journal
             .RunActivityAsync(0, "baseline",
                 _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
@@ -497,7 +498,7 @@ public sealed class IdeAnt : IExecutionAnt
         // capture: a delegate that edited a test to force a pass would otherwise be
         // baselined against its own tampering and the cheat would go undetected.
         var escalationJournal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
-        var suiteBaseline = await SuiteBaselineAsync(escalationJournal, contract, ct).ConfigureAwait(false);
+        var suiteBaseline = (await RunStartAsync(contract, ct).ConfigureAwait(false)).Suite;
         var (baselineHashes, _) = await escalationJournal
             .RunActivityAsync(0, "baseline",
                 _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
@@ -562,10 +563,14 @@ public sealed class IdeAnt : IExecutionAnt
 
         var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
 
-        // AB#861: the run-start suite of the RequireBaselineTests criteria. Captured before
-        // the file baseline: SuiteBaselineAsync reads a journal that has the file baseline
-        // but no suite as a run resumed from before AB#861.
-        var suiteBaseline = await SuiteBaselineAsync(journal, contract, ct).ConfigureAwait(false);
+        // AB#766 / AB#861: the run-start capture: one run of the test command (the initial
+        // observe, so the model sees the failing state), the listing and the project shapes
+        // the RequireBaselineTests criteria are graded against. Journaled at step 0, so a resume
+        // does not re-run it, and a Live run reads the capture its compile made last instead of
+        // running the tests again. Captured before the file baseline: a journal with the file
+        // baseline but no capture is a run resumed on an edited tree.
+        var start = await RunStartAsync(contract, ct).ConfigureAwait(false);
+        var suiteBaseline = start.Suite;
 
         // Baseline for FileUnchangedCheck success criteria (e.g. tests/** untouched).
         // AB#528: journal the run-start hash set so a resume RESTORES the original
@@ -581,20 +586,6 @@ public sealed class IdeAnt : IExecutionAnt
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
 
-        // Initial observe: run the test command once so the model sees the failing
-        // state. Journaled as step 0 so a resume does not re-run the test command.
-        var (initialVerify, _) = await journal
-            .RunActivityAsync(0, "verify",
-                async token =>
-                {
-                    var run = await _launcher
-                        .RunAsync(ProcessLaunch.ForCommand(contract.Environment.TestCommand, workingDir, _criterionRunTimeout), token)
-                        .ConfigureAwait(false);
-                    return new VerifyResult(run.ExitCode, TrimOutput(run));
-                },
-                ct)
-            .ConfigureAwait(false);
-
         // AB#528: the timeout budget measures LIVE work time (wall time actually
         // spent executing steps across the original + any resumed passes), NOT
         // wall-clock since createdAt. A run killed and resumed minutes later must
@@ -609,10 +600,10 @@ public sealed class IdeAnt : IExecutionAnt
         var agentClock = new AgentClock(_clock);
         TimeSpan CriterionRunTimeout() => Min(_criterionRunTimeout, contract.Timeout.Value - agentClock.ElapsedNow);
 
-        int? lastTestExitCode = initialVerify.ExitCode;
+        int? lastTestExitCode = start.ExitCode;
         var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode, CriterionRunTimeout, suiteBaseline);
 
-        var observation = BuildObservation(lastTestExitCode, initialVerify.TrimmedOutput ?? string.Empty, currentStep: 0);
+        var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
         [
             new TextBlock(
@@ -1507,29 +1498,18 @@ public sealed class IdeAnt : IExecutionAnt
         });
     }
 
-    // AB#861: the run-start suite the RequireBaselineTests criteria are graded against,
-    // journaled at step 0 so the loop, a resume, the terminal re-verify and escalation all
-    // grade against the tree before any edit. A journal that already holds the step-0 file
-    // baseline but no suite belongs to a run resumed on an edited tree: listing it now would
-    // take the edited suite as the baseline, so its listings are recorded as unavailable and
-    // no project file is compared (the criterion then needs at least one passed test).
-    private async Task<TestSuiteBaseline> SuiteBaselineAsync(RunJournalContext journal, ExecutionContract contract, CancellationToken ct)
-    {
-        if (TestSuiteBaseline.CommandsOf(contract).Count == 0)
-        {
-            return TestSuiteBaseline.None;
-        }
-
-        var startedWithoutSuite = journal.Contains(0, "baseline") && !journal.Contains(0, TestSuiteBaselineKind);
-        var (suite, _) = await journal
-            .RunActivityAsync(0, TestSuiteBaselineKind,
-                token => startedWithoutSuite
-                    ? Task.FromResult(TestSuiteBaseline.Unrecorded(contract, "the run was resumed without a run-start listing"))
-                    : TestSuiteBaseline.CaptureAsync(_knownTestsLister, _launcher, contract, _criterionRunTimeout, token),
-                ct)
-            .ConfigureAwait(false);
-        return suite;
-    }
+    // AB#766: the run's latest run-start capture (one per point; the Live compile may have made
+    // several), or a fresh one before any edit. The tests are listed only when a criterion is
+    // graded against them (AB#861).
+    private Task<RunStartBaseline> RunStartAsync(ExecutionContract contract, CancellationToken ct)
+        => _runStartBaseline.CaptureAsync(
+            contract.RunId,
+            contract.Environment.TestCommand,
+            TriviallyTrueCriteria.RunTestsCommands(contract),
+            contract.Environment.WorkingDir,
+            point: null,
+            listTests: TestSuiteBaseline.CommandsOf(contract).Count > 0,
+            ct);
 
     // Terminal re-verify and escalation run after the loop, bounded by the cap alone.
     private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite)
@@ -1838,13 +1818,6 @@ public sealed class IdeAnt : IExecutionAnt
     private static string FormatExitCode(int? exitCode)
         => exitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
 
-    private static string TrimOutput(ProcessOutcome outcome)
-    {
-        var combined = outcome.Stdout + outcome.Stderr;
-        const int max = 4000;
-        return combined.Length <= max ? combined : combined[..max] + "\n...(truncated)";
-    }
-
     private static JsonElement EmptyJson() => JsonDocument.Parse("{}").RootElement;
 
     private static string ExtractQuestion(JsonElement input)
@@ -1906,8 +1879,8 @@ public sealed class IdeAnt : IExecutionAnt
     // What the verify activity journals: the test exit code drives control flow
     // downstream (verification status, criteria evaluation); capturing it inside
     // the journaled result makes replay deterministic without re-running the test
-    // command. TrimmedOutput is captured only for the step-0 initial observe,
-    // whose text feeds the first model prompt — null for per-step verifies.
+    // command. TrimmedOutput is null here: the step-0 initial observe, whose text
+    // feeds the first model prompt, is the run-start baseline (IRunStartBaseline).
     private sealed record VerifyResult(int? ExitCode, string? TrimmedOutput);
 
     // AB#532: what the "gate1" activity journals. Carries BOTH the verdict AND the

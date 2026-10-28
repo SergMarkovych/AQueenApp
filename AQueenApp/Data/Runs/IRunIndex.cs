@@ -39,10 +39,13 @@ namespace AQueen.App.Data.Runs
         // Failed: the run did not go wrong, the owner never came back to it.
         public const string PauseExpiredReason = "PauseExpired";
 
-        // ADR-0022 Phase 4: a Live run's clarify round got no answer in time (or could not be
-        // delivered). Stopped, not Failed or refused: no answer was guessed and the run may be
-        // submitted again.
+        // ADR-0022 Phase 4: a Live run's clarify round got no answer in time. Stopped, not
+        // Failed or refused: no answer was guessed and the run may be submitted again.
         public const string ClarifyTimedOutReason = "clarify_timeout";
+
+        // AB#866: as ClarifyTimedOutReason, but the question never reached the owner (Comms
+        // unreachable), so the owner had no chance to answer it.
+        public const string ClarifyUndeliverableReason = "clarify_undeliverable";
 
         // A run is live while it may still be driven: Pending, Running, or Stopped by a
         // host shutdown (RunResumptionService re-queues those). Every other status is final.
@@ -117,6 +120,12 @@ namespace AQueen.App.Data.Runs
         // AB#836: where the run was started from; null for rows created before it was recorded.
         public RunSource? Source { get; init; }
 
+        // AB#857: the client's Idempotency-Key the run was started with; null without one.
+        public string IdempotencyKey { get; init; }
+
+        // AB#857: the run this one follows up on; null for a run started on its own.
+        public string FollowsRunId { get; init; }
+
         // ADR-0021 D3: what the run paused on; set only while it is Paused.
         public RunPause Pause { get; set; }
 
@@ -128,9 +137,17 @@ namespace AQueen.App.Data.Runs
         // decision was recorded for it.
         public RunAcceptanceSummary Acceptance { get; set; }
 
+        // ADR-0025 Ship: the owner's Keep or Discard of the finished run; null until then.
+        public RunShip Ship { get; set; }
+
         // The moment the run last asked for an executor: its creation, or its latest resume.
         public DateTimeOffset QueuedAt => ResumedAt is { } resumed && resumed > CreatedAt ? resumed : CreatedAt;
     }
+
+    // ADR-0025 Ship: what the owner did with a finished run's changes. Branch, BaseBranch and
+    // Commit are Keep's (the task branch, the branch the folder was on before it, the commit);
+    // a Discard of a kept run keeps them for history. A Discard of a run never kept has none.
+    public sealed record RunShip(ShipState State, string Branch, string BaseBranch, string Commit, DateTimeOffset ShippedAt);
 
     // ADR-0021 D3: a Paused run's open question. Step is the IdeAnt step whose ask_owner
     // activity the owner's answer is journaled under; Fingerprint is the working tree at the
@@ -154,8 +171,13 @@ namespace AQueen.App.Data.Runs
         // ADR-0021 D2: with an inboxMessageId, the message's Goal receipt is written in the
         // same transaction as the run, so a replayed /goal cannot start a second run; a
         // message that already has a receipt throws DuplicateInboundMessageException and
-        // creates no run.
-        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null);
+        // creates no run. AB#857: an idempotencyKey another run already holds throws
+        // DuplicateIdempotencyKeyException and creates no run (a unique index, so two
+        // concurrent registrations with one key cannot both commit).
+        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null);
+
+        // AB#857: the run registered with this Idempotency-Key, or null.
+        RunRecord FindByIdempotencyKey(string idempotencyKey);
 
         // Returns the record, or null if no run has that id.
         RunRecord Get(string runId);
@@ -195,5 +217,10 @@ namespace AQueen.App.Data.Runs
         // written while the run is Running); null clears it. False for an unknown run, and,
         // with onlyIfUnrecorded, for a run that already has a summary (left as it is).
         bool RecordAcceptance(string runId, RunAcceptanceSummary summary, bool onlyIfUnrecorded = false);
+
+        // ADR-0025 Ship: stores `ship` on the run only while its current ship state is
+        // `expected` (null: not shipped yet), so two Keeps cannot both record. False for an
+        // unknown run and for a lost compare.
+        bool RecordShip(string runId, RunShip ship, ShipState? expected);
     }
 }
