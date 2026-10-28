@@ -60,4 +60,8 @@ public sealed record Outcome(
     // AB#776 / ADR-0020: the distinct classes of the causes that held the Critic floor above
     // Pass, so over-rejection can be reported without infrastructure-tainted runs. Null
     // (omitted from JSON) for a clean floor and for every outcome.json written before the field.
-    IReadOnlyList<FloorCauseClass>? FloorCauseClasses = null);
+    IReadOnlyList<FloorCauseClass>? FloorCauseClasses = null,
+    // AB#715 Phase 3: always set on a governed outcome, isolated-attested on an attested host and
+    // non-isolated on every other (AB#845), so a governed outcome without it was stripped. Null
+    // (omitted) only on A-prime outcomes and on every outcome.json written before the field.
+    RunIsolation? Isolation = null);
