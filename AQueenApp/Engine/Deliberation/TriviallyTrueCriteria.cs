@@ -129,6 +129,13 @@ internal static class TriviallyTrueCriteria
         return (anyMatch ? FilterVerdict.Matches : FilterVerdict.MatchesNothing, expression);
     }
 
+    // AB#766: the known tests a decidable name filter selects; empty when it is undecidable or
+    // selects none.
+    public static List<string> MatchingTests(ExitCodeCheck check, IReadOnlyCollection<string> knownTests)
+        => knownTests is null
+            ? []
+            : [.. knownTests.Where(test => !string.IsNullOrWhiteSpace(test) && Filter(check, [test]).Verdict == FilterVerdict.Matches)];
+
     private static bool IsNonRunningSwitch(string token)
         => NonRunningSwitches.Contains(token)
             || Array.Exists(OverridingSwitchPrefixes, prefix => token.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
