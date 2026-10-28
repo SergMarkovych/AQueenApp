@@ -931,6 +931,104 @@ namespace AQueen.Tests.Engine
             },
         };
 
+        // --- AB#766: the run-start test baseline under Live (ADR-0022 trigger 1) ---
+
+        [TestMethod]
+        public async Task Live_OnlyCriterionAlreadyPassesOnTheBaseline_Clarifies_AndTheAntNeverRuns()
+        {
+            // Retrieve: the repo is green before any work, and the draft's only check is the suite.
+            var launcher = ScriptedLauncher.Exits(0, "Passed!  - Failed: 0, Passed: 4");
+            var harness = Harness(Script(TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 1, launcher: launcher);
+            var runId = Ulid.New();
+
+            // Capture
+            var timedOut = await Assert.ThrowsExactlyAsync<ClarifyTimedOutException>(
+                () => harness.Queen.RunAsync(runId, "Fix the latent overflow in Checksum.Compute.", WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, timedOut.Round);
+            Assert.IsFalse(harness.Ant.Invoked, "a contract whose only check is already green never runs");
+            StringAssert.Contains(harness.Comms.Sent.Single().Text, "already passes before any work");
+            CollectionAssert.AreEqual(new[] { "dotnet test" }, launcher.Commands.ToArray(), "one run-start test run, nothing else");
+            var requested = (await ControlEventsAsync(harness, runId).ConfigureAwait(false)).Single();
+            Assert.AreEqual(ControlPlaneLedger.ClarifyRequested, requested.ObservedState.SchemaRef);
+            Assert.AreEqual("unverifiable_criterion", Payload(requested)["triggers"]?.AsArray().Single()?.GetValue<string>());
+        }
+
+        [TestMethod]
+        [DataRow("timeout")]
+        [DataRow("launch")]
+        public async Task Live_RunStartBaselineCannotBeCaptured_FailsClosed_AndAsks(string failure)
+        {
+            // Retrieve
+            var launcher = failure == "timeout"
+                ? ScriptedLauncher.TimesOut()
+                : ScriptedLauncher.Throws(new System.ComponentModel.Win32Exception("dotnet not found"));
+            var harness = Harness(Script(TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 1, launcher: launcher);
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<ClarifyTimedOutException>(
+                () => harness.Queen.RunAsync(Ulid.New(), Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(harness.Ant.Invoked, "a baseline that was not captured is never read as green or red");
+            StringAssert.Contains(harness.Comms.Sent.Single().Text, "did not finish");
+        }
+
+        [TestMethod]
+        public async Task Live_TheCompileAndTheAntReadTheSameRunStartBaseline_FromOneTestRun()
+        {
+            // Retrieve
+            var launcher = ScriptedLauncher.Exits(1, "BASELINE-RUN Failed: 1, Passed: 3");
+            var lister = new FixedTestsLister("Shop.Tests.OrderTotalTests.Total_IsSum");
+            var harness = Harness(Script(TestsPassOnlyDraft()), launcher: launcher, lister: lister);
+            var runId = Ulid.New();
+            await harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+            var antSide = new JournaledRunStartBaseline(
+                harness.RunStore, ScriptedLauncher.Throws(new InvalidOperationException("a second test run")), null, TimeSpan.FromMinutes(1));
+
+            // Capture: what IdeAnt's initial verify reads for the contract the Ant was given.
+            var seen = await antSide
+                .CaptureAsync(runId, harness.Ant.Contract.Environment.TestCommand, harness.Ant.Contract.Environment.WorkingDir, listTests: false, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(seen.Captured);
+            Assert.AreEqual(1, seen.ExitCode);
+            Assert.AreEqual("BASELINE-RUN Failed: 1, Passed: 3", seen.Output);
+            CollectionAssert.AreEqual(new[] { "Shop.Tests.OrderTotalTests.Total_IsSum" }, seen.TestIds.ToArray());
+            CollectionAssert.AreEqual(new[] { "dotnet test" }, launcher.Commands.ToArray(), "the tests ran once for the whole run");
+            var journal = await harness.RunStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(1, journal.Count(e => e.StepNumber == 0 && e.Kind == "verify"));
+        }
+
+        [TestMethod]
+        public async Task Live_KilledAfterTheBaselineCapture_ResumesLive_NotOnThePlannerContract()
+        {
+            // Retrieve: the host dies during round 0's model call, after the baseline was journaled
+            // and before any ledger event.
+            using var cts = new CancellationTokenSource();
+            var first = Harness((_, _) =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            });
+            var runId = Ulid.New();
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                () => first.Queen.RunAsync(runId, Goal, WorkingDir(), null, cts.Token)).ConfigureAwait(false);
+            var resumedLauncher = ScriptedLauncher.Throws(new InvalidOperationException("a second test run"));
+            var resumed = Harness(Script(TestsPassOnlyDraft()), launcher: resumedLauncher);
+
+            // Capture
+            var outcome = await resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            CollectionAssert.AreEqual(new[] { "tests-pass" }, resumed.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray(),
+                "the baseline entry is not an Ant entry: the run is compiled, not pinned to Plan");
+            Assert.AreEqual(0, resumedLauncher.Commands.Count, "the resume replays the journaled baseline");
+        }
+
         // --- harness ---
 
         private sealed record LiveHarness(
@@ -952,7 +1050,8 @@ namespace AQueen.Tests.Engine
             IContractCompilerLive liveOverride = null,
             IRunPhaseRecorder phaseRecorder = null,
             RunStore runStore = null,
-            IKnownTestsLister lister = null)
+            IKnownTestsLister lister = null,
+            IProcessLauncher launcher = null)
         {
             var compilerOptions = new ContractCompilerOptions { Mode = mode };
             configure?.Invoke(compilerOptions);
@@ -973,7 +1072,7 @@ namespace AQueen.Tests.Engine
                 awaiter,
                 phaseRecorder,
                 refusals,
-                lister ?? new FixedTestsLister(),
+                new JournaledRunStartBaseline(runStore, launcher ?? FailingTests(), lister ?? new FixedTestsLister(), TimeSpan.FromMinutes(1)),
                 options,
                 NullLogger<ContractCompiler>.Instance,
                 NullLogger<ContractCompilerLive>.Instance);
@@ -1056,6 +1155,10 @@ namespace AQueen.Tests.Engine
         private static JsonObject Payload(ExecutionLedgerEntry entry) => JsonNode.Parse(entry.ObservedState.Payload.GetRawText())!.AsObject();
 
         private static string WorkingDir() => ContractCompilerTests.WorkingDir();
+
+        // The harness default: the run-start test run fails, as the goal says, so a dotnet test
+        // criterion is red at the baseline and binds the goal. No process is ever started.
+        private static ScriptedLauncher FailingTests() => ScriptedLauncher.Exits(1, "Failed!  - Failed: 1, Passed: 3");
 
         private static JsonObject TestsPassOnlyDraft(string riskClass = null)
         {

@@ -319,7 +319,7 @@ public sealed class ContractCompiler
         ambiguities.AddRange(ExitCodeQuestions(draft, contract, context, deliverables).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
 
         var refactorCovered = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Refactor && Covers(d, draft.SuccessCriteria));
-        var alreadyGreen = refactorCovered ? null : AlreadyGreenQuestion(context.Baseline, draft, contract, pinned);
+        var alreadyGreen = refactorCovered ? null : AlreadyGreenQuestion(context, draft, contract, pinned, deliverables);
         if (alreadyGreen is not null)
         {
             ambiguities.Add((AmbiguityTrigger.UnverifiableCriterion, alreadyGreen));
@@ -342,22 +342,67 @@ public sealed class ContractCompiler
         return ambiguities;
     }
 
-    private static string AlreadyGreenQuestion(TestBaseline baseline, ContractDraft draft, ExecutionContract contract, List<SuccessCriterion> pinned)
+    private static string AlreadyGreenQuestion(
+        CompileContext context,
+        ContractDraft draft,
+        ExecutionContract contract,
+        List<SuccessCriterion> pinned,
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
     {
+        var runTests = TriviallyTrueCriteria.RunTestsCommands(contract);
         var draftIds = draft.SuccessCriteria.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
         var binds = contract.SuccessCriteria.Any(c =>
             pinned.Exists(p => string.Equals(p.Id, c.Id, StringComparison.Ordinal))
             || (c.Check is DomainCheck && !draftIds.Contains(c.Id))
-            || baseline.Verdict(c.Check) == BaselineVerdict.Red);
+            || BaselineVerdictOf(c, context, runTests, deliverables) == BaselineVerdict.Red);
         if (binds)
         {
             return null;
         }
 
-        var green = draft.SuccessCriteria.Where(c => baseline.Verdict(c.Check) == BaselineVerdict.Green).Select(c => $"'{c.Id}'").ToList();
+        if (context.BaselineUnavailable && !context.Baseline.IsCaptured)
+        {
+            var unproven = draft.SuccessCriteria
+                .Where(c => c.Check is ExitCodeCheck or FileUnchangedCheck && CriterionVerifiability.HasExecutableCheck(c.Check))
+                .Select(c => $"'{c.Id}'")
+                .ToList();
+            return unproven.Count == 0
+                ? null
+                : $"The test run before any work did not finish, so nothing shows that these checks fail today ({string.Join(", ", unproven)}), and a check that already passes cannot show the task was done. Which test fails today and passes once the work is done?";
+        }
+
+        var green = draft.SuccessCriteria.Where(c => BaselineVerdictOf(c, context, runTests, deliverables) == BaselineVerdict.Green).Select(c => $"'{c.Id}'").ToList();
         return green.Count == 0
             ? null
             : $"Every check here already passes before any work ({string.Join(", ", green)}), so none of them can show the task was done. Which test fails today and passes once the work is done?";
+    }
+
+    // AB#766: the run-start baseline is one run of the plain test command plus the test ids
+    // listed then; the compiler never runs a check itself. A --filter check the baseline does not
+    // name exactly is read from those: a new test the listing does not have cannot pass before
+    // the work (red); a filter over listed tests is green when the whole suite was.
+    private static BaselineVerdict BaselineVerdictOf(
+        SuccessCriterion criterion,
+        CompileContext context,
+        List<string> runTests,
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
+    {
+        var exact = context.Baseline.Verdict(criterion.Check);
+        if (exact != BaselineVerdict.Unknown
+            || criterion.Check is not ExitCodeCheck exitCode
+            || context.KnownTestsUnavailable
+            || !TriviallyTrueCriteria.WithinRunTestsBound(exitCode, runTests))
+        {
+            return exact;
+        }
+
+        var (filter, _) = TriviallyTrueCriteria.Filter(exitCode, context.KnownTests);
+        if (filter == FilterVerdict.MatchesNothing && IsNewTestCriterion(criterion, deliverables))
+        {
+            return BaselineVerdict.Red;
+        }
+        var suiteGreen = runTests.Exists(command => context.Baseline.Verdict(new ExitCodeCheck(command, 0)) == BaselineVerdict.Green);
+        return filter == FilterVerdict.Matches && suiteGreen ? BaselineVerdict.Green : BaselineVerdict.Unknown;
     }
 
     private CompileOutcome Ambiguous(List<(AmbiguityTrigger Trigger, string Question)> ambiguities, int clarifyRounds)

@@ -412,8 +412,14 @@ synchronously as a 4xx. **Ruled out** for four reasons:
      sender is a follow-up.
    - **Hard precondition for Phase 5:** the Live compile must get the run-start test
      baseline (trigger 1, the AB#520 baseline-green guarantee) before `Live` can become
-     the default. As built, Live and Shadow compile with `TestBaseline.NotCaptured`, so
-     the baseline-green probe cannot fire.
+     the default. *Met (AB#766):* before its first fresh round, the Live compile runs the
+     test command once and lists the tests (`IRunStartBaseline`), journaled at step 0 under
+     IdeAnt's `verify` key, so IdeAnt's initial verify replays that run and the tests run once
+     per run. A `--filter` check is read from those ids: a new test the listing lacks is red,
+     a filter over listed tests is green when the whole suite was. A run that did not finish
+     (timeout, launch failure) sets `BaselineUnavailable`, and trigger 1 then asks unless a
+     pinned criterion or a new test binds the goal; it is never read as green. Shadow still
+     compiles with `TestBaseline.NotCaptured`.
 5. **Round-trip eval and default flip.**
    - The gold intent set with 3 paraphrases each, and a live-model round-trip suite run
      as a gated eval.

@@ -186,7 +186,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<ICompensator>(),
             sp.GetRequiredService<IRunPhaseRecorder>(),
             sp.GetRequiredService<IOptions<ContractBudgetOptions>>(),
-            sp.GetRequiredService<IProcessLauncher>()));
+            sp.GetRequiredService<IProcessLauncher>(),
+            sp.GetRequiredService<IRunStartBaseline>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
@@ -204,6 +205,11 @@ public static partial class ServicesExtensions
         services.AddScoped<IContractCompilerLive, ContractCompilerLive>();
         services.AddHostedService<LiveCompilerStartupGuard>();
         services.AddSingleton<IKnownTestsLister, DotnetKnownTestsLister>();
+
+        // AB#766 (ADR-0022 Phase 5 precondition): the run-start test baseline. Stateless; the
+        // snapshot lives in the run's journal, so the Live compile and IdeAnt in one run scope
+        // (or across a resume) read the same capture. Scoped like the run's other roles.
+        services.AddScoped<IRunStartBaseline, JournaledRunStartBaseline>();
 
         // AB#751 / ADR-0015: governance-controlled acceptance policy (L2 threshold,
         // sample rate, ensemble aggregation, version). Bound from configuration; the

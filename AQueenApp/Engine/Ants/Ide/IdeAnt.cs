@@ -159,6 +159,9 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#845: every test / criterion run goes through the launcher (kill-on-close job).
     private readonly IProcessLauncher _launcher;
 
+    // AB#766: the step-0 test run, shared with the Live compile through the run's journal.
+    private readonly IRunStartBaseline _runStartBaseline;
+
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
     // (the pure-spine path stays byte-identical — the delegate is never called).
@@ -192,10 +195,11 @@ public sealed class IdeAnt : IExecutionAnt
         ICompensator? compensator = null,
         IRunPhaseRecorder? phaseRecorder = null,
         IOptions<ContractBudgetOptions>? budgetOptions = null,
-        IProcessLauncher? processLauncher = null)
+        IProcessLauncher? processLauncher = null,
+        IRunStartBaseline? runStartBaseline = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
             inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
-            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher)
+            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, runStartBaseline)
     {
     }
 
@@ -250,7 +254,8 @@ public sealed class IdeAnt : IExecutionAnt
         ICompensator? compensator = null,
         IRunPhaseRecorder? phaseRecorder = null,
         TimeSpan? criterionRunTimeout = null,
-        IProcessLauncher? processLauncher = null)
+        IProcessLauncher? processLauncher = null,
+        IRunStartBaseline? runStartBaseline = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -272,6 +277,7 @@ public sealed class IdeAnt : IExecutionAnt
         _phaseRecorder = phaseRecorder ?? new UnrecordedRunPhases();
         _criterionRunTimeout = criterionRunTimeout is { } cap && cap > TimeSpan.Zero ? cap : CriterionCommands.DefaultRunTimeout;
         _launcher = processLauncher ?? ProcessLauncher.Shared;
+        _runStartBaseline = runStartBaseline ?? new JournaledRunStartBaseline(runStore, _launcher, null, _criterionRunTimeout);
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -561,17 +567,11 @@ public sealed class IdeAnt : IExecutionAnt
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
 
         // Initial observe: run the test command once so the model sees the failing
-        // state. Journaled as step 0 so a resume does not re-run the test command.
-        var (initialVerify, _) = await journal
-            .RunActivityAsync(0, "verify",
-                async token =>
-                {
-                    var run = await _launcher
-                        .RunAsync(ProcessLaunch.ForCommand(contract.Environment.TestCommand, workingDir, _criterionRunTimeout), token)
-                        .ConfigureAwait(false);
-                    return new VerifyResult(run.ExitCode, TrimOutput(run));
-                },
-                ct)
+        // state. AB#766: this is the run-start test baseline. Journaled at step 0, so a
+        // resume does not re-run the test command, and a Live run replays the run its
+        // compile already captured instead of running the tests a second time.
+        var initialVerify = await _runStartBaseline
+            .CaptureAsync(contract.RunId, contract.Environment.TestCommand, workingDir, listTests: false, ct)
             .ConfigureAwait(false);
 
         // AB#528: the timeout budget measures LIVE work time (wall time actually
@@ -591,7 +591,7 @@ public sealed class IdeAnt : IExecutionAnt
         int? lastTestExitCode = initialVerify.ExitCode;
         var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode, CriterionRunTimeout);
 
-        var observation = BuildObservation(lastTestExitCode, initialVerify.TrimmedOutput ?? string.Empty, currentStep: 0);
+        var observation = BuildObservation(lastTestExitCode, initialVerify.Output ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
         [
             new TextBlock(
@@ -1782,13 +1782,6 @@ public sealed class IdeAnt : IExecutionAnt
     private static string FormatExitCode(int? exitCode)
         => exitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
 
-    private static string TrimOutput(ProcessOutcome outcome)
-    {
-        var combined = outcome.Stdout + outcome.Stderr;
-        const int max = 4000;
-        return combined.Length <= max ? combined : combined[..max] + "\n...(truncated)";
-    }
-
     private static JsonElement EmptyJson() => JsonDocument.Parse("{}").RootElement;
 
     private static string ExtractQuestion(JsonElement input)
@@ -1850,8 +1843,8 @@ public sealed class IdeAnt : IExecutionAnt
     // What the verify activity journals: the test exit code drives control flow
     // downstream (verification status, criteria evaluation); capturing it inside
     // the journaled result makes replay deterministic without re-running the test
-    // command. TrimmedOutput is captured only for the step-0 initial observe,
-    // whose text feeds the first model prompt — null for per-step verifies.
+    // command. TrimmedOutput is null here: the step-0 initial observe, whose text
+    // feeds the first model prompt, is the run-start baseline (IRunStartBaseline).
     private sealed record VerifyResult(int? ExitCode, string? TrimmedOutput);
 
     // AB#532: what the "gate1" activity journals. Carries BOTH the verdict AND the

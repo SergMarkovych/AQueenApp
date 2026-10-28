@@ -4,6 +4,7 @@ using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
+using AQueen.App.Engine.Runtime;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
@@ -471,7 +472,9 @@ public sealed class Queen
     // signed control-plane event pins the run Compiled. Under Off or Shadow (the kill switch) only
     // a signed contract.compiled does, and then as a replay of that verified contract; nothing is
     // compiled or asked afresh. A run with a contract.json or Ant journal entries and no such
-    // event is Planned; anything else has not deliberated yet.
+    // event is Planned; anything else has not deliberated yet. The run-start test baseline is not
+    // an Ant entry: a Live compile captures it before any ledger event (AB#766), and every path
+    // writes contract.json before the Ant starts.
     private async Task<DeliberationPin> DeliberationPinAsync(Ulid runId, CancellationToken ct)
     {
         var ledger = await _runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
@@ -491,7 +494,8 @@ public sealed class Queen
         }
 
         var journal = await _runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
-        var antStarted = journal.Any(e => !(e.StepNumber == ControlPlaneLedger.StepNumber && e.Kind.StartsWith("compile_", StringComparison.Ordinal)));
+        var antStarted = journal.Any(e => !(e.StepNumber == ControlPlaneLedger.StepNumber && e.Kind.StartsWith("compile_", StringComparison.Ordinal))
+            && !JournaledRunStartBaseline.IsBaselineEntry(e));
         return antStarted || File.Exists(Path.Combine(_runStore.RunDirectory(runId), "contract.json"))
             ? DeliberationPin.Planned
             : DeliberationPin.Fresh;
