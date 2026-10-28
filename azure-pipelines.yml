@@ -23,8 +23,11 @@ stages:
     displayName: 'Build + Test + Publish artifact'
     jobs:
       - job: build_test_publish
+        # AB#864: the org's free Microsoft-hosted minutes ran out (2026-10-27), so CI runs on the
+        # self-hosted agent AQUEEN-LOCAL in the Default pool. To go back to hosted, restore
+        # `vmImage: 'windows-latest'`.
         pool:
-          vmImage: 'windows-latest'
+          name: 'Default'
         steps:
           - task: UseDotNet@2
             displayName: 'Use .NET 10 SDK'
