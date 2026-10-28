@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AQueen.App.Business.Run;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.Tests.Mocks;
@@ -152,6 +153,51 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(AcceptanceVerdict.ReviewQueue, acceptance.Calls[1].Summary.Verdict);
             Assert.AreEqual(0, await LightLanes.Queue(runStore, sampleRate: 1.0).RederiveAsync(CancellationToken.None).ConfigureAwait(false),
                 "the verified record is not superseded again");
+        }
+
+        // The Queen writes outcome.json before it seals the decision, so a verified sealed decision
+        // without outcome.json means the file was deleted: that is no way around the audit either.
+        [TestMethod]
+        public async Task LightLaneAudit_Rederive_DeletedOutcome_HintOnlyLightRun_IsServedReviewQueue()
+        {
+            // Arrange
+            var (runStore, runId) = await RunSignedLightRunAsync().ConfigureAwait(false);
+            var runDir = runStore.RunDirectory(runId);
+            File.Delete(Path.Combine(runDir, "outcome.json"));
+            File.Delete(Path.Combine(runDir, RunStore.OutcomeSignatureFileName));
+            var restarted = LightLanes.Queue(runStore);
+
+            // Act
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(runStore, runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived, "nothing is queued for the judge");
+            Assert.IsFalse(restarted.TryDequeue(out _));
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, served.Decision.Verdict);
+            Assert.AreEqual("acc-policy-1.0+audit:" + LightLaneAuditor.OutcomeMissingReason, served.Decision.DecidedBy.PolicyVersion);
+        }
+
+        // An accepted decision whose seal does not verify is served for human review, so a
+        // restart moves the run row off "accepted" too, not only the acceptance read.
+        [TestMethod]
+        public async Task LightLaneAudit_Rederive_RewrittenAcceptance_RecordsTheUnverifiedRowSummary()
+        {
+            // Arrange
+            var (runStore, runId) = await RunSignedLightRunAsync().ConfigureAwait(false);
+            var path = Path.Combine(runStore.RunDirectory(runId), "acceptance.json");
+            var text = await File.ReadAllTextAsync(path).ConfigureAwait(false);
+            await File.WriteAllTextAsync(path, text.Replace("\"attempt\": 1", "\"attempt\": 2", StringComparison.Ordinal)).ConfigureAwait(false);
+            var acceptance = new RecordingAcceptanceRecorder();
+
+            // Act
+            var rederived = await LightLanes.Queue(runStore, sampleRate: 1.0, acceptance).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived, "an unverified decision is never used to derive an audit");
+            var call = acceptance.Calls.Single(c => c.RunId == runId);
+            Assert.AreEqual(RecordingAcceptanceRecorder.Record, call.Op);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, true), call.Summary);
         }
 
         // A Full-lane run whose sealed decision proves L2 ran needs no Light-lane audit, outcome or not.
