@@ -12,18 +12,20 @@ namespace AQueen.App.Engine.Runtime;
 // and, for a filter on test names, a passed test the filter names. Failure: why the run
 // cannot pass (timed out, no TRX, refused), null otherwise.
 // AB#861: TestsRan counts the TRX results; RanTests and PassedTests name them (TRX test name
-// and Class.Method). A journal entry from before AB#861 replays them as 0 and null.
+// and Class.Method), and NotExecutedTests the skipped ones (outcome NotExecuted). A journal
+// entry from before AB#861 replays them as 0 and null.
 internal sealed record CriterionRun(
     int ExitCode,
     bool TestsPassed,
     string Failure,
     int TestsRan = 0,
     IReadOnlyList<string> RanTests = null,
-    IReadOnlyList<string> PassedTests = null);
+    IReadOnlyList<string> PassedTests = null,
+    IReadOnlyList<string> NotExecutedTests = null);
 
-// What a run's TRX files hold. Results counts UnitTestResult elements; Ran and Passed hold
-// each result's test name and the Class.Method of its test definition.
-internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed);
+// What a run's TRX files hold. Results counts UnitTestResult elements; Ran, Passed and
+// NotExecuted hold each result's test name and the Class.Method of its test definition.
+internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed, IReadOnlySet<string> NotExecuted);
 
 // AB#843: grades the ExitCodeCheck criteria of one working-tree state by running each
 // criterion's own command, never by another command's exit code.
@@ -65,7 +67,7 @@ internal sealed class CriterionCommands
     private readonly TestSuiteBaseline _suite;
     private readonly Dictionary<string, CriterionRun> _runs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _failures = new(StringComparer.Ordinal);
-    private IReadOnlyList<string> _projectViolations;
+    private readonly Dictionary<bool, IReadOnlyList<string>> _projectViolations = [];
 
     private CriterionCommands(
         string testCommand,
@@ -147,12 +149,13 @@ internal sealed class CriterionCommands
             return run.Failure is null && run.TestsPassed && run.ExitCode == check.Expected;
         }
 
-        if (BaselineShortfall(run, check.Expected, _suite.ListingFor(command)) is { } shortfall)
+        var listing = _suite.ListingFor(command);
+        if (BaselineShortfall(run, check.Expected, listing, _suite.StartRunFor(command)) is { } shortfall)
         {
             return Fail(command, shortfall);
         }
 
-        return ProjectViolations() is not { Count: > 0 } violations
+        return ProjectViolations(strict: !listing.Listed) is not { Count: > 0 } violations
             || Fail(command, "a project file changed which tests are built or run: " + string.Join("; ", violations));
     }
 
@@ -168,7 +171,11 @@ internal sealed class CriterionCommands
 
     // AB#861: null when the run kept the run-start suite: it exited expected, at least one test
     // ran, and every listed test ran and passed (with no listing, at least one test passed).
-    internal static string BaselineShortfall(CriterionRun run, int expected, KnownTestsListing listing)
+    // startRun is the TRX run of the same command at run start. A listed test it skipped
+    // (NotExecuted) may stay skipped, one it did not run at all (e.g. NUnit [Explicit]) is not
+    // required; a test that ran at start and is skipped now fails. Without a readable startRun
+    // every listed test must pass.
+    internal static string BaselineShortfall(CriterionRun run, int expected, KnownTestsListing listing, CriterionRun startRun = null)
     {
         ArgumentNullException.ThrowIfNull(run);
         if (run.TestsRan <= 0)
@@ -193,14 +200,21 @@ internal sealed class CriterionCommands
                 : $"no test passed (the run-start listing was unavailable: {listing?.Failure ?? "none"})";
         }
 
+        var startRan = startRun is { TestsRan: > 0, RanTests: { } startRanTests } ? startRanTests.ToHashSet(StringComparer.Ordinal) : null;
+        var startPassedOrFailed = startRan is null
+            ? null
+            : startRan.Except(startRun.NotExecutedTests ?? [], StringComparer.Ordinal).Concat(startRun.PassedTests ?? []).ToHashSet(StringComparer.Ordinal);
+        bool NotRunAtStart(string test) => startRan is not null && !startRan.Contains(test);
+        bool SkippedAtStart(string test) => startPassedOrFailed is not null && !startPassedOrFailed.Contains(test);
+
         var baseline = listing.Tests.Distinct(StringComparer.Ordinal).ToList();
-        var missing = baseline.Where(t => !ran.Contains(t)).ToList();
+        var missing = baseline.Where(t => !ran.Contains(t) && !NotRunAtStart(t)).ToList();
         if (missing.Count > 0)
         {
             return $"baseline tests missing: {Named(missing, baseline.Count)}";
         }
 
-        var notPassed = baseline.Where(t => !passed.Contains(t)).ToList();
+        var notPassed = baseline.Where(t => !passed.Contains(t) && !SkippedAtStart(t)).ToList();
         return notPassed.Count > 0 ? $"baseline tests did not pass: {Named(notPassed, baseline.Count)}" : null;
     }
 
@@ -249,7 +263,8 @@ internal sealed class CriterionCommands
                 failure,
                 results?.Results ?? 0,
                 results is null ? null : [.. results.Ran.Order(StringComparer.Ordinal)],
-                results is null ? null : [.. results.Passed.Order(StringComparer.Ordinal)]);
+                results is null ? null : [.. results.Passed.Order(StringComparer.Ordinal)],
+                results is null ? null : [.. results.NotExecuted.Order(StringComparer.Ordinal)]);
         }
         finally
         {
@@ -286,6 +301,7 @@ internal sealed class CriterionCommands
         var count = 0;
         var ran = new HashSet<string>(StringComparer.Ordinal);
         var passed = new HashSet<string>(StringComparer.Ordinal);
+        var notExecuted = new HashSet<string>(StringComparer.Ordinal);
         foreach (var trxPath in trxPaths)
         {
             if (!File.Exists(trxPath))
@@ -318,10 +334,14 @@ internal sealed class CriterionCommands
                 {
                     passed.UnionWith(names);
                 }
+                else if (string.Equals((string)result.Attribute("outcome"), "NotExecuted", StringComparison.Ordinal))
+                {
+                    notExecuted.UnionWith(names);
+                }
             }
         }
 
-        return (new TrxResults(count, ran, passed), null);
+        return (new TrxResults(count, ran, passed, notExecuted), null);
     }
 
     private static (bool Passed, string Failure) Grade(TrxResults results, string command)
@@ -359,10 +379,20 @@ internal sealed class CriterionCommands
         return $"{shown}{more} ({names.Count} of {total})";
     }
 
-    private IReadOnlyList<string> ProjectViolations()
-        => _projectViolations ??= _suite.Projects.Count == 0 || string.IsNullOrWhiteSpace(_workingDir)
-            ? []
-            : ProjectShapes.Violations(_suite.Projects, _workingDir);
+    // strict: the run-start listing is unavailable, so any project file change other than an
+    // added PackageReference or ProjectReference counts (ProjectShapes.Violations).
+    private IReadOnlyList<string> ProjectViolations(bool strict)
+    {
+        if (!_projectViolations.TryGetValue(strict, out var violations))
+        {
+            violations = _suite.Projects.Count == 0 || string.IsNullOrWhiteSpace(_workingDir)
+                ? []
+                : ProjectShapes.Violations(_suite.Projects, _workingDir, strict);
+            _projectViolations[strict] = violations;
+        }
+
+        return violations;
+    }
 
     private bool Fail(string command, string reason)
     {

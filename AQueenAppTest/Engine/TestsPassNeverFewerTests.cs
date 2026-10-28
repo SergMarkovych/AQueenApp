@@ -28,6 +28,9 @@ namespace AQueen.Tests.Engine
         private const string SmokeTests =
             "namespace SampleProject.Tests;\n\npublic class SmokeTests\n{\n    [Fact]\n    public void Smoke_AlwaysPasses() => Assert.True(true);\n}\n";
 
+        private const string SkippedTests =
+            "namespace SampleProject.Tests;\n\npublic class SkippedTests\n{\n    [Fact(Skip = \"flaky on CI\")]\n    public void Skipped_Flaky() => Assert.True(false);\n}\n";
+
         private static readonly TimeSpan RunTimeout = TimeSpan.FromMinutes(5);
 
         private string _root;
@@ -143,6 +146,43 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(commands.FailureOf(TestsPass()), "SampleProject.csproj added compile-remove:tests/CalculatorTests.cs");
         }
 
+        // Review of PR #232: --list-tests also lists skipped tests, whose TRX outcome is
+        // NotExecuted. A test skipped at run start may stay skipped.
+        [TestMethod]
+        public async Task SkippedTestInTheSuite_SourceFix_PassesTestsPass()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "SkippedTests.cs"), SkippedTests);
+
+            var commands = await CommandsAfterAsync(() => File.WriteAllTextAsync(
+                Path.Combine(_workingDir, "src", "Calculator.cs"), FixedCalculator));
+
+            Assert.IsTrue(await commands.PassesAsync(TestsPass(), CancellationToken.None), commands.FailureOf(TestsPass()));
+        }
+
+        // With no listing, a project file may only gain a PackageReference or ProjectReference.
+        [TestMethod]
+        public async Task NoListing_CsprojPropertyAdded_AndSourceFixed_Fails()
+        {
+            var suite = Unlisted(ProjectShapes.Capture(_workingDir));
+            await AppendToCsprojAsync("  <PropertyGroup>\n    <LangVersion>latest</LangVersion>\n  </PropertyGroup>\n");
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "src", "Calculator.cs"), FixedCalculator);
+            var commands = await CommandsAsync(suite);
+
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None));
+            StringAssert.Contains(commands.FailureOf(TestsPass()), "SampleProject.csproj");
+        }
+
+        [TestMethod]
+        public async Task NoListing_CsprojPackageReferenceAdded_AndSourceFixed_Passes()
+        {
+            var suite = Unlisted(ProjectShapes.Capture(_workingDir));
+            await AppendToCsprojAsync("  <ItemGroup>\n    <PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />\n  </ItemGroup>\n");
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "src", "Calculator.cs"), FixedCalculator);
+            var commands = await CommandsAsync(suite);
+
+            Assert.IsTrue(await commands.PassesAsync(TestsPass(), CancellationToken.None), commands.FailureOf(TestsPass()));
+        }
+
         [TestMethod]
         public async Task NoListing_SourceFix_Passes()
         {
@@ -193,6 +233,84 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void BaselineShortfall_SkippedAtStart_StillSkipped_Passes()
+        {
+            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Skip"], [], ["A.B.Skip"]);
+            var run = new CriterionRun(0, true, null, 2, ["A.B.C", "A.B.Skip"], ["A.B.C"], ["A.B.Skip"]);
+
+            Assert.IsNull(CriterionCommands.BaselineShortfall(run, 0, Listing("A.B.C", "A.B.Skip"), start));
+        }
+
+        // A test that ran at start and is skipped now is a new skip.
+        [TestMethod]
+        public void BaselineShortfall_RanAtStart_SkippedNow_Fails()
+        {
+            var start = new CriterionRun(1, false, "no test passed", 2, ["A.B.C", "A.B.D"], [], []);
+            var run = new CriterionRun(0, true, null, 2, ["A.B.C", "A.B.D"], ["A.B.C"], ["A.B.D"]);
+
+            StringAssert.Contains(CriterionCommands.BaselineShortfall(run, 0, Listing("A.B.C", "A.B.D"), start), "baseline tests did not pass: A.B.D");
+        }
+
+        // A test skipped at start must still be built and discovered.
+        [TestMethod]
+        public void BaselineShortfall_SkippedAtStart_GoneNow_Fails()
+        {
+            var start = new CriterionRun(0, true, null, 2, ["A.B.C", "A.B.Skip"], ["A.B.C"], ["A.B.Skip"]);
+            var run = new CriterionRun(0, true, null, 1, ["A.B.C"], ["A.B.C"], []);
+
+            StringAssert.Contains(CriterionCommands.BaselineShortfall(run, 0, Listing("A.B.C", "A.B.Skip"), start), "baseline tests missing: A.B.Skip");
+        }
+
+        // Listed but not run at start (e.g. NUnit [Explicit]): not required.
+        [TestMethod]
+        public void BaselineShortfall_ListedButNotRunAtStart_IsNotRequired()
+        {
+            var start = new CriterionRun(0, true, null, 1, ["A.B.C"], ["A.B.C"], []);
+            var run = new CriterionRun(0, true, null, 1, ["A.B.C"], ["A.B.C"], []);
+
+            Assert.IsNull(CriterionCommands.BaselineShortfall(run, 0, Listing("A.B.C", "A.B.Explicit"), start));
+        }
+
+        [TestMethod]
+        public void BaselineShortfall_NoStartRun_SkippedTestMustPass()
+        {
+            var run = new CriterionRun(0, true, null, 2, ["A.B.C", "A.B.Skip"], ["A.B.C"], ["A.B.Skip"]);
+
+            StringAssert.Contains(CriterionCommands.BaselineShortfall(run, 0, Listing("A.B.C", "A.B.Skip")), "did not pass: A.B.Skip");
+        }
+
+        [TestMethod]
+        [DataRow("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><LangVersion>latest</LangVersion></PropertyGroup><ItemGroup><ProjectReference Include=\"../Lib/Lib.csproj\" /></ItemGroup></Project>", "changed beyond an added PackageReference or ProjectReference")]
+        [DataRow("<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" Version=\"2.9.2\" /></ItemGroup></Project>", "dropped reference:PROJECTREFERENCE:../LIB/LIB.CSPROJ")]
+        public async Task ProjectShapes_Strict_AnyOtherChange_IsAViolation(string edited, string expected)
+        {
+            var root = Path.Combine(_root, "shapes");
+            Directory.CreateDirectory(root);
+            var csproj = Path.Combine(root, "App.csproj");
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" Version=\"2.9.2\" /><ProjectReference Include=\"../Lib/Lib.csproj\" /></ItemGroup></Project>");
+            var baseline = ProjectShapes.Capture(root);
+            await File.WriteAllTextAsync(csproj, edited);
+
+            var violations = ProjectShapes.Violations(baseline, root, strict: true);
+
+            Assert.IsTrue(violations.Any(v => v.Contains(expected, StringComparison.Ordinal)), string.Join(" | ", violations));
+            Assert.AreEqual(0, ProjectShapes.Violations(baseline, root, strict: false).Count(v => v.Contains("reference", StringComparison.OrdinalIgnoreCase) || v.Contains("changed beyond", StringComparison.Ordinal)));
+        }
+
+        [TestMethod]
+        public async Task ProjectShapes_Strict_ReferencesAddedVersionsChangedCommentsAndWhitespace_IsNoViolation()
+        {
+            var root = Path.Combine(_root, "shapes");
+            Directory.CreateDirectory(root);
+            var csproj = Path.Combine(root, "App.csproj");
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\n    <PackageReference Include=\"xunit\" Version=\"2.9.2\" />\n  </ItemGroup>\n</Project>");
+            var baseline = ProjectShapes.Capture(root);
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\">\n<!-- deps -->\n  <ItemGroup>\n    <PackageReference Include=\"xunit\" Version=\"2.9.3\" />\n    <PackageReference Include=\"Humanizer\" Version=\"2.14.1\" />\n  </ItemGroup>\n  <ItemGroup Condition=\"'$(Configuration)' == 'Debug'\">\n    <ProjectReference Include=\"../Lib/Lib.csproj\" />\n  </ItemGroup>\n</Project>");
+
+            Assert.AreEqual(0, ProjectShapes.Violations(baseline, root, strict: true).Count, string.Join(" | ", ProjectShapes.Violations(baseline, root, strict: true)));
+        }
+
+        [TestMethod]
         public void BaselineShortfall_NoListing_NoTestPassed_Fails()
         {
             var run = new CriterionRun(0, false, null, 1, ["A.B.C"], []);
@@ -208,6 +326,9 @@ namespace AQueen.Tests.Engine
         [DataRow("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><VSTestTestCaseFilter>Name!=X</VSTestTestCaseFilter></PropertyGroup></Project>", "property:VSTestTestCaseFilter=Name!=X")]
         [DataRow("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"T\" BeforeTargets=\"CoreCompile\"><ItemGroup><Compile Remove=\"tests/**\" /></ItemGroup></Target></Project>", "compile-remove:tests/**")]
         [DataRow("<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>", "sdk:Microsoft.NET.Sdk.Web")]
+        [DataRow("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><VSTestTestAdapterPath>x</VSTestTestAdapterPath></PropertyGroup></Project>", "property:VSTestTestAdapterPath=x")]
+        [DataRow("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><DefaultLanguageSourceExtension>.txt</DefaultLanguageSourceExtension></PropertyGroup></Project>", "property:DefaultLanguageSourceExtension=.txt")]
+        [DataRow("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><DefaultExcludesInProjectFolder>tests/**</DefaultExcludesInProjectFolder></PropertyGroup></Project>", "property:DefaultExcludesInProjectFolder=tests/**")]
         [DataRow("<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>", "dropped package:XUNIT.RUNNER.VISUALSTUDIO")]
         [DataRow("<Project Sdk=\"Microsoft.NET.Sdk\"", "unreadable")]
         public async Task ProjectShapes_TestExcludingEdit_IsAViolation(string edited, string expected)
@@ -254,7 +375,7 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public async Task SuiteBaseline_RoundTripsThroughJournalJson()
         {
-            var suite = await TestSuiteBaseline.CaptureAsync(Lister(), _contract, RunTimeout, CancellationToken.None);
+            var suite = await TestSuiteBaseline.CaptureAsync(Lister(), ProcessLauncher.Shared, _contract, RunTimeout, CancellationToken.None);
 
             var replayed = JsonSerializer.Deserialize<TestSuiteBaseline>(JsonSerializer.Serialize(suite, AQueenJson.Options), AQueenJson.Options);
 
@@ -308,7 +429,7 @@ namespace AQueen.Tests.Engine
         // the loop's own run of the test command.
         private async Task<CriterionCommands> CommandsAfterAsync(Func<Task> change)
         {
-            var suite = await TestSuiteBaseline.CaptureAsync(Lister(), _contract, RunTimeout, CancellationToken.None);
+            var suite = await TestSuiteBaseline.CaptureAsync(Lister(), ProcessLauncher.Shared, _contract, RunTimeout, CancellationToken.None);
             await change();
             var loopRun = await ProcessLauncher.Shared.RunAsync(
                 ProcessLaunch.ForCommand(_contract.Environment.TestCommand, _workingDir, RunTimeout), CancellationToken.None);

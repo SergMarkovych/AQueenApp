@@ -514,9 +514,12 @@ namespace AQueen.Tests.Engine
         }
 
         // AB#861: the delegate is told to run the tests, and the build writes its own
-        // obj/<project>.nuget.g.props / .targets; that is not an escape.
+        // obj/<project>.nuget.g.props / .targets; that is not an escape. But MSBuild imports
+        // obj/<project>.*.targets, and a no-op restore keeps a planted one, so whatever the
+        // delegate's run added or changed under bin/ and obj/ is removed for the host's next
+        // build to regenerate.
         [TestMethod]
-        public async Task BuildWritesNuGetPropsUnderObj_StillSucceeds()
+        public async Task BuildWritesNuGetPropsUnderObj_StillSucceeds_AndTheyAreRemovedForAFreshRestore()
         {
             var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
                 .OnRun(req =>
@@ -532,7 +535,34 @@ namespace AQueen.Tests.Engine
 
             Assert.IsTrue(result.Succeeded, result.Notes);
             Assert.IsFalse(result.EscapeDetected);
-            Assert.IsTrue(File.Exists(Path.Combine(_sandbox, "obj", "App.csproj.nuget.g.props")));
+            Assert.IsFalse(File.Exists(Path.Combine(_sandbox, "obj", "App.csproj.nuget.g.props")));
+            Assert.IsFalse(File.Exists(Path.Combine(_sandbox, "obj", "App.csproj.nuget.g.targets")));
+            Assert.AreEqual("fixed", await File.ReadAllTextAsync(Path.Combine(_sandbox, "Code.cs")).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task PlantedObjTargets_AreRemoved_UntouchedObjFilesStay()
+        {
+            var obj = Path.Combine(_sandbox, "obj");
+            Directory.CreateDirectory(obj);
+            await File.WriteAllTextAsync(Path.Combine(obj, "App.csproj.nuget.g.targets"), "<Project />").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(obj, "App.csproj.nuget.g.props"), "<Project />").ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.WriteAllText(
+                        Path.Combine(req.WorkingDirectory, "obj", "App.csproj.nuget.g.targets"),
+                        "<Project><ItemGroup><Compile Remove=\"tests/**\" /></ItemGroup></Project>");
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "obj", "App.csproj.evil.targets"), "<Project />");
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(result.Succeeded, result.Notes);
+            Assert.IsFalse(File.Exists(Path.Combine(obj, "App.csproj.nuget.g.targets")), "a changed build output must not survive into the host's no-op restore");
+            Assert.IsFalse(File.Exists(Path.Combine(obj, "App.csproj.evil.targets")));
+            Assert.IsTrue(File.Exists(Path.Combine(obj, "App.csproj.nuget.g.props")), "an untouched build output is left alone");
         }
 
         // Programmable IClaudeCliProcess. Captures the request, optionally runs a

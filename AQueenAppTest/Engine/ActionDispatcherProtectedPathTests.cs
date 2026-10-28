@@ -294,6 +294,9 @@ namespace AQueen.Tests.Engine
         [DataRow("NuGet.Config")]
         [DataRow("Directory.Build.rsp")]
         [DataRow("obj/App.csproj.nuget.g.targets")]
+        [DataRow("obj/App.csproj.evil.targets")]
+        [DataRow("App.csproj.user")]
+        [DataRow("src/Lib.csproj.USER")]
         public async Task EditFile_BuildConfig_Denied(string path)
         {
             // Retrieve

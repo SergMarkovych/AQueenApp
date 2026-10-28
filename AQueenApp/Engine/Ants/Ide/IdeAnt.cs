@@ -1515,7 +1515,7 @@ public sealed class IdeAnt : IExecutionAnt
             .RunActivityAsync(0, TestSuiteBaselineKind,
                 token => startedWithoutSuite
                     ? Task.FromResult(TestSuiteBaseline.Unrecorded(contract, "the run was resumed without a run-start listing"))
-                    : TestSuiteBaseline.CaptureAsync(_knownTestsLister, contract, _criterionRunTimeout, token),
+                    : TestSuiteBaseline.CaptureAsync(_knownTestsLister, _launcher, contract, _criterionRunTimeout, token),
                 ct)
             .ConfigureAwait(false);
         return suite;

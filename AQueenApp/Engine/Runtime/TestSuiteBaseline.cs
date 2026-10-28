@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Xml;
 using System.Xml.Linq;
 using AQueen.App.Engine.Deliberation;
@@ -27,11 +29,14 @@ internal sealed record TestSuiteBaseline(IReadOnlyList<CommandListing> Listings,
             .ToList();
     }
 
-    // Lists each RequireBaselineTests command in the working dir (one at a time: the listings
-    // build in one tree) and reads its project files. Call it before the agent acts.
-    public static async Task<TestSuiteBaseline> CaptureAsync(IKnownTestsLister lister, ExecutionContract contract, TimeSpan? cap, CancellationToken ct)
+    // Lists each RequireBaselineTests command in the working dir and, when it listed tests,
+    // runs it once with the host TRX logger, so a test skipped at run start (NotExecuted)
+    // is known (one at a time: the runs build in one tree). Reads the project files first.
+    // Call it before the agent acts.
+    public static async Task<TestSuiteBaseline> CaptureAsync(IKnownTestsLister lister, IProcessLauncher launcher, ExecutionContract contract, TimeSpan? cap, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(lister);
+        ArgumentNullException.ThrowIfNull(launcher);
         ArgumentNullException.ThrowIfNull(contract);
         var commands = CommandsOf(contract);
         if (commands.Count == 0)
@@ -44,7 +49,11 @@ internal sealed record TestSuiteBaseline(IReadOnlyList<CommandListing> Listings,
         var listings = new List<CommandListing>(commands.Count);
         foreach (var command in commands)
         {
-            listings.Add(new CommandListing(command, await lister.ListAsync(command, workingDir, cap, ct).ConfigureAwait(false)));
+            var listing = await lister.ListAsync(command, workingDir, cap, ct).ConfigureAwait(false);
+            var startRun = listing.Listed
+                ? await CriterionCommands.RunAsync(launcher, command, workingDir, cap ?? CriterionCommands.DefaultRunTimeout, ct).ConfigureAwait(false)
+                : null;
+            listings.Add(new CommandListing(command, listing, startRun));
         }
 
         return new TestSuiteBaseline(listings, projects);
@@ -62,9 +71,18 @@ internal sealed record TestSuiteBaseline(IReadOnlyList<CommandListing> Listings,
         return Listings.FirstOrDefault(l => string.Equals(l.Command, normalized, StringComparison.Ordinal))?.Listing
             ?? KnownTestsListing.Unavailable("no run-start listing of this command");
     }
+
+    // The TRX run of the command at run start, null when there was none.
+    public CriterionRun StartRunFor(string command)
+    {
+        var normalized = TestBaseline.NormalizeCommand(command);
+        return Listings.FirstOrDefault(l => string.Equals(l.Command, normalized, StringComparison.Ordinal))?.StartRun;
+    }
 }
 
-internal sealed record CommandListing(string Command, KnownTestsListing Listing);
+// StartRun: the command's TRX run at run start (null when it listed no test, or in a journal
+// written before it was recorded).
+internal sealed record CommandListing(string Command, KnownTestsListing Listing, CriterionRun StartRun = null);
 
 // Path: the project file relative to the working dir, '/'-separated. Facts: the parts of it
 // that decide which tests the build compiles and VSTest runs (see ProjectShapes.Facts).
@@ -76,7 +94,8 @@ internal sealed record ProjectShape(string Path, IReadOnlyList<string> Facts);
 // Remove / Update / Exclude or an Import, change a property that drops compile items or
 // filters tests, change its Sdk, or lose a test framework package. A project file that is
 // gone or no longer readable fails too. The never-fewer-tests run check catches the effect; this
-// catches the edit when the run-start listing was unavailable.
+// catches the edit when the run-start listing was unavailable; then, as nothing else would
+// catch an exclusion, any change but an added PackageReference / ProjectReference fails.
 internal static class ProjectShapes
 {
     // A tree too large to walk: the shape cannot be checked, so the criterion fails.
@@ -86,16 +105,26 @@ internal static class ProjectShapes
 
     private static readonly string[] ProjectExtensions = [".csproj", ".fsproj", ".vbproj"];
 
+    private const string GuardedPropertyPrefix = "VSTest";
+
+    private const string ReferenceFact = "reference:";
+
+    private const string ContentFact = "content:";
+
+    // Plus every property whose name starts with GuardedPropertyPrefix (VSTestTestCaseFilter,
+    // VSTestSetting, VSTestTestAdapterPath, ...).
     private static readonly HashSet<string> GuardedProperties = new(StringComparer.OrdinalIgnoreCase)
     {
         "IsTestProject",
         "EnableDefaultCompileItems",
         "EnableDefaultItems",
         "DefaultItemExcludes",
-        "VSTestTestCaseFilter",
-        "VSTestSetting",
+        "DefaultExcludesInProjectFolder",
+        "DefaultLanguageSourceExtension",
         "RunSettingsFilePath",
     };
+
+    private static readonly string[] ReferenceItems = ["PackageReference", "ProjectReference"];
 
     private static readonly string[] TestPackagePrefixes =
     [
@@ -132,8 +161,10 @@ internal static class ProjectShapes
             .ToList();
     }
 
-    // One reason per change, empty when no project file left a test out.
-    public static IReadOnlyList<string> Violations(IReadOnlyList<ProjectShape> baseline, string workingDir)
+    // One reason per change, empty when no project file left a test out. strict (the run-start
+    // listing is unavailable, so nothing else catches an exclusion): any change counts except
+    // an added PackageReference or ProjectReference (a reference version is not compared).
+    public static IReadOnlyList<string> Violations(IReadOnlyList<ProjectShape> baseline, string workingDir, bool strict = false)
     {
         ArgumentNullException.ThrowIfNull(baseline);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
@@ -157,8 +188,20 @@ internal static class ProjectShapes
                 continue;
             }
 
-            var was =before.Facts.ToHashSet(StringComparer.Ordinal);
+            var was = before.Facts.ToHashSet(StringComparer.Ordinal);
             var now = after.Facts.ToHashSet(StringComparer.Ordinal);
+            if (strict)
+            {
+                if (!string.Equals(Content(was), Content(now), StringComparison.Ordinal))
+                {
+                    violations.Add($"{before.Path} changed beyond an added PackageReference or ProjectReference (the run-start listing was unavailable)");
+                }
+
+                violations.AddRange(was.Where(f => !now.Contains(f) && f.StartsWith(ReferenceFact, StringComparison.Ordinal)).Order(StringComparer.Ordinal).Select(f => $"{before.Path} dropped {f}"));
+            }
+
+            was.RemoveWhere(IsStrictOnly);
+            now.RemoveWhere(IsStrictOnly);
             violations.AddRange(now.Where(f => !was.Contains(f) && !f.StartsWith("package:", StringComparison.Ordinal)).Order(StringComparer.Ordinal).Select(f => $"{before.Path} added {f}"));
             violations.AddRange(was.Where(f => !now.Contains(f) && IsLossGuarded(f)).Order(StringComparer.Ordinal).Select(f => $"{before.Path} dropped {f}"));
         }
@@ -173,6 +216,9 @@ internal static class ProjectShapes
     //   property: a guarded property's name, value and Condition
     //   sdk: the Project element's Sdk attribute and each Sdk element
     //   package: a test framework PackageReference id
+    //   reference: every PackageReference / ProjectReference id (compared only when strict)
+    //   content: a hash of the file without comments, references and the ItemGroups only they
+    //   filled (compared only when strict)
     internal static IReadOnlyList<string> Facts(XDocument project)
     {
         ArgumentNullException.ThrowIfNull(project);
@@ -185,6 +231,12 @@ internal static class ProjectShapes
         foreach (var element in project.Descendants())
         {
             var name = element.Name.LocalName;
+            if (ReferenceItems.Any(r => string.Equals(name, r, StringComparison.OrdinalIgnoreCase))
+                && (Attribute(element, "Include") is { Length: > 0 } include ? include : Attribute(element, "Update")) is { Length: > 0 } reference)
+            {
+                facts.Add(ReferenceFact + name.ToUpperInvariant() + ":" + reference.ToUpperInvariant());
+            }
+
             if (string.Equals(name, CompileItem, StringComparison.OrdinalIgnoreCase))
             {
                 AddAttributeFact(facts, element, "Remove", "compile-remove:");
@@ -205,14 +257,36 @@ internal static class ProjectShapes
             {
                 facts.Add("package:" + package.ToUpperInvariant());
             }
-            else if (GuardedProperties.Contains(name) && !element.HasElements && element.Parent is { } group
+            else if (IsGuardedProperty(name) && !element.HasElements && element.Parent is { } group
                 && string.Equals(group.Name.LocalName, "PropertyGroup", StringComparison.OrdinalIgnoreCase))
             {
                 facts.Add("property:" + name + "=" + element.Value.Trim() + Condition(group) + Condition(element));
             }
         }
 
+        facts.Add(ContentFact + ContentHash(project));
         return [.. facts];
+    }
+
+    private static bool IsGuardedProperty(string name)
+        => GuardedProperties.Contains(name) || name.StartsWith(GuardedPropertyPrefix, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsStrictOnly(string fact)
+        => fact.StartsWith(ReferenceFact, StringComparison.Ordinal) || fact.StartsWith(ContentFact, StringComparison.Ordinal);
+
+    // An unreadable file has no content fact; its "unreadable:" fact differs instead.
+    private static string Content(HashSet<string> facts)
+        => facts.FirstOrDefault(f => f.StartsWith(ContentFact, StringComparison.Ordinal)) ?? string.Empty;
+
+    private static string ContentHash(XDocument project)
+    {
+        var copy = new XDocument(project);
+        copy.DescendantNodes().OfType<XComment>().Remove();
+        copy.Descendants().Where(e => ReferenceItems.Any(r => string.Equals(e.Name.LocalName, r, StringComparison.OrdinalIgnoreCase))).Remove();
+        copy.DescendantNodes().OfType<XText>().Where(t => t is not XCData && string.IsNullOrWhiteSpace(t.Value)).Remove();
+        copy.Descendants().Where(e => string.Equals(e.Name.LocalName, "ItemGroup", StringComparison.OrdinalIgnoreCase) && !e.HasElements).Remove();
+        var text = copy.Root?.ToString(SaveOptions.DisableFormatting) ?? string.Empty;
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
     }
 
     internal static bool IsProjectFile(string relativePath)

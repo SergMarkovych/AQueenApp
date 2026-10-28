@@ -22,7 +22,8 @@ namespace AQueen.App.Engine.Runtime;
 // into a .git directory is caught.
 //
 // AB#861: build and test configuration at any depth is protected too: *.props, *.targets,
-// *.sln, *.slnx, *.slnf, *.runsettings, global.json, nuget.config and Directory.Build.rsp,
+// *.sln, *.slnx, *.slnf, *.runsettings, *.user (<project>.csproj.user is imported by
+// Microsoft.Common.CurrentVersion.targets), global.json, nuget.config and Directory.Build.rsp,
 // by the file name's last segment (stream suffix and trailing dots / spaces cut), case-
 // insensitively. MSBuild and VSTest pick them up without being asked, so a root
 // Directory.Build.targets with <Compile Remove="tests/..."/> makes dotnet test exit 0 with
@@ -46,7 +47,7 @@ internal static class ProtectedPaths
 
     private static readonly char[] SegmentSeparators = [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar];
 
-    private static readonly string[] BuildConfigExtensions = [".props", ".targets", ".sln", ".slnx", ".slnf", ".runsettings"];
+    private static readonly string[] BuildConfigExtensions = [".props", ".targets", ".sln", ".slnx", ".slnf", ".runsettings", ".user"];
 
     private static readonly string[] BuildConfigFileNames = ["global.json", "nuget.config", "Directory.Build.rsp"];
 
