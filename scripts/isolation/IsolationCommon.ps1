@@ -49,6 +49,7 @@ function Get-IsolationDefaults {
     [OutputType([hashtable])]
     param(
         [ValidateNotNullOrEmpty()]
+        [ValidateScript({ [IO.Path]::IsPathFullyQualified($_) })]
         [string]$GitRoot = $script:AqIsolation.GitRoot
     )
 
@@ -375,6 +376,26 @@ function New-AceRemoveItem {
         -Commands @($calls | ForEach-Object { Format-IcaclsCommand $_ }) -Data @{ IcaclsCalls = $calls.ToArray(); TolerantPaths = $TolerantPaths }
 }
 
+function New-StrandedGrantItem {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Sid,
+        [Parameter(Mandatory)][string]$Display,
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [string[]]$TolerantPaths = @()
+    )
+    $allows = @(@($State.Aces).Where({ $null -ne $_ -and -not $_.IsInherited -and $_.Sid -eq $Sid -and $_.Type -eq 'Allow' }))
+    if ($allows.Count -eq 0) {
+        return New-PlanItem -Kind 'RemoveStrandedGrant' -Target $Path -Status 'Present' -Description "no explicit Allow for $Display (no grant stranded by an interrupted repair)"
+    }
+    $call = @($Path, '/remove:g', "*$Sid") + $(if ($TolerantPaths.Count -gt 0) { @('/C') } else { @() })
+    New-PlanItem -Kind 'RemoveStrandedGrant' -Target $Path -Reason 'an interrupted revert repair can leave its temporary RX grant behind; it would hold -Uninstall Blocked forever' `
+        -Description "remove the explicit Allow ACE(s) for $Display (no other principal is touched)" `
+        -Commands @(Format-IcaclsCommand $call) -Data @{ IcaclsCalls = @(, $call); TolerantPaths = $TolerantPaths }
+}
+
 function New-DirectoryItem {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -410,7 +431,7 @@ function Invoke-AclPlanItem {
         'RemoveEmptyDirectory' {
             Remove-Item -LiteralPath $Item.Target -ErrorAction Stop
         }
-        { $_ -in 'AddAce', 'ProtectAcl', 'RemoveAce', 'RepairPropagation' } {
+        { $_ -in 'AddAce', 'ProtectAcl', 'RemoveAce', 'RepairPropagation', 'RemoveStrandedGrant' } {
             $tolerant = @(Get-OptionalValue $Item.Data 'TolerantPaths' @())
             foreach ($call in $Item.Data.IcaclsCalls) {
                 $result = Invoke-Icacls -ArgumentList $call
@@ -519,13 +540,25 @@ function Test-ModelAccess {
 
 # ---------------------------------------------------------------------------- propagation sampling
 
+function Get-ChildDirectoryEntries {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string]$Path)
+    Get-ChildItem -LiteralPath $Path -Directory -Force -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+        [pscustomobject]@{ FullName = $_.FullName; IsReparsePoint = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+    }
+}
+
 function Get-SampleChildDirectories {
     [CmdletBinding()]
     [OutputType([string[]])]
     param([Parameter(Mandatory)][string]$Path)
-    @(Get-ChildItem -LiteralPath $Path -Directory -Force -ErrorAction SilentlyContinue |
-            Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
-            Sort-Object Name | ForEach-Object { $_.FullName })
+    foreach ($entry in @(Get-ChildDirectoryEntries -Path $Path)) {
+        if ($null -eq $entry -or $entry.IsReparsePoint) { continue }
+        $state = Get-PathAccessState -Path $entry.FullName
+        if ($state.Protected -or -not $state.Readable) { continue }
+        $entry.FullName
+    }
 }
 
 function Get-SampleChildFile {
@@ -557,7 +590,7 @@ function Get-InheritedDenySamples {
     $probe = {
         param($path)
         $state = Get-PathAccessState -Path $path
-        if (-not $state.Exists -or -not $state.Readable) { return }
+        if (-not $state.Exists -or -not $state.Readable -or $state.Protected) { return }
         $has = @(@($state.Aces).Where({ $null -ne $_ -and $_.IsInherited -and $_.Sid -eq $Sid -and $_.Type -eq 'Deny' -and (($_.Mask -band $Mask) -eq $Mask) })).Count -gt 0
         [pscustomobject]@{ Path = $path; HasInheritedDeny = $has }
     }
@@ -1087,9 +1120,11 @@ function New-FsBoundaryPlan {
     if ($o.Revert) {
         if ($hasVolume) {
             $plan.Add((New-AceRemoveItem -Path $volume -Sid $o.RunUserSid -Display $o.RunUserDisplay -State (& $state $volume) -DenyOnly -TolerantPaths $volumeTolerant -Reason 'undo the volume-root deny-write; only the run user''s deny ACE is removed'))
+            $plan.Add((New-StrandedGrantItem -Path $volume -Sid $o.RunUserSid -Display $o.RunUserDisplay -State (& $state $volume) -TolerantPaths $volumeTolerant))
             & $addPropagation $volume $volumeTolerant $true
         }
         $plan.Add((New-AceRemoveItem -Path $o.GitRoot -Sid $o.RunUserSid -Display $o.RunUserDisplay -State (& $state $o.GitRoot) -DenyOnly -Reason 'undo the D:\Git deny-write'))
+        $plan.Add((New-StrandedGrantItem -Path $o.GitRoot -Sid $o.RunUserSid -Display $o.RunUserDisplay -State (& $state $o.GitRoot)))
         & $addPropagation $o.GitRoot @() $true
         foreach ($p in @($o.LegacyDenyDirs) + $secretDirs + @($o.DenyReadFiles)) {
             $plan.Add((New-AceRemoveItem -Path $p -Sid $o.RunUserSid -Display $o.RunUserDisplay -State (& $state $p) -Reason 'undo interim deny'))
@@ -1256,7 +1291,7 @@ function Get-SpikeDenyWriteDirs {
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
-        [Parameter(Mandatory)][string]$GitRoot,
+        [Parameter(Mandatory)][ValidateScript({ [IO.Path]::IsPathFullyQualified($_) })][string]$GitRoot,
         [Parameter(Mandatory)][string]$SiblingRepo,
         [Parameter(Mandatory)][string]$ScratchRoot,
         [Parameter(Mandatory)][string]$AQueenProjectDir

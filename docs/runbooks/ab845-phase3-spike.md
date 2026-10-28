@@ -190,7 +190,15 @@ report to `%TEMP%\aqueen-ab845p3-spike-<ts>.json`.
 - `set-fs-boundary.ps1 -Revert` on the volume root removes exactly the run user's deny ACE
   (`icacls "D:\" /remove:d "*<sid>" /C`). The revert is sampled like the apply: a child
   that still carries a stale inherited deny is a `RepairPropagation` change, so an
-  interrupted revert never reports `Converged`.
+  interrupted revert never reports `Converged`. If that repair is itself interrupted
+  between its temporary `/grant ...(RX)` and `/remove:g`, the next revert sees the
+  explicit run-user Allow on `D:\` / `D:\Git` and removes it (`RemoveStrandedGrant`),
+  so `-Uninstall` is not held Blocked by it.
+- The sampler skips children with inheritance disabled (protected DACL) and junctions.
+  Those never receive the deny by design and are listed by the audit instead, so they
+  cannot cause an endless `RepairPropagation`.
+- `-GitRoot` must be a fully qualified path (`D:\Git`). `\Git`, `D:Git` and `Git` are
+  rejected at parameter binding.
 - `new-run-user.ps1 -Uninstall` removes the user rights (so local policy keeps no orphaned
   SID), the profile, the account, the UserList value and the stored password. It is
   **BLOCKED** while the IMDS rule exists or while `D:\` / `D:\Git` still carry an explicit

@@ -45,6 +45,7 @@ param(
     [string]$RunUserName = 'aqueen-run',
 
     [ValidateNotNullOrEmpty()]
+    [ValidateScript({ [IO.Path]::IsPathFullyQualified($_) })]
     [string]$GitRoot = 'D:\Git',
 
     [string]$ScratchRoot,

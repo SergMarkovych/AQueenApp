@@ -59,6 +59,7 @@ param(
     [string[]]$DenyRights,
 
     [ValidateNotNullOrEmpty()]
+    [ValidateScript({ [IO.Path]::IsPathFullyQualified($_) })]
     [string]$GitRoot = 'D:\Git',
 
     [switch]$Uninstall,

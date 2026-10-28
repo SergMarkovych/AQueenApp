@@ -550,6 +550,76 @@ Assert-Case 'verdicts: a job-assignment failure reports the process was not resu
 $nruText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'new-run-user.ps1') -Raw
 Assert-Case 'new-run-user: decrypted password bytes are cleared' { $nruText -match '\$(\w+) = Read-HostSecretFile' -and $nruText -match ('\[Array\]::Clear\(\$' + $Matches[1]) }
 
+Write-Host 'review round 2: stranded RX grant from an interrupted revert repair'
+$strandOpts = $fsOptions.Clone(); $strandOpts.Revert = $true
+$strandStates = @{
+    'D:\'    = (New-State 'D:\' -Aces @((New-Ace $runSid 'Allow' 0x001200A9), (New-Ace 'S-1-5-11' 'Allow' 0x001301BF)))
+    'D:\Git' = (New-State 'D:\Git' -Aces @(New-Ace $runSid 'Allow' 0x001200A9))
+}
+$strandPlan = @(Get-SafeValue { New-FsBoundaryPlan -Options $strandOpts -States $strandStates })
+$strandVol = @($strandPlan.Where({ $_.Kind -eq 'RemoveStrandedGrant' -and $_.Target -eq 'D:\' }))
+$strandGit = @($strandPlan.Where({ $_.Kind -eq 'RemoveStrandedGrant' -and $_.Target -eq 'D:\Git' }))
+Assert-Case 'revert: explicit run-user Allow left on the volume root -> /remove:g Change' { $strandVol.Count -eq 1 -and $strandVol[0].Status -eq 'Change' -and ($strandVol[0].Data.IcaclsCalls[0] -join ' ') -eq "D:\ /remove:g *$runSid /C" }
+Assert-Case 'revert: explicit run-user Allow left on GitRoot -> /remove:g Change' { $strandGit.Count -eq 1 -and $strandGit[0].Status -eq 'Change' -and ($strandGit[0].Data.IcaclsCalls[0] -join ' ') -eq "D:\Git /remove:g *$runSid" }
+Assert-Case 'revert: stranded-grant removal never names another principal' { @(@($strandVol) + @($strandGit)).Where({ ($_.Commands -join ' ') -match 'S-1-5-11|Authenticated Users' }).Count -eq 0 }
+Assert-Case 'revert: no explicit run-user Allow -> stranded-grant item Present (converges)' {
+    $clean = @{ 'D:\' = (New-State 'D:\' -Aces @(New-Ace 'S-1-5-11' 'Allow' 0x001301BF)); 'D:\Git' = (New-State 'D:\Git') }
+    @(@(New-FsBoundaryPlan -Options $strandOpts -States $clean).Where({ $_.Kind -eq 'RemoveStrandedGrant' -and $_.Status -eq 'Change' })).Count -eq 0
+}
+Assert-Case 'revert: after the stranded grant is removed, uninstall is no longer held by it' {
+    $after = New-State 'D:\' -Aces @(New-Ace 'S-1-5-11' 'Allow' 0x001301BF)
+    @(@($after.Aces).Where({ -not $_.IsInherited -and $_.Sid -eq $runSid })).Count -eq 0 -and $strandVol.Count -eq 1
+}
+
+Write-Host 'review round 2: sampler skips protected-DACL children'
+$savedEntries = Get-SafeValue { ${function:Get-ChildDirectoryEntries} }
+$savedState2 = ${function:Get-PathAccessState}
+$savedFile2 = ${function:Get-SampleChildFile}
+$script:fakeEntries = @{
+    'Q:\fake'   = @([pscustomobject]@{ FullName = 'Q:\fake\open'; IsReparsePoint = $false }, [pscustomobject]@{ FullName = 'Q:\fake\locked'; IsReparsePoint = $false }, [pscustomobject]@{ FullName = 'Q:\fake\link'; IsReparsePoint = $true })
+    'Q:\fake\open' = @(); 'Q:\fake\locked' = @()
+}
+function Get-ChildDirectoryEntries { param([string]$Path) @($script:fakeEntries[$Path]) }
+function Get-SampleChildFile { param([string]$Path) if ($Path -eq 'Q:\fake\open') { 'Q:\fake\open\locked.txt' } else { $null } }
+function Get-PathAccessState {
+    param([string]$Path)
+    $protected = $Path -in 'Q:\fake\locked', 'Q:\fake\open\locked.txt'
+    $aces = if ($protected) { , @() } else { , @(New-Ace $runSid 'Deny' 0x000D0156 -IsInherited $true) }
+    New-State $Path -Aces $aces -Protected $protected
+}
+Assert-Case 'sampler: Get-SampleChildDirectories skips protected-DACL and reparse children' { (@(Get-SampleChildDirectories -Path 'Q:\fake') -join ',') -eq 'Q:\fake\open' }
+$protSamples = @(Get-SafeValue { Get-InheritedDenySamples -Root 'Q:\fake' -Sid $runSid -Mask 0x000D0156 })
+Assert-Case 'sampler: protected dir and protected file are not sampled' { $protSamples.Count -ge 1 -and @(@($protSamples).Where({ $null -eq $_ -or $_.Path -like '*locked*' })).Count -eq 0 }
+Assert-Case 'sampler: a protected child causes no RepairPropagation (run converges)' {
+    $spec = New-AceSpec -Sid $runSid -Display 'r' -Type Deny -RightSet DenyWrite
+    (New-PropagationItem -Path 'Q:\fake' -Spec $spec -RootState (New-State 'Q:\fake' -Aces @(New-Ace $runSid 'Deny' 0x000D0156)) -Samples $protSamples).Status -eq 'Present'
+}
+if ($savedEntries) { ${function:Get-ChildDirectoryEntries} = $savedEntries } else { Remove-Item Function:\Get-ChildDirectoryEntries -ErrorAction SilentlyContinue }
+${function:Get-PathAccessState} = $savedState2
+${function:Get-SampleChildFile} = $savedFile2
+
+Write-Host 'review round 2: GitRoot must be fully qualified'
+function Test-ParamAccepts {
+    param([string]$ScriptPath, [string]$ParamName, [string]$Value)
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$null, [ref]$null)
+    $param = @($ast.ParamBlock.Parameters.Where({ $_.Name.VariablePath.UserPath -eq $ParamName }))[0]
+    $validate = @($param.Attributes.Where({ $_.TypeName.Name -eq 'ValidateScript' }))
+    if ($validate.Count -eq 0) { return $true }
+    $block = $validate[0].PositionalArguments[0].ScriptBlock.GetScriptBlock()
+    try { [bool]@($block.InvokeWithContext($null, [System.Collections.Generic.List[psvariable]]@([psvariable]::new('_', $Value))))[0] } catch { $false }
+}
+foreach ($scriptName in 'new-run-user.ps1', 'set-fs-boundary.ps1', 'spike-check.ps1') {
+    $path = Join-Path $PSScriptRoot $scriptName
+    foreach ($bad in '\Git', 'D:Git', 'Git') {
+        Assert-Case "$scriptName : -GitRoot '$bad' rejected" { -not (Test-ParamAccepts -ScriptPath $path -ParamName 'GitRoot' -Value $bad) }
+    }
+    Assert-Case "$scriptName : -GitRoot 'D:\Git' accepted" { Test-ParamAccepts -ScriptPath $path -ParamName 'GitRoot' -Value 'D:\Git' }
+}
+foreach ($bad in '\Git', 'D:Git', 'Git') {
+    Assert-Case "Get-IsolationDefaults -GitRoot '$bad' rejected" { $threw = $false; try { Get-IsolationDefaults -GitRoot $bad | Out-Null } catch { $threw = $true }; $threw }
+}
+Assert-Case "Get-IsolationDefaults -GitRoot 'D:\Git' accepted" { (Get-IsolationDefaults -GitRoot 'D:\Git').ScratchRoot -eq 'D:\Git\_aqueen-run-scratch' }
+
 Write-Host 'static guards'
 $mutating = @('New-LocalUser', 'Set-LocalUser', 'Enable-LocalUser', 'Remove-LocalUser', 'Add-LocalGroupMember', 'Remove-LocalGroupMember', 'New-ItemProperty', 'Remove-ItemProperty',
     'New-NetFirewallRule', 'Remove-NetFirewallRule', 'Remove-CimInstance', 'Write-HostSecretFile', 'Invoke-AclPlanItem', 'icacls', 'icacls.exe')
