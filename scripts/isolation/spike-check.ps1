@@ -103,8 +103,6 @@ $addPre = { param($check, $ok, $detail) $preflight.Add([pscustomobject]@{ Check 
 $gitState = Get-PathAccessState -Path $GitRoot
 $denySpec = if ($account.Exists) { New-AceSpec -Sid $account.Sid -Display $runDisplay -Type Deny -RightSet DenyWrite } else { $null }
 & $addPre "deny-write ACE for the run user on $GitRoot" ($null -ne $denySpec -and (Test-AcePresent -Spec $denySpec -State $gitState)) 'set-fs-boundary.ps1'
-$volumeRoot = [IO.Path]::GetPathRoot($GitRoot)
-& $addPre "deny-write ACE for the run user on the volume root $volumeRoot" ($null -ne $denySpec -and (Test-AcePresent -Spec $denySpec -State (Get-PathAccessState -Path $volumeRoot))) 'set-fs-boundary.ps1'
 $guard = @(Get-RunIdentityViolations -Name $RunUserName -Sid $account.Sid -AccountExists $account.Exists -Description $account.Description `
         -CurrentUserSid $hostIdentity.Sid -CurrentUserName $hostIdentity.Name -AdministratorSids (Get-AdministratorSids) -ExpectedDescription $script:AqIsolation.RunUserDescription)
 & $addPre 'run identity guard (user SID, not you, not admin, AQueen marker)' ($account.Exists -and $guard.Count -eq 0) $(if ($guard.Count) { $guard -join '; ' } else { 'ok' })

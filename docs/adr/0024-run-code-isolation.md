@@ -60,6 +60,9 @@ separate two processes that run as the same SID.
    isolation. It runs job-contained through the launcher. `EscalationSettings:Enabled`
    is forced off whenever `GovernanceLanes:LightLaneEnabled` is true: startup
    validation fails on the combination.
+6. **FS boundary is `D:\Git` only (owner decision 2026-10-28).** No ACE goes on the
+   volume root `D:\`. Accepted risk: Authenticated Users:Modify is explicit on `D:\`, so
+   the rest of the volume (`D:\tools`, `D:\Ollama`, ...) stays writable by the run user.
 
 ## Context
 
@@ -200,16 +203,14 @@ it needs batch logon, which is exactly the escape route this option denies.
   assignment, and seconds for the first profile load. Measure this in the Phase 3
   spike. Build servers are disabled per command, which costs some warm-build time.
 - **What run code can still reach.** Anything Authenticated Users, Users or Everyone
-  can reach: Program Files, public folders, the network and localhost ports. **The
-  volume root is the hole, not only `D:\Git`.** Authenticated-Users:Modify is
-  *explicit* on `D:\` and inherited by everything on the volume, so a run user could
-  also replace binaries the owner launches (`D:\tools\llama.cpp`, `D:\Ollama`). It is
-  cut for this user only with an inherited deny-write ACE on the volume root of the git
-  root, plus the same ACE on `D:\Git`. The Authenticated Users ACE itself is not
-  modified. Each allowed working root gets an explicit allow. That allow is nearer
-  than both inherited denies, so it wins. The owner's own access is unchanged.
-  (Phase 3 spike review: the volume-root ACE goes beyond the `D:\Git` scope of owner
-  decision 1, so the owner confirms it at execution time.)
+  can reach: Program Files, public folders, the network and localhost ports. The FS
+  boundary is an inherited deny-write ACE for this user only on `D:\Git`. The
+  Authenticated Users ACE itself is not modified. Each allowed working root gets an
+  explicit allow. That allow is nearer than the inherited deny, so it wins. The
+  owner's own access is unchanged. **Accepted risk (owner decision 6):**
+  Authenticated-Users:Modify is *explicit* on `D:\` and inherited by everything on the
+  volume, so outside `D:\Git` a run user can still replace binaries the owner launches
+  (`D:\tools\llama.cpp`, `D:\Ollama`). The setup script's read-only audit reports it.
 - **Trade-off:** one admin-time machine change (an account plus ACLs) and a host-side
   pre-run restore buy a real SID boundary with the toolchain unmodified.
 

@@ -12,13 +12,13 @@
     ACL that is already in place is reported PRESENT and left alone.
 
     Boundary (run user = aqueen-run, host = you):
-      - The volume root of <GitRoot> (D:\): Authenticated Users:Modify is EXPLICIT there, so
-        the hole is the whole volume (D:\tools, D:\Ollama, ...). Inherited deny-write for the
-        run user only, (OI)(CI)(WD,AD,WEA,WA,D,DC,WDAC,WO), applied with icacls /C; access
-        errors under System Volume Information and $RECYCLE.BIN are tolerated. The
-        Authenticated Users ACE is never modified. -Revert removes exactly this deny ACE.
-      - <GitRoot> (D:\Git): the same deny again, explicit, so D:\Git stays covered if the
-        volume deny is ever reverted alone. Read stays. The owner's access is unchanged.
+      - <GitRoot> (D:\Git): inherited deny-write for the run user only,
+        (OI)(CI)(WD,AD,WEA,WA,D,DC,WDAC,WO). Read stays. The owner's access is unchanged.
+        The Authenticated Users ACE is never modified. -Revert removes exactly this deny ACE.
+      - The boundary is <GitRoot> only (owner decision 2026-10-28). The volume root (D:\) gets
+        no ACE: the audit reports when Authenticated Users:Modify is explicit there, which
+        leaves the rest of the volume (D:\tools, D:\Ollama, ...) writable by the run user.
+        That is an accepted risk, recorded in ADR-0024.
       - Propagation is sampled (a few branches, 4 levels deep): a child missing the inherited
         deny after apply, or still carrying it after revert, is a Change, so an interrupted
         run never reports Converged.
@@ -108,8 +108,6 @@ $violations = @(Get-RunIdentityViolations -Name $RunUserName -Sid $guardSid -Acc
 if ($RunUserSid -and $account.Exists -and $RunUserSid -ne $account.Sid) {
     $violations += "-RunUserSid $RunUserSid differs from the SID of '$RunUserName' ($($account.Sid))"
 }
-$volume = [IO.Path]::GetPathRoot($GitRoot)
-$volumeErrors = Get-VolumeErrorPaths -VolumeRoot $volume
 
 # ---------------------------------------------------------------- read-only audit
 Write-IsolationLine ("Host identity: {0} ({1}); elevated: {2}" -f $hostIdentity.Name, $hostIdentity.Sid, (Test-IsElevated))
@@ -131,13 +129,12 @@ if ($drive -and $finding.Inherited) {
     $driveEntries = @(ConvertFrom-IcaclsOutput -Lines @(Get-IcaclsLines -Path $drive) -Path $drive)
     $driveFinding = Get-InheritedModifyFinding -Entries $driveEntries -PrincipalName $authUsers
     if ($driveFinding.HasModify) {
-        Write-IsolationLine "  Finding: the grant is EXPLICIT on $drive, so every folder on the volume (tools, model dirs) is writable by the run user. The plan denies write on $drive for the run user only; the Authenticated Users ACE itself is not modified."
+        Write-IsolationLine "  Finding (accepted risk): the grant is EXPLICIT on $drive, so every folder on the volume outside $GitRoot (tools, model dirs) is writable by the run user. Owner decision 2026-10-28: boundary is $GitRoot only; this script puts no ACE on $drive and never modifies the Authenticated Users ACE."
     }
 }
 $subtree = @(Get-SubtreeAclFindings -Root $GitRoot -Depth $AuditDepth)
-$volumeSubtree = @(Get-SubtreeAclFindings -Root $volume -Depth 1 -Exclude (@($volumeErrors) + @($GitRoot)))
-Write-IsolationLine ("  Subtree scan for dirs a deny would not reach: {0} under {1} (depth {2}), {3} under {4} (depth 1)" -f $subtree.Count, $GitRoot, $AuditDepth, $volumeSubtree.Count, $volume)
-@($subtree) + @($volumeSubtree) | ForEach-Object { Write-IsolationLine ("    {0}: {1}{2}" -f $_.Path, $_.Finding, $(if ($_.Target) { " -> $($_.Target)" } else { '' })) }
+Write-IsolationLine ("  Subtree scan for dirs a deny would not reach: {0} under {1} (depth {2})" -f $subtree.Count, $GitRoot, $AuditDepth)
+@($subtree) | ForEach-Object { Write-IsolationLine ("    {0}: {1}{2}" -f $_.Path, $_.Finding, $(if ($_.Target) { " -> $($_.Target)" } else { '' })) }
 $storeState = Get-PathAccessState -Path $defaults.SecretStoreDirectory
 $storeNote = if (-not $storeState.Exists) { 'MISSING (run scripts/migrate-ledger-key.ps1 first)' }
 elseif ($storeState.Protected -and @($storeState.Aces.Where({ $_.Sid -ne $hostIdentity.Sid })).Count -eq 0) { 'host-only, inheritance cut (Phase 2) - not modified here' }
@@ -147,7 +144,7 @@ Write-IsolationLine ''
 
 # ---------------------------------------------------------------- plan
 $secretDirs = @($DenyReadFile | ForEach-Object { [IO.Path]::GetDirectoryName($_) })
-$paths = @($volume, $GitRoot, $ScratchRoot, $RunCacheRoot, $runNuGetPackages) + $HostOnlyDir + $LegacyRunTree + $DenyReadFile + $secretDirs
+$paths = @($GitRoot, $ScratchRoot, $RunCacheRoot, $runNuGetPackages) + $HostOnlyDir + $LegacyRunTree + $DenyReadFile + $secretDirs
 $scratchRunDirs = @()
 $scratchEmpty = $false
 if (Test-Path -LiteralPath $ScratchRoot -PathType Container) {
@@ -163,13 +160,12 @@ function Get-PropagationSamples {
     $result = @{}
     if ($sid -notmatch $script:AqIsolation.UserSidPattern) { return $result }
     $mask = $script:AqRightSets.DenyWrite.Mask
-    $result[$volume] = @(Get-InheritedDenySamples -Root $volume -Sid $sid -Mask $mask -Exclude (@($volumeErrors) + @($GitRoot)))
     $result[$GitRoot] = @(Get-InheritedDenySamples -Root $GitRoot -Sid $sid -Mask $mask)
     $result
 }
 $samples = Get-PropagationSamples
 if ($samples.Count -eq 0) { Write-IsolationLine "Propagation sampling skipped: no resolvable run-user SID yet (it runs on apply/revert and in the convergence check)." }
-else { Write-IsolationLine ("Propagation sampling: {0} sample(s) under {1}, {2} under {3}" -f @($samples[$volume]).Count, $volume, @($samples[$GitRoot]).Count, $GitRoot) }
+else { Write-IsolationLine ("Propagation sampling: {0} sample(s) under {1}" -f @($samples[$GitRoot]).Count, $GitRoot) }
 
 $fullGit = [IO.Path]::GetFullPath($GitRoot).TrimEnd('\') + '\'
 $options = @{

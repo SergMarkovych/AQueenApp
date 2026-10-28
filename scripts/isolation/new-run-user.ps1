@@ -27,7 +27,7 @@
 
     -Uninstall reverses this in order: the user rights, the profile, the account, the
     UserList value, and the stored password. It is BLOCKED while the IMDS firewall rule
-    exists or while the volume root / <GitRoot> still carry an explicit ACE for the SID: run
+    exists or while <GitRoot> still carries an explicit ACE for the SID: run
     block-imds.ps1 -Revert and set-fs-boundary.ps1 -Revert first, while the SID resolves.
 
     Identity guard (apply and -Uninstall): the plan is BLOCKED unless the account's SID is a
@@ -88,8 +88,7 @@ function Get-RunUserState {
             -CurrentUserSid $hostIdentity.Sid -CurrentUserName $hostIdentity.Name -AdministratorSids (Get-AdministratorSids) -ExpectedDescription $description)
     $aclLeft = @()
     if ($account.Exists) {
-        $volume = [IO.Path]::GetPathRoot($GitRoot)
-        $aclLeft = @(@($volume, $GitRoot) | Select-Object -Unique | Where-Object {
+        $aclLeft = @(@($GitRoot) | Where-Object {
                 $p = $_
                 @((Get-PathAccessState -Path $p).Aces.Where({ -not $_.IsInherited -and $_.Sid -eq $account.Sid })).Count -gt 0
             })

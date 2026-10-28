@@ -373,70 +373,51 @@ $driveRoot = @(
     @{ Sid = 'S-1-5-32-545'; Type = 'Allow'; Mask = 0x001200A9; Flags = @('OI', 'CI') })
 $writeData = 0x2
 $readData = 0x1
-Assert-Case 'model: the D:\ root hole exists without the volume deny (run user can replace D:\tools binaries)' {
+Assert-Case 'model: accepted risk (owner decision 2026-10-28): outside D:\Git the run user can still write (D:\tools binaries)' {
     Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain @(@{ Explicit = $driveRoot; IsContainer = $true }, @{ Explicit = @(); IsContainer = $true }, @{ Explicit = @(); IsContainer = $false })) -Sids $tokenSids -Mask $writeData
 }
 $fsPlanV = @(New-FsBoundaryPlan -Options $fsOptions -States $fsStates)
-$volumeItem = @($fsPlanV.Where({ $_.Kind -eq 'AddAce' -and $_.Target -eq 'D:\' }))
-Assert-Case 'fs plan: volume root of GitRoot gets a run-user deny-write (OI)(CI)' { $volumeItem.Count -eq 1 -and $volumeItem[0].Commands[0] -like "*/deny*$($runSid):(OI)(CI)(WD,AD,WEA,WA,D,DC,WDAC,WO)*" }
-Assert-Case 'fs plan: volume root derived from GitRoot, not hardcoded' {
+Assert-Case 'fs plan: boundary is D:\Git only - no item targets the volume root' { @($fsPlanV.Where({ $_.Target -eq 'D:\' })).Count -eq 0 }
+Assert-Case 'fs plan: no volume-root item for another GitRoot either (E:\src -> nothing on E:\)' {
     $e = $fsOptions.Clone(); $e.GitRoot = 'E:\src'; $e.LegacyDenyDirs = @(); $e.DenyReadFiles = @()
-    @(@(New-FsBoundaryPlan -Options $e -States @{ 'E:\src' = (New-State 'E:\src') }).Where({ $_.Kind -eq 'AddAce' -and $_.Target -eq 'E:\' })).Count -eq 1
+    $ep = @(New-FsBoundaryPlan -Options $e -States @{ 'E:\src' = (New-State 'E:\src') })
+    @($ep.Where({ $_.Target -eq 'E:\' })).Count -eq 0 -and @($ep.Where({ $_.Kind -eq 'AddAce' -and $_.Target -eq 'E:\src' })).Count -eq 1
 }
-Assert-Case 'fs plan: volume root deny uses icacls /C' { @($volumeItem[0].Data.IcaclsCalls[0]) -contains '/C' }
-$volumeSpec = Get-SafeValue { $volumeItem[0].Data.Spec }
 $gitSpec = Get-SafeValue { @($fsPlanV.Where({ $_.Kind -eq 'AddAce' -and $_.Target -eq 'D:\Git' }))[0].Data.Spec }
 $runDirSpec = Get-SafeValue { @(New-RunScratchGrantPlan -RunDir 'D:\Git\_s\r' -RunUserSid $runSid -RunUserDisplay 'r')[1].Data.Spec }
 $gitDirSpec = Get-SafeValue { @(New-RunScratchGrantPlan -RunDir 'D:\Git\_s\r' -RunUserSid $runSid -RunUserDisplay 'r')[3].Data.Spec }
-$rootWithDeny = @(Get-SafeValue { ConvertTo-ModelAce $volumeSpec }) + $driveRoot
-$chainTo = { param([object[]]$levels, [bool]$leafIsFile = $true) @(@{ Explicit = $rootWithDeny; IsContainer = $true }) + $levels + @(@{ Explicit = @(); IsContainer = -not $leafIsFile }) }
-Assert-Case 'model: D:\tools\llama.cpp\x.exe write denied after the volume deny' { -not (Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain (& $chainTo @(@{ Explicit = @(); IsContainer = $true }, @{ Explicit = @(); IsContainer = $true }))) -Sids $tokenSids -Mask $writeData) }
+$rootAces = $driveRoot
+$chainTo = { param([object[]]$levels, [bool]$leafIsFile = $true) @(@{ Explicit = $rootAces; IsContainer = $true }) + $levels + @(@{ Explicit = @(); IsContainer = -not $leafIsFile }) }
 Assert-Case 'model: D:\tools file still readable' { Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain (& $chainTo @(@{ Explicit = @(); IsContainer = $true }))) -Sids $tokenSids -Mask $readData }
 $runDirChain = @(@{ Explicit = @(Get-SafeValue { ConvertTo-ModelAce $gitSpec }); IsContainer = $true }, @{ Explicit = @(); IsContainer = $true }, @{ Explicit = @(Get-SafeValue { ConvertTo-ModelAce $runDirSpec }); IsContainer = $true }, @{ Explicit = @(); IsContainer = $true })
-Assert-Case 'model: file deep in a run dir is writable (explicit allow is nearer than both inherited denies)' { Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain (& $chainTo $runDirChain)) -Sids $tokenSids -Mask $writeData }
+Assert-Case 'model: file deep in a run dir is writable (explicit allow is nearer than the inherited D:\Git deny)' { Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain (& $chainTo $runDirChain)) -Sids $tokenSids -Mask $writeData }
 Assert-Case 'model: the run dir itself accepts new files, the scratch root does not' {
-    $runDirAces = Get-ModelEffectiveAces -Chain (@(@{ Explicit = $rootWithDeny; IsContainer = $true }) + $runDirChain[0..2])
-    $scratchAces = Get-ModelEffectiveAces -Chain (@(@{ Explicit = $rootWithDeny; IsContainer = $true }) + $runDirChain[0..1])
+    $runDirAces = Get-ModelEffectiveAces -Chain (@(@{ Explicit = $rootAces; IsContainer = $true }) + $runDirChain[0..2])
+    $scratchAces = Get-ModelEffectiveAces -Chain (@(@{ Explicit = $rootAces; IsContainer = $true }) + $runDirChain[0..1])
     (Test-ModelAccess -Aces $runDirAces -Sids $tokenSids -Mask $writeData) -and -not (Test-ModelAccess -Aces $scratchAces -Sids $tokenSids -Mask $writeData)
 }
 Assert-Case 'model: run dir .git\config write denied (nearer deny wins)' { -not (Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain (& $chainTo ($runDirChain[0..2] + @(@{ Explicit = @(ConvertTo-ModelAce $gitDirSpec); IsContainer = $true })))) -Sids $tokenSids -Mask $writeData) }
 Assert-Case 'model: sibling repo file write denied' { -not (Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain (& $chainTo @(@{ Explicit = @(ConvertTo-ModelAce $gitSpec); IsContainer = $true }, @{ Explicit = @(); IsContainer = $true }))) -Sids $tokenSids -Mask $writeData) }
 Assert-Case 'model: the owner keeps Modify everywhere' { Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain (& $chainTo @(@{ Explicit = @(ConvertTo-ModelAce $gitSpec); IsContainer = $true }))) -Sids @($hostSid, 'S-1-5-11', 'S-1-1-0', 'S-1-5-32-545') -Mask 0x001301BF }
 
-Write-Host 'review fixes: never touch Authenticated Users; revert removes exactly the volume ACE'
+Write-Host 'review fixes: never touch Authenticated Users; revert leaves the volume root alone'
 $revV = $fsOptions.Clone(); $revV.Revert = $true
 $revStatesV = @{ 'D:\' = (New-State 'D:\' -Aces @((New-Ace $runSid 'Deny' 0x000D0156), (New-Ace $runSid 'Allow' 0x001200A9), (New-Ace 'S-1-5-11' 'Allow' 0x001301BF))); 'D:\Git' = (New-State 'D:\Git' -Aces @(New-Ace $runSid 'Deny' 0x000D0156)) }
 $revPlanV = @(Get-SafeValue { New-FsBoundaryPlan -Options $revV -States $revStatesV })
-$volRev = @($revPlanV.Where({ $_.Kind -eq 'RemoveAce' -and $_.Target -eq 'D:\' }))
-Assert-Case 'revert: volume root removes only the run-user deny (single /remove:d)' { $volRev.Count -eq 1 -and $volRev[0].Data.IcaclsCalls.Count -eq 1 -and ($volRev[0].Data.IcaclsCalls[0] -join ' ') -like "D:\ /remove:d *$runSid*" }
+Assert-Case 'revert: no item targets the volume root, even with run-user ACEs on it' { $revPlanV.Count -gt 0 -and @($revPlanV.Where({ $_.Target -eq 'D:\' })).Count -eq 0 }
+Assert-Case 'revert: GitRoot removes only the run-user deny (single /remove:d)' {
+    $g = @($revPlanV.Where({ $_.Kind -eq 'RemoveAce' -and $_.Target -eq 'D:\Git' }))
+    $g.Count -eq 1 -and $g[0].Data.IcaclsCalls.Count -eq 1 -and ($g[0].Data.IcaclsCalls[0] -join ' ') -eq "D:\Git /remove:d *$runSid"
+}
 Assert-Case 'apply + revert plans never reference Authenticated Users on the volume root or GitRoot' {
     $all = @($fsPlanV) + @($revPlanV)
     @($all.Where({ $_.Target -in 'D:\', 'D:\Git' -and (($_.Commands -join ' ') -match 'S-1-5-11|Authenticated Users') })).Count -eq 0
 }
-Assert-Case 'icacls output: System Volume Information / $RECYCLE.BIN access errors are tolerated' {
-    Test-IcaclsErrorsTolerable -Output @('processed file: D:\', 'D:\System Volume Information: Access is denied.', 'D:\$RECYCLE.BIN\S-1-5-21-1: Access is denied.', 'Successfully processed 1 files; Failed processing 2 files') -TolerantPaths @('D:\System Volume Information', 'D:\$RECYCLE.BIN')
-}
-Assert-Case 'icacls output: any other failure is not tolerated' {
-    -not (Test-IcaclsErrorsTolerable -Output @('D:\Git\x: Access is denied.', 'Successfully processed 0 files; Failed processing 1 files') -TolerantPaths @('D:\System Volume Information', 'D:\$RECYCLE.BIN'))
-}
-Assert-Case 'icacls output: non-zero exit with no parsable error line is not tolerated' {
-    -not (Test-IcaclsErrorsTolerable -Output @('Successfully processed 0 files; Failed processing 1 files') -TolerantPaths @('D:\System Volume Information'))
-}
-Assert-Case 'executor: tolerated non-zero icacls exit does not throw' {
-    $script:icaclsCalls.Clear(); $script:fakeExit = 1
-    $script:fakeOutput = @('D:\System Volume Information: Access is denied.', 'Successfully processed 1 files; Failed processing 1 files')
-    Invoke-AclPlanItem -Item $volumeItem[0] 6>$null; $true
-}
-Assert-Case 'executor: untolerated non-zero icacls exit throws' {
-    $script:fakeExit = 1; $script:fakeOutput = @('D:\Git\x: Access is denied.')
-    $threw = $false; try { Invoke-AclPlanItem -Item $volumeItem[0] 6>$null } catch { $threw = $true }; $threw
-}
-$script:fakeOutput = @('processed file: x'); $script:fakeExit = 0
 
-Write-Host 'review fixes: spike-check probes the volume root'
-Assert-Case 'spike: deny-write probe dirs include volume root, D:\tools and a deep AQueen path' {
+Write-Host 'review fixes: spike-check deny-write probes stay inside GitRoot'
+Assert-Case 'spike: deny-write probe dirs are GitRoot, a deep AQueen path and scratch; no volume root, no D:\tools' {
     $d = @(Get-SpikeDenyWriteDirs -GitRoot 'D:\Git' -SiblingRepo 'D:\Git\AQueenApp' -ScratchRoot 'D:\Git\_s' -AQueenProjectDir 'D:\Git\AQueenApp\AQueenApp')
-    ($d -contains 'D:\') -and ($d -contains 'D:\tools') -and ($d -contains 'D:\Git\AQueenApp\AQueenApp') -and ($d -contains 'D:\Git')
+    ($d -notcontains 'D:\') -and ($d -notcontains 'D:\tools') -and ($d -notcontains 'D:\Ollama') -and ($d -contains 'D:\Git\AQueenApp\AQueenApp') -and ($d -contains 'D:\Git')
 }
 
 Write-Host 'review fixes: partial propagation is detected'
@@ -515,8 +496,8 @@ Assert-Case 'guard: a blocked plan lists no changes at all (no RemoveUser shown 
 }
 
 Write-Host 'review fixes: uninstall ordering'
-Assert-Case 'uninstall: Blocked while GitRoot / volume root keep an explicit ACE for the SID' {
-    $s = New-UserState; $s | Add-Member -NotePropertyName ExplicitAcePaths -NotePropertyValue @('D:\', 'D:\Git') -Force
+Assert-Case 'uninstall: Blocked while GitRoot keeps an explicit ACE for the SID' {
+    $s = New-UserState; $s | Add-Member -NotePropertyName ExplicitAcePaths -NotePropertyValue @('D:\Git') -Force
     @(@(New-RunUserPlan -State $s @planArgs -Uninstall).Where({ $_.Status -eq 'Blocked' -and $_.Description -like '*set-fs-boundary.ps1 -Revert*' })).Count -eq 1
 }
 Assert-Case 'uninstall: Blocked while the IMDS firewall rule exists' {
@@ -528,7 +509,7 @@ Write-Host 'review fixes: Comms secret deny survives replace-on-save'
 $commsItem = @($fsPlanV.Where({ $_.Kind -eq 'AddAce' -and $_.Target -eq 'D:\Git\Comms\CommsApp' }))
 Assert-Case 'fs plan: deny moves to the parent dir as (OI)(IO)(NP), files only' { $commsItem.Count -eq 1 -and $commsItem[0].Commands[0] -like "*/deny*$($runSid):(OI)(IO)(NP)(F)*" }
 Assert-Case 'fs plan: no explicit ACE on the secret file itself' { @($fsPlanV.Where({ $_.Target -like '*appsettings.Development.json' -and $_.Status -eq 'Change' })).Count -eq 0 }
-$commsChain = @(@{ Explicit = $rootWithDeny; IsContainer = $true }, @{ Explicit = @(Get-SafeValue { ConvertTo-ModelAce $gitSpec }); IsContainer = $true }, @{ Explicit = @(); IsContainer = $true }, @{ Explicit = @(Get-SafeValue { ConvertTo-ModelAce $commsItem[0].Data.Spec }); IsContainer = $true })
+$commsChain = @(@{ Explicit = $rootAces; IsContainer = $true }, @{ Explicit = @(Get-SafeValue { ConvertTo-ModelAce $gitSpec }); IsContainer = $true }, @{ Explicit = @(); IsContainer = $true }, @{ Explicit = @(Get-SafeValue { ConvertTo-ModelAce $commsItem[0].Data.Spec }); IsContainer = $true })
 Assert-Case 'model: a replaced appsettings.Development.json (new file, no explicit ACE) still denies read' { -not (Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain ($commsChain + @(@{ Explicit = @(); IsContainer = $false }))) -Sids $tokenSids -Mask $readData) }
 Assert-Case 'model: CommsApp dir itself stays listable (IO)' { Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain $commsChain) -Sids $tokenSids -Mask $readData }
 Assert-Case 'model: files in CommsApp subfolders are not denied (NP)' { Test-ModelAccess -Aces (Get-ModelEffectiveAces -Chain ($commsChain + @(@{ Explicit = @(); IsContainer = $true }, @{ Explicit = @(); IsContainer = $false }))) -Sids $tokenSids -Mask $readData }
@@ -557,18 +538,17 @@ $strandStates = @{
     'D:\Git' = (New-State 'D:\Git' -Aces @(New-Ace $runSid 'Allow' 0x001200A9))
 }
 $strandPlan = @(Get-SafeValue { New-FsBoundaryPlan -Options $strandOpts -States $strandStates })
-$strandVol = @($strandPlan.Where({ $_.Kind -eq 'RemoveStrandedGrant' -and $_.Target -eq 'D:\' }))
 $strandGit = @($strandPlan.Where({ $_.Kind -eq 'RemoveStrandedGrant' -and $_.Target -eq 'D:\Git' }))
-Assert-Case 'revert: explicit run-user Allow left on the volume root -> /remove:g Change' { $strandVol.Count -eq 1 -and $strandVol[0].Status -eq 'Change' -and ($strandVol[0].Data.IcaclsCalls[0] -join ' ') -eq "D:\ /remove:g *$runSid /C" }
+Assert-Case 'revert: stranded-grant handling never targets the volume root (boundary is D:\Git only)' { $strandPlan.Count -gt 0 -and @($strandPlan.Where({ $_.Target -eq 'D:\' })).Count -eq 0 }
 Assert-Case 'revert: explicit run-user Allow left on GitRoot -> /remove:g Change' { $strandGit.Count -eq 1 -and $strandGit[0].Status -eq 'Change' -and ($strandGit[0].Data.IcaclsCalls[0] -join ' ') -eq "D:\Git /remove:g *$runSid" }
-Assert-Case 'revert: stranded-grant removal never names another principal' { @(@($strandVol) + @($strandGit)).Where({ ($_.Commands -join ' ') -match 'S-1-5-11|Authenticated Users' }).Count -eq 0 }
+Assert-Case 'revert: stranded-grant removal never names another principal' { @($strandGit).Where({ ($_.Commands -join ' ') -match 'S-1-5-11|Authenticated Users' }).Count -eq 0 }
 Assert-Case 'revert: no explicit run-user Allow -> stranded-grant item Present (converges)' {
-    $clean = @{ 'D:\' = (New-State 'D:\' -Aces @(New-Ace 'S-1-5-11' 'Allow' 0x001301BF)); 'D:\Git' = (New-State 'D:\Git') }
+    $clean = @{ 'D:\Git' = (New-State 'D:\Git') }
     @(@(New-FsBoundaryPlan -Options $strandOpts -States $clean).Where({ $_.Kind -eq 'RemoveStrandedGrant' -and $_.Status -eq 'Change' })).Count -eq 0
 }
 Assert-Case 'revert: after the stranded grant is removed, uninstall is no longer held by it' {
-    $after = New-State 'D:\' -Aces @(New-Ace 'S-1-5-11' 'Allow' 0x001301BF)
-    @(@($after.Aces).Where({ -not $_.IsInherited -and $_.Sid -eq $runSid })).Count -eq 0 -and $strandVol.Count -eq 1
+    $after = New-State 'D:\Git'
+    @(@($after.Aces).Where({ -not $_.IsInherited -and $_.Sid -eq $runSid })).Count -eq 0 -and $strandGit.Count -eq 1
 }
 
 Write-Host 'review round 2: sampler skips protected-DACL children'
