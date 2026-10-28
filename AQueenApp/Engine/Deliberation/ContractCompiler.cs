@@ -613,8 +613,10 @@ public sealed class ContractCompiler
             .Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables))
             .Select(c => (Criterion: c, Filter: TriviallyTrueCriteria.Filter((ExitCodeCheck)c.Check, context.KnownTests)))
             .Where(f => f.Filter.Verdict == FilterVerdict.Undecidable)
-            .Select(f => $"successCriteria[{f.Criterion.Id}]: the filter '{f.Filter.Expression}' cannot be checked because the working dir's tests could not be listed; "
-                + $"use a plain '{string.Join("' or '", runTests)}' run with no --filter");
+            .Select(f => $"successCriteria[{f.Criterion.Id}]: the filter '{f.Filter.Expression}' cannot be checked because "
+                + (context.NoTestsAtStart ? "the working dir has no tests yet, so it matches nothing before the work; " : "the working dir's tests could not be listed; ")
+                + $"use a plain '{string.Join("' or '", runTests)}' run with no --filter"
+                + (context.NoTestsAtStart ? ", or a filter on a new test the work adds" : string.Empty));
 
     // AB#766: a new test's filter the host cannot read (Category=, parentheses, negation) can
     // never be shown to name the added test, so the draft is sent back (repair class).

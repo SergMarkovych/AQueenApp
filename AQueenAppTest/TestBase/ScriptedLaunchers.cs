@@ -38,7 +38,9 @@ namespace AQueen.Tests.TestBase
             => Suite(() => (exitCode, stdout, "Completed", results));
 
         // The suite is read at each launch, so a test can change it between captures.
-        public static ScriptedLauncher Suite(Func<(int ExitCode, string Stdout, string Summary, (string Name, string Outcome)[] Results)> suite)
+        // listingHeader false: the listing prints its test names with no list header (an output
+        // format the host cannot read).
+        public static ScriptedLauncher Suite(Func<(int ExitCode, string Stdout, string Summary, (string Name, string Outcome)[] Results)> suite, bool listingHeader = true)
             => new(launch =>
             {
                 var (exitCode, stdout, summary, results) = suite();
@@ -46,7 +48,7 @@ namespace AQueen.Tests.TestBase
                 if (arguments.Contains("--list-tests", StringComparison.Ordinal))
                 {
                     var names = string.Concat(results.Select(r => "    " + r.Name + "\n"));
-                    return new ProcessOutcome(0, "The following Tests are available:\n" + names, string.Empty);
+                    return new ProcessOutcome(0, (listingHeader ? "The following Tests are available:\n" : string.Empty) + names, string.Empty);
                 }
 
                 var prefix = TrxPrefix.Match(arguments);

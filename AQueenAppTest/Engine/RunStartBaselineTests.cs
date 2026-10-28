@@ -244,21 +244,47 @@ namespace AQueen.Tests.Engine
             AmbiguityTriggerTests.AssertClarify(outcome, AmbiguityTrigger.UnverifiableCriterion);
         }
 
+        // An empty listing needs positive evidence of no tests: the list header with no entry, or
+        // no test project in the working dir. Exit 0 with no header and a test project present is
+        // an output the host cannot read, so it is Unavailable (fail closed).
         [TestMethod]
-        [DataRow(0, "The following Tests are available:\n", true)]
-        [DataRow(0, "  Calc -> C:\\src\\Calc\\bin\\Calc.dll\n", true)]
-        [DataRow(1, "error MSB1003: Specify a project or solution file.", false)]
-        public async Task Lister_ASuccessfulListingOfNoTests_IsListedEmpty_AFailedOneIsUnavailable(int exitCode, string stdout, bool listed)
+        [DataRow(0, "The following Tests are available:\n", "src/Calc/Calc.csproj", true)]
+        [DataRow(0, "  Calc -> C:\\src\\Calc\\bin\\Calc.dll\n", "src/Calc/Calc.csproj", true)]
+        [DataRow(0, "  Calc.Tests -> C:\\src\\Calc.Tests\\bin\\Calc.Tests.dll\n", "src/Calc.Tests/Calc.Tests.csproj", false)]
+        [DataRow(0, "  Calc -> C:\\src\\Calc\\bin\\Calc.dll\n", "tests/Calc/Calc.csproj", false)]
+        [DataRow(0, "  Calc -> C:\\src\\Calc\\bin\\Calc.dll\n", "Calc.csproj|<PackageReference Include=\"xunit\" />", false)]
+        [DataRow(1, "error MSB1003: Specify a project or solution file.", "src/Calc/Calc.csproj", false)]
+        public async Task Lister_ListsEmpty_OnlyOnPositiveEvidenceOfNoTests(int exitCode, string stdout, string project, bool listed)
         {
             // Retrieve
+            var workingDir = WorkingDirWith(project);
             var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, ScriptedLauncher.Exits(exitCode, stdout));
 
             // Capture
-            var listing = await lister.ListAsync(TestCommand, _runsRoot, null, CancellationToken.None).ConfigureAwait(false);
+            var listing = await lister.ListAsync(TestCommand, workingDir, null, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.AreEqual(listed, listing.Listed, listing.Failure);
             Assert.AreEqual(0, listing.Tests.Count);
+        }
+
+        [TestMethod]
+        public async Task NoTestsAtStart_AFilterThatIsNotANewTest_IsRepairedWithTheRealReason()
+        {
+            // Retrieve
+            var gateway = AmbiguityTriggerTests.Sequence(
+                FilterDraft("dotnet test --filter CalcTests"),
+                AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass(), NewRegressionTest("dotnet test --filter NegativeAdd")));
+            var compiler = ContractCompilerTests.NewCompiler(gateway.Gateway);
+            var context = NoTests() with { KnownTestsUnavailable = true };
+
+            // Capture
+            await AmbiguityTriggerTests.CompileAsync(compiler, RegressionIntent, context).ConfigureAwait(false);
+
+            // Assert
+            var repairPrompt = JsonSerializer.Serialize(gateway.Requests[1].Messages, AQueenJson.Options);
+            StringAssert.Contains(repairPrompt, "has no tests yet");
+            Assert.IsFalse(repairPrompt.Contains("could not be listed", StringComparison.Ordinal), repairPrompt);
         }
 
         [TestMethod]
@@ -476,6 +502,17 @@ namespace AQueen.Tests.Engine
                 new AllowAllApprovalGate(), new ApprovalOptions(), new Business.Run.StubRunInputAwaiter(), TimeSpan.FromMinutes(1),
                 processLauncher: launcher,
                 knownTestsLister: new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher));
+
+        // "path" or "path|<project body>": one project file under a fresh working dir.
+        private string WorkingDirWith(string project)
+        {
+            var parts = project.Split('|');
+            var workingDir = Path.Combine(_runsRoot, "repo-" + Guid.NewGuid().ToString("N"));
+            var path = Path.Combine(workingDir, parts[0]);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(path, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup>" + (parts.Length > 1 ? parts[1] : string.Empty) + "</ItemGroup></Project>");
+            return workingDir;
+        }
 
         private string WorkingDir()
         {

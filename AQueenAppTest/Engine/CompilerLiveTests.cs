@@ -1015,6 +1015,35 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task Live_AListingWithNoTestList_WhileTestProjectsExist_IsNotZeroTests_TheBypassProbeClarifies()
+        {
+            // Retrieve: the listing's output format changed (no list header), but the repo has a
+            // test project and Total_IsSum already passes. A "new test" filter over it must not
+            // read as matching nothing (red) and bind the goal.
+            var workingDir = Path.Combine(_runsRoot, "repo");
+            Directory.CreateDirectory(Path.Combine(workingDir, "tests", "Shop.Tests"));
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "tests", "Shop.Tests", "Shop.Tests.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\" />").ConfigureAwait(false);
+            var launcher = ScriptedLauncher.Suite(() => (0, "Passed: 1", "Completed", new[] { ("Shop.Tests.OrderTotalTests.Total_IsSum", "Passed") }), listingHeader: false);
+            var draft = new JsonObject
+            {
+                ["goal"] = "add a regression test for the order total",
+                ["successCriteria"] = new JsonArray
+                {
+                    ContractCompilerTests.Criterion("total-regression-test", "the new regression test for the order total passes", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~Total_IsSum\"", 0)),
+                },
+            };
+            var harness = Harness(Script(draft), configure: o => o.ClarifyTimeoutSeconds = 1, launcher: launcher);
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<ClarifyTimedOutException>(
+                () => harness.Queen.RunAsync(Ulid.New(), "Add a regression test for the order total.", workingDir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(harness.Ant.Invoked, "trigger 1 is not bypassed by an unreadable listing");
+            StringAssert.Contains(harness.Comms.Sent.Single().Text, "could not be read");
+        }
+
+        [TestMethod]
         [DataRow(0)]
         [DataRow(8)]
         public async Task Live_UntestedRepo_APlainSuiteRunDoesNotBind_Clarifies(int exitCode)
