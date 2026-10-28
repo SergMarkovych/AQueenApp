@@ -121,5 +121,19 @@ namespace AQueen.Messages
         // omitted from the wire, for a run started on its own.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string FollowsRunId { get; set; }
+
+        // ADR-0025 Ship: Kept / Discarded, the task's branch and the branch the folder was on
+        // before Keep, and when. All null (omitted) while the task is not kept yet.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public ShipState? ShipState { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string ShipBranch { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string ShipBaseBranch { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public DateTimeOffset? ShippedAt { get; set; }
     }
 }

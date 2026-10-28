@@ -23,10 +23,16 @@ namespace AQueen.App.Engine.Runtime;
 // host secrets are scrubbed as for every child. git starts through the process launcher
 // (AB#845), in a kill-on-close job like every other child.
 //
-// Not neutralised: textconv and diff drivers, merge drivers, checkout. Callers that
-// diff, merge or check out must extend this first. A caller of status passes
-// --ignore-submodules=dirty: a submodule is otherwise statused by a child git whose
-// own filter names were never read here.
+// ADR-0025 Ship also commits and switches branches through here, so the options also turn
+// off what those run: commit signing (gpg.program / gpg.ssh.program name programs),
+// auto gc and maintenance, and submodule recursion (a child git whose filter names were
+// never read here). A switch runs smudge filters (neutralised above) and post-checkout
+// (hooks are off); it never merges, because Ship never passes --merge.
+//
+// Not neutralised: textconv and diff drivers, merge drivers. Callers that diff or merge
+// must extend this first. A caller of status passes --ignore-submodules=dirty: a
+// submodule is otherwise statused by a child git whose own filter names were never read
+// here.
 internal static class HostGit
 {
     private const int MaxFilterDrivers = 64;
@@ -45,6 +51,10 @@ internal static class HostGit
         "-c", "core.pager=cat",
         "-c", "protocol.file.allow=never",
         "-c", "safe.bareRepository=explicit",
+        "-c", "commit.gpgSign=false",
+        "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false",
+        "-c", "submodule.recurse=false",
     ];
 
     private static readonly (string Key, string Value)[] FilterDriverOverrides =
@@ -54,6 +64,16 @@ internal static class HostGit
     // repo names more filter drivers than can be neutralised). Throws
     // InvalidOperationException past the timeout; cancellation is rethrown.
     internal static async Task<string> RunAsync(IProcessLauncher launcher, string workingDir, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken ct)
+    {
+        var result = await ExecuteAsync(launcher, workingDir, arguments, timeout, environment: null, ct).ConfigureAwait(false);
+        return result is { ExitCode: 0 } ? result.Value.Output : null;
+    }
+
+    // As RunAsync, but any exit code is returned with stdout and stderr, for callers that
+    // tell "no" (exit 1) from "failed" and show git's own reason. environment adds variables
+    // after the scrub (e.g. GIT_AUTHOR_NAME); it cannot replace the hardening ones. Null when
+    // git is missing or the filter drivers cannot be neutralised.
+    internal static async Task<HostGitResult?> ExecuteAsync(IProcessLauncher launcher, string workingDir, IReadOnlyList<string> arguments, TimeSpan timeout, IReadOnlyDictionary<string, string> environment, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(launcher);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
@@ -69,8 +89,19 @@ internal static class HostGit
             return null;
         }
 
-        var result = await StartAsync(launcher, CreateLaunch(workingDir, arguments, drivers, timeout), arguments[0], ct).ConfigureAwait(false);
-        return result is { ExitCode: 0 } ? result.Value.Output : null;
+        var launch = CreateLaunch(workingDir, arguments, drivers, timeout);
+        if (environment is { Count: > 0 })
+        {
+            var merged = new Dictionary<string, string>(environment, StringComparer.Ordinal);
+            foreach (var (name, value) in launch.EnvironmentOverrides)
+            {
+                merged[name] = value;
+            }
+
+            launch = launch with { EnvironmentOverrides = merged };
+        }
+
+        return await StartAsync(launcher, launch, arguments[0], ct).ConfigureAwait(false);
     }
 
     // Subsection names of every filter.<name>.<key> in the config git would read here.
@@ -137,7 +168,7 @@ internal static class HostGit
         };
     }
 
-    private static async Task<GitResult?> StartAsync(IProcessLauncher launcher, ProcessLaunch launch, string subcommand, CancellationToken ct)
+    private static async Task<HostGitResult?> StartAsync(IProcessLauncher launcher, ProcessLaunch launch, string subcommand, CancellationToken ct)
     {
         ProcessOutcome outcome;
         try
@@ -154,8 +185,8 @@ internal static class HostGit
             throw new InvalidOperationException($"git {subcommand} did not finish within {launch.Timeout}.");
         }
 
-        return new GitResult(outcome.ExitCode, outcome.Stdout);
+        return new HostGitResult(outcome.ExitCode, outcome.Stdout ?? string.Empty, outcome.Stderr ?? string.Empty);
     }
-
-    private readonly record struct GitResult(int ExitCode, string Output);
 }
+
+internal readonly record struct HostGitResult(int ExitCode, string Output, string Error);

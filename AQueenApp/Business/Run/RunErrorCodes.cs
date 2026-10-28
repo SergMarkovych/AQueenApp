@@ -43,5 +43,42 @@ namespace AQueen.App.Business.Run
 
         // AB#857: followsRunId names no run.
         public const string FollowsRunNotFound = "ERRRUN011";
+
+        // ADR-0025 Ship refusals (all 409): the request is valid, the folder or run is not in a
+        // state to Keep / Discard. Each message says why in plain words.
+        public const string ShipRunActive = "ERRRUN012";
+
+        public const string ShipNothingChanged = "ERRRUN013";
+
+        public const string ShipNotGitRepo = "ERRRUN014";
+
+        public const string ShipDetachedHead = "ERRRUN015";
+
+        // A merge, rebase, cherry-pick or revert is in progress.
+        public const string ShipGitBusy = "ERRRUN016";
+
+        public const string ShipNoCommit = "ERRRUN017";
+
+        // The owner must say yes first; repeat the request with confirm: true.
+        public const string ShipConfirmRequired = "ERRRUN018";
+
+        // A task file changed since the task (Discard), or after Keep (Discard of a kept task).
+        public const string ShipFilesEdited = "ERRRUN019";
+
+        // Another task is running in the same folder.
+        public const string ShipFolderBusy = "ERRRUN020";
+
+        // A git command failed; the message carries git's own first line.
+        public const string ShipGitFailed = "ERRRUN021";
+
+        // The run's ledger or ship ledger does not verify, so its file list is not trusted.
+        public const string ShipRecordsUnverified = "ERRRUN022";
+
+        // The task branch has commits that are not Keep's.
+        public const string ShipBranchMoved = "ERRRUN023";
+
+        public static bool IsShipRefusal(string code) => code is ShipRunActive or ShipNothingChanged or ShipNotGitRepo
+            or ShipDetachedHead or ShipGitBusy or ShipNoCommit or ShipConfirmRequired or ShipFilesEdited or ShipFolderBusy
+            or ShipGitFailed or ShipRecordsUnverified or ShipBranchMoved;
     }
 }

@@ -580,6 +580,10 @@ namespace AQueen.App.Business.Run
                 VerdictReason = record.Acceptance?.Reason,
                 EvidencePresent = record.Acceptance?.EvidencePresent,
                 FollowsRunId = record.FollowsRunId,
+                ShipState = record.Ship?.State,
+                ShipBranch = record.Ship?.Branch,
+                ShipBaseBranch = record.Ship?.BaseBranch,
+                ShippedAt = record.Ship?.ShippedAt,
             };
         }
     }

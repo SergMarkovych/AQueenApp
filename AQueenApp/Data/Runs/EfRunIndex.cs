@@ -211,6 +211,22 @@ namespace AQueen.App.Data.Runs
                     .SetProperty(x => x.EvidencePresent, evidencePresent)) == 1;
         }
 
+        public bool RecordShip(string runId, RunShip ship, ShipState? expected)
+        {
+            ArgumentNullException.ThrowIfNull(ship);
+
+            using var context = _contextFactory.CreateDbContext();
+            var row = context.Runs.Where(x => x.RunId == runId);
+            row = expected is { } state ? row.Where(x => x.ShipState == state) : row.Where(x => x.ShipState == null);
+            return row
+                .ExecuteUpdate(s => s
+                    .SetProperty(x => x.ShipState, ship.State)
+                    .SetProperty(x => x.ShipBranch, ship.Branch)
+                    .SetProperty(x => x.ShipBaseBranch, ship.BaseBranch)
+                    .SetProperty(x => x.ShipCommit, ship.Commit)
+                    .SetProperty(x => x.ShippedAt, ship.ShippedAt)) == 1;
+        }
+
         // The compare half of every compare-and-swap: the row, only while it is live
         // (RunInterruption.IsLive), or only while it is exactly the expected live status.
         private static IQueryable<RunEntity> Live(AQueenContext context, string runId, RunStatus? expected)
@@ -262,6 +278,9 @@ namespace AQueen.App.Data.Runs
                     : null,
                 Pause = entity is { Status: RunStatus.Paused, PausedStep: { } step, PausedAt: { } pausedAt, PauseExpiresAt: { } expiresAt }
                     ? new RunPause(step, entity.PausedQuestion ?? string.Empty, pausedAt, expiresAt, entity.PauseFingerprint)
+                    : null,
+                Ship = entity is { ShipState: { } shipState, ShippedAt: { } shippedAt }
+                    ? new RunShip(shipState, entity.ShipBranch, entity.ShipBaseBranch, entity.ShipCommit, shippedAt)
                     : null,
             };
         }

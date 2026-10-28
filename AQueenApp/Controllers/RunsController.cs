@@ -13,7 +13,7 @@ namespace AQueen.App.Controllers
     //       ServiceExtensions.cs, then add [Authorize] here.
     [ApiController]
     [Route("api/[controller]")]
-    public class RunsController(IRunFacade runFacade, IRunChannelBinder channelBinder, RunAnnouncementQueue announcements) : ControllerBase
+    public class RunsController(IRunFacade runFacade, IShipFacade shipFacade, IRunChannelBinder channelBinder, RunAnnouncementQueue announcements) : ControllerBase
     {
         private const string ActiveStatusFilter = "active";
         private const string SecFetchSite = "Sec-Fetch-Site";
@@ -184,6 +184,34 @@ namespace AQueen.App.Controllers
             return result.IsSuccess ? Ok() : ToErrorResult(result.Error);
         }
 
+        // GET /api/runs/{runId}/ship — ADR-0025 Ship: the ship state and the files the task
+        // changed or created. 200, 404 unknown run.
+        [HttpGet("{runId}/ship")]
+        public async Task<IActionResult> GetShip(string runId, CancellationToken ct)
+        {
+            var result = await shipFacade.GetShipAsync(runId, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
+        // POST /api/runs/{runId}/keep — commit only the task's files on a new branch and leave
+        // the folder on it. 200 (also for a run already kept: the same branch), 404 unknown run,
+        // 409 refused with a plain reason (ERRRUN018: repeat with confirm: true).
+        [HttpPost("{runId}/keep")]
+        public async Task<IActionResult> KeepRun(string runId, [FromBody] RunShipRequestDto request = null, CancellationToken ct = default)
+        {
+            var result = await shipFacade.KeepAsync(runId, request?.Confirm == true, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
+        // POST /api/runs/{runId}/discard — undo the task: restore its files, or for a kept task
+        // switch back and delete its branch. Status codes as for keep.
+        [HttpPost("{runId}/discard")]
+        public async Task<IActionResult> DiscardRun(string runId, [FromBody] RunShipRequestDto request = null, CancellationToken ct = default)
+        {
+            var result = await shipFacade.DiscardAsync(runId, request?.Confirm == true, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
         // AB#836: browsers stamp every fetch with Sec-Fetch-Site, and the dashboard is the
         // only same-origin page; a request without it (curl, Helper, scripts) is an API caller.
         // Display only: CrossSiteApiRequestGuard has already refused cross-site writes.
@@ -200,6 +228,7 @@ namespace AQueen.App.Controllers
             RunErrorCodes.Conflict => Conflict(error),
             RunErrorCodes.OwnerChannelOnly => StatusCode(StatusCodes.Status403Forbidden, error),
             RunErrorCodes.NotAvailable => NoContent(),
+            { } code when RunErrorCodes.IsShipRefusal(code) => Conflict(error),
             _ => BadRequest(error),
         };
     }
