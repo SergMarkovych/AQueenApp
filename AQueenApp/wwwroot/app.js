@@ -95,6 +95,7 @@ const CHECK_KINDS = {
   fileUnchanged: 'File unchanged',
   referenceTests: 'Reference tests',
   domainCheck: 'Domain check',
+  judged: 'Judged by the reviewer',
 };
 
 const MODES = { governed: 'Governed', a_prime: 'Baseline' };

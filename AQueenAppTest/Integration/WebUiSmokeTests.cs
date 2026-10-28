@@ -111,6 +111,17 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        [DataRow("judged: 'Judged by the reviewer'")]
+        public async Task GetAppJs_NamesEveryServerCodeInPlainWords(string mapping)
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert — AB#859: the prose-only check kind.
+            StringAssert.Contains(script, mapping);
+        }
+
+        [TestMethod]
         public async Task GetAppJs_NeverRendersThroughInnerHtml()
         {
             // Act
