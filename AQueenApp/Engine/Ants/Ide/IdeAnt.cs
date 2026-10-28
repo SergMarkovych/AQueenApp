@@ -908,7 +908,8 @@ public sealed class IdeAnt : IExecutionAnt
             // CLOSED — the action is NOT dispatched, a denial is recorded with
             // ActorId "approval-gate", and the run stops as a contract-blocked
             // step (same control-flow shape as a ContractViolationException).
-            if (_approvalOptions.RequireApprovalForActionKinds.Contains(action.Kind))
+            // AB#867: a gated edit tool gates create_file too (ApprovalGating).
+            if (ApprovalGating.IsGated(_approvalOptions.RequireApprovalForActionKinds, action.Kind))
             {
                 // Journal the gate so a durable resume replays the recorded decision
                 // instead of re-asking Comms (resume-desync fix, AB#226).
@@ -1456,11 +1457,27 @@ public sealed class IdeAnt : IExecutionAnt
 
         if (!File.Exists(fullPath))
         {
-            return new CompensationEntry(runId, step, relativePath, null, false, recordedAt);
+            return new CompensationEntry(runId, step, relativePath, null, false, recordedAt, MissingAncestors(workingDir, fullPath));
         }
 
         var priorBytes = await File.ReadAllBytesAsync(fullPath, ct).ConfigureAwait(false);
         return new CompensationEntry(runId, step, relativePath, Convert.ToBase64String(priorBytes), true, recordedAt);
+    }
+
+    // AB#867: the target's ancestor directories under the working dir that do not exist
+    // yet, deepest first, working-dir relative with '/' separators; null when all exist.
+    // create_file makes them, so rollback removes them again once they are empty.
+    private static List<string>? MissingAncestors(string workingDir, string fullPath)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
+        var missing = new List<string>();
+        for (var dir = Path.GetDirectoryName(fullPath);
+             dir is not null && dir.Length > root.Length && !Directory.Exists(dir);
+             dir = Path.GetDirectoryName(dir))
+        {
+            missing.Add(Path.GetRelativePath(root, dir).Replace('\\', '/'));
+        }
+        return missing.Count == 0 ? null : missing;
     }
 
     // Every path-targeting action (edit_file, replace_in_file, create_file, read_file, list_files)

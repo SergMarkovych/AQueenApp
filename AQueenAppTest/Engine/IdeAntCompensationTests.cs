@@ -164,7 +164,7 @@ namespace AQueen.Tests.Engine
             var runStore = new RunStore(_runsRoot);
             var created = Path.Combine(_workingDir, "src", "Added", "New.cs");
 
-            var result = await BuildAnt(new CreateThenTriggerGateway(), runStore)
+            var result = await BuildAnt(new CreateThenTriggerGateway("src/Added/New.cs"), runStore)
                 .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
 
             var createStep = result.Ledger.Single(e => e.ChosenAction.Kind == ActionKind.CreateFile);
@@ -172,12 +172,97 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(OutcomeResult.Failure, result.Result);
             Assert.IsTrue(result.CompensationApplied, "Compensation must have run on the failure trigger.");
             Assert.IsFalse(File.Exists(created), "Rollback must delete the file create_file added.");
+            Assert.IsFalse(Directory.Exists(Path.Combine(_workingDir, "src", "Added")), "Rollback must remove the directory create_file made.");
             Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false));
 
             var log = await runStore.ReadCompensationLogAsync(runId, CancellationToken.None).ConfigureAwait(false);
             var entry = log.Single(e => e.FilePath == "src/Added/New.cs");
             Assert.IsFalse(entry.ExistedBefore, "A created file is logged as not existing before.");
             Assert.IsNull(entry.PriorContentBase64);
+        }
+
+        // The directories create_file made for the file are logged and removed by the
+        // rollback; a directory that existed before stays, even when it is empty.
+        [TestMethod]
+        public async Task FailureTrigger_AfterCreateFile_RemovesOnlyTheDirectoriesTheRunCreated()
+        {
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+            var preExisting = Path.Combine(_workingDir, "src", "Empty");
+            Directory.CreateDirectory(preExisting);
+
+            var result = await BuildAnt(new CreateThenTriggerGateway("src/Empty/Made/Deeper/New.cs"), runStore)
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(result.CompensationApplied);
+            Assert.IsFalse(Directory.Exists(Path.Combine(preExisting, "Made")), "the directories the run created must be removed");
+            Assert.IsTrue(Directory.Exists(preExisting), "an empty directory that existed before must stay");
+            Assert.IsTrue(Directory.Exists(Path.Combine(_workingDir, "src")));
+
+            var log = await runStore.ReadCompensationLogAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEqual(
+                new[] { "src/Empty/Made/Deeper", "src/Empty/Made" },
+                log.Single(e => e.FilePath == "src/Empty/Made/Deeper/New.cs").CreatedDirectories?.ToArray());
+        }
+
+        [TestMethod]
+        public async Task FailureTrigger_AfterCreateFileIntoAnExistingDirectory_LogsNoCreatedDirectories()
+        {
+            var runId = Ulid.New();
+            var runStore = new RunStore(_runsRoot);
+
+            await BuildAnt(new CreateThenTriggerGateway("src/New.cs"), runStore)
+                .RunAsync(CompensationContract(_workingDir, runId), null, CancellationToken.None).ConfigureAwait(false);
+
+            var log = await runStore.ReadCompensationLogAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsNull(log.Single(e => e.FilePath == "src/New.cs").CreatedDirectories);
+            Assert.IsTrue(Directory.Exists(Path.Combine(_workingDir, "src")));
+        }
+
+        // A created directory that is no longer empty at rollback (something outside the
+        // log wrote into it) is kept with its content.
+        [TestMethod]
+        public async Task Rollback_CreatedDirectoryNotEmpty_IsKept()
+        {
+            var runId = Ulid.New();
+            var runStore = new RunStore(_runsRoot);
+            var made = Path.Combine(_workingDir, "src", "Made");
+            Directory.CreateDirectory(made);
+            await File.WriteAllTextAsync(Path.Combine(made, "New.cs"), "class New { }").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(made, "Foreign.txt"), "keep me").ConfigureAwait(false);
+            await runStore.AppendCompensationAsync(
+                new CompensationEntry(runId, 1, "src/Made/New.cs", null, false, DateTimeOffset.UnixEpoch, ["src/Made"]),
+                CancellationToken.None).ConfigureAwait(false);
+
+            await new Compensator(runStore).RollbackAsync(runId, _workingDir, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(File.Exists(Path.Combine(made, "New.cs")));
+            Assert.AreEqual("keep me", await File.ReadAllTextAsync(Path.Combine(made, "Foreign.txt")).ConfigureAwait(false));
+        }
+
+        // A logged directory outside the working dir is never touched.
+        [TestMethod]
+        public async Task Rollback_CreatedDirectoryOutsideTheWorkingDir_IsIgnored()
+        {
+            var runId = Ulid.New();
+            var runStore = new RunStore(_runsRoot);
+            var outside = _workingDir + "-sibling";
+            Directory.CreateDirectory(outside);
+            try
+            {
+                await runStore.AppendCompensationAsync(
+                    new CompensationEntry(runId, 1, "src/New.cs", null, false, DateTimeOffset.UnixEpoch, ["../" + Path.GetFileName(outside)]),
+                    CancellationToken.None).ConfigureAwait(false);
+
+                await new Compensator(runStore).RollbackAsync(runId, _workingDir, CancellationToken.None).ConfigureAwait(false);
+
+                Assert.IsTrue(Directory.Exists(outside));
+            }
+            finally
+            {
+                Directory.Delete(outside);
+            }
         }
 
         [TestMethod]
@@ -505,7 +590,7 @@ namespace AQueen.Tests.Engine
 
         // Step 1 creates a new file in a new directory; step 2 edits the trigger file T,
         // tripping the FileUnchanged(src/T.txt) failure condition.
-        private sealed class CreateThenTriggerGateway : IModelGateway
+        private sealed class CreateThenTriggerGateway(string path) : IModelGateway
         {
             public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
             {
@@ -514,7 +599,7 @@ namespace AQueen.Tests.Engine
                 {
                     1 => Task.FromResult(ToolUseResponse("c1", "create_file", new JsonObject
                     {
-                        ["path"] = "src/Added/New.cs",
+                        ["path"] = path,
                         ["content"] = "class New { }\n",
                     })),
                     2 => Task.FromResult(EditResponse("c2", "src/T.txt", OriginalT, EditedT)),

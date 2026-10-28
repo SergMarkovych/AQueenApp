@@ -4,6 +4,7 @@ using AQueen.App.Data;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Repair;
 using AQueen.Types.Configurations;
+using AQueen.Types.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -40,7 +41,7 @@ namespace AQueenApp
                 }
                 else
                 {
-                    logger.LogInformation("Approval gate: gated action kinds = {GatedActionKinds}.", string.Join(", ", gatedKinds));
+                    logger.LogInformation("Approval gate: gated action kinds = {GatedActionKinds}.", string.Join(", ", ApprovalGating.Effective(gatedKinds)));
                 }
 
                 // AB#809: the run working-dir allowlist. Off is a back-compat default, so
