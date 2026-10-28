@@ -13,7 +13,15 @@ namespace AQueen.Types.Contracts;
 [JsonDerivedType(typeof(DomainCheck), typeDiscriminator: "domainCheck")]
 public abstract record CheckSpec;
 
-public sealed record ExitCodeCheck(string Command, int Expected) : CheckSpec;
+public sealed record ExitCodeCheck(string Command, int Expected) : CheckSpec
+{
+    // AB#861: the check also needs the tests the command listed at run start: graded on the
+    // TRX of its own run, at least one test ran and every run-start test ran and passed, and
+    // no project file was edited to leave tests out of the build. Omitted from JSON when
+    // false, so contracts without it serialize as before.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RequireBaselineTests { get; init; }
+}
 
 public sealed record FileUnchangedCheck(string Glob) : CheckSpec;
 
