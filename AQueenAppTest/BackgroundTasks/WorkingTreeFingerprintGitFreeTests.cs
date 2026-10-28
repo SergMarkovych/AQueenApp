@@ -210,6 +210,93 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
         }
 
+        // The old 5,000-file cap refused ordinary repos once every tree went through the walk.
+        [TestMethod]
+        public async Task TreeOfSixThousandFiles_IsFingerprinted()
+        {
+            // Arrange
+            for (var d = 0; d < 60; d++)
+            {
+                var dir = Path.Combine(_repo, "many", d.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                Directory.CreateDirectory(dir);
+                for (var f = 0; f < 100; f++)
+                {
+                    await File.WriteAllTextAsync(Path.Combine(dir, $"f{f}.txt"), "x").ConfigureAwait(false);
+                }
+            }
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNotNull(fingerprint);
+        }
+
+        // Later Ship/commit steps act on HEAD, so a branch move with identical files is drift.
+        [TestMethod]
+        public async Task NewBranchAtTheSameCommit_ChangesTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var before = await FingerprintAsync().ConfigureAwait(false);
+
+            // Act
+            Git("checkout", "-q", "-b", "other");
+
+            // Assert
+            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task HeadMovedToAnotherCommitWithIdenticalFiles_ChangesTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var before = await FingerprintAsync().ConfigureAwait(false);
+
+            // Act
+            Git("commit", "-q", "--allow-empty", "-m", "same files");
+
+            // Assert
+            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
+        }
+
+        // With no loose ref file, the branch tip is its packed-refs line.
+        [TestMethod]
+        public async Task PackedBranchMovedWithIdenticalFiles_ChangesTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            Git("pack-refs", "--all");
+            var before = await FingerprintAsync().ConfigureAwait(false);
+
+            // Act
+            Git("commit", "-q", "--allow-empty", "-m", "same files");
+            Git("pack-refs", "--all");
+
+            // Assert
+            Assert.IsFalse(Directory.EnumerateFiles(Path.Combine(_repo, ".git", "refs", "heads")).Any(), "control: the branch must be packed");
+            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
+        }
+
+        // A linked worktree's .git is a `gitdir:` file, and its branch lives in the common dir.
+        [TestMethod]
+        public async Task LinkedWorktreeCommitWithIdenticalFiles_ChangesTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var linked = Path.Combine(_root, "linked");
+            Git("worktree", "add", "-q", "-b", "linked", linked.Replace('\\', '/'));
+            var before = await _fingerprint.ComputeAsync(linked, CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            GitIn(linked, "commit", "-q", "--allow-empty", "-m", "same files");
+
+            // Assert
+            Assert.IsNotNull(before);
+            Assert.AreNotEqual(before, await _fingerprint.ComputeAsync(linked, CancellationToken.None).ConfigureAwait(false));
+        }
+
         private Task<string> FingerprintAsync() => _fingerprint.ComputeAsync(_repo, CancellationToken.None);
 
         private string OutsideDir(string name)
@@ -232,17 +319,21 @@ namespace AQueen.Tests.BackgroundTasks
             Git("commit", "-q", "-m", "first");
         }
 
-        private void Git(params string[] args)
+        private void Git(params string[] args) => GitIn(_repo, args);
+
+        private static void GitIn(string dir, params string[] args)
         {
-            if (!TryGit(args))
+            if (!TryGitIn(dir, args))
             {
-                Assert.Fail($"git {string.Join(' ', args)} failed.");
+                Assert.Fail($"git {string.Join(' ', args)} failed in {dir}.");
             }
         }
 
-        private bool TryGit(params string[] args)
+        private bool TryGit(params string[] args) => TryGitIn(_repo, args);
+
+        private static bool TryGitIn(string dir, params string[] args)
         {
-            var psi = new ProcessStartInfo("git") { WorkingDirectory = _repo, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            var psi = new ProcessStartInfo("git") { WorkingDirectory = dir, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
             psi.ArgumentList.Add("-c");
             psi.ArgumentList.Add("user.email=test@example.invalid");
             psi.ArgumentList.Add("-c");

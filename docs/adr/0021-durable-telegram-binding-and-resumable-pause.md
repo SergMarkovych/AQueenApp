@@ -237,9 +237,13 @@ The table has an index on `(channel, thread)` for inbound routing.
   under the working dir except build output (`BuildArtifactDirs`, `.git` among
   them), and records a link by its target without reading through it. Git index
   flags, `info/exclude`, `.gitignore` and `core.worktree` live in the
-  agent-writable repo and could hide an edit. So an edit to a gitignored file now
-  refuses a resume, a commit that leaves every file unchanged does not, and the
-  5,000-file / 50 MB caps apply to the whole tree, not only to changed files.
+  agent-writable repo and could hide an edit. HEAD is folded in from the raw
+  bytes of the git dir's HEAD, the ref it names (loose file or packed-refs line)
+  and a reftable's table list, read without git, bounded, and only hashed. So an
+  edit to a gitignored file, a branch move and a HEAD move over identical files
+  all refuse a resume; an empty directory does not. The caps cover the whole
+  tree, so they are raised to 200,000 entries and 2 GB of content. Runs paused
+  before this change hold the old git-based fingerprint and fail closed on resume.
 - **Notice delivery.** Pause and completion notices are at-least-once: a crash
   between the send and the record of it, or the narrow window where a pause and
   the sweeper's owed-notice retry both send, can deliver one twice; neither is

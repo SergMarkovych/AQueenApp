@@ -6,9 +6,9 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace AQueen.Tests.BackgroundTasks
 {
     // ADR-0021 D3: the fingerprint a resume compares against. It must move on every change
-    // a resumed run could trip over (an edit to a clean or an already-dirty file, a new or
-    // ignored file) and stay put when nothing changed. AB#851: git is never asked, so an ignored
-    // file is part of it and a commit that leaves every file as it was is not.
+    // a resumed run could trip over (a commit, an edit to a clean or an already-dirty file, a
+    // new or ignored file) and stay put when nothing changed. AB#851: git is never run, so an
+    // ignored file is part of it; HEAD is read from the git dir's files.
     [TestClass]
     public class WorkingTreeFingerprintTests
     {
@@ -122,7 +122,7 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
-        public async Task InGit_EveryKindOfChangeMovesIt_IncludingAnIgnoredFile_ButNotACommit()
+        public async Task InGit_EveryKindOfChangeMovesIt_IncludingAnIgnoredFileAndACommit()
         {
             // Arrange
             InitRepo();
@@ -149,7 +149,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             Git("add", "-A");
             Git("commit", "-q", "-m", "second");
-            Assert.AreEqual(untracked, await FingerprintAsync().ConfigureAwait(false), "a commit leaves every file as it was");
+            Assert.AreNotEqual(untracked, await FingerprintAsync().ConfigureAwait(false), "a commit of the same content moves HEAD");
         }
 
         private Task<string> FingerprintAsync() => _fingerprint.ComputeAsync(_dir, CancellationToken.None);

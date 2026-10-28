@@ -81,7 +81,7 @@ namespace AQueen.App.BackgroundTasks
         internal const int MaxQuestionLength = 4000;
 
         private static readonly string CapText =
-            $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024)} MB of content, build output not counted";
+            $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024 * 1024)} GB of content, build output not counted";
 
         // The pause notice and every resume reply of a run paused without a fingerprint.
         internal static readonly string NotResumableText =
