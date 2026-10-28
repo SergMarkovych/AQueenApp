@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Security.Cryptography;
 using System.Text;
 using AQueen.App.Engine.Runtime;
@@ -14,23 +13,24 @@ namespace AQueen.App.BackgroundTasks
         Task<string> ComputeAsync(string workingDir, CancellationToken ct);
     }
 
-    // In a git work tree: HEAD, plus every path `git status` reports under the working dir
-    // (staged, unstaged, untracked; ignored files are not part of it) with a hash of its
-    // current content, so a second edit to an already-dirty file still changes it. Outside
-    // git: every file WorkingTree walks (build output skipped) with a hash of its content.
-    // Gitignored files are outside the fingerprint, so a change to one never refuses a resume.
+    // Every entry WorkingTree walks under the working dir, by relative path in ordinal
+    // order, with a hash of its content; a link is recorded by its target and never read
+    // through, so nothing outside the dir is hashed. Only BuildArtifactDirs (.git among
+    // them) is skipped.
+    //
+    // AB#851: git is never asked. The working dir is agent-writable, and everything git
+    // consults to decide what changed (index flags such as assume-unchanged and
+    // skip-worktree, .gitignore, info/exclude, core.worktree and gitdir pointers, a config
+    // rewritten between two git calls) can hide an edit from it. So a gitignored file is
+    // part of the fingerprint: editing one refuses a resume. A commit that leaves every
+    // file as it was does not.
     //
     // Bounded: the work runs while a resume holds the pause gate and inside the inbox loop,
-    // so past MaxFiles paths or MaxBytes of content to hash it gives up and returns null
+    // so past MaxFiles entries or MaxBytes of content to hash it gives up and returns null
     // (the tree is too large to verify, which refuses the resume). Cancellation is honoured.
-    // Singleton: stateless. git runs through the process launcher (AB#845, ADR-0024 D1: the
-    // host's own git too), in a kill-on-close job like every other child.
-    public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger, IProcessLauncher launcher = null) : IWorkingTreeFingerprint
+    // Singleton: stateless.
+    public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger) : IWorkingTreeFingerprint
     {
-        private readonly IProcessLauncher _launcher = launcher ?? ProcessLauncher.Shared;
-
-        internal static readonly TimeSpan GitTimeout = TimeSpan.FromSeconds(30);
-
         public const int DefaultMaxFiles = 5_000;
 
         public const long DefaultMaxBytes = 50L * 1024 * 1024;
@@ -50,69 +50,22 @@ namespace AQueen.App.BackgroundTasks
             var budget = new Budget(MaxFiles, MaxBytes);
             try
             {
-                return await GitFingerprintAsync(workingDir, budget, ct).ConfigureAwait(false)
-                    ?? await TreeFingerprintAsync(workingDir, budget, ct).ConfigureAwait(false);
+                return await TreeFingerprintAsync(workingDir, budget, ct).ConfigureAwait(false);
             }
             catch (TreeTooLargeException ex)
             {
                 logger.LogWarning("The working tree of {WorkingDir} is too large to fingerprint: {Reason}.", workingDir, ex.Message);
                 return null;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 logger.LogWarning(ex, "The working tree of {WorkingDir} could not be fingerprinted.", workingDir);
                 return null;
             }
         }
 
-        // Null when the dir is not inside a git work tree with a commit (or git is missing).
-        private async Task<string> GitFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
-        {
-            var revParse = await RunGitAsync(workingDir, ["rev-parse", "--show-toplevel", "--verify", "HEAD"], ct).ConfigureAwait(false);
-            if (revParse is null)
-            {
-                return null;
-            }
-
-            var lines = revParse.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            if (lines.Length != 2)
-            {
-                return null;
-            }
-
-            var (topLevel, head) = (lines[0], lines[1]);
-
-            // --ignore-submodules=dirty: a submodule's own work tree would be statused by a
-            // child git whose filter drivers HostGit never neutralised (AB#850). A moved
-            // submodule commit still shows; edits inside a submodule do not.
-            var status = await RunGitAsync(
-                    workingDir,
-                    ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=dirty", "--", "."],
-                    ct)
-                .ConfigureAwait(false)
-                ?? throw new InvalidOperationException("git status failed in a git work tree.");
-
-            var text = new StringBuilder("git\n").Append(head).Append('\n');
-            var records = status.Split('\0', StringSplitOptions.RemoveEmptyEntries);
-            for (var i = 0; i < records.Length; i++)
-            {
-                var record = records[i];
-                text.Append(record).Append('\n');
-                if (record.Length > 3)
-                {
-                    text.Append(await ContentHashAsync(Path.Combine(topLevel, record[3..]), budget, ct).ConfigureAwait(false)).Append('\n');
-                }
-
-                // A rename or copy is followed by its source path, which is not a record.
-                if (record.Length > 1 && (record[0] is 'R' or 'C' || record[1] is 'R' or 'C'))
-                {
-                    i++;
-                }
-            }
-
-            return Sha256(text.ToString());
-        }
-
+        // NUL separates the fields: no path or link target can contain it, so two trees
+        // never serialise to the same text.
         private static async Task<string> TreeFingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
         {
             // The walk stops one entry past the cap, so an oversized tree is never listed in full.
@@ -121,14 +74,14 @@ namespace AQueen.App.BackgroundTasks
                 throw new TreeTooLargeException($"more than {budget.MaxFiles} files");
             }
 
-            var text = new StringBuilder("tree\n");
+            var text = new StringBuilder("tree\0");
             foreach (var entry in entries.OrderBy(e => e.RelativePath, StringComparer.Ordinal))
             {
-                text.Append(entry.RelativePath).Append('\n');
+                text.Append(entry.RelativePath).Append('\0');
                 text.Append(entry.LinkTarget is { } target
                         ? "link:" + target
                         : await ContentHashAsync(entry.FullPath, budget, ct).ConfigureAwait(false))
-                    .Append('\n');
+                    .Append('\0');
             }
 
             return Sha256(text.ToString());
@@ -139,8 +92,9 @@ namespace AQueen.App.BackgroundTasks
         private static async Task<string> ContentHashAsync(string path, Budget budget, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            budget.Spend(path is not null && File.Exists(path) ? new FileInfo(path).Length : 0);
-            if (path is null || !File.Exists(path))
+            var file = new FileInfo(path);
+            budget.Spend(file.Exists ? file.Length : 0);
+            if (!file.Exists)
             {
                 return Directory.Exists(path) ? "dir" : "absent";
             }
@@ -163,13 +117,13 @@ namespace AQueen.App.BackgroundTasks
             {
                 if (++_files > maxFiles)
                 {
-                    throw new TreeTooLargeException($"more than {maxFiles} changed files");
+                    throw new TreeTooLargeException($"more than {maxFiles} files");
                 }
 
                 _bytes += bytes;
                 if (_bytes > maxBytes)
                 {
-                    throw new TreeTooLargeException($"more than {maxBytes / (1024 * 1024)} MB of changed content");
+                    throw new TreeTooLargeException($"more than {maxBytes / (1024 * 1024)} MB of content");
                 }
             }
         }
@@ -177,10 +131,5 @@ namespace AQueen.App.BackgroundTasks
         private sealed class TreeTooLargeException(string message) : Exception(message);
 
         private static string Sha256(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
-
-        // AB#850: every host git call goes through HostGit, which keeps repo config from
-        // running a program as the host; AB#845: HostGit starts git through the launcher.
-        private Task<string> RunGitAsync(string workingDir, string[] arguments, CancellationToken ct)
-            => HostGit.RunAsync(_launcher, workingDir, arguments, GitTimeout, ct);
     }
 }

@@ -7,9 +7,10 @@ namespace AQueen.Tests.BackgroundTasks
 {
     // AB#850: the working repo is agent-writable, so its .git/config can name programs
     // git runs (fsmonitor, hooks, filter drivers). Fingerprinting the tree must not run
-    // any of them. Each test plants a payload that writes a marker file, fingerprints
-    // with real git, asserts no marker, then runs plain git status as a control to prove
-    // the payload was armed (so a pass is never a dud plant).
+    // any of them. Each test plants a payload that writes a marker file, fingerprints a
+    // real repo, asserts no marker, then runs plain git status as a control to prove
+    // the payload was armed (so a pass is never a dud plant). AB#851: the fingerprint no
+    // longer runs git at all; these keep a reintroduced git call from running a payload.
     [TestClass]
     public class WorkingTreeFingerprintHostGitTests
     {

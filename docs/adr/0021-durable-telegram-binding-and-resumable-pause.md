@@ -233,6 +233,13 @@ The table has an index on `(channel, thread)` for inbound routing.
   refused with that reason. A run paused without a fingerprint can never be
   resumed: its pause notice and every reply say so and tell the owner to stop
   and restart it.
+  *Amended (AB#851):* the fingerprint no longer asks git. It hashes every file
+  under the working dir except build output (`BuildArtifactDirs`, `.git` among
+  them), and records a link by its target without reading through it. Git index
+  flags, `info/exclude`, `.gitignore` and `core.worktree` live in the
+  agent-writable repo and could hide an edit. So an edit to a gitignored file now
+  refuses a resume, a commit that leaves every file unchanged does not, and the
+  5,000-file / 50 MB caps apply to the whole tree, not only to changed files.
 - **Notice delivery.** Pause and completion notices are at-least-once: a crash
   between the send and the record of it, or the narrow window where a pause and
   the sweeper's owed-notice retry both send, can deliver one twice; neither is
