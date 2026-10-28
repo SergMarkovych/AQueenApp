@@ -1,7 +1,8 @@
-# ADR 0025 — Feature-building tasks: per-test red-then-green proof, add-only tests, goal-aware agents, and a criteria preview before Start
+# ADR 0025 — Feature-building tasks: a regular SDLC flow for the owner, per-test red-then-green proof underneath
 
-- Status: **Proposed** (2026-10-27; revised the same day after critic review). Docs only;
-  no code yet. Owner questions are listed at the end.
+- Status: **Proposed** (2026-10-27; revised the same day after critic review, then
+  reshaped around the owner's direction: "we will go with the regular SDLC app building
+  flow"). Docs only; no code yet. One owner question remains, at the end.
 - Date: 2026-10-27
 - Deciders: Serg
 - Tracking: AB#860
@@ -9,7 +10,8 @@
   `Off | Shadow | Live`, owned by AB#766). This ADR adds to it and does not replace it. It
   proposes **two amendments** to ADR-0022, and both need AB#766's agreement: §8 (add-only
   tests by default, only while `FeatureTasks:Enabled` is on) and Option C (an async,
-  ledgered preview compile before registration). See owner questions 1 and 2.
+  ledgered preview compile before registration). Both are a coordination item with
+  AB#766, not owner questions (see "Coordination with AB#766").
 - Relates: ADR-0010 (hidden reference tests), ADR-0015-b (judge emits a score), ADR-0017
   (terminal re-verify), ADR-0024 (run-code isolation, offline restore), AB#520 (criteria must
   bind the goal), AB#749 (holdout criteria), AB#857 (the experiment and usability walk this
@@ -22,18 +24,28 @@ green repo cannot be Accepted. A run cannot add tests. An empty folder cannot be
 app. The agent prompt and Gate-1 are written around failing tests, and Gate-1 never sees
 the goal. Switching ADR-0022 to `Live` does not fix this (AB#857, below).
 
-**Recommendation.** A feature task proves itself test by test. Each criterion maps to
-new tests the agent wrote. Each mapped test must **fail an assertion** on the run-start
-behaviour and pass at the end, and it must **execute the production lines the agent
-changed**. The host checks this after the Ant returns and records it on the ledger. The
-old suite is proven by test id: every test that existed at run start must run and pass
-at the end, and a run where no tests run always fails. Build and test configuration is
-frozen. The judge scores the work against the goal. The goal and criteria reach every
-model in the run. An empty folder gets a host-made scaffold. In the dashboard, the owner
-previews and edits the criteria before Start, and a vague goal stops there. The first
-PR is one thin end-to-end slice: B2 on a repo with a `tests/` folder, with the task kind
-set by the owner and no preview. Everything sits behind `FeatureTasks:Enabled` on top of
-`Live`. Flag off is ADR-0022 `Live` as it is, and `Off` stays byte-identical.
+**Recommendation.** The owner sees a regular SDLC flow (D0): **Requirements → Design →
+Build → Verify → Review → Ship**. The owner's checkpoints are product decisions only:
+
+- approve or edit the requirements;
+- approve the design, for larger tasks;
+- answer clarifying questions in plain words;
+- review the result, then keep or discard it.
+
+"Fix a bug" stays the short path it is today.
+
+Underneath, the engine proves each acceptance criterion test by test. Each criterion
+maps to new tests the agent wrote. Each mapped test must **fail an assertion** on the
+run-start behaviour, pass at the end, and **execute the production lines the agent
+changed**. The host checks this and records it on the ledger. The old suite is proven by
+test id: every test that existed at run start must run and pass, and a run where no
+tests run always fails. Build and test configuration is frozen. The judge scores the
+work against the approved requirements. An empty folder gets a host-made scaffold.
+
+The first PR is one thin slice of the flow: Build and Verify for "Add a feature" on a
+repo with tests, with the owner writing the requirements in the goal. Everything sits
+behind `FeatureTasks:Enabled` on top of `Live`. Flag off is ADR-0022 `Live` as it is,
+and `Off` stays byte-identical.
 
 ## Context
 
@@ -182,15 +194,62 @@ hidden reference suite unchanged.
 
 | Component | Knows | Decides | Never knows or decides |
 |---|---|---|---|
-| Dashboard (New task dialog) | The goal text, the project, the preview: task kind and why, criteria, bound summary, limits, questions | What the owner edits, answers, and whether to Start | The contract scaffold. It sends criteria edits and a preview id, never a contract. |
+| Dashboard (New task dialog, task page) and Telegram | The goal, the project, the stages: requirements (user story, acceptance criteria), design, kind label and why, limits, questions, Verify evidence, the what-changed summary | What the owner approves, edits and answers; Keep or Discard | The contract scaffold. It sends criteria edits and a preview id, never a contract. |
 | Facade (`RunFacade`, controllers) | The request, the preview job store, the request source | Synchronous checks; it registers and enqueues runs and preview jobs (202 + poll) | It never compiles inside a request and never seals a contract |
 | Compiler (ADR-0022) | Intent, clarifications, owner edits, run-start baseline (exit codes and test ids), known tests, test roots, pinned criteria, folder state | Outcome (contract, clarify, refuse), the task-kind proposal and its reason, criteria, all deterministic checks | Globs, tools and budgets: those come from Planner |
 | Planner | Task kind, working dir, discovered test projects, fixture marker, domain | The scaffold: edit bound, test roots, test-edit policy, frozen build config, test command, budgets, failure conditions | The goal's meaning. It maps kind to scaffold, nothing more. |
 | IdeAnt (and Gate-1) | Goal, task kind, producer-visible criteria (holdouts withheld), bounds | Actions, in-loop convergence on visible criteria, and the test-to-criterion mapping it declares | The proof verdict and acceptance |
 | Queen post-Ant verification | Run-start snapshot, the agent's edits, the new test files, the mapping, the baseline test ids | The per-test red-then-green proof, coverage, the old-suite subset check, reference tests (ADR-0010) | Nothing model-generated. It runs commands and reads exit codes, test results and coverage. |
-| Judge (critic L2, semantic grader) | Goal, all criteria including holdouts, the proof record, the full new tests, the diff | A score per run, and a score per prose-only criterion | The verdict: deterministic code applies the threshold (ADR-0015-b) |
+| Judge (critic L2, semantic grader) | Goal, approved requirements and design, all criteria including holdouts, the proof record, the full new tests, the diff | A score per run, and a score per prose-only criterion | The verdict: deterministic code applies the threshold (ADR-0015-b) |
 
 ## Decision
+
+### D0. What the owner sees: a regular SDLC flow
+
+The owner's model of a feature or app task is the standard flow. The dashboard task page
+and the Telegram messages show these stages, in this order, with the current one
+highlighted:
+
+| Stage | What the owner sees | Owner checkpoint | Engine underneath | Existing phase (`RunPhase`, `Enums.cs:170-182`) |
+|---|---|---|---|---|
+| **Requirements** | A short user story ("As a shop owner, I want discount codes so that…") and 3-6 acceptance criteria in plain words, drafted from the goal | Approve or edit the criteria. Answer clarifying questions. A vague goal is clarified or refused here, before any build spend. | The ADR-0022 compile, run as the async preview job (D5); D6's vague-goal rules | New, before `Planning` (it runs before the run is registered) |
+| **Design** | A short plan: which parts change, which get created, and how each criterion will be tested ("new tests in the existing test project"; for a new app, the template) | Small task: auto-approved and shown as one line. Larger task: shown for approval. | New: a read-only drafting step in the same preview job. The Ant gets the plan as guidance. The bound stays Planner's. | New, before `Planning`; Planner then builds the scaffold |
+| **Build** | Live steps, cost and time against the limits | None (Stop is always available) | IdeAnt with goal-aware prompts (D3); add-only tests (D2); greenfield scaffold first (D4) | `Recall`, `Acting` |
+| **Verify** | "Each acceptance criterion: proven by N new tests. Existing tests: all M still pass. Build settings: unchanged." | None | Per-test red-then-green and coverage (D1), old suite by id, frozen config (D2), reference tests | `ReferenceTests`, `DomainChecks`, plus the new proof step |
+| **Review** | Critic and judge notes against the requirements, a "what changed" summary (files changed and created, tests added) and the diff | Review the result | Critic L2 and the semantic grader score against the approved requirements | `Diff`, `Critic`, `Grading` |
+| **Ship** | **Keep** (commit on a branch, optional PR) or **Discard** | Keep or Discard | Host git commits only the run's own changed and created files. Discard replays the compensation log and deletes created files. This is AB#857 part 2's Keep/Discard. | New, after `Finished`, triggered by the owner |
+
+**The task-kind labels the owner sees are "Fix a bug", "Add a feature", "New app" and
+"Clean up code"** (engine kinds `Fix`, `Feature`, `NewApp`, `Refactor`; see D2). AQueen
+proposes the kind, says why in one line, and the owner can change it at Requirements.
+
+**"Fix a bug" is the short path.** When the tests are already failing and the goal is
+about them, Requirements and Design are auto-approved and shown as one line ("Fix the 2
+failing tests"). The task goes straight to Build. It is one click, as today.
+
+**When a design needs approval.** The rule is deterministic and works on the drafted
+plan. A design is *small*, and auto-approved, when all of these hold:
+
+- at most 3 acceptance criteria;
+- at most 3 existing files to change;
+- at most 2 new production files;
+- no new project.
+
+Anything else is *larger* and shown for approval. "New app" is always shown, because it
+creates projects. The thresholds are config. During Review, the critic flags edits that
+fall outside the approved plan, for example a file the design never named. That is a
+review note, not a hard stop.
+
+**The owner's checkpoints are product questions only.** They are: approve the
+requirements, approve the design (larger tasks), answer clarifying questions, and review
+and ship. Test ids, shims, kinds of red, modes and bounds never appear as questions. They
+appear only as evidence lines in Verify, in plain words, and in the ledger.
+
+**Telegram and API starts.** There is no dialog, so Requirements and Design are
+auto-approved for small tasks and listed in the start acknowledgement. For a larger task,
+both go out as one message on the private owner chat. The run then waits on the existing
+owner-channel ask path for "go", an edit, or "stop". This is the in-run ADR-0022 path,
+unchanged.
 
 ### D1. How a feature task proves itself: per-test red-then-green, with coverage, recorded
 
@@ -203,14 +262,14 @@ A feature contract is accepted only when all of these hold:
    means the next step below must run. A test is red only when the test framework reports
    an assertion failure for that id (xUnit `Xunit.Sdk.*Exception`, NUnit
    `AssertionException`, MSTest `AssertFailedException`). A crash, a timeout or another
-   exception is `error-red`, which does not count (owner question 3).
+   exception is `error-red`, which does not count (architect decision AD-3).
 2. **Each mapped test executes changed production lines.** The host runs each mapped
    test alone on the end state with code coverage. At least one line it executes must be
    an executable line inside a production member the agent added or changed. Constants
    and declarations do not count as executable. This kills "assert that a new constant
    exists" and tests that exercise code the agent did not touch.
 3. **The old suite is proven by test id** (D2), and no frozen file changed.
-4. **The judge scores the work against the goal** at or above the threshold, as today.
+4. **The judge scores the work against the approved requirements** at or above the threshold, as today.
 
 **How the red half runs when the new tests do not compile on the old code.** Two
 approaches were considered:
@@ -272,7 +331,7 @@ build-level red (rejected by Probe 1).
 - **While `FeatureTasks:Enabled` is on, every governed `Live` task gets add-only test
   edits.** New test files are allowed inside test roots. Existing test files are frozen
   against the run-start baseline. With the flag off, ADR-0022 §8's word-list gate stays
-  exactly as built, so flag off really is `Live` as it is (owner question 1).
+  exactly as built, so flag off really is `Live` as it is (architect decision AD-1).
 - **Test roots come from test-project discovery, not the literal `tests/` folder.** A
   test root is the directory of a project the discovery treats as a test project: the
   same rule the editable-glob builder already uses, plus the test SDK reference. That
@@ -316,7 +375,7 @@ build-level red (rejected by Probe 1).
 | `Refactor` | the intent matches ADR-0022's refactor deliverable | At least one production file changed; every baseline id ran and passed; no test file added or changed (`Frozen`); judge at threshold |
 
 - The compiler proposes the kind from these facts and records why. In the dashboard
-  preview the owner sees the kind with its reason and can change it (owner question 4).
+  preview the owner sees the kind with its reason and can change it (architect decision AD-4).
   API and Telegram starts get the proposed kind, and the start acknowledgement states
   the kind and the reason, for example "Feature: the tests are green and the goal asks
   for new behaviour". The verdict shows the kind too.
@@ -369,17 +428,23 @@ build-level red (rejected by Probe 1).
 - **Options:** (a) host template scaffold, then a bounded `**` (recommended); (b) the
   agent scaffolds (ruled out by ADR-0024's offline restore); (c) `src/**` plus root-file
   exceptions (fragile, and each stack needs its own list). v1 supports .NET templates
-  only (owner question 6).
+  only (architect decision AD-6).
 
-### D5. Preview and edit before Start: an async, ledgered dry-run compile
+### D5. The Requirements and Design stages: an async, ledgered dry-run compile before Start
 
-The dashboard's New task dialog gets a **Preview** step. It starts a dry-run compile
-**job**: `POST` returns 202 with a preview id, and the dialog polls for the result. No
-run is registered and no agent acts.
+The Requirements and Design stages of D0 are one **preview job**, started from the New
+task dialog. `POST` returns 202 with a preview id, and the dialog polls for the result.
+No run is registered and no agent acts. The job first drafts the requirements: the
+ADR-0022 compile, plus a user story the owner reads. Once the owner approves them, the
+job drafts the design. The design is one read-only model call over the repo's file
+listing and the files the requirements name. No repo code runs for it. The design is
+recorded, and it reaches the Ant as guidance. It never widens the scaffold. The engine
+words below ("preview", "criteria") are internal. The owner sees "Requirements" and
+"Design".
 
 **This amends ADR-0022 Option C** (`0022:296-304`), which ruled out compiling before
 registration. Each of its four reasons is answered, and the amendment needs AB#766's
-agreement (owner question 2):
+agreement (architect decision AD-2; needs AB#766):
 
 - *The HTTP request blocks on model calls.* It does not: the preview is a job with an id
   and a poll, like a run.
@@ -395,12 +460,16 @@ agreement (owner question 2):
 
 **What the owner sees and can do.**
 
-- The task kind and its reason, 3 to 6 criteria scaled to the goal's size, which
-  criteria new tests will prove, the edit bound in plain words, the template for
-  `NewApp`, and the limits (budget, time, steps) with a typical cost.
-- The owner can edit a criterion's text, remove one, add one, change the kind, then
-  Start. Pinned criteria (ADR-0022 §7) cannot be removed. Removing the last machine
-  criterion is refused in place, with the reason.
+- At Requirements: the kind label and why ("Add a feature: your tests pass today and
+  the goal asks for something new"), the user story, and 3 to 6 acceptance criteria in
+  plain words, scaled to the goal's size. The limits (budget, time) are shown with a
+  typical cost, and for "New app" the starting template ("Console app with tests").
+- At Design: the plan, either as one line (small, auto-approved) or for approval (D0).
+- The owner can edit a criterion's wording, remove one, add one, or change the kind,
+  then approve. A criterion the owner adds in plain words becomes one the agent must
+  prove with new tests. Harness-pinned criteria (ADR-0022 §7) cannot be removed.
+  Removing the last criterion AQueen can check is refused in place, with a plain reason
+  ("AQueen needs at least one thing it can check").
 - **Small tasks stay one click.** For a `Fix` kind with a red baseline, the preview is
   collapsed and Start works directly, which is today's flow.
 - Edits re-run only the deterministic checks: trivially-true criteria, the
@@ -421,15 +490,16 @@ dialog says "Preview when the current task finishes" and offers a Telegram ping 
 does. A re-draft at dequeue would run criteria the owner never saw, against a tree the
 owner never previewed, or it would need an in-run approval. The first breaks the reason
 for the preview. The second holds the serial executor and reopens the 403 question.
-`Fix` tasks and API starts can still queue as today (owner question 7).
+`Fix` tasks and API starts can still queue as today (architect decision AD-7).
 
-**Compile questions are answered in the dialog, in plain words.** The answers start a
-new preview round. Questions are written for an owner, with the recommended choice
-first, and they never offer a path that has no machine check. For example: "How should
-AQueen check this works? (a) It writes new tests that show it (recommended). (b) It runs
-the program with an input you give and compares the output." Option (b) exists once the
-output-check family ships (D6). The B4 wording, "Which command proves the test exists
-and works?", is not acceptable.
+**Clarifying questions are product questions, answered in the dialog.** The answers
+start a new Requirements round. Questions ask about the product, with a recommended
+answer first. For example: "Should an unknown code show an error, or be ignored? (a)
+Show 'code not recognised' (recommended). (b) Ignore it silently." *How* a criterion is
+checked is AQueen's job and is never asked. New tests are the default. A criterion
+about a program's output gets an output check (D6), and the owner only sees it in plain
+words ("running it on sample.csv prints a JSON list"). The B4 wording, "Which command
+proves the test exists and works?", is not acceptable.
 
 **Trust, and the local API surface.**
 
@@ -445,7 +515,7 @@ and works?", is not acceptable.
   and the resulting contract still passes every deterministic check. Its trust is that of
   `POST /api/runs`, which any local process can already send, including run code, which
   can reach `localhost` (`0024:168-169`). The preview adds no new power, but it does not
-  remove that one either. A dashboard session token is owner question 5.
+  remove that one either. A dashboard session token is a follow-up (architect decision AD-5).
 - The dialog's 15 s fetch timeout (`app.js:20`) does not apply to a job. The Start
   request itself is being fixed in AB#857 part 1.
 
@@ -489,7 +559,9 @@ shown only after Start: this is today, and it is the root of F1 and F12.
 | Run-start baseline (exit codes and test ids) into the Live compile | Compiler (ADR-0022 Phase 5 precondition, AB#766) | This ADR depends on it and does not build it twice. If AB#766 has not shipped it when the slice below starts, the work is done once, under AB#766's design. |
 | Kind proposal, criteria drafting, prose-only rule, vague-goal fixes, plain-language questions | Compiler | New checks join ADR-0022's repair, ambiguity and refusal classes. They are not a parallel path. |
 | Kind to scaffold: bound, test roots, test-edit policy, frozen build config, greenfield template | Planner | Planner is still the only scaffold builder. |
-| Dry-run preview job and preview record | Facade starts the job; the compiler's own entry point runs it with a dry-run context | Same compiler, same checks. The preview is never authoritative: the run's deliberation phase re-checks it. |
+| Requirements stage: the dry-run preview job and its record | Facade starts the job; the compiler's own entry point runs it with a dry-run context | Same compiler, same checks. The preview is never authoritative: the run's deliberation phase re-checks it. |
+| Design stage: the read-only plan draft and the small-or-larger rule | The preview job (one model call over the file listing); deterministic size rule in config | Advisory to the Ant and the critic. It never widens the scaffold. |
+| Ship stage: Keep and Discard | Host git, after `Finished`, on the owner's action | It commits only the run's own files. Discard replays the compensation log. |
 | Goal-aware prompts, in-loop convergence, the test-to-criterion mapping | IdeAnt | Fix-kind text is byte-identical to today. |
 | Per-test proof, coverage, old-suite-by-id, greenfield scaffold | Queen, before and after the Ant (next to reference tests) | Host-run through the ADR-0024 launcher. |
 | Scoring prose criteria, reading the proof | Judge | Score only; code applies the threshold. |
@@ -556,12 +628,14 @@ the failing tests pass"):
   - FB pass^k at or above the target;
   - no A01-A20 regression.
 
-  The numbers are owner question 8. The Live prerequisites from AB#857 still apply: the
+  The numbers are architect decision AD-8. The Live prerequisites from AB#857 still apply: the
   HMAC key in the DPAPI store (AB#845), a reachable Comms, and clarifies bound to a
   private owner chat.
 
 ## Consequences
 
+- (+) The owner works in a familiar flow (Requirements, Design, Build, Verify, Review,
+  Ship) and only makes product decisions. The engine proof stays underneath it.
 - (+) Feature goals, "add tests" goals and new apps can be Accepted, with evidence the
   owner can read: each new test red then green, covering the change, and the old tests
   run and passed by id.
@@ -606,7 +680,7 @@ the failing tests pass"):
   Start; the vague-goal gate prevents the worst spend; the bench reports cost per task.
 - **Local trust model.** Any local process, including run code, can call the API (D5).
   Mitigation: the Host allowlist, POST-only preview, the same launcher and allowed roots.
-  A token is owner question 5.
+  A session token is a follow-up (AD-5).
 - **`Off` byte-identity drift.** Templating the prompts could change fix-kind text.
   Mitigation: golden-prompt tests on every prompt the Ant, Gate-1, the critic and the
   grader send under `Off`.
@@ -627,8 +701,7 @@ change, when either of these happens:
   The proof is too strict, and owners will stop trusting it.
 - **Any Accepted run whose mapping is compile-red only, or whose mapped tests cover no
   changed line.** The proof has a hole. It must never happen, so one case is enough.
-
-## Phased plan (each phase is one mergeable PR)
+## Phased plan: the flow comes alive one stage at a time (each phase is one mergeable PR)
 
 0. **Fixes that stand alone, in every mode** (separate work items):
    - **Zero tests run is a failure.** The `tests-pass` criterion checks that at least one
@@ -642,36 +715,50 @@ change, when either of these happens:
    *Verifiable:* Probe 2 fails under `Off`; unit tests for the rest.
 1. **(Dependency, AB#766) baseline into the Live compile,** with exit codes and the test
    id list. This is ADR-0022's Phase 5 precondition and lands under AB#766.
-2. **The smallest end-to-end slice: FB2 on a `tests/` repo, with the owner setting the
-   kind and no preview.**
-   - The kind is an explicit request field, defaulting to `Fix`.
+2. **Build + Verify for "Add a feature" on a repo with tests.** The owner writes the
+   requirements in the goal, and the owner picks "Add a feature". There is no
+   Requirements stage yet.
    - Kind-templated Ant prompts and nudges, and Gate-1 with the goal and visible
      criteria.
-   - Add-only test edits for `Feature` under the flag, with old test files outside the
-     bound, and frozen build config.
-   - The mapping, per-test red on old code or on the shim, per-test coverage, and the
-     old-suite subset check.
-   - `Judged` status for prose criteria; the ledger event; the verdict lines.
+   - Add-only test edits under the flag, with old test files outside the bound, and
+     frozen build config.
+   - The test-to-criterion mapping, per-test red on old code or on the shim, per-test
+     coverage, and the old-suite subset check.
+   - `Judged` status for prose criteria; the ledger event; Verify's plain evidence lines.
 
    *Verifiable:* FB2 Accepted in an integration test with a scripted gateway and once
    live; the adversarial suite (Probes 1 and 2 included) all caught; golden prompts
-   byte-identical for `Fix` and `Off`.
-3. **Kinds and roots.** The compiler proposes the kind and its reason (shown in the API
-   and Telegram acknowledgement and on the verdict), the `Refactor` proof, pre-existing
-   red tests, and test roots from project discovery. *Verifiable:* FB2s, FB5, FR1.
-4. **Greenfield.** Empty-folder `NewApp`, the allowlisted
-   `dotnet new --no-restore` scaffold, then restore, the scaffold snapshot as the red
-   baseline, test-command confirmation, and the "what was created / how to run" block.
-   *Verifiable:* FB1 end to end; a non-empty folder with no project gets a clarify.
-5. **Preview, only after FB2 is Accepted on the bench.** The async preview job and its
-   record, stateless clarify in the dialog, plain-language questions, criteria edits, the
-   sealed Start and `preview_stale`, refusing a preview while the project is busy, and the
-   two vague-goal fixes. *Verifiable:* FB3 refuses in the dialog with no run registered; a
+   byte-identical for "Fix a bug" and `Off`.
+3. **Requirements, only after FB2 is Accepted on the bench.**
+   - The async preview job and its signed record, and the user story with acceptance
+     criteria.
+   - Approve and edit; plain product questions in the dialog and on Telegram; the sealed
+     Start and `preview_stale`.
+   - The preview refused while the project is busy; the two vague-goal fixes.
+   - The proposed kind with its reason; the "Clean up code" proof; pre-existing red
+     tests; test roots from project discovery.
+
+   *Verifiable:* FB3 refused at Requirements with no run registered; FB2s, FB5, FR1; a
    changed tree yields `preview_stale`; the in-run 403 is unchanged.
-6. **Output-snapshot and file-contains checks** (D6).
-7. **Gate report.** The full hidden-reference count (60 or more runs), pass^k, the
-   adversarial suite, cost per task and A01-A20 under both modes. The default flip is a
-   config change after the owner reads it.
+4. **Review + Ship.**
+   - The "what changed" summary, with notes against the approved requirements.
+   - **Keep** commits only the run's own changed and created files on a branch, with an
+     optional PR. **Discard** restores the pre-task state from the compensation log and
+     deletes created files. This is AB#857 part 2.
+
+   *Verifiable:* Keep leaves the owner's other uncommitted changes untouched; Discard
+   restores a byte-identical tree; both are recorded on the ledger.
+5. **Design.** The read-only design draft, the small-or-larger rule, approval for larger
+   tasks, and the critic's "outside the plan" review note. *Verifiable:* a small FB2
+   auto-approves; FB6 step 1 asks for approval; an edit outside the plan shows in Review.
+6. **New app.** Empty-folder detection; the allowlisted `dotnet new --no-restore`
+   scaffold, then restore; the scaffold snapshot as the red baseline; test-command
+   confirmation; "what was created / how to run". *Verifiable:* FB1 end to end; a
+   non-empty folder with no project gets a clarifying question.
+7. **Output-snapshot and file-contains checks** (D6).
+8. **Gate report.** At least 60 hidden-reference runs, pass^5, the adversarial suite,
+   cost per task and A01-A20 under both modes. The default flip is a config change after
+   the owner reads it.
 
 ## Reversal
 
@@ -680,29 +767,59 @@ top of `Live`. Flag off returns to ADR-0022 `Live` exactly as built. `Mode=Off` 
 today's template. Phase 0 is bug fixes and stays. The cost of reversing: feature goals go
 back to being impossible, and the owner goes back to writing failing tests first.
 
-## Owner questions
+## Architect decisions (former technical owner questions)
 
-1. **Amend ADR-0022 §8, under the flag only?** While `FeatureTasks:Enabled` is on,
-   add-only tests are the default for every governed `Live` task, with old test files
-   and build configuration frozen. With the flag off, the word-list gate stays as built.
-   Recommended: yes. AB#766 must agree.
-2. **Amend ADR-0022 Option C?** Allow a dashboard-only, asynchronous dry-run compile
-   before registration (202 + poll), with its own signed preview record that the run's
-   ledger links to. Recommended: yes. AB#766 must agree.
-3. **What counts as red?** Recommended: only an assertion failure, per mapped test id,
-   on the old code or the neutralised shim. Compile-red never counts. Should `error-red`
-   (an exception other than an assertion, on the shim) also count?
-   Recommended: no; revisit with bench data.
-4. **Task kind:** inferred with its reason, shown and editable (recommended), or an
-   explicit choice the owner makes every time?
-5. **Dialog trust:** with the Host allowlist and POST-only previews in place, accept a
-   same-origin dashboard request as the owner for preview answers (recommended), keeping
-   the 403 for in-run compile clarifies, or add a dashboard session token first?
-6. **Greenfield v1:** empty folders only, .NET only, with allowlisted SDK built-in
-   templates via `dotnet new --no-restore`? Recommended: yes.
-7. **Queued feature steps:** refuse a `Feature`/`NewApp` preview while the project is
-   busy (recommended), or re-draft at dequeue?
-8. **Gate numbers for default-on:** every adversarial case caught; 0 hidden-reference
-   false passes in at least 60 runs (about a 5% upper bound at 95%), or 100 runs for
-   about 3%; and the FB pass^k target. Recommended: 60 runs, with pass^5 of at least 0.6
-   per FB goal.
+The owner asked for product questions only. Each technical question is decided here,
+with its reason.
+
+- **AD-1. Add-only tests, only while `FeatureTasks:Enabled` is on.** New test files go
+  into test roots, and old test files and build configuration stay frozen. With the flag
+  off, ADR-0022 §8's word-list gate stays as built. *Why:* a feature cannot be proven
+  without new tests, and gating on the flag keeps the kill switch honest.
+- **AD-2. The Requirements stage is the async, ledgered preview job (D5).** *Why:* it is
+  the only place to approve requirements and stop vague goals before spend. The job shape
+  answers each of ADR-0022 Option C's four objections, and the signed preview record
+  keeps refusals ledger-visible.
+- **AD-3. Red means an assertion failure, per mapped test, on the old code or the
+  neutralised shim.** Compile errors and other exceptions do not count. *Why:* Probe 1
+  shows build-level red proves nothing. An exception on default-returning stubs says the
+  test ran into missing behaviour, not that it checks the behaviour. Revisit only with
+  bench data.
+- **AD-4. The kind is inferred, shown with its reason, and editable,** labelled "Fix a
+  bug / Add a feature / New app / Clean up code". *Why:* the kind changes what is proven.
+  Hiding it hides the proof, and forcing a choice adds a click to every bug fix.
+- **AD-5. Pre-run answers come from the same-origin dashboard,** once three things hold:
+  the Host allowlist is set, the preview is POST-only, and the 403 stays for in-run
+  compile clarifies. A dashboard session token is a follow-up. *Why:* a pre-run answer
+  has the same trust as `POST /api/runs` today, and the Host allowlist closes the DNS
+  rebinding gap.
+- **AD-6. New app v1 is empty folders only, .NET only, from allowlisted SDK built-in
+  templates via `dotnet new --no-restore`, then the host restore.** *Why:* this is the
+  only shape that fits ADR-0024's offline build and keeps the red half meaningful.
+- **AD-7. A feature or new-app preview is refused while the project is busy.** *Why:* a
+  re-draft at dequeue would build requirements the owner never approved, against a tree
+  the owner never saw.
+- **AD-8. The default-on gate:** every adversarial case is caught, there are 0
+  hidden-reference false passes in at least 60 runs (about a 5% upper bound at 95%, by
+  the rule of three), and pass^5 is at least 0.6 per FB goal. *Why:* 0 in 15 would still
+  allow about 20%.
+
+## Coordination with AB#766 (not an owner question)
+
+AD-1 amends ADR-0022 §8, and AD-2 amends ADR-0022 Option C. ADR-0022 belongs to AB#766.
+Both amendments need that session's agreement before Phase 2 (AD-1) and Phase 3 (AD-2)
+merge. Phase 1, the baseline in the Live compile, is AB#766's own work.
+
+## Owner question
+
+1. **Where does Keep commit?**
+   - (a) **On a new branch** named after the task, for example
+     `aqueen/discount-codes-01M5ZV`. The folder is left on that branch, with a one-click
+     "back to `<previous branch>`".
+   - (b) On the branch the folder is on now.
+
+   **Recommended: (a), a new branch.** Your current branch only changes when you merge,
+   which is the safety line users praise in Copilot and Jules (AB#857 research: "never
+   push to main"). Several tasks in a row stay separable, and Discard after Keep is just
+   deleting the branch. The cost is one merge step per kept task, and the optional PR
+   makes that step one click.
