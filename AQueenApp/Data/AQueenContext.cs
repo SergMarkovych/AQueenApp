@@ -45,6 +45,11 @@ namespace AQueen.App.Data
                 entity.HasIndex(x => x.Status);
                 entity.HasIndex(x => x.CreatedAt);
                 entity.HasIndex(x => x.ProjectId);
+
+                // AB#857: the unique index is the idempotency guard (SQLite lets NULLs repeat).
+                entity.Property(x => x.IdempotencyKey).HasMaxLength(64);
+                entity.Property(x => x.FollowsRunId).HasMaxLength(26);
+                entity.HasIndex(x => x.IdempotencyKey).IsUnique();
             });
 
             // AB#821: no unique index on Name or NormalizedWorkingDir — both are unique

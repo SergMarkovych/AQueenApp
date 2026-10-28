@@ -76,5 +76,11 @@ namespace AQueen.App.Data.Runs
         public string VerdictReason { get; set; }
 
         public bool? EvidencePresent { get; set; }
+
+        // AB#857: the client's Idempotency-Key (unique among the rows that have one) and the
+        // run this one follows up on. Null on runs started without them and on older rows.
+        public string IdempotencyKey { get; set; }
+
+        public string FollowsRunId { get; set; }
     }
 }

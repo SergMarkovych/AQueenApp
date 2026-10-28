@@ -425,8 +425,10 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Action BeforeMarkStopped { get; set; }
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null)
-                => inner.Register(goal, workingDir, channelId, domain, mode, projectId, source, inboxMessageId);
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
+                => inner.Register(goal, workingDir, channelId, domain, mode, projectId, source, inboxMessageId, idempotencyKey, followsRunId);
+
+            public RunRecord FindByIdempotencyKey(string idempotencyKey) => inner.FindByIdempotencyKey(idempotencyKey);
 
             public RunRecord Get(string runId) => inner.Get(runId);
 

@@ -11,6 +11,14 @@ namespace AQueen.Helper
     {
         Task<RunAcceptedMessage> StartRunAsync(RunRequestDto request, CancellationToken ct = default);
 
+        // AB#857: POST /api/runs with an Idempotency-Key. Repeating the same request with the
+        // same key returns the run the first one started (Replayed); throws
+        // HttpRequestException (409) when the key was used for a different request.
+        Task<RunAcceptedMessage> StartRunAsync(RunRequestDto request, string idempotencyKey, CancellationToken ct = default);
+
+        // AB#857: GET /api/runs/by-key/{idempotencyKey}. Null when no run was started with it.
+        Task<RunMessage> GetRunByIdempotencyKeyAsync(string idempotencyKey, CancellationToken ct = default);
+
         Task<RunMessage> GetRunAsync(string runId, CancellationToken ct = default);
 
         Task<IReadOnlyList<RunMessage>> GetRunsAsync(CancellationToken ct = default);
