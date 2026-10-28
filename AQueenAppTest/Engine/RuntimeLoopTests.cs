@@ -1313,7 +1313,7 @@ namespace AQueen.Tests.Engine
         // Instance, not static: it now needs _runsRoot for the content store. All five
         // callers are instance test methods, so this is a smaller change than threading
         // the path through every call site.
-        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null, IDiffSnapshotter diffSnapshotter = null, IRunPhaseRecorder phaseRecorder = null, IOptions<ContractCompilerOptions> compilerOptions = null, IRunRiskHintSource riskHints = null, bool lightLaneEnabled = false, ILightLaneAuditQueue audits = null, IRunAcceptanceRecorder acceptance = null)
+        private Queen BuildQueen(FakeModelGateway gateway, RunStore runStore, IMemoryRecall recall, IExecutionAnt ant = null, IReferenceTestsRunner referenceRunner = null, IDiffSnapshotter diffSnapshotter = null, IRunPhaseRecorder phaseRecorder = null, IOptions<ContractCompilerOptions> compilerOptions = null, IRunRiskHintSource riskHints = null, bool lightLaneEnabled = false, ILightLaneAuditQueue audits = null, IRunAcceptanceRecorder acceptance = null, IOptions<GovernanceLaneOptions> laneOptions = null, BenchNonIsolatedSwitch benchSwitch = null)
         {
             ant ??= new IdeAnt(
                 gateway,
@@ -1328,7 +1328,7 @@ namespace AQueen.Tests.Engine
             var provenanceResolver = new MemoryProvenanceResolver(new RunStoreOutcomeProbe(runStore));
             phaseRecorder ??= new RunPhaseRecorder(runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance);
             compilerOptions ??= Options.Create(new ContractCompilerOptions());
-            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), diffSnapshotter ?? new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(ReferenceTestsPolicy.Disabled, compilerOptions, NullLogger<ReferenceTestsRunner>.Instance), new DomainVerificationRunner([], []), recall, provenanceResolver, phaseRecorder, riskHints ?? FixedRiskHint.None, LightLanes.Switch(lightLaneEnabled), audits ?? LightLanes.Queue(runStore), compilerOptions, NoCompilerShadow.Instance, NoLiveCompiler.Instance, acceptance ?? new RecordingAcceptanceRecorder(), NullLogger<Queen>.Instance);
+            return new Queen(new Planner(), new Critic(gateway), new Healer(runStore), ant, runStore, new FileContentStore(_runsRoot), diffSnapshotter ?? new LedgerDiffSnapshotter(), new SemanticGrader(gateway), referenceRunner ?? new ReferenceTestsRunner(ReferenceTestsPolicy.Disabled, compilerOptions, NullLogger<ReferenceTestsRunner>.Instance), new DomainVerificationRunner([], []), recall, provenanceResolver, phaseRecorder, riskHints ?? FixedRiskHint.None, laneOptions ?? LightLanes.Switch(lightLaneEnabled), audits ?? LightLanes.Queue(runStore), compilerOptions, NoCompilerShadow.Instance, NoLiveCompiler.Instance, acceptance ?? new RecordingAcceptanceRecorder(), NullLogger<Queen>.Instance, benchSwitch);
         }
 
         // Fault injection, not a behavior mock: a corrupt log or an IO error is the

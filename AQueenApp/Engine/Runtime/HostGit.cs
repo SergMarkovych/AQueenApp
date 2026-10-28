@@ -132,7 +132,7 @@ internal static class HostGit
             WorkingDirectory = workingDir,
             Timeout = timeout,
             OutputEncoding = Encoding.UTF8,
-            WithholdVariable = name => ChildEnvironment.IsSecret(name) || name.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase),
+            WithholdVariable = name => !ChildEnvironment.IsInherited(name) || name.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase),
             EnvironmentOverrides = environment,
         };
     }

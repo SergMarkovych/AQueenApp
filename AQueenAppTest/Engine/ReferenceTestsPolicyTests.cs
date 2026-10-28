@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using AQueen.App.Engine.Repair;
 using AQueen.Types.Configurations;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -330,7 +331,7 @@ namespace AQueen.Tests.Engine
 
         // The fixture the repo ships (bench placeholder substituted the way
         // tools/bench/run-bench.ps1 Copy-FixtureTree does) is admitted when its fixtures
-        // tree is the holdout root — the appsettings.Development.json default shape.
+        // tree is the holdout root.
         [TestMethod]
         public void Evaluate_ShippedAmbiguousFixture_AdmittedUnderFixturesHoldoutRoot()
         {
@@ -386,6 +387,54 @@ namespace AQueen.Tests.Engine
                 Assert.IsFalse(verdict.IsAllowed);
                 StringAssert.Contains(verdict.Refusal, "must not contain it");
             }
+        }
+
+        // AB#831: the bench sandbox (run-bench.ps1 -SandboxRoot default) is agent-writable,
+        // so no configured Development root may contain it. The configured roots are read
+        // from appsettings.Development.json as written; run-bench.ps1's -FixturesRoot
+        // default is the prefix they are checked against.
+        [TestMethod]
+        public void DevelopmentHoldoutRoots_ExcludeBenchSandbox_AdmitShippedReferenceTests()
+        {
+            // Retrieve
+            const string benchFixturesRoot = @"D:\git\AQueenApp\tests\Fixtures";
+            var configuration = new ConfigurationBuilder()
+                .AddJsonFile(LocalConfig.AppSettingsDevelopmentPath, optional: false)
+                .Build();
+            var roots = configuration.GetSection("ReferenceTests:HoldoutRoots").GetChildren().Select(child => child.Value).ToList();
+            var shippedFixture = Path.Combine(LocateRepoRoot(), "tests", "Fixtures", "AmbiguousNegativeHandling");
+            using var marker = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(shippedFixture, "aqueen-fixture.json")));
+            var referenceSource = marker.RootElement.GetProperty("referenceTestsSource").GetString()
+                .Replace("{FIXTURE_ROOT}", benchFixturesRoot + @"\AmbiguousNegativeHandling", StringComparison.Ordinal);
+            var sandboxPaths = new[]
+            {
+                benchFixturesRoot + @"\.aqueen-runs",
+                benchFixturesRoot + @"\.aqueen-runs\bench\batch1\AmbiguousNegativeHandling-t1",
+            };
+
+            // Capture
+            var containingSandbox = roots.Where(root => sandboxPaths.Any(path => IsSameOrUnderWindowsPath(path, root))).ToList();
+            var admittingReference = roots.Where(root => IsSameOrUnderWindowsPath(referenceSource, root)).ToList();
+            var missingInCheckout = roots
+                .Where(root => IsSameOrUnderWindowsPath(root, benchFixturesRoot))
+                .Select(root => Path.Combine(LocateRepoRoot(), "tests", "Fixtures", root[benchFixturesRoot.Length..].TrimStart('\\').Replace('\\', Path.DirectorySeparatorChar)))
+                .Where(root => !Directory.Exists(root))
+                .ToList();
+
+            // Assert
+            Assert.AreNotEqual(0, roots.Count);
+            Assert.AreEqual(0, containingSandbox.Count, "roots containing the bench sandbox: " + string.Join("; ", containingSandbox));
+            Assert.AreNotEqual(0, admittingReference.Count, "no root admits " + referenceSource);
+            Assert.AreEqual(0, missingInCheckout.Count, "roots missing in this checkout: " + string.Join("; ", missingInCheckout));
+        }
+
+        // Windows path containment on any OS: '/' and '\' are one separator, case is ignored.
+        private static bool IsSameOrUnderWindowsPath(string path, string root)
+        {
+            var normalizedPath = path.Replace('/', '\\').TrimEnd('\\');
+            var normalizedRoot = root.Replace('/', '\\').TrimEnd('\\');
+            return string.Equals(normalizedPath, normalizedRoot, StringComparison.OrdinalIgnoreCase)
+                || normalizedPath.StartsWith(normalizedRoot + @"\", StringComparison.OrdinalIgnoreCase);
         }
 
         private static ReferenceTestsPolicy PolicyFor(string[] holdoutRoots, string[] allowedCommands = null)

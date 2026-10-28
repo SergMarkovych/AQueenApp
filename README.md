@@ -96,7 +96,7 @@ copied into `<workingDir>/tests` and run at the end of the run. Only these are h
 the `referenceTestsSource` must be an absolute local path (relative, UNC and `\\?\` /
 `\\.\` device paths are refused) whose real path, symlinks and junctions resolved, is
 inside one of `ReferenceTests:HoldoutRoots` (e.g. env
-`ReferenceTests__HoldoutRoots__0=D:\git\AQueenApp\tests\Fixtures`) and is neither inside
+`ReferenceTests__HoldoutRoots__0=D:\git\AQueenApp\tests\Fixtures\AmbiguousNegativeHandling\reference`) and is neither inside
 the working dir nor contains it. The `referenceTestsCommand` must start with an entry of
 `ReferenceTests:AllowedCommands` (default `dotnet test`; executable then verb, exact, no
 path-qualified executable), and every further argument is refused if it has a shell
@@ -105,8 +105,11 @@ character, `..`, `:`, or a rooted / network path. It is run without a shell. Uns
 fixture fails the run before it starts (`reference-tests-refused`, with the reason logged
 and recorded as the run's failure): such a fixture ships no failing test, so nothing else
 could verify the run. `appsettings.Development.json` sets
-`HoldoutRoots` to the bench fixtures tree (`D:\git\AQueenApp\tests\Fixtures`, the
-`tools/bench/run-bench.ps1` `-FixturesRoot` default). Roots must be absolute local paths
+`HoldoutRoots` to the shipped fixture's reference-test directory
+(`D:\git\AQueenApp\tests\Fixtures\AmbiguousNegativeHandling\reference`, under the
+`tools/bench/run-bench.ps1` `-FixturesRoot` default), not the whole fixtures tree: the
+bench sandbox (`tests\Fixtures\.aqueen-runs`) is agent-writable and must sit outside every
+root (AB#831). Roots must be absolute local paths
 and both settings must be lists, or the host fails at startup; a root that does not exist
 is only a startup warning (it admits nothing). Agent write tools can never modify the
 working dir's `aqueen-fixture.json`, whatever the editable glob.
