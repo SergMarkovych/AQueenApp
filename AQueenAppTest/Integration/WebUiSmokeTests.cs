@@ -62,7 +62,8 @@ namespace AQueen.Tests.Integration
 
             // Assert — AB#814: every container app.js renders into is in the shell
             // (Projects nav, task list, Now view, task detail with tabs, both dialogs). AB#836: the
-            // sidebar's Recent list is gone (Recently finished on Now is the one list).
+            // sidebar's Recent list is gone (Recently finished on Now is the one list). AB#857: Follow
+            // up, and the New task dialog's limits, uncommitted-changes and start-status lines.
             foreach (var id in new[]
             {
                 "project-list", "view-list", "new-project-button", "project-form", "active-list",
@@ -71,6 +72,7 @@ namespace AQueen.Tests.Integration
                 "verdict", "question-panel", "answer-form", "cancel-button", "announcer", "about", "system-model", "all-view", "all-list", "status-filters", "project-filter",
                 "now-cards-waiting", "now-cards-running", "now-cards-queued", "see-all", "goal-toggle", "answer-echo",
                 "working-dir-error", "project-channel-error", "conn", "all-search", "run-again-button", "archive-button",
+                "follow-up-button", "again-hint", "task-limits", "task-dirty", "start-status",
             })
             {
                 StringAssert.Contains(body, $"id=\"{id}\"", $"index.html is missing #{id}");

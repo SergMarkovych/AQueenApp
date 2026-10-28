@@ -20,6 +20,13 @@ namespace AQueen.Helper
                 .ConfigureAwait(false);
         }
 
+        public async Task<ProjectWorkingTreeMessage> GetWorkingTreeAsync(string projectId, CancellationToken ct = default)
+        {
+            return await httpClient
+                .GetFromJsonAsync<ProjectWorkingTreeMessage>($"api/projects/{Uri.EscapeDataString(projectId)}/working-tree", ct)
+                .ConfigureAwait(false);
+        }
+
         public async Task<ProjectMessage> GetProjectAsync(string projectId, CancellationToken ct = default)
         {
             return await httpClient

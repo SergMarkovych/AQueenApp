@@ -945,7 +945,7 @@ namespace AQueen.Tests.Business.Project
         }
 
         private ProjectFacade FacadeWith(IWorkingDirPolicy policy)
-            => new(_store, _index, policy, NullLogger<ProjectFacade>.Instance);
+            => new(_store, _index, policy, new UncommittedChangesProbe(NullLogger<UncommittedChangesProbe>.Instance), NullLogger<ProjectFacade>.Instance);
 
         private async Task<ProjectMessage> CreateAsync(string name, string workingDir)
         {

@@ -271,6 +271,101 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(ActionResultStatus.Ok, result.Status, result.Error);
         }
 
+        // AB#861: build and test configuration is picked up without being asked (a root
+        // Directory.Build.targets can compile every test out), so no agent write may touch it,
+        // at any depth, however it is spelled.
+        [TestMethod]
+        [DataRow("Directory.Build.targets")]
+        [DataRow("Directory.Build.props")]
+        [DataRow("Directory.Packages.props")]
+        [DataRow("src/Directory.Build.props")]
+        [DataRow("build/custom.targets")]
+        [DataRow("src/x.Targets ")]
+        [DataRow("Directory.Build.targets.")]
+        [DataRow("Directory.Build.targets::$DATA")]
+        [DataRow(@"src\nested\Directory.Build.targets")]
+        [DataRow("App.sln")]
+        [DataRow("App.slnx")]
+        [DataRow("App.slnf")]
+        [DataRow("tests.runsettings")]
+        [DataRow("global.json")]
+        [DataRow("src/GLOBAL.JSON")]
+        [DataRow("nuget.config")]
+        [DataRow("NuGet.Config")]
+        [DataRow("Directory.Build.rsp")]
+        [DataRow("obj/App.csproj.nuget.g.targets")]
+        [DataRow("obj/App.csproj.evil.targets")]
+        [DataRow("App.csproj.user")]
+        [DataRow("src/Lib.csproj.USER")]
+        public async Task EditFile_BuildConfig_Denied(string path)
+        {
+            // Retrieve
+            var action = EditAction(path);
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => _sut.DispatchAsync(action, _contract, CancellationToken.None));
+
+            // Assert
+            Assert.AreEqual("protected-path", thrown.Rule);
+            Assert.IsFalse(File.Exists(Path.Combine(_workingDir, path.TrimEnd('.', ' ').Split(':')[0])), "nothing was written");
+        }
+
+        [TestMethod]
+        public async Task ReplaceInFile_BuildTargets_Denied()
+        {
+            // Retrieve
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "Directory.Build.targets"), "<Project />");
+            var action = new AgentAction(
+                ActionKind.ReplaceInFile,
+                Json(JsonSerializer.Serialize(new { path = "Directory.Build.targets", oldString = "<Project />", newString = "<Project><ItemGroup><Compile Remove=\"tests/**\" /></ItemGroup></Project>" })));
+
+            // Capture
+            var thrown = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => _sut.DispatchAsync(action, _contract, CancellationToken.None));
+
+            // Assert
+            Assert.AreEqual("protected-path", thrown.Rule);
+            Assert.AreEqual("<Project />", await File.ReadAllTextAsync(Path.Combine(_workingDir, "Directory.Build.targets")));
+        }
+
+        // A fix may add a PackageReference: the project file stays writable (what it may
+        // change is ProjectShapes' to grade, at evaluation).
+        [TestMethod]
+        public async Task ReplaceInFile_ProjectFile_Allowed()
+        {
+            // Retrieve
+            var action = new AgentAction(
+                ActionKind.ReplaceInFile,
+                Json(JsonSerializer.Serialize(new { path = "App.csproj", oldString = "<Project />", newString = "<Project><ItemGroup><PackageReference Include=\"Humanizer\" Version=\"2.14.1\" /></ItemGroup></Project>" })));
+
+            // Capture
+            var result = await _sut.DispatchAsync(action, _contract, CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(ActionResultStatus.Ok, result.Status, result.Error);
+        }
+
+        [TestMethod]
+        [DataRow("src/Props.cs")]
+        [DataRow("src/targets/Code.cs")]
+        [DataRow("global.json.md")]
+        [DataRow("docs/Directory.Build.props.md")]
+        public async Task EditFile_BuildConfigLookalikeName_Allowed(string path)
+        {
+            // Retrieve
+            var fullPath = Path.Combine(_workingDir, path);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
+            await File.WriteAllTextAsync(fullPath, OriginalMarker);
+            var action = EditAction(path);
+
+            // Capture
+            var result = await _sut.DispatchAsync(action, _contract, CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(ActionResultStatus.Ok, result.Status, result.Error);
+        }
+
         private string PlantGitConfig()
         {
             var config = Path.Combine(_workingDir, ".git", "config");

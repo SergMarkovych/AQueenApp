@@ -21,7 +21,8 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/runs` | Submit `{ goal, workingDir }` (or `{ goal, projectId }` — the project supplies `workingDir` and defaults `channelId` / `runMode`) → `202 Accepted` + `{ runId, status }`. |
+| `POST /api/runs` | Submit `{ goal, workingDir }` (or `{ goal, projectId }` — the project supplies `workingDir` and defaults `channelId` / `runMode`) → `202 Accepted` + `{ runId, status }`. Optional `followsRunId` records the finished run this one follows up on (`400 ERRRUN011` when it names no run). An `Idempotency-Key` header (8-64 letters, digits, `-`, `_`) makes the start repeatable: the same request with the same key within 24 h returns the run the first one started (`202`, `replayed: true`, nothing new registered), even when the two arrive at once; the key reused for a different request, or after 24 h, is `409 ERRRUN009`. A run with a Telegram `channelId` is bound before the answer; its topic and start message are sent in the background. |
+| `GET /api/runs/by-key/{idempotencyKey}` | The run a `POST /api/runs` with that `Idempotency-Key` started → `200`; `404` when none did. |
 | `GET /api/runs` | Runs, most-recent-first, each with `projectId` / `projectName` (the run's project, or the project whose directory it ran in) and `currentPhase` while Pending/Running. `?projectId=` and `?status=active` filter (active includes `paused`). |
 | `GET /api/runs/{runId}` | Run status; the full `Outcome` once terminal. A `paused` run (ADR-0021: its question timed out, it has not ended) carries `pendingQuestion` and `pauseExpiresAt`. |
 | `GET /api/runs/{runId}/ledger` | The run's ExecutionLedger entries. |
@@ -36,8 +37,10 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `GET /api/projects/{projectId}` | One project → `200`; `404` unknown. |
 | `POST /api/projects` | `{ name, workingDir, channelId?, defaultRunMode?, defaultRiskHint?, pauseTtlDays? }` (`defaultRiskHint`: `low` / `medium` / `high`, ADR-0023 project-level risk hint; `pauseTtlDays`: 1-365, how long a paused run started for the project stays resumable, default 7) → `201` + `Location`; `400` invalid name / dir / hint (`ERRPRJ001`, `ERRRUN002`, `ERRRUN004`), `409` name or dir used by a non-archived project. |
 | `PUT /api/projects/{projectId}` | Replace the project (an omitted `channelId` / `defaultRiskHint` / `pauseTtlDays` clears it) → `200`; `400`, `404`, `409` as above. |
+| `GET /api/projects/{projectId}/working-tree` | `{ hasUncommittedChanges }`: whether the project's folder has changes git has not committed (staged, unstaged or untracked), read with a hardened `git status` that runs no repo hook, fsmonitor or filter; `null` when it cannot tell (not a git work tree, git missing or slow, a folder the run policy refuses) → `200`; `404` unknown. |
 | `DELETE /api/projects/{projectId}` | Archive (never deletes; run history keeps its project) → `204`; `404` unknown, `409` while it has pending/running/paused runs. |
 | `GET /api/system/model` | The configured model: `provider`, default `modelId`, `host`, `location` (`local` / `cloud` / `remote`), the `fallback` provider (when a fallback chain is set) and the claude-cli `escalation` delegate → `200`. No secrets. |
+| `GET /api/system/limits` | The limits a run started now gets: `costBudget`, ISO 8601 `timeout` (agent time), and per mode `maxSteps`, `tokenBudget` and `typicalCost` — the median cost of the mode's last 20 finished runs, omitted below 5 of them (`typicalCostSampleSize` says how many) → `200`. |
 | `GET /health` | Liveness. No token needed. |
 | `GET /` | The web UI (`AQueenApp/wwwroot`, static — no Node build): start runs, watch status + steps, answer questions, cancel. No token needed; the page carries it (below). |
 

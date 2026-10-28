@@ -254,7 +254,8 @@ layers of defense.
 3. **A post-hoc audit with escalation.** A fraction `p = 20%` of accepted Light runs gets
    the full L2 judge afterwards, **asynchronously**, off the run's critical path (owner
    decision 4). The rate is configured through `AcceptancePolicy.SampleRate`, which exists
-   and is unused.
+   and is unused. *Amended 2026-10-27:* a Light run whose Low only the owner hint supports is
+   audited every time; see "Owner decision (2026-10-27)".
    An audit finding is an L2 fail on an L1 pass. It **appends** a superseding audit
    record and moves acceptance to `ReviewQueue` (human). Sealed records are never
    mutated. The finding also writes a `Risk` memory event and demotes the (project,
@@ -471,3 +472,37 @@ The owner approved Option B and answered the five open questions of the proposal
 4. **Audit sample rate is 20%, asynchronous** (post-hoc, off the run's critical path).
 5. **δ = 5 pp is accepted.** A **cost-only win is enough to keep the Light lane**, because
    the Light lane never skips a deterministic check.
+
+## Owner decision (2026-10-27)
+
+**The hint is trusted, not verified.** The Phase 3 bench (merged a15a80f; results on
+AB#715) measured what that means:
+
+- Light vs Full: **+1.2 pp** pass@1.
+- Light vs A-prime: **−13.8 pp** pass@1, so Light is **not non-inferior** to A-prime
+  within δ.
+- Mis-label arm: **52 of 52** high-tier runs went Light. Every bench fixture is a
+  workspace-confined code edit, so no floor rule (F1-F6) fired and the owner hint alone
+  decided the lane. That is the stated limit of D3: the floor sees operational risk only.
+- **0 false completions**, including the mis-label arm. The deterministic spine held.
+
+The owner keeps the Light lane: it stays off by default, and switching it on still requires
+the run-code isolation attestation. The lane is made more conservative:
+
+- **Today the owner hint is the only route to Low.** The floor can only raise the class: it
+  starts at Low and each rule raises it (`GovernanceLaneResolver.cs:45`). An absent hint
+  declares Medium, and a producer's class counts only above Medium (`:49-50`). No governed
+  producer writes Low: the Planner writes Medium, and the compiler's surface floor is at least
+  Medium (`RiskFloor.cs:23-25`). Executed Light also requires a clear floor
+  (`GovernanceLaneResolver.cs:71`). So every
+  Light run is Low only because of the hint, and nothing else corroborates it.
+- **100% audit rule.** An accepted Light run whose L2 the lane skipped is due for the post-hoc
+  audit **every time** unless a signal other than the owner hint corroborates its Low. The
+  reason, `owner-hint-only`, is written to the log. The signed audit record's format is
+  unchanged. The rule applies on submit and again on the startup re-derive, so a host kill
+  before the audit cannot drop it. Today this means every accepted Light run is audited.
+- **The keyed sample stays in code.** `AcceptancePolicy.SampleRate` (default 20%, owner
+  decision 4) and its keyed sample apply only to a corroborated Low. The seam is
+  `ILowRiskCorroboration`; its only registration today corroborates nothing. A future signal,
+  such as the Phase 5 scorecard or a positive compiler signal, can replace that registration
+  without touching the audit path.

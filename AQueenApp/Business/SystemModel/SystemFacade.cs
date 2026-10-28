@@ -1,7 +1,13 @@
+using System.Globalization;
+using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Baseline;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.Messages;
+using AQueen.Types;
 using AQueen.Types.Configurations;
+using AQueen.Types.Enums;
+using AQueen.Types.Time;
 using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Business.SystemModel
@@ -19,8 +25,60 @@ namespace AQueen.App.Business.SystemModel
         IOptions<ClaudeCliDelegateSettings> claudeCliDelegate,
         IOptions<EscalationSettings> escalation,
         ModelPricingTable pricing,
-        IHostStartTime hostStart) : ISystemFacade
+        IHostStartTime hostStart,
+        IOptions<ContractBudgetOptions> budgets,
+        IRunIndex runIndex) : ISystemFacade
     {
+        internal const int TypicalCostWindow = 20;
+        internal const int TypicalCostMinimumSample = 5;
+        private const string Usd = "USD";
+
+        public Result<RunLimitsMessage> GetLimits()
+        {
+            var budget = budgets.Value;
+            var costs = RecentCosts();
+            return Result<RunLimitsMessage>.Ok(new RunLimitsMessage
+            {
+                CostBudget = new Money(Usd, budget.FormatCostBudgetUsd()),
+                Timeout = new Duration(budget.Timeout),
+                Modes =
+                [
+                    ModeLimits(RunMode.Governed, Planner.DefaultMaxSteps, Planner.DefaultTokenBudget, costs),
+                    ModeLimits(RunMode.APrime, BaselineContractBuilder.DefaultMaxSteps, BaselineContractBuilder.DefaultTokenBudget, costs),
+                ],
+            });
+        }
+
+        private static RunModeLimitsMessage ModeLimits(RunMode mode, int maxSteps, int tokenBudget, ILookup<RunMode, decimal> costs)
+        {
+            var sample = costs[mode].Take(TypicalCostWindow).ToList();
+            var typical = sample.Count >= TypicalCostMinimumSample ? Median(sample) : (decimal?)null;
+            return new RunModeLimitsMessage
+            {
+                Mode = mode,
+                MaxSteps = maxSteps,
+                TokenBudget = tokenBudget,
+                TypicalCost = typical is { } cost ? new Money(Usd, cost.ToString("0.00####", CultureInfo.InvariantCulture)) : null,
+                TypicalCostSampleSize = typical is null ? 0 : sample.Count,
+            };
+        }
+
+        // Finished runs, most recent first, that recorded a USD cost in their outcome.
+        private ILookup<RunMode, decimal> RecentCosts()
+            => runIndex.GetAll()
+                .Where(r => r.Outcome?.TotalUsage?.Cost is { Currency: Usd } && r.CompletedAt is not null)
+                .OrderByDescending(r => r.CompletedAt)
+                .Select(r => (r.Mode, Ok: decimal.TryParse(r.Outcome.TotalUsage.Cost.Amount, NumberStyles.Number, CultureInfo.InvariantCulture, out var usd), Usd: usd))
+                .Where(x => x.Ok)
+                .ToLookup(x => x.Mode, x => x.Usd);
+
+        private static decimal Median(List<decimal> values)
+        {
+            values.Sort();
+            var mid = values.Count / 2;
+            return values.Count % 2 == 1 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
+        }
+
         public Result<SystemModelMessage> GetModel()
         {
             var chain = EffectiveChain();

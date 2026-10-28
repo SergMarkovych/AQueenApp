@@ -188,7 +188,8 @@ namespace AQueen.Tests.Engine
         [DataRow("Add_TwoAndThree_ReturnsFive", "Passed", NegativeAddFilter, false)]
         [DataRow("Add_TwoAndThree_ReturnsFive", "Passed", "dotnet test --filter FullyQualifiedName=SampleProject.Tests.NegativeAddTests.NegativeAdd_SumsTwoNegatives", false)]
         [DataRow("NegativeAdd_SumsTwoNegatives", "Passed", "dotnet test --filter FullyQualifiedName=SampleProject.Tests.NegativeAddTests.NegativeAdd_SumsTwoNegatives", true)]
-        [DataRow("Add_TwoAndThree_ReturnsFive", "Passed", "dotnet test --filter Category=Unit", true)]
+        [DataRow("Add_TwoAndThree_ReturnsFive", "Passed", "dotnet test --filter Category=Unit", false)]
+        [DataRow("Add_TwoAndThree_ReturnsFive", "Passed", "dotnet test --filter \"(FullyQualifiedName~Add)\"", false)]
         public async Task GradeTrx_RequiresAPassedTestTheFilterNames(string method, string outcome, string command, bool expected)
         {
             var path = Path.Combine(_root, "run.trx");

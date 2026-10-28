@@ -4,6 +4,7 @@ using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
+using AQueen.App.Engine.Runtime;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
@@ -395,8 +396,9 @@ public sealed class Queen
             await _healer.HandleAsync(failure, contract, ct).ConfigureAwait(false);
         }
 
-        // ADR-0023 D5: an accepted Light review that skipped the judge may be sampled for the
-        // post-hoc L2 audit. An acceptance-audit.json already in place was written by run code
+        // ADR-0023 D5: an accepted Light review that skipped the judge is due for the post-hoc
+        // L2 audit: every time while only the owner hint supports its Low (owner decision
+        // 2026-10-27), else by the keyed sample. An acceptance-audit.json already in place was written by run code
         // (the audit has not run yet): that is tampering, so the audit is forced. Submitting
         // only samples and enqueues; the judge runs after the run, off this path.
         if (executedLane == GovernanceLane.Light)
@@ -471,7 +473,9 @@ public sealed class Queen
     // signed control-plane event pins the run Compiled. Under Off or Shadow (the kill switch) only
     // a signed contract.compiled does, and then as a replay of that verified contract; nothing is
     // compiled or asked afresh. A run with a contract.json or Ant journal entries and no such
-    // event is Planned; anything else has not deliberated yet.
+    // event is Planned; anything else has not deliberated yet. The run-start test baseline is not
+    // an Ant entry: a Live compile captures it before any ledger event (AB#766), and every path
+    // writes contract.json before the Ant starts.
     private async Task<DeliberationPin> DeliberationPinAsync(Ulid runId, CancellationToken ct)
     {
         var ledger = await _runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
@@ -491,7 +495,8 @@ public sealed class Queen
         }
 
         var journal = await _runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
-        var antStarted = journal.Any(e => !(e.StepNumber == ControlPlaneLedger.StepNumber && e.Kind.StartsWith("compile_", StringComparison.Ordinal)));
+        var antStarted = journal.Any(e => !(e.StepNumber == ControlPlaneLedger.StepNumber && e.Kind.StartsWith("compile_", StringComparison.Ordinal))
+            && !JournaledRunStartBaseline.IsBaselineEntry(e));
         return antStarted || File.Exists(Path.Combine(_runStore.RunDirectory(runId), "contract.json"))
             ? DeliberationPin.Planned
             : DeliberationPin.Fresh;

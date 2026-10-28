@@ -106,7 +106,7 @@ namespace AQueen.Tests.Integration
         {
             // Arrange
             var runId = RegisterRun();
-            CopyFixtureIntoRunDirectory(runId, "acceptance.json");
+            await SealFixtureAcceptanceAsync(runId);
 
             // Act
             var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/acceptance", UriKind.Relative));
@@ -383,6 +383,17 @@ namespace AQueen.Tests.Integration
             var store = _factory.Services.GetRequiredService<RunStore>();
             _runDirectories.Add(store.RunDirectory(Ulid.Parse(runId)));
             store.WriteProgress(progress);
+        }
+
+        // AB#847: sealed by the production RunStore, as the Queen seals it; an accepted decision
+        // that does not verify is never served as accepted.
+        private async Task SealFixtureAcceptanceAsync(string runId)
+        {
+            var store = _factory.Services.GetRequiredService<RunStore>();
+            _runDirectories.Add(store.RunDirectory(Ulid.Parse(runId)));
+            var json = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", "acceptance.json"));
+            var decision = JsonSerializer.Deserialize<AQueen.Types.Acceptance.AcceptanceDecision>(json, AQueen.Types.Serialization.AQueenJson.Options);
+            await store.WriteAcceptanceAsync(decision, Ulid.Parse(runId), CancellationToken.None);
         }
 
         private void CopyFixtureIntoRunDirectory(string runId, string fileName)

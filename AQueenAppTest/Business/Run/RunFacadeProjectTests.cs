@@ -265,7 +265,7 @@ namespace AQueen.Tests.Business.Run
         {
             // Arrange — a project-less run in Alpha's folder; Alpha is archived and Bravo
             // created for the same folder.
-            var projects = new ProjectFacade(_store, _index, StubWorkingDirPolicy.Unconfigured, NullLogger<ProjectFacade>.Instance);
+            var projects = new ProjectFacade(_store, _index, StubWorkingDirPolicy.Unconfigured, new UncommittedChangesProbe(NullLogger<UncommittedChangesProbe>.Instance), NullLogger<ProjectFacade>.Instance);
             var alpha = (await projects.CreateProjectAsync(new ProjectRequestDto { Name = "Alpha", WorkingDir = _dirA }).ConfigureAwait(false)).Value;
             var run = _index.Register("g", _dirA);
             _index.Fail(run.RunId, "boom");

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AQueen.App.Business.SystemModel;
+using AQueen.App.Data.Runs;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.Messages;
 using AQueen.Types.Configurations;
@@ -209,7 +210,9 @@ namespace AQueen.Tests.Business.SystemModel
                 Options.Create(config.Delegate),
                 Options.Create(config.Escalation),
                 new ModelPricingTable(),
-                new HostStartTime(TimeProvider.System));
+                new HostStartTime(TimeProvider.System),
+                Options.Create(new ContractBudgetOptions()),
+                new InMemoryRunIndex(TimeProvider.System));
         }
 
         private sealed class Config

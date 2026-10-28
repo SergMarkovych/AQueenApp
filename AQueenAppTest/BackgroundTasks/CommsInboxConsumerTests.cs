@@ -1490,12 +1490,15 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly ConcurrentDictionary<string, RunStatus> _statuses = new();
 
-            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null)
+            public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null, string idempotencyKey = null)
                 => Task.FromResult(Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
                 {
                     RunId = Guid.NewGuid().ToString(),
                     Status = RunStatus.Pending,
                 }));
+
+            public Task<Result<RunMessage>> GetRunByIdempotencyKeyAsync(string idempotencyKey)
+                => throw new NotSupportedException("Unused here.");
 
             public Task<Result<RunMessage>> GetRunAsync(string runId)
                 => Task.FromResult(Result<RunMessage>.Ok(new RunMessage

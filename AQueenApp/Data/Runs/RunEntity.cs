@@ -76,5 +76,24 @@ namespace AQueen.App.Data.Runs
         public string VerdictReason { get; set; }
 
         public bool? EvidencePresent { get; set; }
+
+        // AB#857: the client's Idempotency-Key (unique among the rows that have one) and the
+        // run this one follows up on. Null on runs started without them and on older rows.
+        public string IdempotencyKey { get; set; }
+
+        public string FollowsRunId { get; set; }
+
+        // ADR-0025 Ship: the owner's Keep or Discard of the finished run (enum string), the
+        // task branch Keep created, the branch the folder was on before it, Keep's commit
+        // and when the state was last set. Null until the owner ships, and on older rows.
+        public ShipState? ShipState { get; set; }
+
+        public string ShipBranch { get; set; }
+
+        public string ShipBaseBranch { get; set; }
+
+        public string ShipCommit { get; set; }
+
+        public DateTimeOffset? ShippedAt { get; set; }
     }
 }

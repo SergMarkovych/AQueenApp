@@ -27,6 +27,15 @@ namespace AQueen.App.Controllers
             return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
         }
 
+        // GET /api/projects/{projectId}/working-tree — AB#857: whether the project's folder
+        // has uncommitted changes (null when unknown). 200, 404 unknown project.
+        [HttpGet("{projectId}/working-tree")]
+        public async Task<IActionResult> GetWorkingTree(string projectId, CancellationToken ct)
+        {
+            var result = await projectFacade.GetWorkingTreeAsync(projectId, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
         // POST /api/projects — 201 + Location, 400 invalid input, 409 name or working
         // dir already used by a non-archived project.
         [HttpPost]

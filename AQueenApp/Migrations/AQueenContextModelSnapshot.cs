@@ -147,8 +147,16 @@ namespace AQueen.App.Migrations
                     b.Property<bool?>("EvidencePresent")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("FollowsRunId")
+                        .HasMaxLength(26)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Goal")
                         .HasMaxLength(2000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("IdempotencyKey")
+                        .HasMaxLength(64)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Mode")
@@ -182,6 +190,25 @@ namespace AQueen.App.Migrations
                     b.Property<DateTimeOffset?>("ResumedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ShipBaseBranch")
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ShipBranch")
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ShipCommit")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ShipState")
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("ShippedAt")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Source")
                         .HasMaxLength(20)
                         .HasColumnType("TEXT");
@@ -206,6 +233,9 @@ namespace AQueen.App.Migrations
                     b.HasKey("RunId");
 
                     b.HasIndex("CreatedAt");
+
+                    b.HasIndex("IdempotencyKey")
+                        .IsUnique();
 
                     b.HasIndex("ProjectId");
 

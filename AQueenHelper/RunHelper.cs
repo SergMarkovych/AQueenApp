@@ -30,6 +30,37 @@ namespace AQueen.Helper
                 .ConfigureAwait(false);
         }
 
+        public async Task<RunAcceptedMessage> StartRunAsync(RunRequestDto request, string idempotencyKey, CancellationToken ct = default)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(idempotencyKey);
+            using var message = new HttpRequestMessage(HttpMethod.Post, new Uri("api/runs", UriKind.Relative))
+            {
+                Content = JsonContent.Create(request),
+            };
+            message.Headers.Add("Idempotency-Key", idempotencyKey);
+            using var response = await httpClient.SendAsync(message, ct).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            return await response.Content
+                .ReadFromJsonAsync<RunAcceptedMessage>(ct)
+                .ConfigureAwait(false);
+        }
+
+        public async Task<RunMessage> GetRunByIdempotencyKeyAsync(string idempotencyKey, CancellationToken ct = default)
+        {
+            using var response = await httpClient
+                .GetAsync(new Uri($"api/runs/by-key/{Uri.EscapeDataString(idempotencyKey)}", UriKind.Relative), ct)
+                .ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                return null;
+            }
+
+            response.EnsureSuccessStatusCode();
+            return await response.Content
+                .ReadFromJsonAsync<RunMessage>(ct)
+                .ConfigureAwait(false);
+        }
+
         public async Task<RunMessage> GetRunAsync(string runId, CancellationToken ct = default)
         {
             return await httpClient
@@ -116,6 +147,30 @@ namespace AQueen.Helper
                     $"api/runs/{Uri.EscapeDataString(runId)}/answer", new RunAnswerDto { Answer = answer }, ct)
                 .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
+        }
+
+        public async Task<RunShipMessage> GetShipAsync(string runId, CancellationToken ct = default)
+        {
+            return await httpClient
+                .GetFromJsonAsync<RunShipMessage>($"api/runs/{Uri.EscapeDataString(runId)}/ship", ct)
+                .ConfigureAwait(false);
+        }
+
+        public Task<RunShipMessage> KeepRunAsync(string runId, bool confirm = false, CancellationToken ct = default)
+            => ShipAsync(runId, "keep", confirm, ct);
+
+        public Task<RunShipMessage> DiscardRunAsync(string runId, bool confirm = false, CancellationToken ct = default)
+            => ShipAsync(runId, "discard", confirm, ct);
+
+        private async Task<RunShipMessage> ShipAsync(string runId, string action, bool confirm, CancellationToken ct)
+        {
+            using var response = await httpClient
+                .PostAsJsonAsync($"api/runs/{Uri.EscapeDataString(runId)}/{action}", new RunShipRequestDto { Confirm = confirm }, ct)
+                .ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            return await response.Content
+                .ReadFromJsonAsync<RunShipMessage>(ct)
+                .ConfigureAwait(false);
         }
 
         // 204 means the run exists but the artifact is not written yet — null, not an error.
