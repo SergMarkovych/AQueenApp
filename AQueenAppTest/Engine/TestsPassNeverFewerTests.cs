@@ -310,6 +310,43 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, ProjectShapes.Violations(baseline, root, strict: true).Count, string.Join(" | ", ProjectShapes.Violations(baseline, root, strict: true)));
         }
 
+        // Review round 2 of PR #232: a start run whose testhost crashed (TRX ResultSummary
+        // Aborted) says nothing about the tests it never reached, so they are still required.
+        // Driven through CaptureAsync and RunAsync with a launcher that writes canned TRX files.
+        [TestMethod]
+        public async Task StartRunAborted_TestsItNeverReached_AreStillRequired()
+        {
+            var launcher = new CannedTrxLauncher(
+                "    A.B.First\n    A.B.Second\n",
+                CannedTrx("Aborted", ("A.B.First", "Passed")),
+                CannedTrx("Completed", ("A.B.First", "Passed")));
+            var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher);
+            var suite = await TestSuiteBaseline.CaptureAsync(lister, launcher, _contract, RunTimeout, CancellationToken.None);
+            var commands = CriterionCommands.For(_contract, 0,
+                (command, ct) => CriterionCommands.RunAsync(launcher, command, _workingDir, RunTimeout, ct),
+                suite);
+
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None));
+            StringAssert.Contains(commands.FailureOf(TestsPass()), "baseline tests missing: A.B.Second");
+        }
+
+        // Removing the test adapter through a Remove= item is a project change even when the
+        // listing was unavailable.
+        [TestMethod]
+        public async Task ProjectShapes_Strict_PackageReferenceRemoveItem_IsAViolation()
+        {
+            var root = Path.Combine(_root, "shapes");
+            Directory.CreateDirectory(root);
+            var csproj = Path.Combine(root, "App.csproj");
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /><PackageReference Include=\"xunit.runner.visualstudio\" /></ItemGroup></Project>");
+            var baseline = ProjectShapes.Capture(root);
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /><PackageReference Include=\"xunit.runner.visualstudio\" /><PackageReference Remove=\"xunit.runner.visualstudio\" /></ItemGroup></Project>");
+
+            var violations = ProjectShapes.Violations(baseline, root, strict: true);
+
+            Assert.IsTrue(violations.Any(v => v.Contains("changed beyond an added PackageReference or ProjectReference", StringComparison.Ordinal)), string.Join(" | ", violations));
+        }
+
         [TestMethod]
         public void BaselineShortfall_NoListing_NoTestPassed_Fails()
         {
@@ -386,6 +423,35 @@ namespace AQueen.Tests.Engine
         }
 
         private static KnownTestsListing Listing(params string[] tests) => new(true, tests, null);
+
+        private static string CannedTrx(string summaryOutcome, params (string Name, string Outcome)[] results)
+            => "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                + "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
+                + string.Concat(results.Select((r, i) => $"<UnitTestResult testId=\"t{i}\" testName=\"{r.Name}\" outcome=\"{r.Outcome}\" />"))
+                + "</Results>"
+                + $"<ResultSummary outcome=\"{summaryOutcome}\" />"
+                + "</TestRun>";
+
+        // Answers "--list-tests" with listing, and each TRX run with the next canned TRX, written
+        // where the host's logger arguments point. Every run exits 0.
+        private sealed class CannedTrxLauncher(string listing, params string[] trxRuns) : IProcessLauncher
+        {
+            private readonly Queue<string> _trxRuns = new(trxRuns);
+
+            public async Task<ProcessOutcome> RunAsync(ProcessLaunch launch, CancellationToken ct)
+            {
+                var arguments = launch.Arguments ?? string.Empty;
+                if (arguments.Contains("--list-tests", StringComparison.Ordinal))
+                {
+                    return new ProcessOutcome(0, "The following Tests are available:\n" + listing, string.Empty);
+                }
+
+                var prefix = System.Text.RegularExpressions.Regex.Match(arguments, "LogFilePrefix=([0-9a-f]+)").Groups[1].Value;
+                var resultsDir = System.Text.RegularExpressions.Regex.Match(arguments, "--results-directory \"([^\"]+)\"").Groups[1].Value;
+                await File.WriteAllTextAsync(Path.Combine(resultsDir, prefix + "_net10.0_1.trx"), _trxRuns.Dequeue(), ct);
+                return new ProcessOutcome(0, string.Empty, string.Empty);
+            }
+        }
 
         private static TestSuiteBaseline Unlisted(IReadOnlyList<ProjectShape> projects)
             => new([new CommandListing("dotnet test", KnownTestsListing.Unavailable("listing exited 1"))], projects);

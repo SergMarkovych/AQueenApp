@@ -12,7 +12,8 @@ namespace AQueen.App.Engine.Runtime;
 // and, for a filter on test names, a passed test the filter names. Failure: why the run
 // cannot pass (timed out, no TRX, refused), null otherwise.
 // AB#861: TestsRan counts the TRX results; RanTests and PassedTests name them (TRX test name
-// and Class.Method), and NotExecutedTests the skipped ones (outcome NotExecuted). A journal
+// and Class.Method), and NotExecutedTests the skipped ones (outcome NotExecuted). RunAborted: a
+// TRX ResultSummary says the run did not complete (Aborted, Error, Timeout). A journal
 // entry from before AB#861 replays them as 0 and null.
 internal sealed record CriterionRun(
     int ExitCode,
@@ -21,11 +22,13 @@ internal sealed record CriterionRun(
     int TestsRan = 0,
     IReadOnlyList<string> RanTests = null,
     IReadOnlyList<string> PassedTests = null,
-    IReadOnlyList<string> NotExecutedTests = null);
+    IReadOnlyList<string> NotExecutedTests = null,
+    bool RunAborted = false);
 
 // What a run's TRX files hold. Results counts UnitTestResult elements; Ran, Passed and
-// NotExecuted hold each result's test name and the Class.Method of its test definition.
-internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed, IReadOnlySet<string> NotExecuted);
+// NotExecuted hold each result's test name and the Class.Method of its test definition. Aborted:
+// some TRX's ResultSummary outcome is Aborted, Error or Timeout (e.g. the testhost crashed).
+internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed, IReadOnlySet<string> NotExecuted, bool Aborted);
 
 // AB#843: grades the ExitCodeCheck criteria of one working-tree state by running each
 // criterion's own command, never by another command's exit code.
@@ -174,7 +177,7 @@ internal sealed class CriterionCommands
     // startRun is the TRX run of the same command at run start. A listed test it skipped
     // (NotExecuted) may stay skipped, one it did not run at all (e.g. NUnit [Explicit]) is not
     // required; a test that ran at start and is skipped now fails. Without a readable startRun
-    // every listed test must pass.
+    // that completed (a crashed testhost never reached the rest) every listed test must pass.
     internal static string BaselineShortfall(CriterionRun run, int expected, KnownTestsListing listing, CriterionRun startRun = null)
     {
         ArgumentNullException.ThrowIfNull(run);
@@ -200,7 +203,7 @@ internal sealed class CriterionCommands
                 : $"no test passed (the run-start listing was unavailable: {listing?.Failure ?? "none"})";
         }
 
-        var startRan = startRun is { TestsRan: > 0, RanTests: { } startRanTests } ? startRanTests.ToHashSet(StringComparer.Ordinal) : null;
+        var startRan = startRun is { TestsRan: > 0, RunAborted: false, RanTests: { } startRanTests } ? startRanTests.ToHashSet(StringComparer.Ordinal) : null;
         var startPassedOrFailed = startRan is null
             ? null
             : startRan.Except(startRun.NotExecutedTests ?? [], StringComparer.Ordinal).Concat(startRun.PassedTests ?? []).ToHashSet(StringComparer.Ordinal);
@@ -264,7 +267,8 @@ internal sealed class CriterionCommands
                 results?.Results ?? 0,
                 results is null ? null : [.. results.Ran.Order(StringComparer.Ordinal)],
                 results is null ? null : [.. results.Passed.Order(StringComparer.Ordinal)],
-                results is null ? null : [.. results.NotExecuted.Order(StringComparer.Ordinal)]);
+                results is null ? null : [.. results.NotExecuted.Order(StringComparer.Ordinal)],
+                results?.Aborted ?? false);
         }
         finally
         {
@@ -302,6 +306,7 @@ internal sealed class CriterionCommands
         var ran = new HashSet<string>(StringComparer.Ordinal);
         var passed = new HashSet<string>(StringComparer.Ordinal);
         var notExecuted = new HashSet<string>(StringComparer.Ordinal);
+        var aborted = false;
         foreach (var trxPath in trxPaths)
         {
             if (!File.Exists(trxPath))
@@ -321,6 +326,7 @@ internal sealed class CriterionCommands
             }
 
             XNamespace ns = TrxNamespace;
+            aborted |= trx.Root?.Element(ns + "ResultSummary")?.Attribute("outcome")?.Value is "Aborted" or "Error" or "Timeout";
             var methodNames = trx.Descendants(ns + "UnitTest")
                 .Where(t => t.Attribute("id") is not null)
                 .GroupBy(t => (string)t.Attribute("id"), StringComparer.OrdinalIgnoreCase)
@@ -341,7 +347,7 @@ internal sealed class CriterionCommands
             }
         }
 
-        return (new TrxResults(count, ran, passed, notExecuted), null);
+        return (new TrxResults(count, ran, passed, notExecuted, aborted), null);
     }
 
     private static (bool Passed, string Failure) Grade(TrxResults results, string command)

@@ -216,9 +216,9 @@ internal static class ProjectShapes
     //   property: a guarded property's name, value and Condition
     //   sdk: the Project element's Sdk attribute and each Sdk element
     //   package: a test framework PackageReference id
-    //   reference: every PackageReference / ProjectReference id (compared only when strict)
-    //   content: a hash of the file without comments, references and the ItemGroups only they
-    //   filled (compared only when strict)
+    //   reference: each plain PackageReference / ProjectReference id (compared only when strict)
+    //   content: a hash of the file without comments, plain references and the ItemGroups only
+    //   they filled (compared only when strict); a Remove= or Update= reference item stays in it
     internal static IReadOnlyList<string> Facts(XDocument project)
     {
         ArgumentNullException.ThrowIfNull(project);
@@ -231,10 +231,9 @@ internal static class ProjectShapes
         foreach (var element in project.Descendants())
         {
             var name = element.Name.LocalName;
-            if (ReferenceItems.Any(r => string.Equals(name, r, StringComparison.OrdinalIgnoreCase))
-                && (Attribute(element, "Include") is { Length: > 0 } include ? include : Attribute(element, "Update")) is { Length: > 0 } reference)
+            if (IsPlainReference(element))
             {
-                facts.Add(ReferenceFact + name.ToUpperInvariant() + ":" + reference.ToUpperInvariant());
+                facts.Add(ReferenceFact + name.ToUpperInvariant() + ":" + Attribute(element, "Include").ToUpperInvariant());
             }
 
             if (string.Equals(name, CompileItem, StringComparison.OrdinalIgnoreCase))
@@ -278,11 +277,19 @@ internal static class ProjectShapes
     private static string Content(HashSet<string> facts)
         => facts.FirstOrDefault(f => f.StartsWith(ContentFact, StringComparison.Ordinal)) ?? string.Empty;
 
+    // A PackageReference / ProjectReference that adds a reference: an Include and no Remove or
+    // Update. A Remove= item can take the test adapter away, so it is not one.
+    private static bool IsPlainReference(XElement element)
+        => ReferenceItems.Any(r => string.Equals(element.Name.LocalName, r, StringComparison.OrdinalIgnoreCase))
+            && Attribute(element, "Include").Length > 0
+            && Attribute(element, "Remove").Length == 0
+            && Attribute(element, "Update").Length == 0;
+
     private static string ContentHash(XDocument project)
     {
         var copy = new XDocument(project);
         copy.DescendantNodes().OfType<XComment>().Remove();
-        copy.Descendants().Where(e => ReferenceItems.Any(r => string.Equals(e.Name.LocalName, r, StringComparison.OrdinalIgnoreCase))).Remove();
+        copy.Descendants().Where(IsPlainReference).Remove();
         copy.DescendantNodes().OfType<XText>().Where(t => t is not XCData && string.IsNullOrWhiteSpace(t.Value)).Remove();
         copy.Descendants().Where(e => string.Equals(e.Name.LocalName, "ItemGroup", StringComparison.OrdinalIgnoreCase) && !e.HasElements).Remove();
         var text = copy.Root?.ToString(SaveOptions.DisableFormatting) ?? string.Empty;
