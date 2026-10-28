@@ -1553,7 +1553,9 @@ public sealed class IdeAnt : IExecutionAnt
         foreach (var criterion in contract.SuccessCriteria)
         {
             var pass = await CriteriaEvaluator.PassesAsync(criterion.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
-            results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail));
+            // AB#868: a failed command criterion keeps the grader's reason (AB#861 / AB#868).
+            var reason = !pass && criterion.Check is ExitCodeCheck exitCode ? criterionCommands.FailureOf(exitCode) : null;
+            results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail, reason));
         }
         return results;
     }

@@ -154,6 +154,7 @@ namespace AQueen.Tests.Engine
             var result = await RunnerFor([_tempRoot], ["dotnet test"]).RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Fail)], CancellationToken.None);
 
             Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
+            StringAssert.Contains(result[0].Reason, "test assertions are neutralized");
         }
 
         [TestMethod]

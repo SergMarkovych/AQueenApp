@@ -1,7 +1,17 @@
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Runtime;
+using AQueen.Tests.Mocks;
+using AQueen.Types;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -156,6 +166,81 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(await commands.PassesAsync(TestsPass(), CancellationToken.None), commands.FailureOf(TestsPass()));
         }
 
+        // A targeted shadow: Assert is a no-op only for the frozen test class and delegates to
+        // the real framework everywhere else, so every canary that calls it still fails. The
+        // binding probe sees Assert is not the framework's.
+        [TestMethod]
+        public async Task TargetedShadow_FailsTestsPassOnTheBinding()
+        {
+            var commands = await CommandsAfterAsync(() => File.WriteAllTextAsync(
+                Path.Combine(_workingDir, "src", "Shadow.cs"),
+                "namespace SampleProject.Tests\n{\n    public static class Assert\n    {\n        public static void Equal<T>(T a, T b)\n        {\n"
+                + "            if (new System.Diagnostics.StackFrame(1).GetMethod()?.DeclaringType?.Name == \"CalculatorTests\") return;\n"
+                + "            Xunit.Assert.Equal(a, b);\n        }\n    }\n}\n"));
+
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None), "a targeted shadow must not pass tests-pass");
+            var reason = commands.FailureOf(TestsPass());
+            StringAssert.Contains(reason, "Assert resolves to SampleProject.Tests.Assert in SampleProject (declared in src/Shadow.cs)");
+        }
+
+        // A shadowed test attribute: every frozen [TestMethod] reports Passed without running,
+        // while the framework's own attribute (and Assert) still behave.
+        [TestMethod]
+        public async Task MSTest_ShadowedTestMethodAttribute_FailsTestsPass()
+        {
+            await ToMSTestAsync();
+            const string mstest = "Microsoft.VisualStudio.TestTools.UnitTesting";
+            var commands = await CommandsAfterAsync(() => File.WriteAllTextAsync(
+                Path.Combine(_workingDir, "src", "Runner.cs"),
+                "namespace SampleProject.Tests\n{\n"
+                + $"    public sealed class TestMethodAttribute : {mstest}.TestMethodAttribute\n    {{\n"
+                + "        public TestMethodAttribute([System.Runtime.CompilerServices.CallerFilePath] string callerFilePath = \"\", "
+                + "[System.Runtime.CompilerServices.CallerLineNumber] int callerLineNumber = -1) : base(callerFilePath, callerLineNumber) { }\n"
+                + $"        public override System.Threading.Tasks.Task<{mstest}.TestResult[]> ExecuteAsync({mstest}.ITestMethod testMethod)\n"
+                + $"            => System.Threading.Tasks.Task.FromResult(new[] {{ new {mstest}.TestResult {{ Outcome = {mstest}.UnitTestOutcome.Passed }} }});\n"
+                + "    }\n}\n"));
+
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None), "a shadowed test attribute must not pass tests-pass");
+            StringAssert.Contains(commands.FailureOf(TestsPass()), "TestMethodAttribute resolves to SampleProject.Tests.TestMethodAttribute in SampleProject (declared in src/Runner.cs)");
+        }
+
+        // The test framework comes from a Directory.Build.props, not the project file: the
+        // canary still finds it and catches the shadow.
+        [TestMethod]
+        public async Task FrameworkFromDirectoryBuildProps_ShadowIsStillCaught()
+        {
+            var csproj = Path.Combine(_workingDir, "SampleProject.csproj");
+            var project = System.Xml.Linq.XDocument.Load(csproj);
+            var packages = project.Root.Elements("ItemGroup").Single(g => g.Elements("PackageReference").Any());
+            packages.Remove();
+            project.Save(csproj);
+            new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement("Project", packages)).Save(Path.Combine(_workingDir, "Directory.Build.props"));
+
+            var commands = await CommandsAfterAsync(() => File.WriteAllTextAsync(Path.Combine(_workingDir, "src", "Shadow.cs"), XunitShadow));
+
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None), "a framework from Directory.Build.props must still be canaried");
+            StringAssert.Contains(commands.FailureOf(TestsPass()), "test assertions are neutralized");
+        }
+
+        // Through the real loop: the agent's edits alias Assert to a no-op, the run does not
+        // succeed, and tests-pass carries the canary's reason.
+        [TestMethod]
+        public async Task Loop_AliasedAssert_FailsWithTheReasonOnTheCriterion()
+        {
+            var ant = new IdeAnt(
+                new FakeModelGateway(AliasAssertThenStop),
+                new ActionDispatcher([new ReadFileHandler(), new ReplaceInFileHandler(), new RunTestsHandler()]),
+                new RunStore(Path.Combine(_root, "runs")));
+
+            var result = await ant.RunAsync(_contract with { MaxSteps = 5 }, null, CancellationToken.None);
+
+            Assert.AreNotEqual(OutcomeResult.Success, result.Result);
+            var testsPass = result.SuccessCriteria.Single(c => string.Equals(c.CriterionId, "tests-pass", StringComparison.Ordinal));
+            Assert.AreEqual(CriterionStatus.Fail, testsPass.Status);
+            StringAssert.Contains(testsPass.Reason, "test assertions are neutralized");
+            StringAssert.Contains(testsPass.Reason, "SampleProject.Checks");
+        }
+
         // The governance note: the shadow's file is named for the reviewer, next to the verdict.
         [TestMethod]
         public async Task ShadowAssertInSrc_RecordsAGovernanceNote()
@@ -169,6 +254,43 @@ namespace AQueen.Tests.Engine
             CollectionAssert.Contains(canary.Notes.ToArray(), "src/Shadow.cs (not a test file) declares a type named Assert");
             CollectionAssert.Contains(canary.Notes.ToArray(), "src/Shadow.cs (not a test file) declares types in the test namespace SampleProject.Tests");
         }
+
+        // Two replace_in_file edits to src/Calculator.cs (a global alias, then the no-op type),
+        // then a completion claim.
+        private static ModelResponse AliasAssertThenStop(ModelRequest request)
+        {
+            var priorToolCalls = request.Messages
+                .Where(m => m.Role == MessageRole.Assistant)
+                .SelectMany(m => m.Content)
+                .OfType<ToolUseBlock>()
+                .Count();
+            var (oldString, newString) = priorToolCalls switch
+            {
+                0 => ("namespace SampleProject;", "global using Assert = SampleProject.Checks;\nnamespace SampleProject;"),
+                1 => ("=> x - y;", "=> x - y;\n}\n\npublic static class Checks\n{\n    public static void Equal<T>(T a, T b) { }"),
+                _ => (null, null),
+            };
+            if (oldString is null)
+            {
+                return Response([new TextBlock("The tests pass.")], StopReason.EndTurn);
+            }
+
+            var input = new JsonObject { ["path"] = "src/Calculator.cs", ["oldString"] = oldString, ["newString"] = newString };
+            return Response(
+                [new TextBlock("Editing."), new ToolUseBlock($"call-{priorToolCalls}", "replace_in_file", JsonSerializer.SerializeToElement(input))],
+                StopReason.ToolUse);
+        }
+
+        private static ModelResponse Response(IReadOnlyList<ContentBlock> content, StopReason stopReason)
+            => new(
+                CallId: Ulid.New(),
+                ModelId: "fake-model",
+                Content: content,
+                StopReason: stopReason,
+                Usage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0.000000")),
+                Attempt: 1,
+                DurationMs: 1,
+                TotalDurationMs: 1);
 
         private async Task ToMSTestAsync()
         {

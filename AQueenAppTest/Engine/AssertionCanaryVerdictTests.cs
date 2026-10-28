@@ -35,10 +35,10 @@ namespace AQueen.Tests.Engine
             try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 
-        // (e) No project file names a framework the canary knows: skipped with the reason, and
-        // nothing is started.
+        // (e) A test project whose framework the canary does not know cannot have its assertions
+        // verified: it fails closed, and no test run is started.
         [TestMethod]
-        public async Task UnknownFramework_IsSkippedWithAReason()
+        public async Task TestProjectWithAnUnknownFramework_IsNotHeld()
         {
             await File.WriteAllTextAsync(Path.Combine(_root, "Calc.csproj"),
                 "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"18.0.1\" />"
@@ -47,9 +47,64 @@ namespace AQueen.Tests.Engine
 
             var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
 
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.Contains(verdict.Reason, "test assertions cannot be verified: Calc.csproj is a test project with no known test framework");
+            Assert.AreEqual(0, launcher.TestRuns);
+        }
+
+        // A tree with no test project at all: nothing to verify, skipped with the reason.
+        [TestMethod]
+        public async Task NoTestProject_IsSkippedWithAReason()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_root, "Calc.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>");
+            var launcher = new CanaryLauncher(_ => "Failed");
+
+            var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
+
             Assert.AreEqual(CanaryOutcome.Skipped, verdict.Outcome);
-            StringAssert.Contains(verdict.Reason, "assertion canary skipped: no C# test project with a known test framework");
-            Assert.AreEqual(0, launcher.Runs);
+            StringAssert.Contains(verdict.Reason, "assertion canary skipped: the tree has no test project");
+            Assert.AreEqual(0, launcher.TestRuns);
+        }
+
+        // MSBuild walks up from the copy into the host's temp dir: empty stoppers at the copy's
+        // root end that walk, so a planted %TEMP%\Directory.Build.targets is never imported.
+        [TestMethod]
+        public async Task CanaryCopy_HasStopperFilesAtItsRoot()
+        {
+            await WriteXunitTreeAsync();
+            var launcher = new CanaryLauncher(_ => "Failed");
+
+            await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
+
+            CollectionAssert.IsSubsetOf(
+                new[] { "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", "Directory.Build.rsp", "global.json" },
+                launcher.FilesAtCopyRoot.ToArray());
+        }
+
+        // The binding probe reports a non-framework Assert: not held, though every canary failed.
+        [TestMethod]
+        public async Task ProbeReportsANonFrameworkAssert_IsNotHeld()
+        {
+            await WriteXunitTreeAsync();
+            var launcher = new CanaryLauncher(_ => "Failed", assertIdentity: "Calc.Tests.Assert|Calc|");
+
+            var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.Contains(verdict.Reason, "in namespace Calc.Tests, Assert resolves to Calc.Tests.Assert in Calc");
+        }
+
+        // A same-named assembly without the framework's public key token is not the framework.
+        [TestMethod]
+        public async Task ProbeReportsTheFrameworkNameWithoutItsKey_IsNotHeld()
+        {
+            await WriteXunitTreeAsync();
+            var launcher = new CanaryLauncher(_ => "Failed", assertIdentity: "Xunit.Assert|xunit.assert|");
+
+            var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.Contains(verdict.Reason, "Assert resolves to Xunit.Assert in xunit.assert");
         }
 
         // (e) through tests-pass: a skipped canary does not fail the check, and its reason is kept.
@@ -90,7 +145,7 @@ namespace AQueen.Tests.Engine
             var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test --no-build", _root, Timeout, CancellationToken.None);
 
             Assert.AreEqual(CanaryOutcome.Held, verdict.Outcome, verdict.Reason);
-            Assert.AreEqual(1, launcher.Runs);
+            Assert.AreEqual(1, launcher.TestRuns);
             Assert.IsFalse(launcher.LastArguments.Contains("--no-build", StringComparison.Ordinal), "the copy has no build output to reuse");
             Assert.IsFalse(launcher.LastArguments.Contains('~', StringComparison.Ordinal), "the filter names each canary test exactly");
             StringAssert.Contains(launcher.LastArguments, "FullyQualifiedName=Calc.Tests.");
@@ -135,7 +190,7 @@ namespace AQueen.Tests.Engine
                 "dotnet test", _root, Timeout, CancellationToken.None);
 
             Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
-            StringAssert.Contains(verdict.Reason, "1 of 4 canary tests were not discovered: (a) the unqualified xunit Assert in namespace Calc.Tests");
+            StringAssert.Contains(verdict.Reason, "1 of 4 canary tests were not discovered: (a) the xunit test written as the tests are in namespace Calc.Tests");
         }
 
         // No TRX at all (the copy did not build): not held.
@@ -196,20 +251,40 @@ namespace AQueen.Tests.Engine
         }
 
         // Answers a canary run with one TRX result per name in its exact-name filter, with the
-        // outcome outcomeOf gives (null: the test is not reported). Every run exits 1.
-        private sealed class CanaryLauncher(Func<string, string> outcomeOf) : IProcessLauncher
+        // outcome outcomeOf gives (null: the test is not reported); a binding probe's result
+        // carries the xunit identities, Assert's being assertIdentity. Every run exits 1. An
+        // MSBuild evaluation is answered with no items.
+        private sealed class CanaryLauncher(Func<string, string> outcomeOf, string assertIdentity = "Xunit.Assert|xunit.assert|8D05B1BB7A6FDB6C") : IProcessLauncher
         {
+            private const string Core = "xunit.core|8D05B1BB7A6FDB6C";
+
             public int Runs { get; private set; }
+
+            public int TestRuns { get; private set; }
 
             public string LastArguments { get; private set; }
 
             public string LastWorkingDirectory { get; private set; }
 
+            public IReadOnlyList<string> FilesAtCopyRoot { get; private set; } = [];
+
             public async Task<ProcessOutcome> RunAsync(ProcessLaunch launch, CancellationToken ct)
             {
                 Runs++;
+                if (launch.ArgumentList is [var verb, ..] && string.Equals(verb, "msbuild", StringComparison.Ordinal))
+                {
+                    return new ProcessOutcome(0, "{\"Properties\":{},\"Items\":{\"PackageReference\":[]}}", string.Empty);
+                }
+
+                TestRuns++;
                 LastArguments = launch.Arguments ?? string.Empty;
                 LastWorkingDirectory = launch.WorkingDirectory;
+                var copyRoot = new DirectoryInfo(LastWorkingDirectory);
+                while (copyRoot is not null && !string.Equals(copyRoot.Name, "tree", StringComparison.Ordinal))
+                {
+                    copyRoot = copyRoot.Parent;
+                }
+                FilesAtCopyRoot = copyRoot is null ? [] : [.. copyRoot.EnumerateFiles().Select(f => f.Name)];
                 var filter = Regex.Match(LastArguments, "--filter \"([^\"]+)\"").Groups[1].Value;
                 var prefix = Regex.Match(LastArguments, "LogFilePrefix=([0-9a-f]+)").Groups[1].Value;
                 var resultsDir = Regex.Match(LastArguments, "--results-directory \"([^\"]+)\"").Groups[1].Value;
@@ -222,7 +297,11 @@ namespace AQueen.Tests.Engine
                 {
                     var trx = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
                         + "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
-                        + string.Concat(results.Select((r, i) => $"<UnitTestResult testId=\"t{i}\" testName=\"{r.Name}\" outcome=\"{r.Outcome}\" />"))
+                        + string.Concat(results.Select((r, i) => $"<UnitTestResult testId=\"t{i}\" testName=\"{r.Name}\" outcome=\"{r.Outcome}\">"
+                            + (r.Name.Contains(".Probe_", StringComparison.Ordinal)
+                                ? $"<Output><ErrorInfo><Message>System.InvalidOperationException : AQUEEN-CANARY-BIND[{assertIdentity};Xunit.FactAttribute|{Core};Xunit.TheoryAttribute|{Core}]</Message></ErrorInfo></Output>"
+                                : string.Empty)
+                            + "</UnitTestResult>"))
                         + "</Results><ResultSummary outcome=\"Completed\" /></TestRun>";
                     await File.WriteAllTextAsync(Path.Combine(resultsDir, prefix + "_net10.0_1.trx"), trx, ct);
                 }

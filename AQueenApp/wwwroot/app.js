@@ -3101,6 +3101,21 @@ function criterionStatuses(state) {
   return statuses;
 }
 
+// AB#868: why each failed check failed, when the grader said (e.g. a neutralized Assert),
+// from the same results criterionStatuses reads.
+function criterionReasons(state) {
+  const reasons = new Map();
+  const outcome = state.run.outcome;
+  let results = outcome && Array.isArray(outcome.successCriteria) && outcome.successCriteria.length > 0 ? outcome.successCriteria : null;
+  for (let i = state.ledger.length - 1; !results && i >= 0; i -= 1) {
+    const verification = state.ledger[i].verificationResult;
+    const found = verification && Array.isArray(verification.criteriaResults) ? verification.criteriaResults : [];
+    if (found.length > 0) results = found;
+  }
+  (results || []).forEach((c) => { if (c.reason) reasons.set(c.criterionId, String(c.reason)); });
+  return reasons;
+}
+
 // The contract names the checks; a task recorded without its contract still has the
 // results (outcome.successCriteria, else the last verified step), so those stand in.
 function checkSummary(state) {
@@ -3121,6 +3136,7 @@ function checkSummary(state) {
 
 function renderChecks(state) {
   const summary = checkSummary(state);
+  const reasons = criterionReasons(state);
   const active = isActive(state.run);
   setText($('checks-count'), summary.total && summary.judged ? `${summary.passed} of ${summary.total} passed` : '');
   syncList($('checks'), summary.criteria, (c) => c.id, () => h('li', { class: 'check' }), (li, c) => {
@@ -3133,11 +3149,13 @@ function renderChecks(state) {
     else if (active) { glyph = 'clock'; text = 'Checked after Build'; cls = 'faint'; }
     else { glyph = 'dash'; text = 'Not checked'; cls = 'faint'; }
     const kind = own(CHECK_KINDS, c.checkKind) || String(c.checkKind || '');
-    renderInto(li, JSON.stringify([glyph, c.description, kind, c.holdout]), () => [
+    const reason = result === 'fail' ? reasons.get(c.id) || '' : '';
+    renderInto(li, JSON.stringify([glyph, c.description, kind, c.holdout, reason]), () => [
       h('span', { class: cls }, icon(glyph)),
       h('div', {}, h('div', { class: 'd' }, c.description || c.id),
         h('div', { class: 'k' }, h('span', { class: `r ${cls}` }, text), kind ? ` · ${kind}` : '',
-          c.holdout ? h('span', { title: 'Withheld from the agent; only the Critic evaluates it.' }, ' · hidden from the agent') : null))]);
+          c.holdout ? h('span', { title: 'Withheld from the agent; only the Critic evaluates it.' }, ' · hidden from the agent') : null),
+        reason ? h('div', { class: 'k check-reason' }, reason) : null)]);
   });
   let empty = '';
   if (summary.total === 0) {

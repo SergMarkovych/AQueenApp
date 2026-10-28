@@ -375,6 +375,7 @@ dialog.modal::backdrop { background: var(--scrim); }
 .check .d { font-weight: var(--fw-medium); }
 .check .k { font-size: var(--fs-12); color: var(--text-3); }
 .check .r { font-size: var(--fs-12); font-weight: var(--fw-bold); }
+.check .check-reason { margin-top: var(--sp-1); overflow-wrap: anywhere; }
 .limits { display: grid; gap: var(--sp-3); }
 .meter-row .top { display: flex; justify-content: space-between; font-size: var(--fs-13); }
 .meter-row .top .l { color: var(--text-2); }

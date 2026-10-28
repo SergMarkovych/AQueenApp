@@ -116,10 +116,11 @@ public sealed class ReferenceTestsRunner(
                 continue;
             }
 
-            var pass = await RunOneReferenceCriterion(workingDir, verdict.Invocation, rt.Expected, ct).ConfigureAwait(false);
+            var (pass, reason) = await RunOneReferenceCriterion(workingDir, verdict.Invocation, rt.Expected, ct).ConfigureAwait(false);
             updated.Add(new CriterionResult(
                 criterion.Id,
-                pass ? CriterionStatus.Pass : CriterionStatus.Fail));
+                pass ? CriterionStatus.Pass : CriterionStatus.Fail,
+                reason));
         }
 
         return updated;
@@ -146,7 +147,7 @@ public sealed class ReferenceTestsRunner(
         return updated;
     }
 
-    private async Task<bool> RunOneReferenceCriterion(
+    private async Task<(bool Pass, string Reason)> RunOneReferenceCriterion(
         string workingDir,
         ReferenceTestsInvocation invocation,
         int expected,
@@ -154,7 +155,7 @@ public sealed class ReferenceTestsRunner(
     {
         if (!Directory.Exists(invocation.Source))
         {
-            return false;
+            return (false, null);
         }
 
         var testsDir = Path.Combine(workingDir, "tests");
@@ -163,19 +164,19 @@ public sealed class ReferenceTestsRunner(
             _logger.LogWarning(
                 "Reference tests refused: a mirror target under {TestsDir} resolves outside the working dir.",
                 LogText.Escape(testsDir));
-            return false;
+            return (false, null);
         }
 
         var outcome = await _launcher.RunAsync(CreateLaunch(workingDir, invocation, _timeout), ct).ConfigureAwait(false);
         if (outcome.TimedOut)
         {
             _logger.LogWarning("Reference tests timed out after {Timeout} in {WorkingDir}.", _timeout, LogText.Escape(workingDir));
-            return false;
+            return (false, null);
         }
 
         if (outcome.ExitCode != expected)
         {
-            return false;
+            return (false, null);
         }
 
         // AB#868: the reference tests' Assert must still fail: a src file can shadow it as well.
@@ -183,10 +184,10 @@ public sealed class ReferenceTestsRunner(
         if (canary.Outcome == CanaryOutcome.NotHeld)
         {
             _logger.LogWarning("Reference tests failed in {WorkingDir}: {Reason}", LogText.Escape(workingDir), LogText.Escape(canary.Reason));
-            return false;
+            return (false, canary.Reason);
         }
 
-        return true;
+        return (true, null);
     }
 
     // The policy split the command on whitespace and allowlisted the executable +
