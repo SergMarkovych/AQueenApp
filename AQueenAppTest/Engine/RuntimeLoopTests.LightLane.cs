@@ -431,7 +431,7 @@ namespace AQueen.Tests.Engine
             // Arrange
             var (sampledStore, sampledId, _) = await RunSampledLightRunAsync().ConfigureAwait(false);
             await File.WriteAllTextAsync(_calculatorPath, _originalCalculator).ConfigureAwait(false);
-            var unsampledStore = new RunStore(_runsRoot, ChainSigner());
+            var unsampledStore = SignedLightLaneStore();
             var unsampledAudits = LightLanes.Queue(unsampledStore, sampleRate: 0, corroboration: Corroborated);
             var queen = BuildQueen(
                 new FakeModelGateway(Respond), unsampledStore, new ThrowingMemoryRecall(isArmed: false),
@@ -676,7 +676,7 @@ namespace AQueen.Tests.Engine
 
         private async Task<(RunStore Store, Ulid RunId, LightLaneAuditRequest Request)> RunSampledLightRunAsync(IRunAcceptanceRecorder acceptance = null)
         {
-            var runStore = new RunStore(_runsRoot, ChainSigner());
+            var runStore = SignedLightLaneStore();
             var audits = LightLanes.Queue(runStore, sampleRate: 1.0);
             var queen = BuildQueen(
                 new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),

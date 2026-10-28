@@ -30,7 +30,13 @@ public sealed record LightLaneAuditRequest(
     IReadOnlyList<ProvenanceCheckResult>? Provenance,
     string? MemoryUnavailableReason,
     RubricEvidence? RubricEvidence,
-    AcceptanceDecision Decision);
+    AcceptanceDecision Decision)
+{
+    // AB#847: set when the request is rebuilt from the run tree on start, without the rubric
+    // evidence or memory provenance the run was decided on (neither is persisted): its audit
+    // never passes, and the superseding decision names this reason.
+    public string? ReviewReason { get; init; }
+}
 
 // ADR-0023 D5: the post-hoc audit sample. TrySubmitAsync runs on the run's path: it samples
 // and enqueues; the judge runs later on LightLaneAuditService, off the critical path. force
@@ -61,7 +67,7 @@ public sealed class LightLaneAuditQueue(
 
     private const string SampleDomain = "aqueen-light-lane-audit-sample-v1";
 
-    private readonly double _sampleRate = (policy ?? throw new ArgumentNullException(nameof(policy))).Value.SampleRate;
+    private readonly AcceptancePolicy _policy = (policy ?? throw new ArgumentNullException(nameof(policy))).Value;
 
     private readonly Channel<LightLaneAuditRequest> _channel = Channel.CreateBounded<LightLaneAuditRequest>(
         new BoundedChannelOptions(Capacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
@@ -88,9 +94,10 @@ public sealed class LightLaneAuditQueue(
 
     // Startup: no marker is trusted. For every finished Light run whose sealed decision
     // verifies and is an accepted lane skip, and that has no verified audit record, IsDueAsync
-    // is recomputed; a due run, or one with an unverifiable audit file (planted),
-    // is rebuilt from its run tree and queued. The rebuilt request carries no rubric
-    // evidence or provenance (neither is persisted), so the judge sees the ledger and diff.
+    // is recomputed; a due run, or one with an unverifiable audit file (planted) or outcome.json,
+    // is rebuilt from its run tree and queued; one whose outcome.json cannot be read is
+    // superseded into ReviewQueue here, without the judge. The rebuilt request carries no rubric
+    // evidence or provenance (neither is persisted), so its audit cannot pass the run (AB#847).
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "One unreadable run must not stop the scan of the others; it is logged.")]
     public async Task<int> RederiveAsync(CancellationToken ct)
@@ -137,7 +144,7 @@ public sealed class LightLaneAuditQueue(
             return true;
         }
 
-        return await IsSampledAsync(signer, runId, _sampleRate, ct).ConfigureAwait(false);
+        return await IsSampledAsync(signer, runId, _policy.SampleRate, ct).ConfigureAwait(false);
     }
 
     internal static async Task<bool> IsSampledAsync(ILedgerChainSigner signer, Ulid runId, double rate, CancellationToken ct)
@@ -159,21 +166,51 @@ public sealed class LightLaneAuditQueue(
 
     private async Task<LightLaneAuditRequest?> RederiveOneAsync(Ulid runId, CancellationToken ct)
     {
-        if (!runStore.HasOutcome(runId))
+        // AB#847: the Queen writes outcome.json before it seals acceptance.json, so a run with a
+        // sealed decision has finished, and one without is mid-flight or was never decided.
+        // outcome.json is not the gate: deleting it must not skip the audit.
+        if (!File.Exists(Path.Combine(runStore.RunDirectory(runId), "acceptance.json")))
         {
-            return null;
-        }
-        var outcome = await runStore.ReadOutcomeAsync(runId, ct).ConfigureAwait(false);
-        if (outcome.Lane != GovernanceLane.Light)
-        {
+            // The Queen records the row's verdict only after sealing acceptance.json, so a row
+            // with a verdict and no file means the file was deleted: the row moves to review.
+            if (acceptance.Recorded(runId) is not null)
+            {
+                logger.LogError("Run {RunId} has a recorded acceptance verdict but no acceptance.json; it is served for human review.", runId);
+                await RecordServedAsync(runId, ct).ConfigureAwait(false);
+            }
             return null;
         }
 
         var decision = await runStore.ReadVerifiedAcceptanceAsync(runId, ct).ConfigureAwait(false);
         if (decision is null)
         {
-            logger.LogWarning("Light run {RunId} has no verifiable sealed acceptance decision; no audit is derived.", runId);
+            // No verified decision leaves nothing to anchor an audit record to (ADR-0023 D5); the
+            // run row follows what the run API serves for it, never a stale "accepted".
+            logger.LogError(
+                "Run {RunId} has a sealed acceptance decision that does not verify; no audit is derived and it is served for human review.",
+                runId);
+            await RecordServedAsync(runId, ct).ConfigureAwait(false);
             return null;
+        }
+
+        // Only a verified outcome's Lane can rule a run out. One that does not verify, is
+        // missing, or cannot be read falls through to the sealed decision, which says whether
+        // L2 was skipped by lane.
+        var read = await runStore.TryReadOutcomeAsync(runId, ct).ConfigureAwait(false);
+        if (read is { Verified: true } && read.Outcome.Lane != GovernanceLane.Light)
+        {
+            return null;
+        }
+        var outcomeMissing = read is null && !runStore.HasOutcome(runId);
+        if (read is null)
+        {
+            logger.LogWarning(
+                "Run {RunId} has an outcome.json that is {OutcomeState}; its sealed decision decides the audit.",
+                runId, outcomeMissing ? "missing" : "unreadable");
+        }
+        else if (!read.Verified)
+        {
+            logger.LogWarning("Run {RunId} has an outcome.json that does not verify; its Lane is not trusted.", runId);
         }
 
         var (exists, existing) = await runStore.ReadAcceptanceAuditAsync(runId, ct).ConfigureAwait(false);
@@ -187,24 +224,71 @@ public sealed class LightLaneAuditQueue(
         if (!exists
             && (decision.Verdict != AcceptanceVerdict.Accepted || !AcceptanceDecisionFactory.IsSkippedByLane(decision.GateL2)))
         {
+            if (read is not { Verified: true })
+            {
+                logger.LogWarning("Run {RunId}: its sealed decision is not an accepted lane skip, so no Light-lane audit is due.", runId);
+            }
+            return null;
+        }
+
+        if (read is null)
+        {
+            var reason = outcomeMissing ? LightLaneAuditor.OutcomeMissingReason : LightLaneAuditor.OutcomeUnreadableReason;
+            await SupersedeUnreadableOutcomeAsync(runId, decision, reason, tampered: exists, ct).ConfigureAwait(false);
             return null;
         }
 
         var contract = await runStore.ReadContractAsync(runId, ct).ConfigureAwait(false);
-        if (!exists && !await IsDueAsync(runId, contract, ct).ConfigureAwait(false))
+        if (!exists && read.Verified && !await IsDueAsync(runId, contract, ct).ConfigureAwait(false))
         {
             return null;
         }
 
         // The Queen judged the Ant's steps only; the compiler's step-0 control-plane events are
         // dropped so the rebuilt evidence (logs ref) matches the bundle the run sealed.
+        var outcome = read.Outcome;
         var ledger = ControlPlaneLedger.ExecutionSteps(await runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false));
         var diff = await runStore.ReadDiffSnapshotAsync(runId, ct).ConfigureAwait(false);
         var (evidence, _) = AQueen.App.Engine.Deliberation.Queen.BuildEvidenceBundle(runId, contract, diff, ledger, decision.CreatedAt);
         return new LightLaneAuditRequest(
             runId, contract, ledger, outcome.Result, outcome.SuccessCriteria, diff,
             new AcceptanceInputs(evidence, decision.FalseCompletionGuard.EvidencePresent, decision.Attempt, decision.MaxAttempts),
-            null, outcome.MemoryUnavailableReason, null, decision);
+            null, outcome.MemoryUnavailableReason, null, decision)
+        {
+            ReviewReason = read.Verified ? LightLaneAuditor.RederivedReason : LightLaneAuditor.OutcomeUnverifiedReason,
+        };
+    }
+
+    // AB#847: an accepted lane skip whose outcome.json cannot be read leaves the judge nothing
+    // to judge, so it is not judged: the sealed decision is superseded into ReviewQueue with L2
+    // recorded as the lane skip it was. Corrupting outcome.json is no way around the audit.
+    private async Task SupersedeUnreadableOutcomeAsync(
+        Ulid runId, AcceptanceDecision decision, string reason, bool tampered, CancellationToken ct)
+    {
+        var auditedAt = DateTimeOffset.UtcNow;
+        var version = LightLaneAuditor.ReviewPolicyVersion(_policy.Version, reason);
+        var superseding = AcceptanceDecisionFactory.SupersedeForReview(decision, decision.GateL2, version, auditedAt);
+        await LightLaneAuditor.SealAsync(runStore, acceptance, runId, decision, decision.GateL2, superseding, tampered, auditedAt, ct)
+            .ConfigureAwait(false);
+        logger.LogWarning("Run {RunId}: outcome.json {AuditReason}; human review. Acceptance moves to the review queue.", runId, reason);
+    }
+
+    // AB#847: the run row set to what GET /api/runs/{id}/acceptance serves; an acceptance.json
+    // that no longer parses (or is gone) reads as awaiting review, never as accepted.
+    private async Task RecordServedAsync(Ulid runId, CancellationToken ct)
+    {
+        AQueen.App.Business.Run.ServedAcceptance? served;
+        try
+        {
+            served = await AQueen.App.Business.Run.ServedAcceptance.ReadAsync(runStore, runId, ct).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            served = null;
+        }
+        acceptance.Record(
+            runId,
+            served?.Summary ?? new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, EvidencePresent: false));
     }
 }
 
@@ -217,7 +301,9 @@ public interface ILightLaneAuditor
 // writes acceptance-audit.json. A finding (L2 fail on the L1 pass) carries a superseding
 // ReviewQueue decision. An audit file already in place that does not verify was planted by
 // run code: that is tampering, recorded and superseded into ReviewQueue, never swallowed. A
-// verified one means this audit already ran (a restart after the write). The sealed
+// re-derived request judges without its rubric evidence or provenance, so whatever it scores
+// it is superseded into ReviewQueue for a human (AB#847); its L2 fail is still a finding. An
+// audit file that verifies means this audit already ran (a restart after the write). The sealed
 // acceptance.json is never rewritten.
 public sealed class LightLaneAuditor(
     Critic critic,
@@ -227,6 +313,16 @@ public sealed class LightLaneAuditor(
     ILogger<LightLaneAuditor> logger) : ILightLaneAuditor
 {
     internal const string AuditPolicySuffix = "+audit";
+
+    // AB#847: why a superseding decision is in the review queue, after AuditPolicySuffix and a
+    // colon, as the lane fallback reason follows the Light policy version.
+    internal const string RederivedReason = "rederived";
+
+    internal const string OutcomeUnverifiedReason = "outcome-unverified";
+
+    internal const string OutcomeUnreadableReason = "outcome-unreadable";
+
+    internal const string OutcomeMissingReason = "outcome-missing";
 
     private readonly string _policyVersion = (policy ?? throw new ArgumentNullException(nameof(policy))).Value.Version;
 
@@ -249,34 +345,12 @@ public sealed class LightLaneAuditor(
             .ConfigureAwait(false);
 
         var auditedAt = DateTimeOffset.UtcNow;
-        var version = _policyVersion + AuditPolicySuffix;
-        var superseding = tampered
+        var version = ReviewPolicyVersion(_policyVersion, request.ReviewReason);
+        var superseding = tampered || request.ReviewReason is not null
             ? AcceptanceDecisionFactory.SupersedeForReview(request.Decision, gateL2, version, auditedAt)
             : AcceptanceDecisionFactory.SupersedeOnAudit(request.Decision, gateL2, version, auditedAt);
-        var record = new AcceptanceAuditRecord(
-            AuditsDecisionId: request.Decision.DecisionId,
-            AuditsLedgerEventRef: request.Decision.LedgerEventRef,
-            GateL2: gateL2,
-            Finding: superseding is not null,
-            AuditedAt: auditedAt,
-            Decision: superseding,
-            Tampered: tampered);
-
-        // AB#839: a superseding record changes the verdict the run API serves only once it
-        // verifies against the sealed decision, so the run row is cleared first and then set
-        // to whichever verdict the API will serve.
-        if (superseding is not null)
-        {
-            acceptance.Clear(request.RunId);
-        }
-
-        var sealedRecord = await runStore.WriteAcceptanceAuditAsync(request.RunId, record, ct, replaceUnverified: tampered)
+        var sealedRecord = await SealAsync(runStore, acceptance, request.RunId, request.Decision, gateL2, superseding, tampered, auditedAt, ct)
             .ConfigureAwait(false);
-        if (superseding is not null)
-        {
-            var honoured = await runStore.VerifyAcceptanceAuditAsync(request.Decision, sealedRecord, ct).ConfigureAwait(false);
-            acceptance.Record(request.RunId, RunAcceptanceSummary.Served(request.Decision, honoured ? sealedRecord : null));
-        }
 
         if (tampered)
         {
@@ -284,11 +358,61 @@ public sealed class LightLaneAuditor(
                 "Run {RunId} had an unverifiable acceptance-audit.json before its audit (tampering); acceptance moves to the review queue.",
                 request.RunId);
         }
+        else if (request.ReviewReason is { } reason && gateL2.Status != GateL2Status.Fail)
+        {
+            logger.LogWarning(
+                "Re-derived Light-lane audit on run {RunId} ({AuditReason}) judged without its rubric evidence or provenance; acceptance moves to the review queue.",
+                request.RunId, reason);
+        }
         else if (sealedRecord.Finding)
         {
             logger.LogWarning(
                 "Light-lane audit finding on run {RunId}: L2 {Status} on an L1 pass; acceptance moves to the review queue.",
                 request.RunId, gateL2.Status);
+        }
+        return sealedRecord;
+    }
+
+    internal static string ReviewPolicyVersion(string policyVersion, string? reason)
+        => reason is null ? policyVersion + AuditPolicySuffix : policyVersion + AuditPolicySuffix + ":" + reason;
+
+    // Writes the audit record against the sealed decision it audits. AB#839: a superseding
+    // record changes the verdict the run API serves only once it verifies against the sealed
+    // decision, so the run row is cleared first and then set to whichever verdict the API serves.
+    internal static async Task<AcceptanceAuditRecord> SealAsync(
+        RunStore runStore,
+        IRunAcceptanceRecorder acceptance,
+        Ulid runId,
+        AcceptanceDecision decision,
+        GateL2Result gateL2,
+        AcceptanceDecision? superseding,
+        bool tampered,
+        DateTimeOffset auditedAt,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(runStore);
+        ArgumentNullException.ThrowIfNull(acceptance);
+        ArgumentNullException.ThrowIfNull(decision);
+        var record = new AcceptanceAuditRecord(
+            AuditsDecisionId: decision.DecisionId,
+            AuditsLedgerEventRef: decision.LedgerEventRef,
+            GateL2: gateL2,
+            Finding: superseding is not null,
+            AuditedAt: auditedAt,
+            Decision: superseding,
+            Tampered: tampered);
+
+        if (superseding is not null)
+        {
+            acceptance.Clear(runId);
+        }
+
+        var sealedRecord = await runStore.WriteAcceptanceAuditAsync(runId, record, ct, replaceUnverified: tampered)
+            .ConfigureAwait(false);
+        if (superseding is not null)
+        {
+            var honoured = await runStore.VerifyAcceptanceAuditAsync(decision, sealedRecord, ct).ConfigureAwait(false);
+            acceptance.Record(runId, RunAcceptanceSummary.Served(decision, honoured ? sealedRecord : null));
         }
         return sealedRecord;
     }

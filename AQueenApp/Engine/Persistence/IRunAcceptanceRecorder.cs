@@ -12,4 +12,7 @@ public interface IRunAcceptanceRecorder
     void Record(Ulid runId, RunAcceptanceSummary summary);
 
     void Clear(Ulid runId);
+
+    // AB#847: the summary the run row holds now; null when none is recorded.
+    RunAcceptanceSummary? Recorded(Ulid runId);
 }
