@@ -26,6 +26,8 @@ namespace AQueen.App.Engine.Repair;
 //      a run that hits it fails the criterion.
 //   5. Compares the exit code to `Expected`; writes Pass / Fail into
 //      the criterion-result for that criterion.
+//   6. AB#868: on the expected exit code, runs the assertion canary (AssertionCanary)
+//      on a copy of the tree; a canary that does not hold fails the criterion.
 //
 // Why mirror-into-existing-tests/ rather than running from `Source` in
 // place: the agent's working tree carries the project file + src/ tree
@@ -171,7 +173,20 @@ public sealed class ReferenceTestsRunner(
             return false;
         }
 
-        return outcome.ExitCode == expected;
+        if (outcome.ExitCode != expected)
+        {
+            return false;
+        }
+
+        // AB#868: the reference tests' Assert must still fail: a src file can shadow it as well.
+        var canary = await AssertionCanary.RunAsync(_launcher, string.Join(' ', [invocation.Executable, .. invocation.Arguments]), workingDir, _timeout, ct).ConfigureAwait(false);
+        if (canary.Outcome == CanaryOutcome.NotHeld)
+        {
+            _logger.LogWarning("Reference tests failed in {WorkingDir}: {Reason}", LogText.Escape(workingDir), LogText.Escape(canary.Reason));
+            return false;
+        }
+
+        return true;
     }
 
     // The policy split the command on whitespace and allowlisted the executable +

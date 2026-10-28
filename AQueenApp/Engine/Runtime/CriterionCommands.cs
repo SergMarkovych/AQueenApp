@@ -49,6 +49,8 @@ internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOn
 // loop's exit code, and then its own TRX run too (VSTest exits 0 when no test is available);
 // in that run at least one test ran, and every test the command listed at run start ran and
 // passed. When the run-start listing failed, at least one passed test is required instead.
+// AB#868: then the assertion canary (AssertionCanary) must hold on a copy of the tree: a
+// shadowed Assert or a runner that reports no failure fails the check.
 // One instance per tree state; not thread-safe.
 internal sealed class CriterionCommands
 {
@@ -71,6 +73,8 @@ internal sealed class CriterionCommands
     private readonly Dictionary<string, CriterionRun> _runs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _failures = new(StringComparer.Ordinal);
     private readonly Dictionary<bool, IReadOnlyList<string>> _projectViolations = [];
+    private readonly Func<string, CancellationToken, Task<CanaryVerdict>> _canary;
+    private readonly Dictionary<string, CanaryVerdict> _canaries = new(StringComparer.Ordinal);
 
     private CriterionCommands(
         string testCommand,
@@ -78,7 +82,8 @@ internal sealed class CriterionCommands
         IReadOnlyList<string> runTestsCommands,
         Func<string, CancellationToken, Task<CriterionRun>> run,
         string workingDir,
-        TestSuiteBaseline suite)
+        TestSuiteBaseline suite,
+        Func<string, CancellationToken, Task<CanaryVerdict>> canary)
     {
         _plainTestCommands = runTestsCommands
             .Append(testCommand)
@@ -90,6 +95,7 @@ internal sealed class CriterionCommands
         _run = run;
         _workingDir = workingDir;
         _suite = suite ?? TestSuiteBaseline.None;
+        _canary = canary;
     }
 
     public static TimeSpan DefaultRunTimeout { get; } = new ContractBudgetOptions().CriterionRunTimeout;
@@ -98,12 +104,15 @@ internal sealed class CriterionCommands
     // this tree state, null when unknown. run: how a criterion command is executed; by
     // default RunAsync in the contract's working dir, bounded by DefaultRunTimeout.
     // suite: the run-start suite for RequireBaselineTests checks; null grades them as if
-    // the listing had failed and with no project file to compare.
+    // the listing had failed and with no project file to compare. canary: how the AB#868
+    // assertion canary runs for a RequireBaselineTests command; by default AssertionCanary.RunAsync
+    // over the contract's working dir, bounded by DefaultRunTimeout.
     public static CriterionCommands For(
         ExecutionContract contract,
         int? testExitCode,
         Func<string, CancellationToken, Task<CriterionRun>> run = null,
-        TestSuiteBaseline suite = null)
+        TestSuiteBaseline suite = null,
+        Func<string, CancellationToken, Task<CanaryVerdict>> canary = null)
     {
         ArgumentNullException.ThrowIfNull(contract);
         var workingDir = contract.Environment.WorkingDir;
@@ -113,7 +122,8 @@ internal sealed class CriterionCommands
             TriviallyTrueCriteria.RunTestsCommands(contract),
             run ?? ((command, ct) => RunAsync(ProcessLauncher.Shared, command, workingDir, DefaultRunTimeout, ct)),
             workingDir,
-            suite);
+            suite,
+            canary ?? ((command, ct) => AssertionCanary.RunAsync(ProcessLauncher.Shared, command, workingDir, DefaultRunTimeout, ct)));
     }
 
     public async Task<bool> PassesAsync(ExitCodeCheck check, CancellationToken ct)
@@ -158,8 +168,29 @@ internal sealed class CriterionCommands
             return Fail(command, shortfall);
         }
 
-        return ProjectViolations(strict: !listing.Listed) is not { Count: > 0 } violations
-            || Fail(command, "a project file changed which tests are built or run: " + string.Join("; ", violations));
+        if (ProjectViolations(strict: !listing.Listed) is { Count: > 0 } violations)
+        {
+            return Fail(command, "a project file changed which tests are built or run: " + string.Join("; ", violations));
+        }
+
+        // AB#868: last, as it builds a copy of the tree: the tests' Assert must still fail.
+        if (!_canaries.TryGetValue(command, out var canary))
+        {
+            canary = await _canary(check.Command.Trim(), ct).ConfigureAwait(false);
+            _canaries[command] = canary;
+        }
+
+        return canary.Outcome != CanaryOutcome.NotHeld || Fail(command, canary.Reason);
+    }
+
+    // AB#868: the assertion canary of this check's command, null when it did not run (the check
+    // failed earlier or has no RequireBaselineTests). Its Notes are for the reviewer.
+    public CanaryVerdict CanaryOf(ExitCodeCheck check)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+        return string.IsNullOrWhiteSpace(check.Command)
+            ? null
+            : _canaries.GetValueOrDefault(TestBaseline.NormalizeCommand(check.Command));
     }
 
     // Why the last grading of this check's command failed, null when it passed, was never

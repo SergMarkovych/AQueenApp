@@ -53,6 +53,10 @@ internal static class TriviallyTrueCriteria
     public static bool HasFilter(ExitCodeCheck check)
         => check is not null && !string.IsNullOrWhiteSpace(check.Command) && FilterFlag.IsMatch(check.Command);
 
+    // AB#868: the command with each --filter argument removed.
+    public static string WithoutFilter(string command)
+        => string.IsNullOrWhiteSpace(command) ? command : FilterArgument.Replace(command, " ");
+
     public static bool WithinRunTestsBound(ExitCodeCheck check, IEnumerable<string> runTestsCommands)
     {
         ArgumentNullException.ThrowIfNull(runTestsCommands);

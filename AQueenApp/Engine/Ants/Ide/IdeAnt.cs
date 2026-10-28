@@ -83,6 +83,9 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#861: the journal kind of the run-start suite (TestSuiteBaseline), at step 0.
     private const string TestSuiteBaselineKind = "test-suite-baseline";
 
+    // AB#868: the journal kind of one assertion canary run, suffixed with the command.
+    private const string AssertionCanaryKind = "assertion-canary ";
+
     private const string Gate1ActorId = "gate1";
     private const string Gate1Tool = "gate_verdict";
 
@@ -1494,7 +1497,14 @@ public sealed class IdeAnt : IExecutionAnt
                     t => CriterionCommands.RunAsync(_launcher, command, workingDir, runTimeout(), t), token)
                 .ConfigureAwait(false);
             return run;
-        }, suite);
+        }, suite, async (command, token) =>
+        {
+            var (canary, _) = await journal
+                .RunActivityAsync(step, AssertionCanaryKind + TestBaseline.NormalizeCommand(command),
+                    t => AssertionCanary.RunAsync(_launcher, command, workingDir, runTimeout(), t), token)
+                .ConfigureAwait(false);
+            return canary;
+        });
     }
 
     // AB#861: the run-start suite the RequireBaselineTests criteria are graded against,
@@ -1526,7 +1536,8 @@ public sealed class IdeAnt : IExecutionAnt
     {
         var workingDir = contract.Environment.WorkingDir;
         return CriterionCommands.For(contract, testExitCode,
-            (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token), suite);
+            (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token), suite,
+            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token));
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
