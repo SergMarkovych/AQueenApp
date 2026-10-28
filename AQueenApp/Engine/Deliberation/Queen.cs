@@ -469,7 +469,7 @@ public sealed class Queen
 
     // The pin is read only from the chain-verified ledger: the journal and contract.json are
     // unsigned, so a planted journal key can never route a run into the compiler. Under Live, any
-    // signed control-plane event pins the run Compiled. Under Off or Shadow (the kill switch) only
+    // signed compiler event pins the run Compiled (AB#849's run.started is not one). Under Off or Shadow (the kill switch) only
     // a signed contract.compiled does, and then as a replay of that verified contract; nothing is
     // compiled or asked afresh. A run with a contract.json or Ant journal entries and no such
     // event is Planned; anything else has not deliberated yet. The run-start test baseline is not
@@ -480,7 +480,9 @@ public sealed class Queen
         var ledger = await _runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
         var signed = _runStore.HasLedgerSigner && ledger.All(e => e.EntryHmac is not null);
         var events = signed
-            ? ledger.Where(e => ControlPlaneLedger.IsControlPlane(e) && e.RunId.Equals(runId)).ToList()
+            ? ledger.Where(e => ControlPlaneLedger.IsControlPlane(e)
+                && string.Equals(e.ActorId, ControlPlaneLedger.CompilerActorId, StringComparison.Ordinal)
+                && e.RunId.Equals(runId)).ToList()
             : [];
 
         if (_compilerMode == ContractCompilerMode.Live && events.Count > 0)

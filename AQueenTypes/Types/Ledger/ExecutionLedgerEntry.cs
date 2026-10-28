@@ -35,4 +35,10 @@ public sealed record ExecutionLedgerEntry(
     // last so pre-AB#754 lines deserialize unchanged and are read as legacy/unchained
     // (not tampered). The key is never stored here — it comes from ISecretProvider.
     string? PrevHash = null,
-    string? EntryHmac = null);
+    string? EntryHmac = null,
+    // AB#849: the run journal's head (seq and mac of its last line) when this entry was
+    // appended. Inside the signed payload, so a resume can require the journal to still hold
+    // that line: a journal cut back below it is untrusted. Null when no journal line existed,
+    // and on entries written before AB#849 (their runs' journals are unsigned, so untrusted).
+    long? JournalSeq = null,
+    string? JournalMac = null);

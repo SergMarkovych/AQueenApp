@@ -425,6 +425,102 @@ public class SignedJournalTests
         CollectionAssert.AreEqual(new[] { 0, 1, 2 }, entries.Select(e => e.StepNumber).ToArray());
     }
 
+    // Steps 1..steps: each step journals clock + verify, then its signed ledger entry, which
+    // records the journal head at that point.
+    private static async Task<RunStore> RunStepsAsync(RunStore store, Ulid runId, int steps)
+    {
+        await store.AppendActivityAsync(Entry(runId, 0, "baseline", "{}"), CancellationToken.None);
+        for (var step = 1; step <= steps; step++)
+        {
+            await store.AppendActivityAsync(Entry(runId, step, "clock", "1"), CancellationToken.None);
+            await store.AppendActivityAsync(Entry(runId, step, VerifyKind, "{\"exitCode\":1}"), CancellationToken.None);
+            await store.AppendLedgerEntryAsync(LedgerEntries.For(runId, step), CancellationToken.None);
+        }
+        return store;
+    }
+
+    [TestMethod]
+    public async Task LedgerEntries_RecordTheJournalHead()
+    {
+        // Arrange
+        var store = SignedRunStores.Create(_root);
+        var runId = Ulid.New();
+        await RunStepsAsync(store, runId, 2);
+        var lines = await LinesAsync(store, runId);
+
+        // Act
+        var ledger = await store.ReadLedgerAsync(runId, CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(5L, ledger[^1].JournalSeq);
+        Assert.AreEqual(JsonNode.Parse(lines[4])["mac"].GetValue<string>(), ledger[^1].JournalMac);
+    }
+
+    [TestMethod]
+    public async Task JournalCutBackBelowTheLedgersHead_IsUntrusted()
+    {
+        // Arrange — AB#849 rollback: a valid prefix (the end of step 1) while the ledger records
+        // step 3. The chain alone verifies; the ledger's recorded head does not.
+        var store = SignedRunStores.Create(_root);
+        var runId = Ulid.New();
+        await RunStepsAsync(store, runId, 3);
+        var lines = await LinesAsync(store, runId);
+        await WriteLinesAsync(store, runId, lines.Take(3));
+
+        // Act / Assert
+        var ex = await Assert.ThrowsExactlyAsync<JournalVerificationException>(() => ReadAsync(store, runId));
+        StringAssert.Contains(ex.Message, "cut back");
+        await Assert.ThrowsExactlyAsync<JournalVerificationException>(
+            () => store.AppendActivityAsync(Entry(runId, 2, "clock", "1"), CancellationToken.None),
+            "a cut-back journal is never extended");
+        await Assert.ThrowsExactlyAsync<JournalVerificationException>(
+            () => store.AppendLedgerEntryAsync(LedgerEntries.For(runId, 4), CancellationToken.None),
+            "nor re-anchored by a new ledger entry");
+    }
+
+    [TestMethod]
+    public async Task JournalAheadOfTheLedger_IsTrusted()
+    {
+        // Arrange — the journal runs ahead of the ledger between a step's activities and its entry.
+        var store = SignedRunStores.Create(_root);
+        var runId = Ulid.New();
+        await RunStepsAsync(store, runId, 2);
+        await store.AppendActivityAsync(Entry(runId, 3, "clock", "1"), CancellationToken.None);
+
+        // Act
+        var entries = await ReadAsync(store, runId);
+
+        // Assert
+        Assert.AreEqual(6, entries.Count);
+    }
+
+    [TestMethod]
+    public async Task JournalReplacedAtTheLedgersSeq_IsUntrusted()
+    {
+        // Arrange — same length at the anchor, but a different line there (another run's signed
+        // journal of the same shape cannot match the mac either).
+        var store = SignedRunStores.Create(_root);
+        var runId = Ulid.New();
+        await RunStepsAsync(store, runId, 1);
+        var other = SignedRunStores.Create(Path.Combine(_root, "other"));
+        await other.AppendActivityAsync(Entry(runId, 0, "baseline", "{\"other\":1}"), CancellationToken.None);
+        await other.AppendActivityAsync(Entry(runId, 1, "clock", "2"), CancellationToken.None);
+        await other.AppendActivityAsync(Entry(runId, 1, VerifyKind, "{\"exitCode\":0}"), CancellationToken.None);
+        File.Copy(JournalPath(other, runId), JournalPath(store, runId), overwrite: true);
+        Assert.AreEqual(3, (await LinesAsync(store, runId)).Count, "a validly chained journal of the same length");
+
+        // Act / Assert
+        await Assert.ThrowsExactlyAsync<JournalVerificationException>(() => ReadAsync(store, runId));
+    }
+
+    [TestMethod]
+    public void JournalSigner_WithoutALedgerChainSigner_IsRefused()
+    {
+        // Act / Assert — the journal's anchor is the chained ledger.
+        Assert.ThrowsExactly<ArgumentException>(
+            () => new RunStore(_root, journalSigner: new HmacJournalSigner(SignedRunStores.LedgerSigner())));
+    }
+
     [TestMethod]
     public async Task NoJournal_ReadsEmpty()
     {

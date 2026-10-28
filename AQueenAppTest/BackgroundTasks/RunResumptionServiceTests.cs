@@ -380,6 +380,26 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task Scan_JournalCutBelowTheLedgersRecordedHead_IsNotResumed_AndFailsOnTheJournal()
+        {
+            // Arrange — AB#849: step 1's ledger entry records the journal head; run code then
+            // empties the journal (a valid, empty chain) and the host dies.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(runId), 1), CancellationToken.None).ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), RunStore.JournalFileName), string.Empty).ConfigureAwait(false);
+            var queue = new RunQueue();
+
+            // Act
+            await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, enqueued.Count);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.JournalFailedReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
         public async Task Scan_OversizedOutcomeFile_IsNotTrusted_AndTheRunFails()
         {
             // Arrange — a valid outcome padded past the 1 MiB cap (trailing whitespace is valid JSON),

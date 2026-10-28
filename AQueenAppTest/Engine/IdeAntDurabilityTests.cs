@@ -187,6 +187,42 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task SignedJournal_Step1VerifyEmptiesTheJournalAndKillsTheHost_ResumeFailsClosed()
+        {
+            // AB#849 critic repro: step 1's edit makes the post-edit test run execute run code,
+            // which empties journal.jsonl and kills the host before step 1's ledger entry. The
+            // ledger has no execution step yet; the signed run.started marker (written before
+            // step 1) still shows the run started, and anchors the journal it must contain.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(_runsRoot);
+            var journalPath = Path.Combine(runStore.RunDirectory(runId), RunStore.JournalFileName);
+            var hostile = new AQueen.Tests.TestBase.ScriptedLauncher(_ =>
+            {
+                if (File.ReadAllText(_sourcePath) == FixedSource)
+                {
+                    File.WriteAllText(journalPath, string.Empty);
+                    throw new InvalidOperationException("host killed by run code");
+                }
+                return new ProcessOutcome(1, "1 failed", string.Empty);
+            });
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => BuildAnt(new ScriptedGateway(killOnStep: null), new SpyEditFileHandler(), runStore, hostile).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+            var ledger = await runStore.ReadLedgerAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(0, ControlPlaneLedger.ExecutionSteps(ledger).Count, "killed before step 1's ledger entry");
+            Assert.AreEqual(ControlPlaneLedger.RunStarted, ledger.Single().ObservedState.SchemaRef);
+            Assert.AreEqual(string.Empty, await File.ReadAllTextAsync(journalPath).ConfigureAwait(false));
+
+            var pass2Gateway = new ScriptedGateway(killOnStep: null);
+            var resumeLauncher = AQueen.Tests.TestBase.ScriptedLauncher.Exits(0);
+            await Assert.ThrowsExactlyAsync<JournalVerificationException>(
+                () => BuildAnt(pass2Gateway, new SpyEditFileHandler(), runStore, resumeLauncher).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(0, resumeLauncher.Commands.Count, "no run-start state is captured on the edited tree");
+            Assert.AreEqual(0, pass2Gateway.LiveCallCount);
+        }
+
+        [TestMethod]
         public async Task UninterruptedRun_AndResumedRun_ProduceTheSameOutcome()
         {
             // Control: a single uninterrupted run reaches the same terminal outcome
@@ -702,6 +738,22 @@ namespace AQueen.Tests.Engine
                 new RunTestsHandler(),
             ]);
             return new IdeAnt(gateway, dispatcher, runStore, clock);
+        }
+
+        private IdeAnt BuildAnt(IModelGateway gateway, SpyEditFileHandler spyEdit, RunStore runStore, IProcessLauncher launcher)
+        {
+            var dispatcher = new ActionDispatcher(
+            [
+                new ListFilesHandler(),
+                new ReadFileHandler(),
+                spyEdit,
+                new RunTestsHandler(),
+            ]);
+            return new IdeAnt(
+                gateway, dispatcher, runStore, TimeProvider.System,
+                new AllowAllApprovalGate(), new ApprovalOptions(),
+                new CountingInputAwaiter("unused"), TimeSpan.FromMinutes(5),
+                processLauncher: launcher);
         }
 
         private IdeAnt BuildAskOwnerAnt(IModelGateway gateway, IRunInputAwaiter awaiter, RunStore runStore)

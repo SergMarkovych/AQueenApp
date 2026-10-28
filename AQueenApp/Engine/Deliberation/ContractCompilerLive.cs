@@ -316,6 +316,11 @@ public sealed class ContractCompilerLive(
         {
             throw;
         }
+        catch (JournalVerificationException)
+        {
+            // AB#849: an untrusted journal fails the run; it is not an unavailable baseline.
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Capturing the run-start test baseline of run {RunId} failed; trigger 1 fails closed and --filter criteria are repair-class.", runId);

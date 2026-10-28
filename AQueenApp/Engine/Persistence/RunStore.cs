@@ -78,6 +78,13 @@ public sealed class RunStore
         IJournalSigner? journalSigner = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(runsRoot);
+        if (journalSigner is not null && chainSigner is null)
+        {
+            // AB#849: the signed journal is anchored to the chained ledger; one without the other
+            // would verify a journal that any cut can roll back.
+            throw new ArgumentException("A journal signer needs a ledger chain signer.", nameof(journalSigner));
+        }
+
         _runsRoot = runsRoot;
         _chainSigner = chainSigner;
         _outcomeSigner = outcomeSigner;
@@ -140,6 +147,16 @@ public sealed class RunStore
             // is race-free within a run. SignAsync fails loud when no key is configured.
             var prevHash = LastEntryHmac(await ReadLedgerEntriesRawAsync(path, ct).ConfigureAwait(false))
                 ?? _chainSigner.GenesisSeed;
+
+            // AB#849: the journal head goes into the signed payload, so a resume can require the
+            // journal to still hold it. The head comes from a verified journal (or the head this
+            // store wrote); an untrusted journal throws here and the entry is not written.
+            if (_journalSigner is not null)
+            {
+                var head = await GetJournalHeadAsync(entry.RunId, Path.Combine(dir, JournalFileName), ct).ConfigureAwait(false);
+                entry = head.LastSeq > 0 ? entry with { JournalSeq = head.LastSeq, JournalMac = head.LastMac } : entry;
+            }
+
             var stamped = LedgerEntryHash.Stamp(entry);
             var hmac = await _chainSigner.SignAsync(prevHash, CanonicalChainPayload(stamped), ct)
                 .ConfigureAwait(false);
@@ -257,17 +274,63 @@ public sealed class RunStore
     // journal without that capture was cut after the run started, and capturing again would
     // baseline the run against the tree it edited. Throws JournalVerificationException then.
     // Run code that cuts the ledger consistently as well is out of reach here (ADR-0024 P3).
+    // The signal is the signed run.started marker (written before any step-1 activity, so before
+    // any code the run edited can execute), or any execution step on the ledger.
     public async Task ThrowIfRunStartedAsync(Ulid runId, string captureKind, CancellationToken ct)
     {
-        var steps = ControlPlaneLedger.ExecutionSteps(await ReadLedgerAsync(runId, ct).ConfigureAwait(false));
-        if (steps.Count > 0)
+        var ledger = await ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+        if (ledger.Any(IsRunStartedMarker) || ControlPlaneLedger.ExecutionSteps(ledger).Count > 0)
         {
             throw new JournalVerificationException(
                 $"The journal of run {runId.Value} failed verification and is not replayed: it has no run-start '{captureKind}' "
-                + $"entry, but the ledger records step {steps.Max(e => e.StepNumber).ToString(CultureInfo.InvariantCulture)}. "
-                + "The run-start state is never captured again after the run started.");
+                + "entry, but the ledger records that the run started. The run-start state is never captured again.");
         }
     }
+
+    // AB#849: the signed ledger marker that the run's step-0 captures are journaled and step 1 may
+    // begin. Idempotent: written once per run (a resume finds it). Only with a journal signer.
+    public async Task MarkRunStartedAsync(ExecutionContract contract, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        if (_journalSigner is null)
+        {
+            return;
+        }
+
+        var ledger = await ReadLedgerAsync(contract.RunId, ct).ConfigureAwait(false);
+        if (ledger.Any(IsRunStartedMarker))
+        {
+            return;
+        }
+
+        var payload = JsonSerializer.SerializeToElement(new Dictionary<string, string>(StringComparer.Ordinal) { ["event"] = ControlPlaneLedger.RunStarted });
+        var now = DateTimeOffset.UtcNow;
+        await AppendLedgerEntryAsync(
+            new ExecutionLedgerEntry(
+                EntryId: Ulid.New(),
+                RunId: contract.RunId,
+                TaskId: contract.TaskId,
+                ContractId: contract.ContractId,
+                StepNumber: ControlPlaneLedger.StepNumber,
+                ActorId: ControlPlaneLedger.RunActorId,
+                ObservedState: new Observation(ControlPlaneLedger.RunStarted, payload),
+                Interpretation: new Interpretation("run started", []),
+                ChosenAction: new AgentAction(ActionKind.AskOwner, payload),
+                RejectedActions: [],
+                ExpectedResult: new Expectation(ControlPlaneLedger.RunStarted, payload),
+                ActualResult: new ActionResult(ActionResultStatus.Ok, payload, null, 0),
+                VerificationResult: new Verification(VerificationStatus.Pass, "run started", []),
+                Confidence: 1m,
+                Usage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0.000000")),
+                StartedAt: now,
+                FinishedAt: now),
+            ct).ConfigureAwait(false);
+    }
+
+    private static bool IsRunStartedMarker(ExecutionLedgerEntry entry)
+        => entry.EntryHmac is not null
+            && string.Equals(entry.ActorId, ControlPlaneLedger.RunActorId, StringComparison.Ordinal)
+            && string.Equals(entry.ObservedState?.SchemaRef, ControlPlaneLedger.RunStarted, StringComparison.Ordinal);
 
     // The key of an activity that is unique per step: its step number.
     public static string StepKey(int stepNumber) => stepNumber.ToString(CultureInfo.InvariantCulture);
@@ -309,12 +372,8 @@ public sealed class RunStore
         // The head this store last wrote is reused while the file is exactly as long as it left
         // it; anything else (another writer, a cut, an append by run code) re-verifies the whole
         // journal first. Reads always verify the whole journal.
-        _journalHeads.TryRemove(entry.RunId, out var head);
-        if (head is null || head.Length != FileLength(path))
-        {
-            var journal = await ReadSignedJournalAsync(entry.RunId, path, ct).ConfigureAwait(false);
-            head = new JournalHead(journal.LastSeq, journal.LastMac, journal.Keys, journal.TrustedLength, journal.NeedsNewline);
-        }
+        var head = await GetJournalHeadAsync(entry.RunId, path, ct).ConfigureAwait(false);
+        _journalHeads.TryRemove(entry.RunId, out _);
 
         if (head.Keys.Contains((entry.Kind, key)))
         {
@@ -347,15 +406,35 @@ public sealed class RunStore
         // Only a completed write moves the head; a failed one leaves none, so the next append
         // re-verifies.
         head.Keys.Add((entry.Kind, key));
+        CacheJournalHead(entry.RunId, new JournalHead(seq, mac, head.Keys, head.Length + bytes.Length, NeedsNewline: false));
+    }
+
+    private sealed record JournalHead(long LastSeq, string? LastMac, HashSet<(string Kind, string Key)> Keys, long Length, bool NeedsNewline);
+
+    // The head this store last wrote while the file is exactly as long as it left it; otherwise
+    // the head of the fully verified journal (ledger anchor included).
+    private async Task<JournalHead> GetJournalHeadAsync(Ulid runId, string path, CancellationToken ct)
+    {
+        if (_journalHeads.TryGetValue(runId, out var cached) && cached.Length == FileLength(path))
+        {
+            return cached;
+        }
+
+        var journal = await ReadSignedJournalAsync(runId, path, ct).ConfigureAwait(false);
+        var head = new JournalHead(journal.LastSeq, journal.LastMac, journal.Keys, journal.TrustedLength, journal.NeedsNewline);
+        CacheJournalHead(runId, head);
+        return head;
+    }
+
+    private void CacheJournalHead(Ulid runId, JournalHead head)
+    {
         if (_journalHeads.Count >= MaxCachedJournalHeads)
         {
             _journalHeads.Clear();
         }
 
-        _journalHeads[entry.RunId] = new JournalHead(seq, mac, head.Keys, head.Length + bytes.Length, NeedsNewline: false);
+        _journalHeads[runId] = head;
     }
-
-    private sealed record JournalHead(long LastSeq, string? LastMac, HashSet<(string Kind, string Key)> Keys, long Length, bool NeedsNewline);
 
     private static long FileLength(string path)
     {
@@ -421,6 +500,7 @@ public sealed class RunStore
         long trustedLength = bytes.Length;
         var needsNewline = false;
         var lineNumber = 0;
+        var macs = new List<string>();
 
         for (var start = 0; start < bytes.Length;)
         {
@@ -488,11 +568,48 @@ public sealed class RunStore
             entries.Add(new ActivityJournalEntry(line.RunId, line.StepNumber, line.Kind, line.ResultJson, line.RecordedAt));
             seq = line.Seq;
             prevMac = line.Mac;
+            macs.Add(line.Mac);
             needsNewline = !terminated;
             start = next;
         }
 
+        await VerifyLedgerAnchorAsync(runId, macs, ct).ConfigureAwait(false);
+
         return new SignedJournalRead(entries, keys, seq, seq == 0 ? null : prevMac, trustedLength, needsNewline);
+    }
+
+    // AB#849: every signed ledger entry records the journal head when it was written. The journal
+    // must still hold the latest recorded head, line for line (same seq, same mac): lines after it
+    // are fine (the journal runs ahead of the ledger between appends), a journal cut back below it
+    // (which resets the replayed clock, model and step meters) is untrusted. The ledger's own
+    // HMAC chain keeps its entries in order, so an older anchor cannot be replayed as the latest.
+    // Only signed entries count; an unsigned one cannot vouch for anything.
+    private async Task VerifyLedgerAnchorAsync(Ulid runId, List<string> macs, CancellationToken ct)
+    {
+        IReadOnlyList<ExecutionLedgerEntry> ledger;
+        try
+        {
+            ledger = await ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+        }
+        catch (LedgerChainVerificationException ex)
+        {
+            throw Untrusted(runId, "the ledger it is anchored to failed verification", ex);
+        }
+
+        var anchor = ledger.LastOrDefault(e => e.EntryHmac is not null && e.JournalSeq is not null);
+        if (anchor is null)
+        {
+            return;
+        }
+
+        var anchorSeq = anchor.JournalSeq.Value;
+        if (anchorSeq < 1 || anchorSeq > macs.Count
+            || !string.Equals(macs[(int)(anchorSeq - 1)], anchor.JournalMac, StringComparison.Ordinal))
+        {
+            throw Untrusted(runId, string.Create(
+                CultureInfo.InvariantCulture,
+                $"the ledger (step {anchor.StepNumber}) records journal seq {anchorSeq}, which the journal ({macs.Count} lines) does not hold: it was cut back"));
+        }
     }
 
     private static bool IsBlank(ReadOnlySpan<byte> segment)

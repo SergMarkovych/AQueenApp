@@ -583,6 +583,10 @@ public sealed class IdeAnt : IExecutionAnt
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
 
+        // AB#849: the step-0 captures are journaled; mark on the signed ledger, with the journal
+        // head, that the run has started, before any step-1 activity can run edited code.
+        await _runStore.MarkRunStartedAsync(contract, ct).ConfigureAwait(false);
+
         // AB#528: the timeout budget measures LIVE work time (wall time actually
         // spent executing steps across the original + any resumed passes), NOT
         // wall-clock since createdAt. A run killed and resumed minutes later must
