@@ -14,6 +14,7 @@ using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Memory;
 using AQueen.Types.Serialization;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -423,6 +424,7 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, afterAudit, "a run with a verified audit record is not audited again");
         }
 
+        // Only a corroborated Low (owner decision 2026-10-27) can go unsampled, so the double stands in for it.
         [TestMethod]
         public async Task LightLaneAudit_SampledAndUnsampledRuns_LeaveTheSameRunTree()
         {
@@ -430,7 +432,7 @@ namespace AQueen.Tests.Engine
             var (sampledStore, sampledId, _) = await RunSampledLightRunAsync().ConfigureAwait(false);
             await File.WriteAllTextAsync(_calculatorPath, _originalCalculator).ConfigureAwait(false);
             var unsampledStore = new RunStore(_runsRoot, ChainSigner());
-            var unsampledAudits = LightLanes.Queue(unsampledStore, sampleRate: 0);
+            var unsampledAudits = LightLanes.Queue(unsampledStore, sampleRate: 0, corroboration: Corroborated);
             var queen = BuildQueen(
                 new FakeModelGateway(Respond), unsampledStore, new ThrowingMemoryRecall(isArmed: false),
                 riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: unsampledAudits);
@@ -438,7 +440,7 @@ namespace AQueen.Tests.Engine
 
             // Act
             var outcome = await queen.RunAsync(unsampledId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
-            var restartedUnsampled = await LightLanes.Queue(unsampledStore, sampleRate: 0).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+            var restartedUnsampled = await LightLanes.Queue(unsampledStore, sampleRate: 0, corroboration: Corroborated).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.AreEqual(OutcomeResult.Success, outcome.Result, outcome.CriticNotes);
@@ -462,6 +464,126 @@ namespace AQueen.Tests.Engine
 
             // Assert
             Assert.AreEqual(0, rederived, "a decision whose seal does not verify is never used to derive an audit");
+        }
+
+        // ADR-0023 owner decision 2026-10-27: the owner hint is the only route to Low, so no
+        // signal corroborates a Light run's Low today and every accepted Light run is due for the
+        // audit at the default rate, whatever the keyed sample says.
+        [TestMethod]
+        public async Task LightLaneAuditQueue_HintOnlyLow_EveryRunIsDue_AtTheDefaultRate()
+        {
+            // Arrange
+            var ids = Enumerable.Range(0, 500).Select(_ => Ulid.New()).ToList();
+            var logger = new CapturingQueueLogger();
+            var queue = LightLanes.Queue(new RunStore(_runsRoot, ChainSigner()), new AcceptancePolicy().SampleRate, logger: logger);
+            var keyed = await SampledAsync(ChainSigner(), ids, new AcceptancePolicy().SampleRate).ConfigureAwait(false);
+
+            // Act
+            var due = new List<Ulid>();
+            foreach (var id in ids)
+            {
+                if (await queue.IsDueAsync(id, null, CancellationToken.None).ConfigureAwait(false))
+                {
+                    due.Add(id);
+                }
+            }
+
+            // Assert
+            Assert.IsTrue(keyed.Count < ids.Count, "precondition: the keyed sample alone skips runs");
+            CollectionAssert.AreEqual(ids, due, "every hint-only Low Light run is audited");
+            Assert.AreEqual(ids.Count, logger.Messages.Count(m => m.Contains(LightLaneAuditQueue.OwnerHintOnlyReason, StringComparison.Ordinal)),
+                "each forced audit logs its reason");
+        }
+
+        // The keyed sample stays for a future corroborating signal: once one corroborates the Low,
+        // the default 20% keyed sample decides again.
+        [TestMethod]
+        public async Task LightLaneAuditQueue_CorroboratedLow_UsesTheKeyedDefaultSample()
+        {
+            // Arrange
+            var ids = Enumerable.Range(0, 2000).Select(_ => Ulid.New()).ToList();
+            var defaultRate = new AcceptancePolicy().SampleRate;
+            var queue = LightLanes.Queue(new RunStore(_runsRoot, ChainSigner()), defaultRate, corroboration: Corroborated);
+
+            // Act
+            var due = new List<Ulid>();
+            foreach (var id in ids)
+            {
+                if (await queue.IsDueAsync(id, null, CancellationToken.None).ConfigureAwait(false))
+                {
+                    due.Add(id);
+                }
+            }
+
+            // Assert
+            Assert.AreEqual(0.2, defaultRate, "owner decision 4: the default rate is unchanged");
+            CollectionAssert.AreEqual(await SampledAsync(ChainSigner(), ids, defaultRate).ConfigureAwait(false), due);
+            Assert.IsTrue(due.Count is > 300 and < 500, $"expected about 20% of 2000; got {due.Count}");
+        }
+
+        // The rule holds through a host kill: a hint-only Low run the keyed sample skips is
+        // queued on submit, and a restart re-derives it until its audit record exists.
+        [TestMethod]
+        public async Task LightLaneAudit_HintOnlyLow_UnsampledByTheKey_IsQueued_AndRederivedOnRestart()
+        {
+            // Arrange
+            var runStore = new RunStore(_runsRoot, ChainSigner());
+            var audits = LightLanes.Queue(runStore);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: audits);
+            var runId = await UnsampledRunIdAsync(new AcceptancePolicy().SampleRate).ConfigureAwait(false);
+
+            // Act
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+            var queuedOnSubmit = audits.TryDequeue(out _);
+            var restarted = LightLanes.Queue(runStore);
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+            var dequeued = restarted.TryDequeue(out var request);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, outcome.CriticNotes);
+            Assert.AreEqual(GovernanceLane.Light, outcome.Lane);
+            Assert.IsTrue(queuedOnSubmit, "a hint-only Low run is audited although the key does not sample it");
+            Assert.AreEqual(1, rederived, "the host kill before the audit does not drop it");
+            Assert.IsTrue(dequeued);
+            Assert.AreEqual(runId, request.RunId);
+        }
+
+        // The rule reaches Light runs only: a Full-lane run is not queued on submit or on restart.
+        [TestMethod]
+        public async Task LightLaneAudit_HintOnlyRule_FullLaneRun_IsNeverAudited()
+        {
+            // Arrange
+            var runStore = new RunStore(_runsRoot, ChainSigner());
+            var audits = LightLanes.Queue(runStore);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(null), lightLaneEnabled: true, audits: audits);
+            var runId = Ulid.New();
+
+            // Act
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+            var rederived = await LightLanes.Queue(runStore).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(GovernanceLane.Full, outcome.Lane);
+            Assert.IsFalse(audits.TryDequeue(out _), "a Full-lane run is judged inline, never audited post hoc");
+            Assert.AreEqual(0, rederived);
+        }
+
+        private static ILowRiskCorroboration Corroborated { get; } = new FixedCorroboration(true);
+
+        private static async Task<Ulid> UnsampledRunIdAsync(double rate)
+        {
+            while (true)
+            {
+                var id = Ulid.New();
+                if (!await LightLaneAuditQueue.IsSampledAsync(ChainSigner(), id, rate, CancellationToken.None).ConfigureAwait(false))
+                {
+                    return id;
+                }
+            }
         }
 
         private static string[] FileNames(RunStore store, Ulid runId)
@@ -583,6 +705,27 @@ namespace AQueen.Tests.Engine
         {
             var text = await File.ReadAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "acceptance.json")).ConfigureAwait(false);
             return (JsonSerializer.Deserialize<AcceptanceDecision>(text, AQueenJson.Options), JsonNode.Parse(text)!.AsObject());
+        }
+
+        // A future corroborating signal (scorecard, positive compiler signal), fixed for the test.
+        private sealed class FixedCorroboration(bool corroborated) : ILowRiskCorroboration
+        {
+            public Task<bool> IsCorroboratedAsync(Ulid runId, ExecutionContract contract, CancellationToken ct)
+                => Task.FromResult(corroborated);
+        }
+
+        private sealed class CapturingQueueLogger : ILogger<LightLaneAuditQueue>
+        {
+            public List<string> Messages { get; } = [];
+
+            public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel, EventId eventId, TState state, Exception exception,
+                Func<TState, Exception, string> formatter)
+                => Messages.Add(formatter(state, exception));
         }
 
         // Records the lane the Queen hands the ant, then returns a fixed result.

@@ -225,6 +225,7 @@ public static partial class ServicesExtensions
         // per-run Queen (submit) and the hosted drain (LightLaneAuditService); it keys the
         // sample and signs pending markers with the ledger signer. The auditor is scoped like
         // the Critic it drives, resolved per audit from its own scope.
+        services.AddSingleton<ILowRiskCorroboration, NoLowRiskCorroboration>();
         services.AddSingleton<LightLaneAuditQueue>();
         services.AddSingleton<ILightLaneAuditQueue>(sp => sp.GetRequiredService<LightLaneAuditQueue>());
         services.AddScoped<ILightLaneAuditor, LightLaneAuditor>();

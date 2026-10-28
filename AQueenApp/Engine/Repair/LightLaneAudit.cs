@@ -44,15 +44,20 @@ public interface ILightLaneAuditQueue
 
 // Singleton. The sample is keyed by the server secret: an HMAC under the ledger key with a
 // domain label of its own. Bounded so a stalled judge cannot grow memory without limit; a
-// request that does not fit is re-derived on the next start.
+// request that does not fit is re-derived on the next start. Owner decision 2026-10-27: a
+// Light run whose Low nothing but the owner hint supports is due every time; the keyed sample
+// applies only to a corroborated Low.
 public sealed class LightLaneAuditQueue(
     IOptions<AcceptancePolicy> policy,
     ILedgerChainSigner signer,
     RunStore runStore,
     IRunAcceptanceRecorder acceptance,
+    ILowRiskCorroboration corroboration,
     ILogger<LightLaneAuditQueue> logger) : ILightLaneAuditQueue
 {
     internal const int Capacity = 256;
+
+    internal const string OwnerHintOnlyReason = "owner-hint-only";
 
     private const string SampleDomain = "aqueen-light-lane-audit-sample-v1";
 
@@ -66,7 +71,7 @@ public sealed class LightLaneAuditQueue(
         ArgumentNullException.ThrowIfNull(request);
         if (!force
             && (request.Decision.Verdict != AcceptanceVerdict.Accepted
-                || !await IsSampledAsync(signer, request.RunId, _sampleRate, ct).ConfigureAwait(false)))
+                || !await IsDueAsync(request.RunId, request.Contract, ct).ConfigureAwait(false)))
         {
             return false;
         }
@@ -82,8 +87,8 @@ public sealed class LightLaneAuditQueue(
     }
 
     // Startup: no marker is trusted. For every finished Light run whose sealed decision
-    // verifies and is an accepted lane skip, and that has no verified audit record, the keyed
-    // sample is recomputed; a sampled run, or one with an unverifiable audit file (planted),
+    // verifies and is an accepted lane skip, and that has no verified audit record, IsDueAsync
+    // is recomputed; a due run, or one with an unverifiable audit file (planted),
     // is rebuilt from its run tree and queued. The rebuilt request carries no rubric
     // evidence or provenance (neither is persisted), so the judge sees the ledger and diff.
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
@@ -120,6 +125,20 @@ public sealed class LightLaneAuditQueue(
 
     // Tests drain the queue one audit at a time without the hosted loop.
     internal bool TryDequeue(out LightLaneAuditRequest request) => _channel.Reader.TryRead(out request);
+
+    // Whether an accepted, lane-skipped Light run is due for the audit. The reason is logged
+    // only; the signed audit record is unchanged.
+    internal async Task<bool> IsDueAsync(Ulid runId, ExecutionContract contract, CancellationToken ct)
+    {
+        if (!await corroboration.IsCorroboratedAsync(runId, contract, ct).ConfigureAwait(false))
+        {
+            logger.LogInformation(
+                "Run {RunId} is due for the Light-lane audit without sampling (reason: {AuditReason}).", runId, OwnerHintOnlyReason);
+            return true;
+        }
+
+        return await IsSampledAsync(signer, runId, _sampleRate, ct).ConfigureAwait(false);
+    }
 
     internal static async Task<bool> IsSampledAsync(ILedgerChainSigner signer, Ulid runId, double rate, CancellationToken ct)
     {
@@ -165,16 +184,18 @@ public sealed class LightLaneAuditQueue(
             return null;
         }
 
-        var due = exists
-            || (decision.Verdict == AcceptanceVerdict.Accepted
-                && AcceptanceDecisionFactory.IsSkippedByLane(decision.GateL2)
-                && await IsSampledAsync(signer, runId, _sampleRate, ct).ConfigureAwait(false));
-        if (!due)
+        if (!exists
+            && (decision.Verdict != AcceptanceVerdict.Accepted || !AcceptanceDecisionFactory.IsSkippedByLane(decision.GateL2)))
         {
             return null;
         }
 
         var contract = await runStore.ReadContractAsync(runId, ct).ConfigureAwait(false);
+        if (!exists && !await IsDueAsync(runId, contract, ct).ConfigureAwait(false))
+        {
+            return null;
+        }
+
         // The Queen judged the Ant's steps only; the compiler's step-0 control-plane events are
         // dropped so the rebuilt evidence (logs ref) matches the bundle the run sealed.
         var ledger = ControlPlaneLedger.ExecutionSteps(await runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false));
