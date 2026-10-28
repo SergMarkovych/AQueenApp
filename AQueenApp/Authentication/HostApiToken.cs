@@ -6,7 +6,8 @@ using AQueen.Types;
 namespace AQueen.App.Authentication;
 
 // AB#862: 32 random bytes, base64url, kept in the host-only secret store (ADR-0024 D3) under
-// ApiTokenContract.SecretName. The first host start creates it; later starts read it back, so
+// ApiTokenContract.SecretName. The first host start creates it (only if absent, so two hosts
+// starting together agree on one token); later starts read it back, so
 // AQueenHelper can read the same value. Deleting the secret and restarting rotates it. Read
 // once per process and cached. Where the store cannot write (DPAPI is Windows-only, so on
 // App Service) the token lives in memory for this process only, and the API refuses every
@@ -70,7 +71,20 @@ public sealed class HostApiToken(IHostSecretStore store, ILogger<HostApiToken> l
         var created = NewToken();
         try
         {
-            await store.WriteAsync(ApiTokenContract.SecretName, created, ct).ConfigureAwait(false);
+            if (!await store.CreateAsync(ApiTokenContract.SecretName, created, ct).ConfigureAwait(false))
+            {
+                // Another host created it between our read and our write: use theirs.
+                var winner = await store.ReadAsync(ApiTokenContract.SecretName, ct).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(winner))
+                {
+                    throw new InvalidOperationException(
+                        $"The API token in the host-only store at {store.Location} was created by another host but cannot be read back.");
+                }
+
+                logger.LogInformation("API token: another host created it first; read from the host-only store at {Location}.", store.Location);
+                return winner;
+            }
+
             logger.LogInformation("API token: created in the host-only store at {Location}.", store.Location);
         }
         catch (PlatformNotSupportedException)

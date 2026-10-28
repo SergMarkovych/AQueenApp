@@ -97,7 +97,13 @@ public sealed class DpapiHostSecretStore : IHostSecretStore
         }
     }
 
-    public async Task WriteAsync(string name, string value, CancellationToken ct)
+    public Task WriteAsync(string name, string value, CancellationToken ct) => WriteCoreAsync(name, value, overwrite: true, ct);
+
+    // AB#862: the file appears atomically only if absent (a move without overwrite), so two
+    // hosts creating the same secret at once cannot both win; the loser gets false.
+    public Task<bool> CreateAsync(string name, string value, CancellationToken ct) => WriteCoreAsync(name, value, overwrite: false, ct);
+
+    private async Task<bool> WriteCoreAsync(string name, string value, bool overwrite, CancellationToken ct)
     {
         var path = PathFor(name);
         ArgumentException.ThrowIfNullOrEmpty(value);
@@ -128,7 +134,16 @@ public sealed class DpapiHostSecretStore : IHostSecretStore
                 await stream.WriteAsync(blob, ct).ConfigureAwait(false);
             }
 
-            File.Move(temp, path, overwrite: true);
+            try
+            {
+                File.Move(temp, path, overwrite);
+            }
+            catch (IOException) when (!overwrite && File.Exists(path))
+            {
+                return false;
+            }
+
+            return true;
         }
         finally
         {

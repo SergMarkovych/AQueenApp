@@ -62,7 +62,8 @@ An unanswered pause stops (`PauseExpired`) after the project's `pauseTtlDays` (d
 > - **AQueenHelper:** `services.AddHttpClient<IRunHelper, RunHelper>(...).AddAQueenApiToken()`
 >   reads the token from the store (same Windows user as the host).
 > - **Scripts / curl:** dot-source `scripts/AQueenApiToken.ps1`, then
->   `Invoke-RestMethod ... -Headers (Get-AQueenApiHeaders)`.
+>   `Invoke-RestMethod ... -Headers (Get-AQueenApiHeaders -ApiBase http://localhost:5000)`
+>   (it refuses any non-loopback `-ApiBase`).
 >
 > Limit: any process running as your Windows user can read the token, either by
 > GETting the page from localhost or by decrypting the store. So the token keeps out

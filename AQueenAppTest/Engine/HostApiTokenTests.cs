@@ -42,6 +42,54 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task ConcurrentFirstStarts_AgreeOnOneToken()
+        {
+            // Arrange — two hosts, one store, neither finds a token.
+            var inner = new InMemoryHostSecretStore();
+            var store = new RacingStore(inner, racers: 2);
+            using var first = new HostApiToken(store, NullLogger<HostApiToken>.Instance);
+            using var second = new HostApiToken(store, NullLogger<HostApiToken>.Instance);
+
+            // Act
+            var tokens = await Task.WhenAll(first.GetAsync(CancellationToken.None), second.GetAsync(CancellationToken.None));
+
+            // Assert
+            Assert.AreEqual(tokens[0], tokens[1]);
+            Assert.AreEqual(await inner.ReadAsync(ApiTokenContract.SecretName, CancellationToken.None), tokens[0]);
+        }
+
+        // The same race on the real DPAPI store (a temp directory): the file is created only if absent.
+        [TestMethod]
+        public async Task ConcurrentFirstStarts_OnTheDpapiStore_AgreeOnOneToken()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("DPAPI is Windows-only.");
+            }
+
+            var root = Directory.CreateTempSubdirectory("aqueen-apitoken-race-").FullName;
+            try
+            {
+                // Arrange
+                var directory = Path.Combine(root, "secrets");
+                var store = new RacingStore(new DpapiHostSecretStore(directory), racers: 2);
+                using var first = new HostApiToken(store, NullLogger<HostApiToken>.Instance);
+                using var second = new HostApiToken(store, NullLogger<HostApiToken>.Instance);
+
+                // Act
+                var tokens = await Task.WhenAll(first.GetAsync(CancellationToken.None), second.GetAsync(CancellationToken.None));
+
+                // Assert
+                Assert.AreEqual(tokens[0], tokens[1]);
+                Assert.AreEqual(await new DpapiHostSecretStore(directory).ReadAsync(ApiTokenContract.SecretName, CancellationToken.None), tokens[0]);
+            }
+            finally
+            {
+                try { Directory.Delete(root, recursive: true); } catch (IOException) { }
+            }
+        }
+
+        [TestMethod]
         public void NewToken_IsFreshEachTime()
         {
             // Act
@@ -63,7 +111,44 @@ namespace AQueen.Tests.Engine
             public Task WriteAsync(string name, string value, CancellationToken ct)
                 => throw new PlatformNotSupportedException("The host secret store uses DPAPI, which is Windows-only.");
 
+            public Task<bool> CreateAsync(string name, string value, CancellationToken ct)
+                => throw new PlatformNotSupportedException("The host secret store uses DPAPI, which is Windows-only.");
+
             public Task RemoveAsync(string name, CancellationToken ct) => Task.CompletedTask;
+        }
+
+        // Both racers read "absent" before either writes, as two first starts would.
+        private sealed class RacingStore(IHostSecretStore inner, int racers) : IHostSecretStore
+        {
+            private readonly TaskCompletionSource _allRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _reads;
+
+            public string Location => inner.Location;
+
+            public bool Contains(string name) => inner.Contains(name);
+
+            public async Task<string> ReadAsync(string name, CancellationToken ct)
+            {
+                var read = Interlocked.Increment(ref _reads);
+                if (read > racers)
+                {
+                    return await inner.ReadAsync(name, ct);
+                }
+
+                if (read == racers)
+                {
+                    _allRead.SetResult();
+                }
+
+                await _allRead.Task.WaitAsync(ct);
+                return null;
+            }
+
+            public Task WriteAsync(string name, string value, CancellationToken ct) => inner.WriteAsync(name, value, ct);
+
+            public Task<bool> CreateAsync(string name, string value, CancellationToken ct) => inner.CreateAsync(name, value, ct);
+
+            public Task RemoveAsync(string name, CancellationToken ct) => inner.RemoveAsync(name, ct);
         }
     }
 }

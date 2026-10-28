@@ -279,7 +279,7 @@ function Start-AqueenRun {
     $bodyMap = [ordered]@{ goal = $Goal; workingDir = $WorkingDir; runMode = $script:RunModeWire[$RunMode] }
     if ($ProjectId) { $bodyMap.projectId = $ProjectId }
     $body = $bodyMap | ConvertTo-Json -Compress
-    $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/runs" -Headers (Get-AQueenApiHeaders) -ContentType 'application/json' -Body $body
+    $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/runs" -Headers (Get-AQueenApiHeaders -ApiBase $ApiBase) -ContentType 'application/json' -Body $body
     return $resp.runId
 }
 
@@ -294,7 +294,7 @@ function New-AqueenBenchProject {
         [Parameter(Mandatory)][string] $RunMode
     )
     $body = [ordered]@{ name = $Name; workingDir = $WorkingDir; defaultRunMode = $script:RunModeWire[$RunMode]; defaultRiskHint = $RiskHint } | ConvertTo-Json -Compress
-    $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/projects" -Headers (Get-AQueenApiHeaders) -ContentType 'application/json' -Body $body
+    $resp = Invoke-RestMethod -Method POST -Uri "$ApiBase/api/projects" -Headers (Get-AQueenApiHeaders -ApiBase $ApiBase) -ContentType 'application/json' -Body $body
     if (-not $resp.projectId) { throw "project create for $WorkingDir returned no projectId" }
     if ([string]$resp.defaultRiskHint -ne $RiskHint) { throw "project $($resp.projectId) recorded defaultRiskHint '$($resp.defaultRiskHint)', expected '$RiskHint'" }
     return [string]$resp.projectId
@@ -311,7 +311,7 @@ function Wait-AqueenRun {
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds $PollSec
         try {
-            $r = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId" -Headers (Get-AQueenApiHeaders)
+            $r = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId" -Headers (Get-AQueenApiHeaders -ApiBase $ApiBase)
         } catch {
             Write-Host "    [poll error: $($_.Exception.Message)]" -ForegroundColor DarkYellow
             continue
@@ -334,7 +334,7 @@ function Get-AqueenRunCost {
         [Parameter(Mandatory)][string] $RunId
     )
     try {
-        $agents = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId/agents" -Headers (Get-AQueenApiHeaders) -TimeoutSec 10
+        $agents = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId/agents" -Headers (Get-AQueenApiHeaders -ApiBase $ApiBase) -TimeoutSec 10
         return Get-RunCostSplit -Agents $agents
     } catch {
         return [pscustomobject]@{ costUsd = $null; shadowCostUsd = $null }
