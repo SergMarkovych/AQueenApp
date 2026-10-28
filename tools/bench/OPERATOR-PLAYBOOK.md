@@ -20,14 +20,28 @@ Affected fixtures today: `AmbiguousNegativeHandling`. Do NOT pass a custom
 
 ## Common steps between batches
 
-1. **Stop the running AQueen process** (Ctrl-C in its terminal, or kill the `dotnet` PID).
-2. **Stop the previous inference server** (llama-server window — Ctrl-C; Ollama can stay up always).
+Bench hosts MUST be started through `tools\bench\start-bench-host.ps1`, never
+with `dotnet run` or the launch profile. The shipped appsettings point
+CommsClient at the owner's live Comms (`localhost:5113`), so every `ask_owner`
+would page the owner and park the run queue (AB#715). The launcher:
+
+- runs the built `AQueenApp.dll` on its own port with its own `-HostDir`
+  (runs\, memory\, aqueen.db);
+- points Comms at a dead endpoint and keeps the inbox consumer off;
+- never touches the live host on :5000.
+
+Build once first: `dotnet build D:\git\AQueenApp\AQueenApp.slnx -c Debug -p:NuGetAudit=false`.
+
+1. **Stop the previous bench host:** `& D:\git\AQueenApp\tools\bench\start-bench-host.ps1 -Stop -HostDir <its host dir>`.
+   This stops only the process the launcher recorded.
+2. **Stop the previous inference server** (llama-server window: Ctrl-C; Ollama can stay up always).
 3. **Start the next inference server** per the section below.
-4. **Re-export the env vars** AQueen needs and relaunch:
-   ```powershell
-   dotnet run --project D:\git\AQueenApp\AQueenApp\AQueenApp.csproj --no-launch-profile
-   ```
-5. **Wait for `Now listening on http://localhost:5000`** then run the bench.
+4. **Start the bench host** with the launcher line of that config. It returns
+   once `/health` is green.
+5. **Run the bench** against the host's port, runs root and memory store.
+
+Run the launcher in a terminal, or redirect its output to a file; do not pipe
+it, because the host inherits the pipe.
 
 ## Batch configs
 
@@ -36,15 +50,13 @@ Affected fixtures today: `AmbiguousNegativeHandling`. Do NOT pass a custom
 Inference server: Ollama already running on `:11434` (no special launch).
 
 ```powershell
-$env:ModelGateway__Provider = 'ollama'
-$env:OllamaSettings__Model  = 'qwen2.5-coder:7b'
-$env:ASPNETCORE_URLS        = 'http://localhost:5000'
-dotnet run --project D:\git\AQueenApp\AQueenApp\AQueenApp.csproj --no-launch-profile
+& D:\git\AQueenApp\tools\bench\start-bench-host.ps1 -Port 5101 -HostDir D:\bench\b1\host -Provider ollama -Model qwen2.5-coder:7b
 ```
 
 Bench:
 ```powershell
-pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 -Config qwen25coder-ollama -Trials 5
+pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 -Config qwen25coder-ollama -Trials 5 `
+  -ApiBase http://localhost:5101 -RunsRoot D:\bench\b1\host\runs -MemoryStorePath D:\bench\b1\host\memory\store.jsonl
 ```
 
 ### B2 — `xlam2-spec` (llamacpp, xLAM-2 + Llama-3.2-1B draft)
@@ -61,16 +73,14 @@ D:\tools\llama.cpp\bin\llama-server.exe `
 
 AQueen:
 ```powershell
-$env:ModelGateway__Provider      = 'llamacpp'
-$env:LlamaCppSettings__BaseUrl   = 'http://localhost:8080'
-$env:LlamaCppSettings__ModelLabel = 'xlam2-spec'
-$env:ASPNETCORE_URLS             = 'http://localhost:5000'
-dotnet run --project D:\git\AQueenApp\AQueenApp\AQueenApp.csproj --no-launch-profile
+& D:\git\AQueenApp\tools\bench\start-bench-host.ps1 -Port 5102 -HostDir D:\bench\b2\host -Provider llamacpp -Model xlam2-spec `
+  -ExtraEnv 'LlamaCppSettings__BaseUrl=http://localhost:8080'
 ```
 
 Bench:
 ```powershell
-pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 -Config xlam2-spec -Trials 5
+pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 -Config xlam2-spec -Trials 5 `
+  -ApiBase http://localhost:5102 -RunsRoot D:\bench\b2\host\runs -MemoryStorePath D:\bench\b2\host\memory\store.jsonl
 ```
 
 ### B3 — `qwen25coder-bart-spec` (llamacpp, bartowski qwen2.5-coder-7b + 0.5B draft)
@@ -86,16 +96,14 @@ D:\tools\llama.cpp\bin\llama-server.exe `
 
 AQueen:
 ```powershell
-$env:ModelGateway__Provider      = 'llamacpp'
-$env:LlamaCppSettings__BaseUrl   = 'http://localhost:8080'
-$env:LlamaCppSettings__ModelLabel = 'qwen25coder-bart-spec'
-$env:ASPNETCORE_URLS             = 'http://localhost:5000'
-dotnet run --project D:\git\AQueenApp\AQueenApp\AQueenApp.csproj --no-launch-profile
+& D:\git\AQueenApp\tools\bench\start-bench-host.ps1 -Port 5103 -HostDir D:\bench\b3\host -Provider llamacpp -Model qwen25coder-bart-spec `
+  -ExtraEnv 'LlamaCppSettings__BaseUrl=http://localhost:8080'
 ```
 
 Bench:
 ```powershell
-pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 -Config qwen25coder-bart-spec -Trials 5
+pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 -Config qwen25coder-bart-spec -Trials 5 `
+  -ApiBase http://localhost:5103 -RunsRoot D:\bench\b3\host\runs -MemoryStorePath D:\bench\b3\host\memory\store.jsonl
 ```
 
 ### B4 — `qwen3-8b-spec` (llamacpp, Qwen3-8B + Qwen3-0.6B draft)
@@ -111,16 +119,14 @@ D:\tools\llama.cpp\bin\llama-server.exe `
 
 AQueen:
 ```powershell
-$env:ModelGateway__Provider      = 'llamacpp'
-$env:LlamaCppSettings__BaseUrl   = 'http://localhost:8080'
-$env:LlamaCppSettings__ModelLabel = 'qwen3-8b-spec'
-$env:ASPNETCORE_URLS             = 'http://localhost:5000'
-dotnet run --project D:\git\AQueenApp\AQueenApp\AQueenApp.csproj --no-launch-profile
+& D:\git\AQueenApp\tools\bench\start-bench-host.ps1 -Port 5104 -HostDir D:\bench\b4\host -Provider llamacpp -Model qwen3-8b-spec `
+  -ExtraEnv 'LlamaCppSettings__BaseUrl=http://localhost:8080'
 ```
 
 Bench:
 ```powershell
-pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 -Config qwen3-8b-spec -Trials 5
+pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 -Config qwen3-8b-spec -Trials 5 `
+  -ApiBase http://localhost:5104 -RunsRoot D:\bench\b4\host\runs -MemoryStorePath D:\bench\b4\host\memory\store.jsonl
 ```
 
 ## After all 4 batches

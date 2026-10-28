@@ -65,6 +65,27 @@ finally {
     foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
 }
 
+Write-Host 'launcher spec (start-bench-host.ps1)' -ForegroundColor Cyan
+$spec = Get-BenchHostLaunchSpec -Port 5101 -HostDir 'C:\b\aprime\host' -RepoRoot 'C:\repo'
+Assert-Equal 'http://127.0.0.1:9' $spec.Environment['CommsClient__BaseAddress'] 'default launch: Comms on the dead endpoint'
+Assert-Equal 'false' $spec.Environment['InboxConsumer__Enabled'] 'default launch: inbox consumer off'
+Assert-Equal 'Development' $spec.Environment['ASPNETCORE_ENVIRONMENT'] 'bench host runs Development'
+Assert-Equal 'Data Source=C:\b\aprime\host\aqueen.db' $spec.Environment['ConnectionStrings__Default'] 'own DB under the host dir'
+Assert-Equal 'false' $spec.Environment['GovernanceLanes__LightLaneEnabled'] 'Light lane off by default'
+Assert-True (-not ($spec.Arguments -contains '--bench-non-isolated')) 'no bench switch by default'
+Assert-Equal 'http://localhost:5101' $spec.Arguments[2] 'own port'
+$light = Get-BenchHostLaunchSpec -Port 5103 -HostDir 'C:\b\lane\host' -RepoRoot 'C:\repo' -BenchNonIsolated
+Assert-True ($light.Arguments -contains '--bench-non-isolated') '-BenchNonIsolated passes the host switch'
+Assert-Equal 'true' $light.Environment['GovernanceLanes__LightLaneEnabled'] '-BenchNonIsolated turns the Light lane on'
+Assert-True (-not $light.Environment.Contains('GovernanceLanes__BenchNonIsolatedOverride')) 'the override is never an env var'
+Assert-Throws { Get-BenchHostLaunchSpec -Port 5101 -HostDir 'C:\b' -RepoRoot 'C:\repo' -CommsUrl 'http://localhost:5113' } '*live Comms*' 'launcher with :5113 refuses'
+Assert-Throws { Get-BenchHostLaunchSpec -Port 5101 -HostDir 'C:\b' -RepoRoot 'C:\repo' -ExtraEnv 'CommsClient__BaseAddress=http://localhost:5113' } '*may not set CommsClient__BaseAddress*' 'Comms URL cannot be smuggled in through -ExtraEnv'
+Assert-Throws { Get-BenchHostLaunchSpec -Port 5101 -HostDir 'C:\b' -RepoRoot 'C:\repo' -ExtraEnv 'InboxConsumer__Enabled=true' } '*may not set InboxConsumer__Enabled*' 'inbox cannot be enabled through -ExtraEnv'
+Assert-Throws { Get-BenchHostLaunchSpec -Port 5101 -HostDir 'C:\b' -RepoRoot 'C:\repo' -ExtraEnv 'GovernanceLanes__BenchNonIsolatedOverride=true' } '*use -BenchNonIsolated*' 'removed override key refused in -ExtraEnv'
+$x = Get-BenchHostLaunchSpec -Port 5101 -HostDir 'C:\b' -RepoRoot 'C:\repo' -Provider llamacpp -Model qwen3-8b-spec -ExtraEnv 'LlamaCppSettings__BaseUrl=http://localhost:8080'
+Assert-Equal 'http://localhost:8080' $x.Environment['LlamaCppSettings__BaseUrl'] 'other host settings pass through -ExtraEnv'
+Assert-Equal 'qwen3-8b-spec' $x.Environment['LlamaCppSettings__ModelLabel'] 'llamacpp model label'
+
 Write-Host 'run-bench preflight' -ForegroundColor Cyan
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqueen-715-comms-" + [guid]::NewGuid())
 try {

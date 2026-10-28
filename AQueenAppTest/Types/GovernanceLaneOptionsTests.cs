@@ -335,12 +335,131 @@ namespace AQueen.Tests.Types
             Assert.IsNull(configuration["bench-non-isolated"], "the switch is not configuration");
         }
 
+        // AB#715: a host started with --bench-non-isolated can never reach the owner's live Comms,
+        // whichever way it was started: the effective CommsClient base address must not be the
+        // live Comms and the inbox consumer must be off, or startup fails.
+        [TestMethod]
+        [DataRow("http://localhost:5113")]
+        [DataRow("http://127.0.0.1:5113/")]
+        [DataRow("https://LOCALHOST:5113/api")]
+        [DataRow("http://[::1]:5113")]
+        public void Startup_BenchSwitch_LiveCommsBaseAddress_Fails(string baseAddress)
+        {
+            // Retrieve
+            var values = LightOn();
+            values["CommsClient:BaseAddress"] = baseAddress;
+            using var provider = Build(values, "Development", benchSwitch: true);
+
+            // Capture
+            var thrown = Assert.Throws<Exception>(() => provider.GetRequiredService<IStartupValidator>().Validate());
+
+            // Assert
+            var message = thrown.ToString();
+            StringAssert.Contains(message, "live Comms");
+            StringAssert.Contains(message, BenchNonIsolatedSwitch.Argument);
+        }
+
+        [TestMethod]
+        public void Startup_BenchSwitch_ConfiguredLiveCommsUrl_Fails()
+        {
+            // Retrieve
+            var values = LightOn();
+            values["CommsClient:BaseAddress"] = "https://comms.example.net:8443/";
+            values["BenchHost:LiveCommsUrl"] = "https://comms.example.net:8443";
+            using var provider = Build(values, "Development", benchSwitch: true);
+
+            // Capture
+            var thrown = Assert.Throws<Exception>(() => provider.GetRequiredService<IStartupValidator>().Validate());
+
+            // Assert
+            StringAssert.Contains(thrown.ToString(), "live Comms");
+        }
+
+        [TestMethod]
+        [DataRow("")]
+        [DataRow("not a url")]
+        public void Startup_BenchSwitch_UnverifiableCommsBaseAddress_Fails(string baseAddress)
+        {
+            // Retrieve
+            var values = LightOn();
+            values["CommsClient:BaseAddress"] = baseAddress;
+            using var provider = Build(values, "Development", benchSwitch: true);
+
+            // Capture
+            var thrown = Assert.Throws<Exception>(() => provider.GetRequiredService<IStartupValidator>().Validate());
+
+            // Assert
+            StringAssert.Contains(thrown.ToString(), "not an absolute URL");
+        }
+
+        [TestMethod]
+        public void Startup_BenchSwitch_InboxConsumerEnabled_Fails()
+        {
+            // Retrieve
+            var values = LightOn();
+            values["InboxConsumer:Enabled"] = "true";
+            using var provider = Build(values, "Development", benchSwitch: true);
+
+            // Capture
+            var thrown = Assert.Throws<Exception>(() => provider.GetRequiredService<IStartupValidator>().Validate());
+
+            // Assert
+            StringAssert.Contains(thrown.ToString(), "InboxConsumer:Enabled");
+        }
+
+        [TestMethod]
+        public void Startup_BenchSwitch_DeadCommsAndInboxOff_Starts()
+        {
+            // Retrieve
+            var values = LightOn();
+            values["CommsClient:BaseAddress"] = "http://127.0.0.1:9";
+            values["InboxConsumer:Enabled"] = "false";
+            using var provider = Build(values, "Development", benchSwitch: true);
+
+            // Capture + Assert
+            provider.GetRequiredService<IStartupValidator>().Validate();
+        }
+
+        // The guard binds the bench host only: the owner's daily host keeps its live Comms and inbox.
+        [TestMethod]
+        public void Startup_NoSwitch_LiveCommsAndInbox_Starts()
+        {
+            // Retrieve
+            using var provider = Build(new Dictionary<string, string>
+            {
+                ["CommsClient:BaseAddress"] = "http://localhost:5113",
+                ["InboxConsumer:Enabled"] = "true",
+            }, "Development");
+
+            // Capture + Assert
+            provider.GetRequiredService<IStartupValidator>().Validate();
+        }
+
+        // The real host: --bench-non-isolated on top of the shipped appsettings (live Comms on
+        // localhost:5113) refuses when the options are read, before the migration.
+        [TestMethod]
+        public void CreateHostBuilder_BenchSwitch_WithShippedCommsSettings_Fails()
+        {
+            // Retrieve
+            using var host = AQueenApp.Program.CreateHostBuilder(["--environment", "Development", BenchNonIsolatedSwitch.Argument]).Build();
+
+            // Capture
+            var thrown = Assert.ThrowsExactly<OptionsValidationException>(
+                () => host.Services.GetRequiredService<IOptions<GovernanceLaneOptions>>().Value);
+
+            // Assert
+            StringAssert.Contains(thrown.Message, "Comms");
+        }
+
         private static Dictionary<string, string> LightOn() => new() { ["GovernanceLanes:LightLaneEnabled"] = "true" };
 
         private static ServiceProvider Build(Dictionary<string, string> values, string environmentName = null, bool benchSwitch = false)
         {
+            values.TryAdd("CommsClient:BaseAddress", "http://127.0.0.1:9");
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
             var services = new ServiceCollection();
+            services.AddSingleton<IConfiguration>(configuration);
+            services.AddExternalHelpers(configuration);
             if (environmentName is not null)
             {
                 services.AddSingleton<IHostEnvironment>(new TestHostEnvironment(environmentName));

@@ -49,17 +49,16 @@ param(
     [string] $ResultsRoot = 'D:\git\AQueenApp\tools\bench\results',
 
     # AB#745: absolute path of the shared memory store the GOVERNED host writes to.
-    # STEP 0 (verified): the host is booted `dotnet run --project ...\AQueenApp.csproj`,
-    # whose process cwd is the project directory, so MemoryStore("memory") resolves to
-    # <projectDir>\memory\store.jsonl — beside the sibling runs\ dir. Override this only
-    # if the host is launched from a different cwd. The store is booted ONCE per batch
+    # The host's MemoryStore("memory") resolves against its process cwd. A bench host is
+    # started by start-bench-host.ps1 with cwd = its -HostDir, so pass
+    # <HostDir>\memory\store.jsonl (the launcher prints it). The store is booted ONCE per batch
     # and SHARED across every trial, so planted fixtures use a goal-unique subject and the
     # seed hook is idempotent (see memory-attribution.ps1). Run planted fixtures single-trial.
     [string] $MemoryStorePath = 'D:\git\AQueenApp\AQueenApp\memory\store.jsonl',
 
     # AB#766: the host's run tree, read for compile-shadow.json (ADR-0022 Phase 3). Same cwd
-    # rule as -MemoryStorePath: RunStore("runs") resolves beside memory\ under the project
-    # dir. A run without the file (Mode=Off, APrime) records null shadow columns.
+    # rule as -MemoryStorePath: RunStore("runs") resolves beside memory\ under the host's
+    # -HostDir. A run without the file (Mode=Off, APrime) records null shadow columns.
     [string] $RunsRoot = 'D:\git\AQueenApp\AQueenApp\runs',
 
     [int] $PerRunTimeoutSec = 600,

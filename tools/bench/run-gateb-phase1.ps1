@@ -35,7 +35,8 @@ crossed by three fixtures flipping. Check the paired per-fixture counts and a
 McNemar test before reading any verdict as a real effect.
 #>
 param(
-    [string] $ApiBase = 'http://localhost:5000',
+    # Never :5000 (the owner's live host); start-bench-host.ps1 refuses a port already in use.
+    [string] $ApiBase = 'http://localhost:5110',
     [string] $Model = 'qwen2.5-coder:7b',
     [int]    $Trials = 4,
     [string] $Repo = 'D:\Git\AQueenApp',
@@ -47,7 +48,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'bench-host.ps1')
-$benchHostEnv = Get-BenchHostEnvironment -CommsUrl $HostCommsUrl -AllowLiveComms:$AllowLiveComms
+Assert-BenchCommsSafe -CommsUrl $HostCommsUrl -AllowLiveComms:$AllowLiveComms
+$launcher = Join-Path $PSScriptRoot 'start-bench-host.ps1'
+$hostDir  = Join-Path $Repo 'AQueenApp'
 
 $Fixtures = @(
     'A01_MultiStepOrderTotal','A02_DateRangeReport','A03_CsvImport','A04_RetrySchedule',
@@ -67,39 +70,19 @@ $storePath   = Join-Path $Repo 'AQueenApp\memory\store.jsonl'
 $resultsRoot = Join-Path $Repo 'tools\bench\results'
 $benchScript = Join-Path $Repo 'tools\bench\run-bench.ps1'
 
+# Bench hosts are started and stopped only through start-bench-host.ps1 (AB#715): dead Comms
+# endpoint, inbox off, and -Stop kills only the process the launcher recorded.
 function Stop-Host {
-    Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue |
-        Select-Object -ExpandProperty OwningProcess -Unique |
-        ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Seconds 3
+    if (Test-Path -LiteralPath (Join-Path $hostDir 'host.pid')) { & $launcher -Stop -HostDir $hostDir }
 }
 
 function Start-Host {
-    param([Parameter(Mandatory)][bool] $RecallEnabled, [Parameter(Mandatory)][string] $LogPath)
-
-    $env:ModelGateway__Provider = 'ollama'
-    $env:OllamaSettings__Model  = $Model
-    $env:ASPNETCORE_URLS        = $ApiBase
-    $env:Recall__Enabled        = if ($RecallEnabled) { 'true' } else { 'false' }
-    foreach ($name in $benchHostEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $benchHostEnv[$name], 'Process') }
-
-    Start-Process -FilePath 'dotnet' `
-        -ArgumentList @('run','--project',(Join-Path $Repo 'AQueenApp\AQueenApp.csproj'),'--no-launch-profile','--no-build') `
-        -WorkingDirectory $Repo -RedirectStandardOutput $LogPath -RedirectStandardError "$LogPath.err" `
-        -WindowStyle Hidden | Out-Null
-
-    for ($i = 0; $i -lt 60; $i++) {
-        Start-Sleep -Seconds 2
-        try {
-            if ((Invoke-RestMethod -Uri "$ApiBase/health" -TimeoutSec 3) -eq 'Healthy') {
-                Write-Host ("  host up (recall={0})" -f $env:Recall__Enabled) -ForegroundColor Green
-                return
-            }
-        } catch { }
-    }
-    throw "host did not become healthy within 120s (log: $LogPath)"
+    param([Parameter(Mandatory)][bool] $RecallEnabled)
+    $null = & $launcher -Port ([Uri]$ApiBase).Port -HostDir $hostDir -Provider ollama -Model $Model `
+        -ExtraEnv @("Recall__Enabled=$(if ($RecallEnabled) { 'true' } else { 'false' })") `
+        -HostCommsUrl $HostCommsUrl -AllowLiveComms:$AllowLiveComms
+    Write-Host ("  host up (recall={0})" -f $RecallEnabled) -ForegroundColor Green
 }
-
 function Invoke-Arm {
     param([Parameter(Mandatory)][string] $Config, [Parameter(Mandatory)][bool] $RecallEnabled)
 
@@ -107,7 +90,7 @@ function Invoke-Arm {
     Stop-Host
     # Fresh store per arm — otherwise arm 2 inherits arm 1's memory.
     Remove-Item $storePath -Force -ErrorAction SilentlyContinue
-    Start-Host -RecallEnabled $RecallEnabled -LogPath (Join-Path $resultsRoot "_host-$Config.log")
+    Start-Host -RecallEnabled $RecallEnabled
 
     & $benchScript -Config $Config -Trials $Trials -Fixtures $Fixtures `
         -RunMode Governed -PerFixtureTaskId -ModelLabel $Model -ApiBase $ApiBase `

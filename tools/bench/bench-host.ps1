@@ -73,3 +73,44 @@ function Get-BenchHostEnvironment {
     $map['InboxConsumer__Enabled'] = 'false'
     return $map
 }
+
+# The full launch of one bench host (start-bench-host.ps1): its environment (bench Comms env,
+# Development, provider/model, its own DB under HostDir, the fixture holdout root, extra KEY=VALUE
+# pairs) and its dotnet arguments. -BenchNonIsolated turns the Light lane on and adds the
+# --bench-non-isolated switch; the host itself then refuses live Comms (BenchHostCommsGuard).
+# Comms/inbox settings cannot be smuggled in through -ExtraEnv.
+function Get-BenchHostLaunchSpec {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][int] $Port,
+        [Parameter(Mandatory)][string] $HostDir,
+        [Parameter(Mandatory)][string] $RepoRoot,
+        [ValidateSet('ollama', 'llamacpp')][string] $Provider = 'ollama',
+        [string] $Model = 'qwen2.5-coder:14b',
+        [string] $Configuration = 'Debug',
+        [string[]] $ExtraEnv,
+        [switch] $BenchNonIsolated,
+        [string] $CommsUrl = $script:BenchDeadCommsUrl,
+        [string] $LiveCommsUrl = $script:DefaultLiveCommsUrl,
+        [switch] $AllowLiveComms
+    )
+    $binDir = Join-Path $RepoRoot "AQueenApp\bin\$Configuration\net10.0"
+    $envMap = Get-BenchHostEnvironment -CommsUrl $CommsUrl -LiveCommsUrl $LiveCommsUrl -AllowLiveComms:$AllowLiveComms
+    $envMap['ASPNETCORE_ENVIRONMENT'] = 'Development'
+    $envMap['ModelGateway__Provider'] = $Provider
+    if ($Provider -eq 'ollama') { $envMap['OllamaSettings__Model'] = $Model } else { $envMap['LlamaCppSettings__ModelLabel'] = $Model }
+    $envMap['ConnectionStrings__Default'] = "Data Source=$(Join-Path $HostDir 'aqueen.db')"
+    $envMap['ReferenceTests__HoldoutRoots__0'] = Join-Path $RepoRoot 'tests\Fixtures'
+    $envMap['GovernanceLanes__LightLaneEnabled'] = if ($BenchNonIsolated) { 'true' } else { 'false' }
+    foreach ($pair in @($ExtraEnv | ForEach-Object { $_ -split ',' } | Where-Object { $_ -and $_.Trim() })) {
+        $i = $pair.IndexOf('=')
+        if ($i -lt 1) { throw "-ExtraEnv entry '$pair' is not KEY=VALUE." }
+        $k = $pair.Substring(0, $i).Trim()
+        if ($k -match $script:BenchCommsEnvPattern) { throw "-ExtraEnv may not set ${k}: a bench host's Comms and inbox settings come from -HostCommsUrl only." }
+        if ($k -match '^(DOTNET_|ASPNETCORE_)?GovernanceLanes(__|:)BenchNonIsolatedOverride$') { throw "-ExtraEnv may not set $k; use -BenchNonIsolated." }
+        $envMap[$k] = $pair.Substring($i + 1)
+    }
+    $argList = @((Join-Path $binDir 'AQueenApp.dll'), '--urls', "http://localhost:$Port", '--contentRoot', $binDir)
+    if ($BenchNonIsolated) { $argList += '--bench-non-isolated' }
+    [pscustomobject]@{ Environment = $envMap; Arguments = $argList; BinDir = $binDir; ApiBase = "http://localhost:$Port" }
+}
