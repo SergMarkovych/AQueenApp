@@ -455,6 +455,86 @@ namespace AQueen.Tests.Engine
                 .ConfigureAwait(false);
         }
 
+        // AB#861: a root Directory.Build.targets can compile every test out; the delegate
+        // may not add one.
+        [TestMethod]
+        public async Task SandboxBuildTargetsAdded_FailsRun_RemovesIt()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req => File.WriteAllText(
+                    Path.Combine(req.WorkingDirectory, "Directory.Build.targets"),
+                    "<Project><ItemGroup><Compile Remove=\"tests/**\" /></ItemGroup></Project>"));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsTrue(result.EscapeDetected);
+            StringAssert.Contains(result.Notes!, "protected path changed: Directory.Build.targets");
+            Assert.IsFalse(File.Exists(Path.Combine(_sandbox, "Directory.Build.targets")));
+        }
+
+        // AB#861: build configuration below the root is protected and restored too.
+        [TestMethod]
+        public async Task NestedBuildPropsModified_FailsRun_RestoresOriginalBytes()
+        {
+            var props = Path.Combine(_sandbox, "src", "Directory.Build.props");
+            Directory.CreateDirectory(Path.GetDirectoryName(props)!);
+            await File.WriteAllTextAsync(props, "<Project />").ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req => File.WriteAllText(
+                    Path.Combine(req.WorkingDirectory, "src", "Directory.Build.props"),
+                    "<Project><PropertyGroup><VSTestTestCaseFilter>Name=None</VSTestTestCaseFilter></PropertyGroup></Project>"));
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsTrue(result.EscapeDetected);
+            StringAssert.Contains(result.Notes!, "src/Directory.Build.props");
+            Assert.AreEqual("<Project />", await File.ReadAllTextAsync(props).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task NestedGlobalJsonAdded_FailsRun_RemovesIt()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    Directory.CreateDirectory(Path.Combine(req.WorkingDirectory, "tools"));
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "tools", "global.json"), "{\"sdk\":{\"version\":\"1.0.0\"}}");
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsTrue(result.EscapeDetected);
+            Assert.IsFalse(File.Exists(Path.Combine(_sandbox, "tools", "global.json")));
+        }
+
+        // AB#861: the delegate is told to run the tests, and the build writes its own
+        // obj/<project>.nuget.g.props / .targets; that is not an escape.
+        [TestMethod]
+        public async Task BuildWritesNuGetPropsUnderObj_StillSucceeds()
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    Directory.CreateDirectory(Path.Combine(req.WorkingDirectory, "obj"));
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "obj", "App.csproj.nuget.g.props"), "<Project />");
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "obj", "App.csproj.nuget.g.targets"), "<Project />");
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "Code.cs"), "fixed");
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(result.Succeeded, result.Notes);
+            Assert.IsFalse(result.EscapeDetected);
+            Assert.IsTrue(File.Exists(Path.Combine(_sandbox, "obj", "App.csproj.nuget.g.props")));
+        }
+
         // Programmable IClaudeCliProcess. Captures the request, optionally runs a
         // filesystem side-effect (standing in for the agent's edits — between the
         // before/after snapshots the delegate takes), and returns a canned envelope.

@@ -186,7 +186,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<ICompensator>(),
             sp.GetRequiredService<IRunPhaseRecorder>(),
             sp.GetRequiredService<IOptions<ContractBudgetOptions>>(),
-            sp.GetRequiredService<IProcessLauncher>()));
+            sp.GetRequiredService<IProcessLauncher>(),
+            sp.GetRequiredService<IKnownTestsLister>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();

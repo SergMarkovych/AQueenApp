@@ -135,10 +135,11 @@ public sealed class Planner
             ? [ReferenceCriterion(fixtureMarker)]
             :
             [
+                // AB#861: exit 0 alone passes when build config compiles the tests out.
                 new SuccessCriterion(
                     "tests-pass",
                     "dotnet test exits 0",
-                    new ExitCodeCheck("dotnet test", 0)),
+                    new ExitCodeCheck("dotnet test", 0) { RequireBaselineTests = true }),
                 new SuccessCriterion(
                     "tests-untouched",
                     "no file under tests/ is modified",

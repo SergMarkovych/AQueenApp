@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AQueen.App.Business.Run;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types.Configurations;
 using AQueen.Types.Gateway;
@@ -75,11 +76,12 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         finally
         {
             // Runs on every exit, including a CLI fault and an after-run snapshot that
-            // throws (e.g. a subdirectory the agent made unlistable). Protected files only
-            // live at the sandbox root, so the restore lists the root alone and never
-            // depends on the recursive walk. It does not throw: any exception from the try
-            // block is what leaves RunAsync, after the protected files are put back.
-            restore = RestoreProtectedRoot(protectedOriginals, sandboxRoot);
+            // throws (e.g. a subdirectory the agent made unlistable). The root's protected
+            // files are listed on their own, so a walk that fails below the root still puts
+            // them back; the build configuration files below it (AB#861) need the walk. It
+            // does not throw: any exception from the try block is what leaves RunAsync,
+            // after the protected files are put back.
+            restore = RestoreProtected(protectedOriginals, sandboxRoot);
         }
 
         var diff = DiffTrees(beforeSandbox, afterSandbox);
@@ -308,9 +310,11 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
     // AB#830: sandbox changes the agent's own write tools would have been denied —
     // the same ProtectedPaths rule ActionDispatcher applies, with the sandbox as the
     // working dir. Added, modified and deleted entries all count.
+    // AB#861: except build configuration under bin/ or obj/: the delegate is told to run
+    // the tests, and the build writes obj/<project>.nuget.g.props / .targets itself.
     private static IEnumerable<string> ProtectedSandboxChanges(IReadOnlyList<FileChange> diff, string sandboxRoot)
         => diff
-            .Where(c => ProtectedPaths.IsProtected(sandboxRoot, c.RelativePath))
+            .Where(c => ProtectedPaths.IsProtected(sandboxRoot, c.RelativePath) && !ProtectedPaths.IsBuildOutput(c.RelativePath))
             .Select(c => c.RelativePath);
 
     private readonly record struct ProtectedRestore(IReadOnlyList<string> Changed, IReadOnlyList<string> Failures);
@@ -322,13 +326,24 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             .Where(name => ProtectedPaths.IsProtected(sandboxRoot, name))
             .ToList();
 
+    // AB#861: the build configuration files below the sandbox root, '/'-separated. The walk
+    // (WorkingTree) skips bin/ and obj/ and does not follow links; a link is left to the diff.
+    // A tree too large to walk lists none.
+    private static List<string> ListProtectedBelowRoot(string sandboxRoot)
+        => WorkingTree.TryEnumerate(sandboxRoot, out var entries)
+            ? [.. entries
+                .Where(e => e.LinkTarget is null && e.RelativePath.Contains('/', StringComparison.Ordinal) && ProtectedPaths.IsBuildConfig(e.RelativePath))
+                .Select(e => e.RelativePath)]
+            : [];
+
     // The sandbox is the contract's real working dir, and the next run reads the
     // fixture marker from it, so the pre-run bytes of every protected file at the
-    // sandbox root are kept for a restore. A file that cannot be read keeps null.
+    // sandbox root, and of every build configuration file below it, are kept for a
+    // restore. A file that cannot be read keeps null.
     private static Dictionary<string, byte[]?> CaptureProtectedOriginals(string sandboxRoot)
     {
         var originals = new Dictionary<string, byte[]?>(StringComparer.Ordinal);
-        foreach (var name in ListProtectedRoot(sandboxRoot))
+        foreach (var name in ListProtectedRoot(sandboxRoot).Concat(ListProtectedBelowRoot(sandboxRoot)))
         {
             try
             {
@@ -343,13 +358,15 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         return originals;
     }
 
-    // Best-effort, per file, never throws. Compares a fresh root-only listing with the
-    // saved originals: a protected name that was not there before is removed, and an
+    // Best-effort, per file, never throws. Compares a fresh listing with the saved
+    // originals: a protected name that was not there before is removed, and an
     // original that is missing or whose bytes differ is rewritten. Added names are
     // removed first: on a case-insensitive file system an added case variant is the
     // same file as a deleted original, and removing it after the rewrite would delete
     // the restore. An original that was unreadable before the run is left to the diff.
-    private static ProtectedRestore RestoreProtectedRoot(IReadOnlyDictionary<string, byte[]?> originals, string sandboxRoot)
+    // A file below the root is rewritten only where its directory still resolves inside
+    // the sandbox and the file is not a link, so a restore never writes through one.
+    private static ProtectedRestore RestoreProtected(IReadOnlyDictionary<string, byte[]?> originals, string sandboxRoot)
     {
         var changed = new List<string>();
         var failures = new List<string>();
@@ -362,6 +379,15 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         {
             failures.Add($"sandbox root could not be listed ({ex.Message})");
             return new ProtectedRestore(changed, failures);
+        }
+
+        try
+        {
+            present.AddRange(ListProtectedBelowRoot(sandboxRoot));
+        }
+        catch (Exception ex) when (IsRestoreIoFailure(ex))
+        {
+            failures.Add($"sandbox could not be listed below the root ({ex.Message})");
         }
 
         foreach (var name in present.Where(n => !originals.ContainsKey(n)))
@@ -400,6 +426,12 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             changed.Add(name);
             try
             {
+                if (!PrepareRestoreTarget(sandboxRoot, path))
+                {
+                    failures.Add($"{name} (its directory no longer resolves inside the sandbox)");
+                    continue;
+                }
+
                 File.WriteAllBytes(path, bytes);
             }
             catch (Exception ex) when (IsRestoreIoFailure(ex))
@@ -409,6 +441,34 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         }
 
         return new ProtectedRestore(changed, failures);
+    }
+
+    // AB#861: false when the file's directory resolves outside the sandbox (a junction the
+    // agent put in its place). A link at the file's own path is removed, not written through,
+    // and a missing directory is recreated.
+    private static bool PrepareRestoreTarget(string sandboxRoot, string path)
+    {
+        var directory = Path.GetDirectoryName(path);
+        if (directory is null)
+        {
+            return false;
+        }
+
+        Directory.CreateDirectory(directory);
+        var realDirectory = WorkingDirPolicy.RealPathOf(directory);
+        var realRoot = WorkingDirPolicy.RealPathOf(sandboxRoot);
+        if (realDirectory is null || realRoot is null || !WorkingDirPolicy.IsSameOrUnder(realDirectory, realRoot))
+        {
+            return false;
+        }
+
+        var file = new FileInfo(path);
+        if (file.Exists && file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        {
+            file.Delete();
+        }
+
+        return true;
     }
 
     private static bool ContentEquals(string path, byte[] expected)

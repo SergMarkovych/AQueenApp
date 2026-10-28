@@ -97,9 +97,11 @@ SuccessCriterion {
 }
 
 CheckSpec (discriminated union, v1 cases only):
-  | { kind: "exitCode",      command: string, expected: int }
+  | { kind: "exitCode",      command: string, expected: int, requireBaselineTests?: bool }
   | { kind: "fileUnchanged", glob:    string }
 ```
+
+`requireBaselineTests` (AB#861, set on the Planner's default `tests-pass`): the command's run must write a TRX in which at least one test ran and every test `<command> --list-tests` named at run start ran and passed, and no `.csproj` / `.fsproj` / `.vbproj` may gain a `Compile Remove` / `Update` / `Exclude`, an `Import`, a change to `IsTestProject` / `EnableDefaultCompileItems` / `EnableDefaultItems` / `DefaultItemExcludes` / `VSTestTestCaseFilter` / `VSTestSetting` / `RunSettingsFilePath`, a different `Sdk`, or lose a test framework `PackageReference`. The listing and the project shapes are journaled at step 0, so a resume grades against the pre-edit suite. If the listing fails, the check falls back to "at least one test ran and passed" and the journal keeps the reason. The build and test configuration files (`*.props`, `*.targets`, `*.sln`, `*.slnx`, `*.slnf`, `*.runsettings`, `global.json`, `nuget.config`, `Directory.Build.rsp`) are protected paths at any depth.
 
 Other `CheckSpec` kinds (`fileExists`, `regexMatch`, `httpStatus`, ...) are deliberately **not defined at v1**. They're added when a real demo needs them. The schema's discriminator-on-`kind` keeps the union safely extensible.
 

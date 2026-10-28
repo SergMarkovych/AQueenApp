@@ -21,6 +21,17 @@ namespace AQueen.App.Engine.Runtime;
 // spaces cut, on the lexical path and again on the real path of the parent, so a link
 // into a .git directory is caught.
 //
+// AB#861: build and test configuration at any depth is protected too: *.props, *.targets,
+// *.sln, *.slnx, *.slnf, *.runsettings, global.json, nuget.config and Directory.Build.rsp,
+// by the file name's last segment (stream suffix and trailing dots / spaces cut), case-
+// insensitively. MSBuild and VSTest pick them up without being asked, so a root
+// Directory.Build.targets with <Compile Remove="tests/..."/> makes dotnet test exit 0 with
+// no test run, and no agent fix needs to write one. That includes the generated
+// obj/*.nuget.g.props / .targets MSBuild imports; IsBuildOutput tells callers that diff a
+// build's own writes which of those the build produced. Project files (*.csproj) are
+// deliberately not here: a fix may add a PackageReference, so ProjectShapes guards what an
+// edit there may change instead.
+//
 // tests/ (where ReferenceTestsRunner mirrors the hidden suite) is deliberately not
 // on this list: ambiguous-goal contracts expect the agent to author tests there,
 // the runner overwrites it at run end anyway, and the standard contract already
@@ -34,6 +45,12 @@ internal static class ProtectedPaths
     private static readonly string[] WorkingDirRootFiles = [FixtureMarkerFileName];
 
     private static readonly char[] SegmentSeparators = [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar];
+
+    private static readonly string[] BuildConfigExtensions = [".props", ".targets", ".sln", ".slnx", ".slnf", ".runsettings"];
+
+    private static readonly string[] BuildConfigFileNames = ["global.json", "nuget.config", "Directory.Build.rsp"];
+
+    private static readonly string[] BuildOutputDirNames = ["bin", "obj"];
 
     internal static bool IsProtected(string workingDir, string relativePath)
     {
@@ -61,6 +78,11 @@ internal static class ProtectedPaths
         }
 
         var name = SegmentName(Path.GetFileName(fullPath));
+        if (IsBuildConfigName(name))
+        {
+            return true;
+        }
+
         if (!WorkingDirRootFiles.Any(protectedName => string.Equals(name, protectedName, StringComparison.OrdinalIgnoreCase)))
         {
             return false;
@@ -83,6 +105,24 @@ internal static class ProtectedPaths
             || realRoot is null
             || string.Equals(realParent, realRoot, WorkingDirPolicy.PathComparison);
     }
+
+    // AB#861: a build or test configuration file, by its last path segment.
+    internal static bool IsBuildConfig(string relativePath)
+        => !string.IsNullOrEmpty(relativePath)
+            && IsBuildConfigName(SegmentName(relativePath.Split(SegmentSeparators, StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty));
+
+    // AB#861: a build configuration file under a bin/ or obj/ directory, as a build writes
+    // them (obj/<project>.nuget.g.props). Only for callers that diff a tree a build ran in.
+    internal static bool IsBuildOutput(string relativePath)
+        => IsBuildConfig(relativePath)
+            && relativePath
+                .Split(SegmentSeparators, StringSplitOptions.RemoveEmptyEntries)
+                .SkipLast(1)
+                .Any(segment => BuildOutputDirNames.Any(dir => string.Equals(SegmentName(segment), dir, StringComparison.OrdinalIgnoreCase)));
+
+    private static bool IsBuildConfigName(string name)
+        => BuildConfigFileNames.Any(file => string.Equals(name, file, StringComparison.OrdinalIgnoreCase))
+            || BuildConfigExtensions.Any(ext => name.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
 
     // A path that cannot be resolved to its real location is treated as inside .git.
     private static bool IsInGitDir(string root, string fullPath)
