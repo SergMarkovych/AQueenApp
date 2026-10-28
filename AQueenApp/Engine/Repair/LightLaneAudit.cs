@@ -30,7 +30,12 @@ public sealed record LightLaneAuditRequest(
     IReadOnlyList<ProvenanceCheckResult>? Provenance,
     string? MemoryUnavailableReason,
     RubricEvidence? RubricEvidence,
-    AcceptanceDecision Decision);
+    AcceptanceDecision Decision)
+{
+    // AB#847: rebuilt from the run tree on start, without the rubric evidence or memory
+    // provenance the run was decided on (neither is persisted), so its audit never passes.
+    public bool Rederived { get; init; }
+}
 
 // ADR-0023 D5: the post-hoc audit sample. TrySubmitAsync runs on the run's path: it samples
 // and enqueues; the judge runs later on LightLaneAuditService, off the critical path. force
@@ -88,9 +93,9 @@ public sealed class LightLaneAuditQueue(
 
     // Startup: no marker is trusted. For every finished Light run whose sealed decision
     // verifies and is an accepted lane skip, and that has no verified audit record, IsDueAsync
-    // is recomputed; a due run, or one with an unverifiable audit file (planted),
+    // is recomputed; a due run, or one with an unverifiable audit file (planted) or outcome.json,
     // is rebuilt from its run tree and queued. The rebuilt request carries no rubric
-    // evidence or provenance (neither is persisted), so the judge sees the ledger and diff.
+    // evidence or provenance (neither is persisted), so its audit cannot pass the run (AB#847).
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "One unreadable run must not stop the scan of the others; it is logged.")]
     public async Task<int> RederiveAsync(CancellationToken ct)
@@ -163,10 +168,16 @@ public sealed class LightLaneAuditQueue(
         {
             return null;
         }
-        var outcome = await runStore.ReadOutcomeAsync(runId, ct).ConfigureAwait(false);
-        if (outcome.Lane != GovernanceLane.Light)
+        // AB#847: only a verified outcome's Lane can rule a run out. One that does not verify
+        // falls through to the sealed decision, which says whether L2 was skipped by lane.
+        var (outcome, outcomeVerified) = await runStore.ReadOutcomeWithVerificationAsync(runId, ct).ConfigureAwait(false);
+        if (outcomeVerified && outcome.Lane != GovernanceLane.Light)
         {
             return null;
+        }
+        if (!outcomeVerified)
+        {
+            logger.LogWarning("Run {RunId} has an outcome.json that does not verify; its Lane is not trusted.", runId);
         }
 
         var decision = await runStore.ReadVerifiedAcceptanceAsync(runId, ct).ConfigureAwait(false);
@@ -191,7 +202,7 @@ public sealed class LightLaneAuditQueue(
         }
 
         var contract = await runStore.ReadContractAsync(runId, ct).ConfigureAwait(false);
-        if (!exists && !await IsDueAsync(runId, contract, ct).ConfigureAwait(false))
+        if (!exists && outcomeVerified && !await IsDueAsync(runId, contract, ct).ConfigureAwait(false))
         {
             return null;
         }
@@ -204,7 +215,10 @@ public sealed class LightLaneAuditQueue(
         return new LightLaneAuditRequest(
             runId, contract, ledger, outcome.Result, outcome.SuccessCriteria, diff,
             new AcceptanceInputs(evidence, decision.FalseCompletionGuard.EvidencePresent, decision.Attempt, decision.MaxAttempts),
-            null, outcome.MemoryUnavailableReason, null, decision);
+            null, outcome.MemoryUnavailableReason, null, decision)
+        {
+            Rederived = true,
+        };
     }
 }
 
@@ -217,7 +231,9 @@ public interface ILightLaneAuditor
 // writes acceptance-audit.json. A finding (L2 fail on the L1 pass) carries a superseding
 // ReviewQueue decision. An audit file already in place that does not verify was planted by
 // run code: that is tampering, recorded and superseded into ReviewQueue, never swallowed. A
-// verified one means this audit already ran (a restart after the write). The sealed
+// re-derived request judges without its rubric evidence or provenance, so whatever it scores
+// it is superseded into ReviewQueue for a human (AB#847); its L2 fail is still a finding. An
+// audit file that verifies means this audit already ran (a restart after the write). The sealed
 // acceptance.json is never rewritten.
 public sealed class LightLaneAuditor(
     Critic critic,
@@ -250,7 +266,7 @@ public sealed class LightLaneAuditor(
 
         var auditedAt = DateTimeOffset.UtcNow;
         var version = _policyVersion + AuditPolicySuffix;
-        var superseding = tampered
+        var superseding = tampered || request.Rederived
             ? AcceptanceDecisionFactory.SupersedeForReview(request.Decision, gateL2, version, auditedAt)
             : AcceptanceDecisionFactory.SupersedeOnAudit(request.Decision, gateL2, version, auditedAt);
         var record = new AcceptanceAuditRecord(
@@ -282,6 +298,12 @@ public sealed class LightLaneAuditor(
         {
             logger.LogWarning(
                 "Run {RunId} had an unverifiable acceptance-audit.json before its audit (tampering); acceptance moves to the review queue.",
+                request.RunId);
+        }
+        else if (request.Rederived && gateL2.Status != GateL2Status.Fail)
+        {
+            logger.LogWarning(
+                "Re-derived Light-lane audit on run {RunId} judged without its rubric evidence or provenance; acceptance moves to the review queue.",
                 request.RunId);
         }
         else if (sealedRecord.Finding)

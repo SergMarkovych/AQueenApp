@@ -1,0 +1,133 @@
+using System.Text.Json;
+using AQueen.App.Engine.Persistence;
+using AQueen.Tests.Mocks;
+using AQueen.Tests.TestBase;
+using AQueen.Types;
+using AQueen.Types.Acceptance;
+using AQueen.Types.Enums;
+using AQueen.Types.Ids;
+using AQueen.Types.Serialization;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    // AB#847: an audit re-derived on start has no rubric evidence or memory provenance (neither
+    // is persisted), so it never passes a run: a pass lands in ReviewQueue for a human, a fail
+    // is still a finding. The Lane that decides whether a run is skipped comes from a verified
+    // outcome.json only; one that does not verify is audited, never read as "not Light".
+    public partial class RuntimeLoopTests
+    {
+        [TestMethod]
+        public async Task LightLaneAudit_Rederived_JudgePasses_LandsInReviewQueue()
+        {
+            // Arrange
+            var (runStore, runId) = await RunSignedLightRunAsync().ConfigureAwait(false);
+            var restarted = LightLanes.Queue(runStore);
+            Assert.AreEqual(1, await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false), "precondition");
+            Assert.IsTrue(restarted.TryDequeue(out var request), "precondition");
+
+            // Act
+            var record = await Auditor(runStore, score: 0.95, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(runId, request.RunId);
+            Assert.AreEqual(GateL2Status.Pass, record.GateL2.Status, "the judge itself agreed");
+            Assert.IsNotNull(record.Decision, "a re-derived audit never passes a run on its own");
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, record.Decision.Verdict);
+            Assert.AreEqual(NextAction.EscalateHuman, record.Decision.NextAction);
+            Assert.IsFalse(record.Tampered, "no audit file was planted");
+            Assert.IsTrue(await runStore.VerifyAcceptanceAuditAsync(request.Decision, record, CancellationToken.None).ConfigureAwait(false),
+                "the run API honours the superseding decision");
+        }
+
+        [TestMethod]
+        public async Task LightLaneAudit_Rederived_JudgeFails_IsAFinding()
+        {
+            // Arrange
+            var (runStore, _) = await RunSignedLightRunAsync().ConfigureAwait(false);
+            var restarted = LightLanes.Queue(runStore);
+            await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(restarted.TryDequeue(out var request), "precondition");
+
+            // Act
+            var record = await Auditor(runStore, score: 0.1, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(GateL2Status.Fail, record.GateL2.Status);
+            Assert.IsTrue(record.Finding);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, record.Decision.Verdict);
+            Assert.AreEqual(GateL2Status.Fail, record.Decision.GateL2.Status);
+        }
+
+        // Run code flips the Lane in outcome.json to Full, which breaks outcome.json.sig. The
+        // run is not skipped as "not Light": it is audited whatever the sample says (here none
+        // would) and lands in ReviewQueue even when the judge agrees.
+        [TestMethod]
+        public async Task LightLaneAudit_Rederive_TamperedOutcomeLane_IsAudited_AndLandsInReviewQueue()
+        {
+            // Arrange
+            var (runStore, runId) = await RunSignedLightRunAsync().ConfigureAwait(false);
+            var outcomePath = Path.Combine(runStore.RunDirectory(runId), "outcome.json");
+            var outcome = JsonSerializer.Deserialize<Outcome>(await File.ReadAllTextAsync(outcomePath).ConfigureAwait(false), AQueenJson.Options);
+            Assert.AreEqual(GovernanceLane.Light, outcome.Lane, "precondition");
+            await File.WriteAllTextAsync(outcomePath, JsonSerializer.Serialize(outcome with { Lane = GovernanceLane.Full }, AQueenJson.Indented))
+                .ConfigureAwait(false);
+            Assert.IsFalse(await runStore.VerifyOutcomeAsync(runId, CancellationToken.None).ConfigureAwait(false), "precondition: the signature breaks");
+            var restarted = LightLanes.Queue(runStore, sampleRate: 0, corroboration: Corroborated);
+
+            // Act
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+            var dequeued = restarted.TryDequeue(out var request);
+            var record = dequeued
+                ? await Auditor(runStore, score: 0.95, []).AuditAsync(request, CancellationToken.None).ConfigureAwait(false)
+                : null;
+
+            // Assert
+            Assert.AreEqual(1, rederived, "an outcome that does not verify is never read as \"not Light\"");
+            Assert.IsTrue(dequeued);
+            Assert.AreEqual(runId, request.RunId);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, record.Decision.Verdict);
+            Assert.AreEqual(NextAction.EscalateHuman, record.Decision.NextAction);
+        }
+
+        [TestMethod]
+        public async Task LightLaneAudit_Rederive_VerifiedFullLaneOutcome_IsSkipped()
+        {
+            // Arrange
+            var runStore = SignedLightLaneStore();
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(null), lightLaneEnabled: true, audits: LightLanes.Queue(runStore));
+            var runId = Ulid.New();
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(GovernanceLane.Full, outcome.Lane, "precondition");
+            Assert.IsTrue(await runStore.VerifyOutcomeAsync(runId, CancellationToken.None).ConfigureAwait(false), "precondition: signed");
+            var restarted = LightLanes.Queue(runStore, sampleRate: 1.0);
+
+            // Act
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived);
+            Assert.IsFalse(restarted.TryDequeue(out _), "a verified Full-lane run is never audited post hoc");
+        }
+
+        // As production wires it: the ledger chain and outcome.json are both signed.
+        private RunStore SignedLightLaneStore()
+            => new(_runsRoot, ChainSigner(), new HmacOutcomeSigner(ChainSigner()));
+
+        private async Task<(RunStore Store, Ulid RunId)> RunSignedLightRunAsync()
+        {
+            var runStore = SignedLightLaneStore();
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: LightLanes.Queue(runStore, sampleRate: 1.0));
+            var runId = Ulid.New();
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, "precondition: " + outcome.CriticNotes);
+            Assert.AreEqual(GovernanceLane.Light, outcome.Lane, "precondition");
+            Assert.IsTrue(await runStore.VerifyOutcomeAsync(runId, CancellationToken.None).ConfigureAwait(false), "precondition: signed");
+            return (runStore, runId);
+        }
+    }
+}
