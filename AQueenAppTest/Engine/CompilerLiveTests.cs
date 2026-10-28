@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Ants;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Baseline;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Exceptions;
@@ -848,20 +849,24 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public async Task Live_TestListingUnavailable_AnUndecidableFilterIsRepaired_NotAskedOfTheOwner()
+        public async Task Live_TestListingUnavailable_AnUndecidableFilterIsRepaired_ThenTriggerOneFailsClosed()
         {
-            // Retrieve
+            // Retrieve: AB#766 (critic note (b) on #232): a failed listing makes the run-start
+            // baseline unavailable, so the repaired draft's suite check is asked about, never read
+            // as red from the exit code alone.
             var lister = new FixedTestsLister(KnownTestsListing.Unavailable("timed out"));
-            var harness = Harness(Script(FilterDraft(), TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 2, lister: lister);
+            var harness = Harness(Script(FilterDraft(), TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 1, lister: lister);
 
             // Capture
-            var outcome = await harness.Queen.RunAsync(Ulid.New(), "Make the failing OrderTotalTests pass.", WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+            await Assert.ThrowsExactlyAsync<ClarifyTimedOutException>(
+                () => harness.Queen.RunAsync(Ulid.New(), "Make the failing OrderTotalTests pass.", WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
 
             // Assert
-            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
-            Assert.AreEqual(0, harness.Comms.Sent.Count, "the owner is not asked about a filter nobody could check");
-            Assert.AreEqual(2, harness.Gateway.Calls(CompilerActor), "the filter draft was sent back for repair");
-            CollectionAssert.AreEqual(new[] { "tests-pass" }, harness.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
+            Assert.AreEqual(2, harness.Gateway.Calls(CompilerActor), "the filter draft was sent back for repair, not asked about");
+            var question = harness.Comms.Sent.Single().Text;
+            StringAssert.Contains(question, "could not be read");
+            StringAssert.Contains(question, "'tests-pass'");
+            Assert.IsFalse(harness.Ant.Invoked);
         }
 
         [TestMethod]
@@ -937,7 +942,7 @@ namespace AQueen.Tests.Engine
         public async Task Live_OnlyCriterionAlreadyPassesOnTheBaseline_Clarifies_AndTheAntNeverRuns()
         {
             // Retrieve: the repo is green before any work, and the draft's only check is the suite.
-            var launcher = ScriptedLauncher.Exits(0, "Passed!  - Failed: 0, Passed: 4");
+            var launcher = ScriptedLauncher.Suite(0, "Passed!  - Failed: 0, Passed: 1", ("Shop.Tests.ChecksumTests.Wraps", "Passed"));
             var harness = Harness(Script(TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 1, launcher: launcher);
             var runId = Ulid.New();
 
@@ -949,7 +954,8 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(1, timedOut.Round);
             Assert.IsFalse(harness.Ant.Invoked, "a contract whose only check is already green never runs");
             StringAssert.Contains(harness.Comms.Sent.Single().Text, "already passes before any work");
-            CollectionAssert.AreEqual(new[] { "dotnet test" }, launcher.Commands.ToArray(), "one run-start test run, nothing else");
+            Assert.AreEqual(1, launcher.SuiteRuns, "one run-start test run");
+            Assert.AreEqual(1, launcher.Listings, "one run-start listing");
             var requested = (await ControlEventsAsync(harness, runId).ConfigureAwait(false)).Single();
             Assert.AreEqual(ControlPlaneLedger.ClarifyRequested, requested.ObservedState.SchemaRef);
             Assert.AreEqual("unverifiable_criterion", Payload(requested)["triggers"]?.AsArray().Single()?.GetValue<string>());
@@ -958,12 +964,19 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         [DataRow("timeout")]
         [DataRow("launch")]
-        public async Task Live_RunStartBaselineCannotBeCaptured_FailsClosed_AndAsks(string failure)
+        [DataRow("exit-without-a-failed-test")]
+        [DataRow("exit-without-a-trx")]
+        public async Task Live_RunStartBaselineCannotBeRead_FailsClosed_AndAsks(string failure)
         {
-            // Retrieve
-            var launcher = failure == "timeout"
-                ? ScriptedLauncher.TimesOut()
-                : ScriptedLauncher.Throws(new System.ComponentModel.Win32Exception("dotnet not found"));
+            // Retrieve: a non-zero exit is red only when its TRX holds a Failed result; a restore or
+            // build error (NU1900, MSB1003) or a run that never finished says nothing about the tests.
+            var launcher = failure switch
+            {
+                "timeout" => ScriptedLauncher.TimesOut(),
+                "launch" => ScriptedLauncher.Throws(new System.ComponentModel.Win32Exception("dotnet not found")),
+                "exit-without-a-failed-test" => ScriptedLauncher.Suite(1, "error MSB4181: the task returned false", ("Shop.Tests.SmokeTests.Smoke", "Passed")),
+                _ => ScriptedLauncher.Exits(1, "error NU1900: Error occurred while getting package vulnerability data"),
+            };
             var harness = Harness(Script(TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 1, launcher: launcher);
 
             // Capture
@@ -971,35 +984,109 @@ namespace AQueen.Tests.Engine
                 () => harness.Queen.RunAsync(Ulid.New(), Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
 
             // Assert
-            Assert.IsFalse(harness.Ant.Invoked, "a baseline that was not captured is never read as green or red");
-            StringAssert.Contains(harness.Comms.Sent.Single().Text, "did not finish");
+            Assert.IsFalse(harness.Ant.Invoked, "a baseline that cannot be read is never read as green or red");
+            StringAssert.Contains(harness.Comms.Sent.Single().Text, "could not be read");
         }
 
         [TestMethod]
         public async Task Live_TheCompileAndTheAntReadTheSameRunStartBaseline_FromOneTestRun()
         {
             // Retrieve
-            var launcher = ScriptedLauncher.Exits(1, "BASELINE-RUN Failed: 1, Passed: 3");
-            var lister = new FixedTestsLister("Shop.Tests.OrderTotalTests.Total_IsSum");
-            var harness = Harness(Script(TestsPassOnlyDraft()), launcher: launcher, lister: lister);
+            var launcher = ScriptedLauncher.Suite(1, "BASELINE-RUN Failed: 1", ("Shop.Tests.OrderTotalTests.Total_IsSum", "Failed"));
+            var harness = Harness(Script(TestsPassOnlyDraft()), launcher: launcher);
             var runId = Ulid.New();
             await harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+            var throwing = ScriptedLauncher.Throws(new InvalidOperationException("a second test run"));
             var antSide = new JournaledRunStartBaseline(
-                harness.RunStore, ScriptedLauncher.Throws(new InvalidOperationException("a second test run")), null, TimeSpan.FromMinutes(1));
+                harness.RunStore, throwing, new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, throwing), TimeSpan.FromMinutes(1));
 
-            // Capture: what IdeAnt's initial verify reads for the contract the Ant was given.
+            // Capture: what IdeAnt reads for the contract the Ant was given.
+            var contract = harness.Ant.Contract;
             var seen = await antSide
-                .CaptureAsync(runId, harness.Ant.Contract.Environment.TestCommand, harness.Ant.Contract.Environment.WorkingDir, listTests: false, CancellationToken.None)
+                .CaptureAsync(runId, contract.Environment.TestCommand, TriviallyTrueCriteria.RunTestsCommands(contract), contract.Environment.WorkingDir, point: null, listTests: true, CancellationToken.None)
                 .ConfigureAwait(false);
 
             // Assert
             Assert.IsTrue(seen.Captured);
             Assert.AreEqual(1, seen.ExitCode);
-            Assert.AreEqual("BASELINE-RUN Failed: 1, Passed: 3", seen.Output);
+            StringAssert.StartsWith(seen.Output, "BASELINE-RUN Failed: 1");
+            Assert.IsFalse(seen.Output.Contains("Results File", StringComparison.Ordinal), "the host's TRX path is not in the observation");
             CollectionAssert.AreEqual(new[] { "Shop.Tests.OrderTotalTests.Total_IsSum" }, seen.TestIds.ToArray());
-            CollectionAssert.AreEqual(new[] { "dotnet test" }, launcher.Commands.ToArray(), "the tests ran once for the whole run");
+            Assert.AreEqual(1, launcher.SuiteRuns, "the tests ran once for the whole run");
+            Assert.AreEqual(0, throwing.Commands.Count);
             var journal = await harness.RunStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(1, journal.Count(e => e.StepNumber == 0 && e.Kind == "verify"));
+            Assert.AreEqual(1, journal.Count(e => e.StepNumber == 0 && e.Kind == "test-suite-baseline"));
+            Assert.AreEqual(0, journal.Count(e => e.Kind == "verify"), "only the canonical key is written");
+        }
+
+        [TestMethod]
+        public async Task Live_ReCapturesAfterEachAnsweredClarify_AndTheAntReadsTheLastCapture()
+        {
+            // Retrieve: the owner adds a failing test while the run waits, and names it in the answer.
+            var added = false;
+            var launcher = ScriptedLauncher.Suite(() => added
+                ? (1, "Failed: 1", "Completed", new[] { ("Shop.Tests.OrderTotalTests.Total_IsSum", "Passed"), ("Shop.Tests.OrderTotalTests.Rounding", "Failed") })
+                : (0, "Passed: 1", "Completed", new[] { ("Shop.Tests.OrderTotalTests.Total_IsSum", "Passed") }));
+            var roundingDraft = new JsonObject
+            {
+                ["goal"] = "make the Rounding test pass",
+                ["successCriteria"] = new JsonArray
+                {
+                    ContractCompilerTests.Criterion("rounding", "the Rounding test passes", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~Rounding\"", 0)),
+                },
+            };
+            var harness = Harness(Script(AmbiguousDraft(), roundingDraft), configure: o => o.ClarifyTimeoutSeconds = 5, launcher: launcher);
+            var runId = Ulid.New();
+
+            // Capture
+            var running = harness.Queen.RunAsync(runId, "Fix the order total rounding.", WorkingDir(), null, CancellationToken.None);
+            await WaitForQuestionAsync(harness.Awaiter, runId, running).ConfigureAwait(false);
+            added = true;
+            Assert.IsTrue(AnswerAsOwner(harness, runId.ToString(), "I added OrderTotalTests.Rounding; it fails today."));
+            var outcome = await running.ConfigureAwait(false);
+            var throwing = ScriptedLauncher.Throws(new InvalidOperationException("a further test run"));
+            var last = await new JournaledRunStartBaseline(harness.RunStore, throwing, new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, throwing), TimeSpan.FromMinutes(1))
+                .CaptureAsync(runId, "dotnet test", ["dotnet test"], WorkingDir(), point: null, listTests: true, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, "the test the owner added is seen, so its filter binds the goal");
+            CollectionAssert.AreEqual(new[] { "rounding" }, harness.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
+            Assert.AreEqual(2, launcher.SuiteRuns, "one test run per capture point: before round 0 and after the answer");
+            Assert.AreEqual(2, launcher.Listings);
+            Assert.AreEqual(1, last.Point, "the Ant reads the last capture");
+            CollectionAssert.Contains(last.TestIds.ToArray(), "Shop.Tests.OrderTotalTests.Rounding");
+            Assert.AreEqual(1, last.ExitCode);
+        }
+
+        [TestMethod]
+        [DataRow(ContractCompilerMode.Off, 1)]
+        [DataRow(ContractCompilerMode.Shadow, 2)]
+        [DataRow(ContractCompilerMode.Live, 1)]
+        public async Task EveryMode_RunsTheSuiteOncePerCapturePoint_BeforeTheAntActs(ContractCompilerMode mode, int listings)
+        {
+            // Retrieve: the real IdeAnt, stopped at its first model call.
+            var launcher = FailingTests();
+            var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher);
+            var firstCall = new FirstCallProbe(launcher);
+            var harness = Harness(
+                Script(TestsPassOnlyDraft()),
+                mode: mode,
+                launcher: launcher,
+                lister: lister,
+                realShadow: mode == ContractCompilerMode.Shadow,
+                antFactory: runStore => new IdeAnt(
+                    firstCall, new ActionDispatcher([]), runStore, TimeProvider.System,
+                    new AllowAllApprovalGate(), new ApprovalOptions(), new Business.Run.StubRunInputAwaiter(), TimeSpan.FromMinutes(1),
+                    processLauncher: launcher, knownTestsLister: lister));
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => harness.Queen.RunAsync(Ulid.New(), Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, firstCall.SuiteRunsAtFirstCall, $"{mode}: exactly one run-start dotnet test run");
+            Assert.AreEqual(listings, firstCall.ListingsAtFirstCall, $"{mode}: listings (the shadow lists for its own compile)");
         }
 
         [TestMethod]
@@ -1016,6 +1103,8 @@ namespace AQueen.Tests.Engine
             var runId = Ulid.New();
             await Assert.ThrowsAsync<OperationCanceledException>(
                 () => first.Queen.RunAsync(runId, Goal, WorkingDir(), null, cts.Token)).ConfigureAwait(false);
+            var journal = await first.RunStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEqual(new[] { (0, "test-suite-baseline") }, journal.Select(e => (e.StepNumber, e.Kind)).ToArray());
             var resumedLauncher = ScriptedLauncher.Throws(new InvalidOperationException("a second test run"));
             var resumed = Harness(Script(TestsPassOnlyDraft()), launcher: resumedLauncher);
 
@@ -1025,8 +1114,26 @@ namespace AQueen.Tests.Engine
             // Assert
             Assert.AreEqual(OutcomeResult.Success, outcome.Result);
             CollectionAssert.AreEqual(new[] { "tests-pass" }, resumed.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray(),
-                "the baseline entry is not an Ant entry: the run is compiled, not pinned to Plan");
+                "the baseline entry is not an Ant entry: the run resumes into the Live compile, not as Planned");
             Assert.AreEqual(0, resumedLauncher.Commands.Count, "the resume replays the journaled baseline");
+        }
+
+        // Records the run-start launches seen when the Ant first calls the model, then stops it.
+        private sealed class FirstCallProbe(ScriptedLauncher launcher) : IModelGateway
+        {
+            public int SuiteRunsAtFirstCall { get; private set; } = -1;
+
+            public int ListingsAtFirstCall { get; private set; } = -1;
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                if (SuiteRunsAtFirstCall < 0)
+                {
+                    SuiteRunsAtFirstCall = launcher.SuiteRuns;
+                    ListingsAtFirstCall = launcher.Listings;
+                }
+                throw new InvalidOperationException("stop at the first model call");
+            }
         }
 
         // --- harness ---
@@ -1051,7 +1158,9 @@ namespace AQueen.Tests.Engine
             IRunPhaseRecorder phaseRecorder = null,
             RunStore runStore = null,
             IKnownTestsLister lister = null,
-            IProcessLauncher launcher = null)
+            IProcessLauncher launcher = null,
+            Func<RunStore, IExecutionAnt> antFactory = null,
+            bool realShadow = false)
         {
             var compilerOptions = new ContractCompilerOptions { Mode = mode };
             configure?.Invoke(compilerOptions);
@@ -1064,6 +1173,8 @@ namespace AQueen.Tests.Engine
             var awaiter = Awaiter(comms);
             var refusals = new RecordingRefusalNotifier();
             var planner = new Planner();
+            launcher ??= FailingTests();
+            lister ??= new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher);
             var live = new ContractCompilerLive(
                 gateway,
                 planner,
@@ -1072,7 +1183,7 @@ namespace AQueen.Tests.Engine
                 awaiter,
                 phaseRecorder,
                 refusals,
-                new JournaledRunStartBaseline(runStore, launcher ?? FailingTests(), lister ?? new FixedTestsLister(), TimeSpan.FromMinutes(1)),
+                new JournaledRunStartBaseline(runStore, launcher, lister, TimeSpan.FromMinutes(1)),
                 options,
                 NullLogger<ContractCompiler>.Instance,
                 NullLogger<ContractCompilerLive>.Instance);
@@ -1080,7 +1191,7 @@ namespace AQueen.Tests.Engine
                 planner,
                 new Critic(gateway),
                 new Healer(runStore),
-                ant,
+                antFactory?.Invoke(runStore) ?? ant,
                 runStore,
                 new FileContentStore(_runsRoot),
                 new LedgerDiffSnapshotter(),
@@ -1094,7 +1205,9 @@ namespace AQueen.Tests.Engine
                 LightLanes.Switch(lightLane),
                 LightLanes.Queue(runStore),
                 options,
-                NoCompilerShadow.Instance,
+                realShadow
+                    ? new ContractCompilerShadow(gateway, planner, runStore, lister, options, NullLogger<ContractCompiler>.Instance, NullLogger<ContractCompilerShadow>.Instance)
+                    : NoCompilerShadow.Instance,
                 liveOverride ?? live,
                 new RecordingAcceptanceRecorder(),
                 NullLogger<Queen>.Instance);
@@ -1156,9 +1269,11 @@ namespace AQueen.Tests.Engine
 
         private static string WorkingDir() => ContractCompilerTests.WorkingDir();
 
-        // The harness default: the run-start test run fails, as the goal says, so a dotnet test
-        // criterion is red at the baseline and binds the goal. No process is ever started.
-        private static ScriptedLauncher FailingTests() => ScriptedLauncher.Exits(1, "Failed!  - Failed: 1, Passed: 3");
+        // The harness default: the run-start test run fails, as the goal says (its TRX has a
+        // Failed result), so a dotnet test criterion is red at the baseline and binds the goal.
+        // No process is ever started.
+        private static ScriptedLauncher FailingTests()
+            => ScriptedLauncher.Suite(1, "Failed!  - Failed: 1, Passed: 1", ("Shop.Tests.OrderTotalTests.Total_IsSum", "Failed"), ("Shop.Tests.SmokeTests.Smoke", "Passed"));
 
         private static JsonObject TestsPassOnlyDraft(string riskClass = null)
         {

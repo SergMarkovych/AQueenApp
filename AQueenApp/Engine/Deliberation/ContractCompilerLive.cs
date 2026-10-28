@@ -86,7 +86,12 @@ public sealed class ContractCompilerLive(
                     RoundKind + clarifyRounds,
                     async token =>
                     {
-                        baseline ??= await CaptureBaselineAsync(runId, plan, workingDir, token).ConfigureAwait(false);
+                        // A fresh round after an answered clarify captures again: the owner may
+                        // have added the test the answer names.
+                        if (baseline is null || baseline.Point != clarifyRounds)
+                        {
+                            baseline = await CaptureBaselineAsync(runId, plan, workingDir, clarifyRounds, token).ConfigureAwait(false);
+                        }
                         return await CompileRoundAsync(runId, intent, workingDir, domain, pinned, clarifyRounds, floor, baseline, settings, token).ConfigureAwait(false);
                     },
                     ct,
@@ -282,25 +287,30 @@ public sealed class ContractCompilerLive(
                 ? number
                 : null;
 
-    // AB#766 (ADR-0022 Phase 5 precondition): the run-start test baseline, captured once before
-    // the first fresh round and journaled, so IdeAnt's initial verify replays this same run and
-    // never runs the tests again. A capture that cannot run is Unavailable (fail closed: trigger 1
-    // then asks), never an empty green baseline. The listing fills KnownTests as before.
+    // AB#766 (ADR-0022 Phase 5 precondition): the run-start test baseline, captured before each
+    // fresh round (point = its clarify round) and journaled, so IdeAnt's initial verify replays
+    // the last capture and never runs the tests again. A capture that cannot be read is
+    // Unavailable (fail closed: trigger 1 then asks), never an empty green baseline. The listing
+    // fills KnownTests as before.
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "A baseline that cannot be captured fails closed in the compiler (trigger 1 asks); it must not fail the run here.")]
-    private async Task<RunStartBaseline> CaptureBaselineAsync(Ulid runId, ExecutionContract plan, string workingDir, CancellationToken ct)
+    private async Task<RunStartBaseline> CaptureBaselineAsync(Ulid runId, ExecutionContract plan, string workingDir, int point, CancellationToken ct)
     {
         var testCommand = plan.Environment?.TestCommand;
         if (string.IsNullOrWhiteSpace(testCommand))
         {
             logger.LogWarning("Run {RunId} has no test command, so its run-start test baseline cannot be captured.", runId);
-            return RunStartBaseline.Unavailable(testCommand, "no test command");
+            return RunStartBaseline.Unavailable(testCommand, "no test command") with { Point = point };
         }
 
         RunStartBaseline baseline;
         try
         {
-            baseline = await runStartBaseline.CaptureAsync(runId, testCommand, workingDir, listTests: true, ct).ConfigureAwait(false);
+            // No contract exists yet: the commands come from the test command and the run_tests
+            // bound, which the compiled contract shares with the Planner's scaffold.
+            baseline = await runStartBaseline
+                .CaptureAsync(runId, testCommand, TriviallyTrueCriteria.RunTestsCommands(plan), workingDir, point, listTests: true, ct)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -309,7 +319,7 @@ public sealed class ContractCompilerLive(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Capturing the run-start test baseline of run {RunId} failed; trigger 1 fails closed and --filter criteria are repair-class.", runId);
-            return RunStartBaseline.Unavailable(testCommand, ex.GetType().Name);
+            return RunStartBaseline.Unavailable(testCommand, ex.GetType().Name) with { Point = point };
         }
 
         if (!baseline.Captured)

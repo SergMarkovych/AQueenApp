@@ -187,6 +187,7 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IRunPhaseRecorder>(),
             sp.GetRequiredService<IOptions<ContractBudgetOptions>>(),
             sp.GetRequiredService<IProcessLauncher>(),
+            sp.GetRequiredService<IKnownTestsLister>(),
             sp.GetRequiredService<IRunStartBaseline>()));
 
         // Deliberation + Repair roles.

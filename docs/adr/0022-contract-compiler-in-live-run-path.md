@@ -412,14 +412,20 @@ synchronously as a 4xx. **Ruled out** for four reasons:
      sender is a follow-up.
    - **Hard precondition for Phase 5:** the Live compile must get the run-start test
      baseline (trigger 1, the AB#520 baseline-green guarantee) before `Live` can become
-     the default. *Met (AB#766):* before its first fresh round, the Live compile runs the
-     test command once and lists the tests (`IRunStartBaseline`), journaled at step 0 under
-     IdeAnt's `verify` key, so IdeAnt's initial verify replays that run and the tests run once
-     per run. A `--filter` check is read from those ids: a new test the listing lacks is red,
-     a filter over listed tests is green when the whole suite was. A run that did not finish
-     (timeout, launch failure) sets `BaselineUnavailable`, and trigger 1 then asks unless a
-     pinned criterion or a new test binds the goal; it is never read as green. Shadow still
-     compiles with `TestBaseline.NotCaptured`.
+     the default. *Met (AB#766):* one run-start capture (`IRunStartBaseline`) serves trigger 1,
+     IdeAnt's initial observe and the AB#861 tests-pass baseline. Each capture runs the test
+     command once with the host TRX logger and lists the tests. The capture commands are the
+     test command plus the run_tests bound, never the contract's criteria. It is journaled at
+     step 0 under `test-suite-baseline`. The Live compile captures before round 0 and again
+     after each answered clarify round, and IdeAnt reads the last capture. A run journaled
+     before AB#766 still replays its step-0 `verify`.
+     Trigger 1 reads the capture as follows. A run_tests check the baseline does not name
+     exactly (`--no-build`, `-v q`) is unproven and asked about. A filter is read from the
+     per-test outcomes at run start, and a new test that the listing lacks counts as red.
+     Red needs a Failed result in the TRX. A timeout, launch failure, failed listing, aborted
+     run, or non-zero exit with no failed test sets `BaselineUnavailable`. Trigger 1 then asks
+     unless a pinned criterion or a new test binds the goal. Shadow still compiles with
+     `TestBaseline.NotCaptured`.
 5. **Round-trip eval and default flip.**
    - The gold intent set with 3 paraphrases each, and a live-model round-trip suite run
      as a gated eval.
