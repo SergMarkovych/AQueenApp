@@ -1,8 +1,8 @@
 # ADR 0025 — Feature-building tasks: a regular SDLC flow for the owner, per-test red-then-green proof underneath
 
 - Status: **Accepted** (2026-10-27) for the owner-facing SDLC flow (D0) and the architect
-  decisions AD-3 to AD-8. AD-1 and AD-2, the two ADR-0022 amendments, are **accepted
-  pending AB#766 agreement**. The governing owner decision is "the regular SDLC
+  decisions AD-3 to AD-8. AD-1 and AD-2, the two ADR-0022 amendments, are **agreed by
+  AB#766 (2026-10-27) with conditions**, listed under each. The governing owner decision is "the regular SDLC
   app-building flow". Docs only; no code yet. See "Owner decisions (2026-10-27)" at the end.
 - Date: 2026-10-27
 - Deciders: Serg
@@ -444,8 +444,9 @@ words below ("preview", "criteria") are internal. The owner sees "Requirements" 
 "Design".
 
 **This amends ADR-0022 Option C** (`0022:296-304`), which ruled out compiling before
-registration. Each of its four reasons is answered, and the amendment needs AB#766's
-agreement (architect decision AD-2; needs AB#766):
+registration. Each of its four reasons is answered below. AB#766 agreed to the
+amendment on 2026-10-27 with changes; see architect decision AD-2 for the binding
+conditions.
 
 - *The HTTP request blocks on model calls.* It does not: the preview is a job with an id
   and a poll, like a run.
@@ -715,7 +716,8 @@ change, when either of these happens:
 
    *Verifiable:* Probe 2 fails under `Off`; unit tests for the rest.
 1. **(Dependency, AB#766) baseline into the Live compile,** with exit codes and the test
-   id list. This is ADR-0022's Phase 5 precondition and lands under AB#766.
+   id list. This is ADR-0022's Phase 5 precondition. AB#766 is building it now; this ADR
+   does not build it in parallel.
 2. **Build + Verify for "Add a feature" on a repo with tests.** The owner writes the
    requirements in the goal, and the owner picks "Add a feature". There is no
    Requirements stage yet.
@@ -777,10 +779,36 @@ with its reason.
   into test roots, and old test files and build configuration stay frozen. With the flag
   off, ADR-0022 §8's word-list gate stays as built. *Why:* a feature cannot be proven
   without new tests, and gating on the flag keeps the kill switch honest.
+  **Agreed by AB#766 (2026-10-27), with these conditions:**
+  - (a) **"Frozen" compares content hashes** against the run-start snapshot, not paths.
+    A rename, a delete followed by a re-add, or a case-only rename of an existing test
+    file counts as an edit.
+  - (b) **Test roots come from the same function the editable-glob builder uses.** There
+    is one source of truth and no parallel rule.
+  - (c) **"Build config frozen" explicitly includes** `Directory.Build.props` and
+    `Directory.Build.targets` (at any depth), `.editorconfig`, `global.json`,
+    `nuget.config`, `*.runsettings`, and any analyzer or ruleset file. This is in
+    addition to the D2 list (`*.props`, `*.targets`, `*.csproj`, `*.sln`, `*.slnx`,
+    `Directory.Packages.props`).
+  - (d) **New test files still go through** the trivially-true check and the
+    governance-weakening check.
 - **AD-2. The Requirements stage is the async, ledgered preview job (D5).** *Why:* it is
   the only place to approve requirements and stop vague goals before spend. The job shape
   answers each of ADR-0022 Option C's four objections, and the signed preview record
   keeps refusals ledger-visible.
+  **Agreed by AB#766 (2026-10-27), with these changes:**
+  - (1) **One spawn path.** The preview runs repo code (the baseline) outside a run. It
+    must go through the ADR-0024 Phase 1 launcher with its job object, honour
+    `RunWorkspace:AllowedWorkingRoots`, and adopt the Phase 3 run user when that ships.
+    There is no second spawn path.
+  - (2) **The server trusts only its own record.** At Start, the server loads the preview
+    record by id and verifies its HMAC chain and head hash with the ledger key. It never
+    trusts draft content sent by the client. It takes only the owner's edits, and
+    re-checks them deterministically.
+  - (3) **Staleness fails closed for a non-git folder.** The `preview_stale` fingerprint
+    is never treated as "equal" there, so the folder is always re-checked (see AB#851).
+  - (4) **Cost is charged and capped.** The preview's model cost is charged to the
+    project ledger and budget. Re-drafts are capped, for example at 3 per preview.
 - **AD-3. Red means an assertion failure, per mapped test, on the old code or the
   neutralised shim.** Compile errors and other exceptions do not count. *Why:* Probe 1
   shows build-level red proves nothing. An exception on default-returning stubs says the
@@ -808,8 +836,10 @@ with its reason.
 ## Coordination with AB#766 (not an owner question)
 
 AD-1 amends ADR-0022 §8, and AD-2 amends ADR-0022 Option C. ADR-0022 belongs to AB#766.
-Both amendments need that session's agreement before Phase 2 (AD-1) and Phase 3 (AD-2)
-merge. Phase 1, the baseline in the Live compile, is AB#766's own work.
+**AB#766 agreed to both on 2026-10-27, with conditions.** AD-1's conditions (a)-(d) and
+AD-2's changes (1)-(4) bind Phase 2 and Phase 3, and each phase's PR shows them met.
+**Phase 1, the baseline in the Live compile, is being built by AB#766 now.** ADR-0025
+does not build it in parallel. Phase 2 starts on top of it.
 
 ## Owner decisions (2026-10-27)
 
@@ -852,7 +882,7 @@ merge. Phase 1, the baseline in the Live compile, is AB#766's own work.
      `ship.discarded` (what was undone).
 3. **Status.** The owner-facing flow (D0) and the architect decisions AD-3 to AD-8 are
    **Accepted**. AD-1 (amends ADR-0022 §8) and AD-2 (amends ADR-0022 Option C) are
-   **Accepted pending AB#766 agreement**. Neither amendment merges until that session
-   agrees (see "Coordination with AB#766").
+   **agreed by AB#766 (2026-10-27) with conditions**, which are recorded under AD-1 and
+   AD-2 (see "Coordination with AB#766").
 
 No owner questions remain.
