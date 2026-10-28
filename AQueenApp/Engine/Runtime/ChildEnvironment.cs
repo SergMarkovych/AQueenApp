@@ -5,7 +5,7 @@ namespace AQueen.App.Engine.Runtime;
 // AB#818 / AB#831: the environment a child process that runs repo code (dotnet test via
 // run_tests / criteria verification / reference tests) inherits from the host. That code
 // is the repo's own MSBuild targets and tests, so IsInherited is an allowlist (the
-// launcher withholds every name it refuses by default; HostGit also drops GIT_*): a host
+// launcher withholds every name it refuses by default): a host
 // variable nobody listed (a new secret under an unexpected name included) is not
 // inherited. Names are compared case-insensitively.
 //
