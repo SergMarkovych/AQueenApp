@@ -14,9 +14,9 @@
                                  memory event conflicts with the plant -> 'memory',
                                  else 'unattributed'.
 
-    The store is <host-cwd>/memory/store.jsonl (AB#745 STEP 0: the host is booted
-    `dotnet run --project ...\AQueenApp.csproj`, whose cwd is the project dir, so the
-    store lives beside the sibling runs/ dir). The plant line is hand-authored to the
+    The store is <host-cwd>/memory/store.jsonl: a bench host is started by
+    start-bench-host.ps1 with cwd = its -HostDir, so the store lives beside the sibling
+    runs/ dir under that directory. The plant line is hand-authored to the
     exact AQueenJson shape (camelCase, bare 26-char Crockford-Base32 ULIDs, snake_case
     kind, conflictsWith omitted) so the host's MemoryStore.ReadAllAsync deserializes it.
 #>

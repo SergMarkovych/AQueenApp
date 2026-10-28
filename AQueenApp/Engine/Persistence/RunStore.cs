@@ -5,6 +5,7 @@ using System.Text.Json;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Memory;
@@ -930,6 +931,12 @@ public sealed class RunStore
               .Append(" (effective risk ").Append(outcome.EffectiveRiskClass?.ToString() ?? "unknown")
               .Append(", floor rules ").Append(outcome.RiskFloorRules is { Count: > 0 } rules ? string.Join(", ", rules) : "none")
               .Append(")\n");
+        }
+        if (outcome.Isolation is { } isolation)
+        {
+            sb.Append("- **Isolation:** ").Append(isolation == RunIsolation.IsolatedAttested
+                ? "isolated-attested (run-code isolation attested by the operator)"
+                : "non-isolated (run code runs as the host OS user, AB#845)").Append('\n');
         }
         // AB#570: surface the escalation audit (cost/turns/diff) in the human-readable
         // outcome too, not just outcome.json. Read from outcome.json fields, so the .md
