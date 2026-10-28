@@ -175,7 +175,7 @@ namespace AQueen.App.Business.Run
                 }
 
                 return record.Ship?.State == ShipState.Kept
-                    ? await DiscardKeptAsync(record, runUlid, confirm, ct).ConfigureAwait(false)
+                    ? await DiscardKeptAsync(record, runUlid, confirm, DiscardKeptUnfinished(events.Value), ct).ConfigureAwait(false)
                     : await RestoreAsync(record, runUlid, events.Value, ct).ConfigureAwait(false);
             }
             catch (InvalidOperationException ex)
@@ -688,7 +688,25 @@ namespace AQueen.App.Business.Run
             return file.IsKnownState(current);
         }
 
-        private async Task<Result<RunShipMessage>> DiscardKeptAsync(RunRecord record, Ulid runUlid, bool confirm, CancellationToken ct)
+        // A discard_kept_started after the last kept with no discarded after it: the owner already
+        // said yes and the host stopped part way, so the retry finishes without asking again.
+        private static bool DiscardKeptUnfinished(IReadOnlyList<ShipLedgerEntry> events)
+        {
+            var unfinished = false;
+            foreach (var entry in events)
+            {
+                unfinished = entry.Event switch
+                {
+                    ShipLedger.DiscardKeptStarted => true,
+                    ShipLedger.Kept or ShipLedger.Discarded => false,
+                    _ => unfinished,
+                };
+            }
+
+            return unfinished;
+        }
+
+        private async Task<Result<RunShipMessage>> DiscardKeptAsync(RunRecord record, Ulid runUlid, bool confirm, bool resuming, CancellationToken ct)
         {
             var ship = record.Ship;
             var (git, _) = await GitForAsync(record.WorkingDir, ct).ConfigureAwait(false);
@@ -748,7 +766,7 @@ namespace AQueen.App.Business.Run
             }
 
             var ownEdits = onTaskBranch && branchExists ? await OwnerEditsKeptAsync(runUlid, ct).ConfigureAwait(false) : [];
-            if (!confirm && (upstream.Length > 0 || otherChanges > 0 || ownEdits.Count > 0))
+            if (!confirm && !resuming && (upstream.Length > 0 || otherChanges > 0 || ownEdits.Count > 0))
             {
                 var reasons = new List<string>();
                 if (ownEdits.Count > 0)
@@ -769,9 +787,21 @@ namespace AQueen.App.Business.Run
                 return Fail(RunErrorCodes.ShipConfirmRequired, string.Join(' ', reasons));
             }
 
+            // From here on nothing cancels: a client that goes away between the two steps must
+            // not leave the task branch behind. The started record lets a retry finish what is
+            // left (the checks above still guard it: on the base branch, tip still the commit).
+            if (!resuming)
+            {
+                await runStore.AppendShipEventAsync(runUlid, ShipLedger.DiscardKeptStarted, JsonSerializer.SerializeToElement(new JsonObject
+                {
+                    ["branch"] = ship.Branch,
+                    ["base_branch"] = ship.BaseBranch,
+                }), clock.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
+            }
+
             if (onTaskBranch)
             {
-                var back = await git.RunAsync(["switch", ship.BaseBranch], ct).ConfigureAwait(false);
+                var back = await git.RunAsync(["switch", ship.BaseBranch], CancellationToken.None).ConfigureAwait(false);
                 if (back.ExitCode != 0)
                 {
                     return GitFailed($"Could not switch back to {ship.BaseBranch}", back);
@@ -780,7 +810,7 @@ namespace AQueen.App.Business.Run
 
             if (branchExists)
             {
-                var deleted = await git.RunAsync(["branch", "-D", ship.Branch], ct).ConfigureAwait(false);
+                var deleted = await git.RunAsync(["branch", "-D", ship.Branch], CancellationToken.None).ConfigureAwait(false);
                 if (deleted.ExitCode != 0)
                 {
                     return GitFailed($"The folder is back on {ship.BaseBranch}, but the branch {ship.Branch} could not be deleted", deleted);
@@ -801,7 +831,7 @@ namespace AQueen.App.Business.Run
             logger.LogInformation("Kept run {RunId} discarded: back on {Base}, {Branch} deleted.", record.RunId, LogText.Escape(ship.BaseBranch), LogText.Escape(ship.Branch));
 
             var note = upstream.Length > 0 ? $"The pushed copy {upstream} was not deleted." : null;
-            return await CurrentAsync(runIndex.Get(record.RunId), runUlid, note, ct).ConfigureAwait(false);
+            return await CurrentAsync(runIndex.Get(record.RunId), runUlid, note, CancellationToken.None).ConfigureAwait(false);
         }
 
         // The owner's own edits a confirmed Keep included (its ship.kept event). Records that do

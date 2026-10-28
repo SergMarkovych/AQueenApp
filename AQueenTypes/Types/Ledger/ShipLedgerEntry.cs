@@ -36,6 +36,10 @@ public static class ShipLedger
     // event with no discarded event after it is a Discard the host did not finish.
     public const string DiscardStarted = "ship.discard_started";
 
+    // Discard of a kept task is about to switch back and delete the task branch: branch, base
+    // branch. With no discarded after it, the next Discard finishes the step that is left.
+    public const string DiscardKeptStarted = "ship.discard_kept_started";
+
     // Discard finished: what was restored and deleted, or the branch it switched back from.
     public const string Discarded = "ship.discarded";
 }

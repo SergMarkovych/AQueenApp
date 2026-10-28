@@ -796,6 +796,53 @@ namespace AQueen.Tests.Business.Run
             Assert.AreEqual(baseCommit, _repo.GitOut("rev-parse", "HEAD~1"));
         }
 
+        // A client that goes away between switching back and deleting the branch must not leave
+        // the task branch behind: from the first git step on, Discard of a kept task runs to the end.
+        [TestMethod]
+        public async Task DiscardKept_RequestCancelledBetweenSwitchAndDelete_StillDeletesTheBranch()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            var kept = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+            using var cts = new CancellationTokenSource();
+            var facade = FacadeWith(new ScriptedGitLauncher("switch", async (launch, ct, next) =>
+            {
+                var outcome = await next().ConfigureAwait(false);
+                await cts.CancelAsync().ConfigureAwait(false);
+                return outcome;
+            }));
+            Result<RunShipMessage> result = null;
+
+            // Act
+            await TryAsync(async () => result = await facade.DiscardAsync(runId, confirm: false, cts.Token).ConfigureAwait(false)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result?.IsSuccess == true, result?.Error?.Message ?? "Discard threw");
+            Assert.AreEqual("main", _repo.GitOut("symbolic-ref", "--short", "HEAD"));
+            Assert.AreEqual(string.Empty, _repo.GitOut("branch", "--list", kept.Value.Branch));
+            Assert.AreEqual(ShipState.Discarded, _index.Get(runId).Ship.State);
+        }
+
+        [TestMethod]
+        public async Task DiscardKept_HostDiesBeforeTheDelete_RetryFinishesIt()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            var kept = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+            var dying = FacadeWith(new ScriptedGitLauncher("-D", (_, _, _) => throw new SimulatedHostDeathException()));
+            await TryAsync(() => dying.DiscardAsync(runId, confirm: false)).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.DiscardAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual("main", _repo.GitOut("symbolic-ref", "--short", "HEAD"));
+            Assert.AreEqual(string.Empty, _repo.GitOut("branch", "--list", kept.Value.Branch));
+        }
+
         [TestMethod]
         public async Task Keep_CommitCarriesTheRunTrailer()
         {
