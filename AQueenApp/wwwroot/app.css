@@ -794,6 +794,10 @@ mark { background: var(--wait-bg); color: inherit; border-radius: 2px; padding: 
 .blocked-list a { color: var(--primary-text); overflow-wrap: anywhere; }
 .prefill-note { display: flex; gap: var(--sp-2); align-items: flex-start; padding: var(--sp-3) var(--sp-4); border-radius: var(--r-md); background: var(--surface-2); color: var(--text-2); font-size: var(--fs-13); margin-bottom: var(--sp-5); }
 .prefill-note .icon { color: var(--text-3); margin-top: 2px; }
+.task-dirty { margin: 0 0 var(--sp-3); }
+.task-limits { font-size: var(--fs-13); color: var(--text-3); margin: 0 0 var(--sp-4); }
+.th-actions .again-hint { flex-basis: 100%; contain: inline-size; }
+.foot-status { font-size: var(--fs-13); color: var(--text-2); margin-right: auto; }
 
 /* Round 3 fixes (AB#836 re-walk) */
 /* The stop popover drops into the header: the status sentence and figures make room. */

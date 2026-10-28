@@ -204,10 +204,14 @@ namespace AQueen.Tests.Engine
 
         private ExecutionContract Contract()
         {
+            // "dotnet --version" stands in for a green suite in an empty working dir. It runs no
+            // test, so tests-pass is graded on its exit code alone, without the run-start test
+            // check of AB#861 (TestsPassNeverFewerTests covers that).
             var planned = new Planner().Plan("make the failing test pass", _workingDir, Ulid.New());
             return planned with
             {
                 Environment = planned.Environment with { TestCommand = "dotnet --version" },
+                SuccessCriteria = [.. planned.SuccessCriteria.Select(c => c.Check is ExitCodeCheck exitCode ? c with { Check = exitCode with { RequireBaselineTests = false } } : c)],
                 Timeout = new Duration(TimeLimit),
                 MaxSteps = 10,
             };

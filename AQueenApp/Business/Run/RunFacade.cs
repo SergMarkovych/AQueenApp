@@ -27,14 +27,23 @@ namespace AQueen.App.Business.Run
         IProjectStore projectStore,
         IRunPhaseRecorder phaseRecorder,
         IRunPauseService pauses,
-        ILogger<RunFacade> logger) : IRunFacade
+        ILogger<RunFacade> logger,
+        TimeProvider clock = null) : IRunFacade
     {
+        // AB#857: how long a repeated Idempotency-Key returns the run it started.
+        internal static readonly TimeSpan IdempotencyWindow = TimeSpan.FromHours(24);
+
+        private const int MinIdempotencyKeyLength = 8;
+        private const int MaxIdempotencyKeyLength = 64;
+
+        private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+
         // Default payload for a domain selected without an explicit payload —
         // the pack rules still get scored; the empty object is opaque to the
         // engine (never deserialized here per ADR-0011).
         private static readonly JsonElement EmptyPayload = JsonDocument.Parse("{}").RootElement;
 
-        public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, RunSource source = RunSource.Api, Guid? inboxMessageId = null)
+        public async Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, RunSource source = RunSource.Api, Guid? inboxMessageId = null, string idempotencyKey = null)
         {
             var forProject = !string.IsNullOrWhiteSpace(request?.ProjectId);
             if (request is null
@@ -43,6 +52,29 @@ namespace AQueen.App.Business.Run
             {
                 return Result<RunAcceptedMessage>.Fail(
                     "ERRRUN001", forProject ? "goal is required." : "goal and workingDir are required.");
+            }
+
+            // AB#857: a repeat is answered from the run it names before anything else is
+            // judged, so a retry never depends on the project or folder as they are now.
+            if (idempotencyKey is not null)
+            {
+                if (!IsValidIdempotencyKey(idempotencyKey))
+                {
+                    return Result<RunAcceptedMessage>.Fail(
+                        RunErrorCodes.InvalidIdempotencyKey,
+                        $"Idempotency-Key must be {MinIdempotencyKeyLength}-{MaxIdempotencyKeyLength} letters, digits, '-' or '_'.");
+                }
+
+                if (runIndex.FindByIdempotencyKey(idempotencyKey) is { } holder)
+                {
+                    return Replay(holder, request, idempotencyKey);
+                }
+            }
+
+            var followsRunId = string.IsNullOrWhiteSpace(request.FollowsRunId) ? null : request.FollowsRunId.Trim();
+            if (followsRunId is not null && runIndex.Get(followsRunId) is null)
+            {
+                return Result<RunAcceptedMessage>.Fail(RunErrorCodes.FollowsRunNotFound, $"followsRunId names no run: {followsRunId}");
             }
 
             var workingDir = request.WorkingDir;
@@ -120,13 +152,20 @@ namespace AQueen.App.Business.Run
             try
             {
                 record = runIndex.Register(
-                    request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source, inboxMessageId);
+                    request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source, inboxMessageId, idempotencyKey, followsRunId);
             }
             catch (DuplicateInboundMessageException ex)
             {
                 logger.LogInformation("Inbound message {MessageId} already started a run; no second run registered.", ex.MessageId);
                 return Result<RunAcceptedMessage>.Fail(
                     RunErrorCodes.DuplicateInboundMessage, $"inbound message {ex.MessageId} has already started a run.");
+            }
+            catch (DuplicateIdempotencyKeyException)
+            {
+                // A concurrent request with the same key committed first: answer as its repeat.
+                return runIndex.FindByIdempotencyKey(idempotencyKey) is { } winner
+                    ? Replay(winner, request, idempotencyKey)
+                    : Result<RunAcceptedMessage>.Fail(RunErrorCodes.IdempotencyKeyConflict, $"Idempotency-Key {idempotencyKey} is in use; retry the request.");
             }
 
             await runQueue.EnqueueAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
@@ -137,6 +176,14 @@ namespace AQueen.App.Business.Run
                 RunId = record.RunId,
                 Status = record.Status,
             });
+        }
+
+        public Task<Result<RunMessage>> GetRunByIdempotencyKeyAsync(string idempotencyKey)
+        {
+            var record = IsValidIdempotencyKey(idempotencyKey) ? runIndex.FindByIdempotencyKey(idempotencyKey) : null;
+            return record is null
+                ? Task.FromResult(Result<RunMessage>.Fail(RunErrorCodes.NotFound, "no run was started with that Idempotency-Key."))
+                : GetRunAsync(record.RunId);
         }
 
         public async Task<Result<RunMessage>> GetRunAsync(string runId)
@@ -221,6 +268,62 @@ namespace AQueen.App.Business.Run
 
             return CancelUnpaused(runId, record);
         }
+
+        // AB#857: the answer to a repeated Idempotency-Key — the run it started, if the request
+        // is the same one and the key is still in its window. Fields a request leaves out
+        // (mode, channel, folder of a project run) took defaults, so only stated ones compare.
+        private Result<RunAcceptedMessage> Replay(RunRecord holder, RunRequestDto request, string idempotencyKey)
+        {
+            if (_clock.GetUtcNow() - holder.CreatedAt > IdempotencyWindow)
+            {
+                return Result<RunAcceptedMessage>.Fail(
+                    RunErrorCodes.IdempotencyKeyConflict, $"Idempotency-Key {idempotencyKey} was used more than {IdempotencyWindow.TotalHours:0} hours ago; send a new key.");
+            }
+
+            if (!IsSameRequest(holder, request))
+            {
+                logger.LogWarning("Run start rejected: Idempotency-Key reused for a different request (run {RunId}).", holder.RunId);
+                return Result<RunAcceptedMessage>.Fail(
+                    RunErrorCodes.IdempotencyKeyConflict, $"Idempotency-Key {idempotencyKey} was already used for a different request.");
+            }
+
+            logger.LogInformation("Run start repeated with its Idempotency-Key; returning run {RunId}.", holder.RunId);
+            return Result<RunAcceptedMessage>.Ok(new RunAcceptedMessage
+            {
+                RunId = holder.RunId,
+                Status = holder.Status,
+                Replayed = true,
+            });
+        }
+
+        private static bool IsSameRequest(RunRecord holder, RunRequestDto request)
+        {
+            var forProject = !string.IsNullOrWhiteSpace(request.ProjectId);
+            return string.Equals(holder.Goal, request.Goal, StringComparison.Ordinal)
+                && (forProject
+                    ? string.Equals(holder.ProjectId, request.ProjectId, StringComparison.Ordinal)
+                    : string.Equals(holder.WorkingDir, request.WorkingDir, StringComparison.Ordinal))
+                && (request.RunMode is not { } mode || holder.Mode == mode)
+                && (string.IsNullOrWhiteSpace(request.ChannelId) || string.Equals(holder.ChannelId, request.ChannelId, StringComparison.Ordinal))
+                && string.Equals(holder.FollowsRunId, string.IsNullOrWhiteSpace(request.FollowsRunId) ? null : request.FollowsRunId.Trim(), StringComparison.Ordinal)
+                && IsSameDomain(holder.Domain, request);
+        }
+
+        private static bool IsSameDomain(DomainContext held, RunRequestDto request)
+        {
+            if (string.IsNullOrWhiteSpace(request.DomainId))
+            {
+                return held is null;
+            }
+
+            return held is not null
+                && string.Equals(held.DomainId, request.DomainId, StringComparison.Ordinal)
+                && JsonElement.DeepEquals(held.Payload, request.DomainPayload ?? EmptyPayload);
+        }
+
+        private static bool IsValidIdempotencyKey(string key)
+            => key is { Length: >= MinIdempotencyKeyLength and <= MaxIdempotencyKeyLength }
+                && key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
 
         private Result<RunAcceptedMessage> CancelUnpaused(string runId, RunRecord record)
         {
@@ -476,6 +579,7 @@ namespace AQueen.App.Business.Run
                 Verdict = record.Acceptance?.Verdict,
                 VerdictReason = record.Acceptance?.Reason,
                 EvidencePresent = record.Acceptance?.EvidencePresent,
+                FollowsRunId = record.FollowsRunId,
             };
         }
     }

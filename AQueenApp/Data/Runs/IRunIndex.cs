@@ -117,6 +117,12 @@ namespace AQueen.App.Data.Runs
         // AB#836: where the run was started from; null for rows created before it was recorded.
         public RunSource? Source { get; init; }
 
+        // AB#857: the client's Idempotency-Key the run was started with; null without one.
+        public string IdempotencyKey { get; init; }
+
+        // AB#857: the run this one follows up on; null for a run started on its own.
+        public string FollowsRunId { get; init; }
+
         // ADR-0021 D3: what the run paused on; set only while it is Paused.
         public RunPause Pause { get; set; }
 
@@ -154,8 +160,13 @@ namespace AQueen.App.Data.Runs
         // ADR-0021 D2: with an inboxMessageId, the message's Goal receipt is written in the
         // same transaction as the run, so a replayed /goal cannot start a second run; a
         // message that already has a receipt throws DuplicateInboundMessageException and
-        // creates no run.
-        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null);
+        // creates no run. AB#857: an idempotencyKey another run already holds throws
+        // DuplicateIdempotencyKeyException and creates no run (a unique index, so two
+        // concurrent registrations with one key cannot both commit).
+        RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null);
+
+        // AB#857: the run registered with this Idempotency-Key, or null.
+        RunRecord FindByIdempotencyKey(string idempotencyKey);
 
         // Returns the record, or null if no run has that id.
         RunRecord Get(string runId);

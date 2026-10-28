@@ -17,5 +17,14 @@ namespace AQueen.App.Controllers
             var result = systemFacade.GetModel();
             return result.IsSuccess ? Ok(result.Value) : BadRequest(result.Error);
         }
+
+        // GET /api/system/limits — AB#857: the cost, time and step limits a run started now
+        // gets, and per mode a typical cost when there are enough finished runs to say.
+        [HttpGet("limits")]
+        public IActionResult GetLimits()
+        {
+            var result = systemFacade.GetLimits();
+            return result.IsSuccess ? Ok(result.Value) : BadRequest(result.Error);
+        }
     }
 }
