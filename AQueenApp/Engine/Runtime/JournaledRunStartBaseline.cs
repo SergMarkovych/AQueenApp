@@ -207,7 +207,9 @@ public sealed class JournaledRunStartBaseline : IRunStartBaseline
             Output = capture.Output ?? legacy?.TrimmedOutput,
             TestsListed = listed,
             TestIds = listed ? listing.Tests : [],
-            NoTestsAtStart = listing is { Listed: true, Tests.Count: 0 },
+            // An empty listing counts only when the start run also ran no test: project discovery
+            // cannot see every test project (an .fsproj, xunit from Directory.Build.props).
+            NoTestsAtStart = listing is { Listed: true, Tests.Count: 0 } && startRun?.TestsRan is not > 0,
             PassedTests = trxRead ? startRun.PassedTests ?? [] : null,
             FailedTests = trxRead ? startRun.FailedTests ?? [] : null,
             Suite = suite,

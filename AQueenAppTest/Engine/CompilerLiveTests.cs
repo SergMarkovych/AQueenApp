@@ -1014,6 +1014,46 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(new[] { "negative-add-regression-test" }, harness.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
         }
 
+        // Final review of #237: project discovery cannot see every test project (an .fsproj, or
+        // a csproj that gets xunit from Directory.Build.props), so an empty listing also needs the
+        // start run to have run zero tests. Here a test ran and passed at start.
+        [TestMethod]
+        [DataRow("fsproj")]
+        [DataRow("build-props")]
+        public async Task Live_NoTestListButTheStartRunRanATest_IsNotZeroTests_TheBypassProbeClarifies(string layout)
+        {
+            // Retrieve
+            var workingDir = Path.Combine(_runsRoot, "repo-" + layout);
+            if (layout == "fsproj")
+            {
+                Directory.CreateDirectory(Path.Combine(workingDir, "Calc.Spec"));
+                await File.WriteAllTextAsync(Path.Combine(workingDir, "Calc.Spec", "Calc.Spec.fsproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>").ConfigureAwait(false);
+            }
+            else
+            {
+                Directory.CreateDirectory(Path.Combine(workingDir, "src", "Calc"));
+                await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Calc", "Calc.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\" />").ConfigureAwait(false);
+                await File.WriteAllTextAsync(Path.Combine(workingDir, "Directory.Build.props"), "<Project><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>").ConfigureAwait(false);
+            }
+            var launcher = ScriptedLauncher.Suite(() => (0, "Passed: 1", "Completed", new[] { ("Calc.Tests.CalcTests.Add", "Passed") }), listingHeader: false);
+            var draft = new JsonObject
+            {
+                ["goal"] = "add a regression test for Calc",
+                ["successCriteria"] = new JsonArray
+                {
+                    ContractCompilerTests.Criterion("calc-regression-test", "the new regression test for Calc passes", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~Calc\"", 0)),
+                },
+            };
+            var harness = Harness(Script(draft), configure: o => o.ClarifyTimeoutSeconds = 1, launcher: launcher);
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<ClarifyTimedOutException>(
+                () => harness.Queen.RunAsync(Ulid.New(), "Add a regression test for Calc.", workingDir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(harness.Ant.Invoked, "a filter over a test that already passed is not a new test that matches nothing");
+        }
+
         [TestMethod]
         public async Task Live_AListingWithNoTestList_WhileTestProjectsExist_IsNotZeroTests_TheBypassProbeClarifies()
         {
