@@ -238,6 +238,33 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task GetContract_ProseOnlyCriterion_Returns200WithAJudgedCriterion()
+        {
+            // Arrange — AB#859: a prose-only criterion (no machine check) once threw a null
+            // reference in the projection and the endpoint answered 500.
+            var runId = RegisterRun();
+            var store = _factory.Services.GetRequiredService<RunStore>();
+            _runDirectories.Add(store.RunDirectory(Ulid.Parse(runId)));
+            var fixture = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", "contract.json"));
+            var contract = JsonSerializer.Deserialize<ExecutionContract>(fixture, AQueen.Types.Serialization.AQueenJson.Options);
+            var prose = new SuccessCriterion("importer-readable", "the importer stays readable", Check: null, ProseOnly: true);
+            var checkless = new SuccessCriterion("unchecked", "nothing checks this", Check: null);
+            await store.WriteContractAsync(contract with { RunId = Ulid.Parse(runId), SuccessCriteria = [.. contract.SuccessCriteria, prose, checkless] }, CancellationToken.None);
+
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/contract", UriKind.Relative));
+            var text = await response.Content.ReadAsStringAsync();
+
+            // Assert — a check-less criterion that is not prose-only claims no kind (omitted).
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, text);
+            using var body = JsonDocument.Parse(text);
+            var criteria = body.RootElement.GetProperty("criteria").EnumerateArray().ToList();
+            CollectionAssert.AreEqual(
+                new[] { "exitCode", "fileUnchanged", "referenceTests", "judged", null },
+                criteria.Select(c => c.TryGetProperty("checkKind", out var kind) ? kind.GetString() : null).ToArray());
+        }
+
+        [TestMethod]
         public async Task RunHelperGetAcceptance_NoDecisionYet_ReturnsNull()
         {
             // Arrange

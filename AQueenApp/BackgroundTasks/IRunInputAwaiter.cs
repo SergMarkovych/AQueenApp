@@ -16,7 +16,8 @@ namespace AQueen.App.BackgroundTasks
         // Sends `question` to the owner, then parks until TryResolve supplies an
         // answer for this runId, the timeout elapses, or `ct` is cancelled.
         // Returns the owner's free-text answer. Throws TimeoutException on timeout
-        // and OperationCanceledException on cancellation — never a fabricated
+        // (QuestionUndeliveredException, a subtype, when the question could not be
+        // sent) and OperationCanceledException on cancellation — never a fabricated
         // answer.
         Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct);
 
