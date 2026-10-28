@@ -165,6 +165,8 @@ namespace AQueen.Tests.BackgroundTasks
             public bool ResumePaused(string id) => throw new NotSupportedException();
 
             public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false) => throw new NotSupportedException();
+
+            public bool RecordShip(string runId, RunShip ship, AQueen.Messages.ShipState? expected) => throw new NotSupportedException();
         }
     }
 }

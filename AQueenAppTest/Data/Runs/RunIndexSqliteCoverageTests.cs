@@ -89,6 +89,18 @@ namespace AQueen.Tests.Data.Runs
             Assert.AreEqual(RunStatus.Succeeded, index.Get(completed.RunId).Status);
             Assert.AreEqual(accepted, index.Get(completed.RunId).Acceptance);
 
+            // ADR-0025 Ship: Keep records from "not shipped" only, so a second Keep loses the
+            // compare; Discard of the kept run records from Kept and keeps the branch history.
+            var shippedAt = DateTimeOffset.Parse("2026-01-03T00:00:00Z");
+            var kept = new RunShip(ShipState.Kept, "aqueen/complete-goal", "main", new string('a', 40), shippedAt);
+            Assert.IsTrue(index.RecordShip(completed.RunId, kept, expected: null));
+            Assert.IsFalse(index.RecordShip(completed.RunId, kept, expected: null));
+            Assert.AreEqual(kept, index.Get(completed.RunId).Ship);
+            var discarded = kept with { State = ShipState.Discarded, ShippedAt = shippedAt.AddHours(1) };
+            Assert.IsTrue(index.RecordShip(completed.RunId, discarded, expected: ShipState.Kept));
+            Assert.AreEqual(discarded, index.Get(completed.RunId).Ship);
+            Assert.IsFalse(index.RecordShip("nonexistent", kept, expected: null));
+
             index.Fail(failed.RunId, "boom");
             var failedRecord = index.Get(failed.RunId);
             Assert.AreEqual(RunStatus.Failed, failedRecord.Status);

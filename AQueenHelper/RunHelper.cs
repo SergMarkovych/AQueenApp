@@ -148,6 +148,30 @@ namespace AQueen.Helper
             response.EnsureSuccessStatusCode();
         }
 
+        public async Task<RunShipMessage> GetShipAsync(string runId, CancellationToken ct = default)
+        {
+            return await httpClient
+                .GetFromJsonAsync<RunShipMessage>($"api/runs/{Uri.EscapeDataString(runId)}/ship", ct)
+                .ConfigureAwait(false);
+        }
+
+        public Task<RunShipMessage> KeepRunAsync(string runId, bool confirm = false, CancellationToken ct = default)
+            => ShipAsync(runId, "keep", confirm, ct);
+
+        public Task<RunShipMessage> DiscardRunAsync(string runId, bool confirm = false, CancellationToken ct = default)
+            => ShipAsync(runId, "discard", confirm, ct);
+
+        private async Task<RunShipMessage> ShipAsync(string runId, string action, bool confirm, CancellationToken ct)
+        {
+            using var response = await httpClient
+                .PostAsJsonAsync($"api/runs/{Uri.EscapeDataString(runId)}/{action}", new RunShipRequestDto { Confirm = confirm }, ct)
+                .ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            return await response.Content
+                .ReadFromJsonAsync<RunShipMessage>(ct)
+                .ConfigureAwait(false);
+        }
+
         // 204 means the run exists but the artifact is not written yet — null, not an error.
         private async Task<T> GetOptionalAsync<T>(string runId, string artifact, CancellationToken ct)
             where T : class

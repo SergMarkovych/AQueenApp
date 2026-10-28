@@ -190,6 +190,25 @@ namespace AQueen.App.Migrations
                     b.Property<DateTimeOffset?>("ResumedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ShipBaseBranch")
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ShipBranch")
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ShipCommit")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ShipState")
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("ShippedAt")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Source")
                         .HasMaxLength(20)
                         .HasColumnType("TEXT");

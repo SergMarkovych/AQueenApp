@@ -2417,6 +2417,11 @@ function newDetailState(runId) {
     renderedDiff: undefined,
     lastStatusKey: '',
     ask: null,
+    ship: null,
+    shipLoading: false,
+    shipBusy: false,
+    shipConfirm: null,
+    shipError: '',
   };
 }
 
@@ -2572,7 +2577,7 @@ function selectTask(taskId) {
   resetList($('checks'));
   resetList($('timeline'));
   resetList($('pipeline'));
-  ['changes', 'verdict', 'detail-figs', 'crumbs', 'about', 'detail-status', 'detail-activity', 'detail-when',
+  ['changes', 'verdict', 'detail-figs', 'crumbs', 'about', 'detail-status', 'detail-activity', 'detail-when', 'ship-body', 'ship-when',
     'run-problem', 'resumed-note', 'applied-note', 'pipe-none', 'changes-applied', 'answer-echo',
     'steps-empty', 'changes-empty'].forEach((id) => { $(id).replaceChildren(); delete $(id).dataset.sig; });
   showError($('answer-error'), '');
@@ -2601,6 +2606,7 @@ function renderDetail(state) {
   renderTimeline(state);
   renderChanges(state);
   renderVerdict(state);
+  renderShip(state);
   announceStatus(state);
 }
 
@@ -2761,9 +2767,12 @@ function renderHeader(state) {
   const applied = !live && files > 0;
   setHidden($('applied-note'), !applied);
   if (applied) {
-    renderInto($('applied-note'), `${files}|${run.workingDir}|${app.scope}`, () => [icon('files'), h('span', {},
+    const where = run.shipState === 'kept' ? [' — committed on ', h('span', { class: 'mono' }, run.shipBranch), '.']
+      : run.shipState === 'discarded' ? ' — discarded, the folder no longer has them.'
+        : ' — applied to the folder, not committed.';
+    renderInto($('applied-note'), `${files}|${run.workingDir}|${app.scope}|${run.shipState}|${run.shipBranch}`, () => [icon('files'), h('span', {},
       h('b', {}, `${plural(files, 'file')} changed`), ' in ', h('span', { class: 'mono' }, baseName(run.workingDir)),
-      ' — applied to the folder, not committed.'),
+      where),
     h('a', { href: hashFor({ project: app.scope, task: run.runId, tab: 'changes' }) }, 'See changes')]);
   }
 }
@@ -3550,7 +3559,7 @@ function renderChanges(state) {
   setHidden(emptyNode, !empty);
   if (empty) renderInto(emptyNode, empty.join('|'), () => emptyState(...empty));
   setHidden($('changes-truncated'), !(diff && diff.truncated));
-  const applied = !isLive(run) && entries.length > 0;
+  const applied = !isLive(run) && entries.length > 0 && !run.shipState;
   setHidden($('changes-applied'), !applied);
   if (applied) {
     renderInto($('changes-applied'), run.workingDir, () => [icon('info'), h('span', {}, 'These edits are already in ',
@@ -3648,6 +3657,171 @@ function fillDiff(section, allowLineDiff) {
     flush();
   }
   section.append(h('table', { class: 'diff' }, h('caption', { class: 'sr-only' }, `Changes to ${entry.path}`), tbody));
+}
+
+// ---- ship (ADR-0025: Keep / Discard a finished task) ----
+
+// The ship view comes from GET /ship once the task has finished; Keep and Discard answer
+// with the same shape, so a click replaces it in place.
+function loadShip(state) {
+  if (state.ship || state.shipLoading || !state.run || isLive(state.run)) return;
+  state.shipLoading = true;
+  getOnce(runPath(state.runId, '/ship')).then(({ data }) => {
+    if (detail !== state) return;
+    state.ship = data;
+    renderShip(state);
+  }).catch((err) => {
+    if (detail !== state) return;
+    if (err.status) state.shipError = `Couldn't load the Ship area: ${err.message}`;
+    renderShip(state);
+  }).finally(() => { state.shipLoading = false; });
+}
+
+function renderShip(state) {
+  const { run, ship } = state;
+  const section = $('ship');
+  if (!run || isLive(run)) { setHidden(section, true); return; }
+  loadShip(state);
+  if (!ship && !state.shipError) { setHidden(section, true); return; }
+  setHidden(section, false);
+  const files = ship && Array.isArray(ship.files) ? ship.files : [];
+  const shipState = ship ? ship.state || '' : '';
+  setText($('ship-when'), ship && ship.shippedAt ? shortDate(ship.shippedAt) : '');
+  const confirm = state.shipConfirm;
+  const sig = [shipState, ship && ship.branch, files.map((f) => `${f.kind}:${f.path}`).join(','), state.shipBusy,
+    confirm ? `${confirm.action}|${confirm.text}|${confirm.server}` : '', state.shipError, ship && ship.note].join('|');
+  const hadFocus = $('ship-body').contains(document.activeElement);
+  const rebuilt = $('ship-body').dataset.sig !== sig;
+  renderInto($('ship-body'), sig, () => shipBody(state, ship, files, shipState));
+  // A rebuild drops the focused button: a question takes focus (on Cancel, the safe answer);
+  // otherwise focus goes back to the area's first control.
+  if (rebuilt && (hadFocus || confirm) && !state.shipBusy) {
+    const target = confirm ? $('ship-confirm-no') : $('ship-body').querySelector('button, a');
+    if (target) target.focus({ preventScroll: true });
+  }
+}
+
+function shipBody(state, ship, files, shipState) {
+  const { run } = state;
+  const folder = baseName(run.workingDir);
+  const nodes = [];
+  if (shipState === 'kept') {
+    nodes.push(h('p', { class: 'ship-state' }, icon('check'), h('span', {}, 'Kept on branch ', h('code', {}, ship.branch),
+      `. You're now on it in ${folder}; the folder was on `, h('code', {}, ship.baseBranch), ' before.')));
+  } else if (shipState === 'discarded') {
+    nodes.push(h('p', { class: 'ship-state' }, icon('dash'), h('span', {}, ship.branch
+      ? ['Discarded. The folder is back on ', h('code', {}, ship.baseBranch), ' and the branch ', h('code', {}, ship.branch), ' is deleted.']
+      : `Discarded. The task's files in ${folder} are back as they were before the task.`)));
+  } else if (ship) {
+    nodes.push(h('p', { class: 'ship-state' }, icon('info'), h('span', {}, files.length
+      ? `Not kept yet. The changes are in ${folder}, not committed.`
+      : 'Nothing to ship: the task did not change any file.')));
+  }
+  if (ship && ship.note) nodes.push(h('p', { class: 'muted' }, ship.note));
+
+  if (files.length) {
+    const created = files.filter((f) => f.kind === 'created').length;
+    const counts = [files.length - created ? `${plural(files.length - created, 'file')} changed` : '',
+      created ? `${plural(created, 'file')} created` : ''].filter(Boolean).join(', ');
+    nodes.push(h('p', { class: 'ship-sum' }, `What changed: ${counts}. `,
+      h('a', { href: hashFor({ project: app.scope, task: run.runId, tab: 'changes' }) }, 'See the diff')));
+    nodes.push(h('ul', { class: 'ship-files', 'aria-label': 'Files this task changed or created' }, files.map((f) => h('li', {},
+      h('span', { class: `chip${f.kind === 'created' ? ' s-ok' : ''}` }, f.kind === 'created' ? 'Created' : 'Changed'),
+      h('span', { class: 'path' }, f.path)))));
+  }
+
+  if (shipState === 'kept') {
+    nodes.push(h('div', { class: 'ship-next' }, h('p', { class: 'faint' }, 'Publish it with your own git and gh (AQueen never pushes):'),
+      shipCommand(ship.pushCommand, 'Copy push command'), shipCommand(ship.pullRequestCommand, 'Copy PR command')));
+  }
+
+  if (state.shipError) nodes.push(h('p', { class: 'err ship-err', role: 'alert' }, state.shipError));
+
+  const confirm = state.shipConfirm;
+  if (confirm) {
+    nodes.push(h('div', { class: 'ship-confirm', role: 'group', 'aria-label': confirm.title },
+      h('p', { class: 't' }, confirm.title), h('p', {}, confirm.text),
+      h('div', { class: 'row' },
+        h('button', { type: 'button', id: 'ship-confirm-no', class: 'btn btn-ghost btn-sm', disabled: state.shipBusy, onclick: () => closeShipConfirm(state) }, 'Cancel'),
+        h('button', { type: 'button', 'data-ship-yes': true, class: `btn ${confirm.action === 'discard' ? 'btn-danger' : 'btn-primary'} btn-sm`,
+          disabled: state.shipBusy, onclick: () => shipAction(state, confirm.action, confirm.server) }, confirm.yes))));
+  } else if (ship && shipState !== 'discarded' && (files.length || shipState === 'kept')) {
+    const actions = [];
+    if (!shipState) {
+      actions.push(h('button', { type: 'button', class: 'btn btn-primary', disabled: state.shipBusy,
+        onclick: () => shipAction(state, 'keep', false) }, icon('check'), state.shipBusy ? 'Keeping…' : 'Keep on a new branch'));
+    }
+    actions.push(h('button', { type: 'button', class: 'btn btn-secondary', disabled: state.shipBusy,
+      onclick: () => openShipConfirm(state, 'discard') }, shipState === 'kept' ? `Discard (back to ${ship.baseBranch})` : 'Discard'));
+    nodes.push(h('div', { class: 'row ship-actions' }, actions));
+    if (!shipState) {
+      nodes.push(h('p', { class: 'faint' }, 'Keep commits only these files on a new branch named after the task and switches the folder to it. Your other uncommitted changes stay as they are.'));
+    }
+  }
+  return nodes;
+}
+
+function shipCommand(command, label) {
+  return h('div', { class: 'ship-cmd' }, h('code', {}, command), copyButton(command, label, 'Copied command'));
+}
+
+// Discard always asks once here first; the server may ask a second, specific question.
+function openShipConfirm(state, action) {
+  const ship = state.ship || {};
+  const files = Array.isArray(ship.files) ? ship.files : [];
+  const created = files.filter((f) => f.kind === 'created').length;
+  const folder = baseName(state.run.workingDir);
+  state.shipError = '';
+  state.shipConfirm = ship.state === 'kept'
+    ? { action, server: false, title: `Discard this task and go back to ${ship.baseBranch}?`,
+      text: `${folder} switches back to ${ship.baseBranch} and the branch ${ship.branch} is deleted.`, yes: 'Discard' }
+    : { action, server: false, title: "Undo the task's changes?",
+      text: [
+        files.length - created ? `${plural(files.length - created, 'changed file')} in ${folder} ${files.length - created === 1 ? 'goes' : 'go'} back to how ${files.length - created === 1 ? 'it was' : 'they were'} before the task.` : '',
+        created ? `${plural(created, 'file')} the task created ${created === 1 ? 'is' : 'are'} deleted.` : '',
+        'Your other changes are not touched.',
+      ].filter(Boolean).join(' '),
+      yes: 'Discard' };
+  renderShip(state);
+}
+
+function closeShipConfirm(state) {
+  state.shipConfirm = null;
+  renderShip(state);
+}
+
+// serverConfirmed: the owner said yes to the server's own question (409 ERRRUN018).
+async function shipAction(state, action, serverConfirmed) {
+  if (state.shipBusy) return;
+  state.shipBusy = true;
+  state.shipError = '';
+  renderShip(state);
+  try {
+    const { data } = await api(runPath(state.runId, `/${action}`), { method: 'POST', body: JSON.stringify({ confirm: Boolean(serverConfirmed) }) });
+    if (detail !== state) return;
+    state.ship = data;
+    state.shipConfirm = null;
+    state.run.shipState = data.state;
+    state.run.shipBranch = data.branch;
+    state.run.shipBaseBranch = data.baseBranch;
+    state.run.shippedAt = data.shippedAt;
+    announce(data.state === 'kept' ? `Kept on branch ${data.branch}` : 'Task discarded');
+  } catch (err) {
+    if (detail !== state) return;
+    if (err.code === 'ERRRUN018') {
+      state.shipConfirm = { action, server: true, title: action === 'keep' ? 'Keep these changes too?' : 'Discard anyway?', text: err.message,
+        yes: action === 'keep' ? 'Keep anyway' : 'Discard anyway' };
+    } else {
+      state.shipConfirm = null;
+      state.shipError = err.status ? `${action === 'keep' ? "Couldn't keep" : "Couldn't discard"}: ${err.message}` : '';
+    }
+  } finally {
+    state.shipBusy = false;
+  }
+  if (detail !== state) return;
+  renderHeader(state);
+  renderShip(state);
+  renderChanges(state);
 }
 
 // ---- verdict ----

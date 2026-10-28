@@ -193,6 +193,27 @@ namespace AQueen.App.Data.Runs
             return true;
         }
 
+        public bool RecordShip(string runId, RunShip ship, ShipState? expected)
+        {
+            ArgumentNullException.ThrowIfNull(ship);
+            if (!_runs.TryGetValue(runId, out var record))
+            {
+                return false;
+            }
+
+            lock (_transitionGate)
+            {
+                if (record.Ship?.State != expected)
+                {
+                    return false;
+                }
+
+                record.Ship = ship;
+            }
+
+            return true;
+        }
+
         // The in-memory compare-and-swap: one lock makes the status check and the write a
         // single step, the same guarantee EfRunIndex gets from a conditioned UPDATE.
         private bool Transition(string runId, RunStatus? expected, Action<RunRecord> apply)
