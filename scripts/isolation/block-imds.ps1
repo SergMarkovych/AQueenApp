@@ -42,8 +42,11 @@ if (-not $WhatIfPreference) {
 }
 
 $account = Get-RunUserAccount -Name $RunUserName
+$hostIdentity = Get-CurrentIdentity
+$violations = @(Get-RunIdentityViolations -Name $RunUserName -Sid $account.Sid -AccountExists $account.Exists -Description $account.Description `
+        -CurrentUserSid $hostIdentity.Sid -CurrentUserName $hostIdentity.Name -AdministratorSids (Get-AdministratorSids) -ExpectedDescription $script:AqIsolation.RunUserDescription)
 $rule = Get-ImdsRuleState -RuleName $RuleName
-$plan = @(New-ImdsRulePlan -Account $account -Rule $rule -RuleName $RuleName -RemoteAddress $RemoteAddress -Revert:$Revert)
+$plan = @(New-ImdsRulePlan -Account $account -Rule $rule -RuleName $RuleName -RemoteAddress $RemoteAddress -IdentityViolations $violations -Revert:$Revert)
 
 Write-IsolationLine ("Run user: {0} ({1}); rule '{2}' exists: {3}" -f $RunUserName, $(if ($account.Exists) { $account.Sid } else { 'missing' }), $RuleName, $rule.Exists)
 Write-IsolationLine ''

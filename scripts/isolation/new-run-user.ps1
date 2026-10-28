@@ -26,8 +26,14 @@
     log on, it sets a new one. Under -WhatIf nothing is changed and no test logon happens.
 
     -Uninstall reverses this in order: the user rights, the profile, the account, the
-    UserList value, and the stored password. Run block-imds.ps1 -Revert and
-    set-fs-boundary.ps1 -Revert first, while the SID still resolves.
+    UserList value, and the stored password. It is BLOCKED while the IMDS firewall rule
+    exists or while the volume root / <GitRoot> still carry an explicit ACE for the SID: run
+    block-imds.ps1 -Revert and set-fs-boundary.ps1 -Revert first, while the SID resolves.
+
+    Identity guard (apply and -Uninstall): the plan is BLOCKED unless the account's SID is a
+    user SID (S-1-5-21-...), is not you, is not in Administrators, and an existing account's
+    Description is the AQueen marker. So `-Name <you>` or `-Name Administrator` can never be
+    modified or deleted by this script.
 
     Must run from YOUR OWN elevated shell (split-token admin). The password store is your
     DPAPI CurrentUser scope, so an elevated shell of a different admin account would write
@@ -52,6 +58,9 @@ param(
 
     [string[]]$DenyRights,
 
+    [ValidateNotNullOrEmpty()]
+    [string]$GitRoot = 'D:\Git',
+
     [switch]$Uninstall,
 
     [switch]$PassThru
@@ -64,7 +73,7 @@ $ErrorActionPreference = 'Stop'
 $defaults = Get-IsolationDefaults
 if (-not $SecretStoreDirectory) { $SecretStoreDirectory = $defaults.SecretStoreDirectory }
 if (-not $DenyRights) { $DenyRights = $script:AqIsolation.DenyLogonRights }
-$description = 'AQueen run identity (ADR-0024). Runs agent code only. Do not use.'
+$description = $script:AqIsolation.RunUserDescription
 $secretName = $script:AqIsolation.PasswordSecretName
 $hostIdentity = Get-CurrentIdentity
 
@@ -74,6 +83,16 @@ if (-not $WhatIfPreference) {
 
 function Get-RunUserState {
     $account = Get-RunUserAccount -Name $Name
+    $violations = @(Get-RunIdentityViolations -Name $Name -Sid $account.Sid -AccountExists $account.Exists -Description $account.Description `
+            -CurrentUserSid $hostIdentity.Sid -CurrentUserName $hostIdentity.Name -AdministratorSids (Get-AdministratorSids) -ExpectedDescription $description)
+    $aclLeft = @()
+    if ($account.Exists) {
+        $volume = [IO.Path]::GetPathRoot($GitRoot)
+        $aclLeft = @(@($volume, $GitRoot) | Select-Object -Unique | Where-Object {
+                $p = $_
+                @((Get-PathAccessState -Path $p).Aces.Where({ -not $_.IsInherited -and $_.Sid -eq $account.Sid })).Count -gt 0
+            })
+    }
     $privileged = @{}
     foreach ($groupSid in $script:AqIsolation.PrivilegedGroupSids) {
         $privileged[$groupSid] = if ($account.Exists) { @(Get-LocalGroupMemberSids -GroupSid $groupSid) } else { @() }
@@ -81,16 +100,20 @@ function Get-RunUserState {
     $secretPath = Get-HostSecretPath -StoreDirectory $SecretStoreDirectory -Name $secretName
     $secretPresent = Test-HostSecretPresent -StoreDirectory $SecretStoreDirectory -Name $secretName
     $credentialValid = $null
-    if ($account.Exists -and $secretPresent -and -not $WhatIfPreference -and -not $Uninstall) {
+    if ($account.Exists -and $secretPresent -and $violations.Count -eq 0 -and -not $WhatIfPreference -and -not $Uninstall) {
         Initialize-IsolationNative
-        $chars = [Text.Encoding]::UTF8.GetChars((Read-HostSecretFile -StoreDirectory $SecretStoreDirectory -Name $secretName))
+        $passwordBytes = Read-HostSecretFile -StoreDirectory $SecretStoreDirectory -Name $secretName
+        $chars = [Text.Encoding]::UTF8.GetChars($passwordBytes)
         try {
             $credentialValid = [AQueenIsolation.RunAsUser]::TestCredential($Name, '.', (ConvertTo-SecureChars $chars)) -eq 0
         } finally {
             [Array]::Clear($chars, 0, $chars.Length)
+            [Array]::Clear($passwordBytes, 0, $passwordBytes.Length)
         }
     }
     [pscustomobject]@{
+        IdentityViolations  = $violations
+        ExplicitAcePaths    = $aclLeft
         Account             = $account
         UsersGroupMembers   = if ($account.Exists) { @(Get-LocalGroupMemberSids -GroupSid $script:AqIsolation.UsersGroupSid) } else { @() }
         PrivilegedMembers   = $privileged

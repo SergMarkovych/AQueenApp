@@ -32,6 +32,9 @@ $script:AqIsolation = [ordered]@{
     AdministratorsSid   = 'S-1-5-32-544'
     AuthenticatedUsers  = 'S-1-5-11'
     CommandLineCap      = 1024
+    RunUserDescription  = 'AQueen run identity (ADR-0024). Runs agent code only. Do not use.'
+    UserSidPattern      = '^S-1-5-21-\d+-\d+-\d+-\d+$'
+    VolumeErrorDirs     = @('System Volume Information', '$RECYCLE.BIN')
 }
 
 $script:AqRightSets = @{
@@ -69,6 +72,22 @@ function Write-IsolationLine {
     [CmdletBinding()]
     param([AllowEmptyString()][string]$Text = '')
     Write-Information -MessageData $Text -InformationAction Continue
+}
+
+function Get-OptionalValue {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]$Object,
+        [Parameter(Mandatory)][string]$Name,
+        [AllowNull()]$Default = $null
+    )
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $Default
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) { $property.Value } else { $Default }
 }
 
 function Test-IsElevated {
@@ -180,7 +199,7 @@ function New-AceSpec {
         [Parameter(Mandatory)][string]$Display,
         [Parameter(Mandatory)][ValidateSet('Allow', 'Deny')][string]$Type,
         [Parameter(Mandatory)][ValidateSet('DenyWrite', 'FullControl', 'Modify', 'ReadExecute')][string]$RightSet,
-        [ValidateSet('Container', 'None')][string]$Inherit = 'Container'
+        [ValidateSet('Container', 'None', 'FilesOnly')][string]$Inherit = 'Container'
     )
     [pscustomobject]@{
         Sid      = $Sid
@@ -203,7 +222,7 @@ function Format-IcaclsAce {
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory)][pscustomobject]$Spec)
-    $inherit = if ($Spec.Inherit -eq 'Container') { '(OI)(CI)' } else { '' }
+    $inherit = switch ($Spec.Inherit) { 'Container' { '(OI)(CI)' } 'FilesOnly' { '(OI)(IO)(NP)' } default { '' } }
     '{0}:{1}{2}' -f (Get-IcaclsPrincipal $Spec), $inherit, $script:AqRightSets[$Spec.RightSet].Icacls
 }
 
@@ -215,6 +234,19 @@ function Format-IcaclsCommand {
         if ($argument.StartsWith('/')) { $argument } else { '"{0}"' -f $argument }
     }
     'icacls ' + ($rendered -join ' ')
+}
+
+function ConvertTo-InheritName {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][int]$InheritanceFlags,
+        [Parameter(Mandatory)][int]$PropagationFlags
+    )
+    if ($InheritanceFlags -eq 3 -and $PropagationFlags -eq 0) { return 'Container' }
+    if ($InheritanceFlags -eq 0 -and $PropagationFlags -eq 0) { return 'None' }
+    if ($InheritanceFlags -eq 1 -and $PropagationFlags -eq 3) { return 'FilesOnly' }
+    'Other'
 }
 
 function Get-PathAccessState {
@@ -235,8 +267,7 @@ function Get-PathAccessState {
     }
 
     $aces = foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-        $flags = [int]$rule.InheritanceFlags
-        $inherit = switch ($flags) { 3 { 'Container' } 0 { 'None' } default { 'Other' } }
+        $inherit = ConvertTo-InheritName -InheritanceFlags ([int]$rule.InheritanceFlags) -PropagationFlags ([int]$rule.PropagationFlags)
         [pscustomobject]@{
             Sid         = $rule.IdentityReference.Value
             Type        = $rule.AccessControlType.ToString()
@@ -268,7 +299,7 @@ function Test-AcePresent {
     if (-not $State.Exists) { return $false }
     $match = @($State.Aces).Where({
             -not $_.IsInherited -and $_.Sid -eq $Spec.Sid -and $_.Type -eq $Spec.Type -and
-            (($_.Mask -band $Spec.Mask) -eq $Spec.Mask) -and $_.Inherit -eq $Spec.Inherit -and $_.Propagation -eq 'None'
+            (($_.Mask -band $Spec.Mask) -eq $Spec.Mask) -and $_.Inherit -eq $Spec.Inherit
         })
     $match.Count -gt 0
 }
@@ -280,14 +311,17 @@ function New-AceAddItem {
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][pscustomobject]$Spec,
         [Parameter(Mandatory)][pscustomobject]$State,
-        [string]$Reason = ''
+        [string]$Reason = '',
+        [string[]]$TolerantPaths = @()
     )
     $verb = if ($Spec.Type -eq 'Allow') { '/grant' } else { '/deny' }
     $arguments = @($Path, $verb, (Format-IcaclsAce $Spec))
-    $description = '{0} {1} {2}{3}' -f $Spec.Type.ToLowerInvariant(), $Spec.Display, $script:AqRightSets[$Spec.RightSet].Icacls, $(if ($Spec.Inherit -eq 'Container') { ' inherited to children (OI)(CI)' } else { '' })
+    if ($TolerantPaths.Count -gt 0) { $arguments += '/C' }
+    $scope = switch ($Spec.Inherit) { 'Container' { ' inherited to children (OI)(CI)' } 'FilesOnly' { ' on the files directly inside, not the folder (OI)(IO)(NP)' } default { '' } }
+    $description = '{0} {1} {2}{3}' -f $Spec.Type.ToLowerInvariant(), $Spec.Display, $script:AqRightSets[$Spec.RightSet].Icacls, $scope
     $status = if (Test-AcePresent -Spec $Spec -State $State) { 'Present' } else { 'Change' }
     New-PlanItem -Kind 'AddAce' -Target $Path -Description $description -Reason $Reason -Status $status `
-        -Commands @(Format-IcaclsCommand $arguments) -Data @{ IcaclsCalls = @(, $arguments) }
+        -Commands @(Format-IcaclsCommand $arguments) -Data @{ IcaclsCalls = @(, $arguments); Spec = $Spec; TolerantPaths = $TolerantPaths }
 }
 
 function New-ProtectItem {
@@ -325,16 +359,20 @@ function New-AceRemoveItem {
         [Parameter(Mandatory)][string]$Sid,
         [Parameter(Mandatory)][string]$Display,
         [Parameter(Mandatory)][pscustomobject]$State,
-        [string]$Reason = ''
+        [string]$Reason = '',
+        [switch]$DenyOnly,
+        [string[]]$TolerantPaths = @()
     )
     $own = @(@($State.Aces).Where({ -not $_.IsInherited -and $_.Sid -eq $Sid }))
+    $suffix = if ($TolerantPaths.Count -gt 0) { @('/C') } else { @() }
     $calls = [System.Collections.Generic.List[object]]::new()
-    if (@($own.Where({ $_.Type -eq 'Allow' })).Count -gt 0) { $calls.Add(@($Path, '/remove:g', "*$Sid")) }
-    if (@($own.Where({ $_.Type -eq 'Deny' })).Count -gt 0) { $calls.Add(@($Path, '/remove:d', "*$Sid")) }
+    if (-not $DenyOnly -and @($own.Where({ $_.Type -eq 'Allow' })).Count -gt 0) { $calls.Add(@($Path, '/remove:g', "*$Sid") + $suffix) }
+    if (@($own.Where({ $_.Type -eq 'Deny' })).Count -gt 0) { $calls.Add(@($Path, '/remove:d', "*$Sid") + $suffix) }
     $status = if ($calls.Count -eq 0) { 'Present' } else { 'Change' }
-    $description = if ($status -eq 'Present') { "no explicit ACE for $Display" } else { "remove the explicit ACEs for $Display" }
+    $what = if ($DenyOnly) { 'deny ACEs' } else { 'ACEs' }
+    $description = if ($status -eq 'Present') { "no explicit $what for $Display" } else { "remove the explicit $what for $Display (no other principal is touched)" }
     New-PlanItem -Kind 'RemoveAce' -Target $Path -Description $description -Reason $Reason -Status $status `
-        -Commands @($calls | ForEach-Object { Format-IcaclsCommand $_ }) -Data @{ IcaclsCalls = $calls.ToArray() }
+        -Commands @($calls | ForEach-Object { Format-IcaclsCommand $_ }) -Data @{ IcaclsCalls = $calls.ToArray(); TolerantPaths = $TolerantPaths }
 }
 
 function New-DirectoryItem {
@@ -372,17 +410,250 @@ function Invoke-AclPlanItem {
         'RemoveEmptyDirectory' {
             Remove-Item -LiteralPath $Item.Target -ErrorAction Stop
         }
-        { $_ -in 'AddAce', 'ProtectAcl', 'RemoveAce' } {
+        { $_ -in 'AddAce', 'ProtectAcl', 'RemoveAce', 'RepairPropagation' } {
+            $tolerant = @(Get-OptionalValue $Item.Data 'TolerantPaths' @())
             foreach ($call in $Item.Data.IcaclsCalls) {
                 $result = Invoke-Icacls -ArgumentList $call
                 foreach ($line in $result.Output) { if ($line) { Write-IsolationLine "          | $line" } }
                 if ($result.ExitCode -ne 0) {
+                    if ($tolerant.Count -gt 0 -and (Test-IcaclsErrorsTolerable -Output $result.Output -TolerantPaths $tolerant)) {
+                        Write-IsolationLine "          | (exit $($result.ExitCode) tolerated: the only failures are under $($tolerant -join ', '))"
+                        continue
+                    }
                     throw "icacls failed (exit $($result.ExitCode)): $(Format-IcaclsCommand $call)"
                 }
             }
         }
         default { throw "Invoke-AclPlanItem: unknown kind '$($Item.Kind)'." }
     }
+}
+
+function Test-IcaclsErrorsTolerable {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Output,
+        [Parameter(Mandatory)][string[]]$TolerantPaths
+    )
+    $errors = foreach ($line in $Output) {
+        if ([string]::IsNullOrWhiteSpace($line) -or $line -match '^(processed file:|Successfully processed)') { continue }
+        if ($line -match '^(?<path>[A-Za-z]:\\.*?): \S') { $Matches.path } else { "<unparsed>$line" }
+    }
+    $errors = @($errors)
+    if ($errors.Count -eq 0) { return $false }
+    foreach ($path in $errors) {
+        $ok = $false
+        foreach ($root in $TolerantPaths) {
+            $r = $root.TrimEnd('\')
+            if ($path.Equals($r, [StringComparison]::OrdinalIgnoreCase) -or $path.StartsWith($r + '\', [StringComparison]::OrdinalIgnoreCase)) { $ok = $true; break }
+        }
+        if (-not $ok) { return $false }
+    }
+    $true
+}
+
+function Get-VolumeErrorPaths {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)][string]$VolumeRoot)
+    @($script:AqIsolation.VolumeErrorDirs | ForEach-Object { [IO.Path]::Combine($VolumeRoot, $_) })
+}
+
+# ---------------------------------------------------------------------------- ACE-order model (mirrors the Windows access check)
+
+function ConvertTo-ModelAce {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory)][pscustomobject]$Spec)
+    $flags = switch ($Spec.Inherit) { 'Container' { @('OI', 'CI') } 'FilesOnly' { @('OI', 'IO', 'NP') } default { @() } }
+    @{ Sid = $Spec.Sid; Type = $Spec.Type; Mask = $Spec.Mask; Flags = $flags }
+}
+
+function Get-ModelEffectiveAces {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object[]]$Chain)
+    $incoming = @()
+    for ($i = 0; $i -lt $Chain.Count; $i++) {
+        $explicit = @($Chain[$i].Explicit)
+        $current = @($explicit.Where({ $_.Type -eq 'Deny' })) + @($explicit.Where({ $_.Type -ne 'Deny' })) + @($incoming)
+        if ($i -eq $Chain.Count - 1) {
+            return @($current.Where({ @($_.Flags) -notcontains 'IO' }))
+        }
+        $childIsContainer = [bool]$Chain[$i + 1].IsContainer
+        $next = [System.Collections.Generic.List[object]]::new()
+        foreach ($ace in $current) {
+            $f = @($ace.Flags)
+            $oi = $f -contains 'OI'; $ci = $f -contains 'CI'; $np = $f -contains 'NP'
+            $flags = $null
+            if ($childIsContainer) {
+                if ($ci) { $flags = if ($np) { @() } else { @($f.Where({ $_ -in 'OI', 'CI' })) } }
+                elseif ($oi -and -not $np) { $flags = @('OI', 'IO') }
+            } elseif ($oi) {
+                $flags = @()
+            }
+            if ($null -ne $flags) { $next.Add(@{ Sid = $ace.Sid; Type = $ace.Type; Mask = $ace.Mask; Flags = $flags }) }
+        }
+        $incoming = $next.ToArray()
+    }
+}
+
+function Test-ModelAccess {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Aces,
+        [Parameter(Mandatory)][string[]]$Sids,
+        [Parameter(Mandatory)][int]$Mask
+    )
+    $granted = 0
+    foreach ($ace in $Aces) {
+        if ($Sids -notcontains $ace.Sid) { continue }
+        $relevant = $ace.Mask -band $Mask -band (-bnot $granted)
+        if ($relevant -eq 0) { continue }
+        if ($ace.Type -eq 'Deny') { return $false }
+        $granted = $granted -bor $relevant
+        if (($granted -band $Mask) -eq $Mask) { return $true }
+    }
+    $false
+}
+
+# ---------------------------------------------------------------------------- propagation sampling
+
+function Get-SampleChildDirectories {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)][string]$Path)
+    @(Get-ChildItem -LiteralPath $Path -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            Sort-Object Name | ForEach-Object { $_.FullName })
+}
+
+function Get-SampleChildFile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    $file = Get-ChildItem -LiteralPath $Path -File -Force -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
+    if ($file) { $file.FullName } else { $null }
+}
+
+function Get-InheritedDenySamples {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Sid,
+        [Parameter(Mandatory)][int]$Mask,
+        [ValidateRange(1, 8)][int]$MaxDepth = 4,
+        [ValidateRange(1, 10)][int]$PerLevel = 3,
+        [string[]]$Exclude = @()
+    )
+    $isExcluded = {
+        param($candidate)
+        foreach ($e in $Exclude) {
+            $x = $e.TrimEnd('\')
+            if ($candidate.Equals($x, [StringComparison]::OrdinalIgnoreCase) -or $candidate.StartsWith($x + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        $false
+    }
+    $probe = {
+        param($path)
+        $state = Get-PathAccessState -Path $path
+        if (-not $state.Exists -or -not $state.Readable) { return }
+        $has = @(@($state.Aces).Where({ $null -ne $_ -and $_.IsInherited -and $_.Sid -eq $Sid -and $_.Type -eq 'Deny' -and (($_.Mask -band $Mask) -eq $Mask) })).Count -gt 0
+        [pscustomobject]@{ Path = $path; HasInheritedDeny = $has }
+    }
+    $level = @($Root)
+    for ($depth = 1; $depth -le $MaxDepth; $depth++) {
+        $children = @(foreach ($dir in $level) { Get-SampleChildDirectories -Path $dir })
+        $children = @($children.Where({ $_ -and -not (& $isExcluded $_) }))
+        if ($children.Count -eq 0) { break }
+        $picked = if ($children.Count -le $PerLevel) { $children } else {
+            $idx = @(0..($PerLevel - 1) | ForEach-Object { [int][math]::Round($_ * ($children.Count - 1) / ($PerLevel - 1)) }) | Select-Object -Unique
+            @($idx | ForEach-Object { $children[$_] })
+        }
+        foreach ($dir in $picked) {
+            & $probe $dir
+            $file = Get-SampleChildFile -Path $dir
+            if ($file) { & $probe $file }
+        }
+        $level = $picked
+    }
+}
+
+function New-PropagationItem {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][pscustomobject]$Spec,
+        [Parameter(Mandatory)][pscustomobject]$RootState,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Samples,
+        [string[]]$TolerantPaths = @(),
+        [switch]$Revert
+    )
+    $rootHas = Test-AcePresent -Spec $Spec -State $RootState
+    $count = $Samples.Count
+    if ($Revert) {
+        if ($rootHas) {
+            return New-PlanItem -Kind 'RepairPropagation' -Target $Path -Status 'Note' -Description "stale inherited denies are re-checked after the root ACE is removed ($count samples)"
+        }
+        $stale = @($Samples.Where({ $_.HasInheritedDeny }))
+        if ($stale.Count -eq 0) {
+            return New-PlanItem -Kind 'RepairPropagation' -Target $Path -Status 'Present' -Description "no stale inherited deny for $($Spec.Display) in $count sampled children"
+        }
+        $calls = @(
+            @($Path, '/grant', ('{0}:(OI)(CI)(RX)' -f (Get-IcaclsPrincipal $Spec)), '/C'),
+            @($Path, '/remove:g', (Get-IcaclsPrincipal $Spec), '/C'))
+        return New-PlanItem -Kind 'RepairPropagation' -Target $Path -Reason 'interrupted revert: children still carry the inherited deny; two DACL writes on the root force re-propagation (the run user already reads via Users)' `
+            -Description "$($stale.Count) of $count sampled children still carry an inherited deny, e.g. $($stale[0].Path)" `
+            -Commands @($calls | ForEach-Object { Format-IcaclsCommand $_ }) -Data @{ IcaclsCalls = $calls; TolerantPaths = $TolerantPaths }
+    }
+    if (-not $rootHas) {
+        return New-PlanItem -Kind 'RepairPropagation' -Target $Path -Status 'Note' -Description "propagation is sampled after the root ACE is applied ($count samples now)"
+    }
+    $missing = @($Samples.Where({ -not $_.HasInheritedDeny }))
+    if ($missing.Count -eq 0) {
+        return New-PlanItem -Kind 'RepairPropagation' -Target $Path -Status 'Present' -Description "inherited deny found on all $count sampled children"
+    }
+    $call = @($Path, '/deny', (Format-IcaclsAce $Spec), '/C')
+    New-PlanItem -Kind 'RepairPropagation' -Target $Path -Reason 'interrupted apply: the root ACE exists but did not reach every child; re-issuing the deny re-propagates it' `
+        -Description "$($missing.Count) of $count sampled children lack the inherited deny, e.g. $($missing[0].Path)" `
+        -Commands @(Format-IcaclsCommand $call) -Data @{ IcaclsCalls = @(, $call); TolerantPaths = $TolerantPaths }
+}
+
+# ---------------------------------------------------------------------------- identity guard
+
+function Get-RunIdentityViolations {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [AllowEmptyString()][string]$Name = '',
+        [AllowNull()][AllowEmptyString()][string]$Sid,
+        [bool]$AccountExists,
+        [AllowNull()][AllowEmptyString()][string]$Description,
+        [Parameter(Mandatory)][string]$CurrentUserSid,
+        [Parameter(Mandatory)][string]$CurrentUserName,
+        [AllowEmptyCollection()][string[]]$AdministratorSids = @(),
+        [Parameter(Mandatory)][string]$ExpectedDescription
+    )
+    $currentShort = ($CurrentUserName -split '\\')[-1]
+    if ($Name -and [string]::Equals($Name, $currentShort, [StringComparison]::OrdinalIgnoreCase)) {
+        "'$Name' is the current user"
+    }
+    if ($Sid) {
+        if ($Sid -notmatch $script:AqIsolation.UserSidPattern) { "SID $Sid is not a user-account SID (S-1-5-21-a-b-c-rid)" }
+        if ([string]::Equals($Sid, $CurrentUserSid, [StringComparison]::OrdinalIgnoreCase)) { "SID $Sid is the current user" }
+        if (@($AdministratorSids) -contains $Sid) { "SID $Sid is a member of Administrators (S-1-5-32-544)" }
+    }
+    if ($AccountExists -and $Description -ne $ExpectedDescription) {
+        "account '$Name' exists but its Description is not the AQueen marker; refusing to treat it as the run user"
+    }
+}
+
+function Get-AdministratorSids {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param()
+    @(Get-LocalGroupMemberSids -GroupSid $script:AqIsolation.AdministratorsSid)
 }
 
 # ---------------------------------------------------------------------------- icacls parsing
@@ -460,10 +731,12 @@ function Get-SubtreeAclFindings {
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory)][string]$Root,
-        [ValidateRange(1, 6)][int]$Depth = 2
+        [ValidateRange(1, 6)][int]$Depth = 2,
+        [string[]]$Exclude = @()
     )
     $dirs = Get-ChildItem -LiteralPath $Root -Directory -Force -Depth ($Depth - 1) -ErrorAction SilentlyContinue
     foreach ($dir in $dirs) {
+        if (@($Exclude.Where({ $dir.FullName.StartsWith($_.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) })).Count -gt 0) { continue }
         if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             [pscustomobject]@{ Path = $dir.FullName; Finding = 'reparse point (junction/symlink): the D:\Git deny ACE does not follow it'; Target = "$($dir.LinkTarget)" }
             continue
@@ -613,7 +886,7 @@ function Get-RunUserAccount {
     param([Parameter(Mandatory)][string]$Name)
     $user = Get-LocalUser -Name $Name -ErrorAction SilentlyContinue
     if ($null -eq $user) {
-        return [pscustomobject]@{ Exists = $false; Name = $Name; Sid = $null; Enabled = $false; PasswordNeverExpires = $false; UserMayChangePassword = $true; AccountExpires = $null }
+        return [pscustomobject]@{ Exists = $false; Name = $Name; Sid = $null; Enabled = $false; PasswordNeverExpires = $false; UserMayChangePassword = $true; AccountExpires = $null; Description = $null }
     }
     [pscustomobject]@{
         Exists                = $true
@@ -623,6 +896,7 @@ function Get-RunUserAccount {
         PasswordNeverExpires  = $null -eq $user.PasswordExpires
         UserMayChangePassword = [bool]$user.UserMayChangePassword
         AccountExpires        = $user.AccountExpires
+        Description           = [string]$user.Description
     }
 }
 
@@ -687,10 +961,18 @@ function New-RunUserPlan {
     $plan = [System.Collections.Generic.List[object]]::new()
     $account = $State.Account
     $who = if ($account.Exists) { "$Name ($($account.Sid))" } else { $Name }
+    foreach ($violation in @(Get-OptionalValue $State 'IdentityViolations' @())) {
+        $plan.Add((New-PlanItem -Kind 'IdentityGuard' -Target $who -Status 'Blocked' -Description "identity guard: $violation"))
+    }
+    if ($plan.Count -gt 0) { return $plan.ToArray() }
 
     if ($Uninstall) {
         if ($State.FirewallRulePresent) {
-            $plan.Add((New-PlanItem -Kind 'Note' -Target $Name -Status 'Note' -Description 'the IMDS firewall rule still exists; run block-imds.ps1 -Revert first'))
+            $plan.Add((New-PlanItem -Kind 'Prerequisite' -Target $Name -Status 'Blocked' -Description 'the IMDS firewall rule still exists; run block-imds.ps1 -Revert first'))
+        }
+        $aclLeft = @(Get-OptionalValue $State 'ExplicitAcePaths' @())
+        if ($aclLeft.Count -gt 0) {
+            $plan.Add((New-PlanItem -Kind 'Prerequisite' -Target $Name -Status 'Blocked' -Description "explicit ACEs for the SID remain on $($aclLeft -join ', '); run set-fs-boundary.ps1 -Revert first (they become orphaned SIDs otherwise)"))
         }
         if ($account.Exists) {
             $plan.Add((New-PlanItem -Kind 'RevokeAllRights' -Target $who -Description 'remove every LSA user right assigned to the account (so no orphaned SID stays in local policy)' -Commands @('LsaRemoveAccountRights(<sid>, AllRights=TRUE)')))
@@ -784,10 +1066,32 @@ function New-FsBoundaryPlan {
     $plan = [System.Collections.Generic.List[object]]::new()
     $run = { param($rightSet, $type, $inherit = 'Container') New-AceSpec -Sid $o.RunUserSid -Display $o.RunUserDisplay -Type $type -RightSet $rightSet -Inherit $inherit }
     $state = { param($p) if ($States.ContainsKey($p)) { $States[$p] } else { [pscustomobject]@{ Path = $p; Exists = $false; IsDirectory = $false; IsReparsePoint = $false; Protected = $false; Owner = $null; Aces = @(); Readable = $true } } }
+    $volume = [IO.Path]::GetPathRoot($o.GitRoot)
+    $hasVolume = -not [string]::IsNullOrEmpty($volume) -and -not [string]::Equals($volume.TrimEnd('\'), $o.GitRoot.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)
+    $volumeTolerant = if ($hasVolume) { Get-VolumeErrorPaths -VolumeRoot $volume } else { @() }
+    $samples = Get-OptionalValue $o 'PropagationSamples' @{}
+    $secretDirs = @(@($o.DenyReadFiles) | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetDirectoryName($_) } | Select-Object -Unique)
+    $denyWrite = & $run 'DenyWrite' 'Deny'
+    $addPropagation = {
+        param($root, [string[]]$tolerant, [bool]$revert)
+        if ($samples.ContainsKey($root)) {
+            $plan.Add((New-PropagationItem -Path $root -Spec $denyWrite -RootState (& $state $root) -Samples @($samples[$root]) -TolerantPaths $tolerant -Revert:$revert))
+        }
+    }
+
+    foreach ($violation in @(Get-OptionalValue $o 'IdentityViolations' @())) {
+        $plan.Add((New-PlanItem -Kind 'IdentityGuard' -Target $o.RunUserDisplay -Status 'Blocked' -Description "identity guard: $violation"))
+    }
+    if ($plan.Count -gt 0) { return $plan.ToArray() }
 
     if ($o.Revert) {
-        $plan.Add((New-AceRemoveItem -Path $o.GitRoot -Sid $o.RunUserSid -Display $o.RunUserDisplay -State (& $state $o.GitRoot) -Reason 'undo the D:\Git deny-write'))
-        foreach ($p in @($o.LegacyDenyDirs) + @($o.DenyReadFiles)) {
+        if ($hasVolume) {
+            $plan.Add((New-AceRemoveItem -Path $volume -Sid $o.RunUserSid -Display $o.RunUserDisplay -State (& $state $volume) -DenyOnly -TolerantPaths $volumeTolerant -Reason 'undo the volume-root deny-write; only the run user''s deny ACE is removed'))
+            & $addPropagation $volume $volumeTolerant $true
+        }
+        $plan.Add((New-AceRemoveItem -Path $o.GitRoot -Sid $o.RunUserSid -Display $o.RunUserDisplay -State (& $state $o.GitRoot) -DenyOnly -Reason 'undo the D:\Git deny-write'))
+        & $addPropagation $o.GitRoot @() $true
+        foreach ($p in @($o.LegacyDenyDirs) + $secretDirs + @($o.DenyReadFiles)) {
             $plan.Add((New-AceRemoveItem -Path $p -Sid $o.RunUserSid -Display $o.RunUserDisplay -State (& $state $p) -Reason 'undo interim deny'))
         }
         foreach ($p in @($o.ScratchRunDirs)) {
@@ -812,12 +1116,18 @@ function New-FsBoundaryPlan {
         $plan.Add((New-PlanItem -Kind 'Prerequisite' -Target $o.RunUserDisplay -Status 'Blocked' -Description 'run user does not exist; run new-run-user.ps1 first (ACEs need its SID)'))
     }
 
+    if ($hasVolume) {
+        $plan.Add((New-AceAddItem -Path $volume -Spec $denyWrite -State (& $state $volume) -TolerantPaths $volumeTolerant `
+                    -Reason "ADR-0024 D4: Authenticated Users:Modify is explicit on $volume, so the hole is the whole volume (tools, models), not only $($o.GitRoot). Run-user-only deny; the Authenticated Users ACE is never modified; /C, access errors under $($script:AqIsolation.VolumeErrorDirs -join ' / ') tolerated; propagates to the whole volume"))
+        & $addPropagation $volume $volumeTolerant $false
+    }
     $gitState = & $state $o.GitRoot
     if (-not $gitState.Exists -or -not $gitState.IsDirectory) {
         $plan.Add((New-PlanItem -Kind 'Prerequisite' -Target $o.GitRoot -Status 'Blocked' -Description 'git root does not exist'))
     } else {
-        $plan.Add((New-AceAddItem -Path $o.GitRoot -Spec (& $run 'DenyWrite' 'Deny') -State $gitState `
-                    -Reason 'ADR-0024 D4 / owner decision 1: cuts the inherited Authenticated Users:Modify for the run user only; propagates to every child (can take minutes)'))
+        $plan.Add((New-AceAddItem -Path $o.GitRoot -Spec $denyWrite -State $gitState `
+                    -Reason 'ADR-0024 D4 / owner decision 1: explicit deny on D:\Git too, so it holds if the volume-root ACE is ever reverted alone; propagates to every child (can take minutes)'))
+        & $addPropagation $o.GitRoot @() $false
     }
 
     foreach ($p in $o.HostOnlyDirs) {
@@ -832,10 +1142,11 @@ function New-FsBoundaryPlan {
         $plan.Add((New-AceAddItem -Path $p -Spec (& $run 'FullControl' 'Deny') -State $s -Reason 'interim: the live repo-relative runs/ or memory/ stays unreachable until the offline move'))
     }
 
-    foreach ($p in $o.DenyReadFiles) {
-        $s = & $state $p
-        if (-not $s.Exists) { continue }
-        $plan.Add((New-AceAddItem -Path $p -Spec (& $run 'FullControl' 'Deny' 'None') -State $s -Reason 'ADR-0024 D4: no read on secrets (Comms admin key)'))
+    foreach ($dir in $secretDirs) {
+        $present = @(@($o.DenyReadFiles).Where({ $_ -and [IO.Path]::GetDirectoryName($_) -eq $dir -and (& $state $_).Exists }))
+        if ($present.Count -eq 0) { continue }
+        $plan.Add((New-AceAddItem -Path $dir -Spec (& $run 'FullControl' 'Deny' 'FilesOnly') -State (& $state $dir) `
+                    -Reason "ADR-0024 D4: no read on secrets ($((($present | ForEach-Object { [IO.Path]::GetFileName($_) }) -join ', '))). On the parent, files only, so a file replaced on save still inherits it; denies every file directly in this folder"))
     }
 
     $cacheState = & $state $o.RunCacheRoot
@@ -910,8 +1221,12 @@ function New-ImdsRulePlan {
         [Parameter(Mandatory)][pscustomobject]$Rule,
         [Parameter(Mandatory)][string]$RuleName,
         [Parameter(Mandatory)][string[]]$RemoteAddress,
+        [AllowEmptyCollection()][string[]]$IdentityViolations = @(),
         [switch]$Revert
     )
+    if ($IdentityViolations.Count -gt 0) {
+        return @($IdentityViolations | ForEach-Object { New-PlanItem -Kind 'IdentityGuard' -Target $Account.Name -Status 'Blocked' -Description "identity guard: $_" })
+    }
     if ($Revert) {
         return New-PlanItem -Kind 'RemoveRule' -Target $RuleName -Description 'remove the firewall rule' -Status $(if ($Rule.Exists) { 'Change' } else { 'Present' }) -Commands @("Remove-NetFirewallRule -Name '$RuleName'")
     }
@@ -936,6 +1251,20 @@ function New-ImdsRulePlan {
 }
 
 # ---------------------------------------------------------------------------- spike: env, command lines, fixture, verdicts
+
+function Get-SpikeDenyWriteDirs {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][string]$GitRoot,
+        [Parameter(Mandatory)][string]$SiblingRepo,
+        [Parameter(Mandatory)][string]$ScratchRoot,
+        [Parameter(Mandatory)][string]$AQueenProjectDir
+    )
+    $volume = [IO.Path]::GetPathRoot($GitRoot)
+    @($volume, [IO.Path]::Combine($volume, 'tools'), [IO.Path]::Combine($volume, 'Ollama'), $GitRoot, $SiblingRepo, $AQueenProjectDir, $ScratchRoot) |
+        Where-Object { $_ } | Select-Object -Unique
+}
 
 function ConvertFrom-SetOutput {
     [CmdletBinding()]
@@ -1095,7 +1424,8 @@ function Get-SpikeVerdicts {
         $obs = if ($l.Started) { 'started' } else { "Win32 error $($l.Win32Error)" }
         & $add 'launch' "$name : CreateProcessWithLogonW as run user" 'started' $obs $(if ($l.Started) { 'PASS' } else { 'FAIL' })
         if ($l.Started) {
-            $jobObs = if ($l.AssignedToJob) { 'assigned' } else { "AssignProcessToJobObject error $($l.AssignError)" }
+            $terminated = [bool](Get-OptionalValue $l 'TerminatedUnassigned' $false)
+            $jobObs = if ($l.AssignedToJob) { 'assigned' } else { "AssignProcessToJobObject error $($l.AssignError)$(if ($terminated) { ' (terminated before resume)' })" }
             & $add 'spike' "$name : logon child accepts the host's kill-on-close job" 'assigned' $jobObs $(if ($l.AssignedToJob) { 'PASS' } else { 'FAIL' })
         }
     }

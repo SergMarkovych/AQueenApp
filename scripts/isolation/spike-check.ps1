@@ -102,6 +102,11 @@ $addPre = { param($check, $ok, $detail) $preflight.Add([pscustomobject]@{ Check 
 $gitState = Get-PathAccessState -Path $GitRoot
 $denySpec = if ($account.Exists) { New-AceSpec -Sid $account.Sid -Display $runDisplay -Type Deny -RightSet DenyWrite } else { $null }
 & $addPre "deny-write ACE for the run user on $GitRoot" ($null -ne $denySpec -and (Test-AcePresent -Spec $denySpec -State $gitState)) 'set-fs-boundary.ps1'
+$volumeRoot = [IO.Path]::GetPathRoot($GitRoot)
+& $addPre "deny-write ACE for the run user on the volume root $volumeRoot" ($null -ne $denySpec -and (Test-AcePresent -Spec $denySpec -State (Get-PathAccessState -Path $volumeRoot))) 'set-fs-boundary.ps1'
+$guard = @(Get-RunIdentityViolations -Name $RunUserName -Sid $account.Sid -AccountExists $account.Exists -Description $account.Description `
+        -CurrentUserSid $hostIdentity.Sid -CurrentUserName $hostIdentity.Name -AdministratorSids (Get-AdministratorSids) -ExpectedDescription $script:AqIsolation.RunUserDescription)
+& $addPre 'run identity guard (user SID, not you, not admin, AQueen marker)' ($account.Exists -and $guard.Count -eq 0) $(if ($guard.Count) { $guard -join '; ' } else { 'ok' })
 $cacheState = Get-PathAccessState -Path $RunCacheRoot
 $cacheRead = $null -ne $denySpec -and (Test-AcePresent -Spec (New-AceSpec -Sid $account.Sid -Display $runDisplay -Type Allow -RightSet ReadExecute) -State $cacheState)
 & $addPre "run cache root host-owned, run user read-only" ($cacheState.Protected -and $cacheRead) $RunCacheRoot
@@ -186,7 +191,7 @@ try {
         ownerSid      = $hostIdentity.Sid
         storeDir      = $defaults.SecretStoreDirectory
         storeFiles    = @($storeFiles)
-        denyWriteDirs = @($GitRoot, $SiblingRepo, $ScratchRoot).Where({ Test-Path -LiteralPath $_ -PathType Container })
+        denyWriteDirs = @(Get-SpikeDenyWriteDirs -GitRoot $GitRoot -SiblingRepo $SiblingRepo -ScratchRoot $ScratchRoot -AQueenProjectDir $defaults.AQueenProjectDir).Where({ Test-Path -LiteralPath $_ -PathType Container })
         workDir       = $runDir
         denyDirs      = $denyDirs.ToArray()
         denyReadFiles = @($defaults.CommsSecretFile).Where({ Test-Path -LiteralPath $_ })
@@ -218,6 +223,7 @@ try {
 
     $envResult = & $launch 'ProfileEnv' $null
     if (-not $envResult.Started) { throw "CreateProcessWithLogonW failed (Win32 error $($envResult.Win32Error)); see the table." }
+    if (-not $envResult.AssignedToJob) { throw "The logon child refused the kill-on-close job (error $($envResult.AssignError)); it was terminated before resume. ADR-0024 fallback: broker process. See the table." }
     $profileEnv = ConvertFrom-SetOutput -Lines @(Get-Content -LiteralPath (Join-Path $probeDir 'profile-env.txt') -ErrorAction SilentlyContinue)
     if ($profileEnv.Contains('USERPROFILE')) { $context['ProfileUserProfile'] = $profileEnv['USERPROFILE'] }
     $machineEnv = [Environment]::GetEnvironmentVariables([EnvironmentVariableTarget]::Machine)

@@ -200,11 +200,16 @@ it needs batch logon, which is exactly the escape route this option denies.
   assignment, and seconds for the first profile load. Measure this in the Phase 3
   spike. Build servers are disabled per command, which costs some warm-build time.
 - **What run code can still reach.** Anything Authenticated Users, Users or Everyone
-  can reach: Program Files, public folders, the network and localhost ports. **`D:\Git`
-  is the hole.** Its inherited Authenticated-Users:Modify must be cut for this user
-  with an inherited deny-write ACE on `D:\Git`, and an explicit allow on the allowed
-  working roots. Explicit allows on a child beat inherited denies. The owner's own
-  access is unchanged.
+  can reach: Program Files, public folders, the network and localhost ports. **The
+  volume root is the hole, not only `D:\Git`.** Authenticated-Users:Modify is
+  *explicit* on `D:\` and inherited by everything on the volume, so a run user could
+  also replace binaries the owner launches (`D:\tools\llama.cpp`, `D:\Ollama`). It is
+  cut for this user only with an inherited deny-write ACE on the volume root of the git
+  root, plus the same ACE on `D:\Git`. The Authenticated Users ACE itself is not
+  modified. Each allowed working root gets an explicit allow. That allow is nearer
+  than both inherited denies, so it wins. The owner's own access is unchanged.
+  (Phase 3 spike review: the volume-root ACE goes beyond the `D:\Git` scope of owner
+  decision 1, so the owner confirms it at execution time.)
 - **Trade-off:** one admin-time machine change (an account plus ACLs) and a host-side
   pre-run restore buy a real SID boundary with the toolchain unmodified.
 

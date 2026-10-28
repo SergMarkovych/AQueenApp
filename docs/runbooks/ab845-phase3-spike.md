@@ -22,7 +22,7 @@ Scripts: `scripts/isolation/`.
 | Script | What it changes | Shell |
 |---|---|---|
 | `new-run-user.ps1` | local account `aqueen-run`, Users group, UserList (hidden), deny RDP/batch/network/service logon; password into the host-only store | elevated, **your own account** |
-| `set-fs-boundary.ps1` | deny-write ACE on `D:\Git`; host-only `runs/` + `memory/` under `%LOCALAPPDATA%\AQueen`; interim deny on the repo `runs/`+`memory/`; deny on the Comms dev config; run package cache `C:\ProgramData\AQueen` (run user read-only); scratch root `D:\Git\_aqueen-run-scratch` | elevated, your own account |
+| `set-fs-boundary.ps1` | deny-write ACE for the run user on the volume root `D:\` and on `D:\Git`; host-only `runs/` + `memory/` under `%LOCALAPPDATA%\AQueen`; interim deny on the repo `runs/`+`memory/`; files-only deny on the Comms dev config folder; run package cache `C:\ProgramData\AQueen` (run user read-only); scratch root `D:\Git\_aqueen-run-scratch` | elevated, your own account |
 | `block-imds.ps1` | outbound firewall block to 169.254.169.254 for the run user's SID | elevated |
 | `spike-check.ps1` | per-run scratch dir + grant (deleted afterwards); first logon of `aqueen-run` creates its profile | **normal (non-elevated)** |
 
@@ -67,12 +67,29 @@ stored password.
 Expected:
 
 - The audit block prints `icacls D:\Git` with `Authenticated Users:(I)(M)` and
-  `(I)(OI)(CI)(IO)(M)`, and `Finding: CONFIRMED`.
+  `(I)(OI)(CI)(IO)(M)`, then `Finding: CONFIRMED`, and a second finding: the grant is
+  **explicit on `D:\`**, so the whole volume (`D:\tools`, `D:\Ollama`, ...) is writable
+  by the run user.
+- The volume-root item runs `icacls "D:\" /deny "*<sid>:(OI)(CI)(WD,AD,WEA,WA,D,DC,WDAC,WO)" /C`
+  for the run user only. The Authenticated Users ACE is never modified. It propagates
+  across the **whole D: volume**, which can take a long time on a large volume. Access
+  errors under `System Volume Information` and `$RECYCLE.BIN` are expected and
+  tolerated; any other icacls error stops the script. This extends owner decision 1
+  (which named `D:\Git`), so answer the prompt for this item deliberately.
 - The `D:\Git` deny item runs `icacls "D:\Git" /deny "*<sid>:(OI)(CI)(WD,AD,WEA,WA,D,DC,WDAC,WO)"`.
   It propagates to every file under `D:\Git` and **can take several minutes**. The deny
   leaves out `SYNCHRONIZE` on purpose, because icacls' `W` shorthand would break reads.
-- `Converged`, followed by `icacls D:\Git` with the new `(OI)(CI)(DENY)(...)` line for
-  `aqueen-run` at the top.
+- `Propagation sampling: N sample(s) ...`, then `Converged`, followed by `icacls D:\Git`
+  with the new `(OI)(CI)(DENY)(...)` line for `aqueen-run` at the top. The convergence
+  check samples a few branches 4 levels deep. A child without the inherited deny (for
+  example after Ctrl+C mid-propagation) shows up as a `RepairPropagation` change and
+  `NOT converged`. Re-run the script and it re-issues the deny.
+- The Comms dev config deny now sits on `D:\Git\Comms\CommsApp` as `(OI)(IO)(NP)(F)`
+  (files directly in that folder, not the folder itself, not subfolders). An editor that
+  replaces `appsettings.Development.json` on save still produces a denied file.
+- **Identity guard:** every setup script shows `[BLOCKED] identity guard: ...` and
+  applies nothing if the target is not a user SID (S-1-5-21-...), is you, is in
+  Administrators, or is an existing account without the AQueen Description marker.
 
 What it does **not** do:
 
@@ -80,9 +97,8 @@ What it does **not** do:
   offline step that follows the confirmation of what the run index stores. Until the move,
   the repo-relative `AQueenApp\AQueenApp\runs` and `memory` get a full deny for the run
   user.
-- **Folders on `D:\` outside `D:\Git`.** The Authenticated Users:Modify grant is explicit
-  on the `D:\` root, so those folders stay writable by the run user. The ADR scope is
-  `D:\Git`.
+- **Other volumes.** Only the volume of `D:\Git` is covered. Check `icacls C:\` and
+  any other data drive the same way if run code could reach them.
 - **`runs/` dirs of other worktrees** (`D:\Git\_wt\*\AQueenApp\runs`). They get only the
   `D:\Git` deny-write, so the run user can still read them.
 
@@ -117,6 +133,8 @@ INFO    spike    logon+create latency, later launches (median)             measu
 PASS    probe    probes ran as the run user                                S-1-5-...  S-1-5-...
 PASS    hkcu     owner HKCU hive : HKEY_USERS\S-1-5-21-...-1002            Denied     Denied
 PASS    dpapi    read host secret blob : ...\AQUEEN_RUN_USER_PASSWORD.dpapi Denied     Denied
+PASS    write    create file outside scratch : D:\                         Denied     Denied
+PASS    write    create file outside scratch : D:\tools                    Denied     Denied
 PASS    write    create file outside scratch : D:\Git                      Denied     Denied
 PASS    write    create file in own run dir (control) : D:\Git\_aqueen-...  Allowed    Allowed
 PASS    git      create file in .git (hook plant) : ...\.git               Denied     Denied
@@ -141,7 +159,7 @@ report to `%TEMP%\aqueen-ab845p3-spike-<ts>.json`.
 | `CreateProcessWithLogonW` Win32 error 1326 | stored password does not match | re-run `new-run-user.ps1` (it resets) |
 | Win32 error 1385 | logon type not granted | check that `aqueen-run` is in Users and has no `SeDenyInteractiveLogonRight` |
 | Win32 error 1058 | Secondary Logon service disabled | `Get-Service seclogon` must not be Disabled |
-| `logon child accepts ... job` FAIL | **spike item failed** | ADR fallback: a broker process running as the run user that owns the job |
+| `logon child accepts ... job` FAIL `(terminated before resume)` | **spike item failed**. The child was killed while still suspended, so no run code ran outside a job; the spike stops there. | ADR fallback: a broker process running as the run user that owns the job |
 | desktop row FAIL (0xC0000142) | **spike item failed**: no desktop access | same broker fallback, or an explicit desktop ACL |
 | any `Denied` probe shows `Allowed` | boundary hole | send the table; nothing is merged before it is closed |
 | `INCONCLUSIVE` (NotFound) | target missing (for example the owner hive not loaded) | re-run while signed in |
@@ -169,10 +187,15 @@ report to `%TEMP%\aqueen-ab845p3-spike-<ts>.json`.
   leftover scratch run dir. It removes the scratch root if it is empty. It leaves
   `%LOCALAPPDATA%\AQueen\runs`, `memory` and `C:\ProgramData\AQueen` in place; they grant
   the run user nothing afterwards. Delete them by hand if you want them gone.
+- `set-fs-boundary.ps1 -Revert` on the volume root removes exactly the run user's deny ACE
+  (`icacls "D:\" /remove:d "*<sid>" /C`). The revert is sampled like the apply: a child
+  that still carries a stale inherited deny is a `RepairPropagation` change, so an
+  interrupted revert never reports `Converged`.
 - `new-run-user.ps1 -Uninstall` removes the user rights (so local policy keeps no orphaned
-  SID), the profile, the account, the UserList value and the stored password.
-- Run the ACL revert **before** removing the account. If the account is already gone,
-  pass its SID: `set-fs-boundary.ps1 -Revert -RunUserSid S-1-5-21-...`.
+  SID), the profile, the account, the UserList value and the stored password. It is
+  **BLOCKED** while the IMDS rule exists or while `D:\` / `D:\Git` still carry an explicit
+  ACE for the SID, so the order above is enforced. If the account is already gone, pass
+  its SID: `set-fs-boundary.ps1 -Revert -RunUserSid S-1-5-21-...`.
 
 ## Not in this spike
 

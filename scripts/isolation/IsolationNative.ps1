@@ -3,7 +3,7 @@
 .SYNOPSIS
     P/Invoke for the AB#845 Phase 3 spike: LSA user rights, a LogonUser credential test, and
     CreateProcessWithLogonW into a kill-on-close job (created suspended, assigned, resumed;
-    ADR-0024 D2). Compiled on first use only, in memory; nothing is written to disk.
+    ADR-0024 D2). A child the job refuses is terminated while still suspended, never resumed. Compiled on first use only, in memory; nothing is written to disk.
 #>
 
 $script:AqIsolationNativeSource = @'
@@ -116,6 +116,7 @@ namespace AQueenIsolation
         public long LogonMs;
         public bool AssignedToJob;
         public int AssignError;
+        public bool TerminatedUnassigned;
         public bool TimedOut;
         public int ExitCode = -1;
         public long ElapsedMs;
@@ -241,14 +242,22 @@ namespace AQueenIsolation
                 result.Started = true;
                 try
                 {
-                    if (AssignProcessToJobObject(job, process.hProcess)) { result.AssignedToJob = true; }
-                    else { result.AssignError = Marshal.GetLastWin32Error(); }
+                    if (!AssignProcessToJobObject(job, process.hProcess))
+                    {
+                        result.AssignError = Marshal.GetLastWin32Error();
+                        TerminateProcess(process.hProcess, 1);
+                        WaitForSingleObject(process.hProcess, 10000);
+                        result.TerminatedUnassigned = true;
+                        result.ElapsedMs = clock.ElapsedMilliseconds;
+                        return result;
+                    }
 
+                    result.AssignedToJob = true;
                     ResumeThread(process.hThread);
                     if (WaitForSingleObject(process.hProcess, (uint)timeoutMs) == WaitTimeout)
                     {
                         result.TimedOut = true;
-                        if (result.AssignedToJob) { TerminateJobObject(job, 1); } else { TerminateProcess(process.hProcess, 1); }
+                        TerminateJobObject(job, 1);
                         WaitForSingleObject(process.hProcess, 10000);
                     }
 
