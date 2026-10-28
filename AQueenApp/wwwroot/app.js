@@ -18,6 +18,12 @@ const OFFLINE_AFTER_FAILS = 2;
 const BACK_ONLINE_MS = 4000;
 const RESTART_NOTE_MS = 10000;
 const FETCH_TIMEOUT_MS = 15000;
+// Starting a task may wait on the server longer than a read; a start it can't confirm is
+// looked up by its Idempotency-Key, never reported as failed.
+const START_TIMEOUT_MS = 60000;
+const START_LOOKUP_ATTEMPTS = 5;
+const START_LOOKUP_GAP_MS = 1500;
+const LIMITS_POLL_MS = 60000;
 const SEARCH_DEBOUNCE_MS = 250;
 const SEARCH_ANNOUNCE_MS = 500;
 const ANSWER_SENT_MS = 8000;
@@ -206,6 +212,7 @@ const ICONS = {
   edit: ['M4 16l1-4 8-8 3 3-8 8z', 'M11.5 5.5l3 3'],
   info: ['M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M10 9v5', 'M10 6.2h.01'],
   files: ['M6 3.5h6l3 3v10H6z', 'M12 3.5v3h3'],
+  followup: ['M5 4.5v5a3 3 0 0 0 3 3h7', 'M12 9.5l3 3-3 3'],
 };
 
 function icon(name, className) {
@@ -436,8 +443,8 @@ function statusKey(run) {
 }
 
 // The run status is mechanical (the outcome's result); the judges' acceptance is a
-// separate decision. A succeeded task with both gates passing but no file changed is
-// "No changes" (neutral), never a red rejection.
+// separate decision. A succeeded task whose checks passed but that changed no file is
+// "No changes" (neutral), never a red rejection, whatever the judge scored (AB#857).
 function acceptanceFor(run) {
   if (!run) return null;
   if (detail && detail.runId === run.runId && detail.acceptance) return detail.acceptance;
@@ -452,8 +459,7 @@ function verdictKey(run) {
   if (verdict === 'accepted') return 'accepted';
   if (verdict === 'review_queue') return 'review';
   const l1 = Boolean(acceptance.gateL1) && String(acceptance.gateL1.status) === 'pass';
-  const l2 = !acceptance.gateL2 || ['pass', 'skipped'].includes(String(acceptance.gateL2.status));
-  return l1 && l2 && acceptance.evidencePresent === false ? 'nochange' : 'rejected';
+  return l1 && acceptance.evidencePresent === false ? 'nochange' : 'rejected';
 }
 
 // AB#839: the verdict /api/runs carries for a run judged after the server stored it.
@@ -462,7 +468,8 @@ function storedVerdictKey(run) {
   if (!run.verdict) return null;
   if (run.verdict === 'accepted') return 'accepted';
   if (run.verdict === 'review_queue') return 'review';
-  return run.verdictReason === 'no_changes' ? 'nochange' : 'rejected';
+  if (run.verdictReason === 'no_changes') return 'nochange';
+  return run.evidencePresent === false && run.verdictReason !== 'checks_failed' ? 'nochange' : 'rejected';
 }
 
 
@@ -727,6 +734,46 @@ function failedChecks(run, acceptance) {
   return { total: 0, ids: [] };
 }
 
+// The engine's contract-violation codes (ActionDispatcher, IdeAnt) in plain words, with a
+// next step that changes the outcome. v.path / v.glob come from the step that broke it.
+const VIOLATIONS = {
+  'bound-path-glob': (v) => ({
+    why: `The agent tried to edit a file outside what this task may change${v.path ? `: ${v.path}` : ''}.`,
+    fix: v.glob
+      ? segments('This task may change only ', { code: v.glob }, '. Create ', v.path ? { code: v.path } : 'that file',
+        ' yourself, or reword the goal so the work stays inside it, then run it again.')
+      : 'Reword the goal so the work stays inside the files this task may change, then run it again.',
+  }),
+  'bound-path-traversal': (v) => ({ why: `The agent tried to reach a file outside the folder${v.path ? `: ${v.path}` : ''}.`, fix: 'Run it again. If it happens again, reword the goal.' }),
+  'bound-path-rooted': (v) => ({ why: `The agent used a full path instead of one inside the folder${v.path ? `: ${v.path}` : ''}.`, fix: 'Run it again. If it happens again, reword the goal.' }),
+  'bound-path': () => ({ why: 'The agent tried to edit a file without naming it.', fix: 'Run it again.' }),
+  'protected-path': (v) => ({ why: `The agent tried to change a protected file${v.path ? `: ${v.path}` : ''}.`, fix: 'Tasks never change files like this one. Reword the goal so it leaves it alone, then run it again.' }),
+  'forbidden-action': (v) => ({ why: `The agent tried something this task forbids${v.path ? `, on ${v.path}` : ''}.`, fix: 'Open Steps to see the rule it broke, reword the goal, then run it again.' }),
+  'allowed-action': () => ({ why: "The agent tried an action this task doesn't allow.", fix: 'Run it again.' }),
+  'bound-command': () => ({ why: 'The agent tried to run a command other than the one this task allows.', fix: 'Run it again.' }),
+  'input-schema': () => ({ why: "The agent sent a step AQueen couldn't read.", fix: 'Run it again.' }),
+  'unknown-tool': () => ({ why: "The agent asked for a tool that doesn't exist.", fix: 'Run it again.' }),
+};
+
+// A failure the engine recorded as "contract violation: <code>": the plain sentence, and
+// the raw code and step error kept for "Full error text". Null for anything else.
+function violationCopy(state) {
+  const handling = state.run.outcome && state.run.outcome.failureHandling;
+  const details = handling && handling.verificationFailure ? String(handling.verificationFailure.details || '') : '';
+  const match = /^contract violation: ([a-z-]+)$/.exec(details);
+  const describe = match ? own(VIOLATIONS, match[1]) : null;
+  if (!describe) return null;
+  const step = [...(state.ledger || [])].reverse()
+    .find((e) => e.verificationResult && e.verificationResult.details === details);
+  const error = step && step.actualResult && step.actualResult.error ? String(step.actualResult.error) : '';
+  const actions = Array.isArray(handling.lastActions) ? handling.lastActions : [];
+  const last = actions.length ? actions[actions.length - 1] : null;
+  const quoted = /'path' '([^']+)'/.exec(error);
+  const glob = /does not match glob '([^']+)'/.exec(error);
+  const path = quoted ? quoted[1] : (last && last.input && typeof last.input.path === 'string' ? last.input.path : '');
+  return { ...describe({ path, glob: glob ? glob[1] : '' }), raw: error ? `${details}\n${error}` : details };
+}
+
 // A task the engine failed without an error text (verification failed, contract violated,
 // a limit): the reason comes from its stop condition and the checks it failed.
 function failedOutcomeCopy(state) {
@@ -735,6 +782,11 @@ function failedOutcomeCopy(state) {
   const checks = failedChecks(run, state.acceptance);
   const checksText = checks.ids.length
     ? `${checks.ids.length} of ${plural(checks.total, 'check')} failed: ${checks.ids.join(', ')}.` : '';
+  const violation = violationCopy(state);
+  if (violation) {
+    return { why: violation.why, runAgain: 'primary',
+      box: { cls: 'fail', icon: 'alert', title: checksText, err: null, fix: violation.fix, raw: violation.raw } };
+  }
   const reason = stopReasonText(run);
   const handling = run.outcome && run.outcome.failureHandling;
   const verification = handling && handling.verificationFailure;
@@ -811,13 +863,13 @@ function explain(state) {
   const bar = l2 ? Number(l2.threshold).toFixed(2) : '';
   switch (key) {
     case 'accepted':
-      return { why: scored ? `${checksPassedText(l1 ? l1.criteriaTotal : 0)} and the judges scored ${score} (needs ${bar}).` : `${checksPassedText(l1 ? l1.criteriaTotal : 0)}.`, runAgain: null };
+      return { why: scored ? `${checksPassedText(l1 ? l1.criteriaTotal : 0)} and the judges scored ${score} (needs ${bar}).` : `${checksPassedText(l1 ? l1.criteriaTotal : 0)}.`, runAgain: 'secondary' };
     case 'nochange':
       return { why: 'Not accepted: it changed no files.', runAgain: 'secondary',
         box: { cls: '', icon: 'info', title: `${checksPassedText(l1 ? l1.criteriaTotal : 0)} without an edit, so there was nothing to accept.`,
           fix: 'If the folder already does what you asked, there is nothing to do. Otherwise, reword the goal and run it again.' } };
     case 'review':
-      return { why: 'The judges could not settle it. Check the changes before you keep them.', runAgain: null };
+      return { why: 'The judges could not settle it. Check the changes before you keep them.', runAgain: 'secondary' };
     case 'rejected': {
       if (l1 && String(l1.status) !== 'pass') {
         return { why: `${l1.criteriaTotal - l1.criteriaPassed} of ${l1.criteriaTotal} checks failed.`, runAgain: 'primary' };
@@ -830,7 +882,7 @@ function explain(state) {
     case 'succeeded': {
       if (!isBaseline(run) && lateArtifactsPending(state).acceptance) return { why: 'Checking the verdict…', runAgain: null };
       const checks = checkSummary(state);
-      return { why: checks.judged ? `${checks.passed} of ${checks.total} checks passed. Not judged.` : 'Not judged.', runAgain: null };
+      return { why: checks.judged ? `${checks.passed} of ${checks.total} checks passed. Not judged.` : 'Not judged.', runAgain: 'secondary' };
     }
     case 'failed':
       return run.error ? failedCopy(run.error) : failedOutcomeCopy(state);
@@ -1018,24 +1070,26 @@ function codeText(text) {
 
 // ---------- API ----------
 
-// A request with no answer in FETCH_TIMEOUT_MS is aborted. Like a network failure it
-// throws an error without a status: callers leave both to the connection banner.
+// A request with no answer in timeoutMs (default FETCH_TIMEOUT_MS) is aborted. Like a
+// network failure it throws an error without a status: callers leave both to the
+// connection banner. options.headers add to the JSON headers.
 async function api(path, options = {}) {
+  const { timeoutMs = FETCH_TIMEOUT_MS, headers, ...rest } = options;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   let response;
   let body;
   try {
     response = await fetch(path, {
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       cache: 'no-store',
-      ...options,
+      ...rest,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...headers },
       signal: controller.signal,
     });
     body = response.status === 204 ? '' : await response.text();
   } catch (err) {
     if (!controller.signal.aborted) throw err;
-    const timeout = new Error(`AQueen did not answer within ${FETCH_TIMEOUT_MS / 1000} seconds.`);
+    const timeout = new Error(`AQueen did not answer within ${timeoutMs / 1000} seconds.`);
     timeout.timeout = true;
     throw timeout;
   } finally {
@@ -1126,6 +1180,9 @@ const app = {
   driveStartById: new Map(), // first progress.history mark per task = start of its current drive
   finalProgressFetched: new Set(), // finished tasks whose progress was read once for "took"
   waitingIds: null, // tasks parked on a question at the last list poll (null before the first)
+  limits: null, // /api/system/limits as last read, for the New task dialog
+  limitsAt: 0,
+  dirtyCheck: { projectId: null, value: null }, // the dialog's uncommitted-changes check
 };
 
 function projectById(id) {
@@ -2607,6 +2664,15 @@ function renderHeader(state) {
   const again = $('run-again-button');
   setHidden(again, !copy || !copy.runAgain);
   if (copy && copy.runAgain) setClass(again, `btn ${copy.runAgain === 'primary' ? 'btn-primary' : 'btn-secondary'}`);
+  // AB#857: every finished task can be followed up; it is the main action unless running
+  // the same goal again is the fix.
+  const follow = $('follow-up-button');
+  setHidden(follow, !copy);
+  if (copy) setClass(follow, `btn ${copy.runAgain === 'primary' ? 'btn-secondary' : 'btn-primary'}`);
+  const hint = copy && copy.runAgain ? 'Run again: the same goal, from scratch. Follow up: a new instruction that builds on this result.'
+    : 'Follow up: a new instruction that builds on this result.';
+  setText($('again-hint'), copy ? hint : '');
+  setHidden($('again-hint'), !copy);
 
   const stage = currentStage(run, state.progress);
   const ran = stepsRan(state);
@@ -2661,8 +2727,8 @@ function renderHeader(state) {
     const took = tookMs(run, state.ledger);
     const waited = finishedWaitMs(state, took);
     if (took === null) timeFig = ['—', '', 'time not recorded'];
-    else if (waited) timeFig = [dur(took - waited), limitSmall, `time · ${dur(waited)} waiting for you`];
-    else timeFig = [dur(took), limitSmall, 'time'];
+    else if (waited) timeFig = [dur(took - waited), limitSmall, `agent time · not counting ${dur(waited)} waiting for you`];
+    else timeFig = [dur(took), limitSmall, 'agent time'];
   }
   const maxSteps = contract && contract.maxSteps && !isBaseline(run) ? ` of ${contract.maxSteps}` : '';
   const recorded = stepCount(state);
@@ -2702,7 +2768,7 @@ function whenLine(state) {
   else {
     const took = tookMs(run, state.ledger);
     const waited = finishedWaitMs(state, took);
-    text = `Finished ${when(run.completedAt)}${took !== null ? ` · took ${dur(took)}` : ''}${waited ? ` · ${dur(waited)} waiting for you` : ''}`;
+    text = `Finished ${when(run.completedAt)}${took !== null ? ` · took ${dur(took)}${waited ? ` in all, ${dur(waited)} of it waiting for you` : ''}` : ''}`;
   }
   return [text, app.offlineSince ? ` · last update ${clock(app.lastOkAt)}` : ''];
 }
@@ -3168,6 +3234,7 @@ function renderAbout(state) {
     run.completedAt && !neverStarted && !notResumable(run) && !awaitingResume(run) ? ['Finished', fullDate(run.completedAt)] : null,
     run.completedAt && notResumable(run) ? ['Closed', `${fullDate(run.completedAt)} (after a restart)`] : null,
     ['Mode', modeLabel(run.mode)],
+    run.followsRunId ? ['Follows up on', { follows: run.followsRunId, label: followsLabel(run.followsRunId) }] : null,
     contract && contract.tokenBudget ? ['Token limit', integerFormat.format(contract.tokenBudget)] : null,
     ['Task ID', 'id'],
   ].filter(Boolean);
@@ -3176,9 +3243,33 @@ function renderAbout(state) {
     if (value === 'folder') dd = h('dd', {}, pathLine(run.workingDir));
     else if (value === 'id') dd = h('dd', {}, copyButton(run.runId, 'Copy task ID', 'Copied task ID'));
     else if (value === 'source') dd = h('dd', {}, h('span', {}, run.source === 'telegram' ? [icon('send'), ' '] : null, own(sources, run.source)));
+    else if (value && value.follows) dd = h('dd', {}, h('a', { href: hashFor({ project: app.scope, task: value.follows }) }, value.label));
     else dd = h('dd', {}, value);
     return [h('dt', {}, term), dd];
   }));
+}
+
+// AB#857: whether a finished task left file changes in its folder, for a succeeded task
+// only: its captured diff when the task page has it, else the stored evidence flag. The
+// diff is rebuilt from the step log and does not show a rollback, so for a failed or
+// stopped task (whose edits may have been undone) this is null and nothing is said.
+// Null too when unknown (no diff and no verdict).
+function leftChanges(run) {
+  if (!run || run.status !== 'succeeded') return null;
+  if (detail && detail.runId === run.runId && detail.diff && Array.isArray(detail.diff.entries)) return detail.diff.entries.length > 0;
+  if (run.evidencePresent === true || run.evidencePresent === false) return run.evidencePresent;
+  return null;
+}
+
+// AB#857: the task a follow-up builds on, by its goal when the list has it.
+function followsLabel(runId) {
+  const parent = app.runs.find((r) => r.runId === runId);
+  return parent && parent.goal ? `${snippet(parent.goal, 60)} (task ${shortTaskId(runId)})` : `Task ${shortTaskId(runId)}`;
+}
+
+// The short id Telegram shows too ("Started run 01M5ZTQX").
+function shortTaskId(runId) {
+  return String(runId || '').slice(0, 8);
 }
 
 // ---- steps ----
@@ -3696,18 +3787,31 @@ function selectedProjectValue() {
   return checked ? checked.value : '';
 }
 
+// The finished task the open dialog follows up on (Follow up), else null.
+let taskFollows = null;
+// The open dialog's last submission: { sig, key, unconfirmed }. A retry of the same request
+// reuses its Idempotency-Key, so the server returns the task it already started.
+let startDraft = null;
+let startBusy = false;
+
 // New task: Project (radio cards) + Goal, with mode / Telegram under "Limits and mode".
 // Falls back to a folder field when the host has no projects API, or when the owner
 // picks "Another folder".
 // New task opens blank every time (only the scope's project, or the only project,
-// preselected); Run again opens prefilled from the task it copies. Escape / Cancel
-// discard either draft.
-function openTaskDialog(prefill) {
+// preselected); Run again opens prefilled from the task it copies; Follow up (AB#857)
+// opens on the task's project or folder with an empty goal. Escape / Cancel discard
+// any draft.
+function openTaskDialog(prefill, followUp = false) {
   const run = prefill && prefill.runId ? prefill : null;
+  taskFollows = run && followUp ? run : null;
+  startDraft = null;
+  app.dirtyCheck = { projectId: null, value: null };
+  setStartBusy(false);
+  setStartStatus('');
   showError($('start-error'), '');
   showError($('working-dir-error'), '');
   setAttr($('working-dir'), 'aria-invalid', null);
-  setText($('task-dialog-title'), run ? 'Run again' : 'New task');
+  setText($('task-dialog-title'), taskFollows ? 'Follow up' : run ? 'Run again' : 'New task');
   const supported = app.projectsSupported === true;
   const projects = visibleProjects();
   const runProject = run && run.projectId && projects.some((p) => p.projectId === run.projectId) ? run.projectId : null;
@@ -3718,8 +3822,15 @@ function openTaskDialog(prefill) {
   if (run) {
     const verb = notResumable(run) ? 'was interrupted' : run.status === 'failed' ? 'failed' : run.status === 'stopped' ? 'stopped' : 'finished';
     const gone = projectGone ? ` ${archived ? 'Its project was archived' : 'Its project no longer exists'}, so choose a project or a folder.` : '';
-    renderInto($('prefill-note'), `${run.runId}|${gone}`, () => [icon('retry'),
-      h('span', {}, `${sentence(`Copied from the task that ${verb} at ${when(run.completedAt || run.createdAt)}`)}${gone} Change anything before you start.`)]);
+    if (taskFollows) {
+      const left = leftChanges(run);
+      const changes = left === true ? ' Its changes are still in the folder.' : left === false ? ' It left no changes in the folder.' : '';
+      renderInto($('prefill-note'), `follow|${run.runId}|${changes}|${gone}`, () => [icon('followup'),
+        h('span', {}, `Follows up on \u201c${snippet(run.goal, 60)}\u201d (task ${shortTaskId(run.runId)}).${changes}${gone}`)]);
+    } else {
+      renderInto($('prefill-note'), `${run.runId}|${gone}`, () => [icon('retry'),
+        h('span', {}, `${sentence(`Copied from the task that ${verb} at ${when(run.completedAt || run.createdAt)}`)}${gone} Change anything before you start.`)]);
+    }
   }
   const picker = $('task-project');
   setHidden(picker, !supported);
@@ -3745,7 +3856,7 @@ function openTaskDialog(prefill) {
       option(OTHER_FOLDER, 'Another folder', 'for this task only', null, null));
   }
   const project = runProject ? projectById(runProject) : null;
-  $('goal').value = run ? run.goal || '' : '';
+  $('goal').value = run && !taskFollows ? run.goal || '' : '';
   $('working-dir').value = run && !runProject && !projectGone ? run.workingDir || '' : '';
   // The mode is prefilled only where it differs from the default the task would get anyway.
   const defaultMode = project ? project.defaultRunMode : 'governed';
@@ -3756,6 +3867,58 @@ function openTaskDialog(prefill) {
   $('task-dialog').querySelector('details.more').open = Boolean(run && ($('run-mode').value || $('channel-id').value));
   syncTaskDialog();
   openDialog($('task-dialog'), supported || run ? $('goal') : $('working-dir'));
+  loadTaskLimits();
+}
+
+// The limits a task started now gets, read once a minute at most. A hint only: on
+// failure the line stays hidden.
+async function loadTaskLimits() {
+  if (!app.limits || Date.now() - app.limitsAt > LIMITS_POLL_MS) {
+    try {
+      const { data } = await api('/api/system/limits');
+      app.limits = data;
+      app.limitsAt = Date.now();
+    } catch {
+      // Older host, or offline: the dialog works without the line.
+    }
+  }
+  if ($('task-dialog').open) syncTaskDialog();
+}
+
+function minutesText(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const minutes = Math.round(ms / 60000);
+  return minutes >= 1 && minutes < 60 ? `${minutes} min` : limitDur(ms);
+}
+
+function limitsText(mode) {
+  const limits = app.limits;
+  if (!limits || !Array.isArray(limits.modes)) return '';
+  const forMode = limits.modes.find((m) => m.mode === mode) || null;
+  const cost = money(limits.costBudget);
+  const time = minutesText(parseIsoDuration(limits.timeout));
+  const parts = [cost ? `up to ${cost}` : '', time ? `${time} of agent time` : '', forMode && forMode.maxSteps ? plural(forMode.maxSteps, 'step') : ''];
+  const shown = parts.filter(Boolean);
+  if (!shown.length) return '';
+  const typical = forMode && forMode.typicalCost && forMode.typicalCostSampleSize
+    ? ` Usually about ${money(forMode.typicalCost)} (the median of the last ${forMode.typicalCostSampleSize} ${modeLabel(mode)} tasks).` : '';
+  return `Limits: ${shown.join(' \u00b7 ')}.${typical}`;
+}
+
+// Whether the chosen project's folder has uncommitted changes, asked once per project
+// per dialog. Unknown (null) shows nothing.
+async function checkUncommitted(projectId) {
+  app.dirtyCheck = { projectId, value: null };
+  let value = null;
+  try {
+    const { data } = await api(`/api/projects/${encodeURIComponent(projectId)}/working-tree`);
+    value = data ? data.hasUncommittedChanges : null;
+  } catch {
+    value = null;
+  }
+  if (app.dirtyCheck.projectId !== projectId) return;
+  app.dirtyCheck = { projectId, value };
+  if ($('task-dialog').open) syncTaskDialog();
 }
 
 const MODE_HINTS = {
@@ -3779,16 +3942,61 @@ function syncTaskDialog() {
   setText($('channel-hint'), project && project.channelId
     ? `Where progress and questions go. Leave empty to use the project's chat (${project.channelId}).`
     : 'Where progress and questions go: the task gets its own Telegram topic.');
+  const limits = limitsText(mode);
+  setText($('task-limits'), limits);
+  setHidden($('task-limits'), !limits);
+  if (project && app.dirtyCheck.projectId !== project.projectId) checkUncommitted(project.projectId);
+  const dirty = Boolean(project) && app.dirtyCheck.projectId === project.projectId && app.dirtyCheck.value === true;
+  setHidden($('task-dirty'), !dirty);
+  if (dirty) {
+    renderInto($('task-dirty'), 'dirty', () => [icon('info'),
+      h('span', {}, 'This folder has uncommitted changes. The task will work on top of them.')]);
+  }
+}
+
+function setStartBusy(busy, label) {
+  startBusy = busy;
+  $('start-button').disabled = busy;
+  setText($('start-button'), label || (startDraft && startDraft.unconfirmed ? 'Retry start' : 'Start task'));
+}
+
+function setStartStatus(text) {
+  setText($('start-status'), text);
+  setHidden($('start-status'), !text);
+}
+
+function newStartKey() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+// After a start the server never confirmed: the task it started with this key, if any.
+async function findStartedTask(key) {
+  for (let attempt = 0; attempt < START_LOOKUP_ATTEMPTS; attempt += 1) {
+    if (attempt) await sleep(START_LOOKUP_GAP_MS);
+    if (!$('task-dialog').open) return null;
+    try {
+      const { data } = await api(`/api/runs/by-key/${encodeURIComponent(key)}`);
+      if (data && data.runId) return data.runId;
+    } catch (err) {
+      if (err.status !== 404 && err.status !== undefined) return null;
+    }
+  }
+  return null;
 }
 
 async function onStart(event) {
   event.preventDefault();
+  if (startBusy) return;
   const supported = app.projectsSupported === true;
   const projectValue = selectedProjectValue();
   const useProject = supported && projectValue && projectValue !== OTHER_FOLDER;
   const goal = $('goal').value.trim();
   const workingDir = $('working-dir').value.trim();
   showError($('start-error'), '');
+  setStartStatus('');
   showError($('working-dir-error'), '');
   setAttr($('working-dir'), 'aria-invalid', null);
   if (supported && !projectValue) {
@@ -3812,29 +4020,61 @@ async function onStart(event) {
   else if (!useProject) request.runMode = 'governed';
   const channelId = $('channel-id').value.trim();
   if (channelId) request.channelId = channelId;
+  if (taskFollows) request.followsRunId = taskFollows.runId;
 
-  $('start-button').disabled = true;
-  try {
-    const { data: accepted } = await api('/api/runs', { method: 'POST', body: JSON.stringify(request) });
+  // AB#857: one Idempotency-Key per request: pressing Start again for the same request
+  // (after a timeout) can't start it twice. Changing the request starts a new one.
+  const body = JSON.stringify(request);
+  if (!startDraft || startDraft.sig !== body) startDraft = { sig: body, key: newStartKey(), unconfirmed: false };
+  const { key } = startDraft;
+  const started = async (runId) => {
     if (!useProject) rememberDir(workingDir);
     $('goal').value = '';
     $('channel-id').value = '';
     $('run-mode').value = '';
+    startDraft = null;
+    taskFollows = null;
+    setStartStatus('');
     closeDialog($('task-dialog'));
     dialogReturnFocus = null;
     announce('Task started');
     await refreshList();
-    if (accepted && accepted.runId) navigate({ project: useProject ? projectValue : app.scope, task: accepted.runId });
+    if (runId) navigate({ project: useProject ? projectValue : app.scope, task: runId });
+  };
+
+  setStartBusy(true, 'Starting\u2026');
+  try {
+    const { data: accepted } = await api('/api/runs', {
+      method: 'POST', body, headers: { 'Idempotency-Key': key }, timeoutMs: START_TIMEOUT_MS,
+    });
+    await started(accepted && accepted.runId);
   } catch (err) {
-    const friendly = friendlyApiError(err);
-    if (friendly.field === 'folder' && !useProject) {
-      fieldError($('working-dir-error'), $('working-dir'), friendly.text);
-      $('working-dir').focus();
+    if (err.status === undefined) {
+      // No answer (timeout, dropped connection): the start may well have gone through.
+      startDraft.unconfirmed = true;
+      setStartBusy(true, 'Checking\u2026');
+      setStartStatus('AQueen hasn\u2019t confirmed the start yet. Checking whether the task started\u2026');
+      const runId = await findStartedTask(key);
+      if (runId) {
+        await started(runId);
+        return;
+      }
+      setStartStatus('AQueen hasn\u2019t confirmed this start, so it may still be starting. Retry start is safe: it can\u2019t start the task twice.');
+    } else if (err.code === 'ERRRUN009') {
+      startDraft = null;
+      showError($('start-error'), 'This start can\u2019t be repeated any more. Press Start task to start it as a new task.');
     } else {
-      showError($('start-error'), `Couldn't start the task: ${friendly.text}`);
+      startDraft.unconfirmed = false;
+      const friendly = friendlyApiError(err);
+      if (friendly.field === 'folder' && !useProject) {
+        fieldError($('working-dir-error'), $('working-dir'), friendly.text);
+        $('working-dir').focus();
+      } else {
+        showError($('start-error'), `Couldn't start the task: ${friendly.text}`);
+      }
     }
   } finally {
-    $('start-button').disabled = false;
+    setStartBusy(false);
   }
 }
 
@@ -4101,13 +4341,19 @@ document.querySelectorAll('[data-icon-before]').forEach((node) => node.prepend(i
 $('start-form').addEventListener('submit', onStart);
 $('project-form').addEventListener('submit', onSaveProject);
 $('task-project').addEventListener('change', () => { showError($('start-error'), ''); syncTaskDialog(); });
-// A field's error clears as soon as the owner edits that field.
+// A field's error clears as soon as the owner edits that field. An edited request is no
+// longer a retry of the unconfirmed one (it gets its own key), so "Retry start" goes too.
 $('start-form').addEventListener('input', (event) => {
   if (event.target === $('working-dir')) {
     showError($('working-dir-error'), '');
     setAttr($('working-dir'), 'aria-invalid', null);
   }
   showError($('start-error'), '');
+  if (startDraft && startDraft.unconfirmed && !startBusy) {
+    startDraft.unconfirmed = false;
+    setStartStatus('');
+    setStartBusy(false);
+  }
 });
 $('project-form').addEventListener('input', (event) => {
   const fields = { 'project-name': 'project-name-error', 'project-folder': 'project-folder-error', 'project-channel': 'project-channel-error' };
@@ -4142,6 +4388,7 @@ $('all-more').addEventListener('click', () => {
 $('new-task-button').addEventListener('click', () => openTaskDialog());
 $('now-new-task').addEventListener('click', () => openTaskDialog());
 $('run-again-button').addEventListener('click', () => { if (detail && detail.run) openTaskDialog(detail.run); });
+$('follow-up-button').addEventListener('click', () => { if (detail && detail.run) openTaskDialog(detail.run, true); });
 $('edit-project-button').addEventListener('click', () => {
   const project = app.scope ? projectById(app.scope) : null;
   if (project) openProjectDialog(null, project);

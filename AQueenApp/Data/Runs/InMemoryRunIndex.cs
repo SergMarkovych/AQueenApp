@@ -14,6 +14,11 @@ namespace AQueen.App.Data.Runs
     public sealed class InMemoryRunIndex : IRunIndex
     {
         private readonly ConcurrentDictionary<string, RunRecord> _runs = new(StringComparer.Ordinal);
+
+        // AB#857: Idempotency-Key -> run id, the stand-in for EfRunIndex's unique index. The
+        // register gate makes "key claimed" and "run visible" one step, as a commit is.
+        private readonly Dictionary<string, string> _idempotencyKeys = new(StringComparer.Ordinal);
+        private readonly Lock _registerGate = new();
         private readonly TimeProvider _clock;
         private readonly InMemoryInboxReceiptStore _receipts;
         private readonly Lock _transitionGate = new();
@@ -27,7 +32,7 @@ namespace AQueen.App.Data.Runs
             _receipts = receipts;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
         {
             var record = new RunRecord
             {
@@ -41,27 +46,56 @@ namespace AQueen.App.Data.Runs
                 Mode = mode,
                 ProjectId = projectId,
                 Source = source,
+                IdempotencyKey = idempotencyKey,
+                FollowsRunId = followsRunId,
             };
 
-            if (inboxMessageId is { } messageId)
+            lock (_registerGate)
             {
-                if (_receipts is null)
+                if (idempotencyKey is not null && _idempotencyKeys.ContainsKey(idempotencyKey))
                 {
-                    throw new InvalidOperationException("This InMemoryRunIndex has no receipt store; construct it with one to register inbound runs.");
+                    throw new DuplicateIdempotencyKeyException(idempotencyKey);
                 }
 
-                if (!_receipts.TryRecord(messageId, InboxReceiptKind.Goal, record.RunId))
+                if (inboxMessageId is { } messageId)
                 {
-                    throw new DuplicateInboundMessageException(messageId);
+                    if (_receipts is null)
+                    {
+                        throw new InvalidOperationException("This InMemoryRunIndex has no receipt store; construct it with one to register inbound runs.");
+                    }
+
+                    if (!_receipts.TryRecord(messageId, InboxReceiptKind.Goal, record.RunId))
+                    {
+                        throw new DuplicateInboundMessageException(messageId);
+                    }
                 }
+
+                if (idempotencyKey is not null)
+                {
+                    _idempotencyKeys[idempotencyKey] = record.RunId;
+                }
+
+                _runs[record.RunId] = record;
             }
 
-            _runs[record.RunId] = record;
             return record;
         }
 
         public RunRecord Get(string runId)
             => _runs.TryGetValue(runId, out var record) ? record : null;
+
+        public RunRecord FindByIdempotencyKey(string idempotencyKey)
+        {
+            if (idempotencyKey is null)
+            {
+                return null;
+            }
+
+            lock (_registerGate)
+            {
+                return _idempotencyKeys.TryGetValue(idempotencyKey, out var runId) ? Get(runId) : null;
+            }
+        }
 
         public IReadOnlyList<RunRecord> GetAll() => _runs.Values.OrderByDescending(r => r.CreatedAt).ToList();
 

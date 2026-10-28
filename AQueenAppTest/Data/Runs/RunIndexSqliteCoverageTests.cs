@@ -54,6 +54,16 @@ namespace AQueen.Tests.Data.Runs
                 all.Select(r => r.RunId).ToList(),
                 "GetAll must return runs most-recent-first by CreatedAt.");
 
+            // AB#857: a keyed run is found by its key with its follow-up lineage; the unique
+            // index refuses a second run with the same key (asserted on the unproxied index,
+            // whose exception the proxy would wrap).
+            var keyed = index.Register("keyed goal", "wd", idempotencyKey: "key-0123456789", followsRunId: running.RunId);
+            var byKey = index.FindByIdempotencyKey("key-0123456789");
+            Assert.AreEqual(keyed.RunId, byKey?.RunId);
+            Assert.AreEqual(running.RunId, byKey.FollowsRunId);
+            Assert.IsNull(index.FindByIdempotencyKey("key-never-used"));
+            Assert.ThrowsExactly<DuplicateIdempotencyKeyException>(() => real.Register("other goal", "wd", idempotencyKey: "key-0123456789"));
+
             // Terminal transitions, each on its own run.
             index.MarkRunning(running.RunId);
             Assert.AreEqual(RunStatus.Running, index.Get(running.RunId).Status);

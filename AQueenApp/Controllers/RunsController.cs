@@ -13,10 +13,11 @@ namespace AQueen.App.Controllers
     //       ServiceExtensions.cs, then add [Authorize] here.
     [ApiController]
     [Route("api/[controller]")]
-    public class RunsController(IRunFacade runFacade, IRunChannelBinder channelBinder) : ControllerBase
+    public class RunsController(IRunFacade runFacade, IRunChannelBinder channelBinder, RunAnnouncementQueue announcements) : ControllerBase
     {
         private const string ActiveStatusFilter = "active";
         private const string SecFetchSite = "Sec-Fetch-Site";
+        internal const string IdempotencyKeyHeader = "Idempotency-Key";
 
         // The verdict's wire names (snake_case, as AcceptanceVerdict serializes), in any case
         // like the status filter.
@@ -25,25 +26,30 @@ namespace AQueen.App.Controllers
 
         // POST /api/runs — register a run and return 202 + the run id.
         // Execution happens off-thread; poll GET /api/runs/{runId} for status.
+        // AB#857: an Idempotency-Key header makes it repeatable — the same request with the
+        // same key returns the run the first one started (202, replayed: true); the key
+        // reused for a different request is 409.
         [HttpPost]
-        public async Task<IActionResult> StartRun([FromBody] RunRequestDto request)
+        public async Task<IActionResult> StartRun([FromBody] RunRequestDto request, [FromHeader(Name = IdempotencyKeyHeader)] string idempotencyKey = null)
         {
-            var result = await runFacade.StartRunAsync(request, SourceOf(Request)).ConfigureAwait(false);
+            var result = await runFacade.StartRunAsync(request, SourceOf(Request), idempotencyKey: idempotencyKey).ConfigureAwait(false);
             if (!result.IsSuccess)
             {
-                return BadRequest(result.Error);
+                return result.Error.Code == RunErrorCodes.IdempotencyKeyConflict ? Conflict(result.Error) : BadRequest(result.Error);
             }
 
             // AB#806: a run started with a ChannelId reports to that Telegram channel
-            // (topic, progress, completion) exactly like a /goal run. Not tied to the
-            // request: a client disconnect must not leave the run half-bound. AB#821: the
-            // channel is the one the run was registered with, which a run started for a
-            // project may have taken from the project.
-            var channelId = await runFacade.GetChannelIdAsync(result.Value.RunId).ConfigureAwait(false);
+            // (topic, progress, completion) exactly like a /goal run. AB#821: the channel is
+            // the one the run was registered with, which a run started for a project may
+            // have taken from the project. AB#857: the binding is recorded here, before the
+            // answer; its Comms calls (topic, start ack) run in the background, so neither a
+            // slow Comms nor a client disconnect holds the start or leaves it half-bound. A
+            // replayed start was bound by the request that started it.
+            var channelId = result.Value.Replayed ? null : await runFacade.GetChannelIdAsync(result.Value.RunId).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(channelId))
             {
-                await channelBinder.BindAsync(result.Value.RunId, request.Goal, channelId, CancellationToken.None)
-                    .ConfigureAwait(false);
+                channelBinder.Record(result.Value.RunId, request.Goal, channelId);
+                announcements.Enqueue(new RunAnnouncement(result.Value.RunId, request.Goal, channelId));
             }
 
             return AcceptedAtAction(
@@ -87,6 +93,15 @@ namespace AQueen.App.Controllers
             var projectFilter = string.IsNullOrWhiteSpace(projectId) ? null : projectId;
             var result = await runFacade.GetRunsAsync(projectFilter, activeOnly, verdictFilter).ConfigureAwait(false);
             return result.IsSuccess ? Ok(result.Value) : BadRequest(result.Error);
+        }
+
+        // GET /api/runs/by-key/{idempotencyKey} — AB#857: the run a POST with this
+        // Idempotency-Key started. 200, 404 when none did (yet).
+        [HttpGet("by-key/{idempotencyKey}")]
+        public async Task<IActionResult> GetRunByIdempotencyKey(string idempotencyKey)
+        {
+            var result = await runFacade.GetRunByIdempotencyKeyAsync(idempotencyKey).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : NotFound(result.Error);
         }
 
         // GET /api/runs/{runId} — current status; Outcome is populated once terminal.
