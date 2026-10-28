@@ -658,10 +658,19 @@ function stopCondition(run) {
   return handling && handling.stopCondition ? String(handling.stopCondition) : '';
 }
 
+// Plain words for a stop reason code the run records as its error when it stopped
+// before it had an outcome (RunInterruption).
+const STOP_ERRORS = {
+  clarify_timeout: "you didn't answer its question in time",
+  clarify_undeliverable: "its question couldn't be sent to you",
+};
+
 // The engine's stop condition in plain words; an unknown one is shown as recorded.
+// Without one, a known stop reason code from the run's error.
 function stopReasonText(run) {
   const condition = stopCondition(run);
-  return condition ? own(STOP_REASONS, condition.toLowerCase().replace(/[_-]/g, '')) || condition : '';
+  if (condition) return own(STOP_REASONS, condition.toLowerCase().replace(/[_-]/g, '')) || condition;
+  return own(STOP_ERRORS, String((run && run.error) || '')) || '';
 }
 
 // What the page may say about files after a stop with no recorded steps. Only a

@@ -61,6 +61,29 @@ namespace AQueen.Tests.BackgroundTasks
             StringAssert.Contains(notice.Verdict, RunInterruption.ClarifyTimedOutReason);
         }
 
+        [TestMethod]
+        public async Task ClarifyUndelivered_EndsStopped_WithTheUndeliverableReason()
+        {
+            // Retrieve — AB#866: the clarify question never reached the owner (Comms unreachable).
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var record = index.Register("goal", Path.GetTempPath());
+            var notifier = new RecordingNotifier();
+            var undelivered = new ClarifyTimedOutException(1, new QuestionUndeliveredException("Comms unreachable"), undelivered: true);
+            var service = Build(new ThrowingDispatcher(undelivered), index, notifier);
+
+            // Capture
+            await service.ExecuteRunAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var read = index.Get(record.RunId);
+            Assert.AreEqual(RunStatus.Stopped, read.Status);
+            Assert.AreEqual(RunInterruption.ClarifyUndeliverableReason, read.Error);
+            Assert.IsFalse(RunInterruption.IsLive(read.Status, read.Error), "an undelivered clarify is a final stop, not a resumable interruption");
+            var notice = notifier.Completed.Single();
+            Assert.AreEqual("Stopped", notice.Status);
+            StringAssert.Contains(notice.Verdict, RunInterruption.ClarifyUndeliverableReason);
+        }
+
         private static RunExecutionService Build(IRunModeDispatcher dispatcher, IRunIndex index, RecordingNotifier notifier)
         {
             var services = new ServiceCollection();

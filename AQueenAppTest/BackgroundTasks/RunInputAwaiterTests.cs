@@ -1,4 +1,5 @@
 using AQueen.App.BackgroundTasks;
+using AQueen.App.Engine.Exceptions;
 using AQueen.Types.Configurations;
 using Comms.Dto;
 using Comms.Helper;
@@ -273,7 +274,7 @@ namespace AQueen.Tests.BackgroundTasks
             // so the await must reach safe-pause immediately. Measure the elapsed time.
             var hourTimeout = TimeSpan.FromHours(1);
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            var ex = await Assert.ThrowsExactlyAsync<TimeoutException>(
+            var ex = await Assert.ThrowsExactlyAsync<QuestionUndeliveredException>(
                 () => awaiter.AwaitAnswerAsync("run-outage", "Which env?", hourTimeout, CancellationToken.None))
                 .ConfigureAwait(false);
             sw.Stop();
@@ -284,6 +285,7 @@ namespace AQueen.Tests.BackgroundTasks
                 $"Expected a prompt fail-fast safe-pause; took {sw.Elapsed.TotalSeconds:0.#}s.");
             Assert.IsTrue(ex.Message.Contains("could not be delivered", StringComparison.Ordinal),
                 "The safe-pause must be attributed to the undelivered question.");
+            Assert.IsInstanceOfType<TimeoutException>(ex, "AB#866: still the one safe-pause signal every await handles.");
 
             // And the slot was released: a late TryResolve finds nothing to resolve.
             Assert.IsFalse(awaiter.TryResolve("run-outage", "too-late"),

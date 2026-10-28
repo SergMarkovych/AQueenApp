@@ -112,12 +112,14 @@ namespace AQueen.Tests.Integration
 
         [TestMethod]
         [DataRow("judged: 'Judged by the reviewer'")]
+        [DataRow("clarify_timeout: \"you didn't answer its question in time\"")]
+        [DataRow("clarify_undeliverable: \"its question couldn't be sent to you\"")]
         public async Task GetAppJs_NamesEveryServerCodeInPlainWords(string mapping)
         {
             // Act
             var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
 
-            // Assert — AB#859: the prose-only check kind.
+            // Assert — AB#859 / AB#866: the prose-only check kind and both clarify stop reasons.
             StringAssert.Contains(script, mapping);
         }
 

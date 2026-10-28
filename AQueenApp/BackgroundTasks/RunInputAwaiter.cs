@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using AQueen.App.Engine.Exceptions;
 using AQueen.Types.Configurations;
 using Comms.Helper;
 using Comms.Models;
@@ -85,7 +86,9 @@ namespace AQueen.App.BackgroundTasks
                         return await tcs.Task.ConfigureAwait(false);
                     }
 
-                    throw new TimeoutException(
+                    // AB#866: its own TimeoutException subtype, so a caller can report "never
+                    // delivered" apart from "not answered in time".
+                    throw new QuestionUndeliveredException(
                         $"Question for run {runId} could not be delivered (Comms unreachable); "
                         + "safe-pausing immediately (no guessed answer).");
                 }

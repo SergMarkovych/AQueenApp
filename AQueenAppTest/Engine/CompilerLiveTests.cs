@@ -308,6 +308,7 @@ namespace AQueen.Tests.Engine
 
             // Assert
             Assert.AreEqual(1, timedOut.Round);
+            Assert.IsFalse(timedOut.Undelivered, "the question was delivered; only the answer was missing");
             Assert.IsFalse(harness.Ant.Invoked);
             Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor), "a timeout never recompiles with a guessed answer");
             var events = await ControlEventsAsync(harness, runId).ConfigureAwait(false);
@@ -580,6 +581,27 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(AQueen.Messages.RunStatus.Succeeded, index.Get(clarified.RunId).Status);
             Assert.AreEqual(AQueen.Messages.RunStatus.Stopped, index.Get(unanswered.RunId).Status);
             Assert.AreEqual(AQueen.App.Data.Runs.RunInterruption.ClarifyTimedOutReason, index.Get(unanswered.RunId).Error);
+        }
+
+        [TestMethod]
+        public async Task Executor_LiveRun_ClarifyThatCannotBeDelivered_StopsAsUndeliverable_NotAsATimeout()
+        {
+            // Retrieve: Comms is unreachable, so the clarify question never reaches the owner. The
+            // answer timeout is an hour, so a pass proves the fail-fast path, not a timer.
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            var harness = Harness(Script(AmbiguousDraft()), configure: o => o.ClarifyTimeoutSeconds = 3600);
+            harness.Comms.FailSends = true;
+
+            // Capture
+            await ExecuteAsync(index, run.RunId, harness).ConfigureAwait(false);
+
+            // Assert
+            var read = index.Get(run.RunId);
+            Assert.AreEqual(AQueen.Messages.RunStatus.Stopped, read.Status);
+            Assert.AreEqual("clarify_undeliverable", read.Error);
+            Assert.IsFalse(harness.Ant.Invoked);
+            Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor), "an undelivered clarify never recompiles with a guessed answer");
         }
 
         private async Task ExecuteAsync(AQueen.App.Data.Runs.IRunIndex index, string runId, LiveHarness harness)
@@ -1204,8 +1226,16 @@ namespace AQueen.Tests.Engine
                 get { lock (_sent) { return [.. _sent]; } }
             }
 
+            // Comms unreachable: every send fails the way HttpClient does when the service is down.
+            public bool FailSends { get; set; }
+
             public Task NotifyAsync(NotifyMessage msg, CancellationToken ct)
             {
+                if (FailSends)
+                {
+                    return Task.FromException(new HttpRequestException("Connection refused (localhost:5113)"));
+                }
+
                 lock (_sent)
                 {
                     _sent.Add(msg);

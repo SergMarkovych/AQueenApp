@@ -176,10 +176,12 @@ namespace AQueen.App.BackgroundTasks
             {
                 // ADR-0022 §1: an unanswered clarify safe-pauses the run to Stopped (no
                 // refusal, no guessed answer); the owner is told and the topic closed.
-                logger.LogInformation("Run {RunId} stopped: clarify round {Round} got no answer in time.", runId, timedOut.Round);
-                if (runIndex.MarkStopped(runId, RunInterruption.ClarifyTimedOutReason))
+                // AB#866: a question that never reached the owner gets its own reason.
+                var reason = timedOut.Undelivered ? RunInterruption.ClarifyUndeliverableReason : RunInterruption.ClarifyTimedOutReason;
+                logger.LogInformation("Run {RunId} stopped ({Reason}) on clarify round {Round}.", runId, reason, timedOut.Round);
+                if (runIndex.MarkStopped(runId, reason))
                 {
-                    await CleanupCancelledRunAsync(runId, RunStatus.Stopped.ToString(), $"{RunInterruption.ClarifyTimedOutReason}: {timedOut.Message}").ConfigureAwait(false);
+                    await CleanupCancelledRunAsync(runId, RunStatus.Stopped.ToString(), $"{reason}: {timedOut.Message}").ConfigureAwait(false);
                 }
                 else
                 {
