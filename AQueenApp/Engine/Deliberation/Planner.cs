@@ -287,6 +287,13 @@ public sealed class Planner
                 ReplaceInFileSchema(),
                 [new PathGlobBound(editableGlob)],
                 ToolClassFor(ActionKind.ReplaceInFile)),
+
+            // AB#867: adds new files under the same bound as the edit tools.
+            new ActionDescriptor(
+                ActionKind.CreateFile,
+                CreateFileSchema(),
+                [new PathGlobBound(editableGlob)],
+                ToolClassFor(ActionKind.CreateFile)),
             new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")], ToolClassFor(ActionKind.RunTests)),
 
             // AB#449: free-text question to the owner. A control-plane action with
@@ -324,6 +331,10 @@ public sealed class Planner
                 new VerificationRule(
                     "post-replace-tests",
                     ActionKind.ReplaceInFile,
+                    new ExitCodeCheck("dotnet test", 0)),
+                new VerificationRule(
+                    "post-create-tests",
+                    ActionKind.CreateFile,
                     new ExitCodeCheck("dotnet test", 0)),
             ],
             AllowedActions: allowedActions,
@@ -555,6 +566,9 @@ public sealed class Planner
 
     private static JsonElement ReplaceInFileSchema() => Parse(
         """{"type":"object","required":["path","oldString","newString"],"properties":{"path":{"type":"string"},"oldString":{"type":"string"},"newString":{"type":"string"}}}""");
+
+    private static JsonElement CreateFileSchema() => Parse(
+        """{"type":"object","required":["path","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"}}}""");
 
     private static JsonElement RunTestsSchema() => Parse(
         """{"type":"object","properties":{}}""");

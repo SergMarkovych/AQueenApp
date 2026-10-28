@@ -84,6 +84,7 @@ const ACTIONS = {
   read_file: 'Read file',
   edit_file: 'Edit file',
   replace_in_file: 'Edit file',
+  create_file: 'Create file',
   write_file: 'Write file',
   run_tests: 'Run tests',
   run_command: 'Run command',

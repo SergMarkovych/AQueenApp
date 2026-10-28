@@ -154,6 +154,32 @@ namespace AQueen.Tests.Engine
                 "B's before-image must be captured exactly once across kill + resume.");
         }
 
+        // AB#867: a file create_file added has no before-image, so it is logged as not
+        // existing before and the saga rollback deletes it.
+        [TestMethod]
+        public async Task FailureTrigger_AfterCreateFile_DeletesTheCreatedFile()
+        {
+            var runId = Ulid.New();
+            var contract = CompensationContract(_workingDir, runId);
+            var runStore = new RunStore(_runsRoot);
+            var created = Path.Combine(_workingDir, "src", "Added", "New.cs");
+
+            var result = await BuildAnt(new CreateThenTriggerGateway(), runStore)
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            var createStep = result.Ledger.Single(e => e.ChosenAction.Kind == ActionKind.CreateFile);
+            Assert.AreEqual(ActionResultStatus.Ok, createStep.ActualResult.Status, createStep.ActualResult.Error);
+            Assert.AreEqual(OutcomeResult.Failure, result.Result);
+            Assert.IsTrue(result.CompensationApplied, "Compensation must have run on the failure trigger.");
+            Assert.IsFalse(File.Exists(created), "Rollback must delete the file create_file added.");
+            Assert.AreEqual(OriginalT, await File.ReadAllTextAsync(_pathT).ConfigureAwait(false));
+
+            var log = await runStore.ReadCompensationLogAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            var entry = log.Single(e => e.FilePath == "src/Added/New.cs");
+            Assert.IsFalse(entry.ExistedBefore, "A created file is logged as not existing before.");
+            Assert.IsNull(entry.PriorContentBase64);
+        }
+
         [TestMethod]
         public async Task KillMidRollback_Resume_CompletesRollback_AllOrNothing()
         {
@@ -473,8 +499,29 @@ namespace AQueen.Tests.Engine
                 new ReadFileHandler(),
                 new EditFileHandler(),
                 new ReplaceInFileHandler(),
+                new CreateFileHandler(),
                 new RunTestsHandler(),
             ]);
+
+        // Step 1 creates a new file in a new directory; step 2 edits the trigger file T,
+        // tripping the FileUnchanged(src/T.txt) failure condition.
+        private sealed class CreateThenTriggerGateway : IModelGateway
+        {
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                return request.StepNumber switch
+                {
+                    1 => Task.FromResult(ToolUseResponse("c1", "create_file", new JsonObject
+                    {
+                        ["path"] = "src/Added/New.cs",
+                        ["content"] = "class New { }\n",
+                    })),
+                    2 => Task.FromResult(EditResponse("c2", "src/T.txt", OriginalT, EditedT)),
+                    _ => Task.FromResult(TextResponse("Done.")),
+                };
+            }
+        }
 
         // Restores the FIRST reverse-order entry (faithful to Compensator's reverse
         // iteration — the most recent snapshot is the trigger file), then throws to

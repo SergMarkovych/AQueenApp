@@ -31,6 +31,7 @@ namespace AQueen.Tests.Engine
                 new ReadFileHandler(),
                 new EditFileHandler(),
                 new ReplaceInFileHandler(),
+                new CreateFileHandler(),
                 new RunTestsHandler(),
             ]);
         }
@@ -68,6 +69,7 @@ namespace AQueen.Tests.Engine
                     ActionKind.ReadFile  => Json("""{"path":"src/x.txt"}"""),
                     ActionKind.EditFile  => Json("""{"path":"src/x.txt","oldContent":"original","newContent":"original"}"""),
                     ActionKind.ReplaceInFile => Json("""{"path":"src/x.txt","oldString":"original","newString":"changed"}"""),
+                    ActionKind.CreateFile => Json("""{"path":"src/created.txt","content":"new"}"""),
                     ActionKind.RunTests  => Json("""{}"""),
                     _ => throw new InvalidOperationException($"test needs an input shape for {kind}."),
                 };

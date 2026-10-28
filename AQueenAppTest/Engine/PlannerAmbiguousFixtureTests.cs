@@ -52,7 +52,7 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(contract.SuccessCriteria.Any(c => c.Id == "tests-pass"));
             Assert.IsTrue(contract.SuccessCriteria.Any(c => c.Id == "tests-untouched"));
             Assert.AreEqual(1, contract.FailureConditions.Count);
-            Assert.AreEqual(2, contract.ForbiddenActions.Count);
+            Assert.AreEqual(3, contract.ForbiddenActions.Count);
             Assert.IsFalse(contract.SuccessCriteria.Any(c => c.Check is ReferenceTestsCheck));
         }
 

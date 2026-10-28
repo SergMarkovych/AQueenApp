@@ -33,6 +33,7 @@ public static class ActionCapabilityTable
             [ActionKind.RunTests] = ActionCapability.ReadsUntrustedInput,
             [ActionKind.EditFile] = ActionCapability.None,
             [ActionKind.ReplaceInFile] = ActionCapability.None,
+            [ActionKind.CreateFile] = ActionCapability.None,
             [ActionKind.AskOwner] = ActionCapability.ChangesExternalState,
         });
 

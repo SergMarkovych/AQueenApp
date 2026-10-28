@@ -1365,6 +1365,7 @@ public sealed class IdeAnt : IExecutionAnt
             + "oldString MUST occur EXACTLY ONCE in the file — copy it verbatim from read_file with enough "
             + "surrounding context to be unique. Zero matches or multiple matches are rejected (no write). "
             + "Output: { path, occurrencesReplaced, bytesWritten, sha256 }.",
+        ActionKind.CreateFile => CreateFileHandler.ToolDescription,
         ActionKind.RunTests => "Run the project's test command. Input: {}.",
         ActionKind.AskOwner => "Ask the human owner a free-text question and wait for their answer. "
             + "Input: { question }. The run pauses until the owner replies; the answer arrives as the "
@@ -1381,6 +1382,7 @@ public sealed class IdeAnt : IExecutionAnt
         ActionKind.ReplaceInFile => "replace_in_file",
         ActionKind.RunTests => "run_tests",
         ActionKind.AskOwner => "ask_owner",
+        ActionKind.CreateFile => "create_file",
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 
@@ -1392,6 +1394,7 @@ public sealed class IdeAnt : IExecutionAnt
             case "read_file": kind = ActionKind.ReadFile; return true;
             case "edit_file": kind = ActionKind.EditFile; return true;
             case "replace_in_file": kind = ActionKind.ReplaceInFile; return true;
+            case "create_file": kind = ActionKind.CreateFile; return true;
             case "run_tests": kind = ActionKind.RunTests; return true;
             case "ask_owner": kind = ActionKind.AskOwner; return true;
             default: kind = default; return false;
@@ -1422,7 +1425,7 @@ public sealed class IdeAnt : IExecutionAnt
 
     // AB#529: snapshot the target file's before-image for a side-effecting action.
     // The target path lives in the action input under "path" (edit_file /
-    // replace_in_file), relative to the working dir. A sandbox-escaping path yields
+    // replace_in_file / create_file), relative to the working dir. A sandbox-escaping path yields
     // a no-restore entry (ExistedBefore false, PriorContent null) — the dispatcher's
     // own containment check is the authority on whether the action proceeds. An
     // absent file is recorded as ExistedBefore false so rollback deletes whatever the
@@ -1460,7 +1463,7 @@ public sealed class IdeAnt : IExecutionAnt
         return new CompensationEntry(runId, step, relativePath, Convert.ToBase64String(priorBytes), true, recordedAt);
     }
 
-    // Every path-targeting action (edit_file, replace_in_file, read_file, list_files)
+    // Every path-targeting action (edit_file, replace_in_file, create_file, read_file, list_files)
     // carries its target under the "path" property. Returns null when absent/malformed.
     private static string? ExtractFilePath(JsonElement input)
     {

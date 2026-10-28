@@ -58,11 +58,13 @@ public sealed class ActionDispatcher : IActionDispatcher
             EnforceBound(action, bound, contract);
         }
 
-        // 3b. Protected-path gate (AB#818): holds even when the bound is "**".
+        // 3b. Protected-path gate (AB#818): holds even when the bound is "**". AB#867:
+        // create_file may not add a project file either (ADR-0025 D2).
         if (descriptor.ToolClass == ToolClass.Write
             && action.Input.TryGetProperty("path", out var writePathEl)
             && writePathEl.ValueKind == JsonValueKind.String
-            && ProtectedPaths.IsProtected(contract.Environment.WorkingDir, writePathEl.GetString()))
+            && (ProtectedPaths.IsProtected(contract.Environment.WorkingDir, writePathEl.GetString())
+                || (action.Kind == ActionKind.CreateFile && ProtectedPaths.IsProjectFile(writePathEl.GetString()))))
         {
             throw new ContractViolationException(
                 "protected-path",
@@ -197,6 +199,7 @@ public sealed class ActionDispatcher : IActionDispatcher
         ActionKind.ReplaceInFile  => "replace_in_file",
         ActionKind.RunTests       => "run_tests",
         ActionKind.AskOwner       => "ask_owner",
+        ActionKind.CreateFile     => "create_file",
         _                    => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 }

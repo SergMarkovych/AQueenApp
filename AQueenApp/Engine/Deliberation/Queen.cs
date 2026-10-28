@@ -259,7 +259,7 @@ public sealed class Queen
             antResult.Result, antResult.FailureHandling, augmentedCriteria, antResult.Ledger);
 
         // Phase 1 of ADR-0009: snapshot the working-dir diff. Computed from
-        // the ledger's edit_file / replace_in_file actions; last-write-wins per path. Written
+        // the ledger's edit_file / replace_in_file / create_file actions; last-write-wins per path. Written
         // even when the run failed. Computed ONCE here, BEFORE the Critic so
         // the Critic can see the actual file changes (AB#315) and so the
         // semantic grader below reuses the same snapshot.

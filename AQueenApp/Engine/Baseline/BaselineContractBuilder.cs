@@ -79,6 +79,7 @@ public sealed class BaselineContractBuilder
             new ActionDescriptor(ActionKind.ReadFile, ReadFileSchema(), [new PathGlobBound("**")], ToolClassFor(ActionKind.ReadFile)),
             new ActionDescriptor(ActionKind.EditFile, EditFileSchema(), [new PathGlobBound(Planner.ComputeEditableGlob(workingDir))], ToolClassFor(ActionKind.EditFile)),
             new ActionDescriptor(ActionKind.ReplaceInFile, ReplaceInFileSchema(), [new PathGlobBound(Planner.ComputeEditableGlob(workingDir))], ToolClassFor(ActionKind.ReplaceInFile)),
+            new ActionDescriptor(ActionKind.CreateFile, CreateFileSchema(), [new PathGlobBound(Planner.ComputeEditableGlob(workingDir))], ToolClassFor(ActionKind.CreateFile)),
             new ActionDescriptor(ActionKind.RunTests, RunTestsSchema(), [new CommandBound("dotnet test")], ToolClassFor(ActionKind.RunTests)),
         ];
 
@@ -148,6 +149,9 @@ public sealed class BaselineContractBuilder
 
     private static JsonElement ReplaceInFileSchema() => Parse(
         """{"type":"object","required":["path","oldString","newString"],"properties":{"path":{"type":"string"},"oldString":{"type":"string"},"newString":{"type":"string"}}}""");
+
+    private static JsonElement CreateFileSchema() => Parse(
+        """{"type":"object","required":["path","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"}}}""");
 
     private static JsonElement RunTestsSchema() => Parse(
         """{"type":"object","properties":{}}""");
