@@ -17,6 +17,8 @@ namespace AQueen.Helper
         private const string FileExtension = ".dpapi";
         private const string EntropyPrefix = "aqueen-host-secret-v1:";
 
+        private static string s_testDirectory;
+
         private readonly string _directory;
 
         public HostSecretStoreApiTokenSource()
@@ -32,11 +34,33 @@ namespace AQueen.Helper
                 throw new ArgumentException($"The host secret store directory must be an absolute path; got '{directory}'.", nameof(directory));
             }
 
+            if (s_testDirectory is not null && IsUnder(directory, RealRoot))
+            {
+                throw new InvalidOperationException(
+                    $"A test process must not read the real host secret store under {RealRoot}; use the test root {s_testDirectory}.");
+            }
+
             _directory = directory;
         }
 
-        public static string DefaultDirectory => Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AQueen", "secrets");
+        /// <summary>The host's store, <c>%LOCALAPPDATA%\AQueen\secrets</c>.</summary>
+        public static string DefaultDirectory => s_testDirectory ?? Path.Combine(RealRoot, "secrets");
+
+        private static string RealRoot => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AQueen");
+
+        // Test-process seam (AB#862), set once by the test assembly's module initializer, like
+        // DpapiHostSecretStore.UseTestRoot. Internal: no consumer can set it.
+        internal static void UseTestRoot(string directory)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(directory);
+            if (!Path.IsPathFullyQualified(directory) || IsUnder(directory, RealRoot))
+            {
+                throw new ArgumentException($"The test secret root must be an absolute path outside {RealRoot}; got '{directory}'.", nameof(directory));
+            }
+
+            s_testDirectory = directory;
+        }
 
         public async Task<string> GetTokenAsync(CancellationToken ct)
         {
@@ -56,6 +80,14 @@ namespace AQueen.Helper
             {
                 CryptographicOperations.ZeroMemory(plaintext);
             }
+        }
+
+        private static bool IsUnder(string directory, string root)
+        {
+            var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+            var rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            return string.Equals(full, rootFull, StringComparison.OrdinalIgnoreCase)
+                || full.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         }
     }
 }

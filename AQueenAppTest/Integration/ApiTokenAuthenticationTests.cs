@@ -160,6 +160,115 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
         }
 
+        // Same auth decision as GET: 401 without / with a wrong token; with the token HEAD is
+        // past authentication (the API maps GET only, so routing answers 405, not 401).
+        [TestMethod]
+        [DataRow(null, true)]
+        [DataRow("wrong", true)]
+        [DataRow(ApiTokens.TestToken, false)]
+        public async Task HeadApi_GetsTheSameAuthDecisionAsGet(string token, bool refused)
+        {
+            foreach (var method in new[] { "GET", "HEAD" })
+            {
+                // Arrange
+                using var request = Request(method, "/api/runs");
+                if (token is not null)
+                {
+                    request.Headers.Authorization = new AuthenticationHeaderValue(ApiTokenContract.Scheme, token);
+                }
+
+                // Act
+                using var response = await _client.SendAsync(request);
+
+                // Assert
+                Assert.AreEqual(refused, response.StatusCode == HttpStatusCode.Unauthorized, $"{method}: {response.StatusCode}");
+            }
+        }
+
+        [TestMethod]
+        public async Task HeadIndexPage_IsServedAnonymouslyLikeGet()
+        {
+            // Act
+            using var head = await _client.SendAsync(Request("HEAD", "/index.html"));
+            using var get = await _client.SendAsync(Request("GET", "/index.html"));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+            Assert.AreEqual(get.StatusCode, head.StatusCode);
+            Assert.AreEqual("text/html", head.Content.Headers.ContentType?.MediaType);
+            Assert.IsTrue(head.Headers.CacheControl?.NoStore == true);
+            Assert.AreEqual(0, (await head.Content.ReadAsByteArrayAsync()).Length, "HEAD carries no body");
+        }
+
+        // The handler takes exactly one Authorization value; two, even both correct, are refused.
+        [TestMethod]
+        [DataRow(ApiTokens.TestToken, ApiTokens.TestToken)]
+        [DataRow(ApiTokens.TestToken, "wrong")]
+        [DataRow("wrong", ApiTokens.TestToken)]
+        public async Task TwoAuthorizationHeaders_Return401(string first, string second)
+        {
+            // Arrange
+            using var request = Request("GET", "/api/runs");
+            Assert.IsTrue(request.Headers.TryAddWithoutValidation("Authorization", [$"Bearer {first}", $"Bearer {second}"]));
+
+            // Act
+            using var response = await _client.SendAsync(request);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        // Pinned: the scheme name is case-insensitive (RFC 9110 11.1), the token is not.
+        [TestMethod]
+        [DataRow("bearer")]
+        [DataRow("BEARER")]
+        [DataRow("Bearer")]
+        public async Task SchemeName_IsCaseInsensitive(string scheme)
+        {
+            // Arrange
+            using var request = Request("GET", "/api/runs");
+            Assert.IsTrue(request.Headers.TryAddWithoutValidation("Authorization", $"{scheme} {ApiTokens.TestToken}"));
+
+            // Act
+            using var response = await _client.SendAsync(request);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        [TestMethod]
+        public async Task TokenInAnotherCase_Returns401()
+        {
+            // Arrange
+            using var request = Request("GET", "/api/runs");
+            request.Headers.Authorization = new AuthenticationHeaderValue(ApiTokenContract.Scheme, ApiTokens.TestToken.ToUpperInvariant());
+
+            // Act
+            using var response = await _client.SendAsync(request);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        [TestMethod]
+        [DataRow("Bearer ")]
+        [DataRow("Bearer")]
+        [DataRow("Bearer a")]
+        [DataRow("Bearer " + ApiTokens.TestToken + "x")]
+        [DataRow("Bearer " + ApiTokens.TestToken + ApiTokens.TestToken)]
+        public async Task WrongLengthToken_Returns401(string header)
+        {
+            // Arrange
+            using var request = Request("GET", "/api/runs");
+            Assert.IsTrue(request.Headers.TryAddWithoutValidation("Authorization", header));
+
+            // Act
+            using var response = await _client.SendAsync(request);
+
+            // Assert — a refusal, not a 500 from the comparison.
+            Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
         [TestMethod]
         public async Task PostRun_WithToken_Returns202()
         {

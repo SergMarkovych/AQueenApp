@@ -195,8 +195,9 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public void TheDefaultDirectory_IsUnderLocalAppData()
         {
-            // Capture
-            var directory = DpapiHostSecretStore.DefaultDirectory;
+            // Capture — the production default; in this test process DefaultDirectory is the
+            // temp root (TestSecretRoot, AB#862).
+            var directory = DpapiHostSecretStore.RealDefaultDirectory;
 
             // Assert
             StringAssert.StartsWith(directory, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));

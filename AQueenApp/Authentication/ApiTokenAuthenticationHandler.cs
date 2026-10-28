@@ -10,8 +10,10 @@ namespace AQueen.App.Authentication;
 
 // AB#862: the one authentication scheme. A request is authenticated only by
 // "Authorization: Bearer <token>" equal to the host's API token, compared in fixed time.
-// Nothing else is read: no query string, no cookie, no other header. A missing or wrong
-// token gets 401 with "WWW-Authenticate: Bearer"; the token is never logged.
+// Nothing else is read: no query string, no cookie, no other header. The scheme name is
+// case-insensitive (RFC 9110 11.1), the token is not; more than one Authorization value is
+// refused. A missing or wrong token gets 401 with "WWW-Authenticate: Bearer"; the token is
+// never logged.
 public sealed class ApiTokenAuthenticationHandler(
     IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder, IApiToken apiToken)
     : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
