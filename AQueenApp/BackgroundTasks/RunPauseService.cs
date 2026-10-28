@@ -19,6 +19,7 @@ namespace AQueen.App.BackgroundTasks
         WorkingTreeChanged,
         AlreadyAnswered,
         LedgerFailed,
+        JournalFailed,
     }
 
     // Message is the owner-facing reason when the run did not resume.
@@ -280,7 +281,18 @@ namespace AQueen.App.BackgroundTasks
                 return new RunResumeResult(RunResumeStatus.LedgerFailed, $"Run {shortId} cannot resume: its ledger failed verification.");
             }
 
-            var journal = await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
+            // AB#849: the answer is written into a journal only when that journal verifies.
+            var journal = await TryReadJournalAsync(runId, runUlid, ct).ConfigureAwait(false);
+            if (journal is null)
+            {
+                if (runIndex.Fail(runId, RunInterruption.JournalFailedReason, RunStatus.Paused))
+                {
+                    await notifier.NotifyCompletedAsync(runId, nameof(RunStatus.Failed), RunInterruption.JournalFailedReason, ct).ConfigureAwait(false);
+                }
+
+                return new RunResumeResult(RunResumeStatus.JournalFailed, $"Run {shortId} cannot resume: its journal failed verification.");
+            }
+
             if (journal.Any(e => e.StepNumber == pause.Step && string.Equals(e.Kind, IdeAnt.AskOwnerKind, StringComparison.Ordinal)))
             {
                 // An earlier resume journaled its answer and never reached the status write (or
@@ -389,6 +401,24 @@ namespace AQueen.App.BackgroundTasks
             {
                 logger.LogError(ex, "Ledger of paused run {RunId} could not be read or verified; refusing to resume it.", runId);
                 return false;
+            }
+        }
+
+        private async Task<IReadOnlyList<ActivityJournalEntry>> TryReadJournalAsync(string runId, Ulid runUlid, CancellationToken ct)
+        {
+            try
+            {
+                return await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
+            }
+            catch (JournalVerificationException ex)
+            {
+                logger.LogError(ex, "Journal verification failed for paused run {RunId}; refusing to resume it.", runId);
+                return null;
+            }
+            catch (Exception ex) when (RunResumptionService.IsLedgerUnverifiable(ex))
+            {
+                logger.LogError(ex, "Journal of paused run {RunId} could not be read or verified; refusing to resume it.", runId);
+                return null;
             }
         }
 

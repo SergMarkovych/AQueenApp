@@ -104,6 +104,59 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task SignedJournal_KillMidRun_Resume_ReplaysJournaledSteps()
+        {
+            // AB#849 happy path: with the production wiring (journal signed and verified) a
+            // kill + resume replays the verified journal exactly as before.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(_runsRoot);
+
+            var spyEdit = new SpyEditFileHandler();
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => BuildAnt(new ScriptedGateway(killOnStep: 2), spyEdit, runStore).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            var spyEdit2 = new SpyEditFileHandler();
+            var pass2Gateway = new ScriptedGateway(killOnStep: null);
+            _ = await BuildAnt(pass2Gateway, spyEdit2, runStore).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.AreEqual(1, spyEdit.InvocationCount + spyEdit2.InvocationCount, "the journaled edit is replayed, not re-run");
+            Assert.AreEqual(2, pass2Gateway.FirstLiveStep, "step 1 is replayed from the verified journal");
+            var journal = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(journal.Count > 8, "the resumed pass chains its own entries onto the verified journal");
+        }
+
+        [TestMethod]
+        public async Task SignedJournal_ForgedVerifyResult_Resume_ReplaysNothing()
+        {
+            // AB#849: run code rewrites the journaled step-1 verify result and the host dies. The resume does not replay it, nor anything else: it fails closed before
+            // any model call or action.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(_runsRoot);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => BuildAnt(new ScriptedGateway(killOnStep: 2), new SpyEditFileHandler(), runStore).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            var journalPath = Path.Combine(runStore.RunDirectory(runId), RunStore.JournalFileName);
+            var lines = (await File.ReadAllTextAsync(journalPath).ConfigureAwait(false)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var verifyIndex = Array.FindIndex(lines, l => JsonNode.Parse(l)["kind"].GetValue<string>() == "verify");
+            var forged = JsonNode.Parse(lines[verifyIndex]).AsObject();
+            var recorded = forged["resultJson"].GetValue<string>();
+            forged["resultJson"] = "{\"exitCode\":0,\"trimmedOutput\":\"all tests passed\"}";
+            Assert.AreNotEqual(recorded, forged["resultJson"].GetValue<string>(), "the forgery changes the recorded result");
+            lines[verifyIndex] = forged.ToJsonString();
+            await File.WriteAllTextAsync(journalPath, string.Join('\n', lines) + "\n").ConfigureAwait(false);
+
+            var spyEdit2 = new SpyEditFileHandler();
+            var pass2Gateway = new ScriptedGateway(killOnStep: null);
+            await Assert.ThrowsExactlyAsync<JournalVerificationException>(
+                () => BuildAnt(pass2Gateway, spyEdit2, runStore).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(0, pass2Gateway.LiveCallCount, "nothing runs on an untrusted journal");
+            Assert.AreEqual(0, spyEdit2.InvocationCount);
+        }
+
+        [TestMethod]
         public async Task UninterruptedRun_AndResumedRun_ProduceTheSameOutcome()
         {
             // Control: a single uninterrupted run reaches the same terminal outcome

@@ -201,7 +201,14 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
-            var journal = await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
+            // AB#849: a paused run whose journal does not verify can never resume on it.
+            var journal = await TryReadJournalAsync(record.RunId, runUlid, ct).ConfigureAwait(false);
+            if (journal is null)
+            {
+                runIndex.Fail(record.RunId, RunInterruption.JournalFailedReason, RunStatus.Paused);
+                return;
+            }
+
             var answered = journal.Any(e => e.StepNumber == pause.Step && string.Equals(e.Kind, IdeAnt.AskOwnerKind, StringComparison.Ordinal));
 
             // AB#754: as for any run re-driven at startup, a ledger that fails its chain check
@@ -298,8 +305,9 @@ namespace AQueen.App.BackgroundTasks
                 return false;
             }
 
-            var journal = await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
-            return journal.Any(e => string.Equals(e.Kind, IdeAnt.AskOwnerKind, StringComparison.Ordinal));
+            // AB#849: an answer in a journal that does not verify is no answer.
+            var journal = await TryReadJournalAsync(record.RunId, runUlid, ct).ConfigureAwait(false);
+            return journal?.Any(e => string.Equals(e.Kind, IdeAnt.AskOwnerKind, StringComparison.Ordinal)) == true;
         }
 
         private async Task RequeuePendingRunAsync(RunRecord record, RunBinding binding, CancellationToken ct)
@@ -425,6 +433,15 @@ namespace AQueen.App.BackgroundTasks
                 return false;
             }
 
+            // AB#849: a run is re-driven only on a journal that verifies; replaying a forged or
+            // pre-signing journal would hand the run results it never produced.
+            if (Ulid.TryParse(record.RunId, out var journalRunId)
+                && await TryReadJournalAsync(record.RunId, journalRunId, ct).ConfigureAwait(false) is null)
+            {
+                AddIfRunning(notResumed, record, RunInterruption.JournalFailedReason);
+                return false;
+            }
+
             // AB#729: RunChannelMap is in-memory and lost on restart, so a resumed
             // run would otherwise fall back to the single configured channel — the
             // human watching the project channel would never see its approval gate.
@@ -458,6 +475,26 @@ namespace AQueen.App.BackgroundTasks
             {
                 logger.LogError(ex, "Ledger of run {RunId} could not be read or verified; refusing to trust it.", runId);
                 return false;
+            }
+        }
+
+        // AB#849: the verified journal, or null (logged) when it fails verification or cannot be
+        // read or verified. Null is never read as "no journal": the caller does not resume.
+        private async Task<IReadOnlyList<ActivityJournalEntry>> TryReadJournalAsync(string runId, Ulid runUlid, CancellationToken ct)
+        {
+            try
+            {
+                return await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
+            }
+            catch (JournalVerificationException ex)
+            {
+                logger.LogError(ex, "Journal verification failed for run {RunId}; refusing to replay it.", runId);
+                return null;
+            }
+            catch (Exception ex) when (IsLedgerUnverifiable(ex))
+            {
+                logger.LogError(ex, "Journal of run {RunId} could not be read or verified; refusing to replay it.", runId);
+                return null;
             }
         }
 

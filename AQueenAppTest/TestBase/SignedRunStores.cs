@@ -3,8 +3,8 @@ using AQueen.Tests.Mocks;
 
 namespace AQueen.Tests.TestBase
 {
-    // AB#832: a RunStore wired like production — ledger chained and outcome.json signed,
-    // both keyed by the one ledger key.
+    // AB#832: a RunStore wired like production — ledger chained, outcome.json signed and
+    // (AB#849) journal.jsonl chained, all keyed by the one ledger key.
     internal static class SignedRunStores
     {
         public const string TestKey = "outcome-signature-test-key";
@@ -15,7 +15,7 @@ namespace AQueen.Tests.TestBase
         public static RunStore Create(string runsRoot, string key = TestKey)
         {
             var ledgerSigner = LedgerSigner(key);
-            return new RunStore(runsRoot, ledgerSigner, new HmacOutcomeSigner(ledgerSigner));
+            return new RunStore(runsRoot, ledgerSigner, new HmacOutcomeSigner(ledgerSigner), new HmacJournalSigner(ledgerSigner));
         }
     }
 }

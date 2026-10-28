@@ -722,8 +722,57 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(_clock.Now + RunPause.DefaultTtl, run.PauseExpiresAt);
         }
 
+        [TestMethod]
+        public async Task AnswerToAPausedRun_WhoseJournalDoesNotVerify_IsRefused_AndTheRunFails()
+        {
+            // Arrange — AB#849: production wiring (signed journal); the paused run's journal holds
+            // an unsigned line (written before signing, or planted). The answer is not written into it.
+            var host = StartSignedProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(Ulid.Parse(runId), 1, "verify", "{\"exitCode\":0}", _clock.Now),
+                CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            var result = await host.Facade.AnswerAsync(runId, "Postgres").ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.IsFalse(host.TryDequeue(out _), "nothing is resumed on an untrusted journal");
+            Assert.AreEqual(RunStatus.Failed, host.Index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.JournalFailedReason, host.Index.Get(runId).Error);
+            Assert.IsFalse((await File.ReadAllTextAsync(Path.Combine(_runsRoot, runId, RunStore.JournalFileName)).ConfigureAwait(false)).Contains("Postgres", StringComparison.Ordinal));
+        }
+
+        [TestMethod]
+        public async Task PausedRunWhoseJournalDoesNotVerify_FailsAtStartup()
+        {
+            // Arrange — AB#849: the planted line is a journaled answer; startup does not trust it.
+            var first = StartSignedProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(Ulid.Parse(runId), PausedStep, IdeAnt.AskOwnerKind, "\"planted\"", _clock.Now),
+                CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            var second = StartSignedProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(second.TryDequeue(out _));
+            Assert.AreEqual(RunStatus.Failed, second.Index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.JournalFailedReason, second.Index.Get(runId).Error);
+        }
+
         private Process StartProcess(params InboxPollResult[] polls)
             => new(_options, new RunStore(_runsRoot), _clock, _tree, _dispatcher, _projects, polls);
+
+        private Process StartSignedProcess()
+            => new(_options, SignedRunStores.Create(_runsRoot), _clock, _tree, _dispatcher, _projects, []);
 
         private async Task<IReadOnlyList<ActivityJournalEntry>> ReadJournalAsync(string runId)
             => await new RunStore(_runsRoot).ReadJournalAsync(Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);

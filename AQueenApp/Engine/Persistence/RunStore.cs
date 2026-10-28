@@ -44,6 +44,8 @@ public sealed class RunStore
 
     public const string OutcomeSignatureFileName = "outcome.json.sig";
 
+    public const string JournalFileName = "journal.jsonl";
+
     private readonly string _runsRoot;
 
     // AB#754: when present, ledger appends are HMAC hash-chained and reads/resume
@@ -56,12 +58,22 @@ public sealed class RunStore
     // only) outcomes are written unsigned and never read back as verified.
     private readonly IOutcomeSigner? _outcomeSigner;
 
-    public RunStore(string runsRoot, ILedgerChainSigner? chainSigner = null, IOutcomeSigner? outcomeSigner = null)
+    // AB#849: signs journal.jsonl and verifies it on every read. Production always injects it;
+    // when null (directly-constructed test instances only) the journal is written and read
+    // unsigned, as before AB#849.
+    private readonly IJournalSigner? _journalSigner;
+
+    public RunStore(
+        string runsRoot,
+        ILedgerChainSigner? chainSigner = null,
+        IOutcomeSigner? outcomeSigner = null,
+        IJournalSigner? journalSigner = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(runsRoot);
         _runsRoot = runsRoot;
         _chainSigner = chainSigner;
         _outcomeSigner = outcomeSigner;
+        _journalSigner = journalSigner;
     }
 
     public string RunDirectory(Ulid runId) => Path.Combine(_runsRoot, runId.Value);
@@ -229,17 +241,223 @@ public sealed class RunStore
         return entries;
     }
 
+    // AB#849: true when journal reads verify the signed hash chain (a journal signer is set).
+    public bool HasJournalSigner => _journalSigner is not null;
+
+    // The key of an activity that is unique per step: its step number.
+    public static string StepKey(int stepNumber) => stepNumber.ToString(CultureInfo.InvariantCulture);
+
     // Append-only activity journal (replay cursor) — distinct from ledger.jsonl.
     // Written AFTER an activity's side-effect completes; a present entry means
     // the side-effect already landed and must be replayed, not re-executed.
-    public async Task AppendActivityAsync(ActivityJournalEntry entry, CancellationToken ct)
+    // Keyed by the entry's step: (kind, step) is unique in a run's journal.
+    public Task AppendActivityAsync(ActivityJournalEntry entry, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(entry);
+        return AppendActivityAsync(entry, StepKey(entry.StepNumber), ct);
+    }
+
+    // AB#849: an activity journaled more than once per step names its own key, unique per kind
+    // (the run-start capture keys by capture point). With a journal signer the line is chained
+    // onto the verified journal: seq = last seq + 1, prevMac = the last line's mac (genesis for
+    // the first), mac over (runId, seq, prevMac, kind, key, payload). An untrusted journal is
+    // never extended, and a (kind, key) already journaled is refused. A torn final write is cut
+    // off before the append so it never ends up mid-file. The single writer per run appends
+    // sequentially, as for the ledger, so reading the tail here is race-free within a run.
+    public async Task AppendActivityAsync(ActivityJournalEntry entry, string key, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        ArgumentException.ThrowIfNullOrEmpty(key);
+        ArgumentException.ThrowIfNullOrEmpty(entry.Kind);
+        ArgumentNullException.ThrowIfNull(entry.ResultJson);
         var dir = RunDirectory(entry.RunId);
         Directory.CreateDirectory(dir);
-        var line = JsonSerializer.Serialize(entry, AQueenJson.Options) + "\n";
-        await File.AppendAllTextAsync(Path.Combine(dir, "journal.jsonl"), line, Utf8NoBom, ct)
+        var path = Path.Combine(dir, JournalFileName);
+
+        if (_journalSigner is null)
+        {
+            var legacy = JsonSerializer.Serialize(entry, AQueenJson.Options) + "\n";
+            await File.AppendAllTextAsync(path, legacy, Utf8NoBom, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var journal = await ReadSignedJournalAsync(entry.RunId, path, ct).ConfigureAwait(false);
+        if (journal.Keys.Contains((entry.Kind, key)))
+        {
+            throw new InvalidOperationException(
+                $"Run {entry.RunId.Value} already journaled kind '{entry.Kind}' with key '{key}'; an activity is journaled once.");
+        }
+
+        var seq = journal.LastSeq + 1;
+        var prevMac = journal.LastMac ?? _journalSigner.GenesisMac;
+        var mac = await _journalSigner
+            .SignAsync(entry.RunId, seq, prevMac, entry.Kind, key, JournalPayload(entry.StepNumber, entry.RecordedAt, entry.ResultJson), ct)
             .ConfigureAwait(false);
+        var line = new SignedJournalLine(entry.RunId, entry.StepNumber, entry.Kind, entry.ResultJson, entry.RecordedAt, seq, key, prevMac, mac);
+        var bytes = Utf8NoBom.GetBytes((journal.NeedsNewline ? "\n" : string.Empty) + JsonSerializer.Serialize(line, AQueenJson.Options) + "\n");
+
+        var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, bufferSize: 4096, useAsync: true);
+        await using (stream.ConfigureAwait(false))
+        {
+            if (stream.Length > journal.TrustedLength)
+            {
+                stream.SetLength(journal.TrustedLength);
+            }
+
+            stream.Seek(0, SeekOrigin.End);
+            await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    // The on-disk line of a signed journal: the ActivityJournalEntry fields (so the line reads
+    // as one) plus the chain fields. A line written before AB#849 has no Seq, Key, PrevMac or Mac.
+    private sealed record SignedJournalLine(
+        Ulid RunId,
+        int StepNumber,
+        string Kind,
+        string ResultJson,
+        DateTimeOffset RecordedAt,
+        long Seq,
+        string Key,
+        string PrevMac,
+        string Mac);
+
+    // TrustedLength: the bytes of the file the verified entries end at (a torn final write
+    // after it is not). NeedsNewline: the last verified line has no terminating newline.
+    private sealed record SignedJournalRead(
+        IReadOnlyList<ActivityJournalEntry> Entries,
+        HashSet<(string Kind, string Key)> Keys,
+        long LastSeq,
+        string? LastMac,
+        long TrustedLength,
+        bool NeedsNewline);
+
+    // The signed payload: everything on the line the frame does not already carry.
+    private static byte[] JournalPayload(int stepNumber, DateTimeOffset recordedAt, string resultJson)
+        => Utf8NoBom.GetBytes(string.Create(
+            CultureInfo.InvariantCulture, $"{stepNumber}\n{recordedAt:O}\n{resultJson}"));
+
+    // AB#849: reads and verifies a signed journal, failing closed. Every line must be a signed
+    // line of THIS run (the mac is recomputed with the directory's run id, so a line copied from
+    // another run fails even with its runId field edited), seq must run 1, 2, 3, ... with no gap,
+    // prevMac must be the previous line's mac (genesis first), the mac must verify, and no
+    // (kind, key) may repeat. An unsigned line (a journal written before AB#849) is untrusted:
+    // optional verification would let a forged line simply omit its mac.
+    //
+    // Torn writes: a crash mid-append leaves a final segment with no terminating newline (the
+    // newline is the last byte written). That segment, and only that one, is dropped when it is
+    // not JSON. Dropping it removes an entry, it cannot forge one, and the dropped activity
+    // re-executes live on resume. The only entries whose live re-execution reads a different
+    // tree than the original are the step-0 run-start captures, and those are the final line
+    // only before the Ant's first action, when the tree is still the start tree. A newline-
+    // terminated line that is not JSON, or an unterminated one that is JSON but does not
+    // verify, was not torn by a crash and fails the journal.
+    private async Task<SignedJournalRead> ReadSignedJournalAsync(Ulid runId, string path, CancellationToken ct)
+    {
+        if (!File.Exists(path))
+        {
+            return new SignedJournalRead([], [], 0, null, 0, false);
+        }
+
+        var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
+        var entries = new List<ActivityJournalEntry>();
+        var keys = new HashSet<(string Kind, string Key)>();
+        var prevMac = _journalSigner!.GenesisMac;
+        var seq = 0L;
+        long trustedLength = bytes.Length;
+        var needsNewline = false;
+        var lineNumber = 0;
+
+        for (var start = 0; start < bytes.Length;)
+        {
+            var newline = Array.IndexOf(bytes, (byte)'\n', start);
+            var terminated = newline >= 0;
+            var end = terminated ? newline : bytes.Length;
+            var next = terminated ? newline + 1 : bytes.Length;
+            var segment = new ReadOnlyMemory<byte>(bytes, start, end - start);
+            lineNumber++;
+            if (IsBlank(segment.Span))
+            {
+                start = next;
+                continue;
+            }
+
+            SignedJournalLine line;
+            try
+            {
+                line = JsonSerializer.Deserialize<SignedJournalLine>(segment.Span, AQueenJson.Options);
+            }
+            catch (JsonException) when (!terminated)
+            {
+                trustedLength = start;
+                break;
+            }
+            catch (JsonException ex)
+            {
+                throw Untrusted(runId, $"line {lineNumber} is not a journal line", ex);
+            }
+
+            if (line is null || line.Seq <= 0 || string.IsNullOrEmpty(line.Mac) || string.IsNullOrEmpty(line.PrevMac)
+                || string.IsNullOrEmpty(line.Key) || string.IsNullOrEmpty(line.Kind) || line.ResultJson is null)
+            {
+                throw Untrusted(runId, $"line {lineNumber} is unsigned (a journal written before signing, or a forged line)");
+            }
+
+            if (!line.RunId.Equals(runId))
+            {
+                throw Untrusted(runId, $"line {lineNumber} belongs to run {line.RunId.Value}");
+            }
+
+            if (line.Seq != seq + 1)
+            {
+                throw Untrusted(runId, $"line {lineNumber} has seq {line.Seq} where {seq + 1} was expected (a gap or a reorder)");
+            }
+
+            if (!string.Equals(line.PrevMac, prevMac, StringComparison.Ordinal))
+            {
+                throw Untrusted(runId, $"line {lineNumber} (seq {line.Seq}) does not chain onto the line before it");
+            }
+
+            var verified = await _journalSigner
+                .VerifyAsync(runId, line.Seq, line.PrevMac, line.Kind, line.Key, JournalPayload(line.StepNumber, line.RecordedAt, line.ResultJson), line.Mac, ct)
+                .ConfigureAwait(false);
+            if (!verified)
+            {
+                throw Untrusted(runId, $"line {lineNumber} (seq {line.Seq}) does not match its mac");
+            }
+
+            if (!keys.Add((line.Kind, line.Key)))
+            {
+                throw Untrusted(runId, $"line {lineNumber} (seq {line.Seq}) journals kind '{line.Kind}' with key '{line.Key}' a second time");
+            }
+
+            entries.Add(new ActivityJournalEntry(line.RunId, line.StepNumber, line.Kind, line.ResultJson, line.RecordedAt));
+            seq = line.Seq;
+            prevMac = line.Mac;
+            needsNewline = !terminated;
+            start = next;
+        }
+
+        return new SignedJournalRead(entries, keys, seq, seq == 0 ? null : prevMac, trustedLength, needsNewline);
+    }
+
+    private static bool IsBlank(ReadOnlySpan<byte> segment)
+    {
+        foreach (var b in segment)
+        {
+            if (b is not ((byte)' ' or (byte)'\t' or (byte)'\r'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static JournalVerificationException Untrusted(Ulid runId, string detail, Exception? inner = null)
+    {
+        var message = $"The journal of run {runId.Value} failed verification and is not replayed: {detail}.";
+        return inner is null ? new JournalVerificationException(message) : new JournalVerificationException(message, inner);
     }
 
     // AB#529 saga compensation: append a before-image snapshot. Same atomic-append
@@ -298,9 +516,16 @@ public sealed class RunStore
 
     // Reads the ordered journal for a run. Returns empty when no journal exists
     // (a fresh run). The order is append order, which is also activity order.
+    // AB#849: with a journal signer every entry returned has verified, and a journal that does
+    // not verify throws JournalVerificationException; nothing of it is returned.
     public async Task<IReadOnlyList<ActivityJournalEntry>> ReadJournalAsync(Ulid runId, CancellationToken ct)
     {
-        var path = Path.Combine(RunDirectory(runId), "journal.jsonl");
+        var path = Path.Combine(RunDirectory(runId), JournalFileName);
+        if (_journalSigner is not null)
+        {
+            return (await ReadSignedJournalAsync(runId, path, ct).ConfigureAwait(false)).Entries;
+        }
+
         if (!File.Exists(path))
         {
             return [];
@@ -357,7 +582,7 @@ public sealed class RunStore
     // (at least one activity was attempted). A resumable run must have one; a run
     // that never started has nothing to replay.
     public bool HasJournal(Ulid runId)
-        => File.Exists(Path.Combine(RunDirectory(runId), "journal.jsonl"));
+        => File.Exists(Path.Combine(RunDirectory(runId), JournalFileName));
 
     // True when outcome.json exists. WriteOutcomeAsync only writes it at run END,
     // so its absence means the run is unfinished — the load-bearing signal the

@@ -51,6 +51,13 @@ public sealed class JournaledRunStartBaseline : IRunStartBaseline
             && entry.StepNumber == 0
             && (string.Equals(entry.Kind, CaptureKind, StringComparison.Ordinal) || string.Equals(entry.Kind, LegacyTestRunKind, StringComparison.Ordinal));
 
+    // A run-start capture entry (step 0, one per capture point), journaled under its point's key.
+    internal static bool IsCaptureEntry(ActivityJournalEntry entry)
+        => entry is not null && entry.StepNumber == 0 && string.Equals(entry.Kind, CaptureKind, StringComparison.Ordinal);
+
+    // AB#849: (kind, key) is unique in a signed journal; a capture is unique per point.
+    internal static string CaptureKey(int point) => "point-" + point.ToString(CultureInfo.InvariantCulture);
+
     public async Task<RunStartBaseline> CaptureAsync(
         Ulid runId,
         string testCommand,
@@ -105,7 +112,10 @@ public sealed class JournaledRunStartBaseline : IRunStartBaseline
         }
 
         await _runStore
-            .AppendActivityAsync(new ActivityJournalEntry(runId, 0, CaptureKind, JsonSerializer.Serialize(capture, AQueenJson.Options), DateTimeOffset.UtcNow), ct)
+            .AppendActivityAsync(
+                new ActivityJournalEntry(runId, 0, CaptureKind, JsonSerializer.Serialize(capture, AQueenJson.Options), DateTimeOffset.UtcNow),
+                CaptureKey(capture.Point ?? 0),
+                ct)
             .ConfigureAwait(false);
         return View(capture, null);
     }

@@ -1888,6 +1888,9 @@ public sealed class IdeAnt : IExecutionAnt
     // at run start keyed by (stepNumber, kind); RunActivityAsync replays a present
     // key without executing, else executes once and appends. The journal IS the
     // cursor — no explicit resumeFromStep is threaded.
+    // AB#849: the journal is read verified (RunStore.ReadJournalAsync throws on a journal that
+    // does not verify, and nothing is replayed then), and a (step, kind) is held once: never the
+    // last of several.
     private sealed class RunJournalContext
     {
         private readonly RunStore _runStore;
@@ -1905,9 +1908,15 @@ public sealed class IdeAnt : IExecutionAnt
         {
             var journal = await runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
             var replay = new Dictionary<(int, string), string>(journal.Count);
-            foreach (var entry in journal)
+            // The run-start captures are IRunStartBaseline's (one per capture point at step 0),
+            // not activities of this cursor.
+            foreach (var entry in journal.Where(e => !JournaledRunStartBaseline.IsCaptureEntry(e)))
             {
-                replay[(entry.StepNumber, entry.Kind)] = entry.ResultJson;
+                if (!replay.TryAdd((entry.StepNumber, entry.Kind), entry.ResultJson))
+                {
+                    throw new JournalVerificationException(
+                        $"The journal of run {runId.Value} holds (step {entry.StepNumber}, kind '{entry.Kind}') twice and is not replayed.");
+                }
             }
             return new RunJournalContext(runStore, runId, replay);
         }
@@ -1937,6 +1946,8 @@ public sealed class IdeAnt : IExecutionAnt
             await _runStore
                 .AppendActivityAsync(new ActivityJournalEntry(_runId, stepNumber, kind, json, DateTimeOffset.UtcNow), ct)
                 .ConfigureAwait(false);
+            // A second call for the key replays this result, as a resume would.
+            _replay[(stepNumber, kind)] = json;
             return (value, false);
         }
     }
