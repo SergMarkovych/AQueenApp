@@ -52,6 +52,8 @@ namespace AQueen.App.BackgroundTasks
 
         private const string GitDirPrefix = "gitdir:";
 
+        private const string RefPrefix = "ref:";
+
         private static readonly FileStreamOptions ReadOptions = new()
         {
             Mode = FileMode.Open,
@@ -135,12 +137,12 @@ namespace AQueen.App.BackgroundTasks
                     }
                 }
 
-                var keepRemotes = gitDirs.Count > 0 && await HeadNamesRemoteRefAsync(gitDirs[0].Dir, ct).ConfigureAwait(false);
+                var headRef = gitDirs.Count > 0 ? await HeadRefAsync(gitDirs[0].Dir, ct).ConfigureAwait(false) : null;
                 foreach (var (label, dir) in gitDirs)
                 {
                     AppendField(tree, label);
                     AppendField(tree, dir);
-                    foreach (var (relative, path) in GitDirFiles(dir, keepRemotes, budget))
+                    foreach (var (relative, path) in GitDirFiles(dir, headRef, budget))
                     {
                         AppendField(tree, relative);
                         AppendField(tree, await ContentHashAsync(path, file, buffer, budget, ct).ConfigureAwait(false));
@@ -239,22 +241,39 @@ namespace AQueen.App.BackgroundTasks
                 : [("git", gitDir), ("gitcommon", commonDir)];
         }
 
-        // HEAD is read here only to widen the walk: a HEAD that names a remote-tracking ref
-        // makes refs/remotes part of what this worktree resolves. An unreadable HEAD throws.
-        private static async Task<bool> HeadNamesRemoteRefAsync(string gitDir, CancellationToken ct)
-            => (await ReadPointerAsync(Path.Combine(gitDir, "HEAD"), ct).ConfigureAwait(false)).Contains("refs/remotes/", StringComparison.Ordinal);
+        // The ref HEAD names, or null when HEAD is detached. Read only to pick which ref files
+        // to hash (HEAD itself is hashed with the rest): an unreadable HEAD, or one that is
+        // neither a commit id nor a plain `ref: refs/...` name, throws.
+        private static async Task<string> HeadRefAsync(string gitDir, CancellationToken ct)
+        {
+            var head = (await ReadPointerAsync(Path.Combine(gitDir, "HEAD"), ct).ConfigureAwait(false)).Trim();
+            if (head.StartsWith(RefPrefix, StringComparison.Ordinal))
+            {
+                var name = head[RefPrefix.Length..].Trim();
+                var plain = name.StartsWith("refs/", StringComparison.Ordinal)
+                    && !name.Contains('\\', StringComparison.Ordinal)
+                    && Array.TrueForAll(name.Split('/'), segment => segment.Length > 0 && segment is not "." and not "..");
+                return plain ? name : throw new UnverifiableTreeException($"HEAD names an invalid ref: {name}");
+            }
+
+            return head.Length is 40 or 64 && head.All(Uri.IsHexDigit)
+                ? null
+                : throw new UnverifiableTreeException("HEAD is neither a ref nor a commit id");
+        }
 
         // Every file under a git dir in ordinal order of the relative path, except state that
         // does not change what this worktree resolves, builds or commits:
         //   - worktrees/: other worktrees' own HEAD, index and reflogs (this worktree's entry
         //     is its git dir, walked on its own);
         //   - logs/: reflogs;
-        //   - FETCH_HEAD and loose refs/remotes/ (unless HEAD names a remote ref); packed-refs
-        //     is hashed whole, so a gc or pack-refs rewriting it is drift;
+        //   - loose refs/heads/ files other than the branch HEAD names (none when detached):
+        //     another worktree's branch; packed-refs is hashed whole, so a gc or pack-refs
+        //     rewriting it is drift;
+        //   - FETCH_HEAD and loose refs/remotes/ (unless HEAD names a remote ref);
         //   - any object store (objects/ beside a HEAD, as in modules/<name>/, or lfs/objects/):
         //     content-addressed, and never one under refs/, where it would be a branch.
         // Directories spend the entry budget too. Any reparse point that is walked fails.
-        private static List<(string Relative, string Path)> GitDirFiles(string gitDir, bool keepRemotes, Budget budget)
+        private static List<(string Relative, string Path)> GitDirFiles(string gitDir, string headRef, Budget budget)
         {
             var files = new List<(string Relative, string Path)>();
             var pending = new Stack<(DirectoryInfo Dir, string Prefix)>();
@@ -266,7 +285,7 @@ namespace AQueen.App.BackgroundTasks
                 var (current, prefix) = pending.Pop();
                 foreach (var info in current.EnumerateFileSystemInfos("*", OneLevel))
                 {
-                    if (IsOutOfScope(info, current, prefix, keepRemotes))
+                    if (IsOutOfScope(info, current, prefix, headRef))
                     {
                         continue;
                     }
@@ -289,8 +308,16 @@ namespace AQueen.App.BackgroundTasks
             return files;
         }
 
-        private static bool IsOutOfScope(FileSystemInfo info, DirectoryInfo parent, string prefix, bool keepRemotes)
+        private static bool IsOutOfScope(FileSystemInfo info, DirectoryInfo parent, string prefix, string headRef)
         {
+            if (Is(prefix, "refs/heads") || prefix.StartsWith("refs/heads/", PathComparison))
+            {
+                var relative = prefix + "/" + info.Name;
+                return headRef is null || (info is DirectoryInfo
+                    ? !headRef.StartsWith(relative + "/", PathComparison)
+                    : !Is(relative, headRef));
+            }
+
             if (info is not DirectoryInfo)
             {
                 return prefix.Length == 0 && Is(info.Name, "FETCH_HEAD");
@@ -301,7 +328,7 @@ namespace AQueen.App.BackgroundTasks
                 return true;
             }
 
-            if (!keepRemotes && Is(prefix, "refs") && Is(info.Name, "remotes"))
+            if (headRef?.StartsWith("refs/remotes/", StringComparison.Ordinal) != true && Is(prefix, "refs") && Is(info.Name, "remotes"))
             {
                 return true;
             }

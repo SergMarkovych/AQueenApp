@@ -459,6 +459,71 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(before, await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false));
         }
 
+        // Another worktree's branch is not the one this worktree's HEAD resolves through.
+        [TestMethod]
+        public async Task SiblingWorktreeCommitOnItsOwnBranch_DoesNotChangeTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var self = LinkedWorktree("self", "-b", "self");
+            var sibling = LinkedWorktree("sibling", "-b", "sibling");
+            var before = await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            GitIn(sibling, "commit", "-q", "--allow-empty", "-m", "sibling work");
+
+            // Assert
+            Assert.IsNotNull(before);
+            Assert.AreEqual(before, await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task SwitchingToAnotherExistingBranchWithIdenticalFiles_ChangesTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            Git("branch", "other");
+            Git("commit", "-q", "--allow-empty", "-m", "same files");
+            var before = await FingerprintAsync().ConfigureAwait(false);
+
+            // Act
+            Git("checkout", "-q", "other");
+
+            // Assert
+            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
+        }
+
+        // HEAD keeps naming the same branch; only the branch's loose ref file moves.
+        [TestMethod]
+        public async Task ThisWorktreesBranchMoved_ChangesTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var self = LinkedWorktree("self", "-b", "self");
+            var before = await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            Git("commit", "-q", "--allow-empty", "-m", "elsewhere");
+            Git("update-ref", "refs/heads/self", "HEAD");
+
+            // Assert
+            Assert.AreNotEqual(before, await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task MalformedHead_RefusesTheResume()
+        {
+            // Arrange
+            InitRepo();
+            await File.WriteAllTextAsync(Path.Combine(_repo, ".git", "HEAD"), "ref: refs/heads/../../config\n").ConfigureAwait(false);
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(fingerprint);
+        }
+
         // A fetch writes refs/remotes, FETCH_HEAD, reflogs and objects, none of which this
         // worktree's HEAD resolves through.
         [TestMethod]
