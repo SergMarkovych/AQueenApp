@@ -339,6 +339,34 @@ namespace AQueen.Tests.Integration
             Assert.IsFalse(body.RootElement.TryGetProperty("outcomeVerified", out _));
         }
 
+        // AB#868: a failed criterion's reason is persisted with the run's outcome and served on
+        // the run detail; a criterion without one has no reason property.
+        [TestMethod]
+        public async Task GetRun_FailedCriterionReason_IsPersistedAndServed()
+        {
+            // Arrange
+            var index = _factory.Services.GetRequiredService<IRunIndex>();
+            var runId = index.Register("detail goal", "wd").RunId;
+            index.MarkRunning(runId);
+            index.Complete(runId, OutcomeFor(runId) with
+            {
+                Result = OutcomeResult.Failure,
+                SuccessCriteria =
+                [
+                    new CriterionResult("tests-pass", CriterionStatus.Fail, "test assertions are neutralized: Assert resolves to A.Assert in A"),
+                    new CriterionResult("tests-untouched", CriterionStatus.Pass),
+                ],
+            });
+
+            // Act
+            using var body = await GetRunBodyAsync(runId);
+
+            // Assert
+            var criteria = body.RootElement.GetProperty("outcome").GetProperty("successCriteria");
+            Assert.AreEqual("test assertions are neutralized: Assert resolves to A.Assert in A", criteria[0].GetProperty("reason").GetString());
+            Assert.IsFalse(criteria[1].TryGetProperty("reason", out _), "a criterion without a reason omits it");
+        }
+
         private string CompleteRun()
         {
             var index = _factory.Services.GetRequiredService<IRunIndex>();

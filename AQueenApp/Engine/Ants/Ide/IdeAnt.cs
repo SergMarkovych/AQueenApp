@@ -80,6 +80,9 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#843: the journal kind of one criterion command run, suffixed with the command.
     private const string CriterionRunKind = "criterion-run ";
 
+    // AB#868: the journal kind of one assertion canary run, suffixed with the command.
+    private const string AssertionCanaryKind = "assertion-canary ";
+
     private const string Gate1ActorId = "gate1";
     private const string Gate1Tool = "gate_verdict";
 
@@ -1505,7 +1508,14 @@ public sealed class IdeAnt : IExecutionAnt
                     t => CriterionCommands.RunAsync(_launcher, command, workingDir, runTimeout(), t), token)
                 .ConfigureAwait(false);
             return run;
-        }, suite);
+        }, suite, async (command, token) =>
+        {
+            var (canary, _) = await journal
+                .RunActivityAsync(step, AssertionCanaryKind + TestBaseline.NormalizeCommand(command),
+                    t => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), runTimeout(), t), token)
+                .ConfigureAwait(false);
+            return canary;
+        });
     }
 
     // AB#766: the run's latest run-start capture (one per point; the Live compile may have made
@@ -1526,7 +1536,8 @@ public sealed class IdeAnt : IExecutionAnt
     {
         var workingDir = contract.Environment.WorkingDir;
         return CriterionCommands.For(contract, testExitCode,
-            (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token), suite);
+            (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token), suite,
+            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), _criterionRunTimeout, token));
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
@@ -1542,7 +1553,9 @@ public sealed class IdeAnt : IExecutionAnt
         foreach (var criterion in contract.SuccessCriteria)
         {
             var pass = await CriteriaEvaluator.PassesAsync(criterion.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
-            results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail));
+            // AB#868: a failed command criterion keeps the grader's reason (AB#861 / AB#868).
+            var reason = !pass && criterion.Check is ExitCodeCheck exitCode ? criterionCommands.FailureOf(exitCode) : null;
+            results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail, reason));
         }
         return results;
     }

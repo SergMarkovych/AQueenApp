@@ -112,6 +112,19 @@ namespace AQueen.Tests.Integration
             StringAssert.Contains(script, "defaultRiskHint: own(RISK_HINTS, riskHint) ? riskHint : null");
         }
 
+        // AB#868: a failed check shows the reason its result carries, under the check.
+        [TestMethod]
+        public async Task GetAppJs_ChecksCardShowsAFailedChecksReason()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            StringAssert.Contains(script, "(results || []).forEach((c) => { if (c.reason) reasons.set(c.criterionId, String(c.reason)); });");
+            StringAssert.Contains(script, "const reason = result === 'fail' ? reasons.get(c.id) || '' : '';");
+            StringAssert.Contains(script, "reason ? h('div', { class: 'k check-reason' }, reason) : null");
+        }
+
         [TestMethod]
         [DataRow("judged: 'Judged by the reviewer'")]
         [DataRow("if (checkKind === 'judged') return { glyph: 'dash', text: kind, cls: 'faint', kind: '' };")]
