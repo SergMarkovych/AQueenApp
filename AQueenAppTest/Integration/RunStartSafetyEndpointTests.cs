@@ -202,7 +202,11 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual(TimeSpan.FromMinutes(15), limits.Timeout.Value);
             var governed = limits.Modes.Single(m => m.Mode == RunMode.Governed);
             Assert.AreEqual(30, governed.MaxSteps);
-            Assert.IsNull(governed.TypicalCost, "no finished runs, so no typical cost");
+            // The host's database is shared with other tests, so the history is not this test's
+            // to fix: only the contract between the typical cost and its sample is checked here
+            // (the median and the threshold are SystemFacadeLimitsTests').
+            Assert.AreEqual(governed.TypicalCost is null, governed.TypicalCostSampleSize == 0);
+            Assert.IsTrue(governed.TypicalCost is null || governed.TypicalCostSampleSize >= 5);
         }
 
         [TestMethod]
