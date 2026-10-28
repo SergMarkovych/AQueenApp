@@ -577,8 +577,10 @@ namespace AQueen.Tests.Engine
 
             public RunRecord Get(string runId) => _records.Find(r => r.RunId == runId);
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
                 => throw new NotSupportedException();
+
+            public RunRecord FindByIdempotencyKey(string idempotencyKey) => throw new NotSupportedException();
 
             public bool MarkRunning(string runId) => throw new NotSupportedException();
 

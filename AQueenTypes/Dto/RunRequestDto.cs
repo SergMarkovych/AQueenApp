@@ -36,5 +36,10 @@ namespace AQueen.Dto
         // AB#821: start the run for a project. The project supplies WorkingDir and
         // defaults ChannelId and RunMode; it must exist and not be archived.
         public string? ProjectId { get; set; }
+
+        // AB#857: the finished run this one follows up on. Lineage only: the new run works
+        // on the folder as that run left it, and the goal is this request's own.
+        [StringLength(26)]
+        public string? FollowsRunId { get; set; }
     }
 }

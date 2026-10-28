@@ -28,8 +28,8 @@ namespace AQueen.App.Engine.Deliberation;
 public sealed class Planner
 {
     // v1 budget / bound defaults — see the v0-plan defaults section.
-    private const int DefaultMaxSteps = 30;
-    private const int DefaultTokenBudget = 200_000;
+    internal const int DefaultMaxSteps = 30;
+    internal const int DefaultTokenBudget = 200_000;
     internal const string DefaultModelProfileRef = "claude-sonnet-4-6";
     internal const string ReferenceTestsRefusedViolation = "reference-tests-refused";
 
@@ -135,10 +135,11 @@ public sealed class Planner
             ? [ReferenceCriterion(fixtureMarker)]
             :
             [
+                // AB#861: exit 0 alone passes when build config compiles the tests out.
                 new SuccessCriterion(
                     "tests-pass",
                     "dotnet test exits 0",
-                    new ExitCodeCheck("dotnet test", 0)),
+                    new ExitCodeCheck("dotnet test", 0) { RequireBaselineTests = true }),
                 new SuccessCriterion(
                     "tests-untouched",
                     "no file under tests/ is modified",

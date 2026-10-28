@@ -35,4 +35,13 @@ namespace AQueen.Messages
         // CreatedAt of the project's most recent run; null when it has none.
         public DateTimeOffset? LastTaskAt { get; set; }
     }
+
+    // AB#857: GET /api/projects/{projectId}/working-tree body — whether the project's
+    // folder has changes git has not committed (staged, unstaged or untracked), read with
+    // a hardened `git status`. Null when it could not be told: not a git work tree, git
+    // missing or slow, or a folder the run policy would refuse.
+    public class ProjectWorkingTreeMessage
+    {
+        public bool? HasUncommittedChanges { get; set; }
+    }
 }

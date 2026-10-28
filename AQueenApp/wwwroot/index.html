@@ -144,7 +144,11 @@
                           aria-expanded="false" hidden>Show full goal</button>
                 </div>
                 <div id="task-actions" class="th-actions">
-                  <button type="button" id="run-again-button" class="btn btn-primary" data-icon-before="retry" hidden>Run again</button>
+                  <button type="button" id="run-again-button" class="btn btn-primary" data-icon-before="retry"
+                          aria-describedby="again-hint" hidden>Run again</button>
+                  <button type="button" id="follow-up-button" class="btn btn-secondary" data-icon-before="followup"
+                          aria-describedby="again-hint" hidden>Follow up</button>
+                  <p id="again-hint" class="disabled-why again-hint" hidden></p>
                   <button type="button" id="cancel-button" class="btn btn-secondary" data-icon-before="stop"
                           aria-expanded="false" aria-controls="cancel-confirm" hidden>Stop task</button>
                   <p id="stop-why" class="disabled-why" hidden>Stop needs a connection</p>
@@ -274,6 +278,9 @@
           <textarea id="goal" class="input" name="goal" rows="3" maxlength="2000" required></textarea>
         </div>
 
+        <p id="task-dirty" class="prefill-note task-dirty" hidden></p>
+        <p id="task-limits" class="hint task-limits" hidden></p>
+
         <details class="more">
           <summary><span data-icon-before="chev" class="chev"></span>Mode and Telegram</summary>
           <div class="more-grid">
@@ -296,6 +303,7 @@
         </details>
       </div>
       <div class="modal-foot">
+        <p id="start-status" class="foot-status" role="status" hidden></p>
         <p id="start-error" class="field-error foot-error" hidden></p>
         <button type="button" id="start-cancel" class="btn btn-ghost">Cancel</button>
         <button type="submit" id="start-button" class="btn btn-primary">Start task</button>

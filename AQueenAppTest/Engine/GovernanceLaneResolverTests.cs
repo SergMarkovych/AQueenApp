@@ -259,6 +259,37 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(GovernanceLane.Light, executed);
         }
 
+        // ADR-0023 owner decision 2026-10-27: the owner hint is the only route to Low. With no Low
+        // hint, no producer class and no other input executes Light, so every Light run is
+        // hint-only Low and is audited at 100%.
+        [TestMethod]
+        [DataRow(null)]
+        [DataRow(RiskClass.Low)]
+        [DataRow(RiskClass.Medium)]
+        [DataRow(RiskClass.High)]
+        public void Executed_SwitchOn_NoLowHint_NoOtherInputReachesLight(RiskClass? producer)
+        {
+            // Arrange
+            var contract = producer is { } value ? PlannerContract() with { RiskClass = value } : PlannerContract() with { RiskClass = default };
+            var otherInputs = new[]
+            {
+                LaneInputs.None,
+                new LaneInputs(CompilerRaise: RiskClass.Low),
+                new LaneInputs(ScorecardDemotion: RiskClass.Low),
+                new LaneInputs(CompilerRaise: RiskClass.Low, ScorecardDemotion: RiskClass.Low),
+            };
+            RiskClass?[] hints = [null, RiskClass.Medium, RiskClass.High];
+
+            // Act
+            var executed = hints
+                .SelectMany(hint => otherInputs.Select(inputs => inputs with { OwnerHint = hint }))
+                .Select(inputs => GovernanceLaneResolver.Executed(GovernanceLaneResolver.Resolve(contract, inputs), lightLaneEnabled: true))
+                .ToList();
+
+            // Assert
+            Assert.IsTrue(executed.All(lane => lane == GovernanceLane.Full), $"producer {producer}: only a Low owner hint executes Light");
+        }
+
         [TestMethod]
         [DataRow("none")]
         [DataRow("medium")]

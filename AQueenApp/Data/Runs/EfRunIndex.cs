@@ -27,7 +27,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
         {
             var entity = new RunEntity
             {
@@ -41,6 +41,8 @@ namespace AQueen.App.Data.Runs
                 Mode = mode,
                 ProjectId = projectId,
                 Source = source,
+                IdempotencyKey = idempotencyKey,
+                FollowsRunId = followsRunId,
             };
 
             // ADR-0021 D2: one SaveChanges is one transaction, so the run and its Goal
@@ -60,8 +62,24 @@ namespace AQueen.App.Data.Runs
             {
                 throw new DuplicateInboundMessageException(inboxMessageId.Value, ex);
             }
+            catch (DbUpdateException ex) when (idempotencyKey is not null && FindByIdempotencyKey(idempotencyKey) is not null)
+            {
+                throw new DuplicateIdempotencyKeyException(idempotencyKey, ex);
+            }
 
             return ToRecord(entity);
+        }
+
+        public RunRecord FindByIdempotencyKey(string idempotencyKey)
+        {
+            if (string.IsNullOrEmpty(idempotencyKey))
+            {
+                return null;
+            }
+
+            using var context = _contextFactory.CreateDbContext();
+            var entity = context.Runs.AsNoTracking().FirstOrDefault(x => x.IdempotencyKey == idempotencyKey);
+            return entity is null ? null : ToRecord(entity);
         }
 
         public RunRecord Get(string runId)
@@ -236,6 +254,8 @@ namespace AQueen.App.Data.Runs
                 Mode = entity.Mode ?? RunMode.Governed,
                 ProjectId = entity.ProjectId,
                 Source = entity.Source,
+                IdempotencyKey = entity.IdempotencyKey,
+                FollowsRunId = entity.FollowsRunId,
                 ResumedAt = entity.ResumedAt,
                 Acceptance = entity.Verdict is { } verdict
                     ? new RunAcceptanceSummary(verdict, entity.VerdictReason, entity.EvidencePresent ?? false)
