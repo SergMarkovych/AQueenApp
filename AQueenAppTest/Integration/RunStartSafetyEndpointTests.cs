@@ -202,9 +202,11 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual(TimeSpan.FromMinutes(15), limits.Timeout.Value);
             var governed = limits.Modes.Single(m => m.Mode == RunMode.Governed);
             Assert.AreEqual(30, governed.MaxSteps);
-            // The host's database is shared with other tests, so the history is not this test's
-            // to fix: only the contract between the typical cost and its sample is checked here
-            // (the median and the threshold are SystemFacadeLimitsTests').
+            // The run history this host sees may not be this test's own (AB#853: an empty
+            // ConnectionStrings:Default in appsettings.Development.json can override UseSetting
+            // and point the host at a shared aqueen.db), so only the contract between the
+            // typical cost and its sample is checked here (the median and the threshold are
+            // SystemFacadeLimitsTests').
             Assert.AreEqual(governed.TypicalCost is null, governed.TypicalCostSampleSize == 0);
             Assert.IsTrue(governed.TypicalCost is null || governed.TypicalCostSampleSize >= 5);
         }
@@ -254,7 +256,8 @@ namespace AQueen.Tests.Integration
             return _client.SendAsync(message);
         }
 
-        // The host's database is not this test's alone; this test's runs are the ones in _root.
+        // The host's database may not be this test's alone (AB#853); this test's runs are the
+        // ones in _root.
         private int RunsInThisTestsFolder()
             => _factory.Services.GetRequiredService<IRunIndex>().GetAll().Count(r => string.Equals(r.WorkingDir, _root, StringComparison.Ordinal));
 

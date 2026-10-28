@@ -3249,10 +3249,13 @@ function renderAbout(state) {
   }));
 }
 
-// AB#857: whether a finished task left file changes in its folder: its captured diff when
-// the task page has it (taken after any rollback), else the stored evidence flag. Null
-// when unknown (no diff and no verdict, e.g. it never started).
+// AB#857: whether a finished task left file changes in its folder, for a succeeded task
+// only: its captured diff when the task page has it, else the stored evidence flag. The
+// diff is rebuilt from the step log and does not show a rollback, so for a failed or
+// stopped task (whose edits may have been undone) this is null and nothing is said.
+// Null too when unknown (no diff and no verdict).
 function leftChanges(run) {
+  if (!run || run.status !== 'succeeded') return null;
   if (detail && detail.runId === run.runId && detail.diff && Array.isArray(detail.diff.entries)) return detail.diff.entries.length > 0;
   if (run.evidencePresent === true || run.evidencePresent === false) return run.evidencePresent;
   return null;
