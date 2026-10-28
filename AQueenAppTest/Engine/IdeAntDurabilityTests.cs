@@ -157,6 +157,36 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        [DataRow(0, DisplayName = "journal emptied")]
+        [DataRow(1, DisplayName = "journal cut after the test-suite capture")]
+        public async Task SignedJournal_CutAfterTheRunStarted_NeverRecapturesTheRunStartBaseline(int keptLines)
+        {
+            // AB#849: run code cuts the journal's tail (the chain still verifies) back past the
+            // step-0 captures and the host dies. The ledger records step 1, so the resume must
+            // not baseline the run against the tree it already edited: it fails closed instead.
+            var runId = Ulid.New();
+            var contract = DurabilityContract(_workingDir, runId);
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(_runsRoot);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => BuildAnt(new ScriptedGateway(killOnStep: 2), new SpyEditFileHandler(), runStore).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+            Assert.IsTrue(ControlPlaneLedger.ExecutionSteps(await runStore.ReadLedgerAsync(runId, CancellationToken.None).ConfigureAwait(false)).Count > 0,
+                "the ledger records the step the run took");
+
+            var journalPath = Path.Combine(runStore.RunDirectory(runId), RunStore.JournalFileName);
+            var lines = (await File.ReadAllTextAsync(journalPath).ConfigureAwait(false)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var kept = string.Concat(lines.Take(keptLines).Select(l => l + "\n"));
+            await File.WriteAllTextAsync(journalPath, kept).ConfigureAwait(false);
+
+            var spyEdit2 = new SpyEditFileHandler();
+            var pass2Gateway = new ScriptedGateway(killOnStep: null);
+            await Assert.ThrowsExactlyAsync<JournalVerificationException>(
+                () => BuildAnt(pass2Gateway, spyEdit2, runStore).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(0, pass2Gateway.LiveCallCount, "nothing runs once the run-start state is gone");
+            Assert.AreEqual(kept, await File.ReadAllTextAsync(journalPath).ConfigureAwait(false), "no run-start state is captured again");
+        }
+
+        [TestMethod]
         public async Task UninterruptedRun_AndResumedRun_ProduceTheSameOutcome()
         {
             // Control: a single uninterrupted run reaches the same terminal outcome

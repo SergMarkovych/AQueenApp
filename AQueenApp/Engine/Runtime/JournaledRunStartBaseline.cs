@@ -98,6 +98,8 @@ public sealed class JournaledRunStartBaseline : IRunStartBaseline
         // An AB#861 entry with no test run of its own and no legacy run beside it: run the test
         // command now and keep that entry's suite. A journal with the step-0 file baseline but no
         // capture belongs to a run resumed on an edited tree, so nothing is listed then.
+        // AB#849: never a fresh run-start capture once the run has started.
+        await _runStore.ThrowIfRunStartedAsync(runId, CaptureKind, ct).ConfigureAwait(false);
         var unrecorded = chosen is null && journal.Any(e => e.StepNumber == 0 && string.Equals(e.Kind, FileBaselineKind, StringComparison.Ordinal));
         var capture = await CaptureOnceAsync(
             _lister, _launcher, testCommand, runTestsCommands, workingDir,

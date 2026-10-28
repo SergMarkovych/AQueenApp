@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Exceptions;
+using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
@@ -180,6 +181,19 @@ namespace AQueen.App.BackgroundTasks
                 if (runIndex.MarkStopped(runId, RunInterruption.ClarifyTimedOutReason))
                 {
                     await CleanupCancelledRunAsync(runId, RunStatus.Stopped.ToString(), $"{RunInterruption.ClarifyTimedOutReason}: {timedOut.Message}").ConfigureAwait(false);
+                }
+                else
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
+            }
+            catch (JournalVerificationException ex)
+            {
+                // AB#849: an untrusted journal fails the run with the scan's reason; nothing replayed.
+                logger.LogError(ex, "Run {RunId} stopped: its journal failed verification.", runId);
+                if (runIndex.Fail(runId, RunInterruption.JournalFailedReason))
+                {
+                    await NotifyOwnerOfFailureAsync(runId, RunInterruption.JournalFailedReason, stoppingToken).ConfigureAwait(false);
                 }
                 else
                 {

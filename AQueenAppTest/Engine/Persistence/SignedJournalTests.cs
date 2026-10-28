@@ -393,6 +393,39 @@ public class SignedJournalTests
     }
 
     [TestMethod]
+    public async Task Append_AfterAnotherWriterAppended_ReverifiesAndRefusesToExtend()
+    {
+        // Arrange — the store caches the head it wrote; a line added behind its back changes the
+        // file, so the next append verifies the whole journal again instead of chaining on.
+        var store = SignedRunStores.Create(_root);
+        var runId = Ulid.New();
+        await SeedAsync(store, runId);
+        await new RunStore(_root).AppendActivityAsync(Entry(runId, 2, VerifyKind, "{\"exitCode\":0}"), CancellationToken.None);
+
+        // Act / Assert
+        await Assert.ThrowsExactlyAsync<JournalVerificationException>(
+            () => store.AppendActivityAsync(Entry(runId, 3, VerifyKind, "{}"), CancellationToken.None));
+    }
+
+    [TestMethod]
+    public async Task Append_AfterTheTailWasCut_ChainsOntoWhatIsLeft()
+    {
+        // Arrange — a clean cut of the last line: the cached head no longer matches the file.
+        var store = SignedRunStores.Create(_root);
+        var runId = Ulid.New();
+        await SeedAsync(store, runId);
+        var lines = await LinesAsync(store, runId);
+        await WriteLinesAsync(store, runId, lines.Take(2));
+
+        // Act
+        await store.AppendActivityAsync(Entry(runId, 2, VerifyKind, "{}"), CancellationToken.None);
+
+        // Assert
+        var entries = await ReadAsync(store, runId);
+        CollectionAssert.AreEqual(new[] { 0, 1, 2 }, entries.Select(e => e.StepNumber).ToArray());
+    }
+
+    [TestMethod]
     public async Task NoJournal_ReadsEmpty()
     {
         // Arrange

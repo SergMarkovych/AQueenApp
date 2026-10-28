@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -62,6 +63,13 @@ public sealed class RunStore
     // when null (directly-constructed test instances only) the journal is written and read
     // unsigned, as before AB#849.
     private readonly IJournalSigner? _journalSigner;
+
+    // AB#849: re-verifying the whole journal on every append is quadratic over a run (2,000
+    // appends took ~19 s). The head caches what this store itself wrote and is never a source
+    // of trust for a read; it is bounded and dropped when the run's outcome is written.
+    private const int MaxCachedJournalHeads = 128;
+
+    private readonly ConcurrentDictionary<Ulid, JournalHead> _journalHeads = new();
 
     public RunStore(
         string runsRoot,
@@ -244,6 +252,23 @@ public sealed class RunStore
     // AB#849: true when journal reads verify the signed hash chain (a journal signer is set).
     public bool HasJournalSigner => _journalSigner is not null;
 
+    // AB#849: a step-0 capture of the run-start state (the test-suite baseline, the file baseline)
+    // is taken only before the run's first step. Once the verified ledger records a step, a
+    // journal without that capture was cut after the run started, and capturing again would
+    // baseline the run against the tree it edited. Throws JournalVerificationException then.
+    // Run code that cuts the ledger consistently as well is out of reach here (ADR-0024 P3).
+    public async Task ThrowIfRunStartedAsync(Ulid runId, string captureKind, CancellationToken ct)
+    {
+        var steps = ControlPlaneLedger.ExecutionSteps(await ReadLedgerAsync(runId, ct).ConfigureAwait(false));
+        if (steps.Count > 0)
+        {
+            throw new JournalVerificationException(
+                $"The journal of run {runId.Value} failed verification and is not replayed: it has no run-start '{captureKind}' "
+                + $"entry, but the ledger records step {steps.Max(e => e.StepNumber).ToString(CultureInfo.InvariantCulture)}. "
+                + "The run-start state is never captured again after the run started.");
+        }
+    }
+
     // The key of an activity that is unique per step: its step number.
     public static string StepKey(int stepNumber) => stepNumber.ToString(CultureInfo.InvariantCulture);
 
@@ -281,33 +306,61 @@ public sealed class RunStore
             return;
         }
 
-        var journal = await ReadSignedJournalAsync(entry.RunId, path, ct).ConfigureAwait(false);
-        if (journal.Keys.Contains((entry.Kind, key)))
+        // The head this store last wrote is reused while the file is exactly as long as it left
+        // it; anything else (another writer, a cut, an append by run code) re-verifies the whole
+        // journal first. Reads always verify the whole journal.
+        _journalHeads.TryRemove(entry.RunId, out var head);
+        if (head is null || head.Length != FileLength(path))
         {
+            var journal = await ReadSignedJournalAsync(entry.RunId, path, ct).ConfigureAwait(false);
+            head = new JournalHead(journal.LastSeq, journal.LastMac, journal.Keys, journal.TrustedLength, journal.NeedsNewline);
+        }
+
+        if (head.Keys.Contains((entry.Kind, key)))
+        {
+            _journalHeads[entry.RunId] = head;
             throw new InvalidOperationException(
                 $"Run {entry.RunId.Value} already journaled kind '{entry.Kind}' with key '{key}'; an activity is journaled once.");
         }
 
-        var seq = journal.LastSeq + 1;
-        var prevMac = journal.LastMac ?? _journalSigner.GenesisMac;
+        var seq = head.LastSeq + 1;
+        var prevMac = head.LastMac ?? _journalSigner.GenesisMac;
         var mac = await _journalSigner
             .SignAsync(entry.RunId, seq, prevMac, entry.Kind, key, JournalPayload(entry.StepNumber, entry.RecordedAt, entry.ResultJson), ct)
             .ConfigureAwait(false);
         var line = new SignedJournalLine(entry.RunId, entry.StepNumber, entry.Kind, entry.ResultJson, entry.RecordedAt, seq, key, prevMac, mac);
-        var bytes = Utf8NoBom.GetBytes((journal.NeedsNewline ? "\n" : string.Empty) + JsonSerializer.Serialize(line, AQueenJson.Options) + "\n");
+        var bytes = Utf8NoBom.GetBytes((head.NeedsNewline ? "\n" : string.Empty) + JsonSerializer.Serialize(line, AQueenJson.Options) + "\n");
 
         var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, bufferSize: 4096, useAsync: true);
         await using (stream.ConfigureAwait(false))
         {
-            if (stream.Length > journal.TrustedLength)
+            if (stream.Length > head.Length)
             {
-                stream.SetLength(journal.TrustedLength);
+                stream.SetLength(head.Length);
             }
 
             stream.Seek(0, SeekOrigin.End);
             await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
             await stream.FlushAsync(ct).ConfigureAwait(false);
         }
+
+        // Only a completed write moves the head; a failed one leaves none, so the next append
+        // re-verifies.
+        head.Keys.Add((entry.Kind, key));
+        if (_journalHeads.Count >= MaxCachedJournalHeads)
+        {
+            _journalHeads.Clear();
+        }
+
+        _journalHeads[entry.RunId] = new JournalHead(seq, mac, head.Keys, head.Length + bytes.Length, NeedsNewline: false);
+    }
+
+    private sealed record JournalHead(long LastSeq, string? LastMac, HashSet<(string Kind, string Key)> Keys, long Length, bool NeedsNewline);
+
+    private static long FileLength(string path)
+    {
+        var info = new FileInfo(path);
+        return info.Exists ? info.Length : 0;
     }
 
     // The on-disk line of a signed journal: the ActivityJournalEntry fields (so the line reads
@@ -645,6 +698,7 @@ public sealed class RunStore
     public async Task WriteOutcomeAsync(Outcome outcome, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(outcome);
+        _journalHeads.TryRemove(outcome.RunId, out _);
         var dir = RunDirectory(outcome.RunId);
         Directory.CreateDirectory(dir);
 

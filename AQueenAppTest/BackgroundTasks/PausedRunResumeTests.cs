@@ -768,6 +768,22 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(RunInterruption.JournalFailedReason, second.Index.Get(runId).Error);
         }
 
+        [TestMethod]
+        public async Task JournalFailureDuringADrive_FailsTheRun_WithTheJournalReason()
+        {
+            // Arrange — AB#849: the Ant found the journal untrusted (or cut after the run started).
+            var host = StartSignedProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(() => throw new JournalVerificationException("cut"));
+
+            // Act
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Failed, host.Index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.JournalFailedReason, host.Index.Get(runId).Error);
+        }
+
         private Process StartProcess(params InboxPollResult[] polls)
             => new(_options, new RunStore(_runsRoot), _clock, _tree, _dispatcher, _projects, polls);
 
