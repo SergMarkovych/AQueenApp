@@ -330,7 +330,7 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogWarning("Run {RunId} not resumed: its working tree {WorkingDir} changed since the pause.", runId, record.WorkingDir);
                 return new RunResumeResult(
                     RunResumeStatus.WorkingTreeChanged,
-                    $"Run {shortId} cannot resume: its working tree changed while it was paused (edited, new or removed files, gitignored ones included; build output is not checked), "
+                    $"Run {shortId} cannot resume: its working tree changed while it was paused (edited, new or removed files, gitignored ones included, or a commit or branch move; build output is not checked), "
                         + "so it would continue on files it has not seen. Restore the tree and answer again, or stop the run.");
             }
 

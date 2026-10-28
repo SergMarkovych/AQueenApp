@@ -10,6 +10,8 @@ namespace AQueen.Tests.BackgroundTasks
     // changed (index flags, info/exclude, .gitignore, core.worktree) can hide an edit from
     // it. The fingerprint is a walk of the working dir itself, so each of those edits must
     // still move it. The trade-off is deliberate: an edit to a gitignored file is drift.
+    // The git dir's own files (HEAD, refs, packed-refs, reftable, index) are hashed too, and
+    // a link out of the tree, into build output or anywhere in the git dir refuses.
     [TestClass]
     public class WorkingTreeFingerprintGitFreeTests
     {
@@ -112,41 +114,73 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
         }
 
-        // Both targets hold the same content, so only the link itself tells them apart.
+        // A link out of the tree, or into build output the walk skips, hides content the
+        // fingerprint never reads, so the tree cannot be verified.
         [TestMethod]
-        public async Task SymlinkOutsideTheTree_Retargeted_ChangesTheFingerprint()
+        public async Task DirectoryLinkOutsideTheTree_RefusesTheResume()
         {
             // Arrange
-            InitRepo();
-            var first = OutsideDir("first");
-            var second = OutsideDir("second");
-            var link = Path.Combine(_repo, "ext");
-            DirectoryLinks.CreateOrInconclusive(link, first);
-            var before = await FingerprintAsync().ConfigureAwait(false);
+            var outside = OutsideDir("lib");
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_repo, "src", "Lib"), outside);
 
             // Act
-            Directory.Delete(link);
-            DirectoryLinks.CreateOrInconclusive(link, second);
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
 
             // Assert
-            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
+            Assert.IsNull(fingerprint);
         }
 
-        // The link is hashed as an entry; the walk never reads through it out of the tree.
         [TestMethod]
-        public async Task SymlinkOutsideTheTree_TargetContentIsNotRead()
+        public async Task FileLinkIntoBuildOutput_RefusesTheResume()
         {
             // Arrange
-            var outside = OutsideDir("outside");
-            DirectoryLinks.CreateOrInconclusive(Path.Combine(_repo, "ext"), outside);
+            Directory.CreateDirectory(Path.Combine(_repo, "bin"));
+            await File.WriteAllTextAsync(Path.Combine(_repo, "bin", "Foo.cs"), "class Foo {}").ConfigureAwait(false);
+            try
+            {
+                File.CreateSymbolicLink(Path.Combine(_repo, "Foo.cs"), Path.Combine(_repo, "bin", "Foo.cs"));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                Assert.Inconclusive($"file symlink could not be created here: {ex.GetType().Name}");
+            }
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(fingerprint);
+        }
+
+        [TestMethod]
+        public async Task DirectoryLinkIntoBuildOutput_RefusesTheResume()
+        {
+            // Arrange
+            Directory.CreateDirectory(Path.Combine(_repo, "obj"));
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_repo, "src", "gen"), Path.Combine(_repo, "obj"));
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(fingerprint);
+        }
+
+        // A link that stays inside the walked tree is recorded, and its target is hashed
+        // at its own path, so an edit through it still moves the fingerprint.
+        [TestMethod]
+        public async Task DirectoryLinkInsideTheTree_IsFingerprinted_AndAnEditThroughItMovesIt()
+        {
+            // Arrange
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_repo, "alias"), Path.Combine(_repo, "src"));
             var before = await FingerprintAsync().ConfigureAwait(false);
 
             // Act
-            await File.WriteAllTextAsync(Path.Combine(outside, "shared.txt"), "changed outside\n").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_repo, "alias", "a.txt"), "b\n").ConfigureAwait(false);
 
             // Assert
             Assert.IsNotNull(before);
-            Assert.AreEqual(before, await FingerprintAsync().ConfigureAwait(false));
+            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
         }
 
         [TestMethod]
@@ -297,7 +331,134 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreNotEqual(before, await _fingerprint.ComputeAsync(linked, CancellationToken.None).ConfigureAwait(false));
         }
 
+        // An unreadable HEAD is not a fixed marker: the ref it names could then move unseen.
+        [TestMethod]
+        public async Task UnreadableHead_ThenBranchMoved_RefusesTheResume()
+        {
+            // Arrange
+            InitRepo();
+            var refPath = Path.Combine(_repo, ".git", BranchRef().Replace('/', Path.DirectorySeparatorChar));
+            var first = await File.ReadAllTextAsync(refPath).ConfigureAwait(false);
+            Git("commit", "-q", "--allow-empty", "-m", "second");
+            var second = await File.ReadAllTextAsync(refPath).ConfigureAwait(false);
+            await File.WriteAllTextAsync(refPath, first).ConfigureAwait(false);
+            string after;
+            using (new FileStream(Path.Combine(_repo, ".git", "HEAD"), FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                _ = await FingerprintAsync().ConfigureAwait(false);
+
+                // Act
+                await File.WriteAllTextAsync(refPath, second).ConfigureAwait(false);
+                after = await FingerprintAsync().ConfigureAwait(false);
+            }
+
+            // Assert
+            Assert.IsNull(after);
+        }
+
+        // A reader that takes the first matching line misses a second one appended after it.
+        [TestMethod]
+        public async Task DuplicatePackedRefsLineAppended_ChangesTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            Git("commit", "-q", "--allow-empty", "-m", "second");
+            var other = GitOutput("rev-parse", "HEAD~1");
+            Git("pack-refs", "--all");
+            var before = await FingerprintAsync().ConfigureAwait(false);
+
+            // Act
+            await File.AppendAllTextAsync(Path.Combine(_repo, ".git", "packed-refs"), $"{other} {BranchRef()}\n").ConfigureAwait(false);
+
+            // Assert
+            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task ReftableTableSwapped_WithTablesListRestored_ChangesTheFingerprint()
+        {
+            // Arrange
+            if (!TryGit("init", "-q", "--ref-format=reftable"))
+            {
+                Assert.Inconclusive("the local git cannot create reftable repositories.");
+            }
+
+            Git("add", "-A");
+            Git("commit", "-q", "-m", "first");
+            var reftable = Path.Combine(_repo, ".git", "reftable");
+            var list = Path.Combine(reftable, "tables.list");
+            Assert.IsTrue(File.Exists(list), "control: the repository must use reftable");
+            var listBefore = await File.ReadAllBytesAsync(list).ConfigureAwait(false);
+            var firstTable = Path.Combine(reftable, (await File.ReadAllLinesAsync(list).ConfigureAwait(false))[0]);
+            var before = await FingerprintAsync().ConfigureAwait(false);
+            Git("commit", "-q", "--allow-empty", "-m", "second");
+            var newest = Path.Combine(reftable, (await File.ReadAllLinesAsync(list).ConfigureAwait(false))[^1]);
+            var swapped = await File.ReadAllBytesAsync(newest).ConfigureAwait(false);
+
+            // Act
+            if (File.Exists(firstTable))
+            {
+                File.SetAttributes(firstTable, FileAttributes.Normal);
+            }
+
+            await File.WriteAllBytesAsync(firstTable, swapped).ConfigureAwait(false);
+            File.SetAttributes(list, FileAttributes.Normal);
+            await File.WriteAllBytesAsync(list, listBefore).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
+        }
+
+        // The index, not the file, is what a later commit ships.
+        [TestMethod]
+        public async Task IndexEntryRepointed_UnderSkipWorktree_ChangesTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var blob = GitOutput("rev-parse", "HEAD:.gitignore");
+            var before = await FingerprintAsync().ConfigureAwait(false);
+
+            // Act
+            Git("update-index", "--cacheinfo", $"100644,{blob},src/a.txt");
+            Git("update-index", "--skip-worktree", "src/a.txt");
+
+            // Assert
+            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task LinkInsideTheGitDir_RefusesTheResume()
+        {
+            // Arrange
+            InitRepo();
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_repo, ".git", "refs", "ext"), OutsideDir("refs-elsewhere"));
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(fingerprint);
+        }
+
         private Task<string> FingerprintAsync() => _fingerprint.ComputeAsync(_repo, CancellationToken.None);
+
+        private string BranchRef() => File.ReadAllText(Path.Combine(_repo, ".git", "HEAD")).Trim()["ref: ".Length..];
+
+        private string GitOutput(params string[] args)
+        {
+            var psi = new ProcessStartInfo("git") { WorkingDirectory = _repo, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var arg in args)
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            using var process = Process.Start(psi);
+            var output = process.StandardOutput.ReadToEnd();
+            process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            Assert.AreEqual(0, process.ExitCode, $"git {string.Join(' ', args)} failed.");
+            return output.Trim();
+        }
 
         private string OutsideDir(string name)
         {

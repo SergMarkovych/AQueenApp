@@ -14,40 +14,41 @@ namespace AQueen.App.BackgroundTasks
         Task<string> ComputeAsync(string workingDir, CancellationToken ct);
     }
 
-    // Every entry WorkingTree walks under the working dir, by relative path in ordinal
-    // order, with a hash of its content; a link is recorded by its target and never read
-    // through, so nothing outside the dir is hashed. Only BuildArtifactDirs (.git among
-    // them) is skipped. Then HEAD: later Ship and commit steps act on it, so a branch or
-    // HEAD move over identical files is drift too.
+    // Two walks, each entry by relative path in ordinal order with a hash of its content:
+    //   - the working dir, as WorkingTree walks it (only BuildArtifactDirs directories, .git
+    //     among them, are skipped). A link inside the walked tree is recorded by its target,
+    //     whose content is hashed at its own path; a link that leaves the tree, cannot be
+    //     resolved, or lands in a skipped directory hides content this never reads, so the
+    //     tree cannot be verified.
+    //   - every file of the git dir the working dir belongs to, and of its common dir, except
+    //     objects/ (content-addressed: a commit is built from the hashed tree and index).
+    //     That is HEAD, refs, packed-refs, reftable, index, config, info, hooks and logs, so
+    //     a branch or HEAD move or an index rewrite is drift. Any link in there fails.
     //
     // AB#851: git is never run. The working dir is agent-writable, and everything git
     // consults to decide what changed (index flags such as assume-unchanged and
     // skip-worktree, .gitignore, info/exclude, core.worktree, a config rewritten between
-    // two git calls) can hide an edit from it. So a gitignored file is part of the
-    // fingerprint: editing one refuses a resume. HEAD comes from the raw bytes of the git
-    // dir's own files, which are hashed and never trusted: rewriting them only moves the
-    // fingerprint. An empty directory is not part of it.
+    // two git calls) can hide an edit from it. Its files are hashed, never trusted. So a
+    // gitignored file is part of the fingerprint; an empty directory is not.
     //
-    // Bounded: the work runs while a resume holds the pause gate and inside the inbox loop,
-    // so past MaxFiles entries or MaxBytes of content to hash it gives up and returns null
-    // (the tree is too large to verify, which refuses the resume). Content is streamed
-    // through one reused buffer. Cancellation is honoured. Singleton: stateless.
+    // A file that vanished between listing and reading hashes as "absent". Any other
+    // failure to read one (a denied read, a sharing violation) returns null, as does a
+    // tree past MaxFiles entries or MaxBytes of content: a tree that cannot be verified
+    // refuses the resume. Content is streamed through one reused buffer. The work runs
+    // while a resume holds the pause gate, so it is bounded; cancellation is honoured.
+    // Singleton: stateless.
     public sealed class WorkingTreeFingerprint(ILogger<WorkingTreeFingerprint> logger) : IWorkingTreeFingerprint
     {
         public const int DefaultMaxFiles = 200_000;
 
         public const long DefaultMaxBytes = 2L * 1024 * 1024 * 1024;
 
-        // HEAD, a loose ref, commondir and a gitdir: file are a line each.
-        internal const int MaxGitFileBytes = 4 * 1024;
-
-        internal const int MaxReftableListBytes = 64 * 1024;
-
-        internal const int MaxPackedRefsBytes = 16 * 1024 * 1024;
+        // A `gitdir:` file and commondir are one line each; they are read to find the walks.
+        internal const int MaxPointerBytes = 4 * 1024;
 
         private const int BufferSize = 81920;
 
-        private const string RefPrefix = "ref:";
+        private const string GitDirPrefix = "gitdir:";
 
         private static readonly FileStreamOptions ReadOptions = new()
         {
@@ -57,6 +58,16 @@ namespace AQueen.App.BackgroundTasks
             BufferSize = 0,
             Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
         };
+
+        private static readonly EnumerationOptions OneLevel = new()
+        {
+            RecurseSubdirectories = false,
+            AttributesToSkip = FileAttributes.None,
+            IgnoreInaccessible = false,
+        };
+
+        private static readonly StringComparison PathComparison =
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
         internal int MaxFiles { get; init; } = DefaultMaxFiles;
 
@@ -73,27 +84,30 @@ namespace AQueen.App.BackgroundTasks
             var budget = new Budget(MaxFiles, MaxBytes);
             try
             {
-                return await FingerprintAsync(Path.GetFullPath(workingDir), budget, ct).ConfigureAwait(false);
+                var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
+                return await FingerprintAsync(root, budget, ct).ConfigureAwait(false);
             }
-            catch (TreeTooLargeException ex)
+            catch (UnverifiableTreeException ex)
             {
-                logger.LogWarning("The working tree of {WorkingDir} is too large to fingerprint: {Reason}; resume refused.", workingDir, ex.Message);
+                logger.LogWarning("The working tree of {WorkingDir} cannot be verified: {Reason}; resume refused.", workingDir, ex.Message);
                 return null;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                logger.LogWarning(ex, "The working tree of {WorkingDir} could not be fingerprinted; resume refused.", workingDir);
+                logger.LogWarning(ex, "The working tree of {WorkingDir} could not be read; resume refused.", workingDir);
                 return null;
             }
         }
 
-        private static async Task<string> FingerprintAsync(string workingDir, Budget budget, CancellationToken ct)
+        private static async Task<string> FingerprintAsync(string root, Budget budget, CancellationToken ct)
         {
             // The walk stops one entry past the cap, so an oversized tree is never listed in full.
-            if (!WorkingTree.TryEnumerate(workingDir, out var entries, budget.MaxFiles))
+            if (!WorkingTree.TryEnumerate(root, out var entries, budget.MaxFiles))
             {
-                throw new TreeTooLargeException($"working tree has more than {budget.MaxFiles} files");
+                throw new UnverifiableTreeException($"working tree has more than {budget.MaxFiles} files");
             }
+
+            var gitDirs = await FindGitDirsAsync(root, ct).ConfigureAwait(false);
 
             using var tree = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using var file = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -104,13 +118,32 @@ namespace AQueen.App.BackgroundTasks
                 foreach (var entry in entries.OrderBy(e => e.RelativePath, StringComparer.Ordinal))
                 {
                     AppendField(tree, entry.RelativePath);
-                    AppendField(tree, entry.LinkTarget is { } target
-                        ? "link:" + target
-                        : await ContentHashAsync(entry.FullPath, file, buffer, budget, ct).ConfigureAwait(false));
+                    if (entry.LinkTarget is { } target)
+                    {
+                        if (!StaysInWalkedTree(root, entry.FullPath))
+                        {
+                            throw new UnverifiableTreeException($"link {entry.RelativePath} leaves the working tree or points into skipped build output");
+                        }
+
+                        AppendField(tree, "link:" + target);
+                    }
+                    else
+                    {
+                        AppendField(tree, await ContentHashAsync(entry.FullPath, file, buffer, budget, ct).ConfigureAwait(false));
+                    }
                 }
 
-                AppendField(tree, "head");
-                await AppendHeadAsync(tree, workingDir, ct).ConfigureAwait(false);
+                foreach (var (label, dir) in gitDirs)
+                {
+                    AppendField(tree, label);
+                    AppendField(tree, dir);
+                    foreach (var (relative, path) in GitDirFiles(dir, budget))
+                    {
+                        AppendField(tree, relative);
+                        AppendField(tree, await ContentHashAsync(path, file, buffer, budget, ct).ConfigureAwait(false));
+                    }
+                }
+
                 return Convert.ToHexString(tree.GetHashAndReset());
             }
             finally
@@ -119,23 +152,40 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
+        // A link's resolved target (null when outside the root or unresolvable) must lie in
+        // the root and under no skipped directory, so the walk hashed whatever it exposes.
+        private static bool StaysInWalkedTree(string root, string resolved)
+        {
+            if (resolved is null)
+            {
+                return false;
+            }
+
+            var segments = Path.GetRelativePath(root, resolved).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var directories = Directory.Exists(resolved) ? segments : segments[..^1];
+            return !Array.Exists(directories, BuildArtifactDirs.Names.Contains);
+        }
+
         // Each hashed file spends one of the file budget, and its length must fit the byte
         // budget before it is read; what is actually read is charged as it streams, so a
         // file that grows mid-read still stops at the cap.
         private static async Task<string> ContentHashAsync(string path, IncrementalHash hash, byte[] buffer, Budget budget, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            var info = new FileInfo(path);
-            if (!info.Exists)
+            FileStream stream;
+            try
+            {
+                stream = new FileStream(path, ReadOptions);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
                 budget.SpendFile(0);
-                return Directory.Exists(path) ? "dir" : "absent";
+                return "absent";
             }
 
-            budget.SpendFile(info.Length);
-            var stream = new FileStream(path, ReadOptions);
             await using (stream.ConfigureAwait(false))
             {
+                budget.SpendFile(stream.Length);
                 int read;
                 while ((read = await stream.ReadAsync(buffer.AsMemory(0, BufferSize), ct).ConfigureAwait(false)) > 0)
                 {
@@ -147,187 +197,125 @@ namespace AQueen.App.BackgroundTasks
             return Convert.ToHexString(hash.GetHashAndReset());
         }
 
-        // The git dir the working dir belongs to, found as git would without running it: the
-        // nearest .git directory or `gitdir:` file at or above the working dir. Its HEAD, the
-        // ref HEAD names (loose file and packed-refs line) and a reftable's table list are
-        // hashed as raw bytes; a file that is missing or unreadable hashes as a fixed marker.
-        private static async Task AppendHeadAsync(IncrementalHash tree, string workingDir, CancellationToken ct)
+        // Found as git would, without running it: the nearest .git directory or `gitdir:`
+        // file at or above the working dir, then its commondir if it names another dir.
+        // Empty when there is none. A pointer that cannot be read or parsed throws.
+        private static async Task<IReadOnlyList<(string Label, string Dir)>> FindGitDirsAsync(string root, CancellationToken ct)
         {
-            var gitDir = await FindGitDirAsync(tree, workingDir, ct).ConfigureAwait(false);
-            if (gitDir is null)
-            {
-                AppendField(tree, "nogit");
-                return;
-            }
-
-            AppendField(tree, gitDir);
-            var commonDirFile = await ReadBoundedAsync(Path.Combine(gitDir, "commondir"), MaxGitFileBytes, ct).ConfigureAwait(false);
-            AppendBytes(tree, commonDirFile);
-            var commonDir = commonDirFile.Bytes is { } common && TryResolve(gitDir, Encoding.UTF8.GetString(common).Trim()) is { } resolved
-                ? resolved
-                : gitDir;
-
-            var head = await ReadBoundedAsync(Path.Combine(gitDir, "HEAD"), MaxGitFileBytes, ct).ConfigureAwait(false);
-            AppendBytes(tree, head);
-
-            var refName = head.Bytes is { } headBytes ? SymbolicRef(Encoding.UTF8.GetString(headBytes)) : null;
-            if (refName is not null)
-            {
-                AppendBytes(tree, await ReadBoundedAsync(Path.Combine(gitDir, refName), MaxGitFileBytes, ct).ConfigureAwait(false));
-                if (!string.Equals(commonDir, gitDir, StringComparison.Ordinal))
-                {
-                    AppendBytes(tree, await ReadBoundedAsync(Path.Combine(commonDir, refName), MaxGitFileBytes, ct).ConfigureAwait(false));
-                }
-
-                AppendField(tree, await PackedRefLineAsync(Path.Combine(commonDir, "packed-refs"), refName, ct).ConfigureAwait(false));
-            }
-
-            AppendBytes(tree, await ReadBoundedAsync(Path.Combine(commonDir, "reftable", "tables.list"), MaxReftableListBytes, ct).ConfigureAwait(false));
-        }
-
-        private static async Task<string> FindGitDirAsync(IncrementalHash tree, string workingDir, CancellationToken ct)
-        {
-            for (var dir = workingDir; dir is not null; dir = Path.GetDirectoryName(dir))
+            string gitDir = null;
+            for (var dir = root; dir is not null && gitDir is null; dir = Path.GetDirectoryName(dir))
             {
                 var dotGit = Path.Combine(dir, ".git");
                 if (Directory.Exists(dotGit))
                 {
-                    return dotGit;
+                    gitDir = dotGit;
                 }
-
-                if (!File.Exists(dotGit))
+                else if (File.Exists(dotGit))
                 {
-                    continue;
+                    var pointer = (await ReadPointerAsync(dotGit, ct).ConfigureAwait(false)).Trim();
+                    gitDir = pointer.StartsWith(GitDirPrefix, StringComparison.Ordinal)
+                        ? Resolve(dir, pointer[GitDirPrefix.Length..].Trim())
+                        : throw new UnverifiableTreeException($"{dotGit} is not a gitdir file");
                 }
-
-                var pointer = await ReadBoundedAsync(dotGit, MaxGitFileBytes, ct).ConfigureAwait(false);
-                AppendBytes(tree, pointer);
-                var text = pointer.Bytes is { } bytes ? Encoding.UTF8.GetString(bytes).Trim() : string.Empty;
-                return text.StartsWith("gitdir:", StringComparison.Ordinal) ? TryResolve(dir, text["gitdir:".Length..].Trim()) : null;
             }
 
-            return null;
+            if (gitDir is null)
+            {
+                return [];
+            }
+
+            var commonDirFile = Path.Combine(gitDir, "commondir");
+            if (!File.Exists(commonDirFile))
+            {
+                return [("git", gitDir)];
+            }
+
+            var commonDir = Resolve(gitDir, (await ReadPointerAsync(commonDirFile, ct).ConfigureAwait(false)).Trim());
+            return string.Equals(commonDir, gitDir, PathComparison)
+                ? [("git", gitDir)]
+                : [("git", gitDir), ("gitcommon", commonDir)];
         }
 
-        // The ref HEAD names, or null when HEAD is detached or names something that is not a
-        // plain path under refs/ (it is hashed either way, never followed out of the git dir).
-        private static string SymbolicRef(string head)
+        // Every file under a git dir except its objects/, in ordinal order of the relative
+        // path; directories spend the entry budget too. Any reparse point fails the walk.
+        private static List<(string Relative, string Path)> GitDirFiles(string gitDir, Budget budget)
         {
-            var text = head.Trim();
-            if (!text.StartsWith(RefPrefix, StringComparison.Ordinal))
+            var files = new List<(string Relative, string Path)>();
+            var pending = new Stack<(DirectoryInfo Dir, string Prefix)>();
+            var top = new DirectoryInfo(gitDir);
+            RefuseReparsePoint(top, gitDir);
+            pending.Push((top, string.Empty));
+            while (pending.Count > 0)
             {
-                return null;
+                var (current, prefix) = pending.Pop();
+                foreach (var info in current.EnumerateFileSystemInfos("*", OneLevel))
+                {
+                    if (prefix.Length == 0 && info is DirectoryInfo && string.Equals(info.Name, "objects", PathComparison))
+                    {
+                        continue;
+                    }
+
+                    var relative = prefix.Length == 0 ? info.Name : prefix + "/" + info.Name;
+                    RefuseReparsePoint(info, relative);
+                    if (info is DirectoryInfo dir)
+                    {
+                        budget.SpendEntry();
+                        pending.Push((dir, relative));
+                    }
+                    else
+                    {
+                        files.Add((relative, info.FullName));
+                    }
+                }
             }
 
-            var name = text[RefPrefix.Length..].Trim();
-            var valid = name.StartsWith("refs/", StringComparison.Ordinal)
-                && !name.Contains('\\', StringComparison.Ordinal)
-                && !name.Contains(':', StringComparison.Ordinal)
-                && Array.TrueForAll(name.Split('/'), segment => segment.Length > 0 && segment is not "." and not "..");
-            return valid ? name : null;
+            files.Sort((a, b) => string.CompareOrdinal(a.Relative, b.Relative));
+            return files;
         }
 
-        // "absent" when no line names the ref; over MaxPackedRefsBytes the tree cannot be
-        // verified, since a marker there would hide a move of the packed ref.
-        private static async Task<string> PackedRefLineAsync(string path, string refName, CancellationToken ct)
+        private static void RefuseReparsePoint(FileSystemInfo info, string name)
         {
-            FileStream stream;
-            try
+            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
             {
-                stream = new FileStream(path, ReadOptions);
+                throw new UnverifiableTreeException($"the git dir holds a link or reparse point at {name}");
             }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-            {
-                return "packed:absent";
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return "packed:unreadable";
-            }
+        }
 
+        private static async Task<string> ReadPointerAsync(string path, CancellationToken ct)
+        {
+            var stream = new FileStream(path, ReadOptions);
             await using (stream.ConfigureAwait(false))
             {
-                if (stream.Length > MaxPackedRefsBytes)
+                var bytes = new byte[MaxPointerBytes + 1];
+                var total = 0;
+                int read;
+                while (total < bytes.Length && (read = await stream.ReadAsync(bytes.AsMemory(total), ct).ConfigureAwait(false)) > 0)
                 {
-                    throw new TreeTooLargeException($"packed-refs is larger than {MaxPackedRefsBytes} bytes");
+                    total += read;
                 }
 
-                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false);
-                var suffix = " " + refName;
-                long read = 0;
-                while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
-                {
-                    read += line.Length + 1;
-                    if (read > MaxPackedRefsBytes)
-                    {
-                        throw new TreeTooLargeException($"packed-refs is larger than {MaxPackedRefsBytes} bytes");
-                    }
-
-                    if (!line.StartsWith('#') && line.EndsWith(suffix, StringComparison.Ordinal))
-                    {
-                        return "packed:" + line;
-                    }
-                }
-            }
-
-            return "packed:absent";
-        }
-
-        // At most max bytes; a longer file cannot be verified (a marker for it would let
-        // everything past the bound change unseen).
-        private static async Task<GitFile> ReadBoundedAsync(string path, int max, CancellationToken ct)
-        {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                var stream = new FileStream(path, ReadOptions);
-                await using (stream.ConfigureAwait(false))
-                {
-                    var bytes = new byte[max + 1];
-                    var total = 0;
-                    int read;
-                    while (total < bytes.Length && (read = await stream.ReadAsync(bytes.AsMemory(total), ct).ConfigureAwait(false)) > 0)
-                    {
-                        total += read;
-                    }
-
-                    if (total > max)
-                    {
-                        throw new TreeTooLargeException($"{Path.GetFileName(path)} in the git dir is larger than {max} bytes");
-                    }
-
-                    return new GitFile(bytes.AsSpan(0, total).ToArray(), null);
-                }
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-            {
-                return new GitFile(null, "absent");
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return new GitFile(null, "unreadable");
+                return total > MaxPointerBytes
+                    ? throw new UnverifiableTreeException($"{path} is larger than {MaxPointerBytes} bytes")
+                    : Encoding.UTF8.GetString(bytes, 0, total);
             }
         }
 
-        private static string TryResolve(string baseDir, string path)
+        private static string Resolve(string baseDir, string path)
         {
             if (path.Length == 0 || path.Contains('\0', StringComparison.Ordinal))
             {
-                return null;
+                throw new UnverifiableTreeException($"an empty or invalid git dir pointer under {baseDir}");
             }
 
             try
             {
-                return Path.GetFullPath(Path.Combine(baseDir, path));
+                return Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(baseDir, path)));
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                return null;
+                throw new UnverifiableTreeException($"an invalid git dir pointer under {baseDir}");
             }
         }
-
-        private static void AppendBytes(IncrementalHash hash, GitFile file)
-            => AppendField(hash, file.Bytes is { } bytes ? Convert.ToHexString(SHA256.HashData(bytes)) : file.Marker);
 
         // NUL ends each field: no path, link target or marker can contain it, so two trees
         // never feed the hash the same bytes.
@@ -337,25 +325,27 @@ namespace AQueen.App.BackgroundTasks
             hash.AppendData([0]);
         }
 
-        private readonly record struct GitFile(byte[] Bytes, string Marker);
-
         private sealed class Budget(int maxFiles, long maxBytes)
         {
-            private int _files;
+            private int _entries;
             private long _bytes;
 
             public int MaxFiles => maxFiles;
 
+            public void SpendEntry()
+            {
+                if (++_entries > maxFiles)
+                {
+                    throw new UnverifiableTreeException($"working tree has more than {maxFiles} files");
+                }
+            }
+
             public void SpendFile(long length)
             {
-                if (++_files > maxFiles)
-                {
-                    throw new TreeTooLargeException($"working tree has more than {maxFiles} files");
-                }
-
+                SpendEntry();
                 if (_bytes + length > maxBytes)
                 {
-                    throw new TreeTooLargeException($"working tree has more than {maxBytes / (1024 * 1024)} MB of content");
+                    throw new UnverifiableTreeException($"working tree has more than {maxBytes / (1024 * 1024)} MB of content");
                 }
             }
 
@@ -364,11 +354,11 @@ namespace AQueen.App.BackgroundTasks
                 _bytes += read;
                 if (_bytes > maxBytes)
                 {
-                    throw new TreeTooLargeException($"working tree has more than {maxBytes / (1024 * 1024)} MB of content");
+                    throw new UnverifiableTreeException($"working tree has more than {maxBytes / (1024 * 1024)} MB of content");
                 }
             }
         }
 
-        private sealed class TreeTooLargeException(string message) : Exception(message);
+        private sealed class UnverifiableTreeException(string message) : Exception(message);
     }
 }
