@@ -130,6 +130,104 @@ public sealed class RunStore
         await File.AppendAllTextAsync(path, line, Utf8NoBom, ct).ConfigureAwait(false);
     }
 
+    public const string ShipLedgerFileName = "ship.jsonl";
+
+    // ADR-0025 Ship: appends an owner Keep / Discard event to ship.jsonl, never ledger.jsonl
+    // (see ShipLedgerEntry). With a signer the first entry chains onto the ledger's head and
+    // each later one onto the previous entry, as AppendLedgerEntryAsync does. One writer per
+    // run at a time: the ship facade holds the folder's gate around every append.
+    public async Task<ShipLedgerEntry> AppendShipEventAsync(Ulid runId, string eventName, JsonElement payload, DateTimeOffset recordedAt, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(eventName);
+        var dir = RunDirectory(runId);
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, ShipLedgerFileName);
+        var entry = new ShipLedgerEntry(Ulid.New(), runId, eventName, payload, recordedAt);
+
+        if (_chainSigner is not null)
+        {
+            var previous = await ReadShipEntriesRawAsync(path, ct).ConfigureAwait(false);
+            var prevHash = previous.Count > 0
+                ? previous[^1].EntryHmac
+                : LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false));
+            prevHash ??= _chainSigner.GenesisSeed;
+            var hmac = await _chainSigner.SignAsync(prevHash, ShipChainPayload(entry), ct).ConfigureAwait(false);
+            entry = entry with { PrevHash = prevHash, EntryHmac = hmac };
+        }
+
+        var line = JsonSerializer.Serialize(entry, AQueenJson.Options) + "\n";
+        await File.AppendAllTextAsync(path, line, Utf8NoBom, ct).ConfigureAwait(false);
+        return entry;
+    }
+
+    // The run's ship events in append order; empty when there are none. With a signer each
+    // link is verified and a break throws LedgerChainVerificationException.
+    public async Task<IReadOnlyList<ShipLedgerEntry>> ReadShipEventsAsync(Ulid runId, CancellationToken ct)
+    {
+        var dir = RunDirectory(runId);
+        var entries = await ReadShipEntriesRawAsync(Path.Combine(dir, ShipLedgerFileName), ct).ConfigureAwait(false);
+        if (_chainSigner is null || entries.Count == 0)
+        {
+            return entries;
+        }
+
+        var expectedPrev = LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false))
+            ?? _chainSigner.GenesisSeed;
+        foreach (var entry in entries)
+        {
+            var recomputed = entry.PrevHash is null || !string.Equals(entry.PrevHash, expectedPrev, StringComparison.Ordinal)
+                ? null
+                : await _chainSigner.SignAsync(entry.PrevHash, ShipChainPayload(entry), ct).ConfigureAwait(false);
+            if (recomputed is null || !string.Equals(recomputed, entry.EntryHmac, StringComparison.Ordinal))
+            {
+                throw new LedgerChainVerificationException(
+                    $"Ship ledger of run {runId.Value} does not verify at entry {entry.EntryId.Value} ({entry.Event}).");
+            }
+
+            expectedPrev = entry.EntryHmac;
+        }
+
+        return entries;
+    }
+
+    private static byte[] ShipChainPayload(ShipLedgerEntry entry)
+        => JsonSerializer.SerializeToUtf8Bytes(entry with { PrevHash = null, EntryHmac = null }, AQueenJson.Options);
+
+    private static async Task<IReadOnlyList<ShipLedgerEntry>> ReadShipEntriesRawAsync(string path, CancellationToken ct)
+    {
+        if (!File.Exists(path))
+        {
+            return [];
+        }
+
+        var lines = await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false);
+        var entries = new List<ShipLedgerEntry>();
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (string.IsNullOrWhiteSpace(lines[i]))
+            {
+                continue;
+            }
+
+            ShipLedgerEntry? entry;
+            try
+            {
+                entry = JsonSerializer.Deserialize<ShipLedgerEntry>(lines[i], AQueenJson.Options);
+            }
+            catch (JsonException) when (IsLastContentLine(lines, i))
+            {
+                break;
+            }
+
+            if (entry is not null)
+            {
+                entries.Add(entry);
+            }
+        }
+
+        return entries;
+    }
+
     // AB#828: true when ReadLedgerAsync verifies signed entries (a chain signer is set).
     public bool HasLedgerSigner => _chainSigner is not null;
 

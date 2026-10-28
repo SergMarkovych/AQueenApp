@@ -64,6 +64,10 @@ public static partial class ServicesExtensions
 
         // AB#857: the New task dialog's uncommitted-changes warning. Singleton: stateless.
         services.AddSingleton<IUncommittedChangesProbe, UncommittedChangesProbe>();
+
+        // ADR-0025 Ship: one Keep / Discard per folder at a time. Singleton: the gates
+        // outlive the scoped ShipFacade that takes them.
+        services.AddSingleton<IShipFolderGate, ShipFolderGate>();
         services.AddSingleton<IRunPauseService, RunPauseService>();
         services.AddHostedService<PausedRunSweeper>();
 

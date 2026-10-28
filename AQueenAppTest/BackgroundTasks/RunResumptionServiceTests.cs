@@ -803,6 +803,8 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false) => throw new NotSupportedException();
 
+            public bool RecordShip(string runId, RunShip ship, AQueen.Messages.ShipState? expected) => throw new NotSupportedException();
+
             // Successful Fail transitions recorded against the run.
             public int FailCalls(string runId) => _failCalls.GetValueOrDefault(runId);
         }

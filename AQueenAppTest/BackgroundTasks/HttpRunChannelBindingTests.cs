@@ -198,7 +198,7 @@ namespace AQueen.Tests.BackgroundTasks
             public RunAnnouncementQueue Announcements { get; } = new();
 
             public RunsController BuildController(string runId = RunId, TelegramStubRunFacade facade = null)
-                => new(facade ?? new TelegramStubRunFacade { NextRunId = runId }, Binder(), Announcements);
+                => new(facade ?? new TelegramStubRunFacade { NextRunId = runId }, shipFacade: null, Binder(), Announcements);
 
             // What RunAnnouncementService does, one queued run at a time.
             public async Task AnnounceQueuedAsync()

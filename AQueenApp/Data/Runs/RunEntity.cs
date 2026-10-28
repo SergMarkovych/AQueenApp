@@ -82,5 +82,18 @@ namespace AQueen.App.Data.Runs
         public string IdempotencyKey { get; set; }
 
         public string FollowsRunId { get; set; }
+
+        // ADR-0025 Ship: the owner's Keep or Discard of the finished run (enum string), the
+        // task branch Keep created, the branch the folder was on before it, Keep's commit
+        // and when the state was last set. Null until the owner ships, and on older rows.
+        public ShipState? ShipState { get; set; }
+
+        public string ShipBranch { get; set; }
+
+        public string ShipBaseBranch { get; set; }
+
+        public string ShipCommit { get; set; }
+
+        public DateTimeOffset? ShippedAt { get; set; }
     }
 }
