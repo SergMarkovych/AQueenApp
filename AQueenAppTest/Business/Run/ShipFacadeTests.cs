@@ -5,6 +5,7 @@ using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Runtime;
 using AQueen.Messages;
 using AQueen.Tests.TestBase;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -80,6 +81,35 @@ namespace AQueen.Tests.Business.Run
             Assert.IsTrue(result.IsSuccess, result.Error?.Message);
             var committed = _repo.GitOut("show", "--name-only", "--format=", "HEAD").Split('\n', StringSplitOptions.RemoveEmptyEntries);
             CollectionAssert.AreEquivalent(new[] { "src/a.txt", "src/c.txt" }, committed);
+        }
+
+        // AB#867 + AB#857: a file the agent made with create_file is one of the run's files, so
+        // Keep commits it and lists it as Created.
+        [TestMethod]
+        public async Task Keep_CommitsAFileTheAgentMadeWithCreateFile()
+        {
+            // Arrange
+            _repo.Init();
+            var record = _index.Register(Goal, _repo.Repo);
+            var runId = Ulid.Parse(record.RunId);
+            Assert.IsTrue(_index.MarkRunning(record.RunId));
+            await _repo.ApplyEditAsync(_store, runId, 1, "src/a.txt", "a fixed\n").ConfigureAwait(false);
+            await _repo.ApplyEditAsync(_store, runId, 2, "src/d.txt", "d created\n", ActionKind.CreateFile).ConfigureAwait(false);
+            Assert.IsTrue(_index.Complete(record.RunId, LedgerEntries.Outcome(runId, OutcomeResult.Success)));
+
+            // Act
+            var ship = await _facade.GetShipAsync(record.RunId).ConfigureAwait(false);
+            var result = await _facade.KeepAsync(record.RunId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(ship.IsSuccess, ship.Error?.Message);
+            CollectionAssert.AreEqual(
+                new[] { "src/a.txt:Changed", "src/d.txt:Created" },
+                ship.Value.Files.Select(f => $"{f.Path}:{f.Kind}").ToArray());
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            var committed = _repo.GitOut("show", "--name-only", "--format=", "HEAD").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            CollectionAssert.AreEquivalent(new[] { "src/a.txt", "src/d.txt" }, committed);
+            Assert.AreEqual(string.Empty, _repo.GitOut("status", "--porcelain=v1"));
         }
 
         [TestMethod]
@@ -359,6 +389,30 @@ namespace AQueen.Tests.Business.Run
             Assert.IsTrue(result.IsSuccess, result.Error?.Message);
             CollectionAssert.AreEqual(original, await File.ReadAllBytesAsync(_repo.PathOf("src/a.txt")).ConfigureAwait(false));
             Assert.IsFalse(File.Exists(_repo.PathOf("src/c.txt")));
+        }
+
+        // AB#867 + AB#857: a file the agent made with create_file is one of the run's files, so
+        // Discard deletes it along with putting back the files it edited.
+        [TestMethod]
+        public async Task Discard_DeletesAFileTheAgentMadeWithCreateFile()
+        {
+            // Arrange
+            _repo.Init();
+            var record = _index.Register(Goal, _repo.Repo);
+            var runId = Ulid.Parse(record.RunId);
+            Assert.IsTrue(_index.MarkRunning(record.RunId));
+            await _repo.ApplyEditAsync(_store, runId, 1, "src/a.txt", "a fixed\n").ConfigureAwait(false);
+            await _repo.ApplyEditAsync(_store, runId, 2, "src/d.txt", "d created\n", ActionKind.CreateFile).ConfigureAwait(false);
+            Assert.IsTrue(_index.Complete(record.RunId, LedgerEntries.Outcome(runId, OutcomeResult.Success)));
+
+            // Act
+            var result = await _facade.DiscardAsync(record.RunId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual("a\n", _repo.Read("src/a.txt"));
+            Assert.IsFalse(File.Exists(_repo.PathOf("src/d.txt")));
+            Assert.AreEqual(string.Empty, _repo.GitOut("status", "--porcelain=v1"));
         }
 
         [TestMethod]
