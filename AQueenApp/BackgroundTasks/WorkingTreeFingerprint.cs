@@ -20,10 +20,12 @@ namespace AQueen.App.BackgroundTasks
     //     whose content is hashed at its own path; a link that leaves the tree, cannot be
     //     resolved, or lands in a skipped directory hides content this never reads, so the
     //     tree cannot be verified.
-    //   - every file of the git dir the working dir belongs to, and of its common dir, except
-    //     objects/ (content-addressed: a commit is built from the hashed tree and index).
-    //     That is HEAD, refs, packed-refs, reftable, index, config, info, hooks and logs, so
-    //     a branch or HEAD move or an index rewrite is drift. Any link in there fails.
+    //   - every file of the git dir the working dir belongs to, and of its common dir, that
+    //     can change what this worktree resolves, builds or commits (GitDirFiles): HEAD,
+    //     refs, packed-refs, reftable, index, config, info and hooks, so a branch or HEAD
+    //     move or an index rewrite is drift. Object stores are content-addressed (a commit
+    //     is built from the hashed tree and index); reflogs, fetch state and other
+    //     worktrees' state are left out. Any link in there fails.
     //
     // AB#851: git is never run. The working dir is agent-writable, and everything git
     // consults to decide what changed (index flags such as assume-unchanged and
@@ -133,11 +135,12 @@ namespace AQueen.App.BackgroundTasks
                     }
                 }
 
+                var keepRemotes = gitDirs.Count > 0 && await HeadNamesRemoteRefAsync(gitDirs[0].Dir, ct).ConfigureAwait(false);
                 foreach (var (label, dir) in gitDirs)
                 {
                     AppendField(tree, label);
                     AppendField(tree, dir);
-                    foreach (var (relative, path) in GitDirFiles(dir, budget))
+                    foreach (var (relative, path) in GitDirFiles(dir, keepRemotes, budget))
                     {
                         AppendField(tree, relative);
                         AppendField(tree, await ContentHashAsync(path, file, buffer, budget, ct).ConfigureAwait(false));
@@ -236,9 +239,22 @@ namespace AQueen.App.BackgroundTasks
                 : [("git", gitDir), ("gitcommon", commonDir)];
         }
 
-        // Every file under a git dir except its objects/, in ordinal order of the relative
-        // path; directories spend the entry budget too. Any reparse point fails the walk.
-        private static List<(string Relative, string Path)> GitDirFiles(string gitDir, Budget budget)
+        // HEAD is read here only to widen the walk: a HEAD that names a remote-tracking ref
+        // makes refs/remotes part of what this worktree resolves. An unreadable HEAD throws.
+        private static async Task<bool> HeadNamesRemoteRefAsync(string gitDir, CancellationToken ct)
+            => (await ReadPointerAsync(Path.Combine(gitDir, "HEAD"), ct).ConfigureAwait(false)).Contains("refs/remotes/", StringComparison.Ordinal);
+
+        // Every file under a git dir in ordinal order of the relative path, except state that
+        // does not change what this worktree resolves, builds or commits:
+        //   - worktrees/: other worktrees' own HEAD, index and reflogs (this worktree's entry
+        //     is its git dir, walked on its own);
+        //   - logs/: reflogs;
+        //   - FETCH_HEAD and loose refs/remotes/ (unless HEAD names a remote ref); packed-refs
+        //     is hashed whole, so a gc or pack-refs rewriting it is drift;
+        //   - any object store (objects/ beside a HEAD, as in modules/<name>/, or lfs/objects/):
+        //     content-addressed, and never one under refs/, where it would be a branch.
+        // Directories spend the entry budget too. Any reparse point that is walked fails.
+        private static List<(string Relative, string Path)> GitDirFiles(string gitDir, bool keepRemotes, Budget budget)
         {
             var files = new List<(string Relative, string Path)>();
             var pending = new Stack<(DirectoryInfo Dir, string Prefix)>();
@@ -250,7 +266,7 @@ namespace AQueen.App.BackgroundTasks
                 var (current, prefix) = pending.Pop();
                 foreach (var info in current.EnumerateFileSystemInfos("*", OneLevel))
                 {
-                    if (prefix.Length == 0 && info is DirectoryInfo && string.Equals(info.Name, "objects", PathComparison))
+                    if (IsOutOfScope(info, current, prefix, keepRemotes))
                     {
                         continue;
                     }
@@ -272,6 +288,31 @@ namespace AQueen.App.BackgroundTasks
             files.Sort((a, b) => string.CompareOrdinal(a.Relative, b.Relative));
             return files;
         }
+
+        private static bool IsOutOfScope(FileSystemInfo info, DirectoryInfo parent, string prefix, bool keepRemotes)
+        {
+            if (info is not DirectoryInfo)
+            {
+                return prefix.Length == 0 && Is(info.Name, "FETCH_HEAD");
+            }
+
+            if (prefix.Length == 0 && (Is(info.Name, "worktrees") || Is(info.Name, "logs")))
+            {
+                return true;
+            }
+
+            if (!keepRemotes && Is(prefix, "refs") && Is(info.Name, "remotes"))
+            {
+                return true;
+            }
+
+            return Is(info.Name, "objects")
+                && !Array.Exists(prefix.Split('/'), segment => Is(segment, "refs"))
+                && (File.Exists(Path.Combine(parent.FullName, "HEAD"))
+                    || (Is(parent.Name, "lfs") && parent.Parent is { } owner && File.Exists(Path.Combine(owner.FullName, "HEAD"))));
+        }
+
+        private static bool Is(string name, string expected) => string.Equals(name, expected, PathComparison);
 
         private static void RefuseReparsePoint(FileSystemInfo info, string name)
         {

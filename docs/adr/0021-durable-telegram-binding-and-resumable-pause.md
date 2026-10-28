@@ -235,10 +235,12 @@ The table has an index on `(channel, thread)` for inbound routing.
   and restart it.
   *Amended (AB#851):* the fingerprint no longer asks git. It hashes every file
   under the working dir except build output (`BuildArtifactDirs`, `.git` among
-  them), plus every file of the git dir (and its common dir) except `objects/`:
-  HEAD, refs, packed-refs, reftable, index, config, info, hooks and logs.
-  `objects/` is content-addressed, and a commit is built from the hashed tree and
-  index. Git index flags, `info/exclude`, `.gitignore` and `core.worktree` live
+  them), plus every file of the git dir (and its common dir) that can change what
+  this worktree resolves, builds or commits: HEAD, refs, packed-refs, reftable,
+  index, config, info and hooks. Object stores are content-addressed (a commit is
+  built from the hashed tree and index); reflogs, `FETCH_HEAD`, loose
+  `refs/remotes` and other worktrees' `worktrees/<name>` state are left out, so a
+  fetch or a sibling worktree's detached work does not refuse a resume. Git index flags, `info/exclude`, `.gitignore` and `core.worktree` live
   in the agent-writable repo and could hide an edit; their files are hashed,
   never trusted. A link inside the tree is recorded by its target; one that
   leaves the tree or lands in skipped build output, any link in the git dir, and

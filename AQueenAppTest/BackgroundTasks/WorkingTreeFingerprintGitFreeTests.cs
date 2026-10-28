@@ -440,7 +440,91 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsNull(fingerprint);
         }
 
+        // Another worktree's own state (its HEAD, index, reflog under worktrees/<name>) does
+        // not change what this worktree resolves, builds or commits.
+        [TestMethod]
+        public async Task SiblingWorktreeDetachedCommit_DoesNotChangeTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var self = LinkedWorktree("self", "-b", "self");
+            var sibling = LinkedWorktree("sibling", "--detach");
+            var before = await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            GitIn(sibling, "commit", "-q", "--allow-empty", "-m", "sibling work");
+
+            // Assert
+            Assert.IsNotNull(before);
+            Assert.AreEqual(before, await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false));
+        }
+
+        // A fetch writes refs/remotes, FETCH_HEAD, reflogs and objects, none of which this
+        // worktree's HEAD resolves through.
+        [TestMethod]
+        public async Task FetchUpdatingRemoteRefs_DoesNotChangeTheFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var upstream = Path.Combine(_root, "upstream");
+            Directory.CreateDirectory(upstream);
+            GitIn(upstream, "init", "-q");
+            GitIn(upstream, "commit", "-q", "--allow-empty", "-m", "upstream first");
+            Git("remote", "add", "upstream", upstream.Replace('\\', '/'));
+            Git("fetch", "-q", "upstream");
+            var upstreamBranch = (await File.ReadAllTextAsync(Path.Combine(upstream, ".git", "HEAD")).ConfigureAwait(false)).Trim()["ref: refs/heads/".Length..];
+            var remoteRef = Path.Combine(_repo, ".git", "refs", "remotes", "upstream", upstreamBranch);
+            var remoteBefore = await File.ReadAllTextAsync(remoteRef).ConfigureAwait(false);
+            var before = await FingerprintAsync().ConfigureAwait(false);
+            GitIn(upstream, "commit", "-q", "--allow-empty", "-m", "upstream second");
+
+            // Act
+            Git("fetch", "-q", "upstream");
+
+            // Assert
+            Assert.AreNotEqual(remoteBefore, await File.ReadAllTextAsync(remoteRef).ConfigureAwait(false), "control: the fetch must move the remote ref");
+            Assert.AreEqual(before, await FingerprintAsync().ConfigureAwait(false));
+        }
+
+        // The common dir's config and hooks are shared, so they shape this worktree too.
+        [TestMethod]
+        public async Task CommonDirConfigChange_ChangesALinkedWorktreesFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var self = LinkedWorktree("self", "-b", "self");
+            var before = await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            Git("config", "core.ab851", "planted");
+
+            // Assert
+            Assert.AreNotEqual(before, await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false));
+        }
+
+        [TestMethod]
+        public async Task CommonDirHookAdded_ChangesALinkedWorktreesFingerprint()
+        {
+            // Arrange
+            InitRepo();
+            var self = LinkedWorktree("self", "-b", "self");
+            var before = await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await File.WriteAllTextAsync(Path.Combine(_repo, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 0\n").ConfigureAwait(false);
+
+            // Assert
+            Assert.AreNotEqual(before, await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false));
+        }
+
         private Task<string> FingerprintAsync() => _fingerprint.ComputeAsync(_repo, CancellationToken.None);
+
+        private string LinkedWorktree(string name, params string[] branchArgs)
+        {
+            var path = Path.Combine(_root, name);
+            Git(["worktree", "add", "-q", .. branchArgs, path.Replace('\\', '/')]);
+            return path;
+        }
 
         private string BranchRef() => File.ReadAllText(Path.Combine(_repo, ".git", "HEAD")).Trim()["ref: ".Length..];
 
