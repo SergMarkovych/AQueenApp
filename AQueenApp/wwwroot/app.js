@@ -3249,6 +3249,15 @@ function renderAbout(state) {
   }));
 }
 
+// AB#857: whether a finished task left file changes in its folder: its captured diff when
+// the task page has it (taken after any rollback), else the stored evidence flag. Null
+// when unknown (no diff and no verdict, e.g. it never started).
+function leftChanges(run) {
+  if (detail && detail.runId === run.runId && detail.diff && Array.isArray(detail.diff.entries)) return detail.diff.entries.length > 0;
+  if (run.evidencePresent === true || run.evidencePresent === false) return run.evidencePresent;
+  return null;
+}
+
 // AB#857: the task a follow-up builds on, by its goal when the list has it.
 function followsLabel(runId) {
   const parent = app.runs.find((r) => r.runId === runId);
@@ -3811,8 +3820,10 @@ function openTaskDialog(prefill, followUp = false) {
     const verb = notResumable(run) ? 'was interrupted' : run.status === 'failed' ? 'failed' : run.status === 'stopped' ? 'stopped' : 'finished';
     const gone = projectGone ? ` ${archived ? 'Its project was archived' : 'Its project no longer exists'}, so choose a project or a folder.` : '';
     if (taskFollows) {
-      renderInto($('prefill-note'), `follow|${run.runId}|${gone}`, () => [icon('followup'),
-        h('span', {}, `Follows up on \u201c${snippet(run.goal, 60)}\u201d (task ${shortTaskId(run.runId)}). Its changes are still in the folder.${gone}`)]);
+      const left = leftChanges(run);
+      const changes = left === true ? ' Its changes are still in the folder.' : left === false ? ' It left no changes in the folder.' : '';
+      renderInto($('prefill-note'), `follow|${run.runId}|${changes}|${gone}`, () => [icon('followup'),
+        h('span', {}, `Follows up on \u201c${snippet(run.goal, 60)}\u201d (task ${shortTaskId(run.runId)}).${changes}${gone}`)]);
     } else {
       renderInto($('prefill-note'), `${run.runId}|${gone}`, () => [icon('retry'),
         h('span', {}, `${sentence(`Copied from the task that ${verb} at ${when(run.completedAt || run.createdAt)}`)}${gone} Change anything before you start.`)]);

@@ -76,10 +76,21 @@ namespace AQueen.Tests.BackgroundTasks
         public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
             => CreateTopicAsync(runId, name, null, ct);
 
-        public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
+        // When set, CreateTopicAsync for this run never completes until its token is cancelled.
+        public string HangTopicForRunId { get; set; }
+
+        public async Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
         {
-            CreatedTopics.Add((runId, name, channelId));
-            return Task.FromResult(Comms.Messages.Result<int>.Ok(FixedThreadId ?? ++_nextThreadId));
+            if (runId == HangTopicForRunId)
+            {
+                await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+            }
+
+            lock (CreatedTopics)
+            {
+                CreatedTopics.Add((runId, name, channelId));
+                return Comms.Messages.Result<int>.Ok(FixedThreadId ?? ++_nextThreadId);
+            }
         }
 
         public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)

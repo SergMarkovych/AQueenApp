@@ -64,6 +64,15 @@ namespace AQueen.App.BackgroundTasks
             ArgumentException.ThrowIfNullOrWhiteSpace(aqueenRunId);
             var boundChannelId = RunChannel.Resolve(channelId, _options.ChannelId);
 
+            // AB#857: announced after it ended (POST /api/runs announces in the background),
+            // the run gets its result only: a topic and a "Started" ack now would follow its
+            // "finished" notice.
+            if (IsFinished(runIndex.Get(aqueenRunId)))
+            {
+                await ReportIfAlreadyTerminalAsync(aqueenRunId, boundChannelId, ct).ConfigureAwait(false);
+                return;
+            }
+
             // AB#453: a per-run forum topic lets an /answer or /control sent inside it
             // be routed to THIS run by its (channel, thread id).
             await CreateRunTopicAsync(aqueenRunId, goal, channelId, boundChannelId, ct).ConfigureAwait(false);
@@ -85,7 +94,7 @@ namespace AQueen.App.BackgroundTasks
         private async Task ReportIfAlreadyTerminalAsync(string aqueenRunId, string boundChannelId, CancellationToken ct)
         {
             var record = runIndex.Get(aqueenRunId);
-            if (record is null || record.Status is not (RunStatus.Succeeded or RunStatus.Failed or RunStatus.Stopped))
+            if (!IsFinished(record))
             {
                 return;
             }
@@ -193,6 +202,9 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogWarning(ex, "Failed to ack run {RunId} start to owner.", aqueenRunId);
             }
         }
+
+        private static bool IsFinished(RunRecord record)
+            => record is { Status: RunStatus.Succeeded or RunStatus.Failed or RunStatus.Stopped };
 
         private static CancellationTokenSource Bounded(CancellationToken ct)
         {
