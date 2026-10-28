@@ -199,7 +199,7 @@ if (Test-Healthy -BaseUrl $AQueenUrl) {
 
 $aqueenEnv = [ordered]@{
     'ASPNETCORE_ENVIRONMENT'           = 'Development'
-    # Host-header allowlist (DNS-rebinding guard); mirrors appsettings.Development.json.
+    # Host-header allowlist (DNS-rebinding guard); mirrors appsettings.json.
     'AllowedHosts'                     = 'localhost;127.0.0.1;[::1]'
     'InboxConsumer__Enabled'           = 'true'
     'InboxConsumer__ChannelId'         = $ChannelId

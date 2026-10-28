@@ -87,6 +87,11 @@ az deployment group create \
 
 Note the outputs — especially `keyVaultUri` and `appServiceHostName`.
 
+The template sets the `AllowedHosts` app setting to `<appServiceName>.azurewebsites.net` plus
+loopback. `appsettings.json` allows only loopback Host headers (AB#866, DNS-rebinding guard),
+so without this setting every request, health checks included, gets 400. If you bind a custom
+domain, add it to `allowedHosts` in `main.bicep` (semicolon-separated, no port).
+
 ---
 
 ## 7. Set Key Vault secret values (REQUIRED before the app starts)

@@ -485,6 +485,11 @@ public sealed class ContractCompilerLive(
         {
             return await inputAwaiter.AwaitOwnerAnswerAsync(runId.ToString(), message, timeout, ct).ConfigureAwait(false);
         }
+        catch (QuestionUndeliveredException ex)
+        {
+            logger.LogWarning("Run {RunId} could not deliver clarify round {Round} to the owner; it stops without a guessed answer.", runId, round);
+            throw new ClarifyTimedOutException(round, ex, undelivered: true);
+        }
         catch (TimeoutException ex)
         {
             logger.LogInformation("Run {RunId} got no answer to clarify round {Round}; it stops without a guessed answer.", runId, round);

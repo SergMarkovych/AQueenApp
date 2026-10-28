@@ -22,6 +22,9 @@ namespace AQueen.App.Business.Run
             .GetCustomAttributes<JsonDerivedTypeAttribute>()
             .ToDictionary(a => a.DerivedType, a => Convert.ToString(a.TypeDiscriminator, CultureInfo.InvariantCulture));
 
+        // AB#859: a prose-only criterion carries no machine check; the reviewer judges it.
+        private const string JudgedCheckKind = "judged";
+
         public static RunContractMessage ToContractMessage(ExecutionContract contract) => new()
         {
             Goal = contract.Goal,
@@ -31,7 +34,12 @@ namespace AQueen.App.Business.Run
                     Id = c.Id,
                     Description = c.Description,
                     Holdout = c.Holdout,
-                    CheckKind = CheckKinds[c.Check.GetType()],
+                    CheckKind = c switch
+                    {
+                        { Check: { } check } => CheckKinds[check.GetType()],
+                        { ProseOnly: true } => JudgedCheckKind,
+                        _ => null,
+                    },
                 })
                 .ToList(),
             MaxSteps = contract.MaxSteps,

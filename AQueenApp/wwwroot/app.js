@@ -101,6 +101,7 @@ const CHECK_KINDS = {
   fileUnchanged: 'File unchanged',
   referenceTests: 'Reference tests',
   domainCheck: 'Domain check',
+  judged: 'Judged by the reviewer',
 };
 
 const MODES = { governed: 'Governed', a_prime: 'Baseline' };
@@ -664,10 +665,19 @@ function stopCondition(run) {
   return handling && handling.stopCondition ? String(handling.stopCondition) : '';
 }
 
+// Plain words for a stop reason code the run records as its error when it stopped
+// before it had an outcome (RunInterruption).
+const STOP_ERRORS = {
+  clarify_timeout: "you didn't answer its question in time",
+  clarify_undeliverable: "its question couldn't be sent to you",
+};
+
 // The engine's stop condition in plain words; an unknown one is shown as recorded.
+// Without one, a known stop reason code from the run's error.
 function stopReasonText(run) {
   const condition = stopCondition(run);
-  return condition ? own(STOP_REASONS, condition.toLowerCase().replace(/[_-]/g, '')) || condition : '';
+  if (condition) return own(STOP_REASONS, condition.toLowerCase().replace(/[_-]/g, '')) || condition;
+  return own(STOP_ERRORS, String((run && run.error) || '')) || '';
 }
 
 // What the page may say about files after a stop with no recorded steps. Only a
@@ -3185,21 +3195,24 @@ function checkSummary(state) {
   return { total: criteria.length, passed, failed, judged: passed + failed > 0, statuses, criteria };
 }
 
+// One check row's status and kind label. A judged criterion (prose-only, no machine
+// check) without a result reads as the label alone, never "Not checked · Judged ...".
+function checkRow(result, active, checkKind) {
+  const kind = own(CHECK_KINDS, checkKind) || String(checkKind || '');
+  if (result === 'pass') return { glyph: 'check', text: 'Passed', cls: 'c-ok', kind };
+  if (result === 'fail') return { glyph: 'x', text: 'Failed', cls: 'c-fail', kind };
+  if (checkKind === 'judged') return { glyph: 'dash', text: kind, cls: 'faint', kind: '' };
+  if (active) return { glyph: 'clock', text: 'Checked after Build', cls: 'faint', kind };
+  return { glyph: 'dash', text: 'Not checked', cls: 'faint', kind };
+}
+
 function renderChecks(state) {
   const summary = checkSummary(state);
   const active = isActive(state.run);
   setText($('checks-count'), summary.total && summary.judged ? `${summary.passed} of ${summary.total} passed` : '');
   syncList($('checks'), summary.criteria, (c) => c.id, () => h('li', { class: 'check' }), (li, c) => {
-    const result = summary.statuses.get(c.id);
-    let glyph;
-    let text;
-    let cls;
-    if (result === 'pass') { glyph = 'check'; text = 'Passed'; cls = 'c-ok'; }
-    else if (result === 'fail') { glyph = 'x'; text = 'Failed'; cls = 'c-fail'; }
-    else if (active) { glyph = 'clock'; text = 'Checked after Build'; cls = 'faint'; }
-    else { glyph = 'dash'; text = 'Not checked'; cls = 'faint'; }
-    const kind = own(CHECK_KINDS, c.checkKind) || String(c.checkKind || '');
-    renderInto(li, JSON.stringify([glyph, c.description, kind, c.holdout]), () => [
+    const { glyph, text, cls, kind } = checkRow(summary.statuses.get(c.id), active, c.checkKind);
+    renderInto(li, JSON.stringify([glyph, text, c.description, kind, c.holdout]), () => [
       h('span', { class: cls }, icon(glyph)),
       h('div', {}, h('div', { class: 'd' }, c.description || c.id),
         h('div', { class: 'k' }, h('span', { class: `r ${cls}` }, text), kind ? ` · ${kind}` : '',
