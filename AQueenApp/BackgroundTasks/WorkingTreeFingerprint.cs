@@ -138,6 +138,14 @@ namespace AQueen.App.BackgroundTasks
                 }
 
                 var headRef = gitDirs.Count > 0 ? await HeadRefAsync(gitDirs[0].Dir, ct).ConfigureAwait(false) : null;
+                if (headRef is not null)
+                {
+                    foreach (var (_, dir) in gitDirs)
+                    {
+                        await RefuseSymbolicLooseRefAsync(Path.Combine(dir, headRef), ct).ConfigureAwait(false);
+                    }
+                }
+
                 foreach (var (label, dir) in gitDirs)
                 {
                     AppendField(tree, label);
@@ -256,10 +264,30 @@ namespace AQueen.App.BackgroundTasks
                 return plain ? name : throw new UnverifiableTreeException($"HEAD names an invalid ref: {name}");
             }
 
-            return head.Length is 40 or 64 && head.All(Uri.IsHexDigit)
+            return IsObjectId(head)
                 ? null
                 : throw new UnverifiableTreeException("HEAD is neither a ref nor a commit id");
         }
+
+        // Only HEAD's own branch file is hashed, so it must hold a commit id: a symref there
+        // (`ref: refs/heads/other`) would resolve through a branch the walk skips. Chains are
+        // never followed. An absent loose file is fine; packed-refs is hashed whole.
+        private static async Task RefuseSymbolicLooseRefAsync(string path, CancellationToken ct)
+        {
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            var content = await ReadPointerAsync(path, ct).ConfigureAwait(false);
+            var id = content.EndsWith('\n') ? content[..^1] : content;
+            if (!IsObjectId(id))
+            {
+                throw new UnverifiableTreeException($"the ref HEAD names is not a commit id: {path}");
+            }
+        }
+
+        private static bool IsObjectId(string value) => value.Length is 40 or 64 && value.All(Uri.IsHexDigit);
 
         // Every file under a git dir in ordinal order of the relative path, except state that
         // does not change what this worktree resolves, builds or commits:

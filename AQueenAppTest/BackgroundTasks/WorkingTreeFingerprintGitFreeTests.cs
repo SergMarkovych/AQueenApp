@@ -510,6 +510,29 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreNotEqual(before, await _fingerprint.ComputeAsync(self, CancellationToken.None).ConfigureAwait(false));
         }
 
+        // Critic repro: HEAD's branch is itself a symref to a branch that is not hashed, so
+        // moving that branch would change what HEAD resolves to without moving the hash.
+        [TestMethod]
+        public async Task HeadBranchIsASymrefToAnotherBranch_ThatBranchMoved_RefusesTheResume()
+        {
+            // Arrange
+            InitRepo();
+            var a = GitOutput("rev-parse", "HEAD");
+            Git("commit", "-q", "--allow-empty", "-m", "second");
+            var b = GitOutput("rev-parse", "HEAD");
+            var refsHeads = Path.Combine(_repo, ".git", "refs", "heads");
+            var evil = Path.Combine(refsHeads, "evil");
+            await File.WriteAllTextAsync(evil, b + "\n").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(refsHeads, BranchRef()["refs/heads/".Length..]), "ref: refs/heads/evil\n").ConfigureAwait(false);
+            _ = await FingerprintAsync().ConfigureAwait(false);
+
+            // Act
+            await File.WriteAllTextAsync(evil, a + "\n").ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(await FingerprintAsync().ConfigureAwait(false));
+        }
+
         [TestMethod]
         public async Task MalformedHead_RefusesTheResume()
         {
