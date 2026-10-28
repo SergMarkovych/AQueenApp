@@ -1,5 +1,7 @@
 using System.Text.Json.Serialization;
+using AQueen.Types;
 using AQueen.Types.Enums;
+using AQueen.Types.Time;
 
 namespace AQueen.Messages
 {
@@ -53,6 +55,36 @@ namespace AQueen.Messages
         // The delegate's --model override. Null when the CLI uses the
         // subscription's default model.
         public string ModelId { get; set; }
+    }
+
+    // AB#857: GET /api/system/limits body — the limits a new run is sealed with (the
+    // ContractBudgets settings and the contract defaults), so they can be shown before
+    // the run starts.
+    public class RunLimitsMessage
+    {
+        public Money CostBudget { get; set; }
+
+        // The run's time limit, as an ISO 8601 duration (the contract's wire form).
+        public Duration Timeout { get; set; }
+
+        public IReadOnlyList<RunModeLimitsMessage> Modes { get; set; }
+    }
+
+    public class RunModeLimitsMessage
+    {
+        public RunMode Mode { get; set; }
+
+        public int MaxSteps { get; set; }
+
+        public int TokenBudget { get; set; }
+
+        // The median cost of the mode's most recent finished runs that recorded one.
+        // Null (omitted) when there are too few of them to say.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Money? TypicalCost { get; set; }
+
+        // How many runs TypicalCost is the median of; 0 when it is null.
+        public int TypicalCostSampleSize { get; set; }
     }
 
     // Where a model runs: local (loopback, or a local-server provider), cloud

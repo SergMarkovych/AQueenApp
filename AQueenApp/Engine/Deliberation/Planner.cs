@@ -28,8 +28,8 @@ namespace AQueen.App.Engine.Deliberation;
 public sealed class Planner
 {
     // v1 budget / bound defaults — see the v0-plan defaults section.
-    private const int DefaultMaxSteps = 30;
-    private const int DefaultTokenBudget = 200_000;
+    internal const int DefaultMaxSteps = 30;
+    internal const int DefaultTokenBudget = 200_000;
     internal const string DefaultModelProfileRef = "claude-sonnet-4-6";
     internal const string ReferenceTestsRefusedViolation = "reference-tests-refused";
 
@@ -529,6 +529,51 @@ public sealed class Planner
             return "src/**";
         }
     }
+
+    // AB#766: the test projects the editable glob leaves out (under tests/, or "Test" in the
+    // project or folder name), plus any that declares itself a test project or references a test
+    // framework. Null when the layout cannot be read, so a caller can fail closed.
+    internal static int? CountTestProjects(string workingDir)
+    {
+        try
+        {
+            var count = 0;
+            foreach (var csproj in Directory.EnumerateFiles(workingDir, "*.csproj", SearchOption.AllDirectories))
+            {
+                var dir = Path.GetDirectoryName(csproj);
+                if (dir is null) { continue; }
+
+                var relativeDir = Path.GetRelativePath(workingDir, dir).Replace('\\', '/');
+                if (IsBuildOutput(relativeDir)) { continue; }
+
+                if (IsExcludedProject(csproj, relativeDir) || DeclaresTests(File.ReadAllText(csproj)))
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static readonly string[] TestProjectMarkers =
+    [
+        "<IsTestProject>true", "Microsoft.NET.Test.Sdk", "\"xunit", "\"MSTest", "\"NUnit", "Microsoft.Testing.Platform",
+    ];
+
+    private static bool DeclaresTests(string project)
+        => TestProjectMarkers.Any(m => project.Contains(m, StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsBuildOutput(string relativeDir)
+        => relativeDir.Split('/', StringSplitOptions.RemoveEmptyEntries).Any(s =>
+            string.Equals(s, "bin", StringComparison.OrdinalIgnoreCase) || string.Equals(s, "obj", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsExcludedProject(string csprojPath, string relativeDir)
     {

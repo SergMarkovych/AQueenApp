@@ -719,6 +719,26 @@ dialog.modal::backdrop { background: var(--scrim); }
 .pop-confirm h2 { font-size: var(--fs-14); font-weight: var(--fw-bold); }
 .pop-confirm p { font-size: var(--fs-13); color: var(--text-2); }
 .pop-confirm .acts { display: flex; justify-content: flex-end; gap: var(--sp-2); flex-wrap: wrap; }
+
+/* ADR-0025 Ship: Keep / Discard a finished task, at the top of Overview. */
+.ship { margin-bottom: var(--sp-5); }
+.ship .panel-b { display: grid; gap: var(--sp-3); }
+.ship-state { display: flex; gap: var(--sp-2); align-items: flex-start; font-weight: var(--fw-bold); overflow-wrap: anywhere; }
+.ship-state .icon { flex: none; margin-top: 2px; color: var(--text-3); }
+.ship-sum { font-size: var(--fs-13); color: var(--text-2); }
+.ship-sum a { color: var(--primary); }
+.ship-files { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-1); }
+.ship-files li { display: flex; gap: var(--sp-2); align-items: center; min-width: 0; }
+.ship-files .path { font-family: var(--mono); font-size: var(--fs-13); overflow-wrap: anywhere; }
+.ship .row { display: flex; gap: var(--sp-2); flex-wrap: wrap; align-items: center; }
+.ship .faint { font-size: var(--fs-13); }
+.ship-next { display: grid; gap: var(--sp-2); }
+.ship-cmd { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
+.ship-cmd code { background: var(--surface-2); border-radius: var(--r-sm); padding: 2px var(--sp-2); overflow-wrap: anywhere; }
+.ship-err { color: var(--fail); font-size: var(--fs-13); }
+.ship-confirm { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); border-radius: var(--r-md); background: var(--wait-bg); box-shadow: 0 0 0 1px var(--wait-border); }
+.ship-confirm .t { font-weight: var(--fw-bold); }
+.ship-confirm p { font-size: var(--fs-13); overflow-wrap: anywhere; }
 .disabled-why { font-size: var(--fs-12); color: var(--text-3); text-align: right; flex-basis: 100%; }
 
 /* R2-8. Pipeline without recorded history */
@@ -794,6 +814,10 @@ mark { background: var(--wait-bg); color: inherit; border-radius: 2px; padding: 
 .blocked-list a { color: var(--primary-text); overflow-wrap: anywhere; }
 .prefill-note { display: flex; gap: var(--sp-2); align-items: flex-start; padding: var(--sp-3) var(--sp-4); border-radius: var(--r-md); background: var(--surface-2); color: var(--text-2); font-size: var(--fs-13); margin-bottom: var(--sp-5); }
 .prefill-note .icon { color: var(--text-3); margin-top: 2px; }
+.task-dirty { margin: 0 0 var(--sp-3); }
+.task-limits { font-size: var(--fs-13); color: var(--text-3); margin: 0 0 var(--sp-4); }
+.th-actions .again-hint { flex-basis: 100%; contain: inline-size; }
+.foot-status { font-size: var(--fs-13); color: var(--text-2); margin-right: auto; }
 
 /* Round 3 fixes (AB#836 re-walk) */
 /* The stop popover drops into the header: the status sentence and figures make room. */

@@ -321,7 +321,7 @@ namespace AQueen.Tests.Engine
                 CannedTrx("Aborted", ("A.B.First", "Passed")),
                 CannedTrx("Completed", ("A.B.First", "Passed")));
             var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher);
-            var suite = await TestSuiteBaseline.CaptureAsync(lister, launcher, _contract, RunTimeout, CancellationToken.None);
+            var suite = await CaptureSuiteAsync(lister, launcher);
             var commands = CriterionCommands.For(_contract, 0,
                 (command, ct) => CriterionCommands.RunAsync(launcher, command, _workingDir, RunTimeout, ct),
                 suite);
@@ -412,7 +412,7 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public async Task SuiteBaseline_RoundTripsThroughJournalJson()
         {
-            var suite = await TestSuiteBaseline.CaptureAsync(Lister(), ProcessLauncher.Shared, _contract, RunTimeout, CancellationToken.None);
+            var suite = await CaptureSuiteAsync(Lister(), ProcessLauncher.Shared);
 
             var replayed = JsonSerializer.Deserialize<TestSuiteBaseline>(JsonSerializer.Serialize(suite, AQueenJson.Options), AQueenJson.Options);
 
@@ -423,6 +423,129 @@ namespace AQueen.Tests.Engine
         }
 
         private static KnownTestsListing Listing(params string[] tests) => new(true, tests, null);
+
+        // AB#766: the run-start suite is read from the run's one run-start capture.
+        private async Task<TestSuiteBaseline> CaptureSuiteAsync(IKnownTestsLister lister, IProcessLauncher launcher)
+            => (await JournaledRunStartBaseline.CaptureOnceAsync(
+                lister, launcher, _contract.Environment.TestCommand, TriviallyTrueCriteria.RunTestsCommands(_contract), _workingDir,
+                listTests: true, unrecorded: false, point: 0, RunTimeout, CancellationToken.None)).Suite;
+
+        // AB#766 (the #232 owner's constraint): unifying the capture keeps AB#861's fallbacks.
+        // A start run with no TRX (NU1900) or no test result says nothing about the tests, so
+        // every listed test must still pass.
+        [TestMethod]
+        [DataRow("no-trx")]
+        [DataRow("no-results")]
+        public async Task UnifiedCapture_StartRunWithNoTestEvidence_EveryListedTestMustStillPass(string start)
+        {
+            var runs = 0;
+            var launcher = new TestBase.ScriptedLauncher(launch =>
+            {
+                var arguments = launch.Arguments ?? string.Empty;
+                if (arguments.Contains("--list-tests", StringComparison.Ordinal))
+                {
+                    return new ProcessOutcome(0, "The following Tests are available:\n    A.B.First\n    A.B.Second\n", string.Empty);
+                }
+                runs++;
+                var trx = runs == 1
+                    ? (start == "no-trx" ? null : TestBase.ScriptedLauncher.Trx("Completed"))
+                    : TestBase.ScriptedLauncher.Trx("Completed", ("A.B.First", "Passed"));
+                if (trx is not null)
+                {
+                    WriteTrx(arguments, trx);
+                }
+                return new ProcessOutcome(runs == 1 && start == "no-trx" ? 1 : 0, runs == 1 ? "error NU1900" : string.Empty, string.Empty);
+            });
+            var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher);
+            var suite = await CaptureSuiteAsync(lister, launcher);
+            var commands = CriterionCommands.For(_contract, 0,
+                (command, ct) => CriterionCommands.RunAsync(launcher, command, _workingDir, RunTimeout, ct),
+                suite);
+
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None));
+            StringAssert.Contains(commands.FailureOf(TestsPass()), "A.B.Second");
+        }
+
+        // A failed listing still falls back to "at least one test passed" plus the strict
+        // project-file check.
+        [TestMethod]
+        [DataRow("no-test-passed", "no test passed")]
+        [DataRow("project-file-changed", "changed beyond an added PackageReference or ProjectReference")]
+        public async Task UnifiedCapture_FailedListing_FallsBackToOnePassedTestAndStrictProjectShapes(string change, string expected)
+        {
+            var runs = 0;
+            var launcher = new TestBase.ScriptedLauncher(launch =>
+            {
+                var arguments = launch.Arguments ?? string.Empty;
+                if (arguments.Contains("--list-tests", StringComparison.Ordinal))
+                {
+                    return new ProcessOutcome(1, "error MSB1003", string.Empty);
+                }
+                runs++;
+                WriteTrx(arguments, runs > 1 && change == "no-test-passed"
+                    ? TestBase.ScriptedLauncher.Trx("Completed", ("A.B.First", "Failed"))
+                    : TestBase.ScriptedLauncher.Trx("Completed", ("A.B.First", "Passed")));
+                return new ProcessOutcome(0, string.Empty, string.Empty);
+            });
+            var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher);
+            var suite = await CaptureSuiteAsync(lister, launcher);
+            if (change == "project-file-changed")
+            {
+                await AppendToCsprojAsync("  <PropertyGroup>\n    <LangVersion>latest</LangVersion>\n  </PropertyGroup>\n");
+            }
+            var commands = CriterionCommands.For(_contract, 0,
+                (command, ct) => CriterionCommands.RunAsync(launcher, command, _workingDir, RunTimeout, ct),
+                suite);
+
+            Assert.IsFalse(suite.ListingFor("dotnet test").Listed);
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None));
+            StringAssert.Contains(commands.FailureOf(TestsPass()), expected);
+        }
+
+        // Round-2 review of #237: a listing that ran and named no tests is listed empty, yet the
+        // tests-pass check keeps the unavailable-listing fallback: zero tests never pass, and a
+        // project-file change is judged strictly.
+        [TestMethod]
+        [DataRow("zero-tests-at-the-end", "0 tests ran")]
+        [DataRow("project-file-changed", "changed beyond an added PackageReference or ProjectReference")]
+        public async Task UnifiedCapture_EmptyListing_KeepsTheStrictFallback(string change, string expected)
+        {
+            var runs = 0;
+            var launcher = new TestBase.ScriptedLauncher(launch =>
+            {
+                var arguments = launch.Arguments ?? string.Empty;
+                if (arguments.Contains("--list-tests", StringComparison.Ordinal))
+                {
+                    return new ProcessOutcome(0, "The following Tests are available:\n", string.Empty);
+                }
+                runs++;
+                WriteTrx(arguments, runs > 1 && change == "project-file-changed"
+                    ? TestBase.ScriptedLauncher.Trx("Completed", ("A.B.Added", "Passed"))
+                    : TestBase.ScriptedLauncher.Trx("Completed"));
+                return new ProcessOutcome(0, "No test is available", string.Empty);
+            });
+            var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher);
+            var suite = await CaptureSuiteAsync(lister, launcher);
+            if (change == "project-file-changed")
+            {
+                await AppendToCsprojAsync("  <PropertyGroup>\n    <LangVersion>latest</LangVersion>\n  </PropertyGroup>\n");
+            }
+            var commands = CriterionCommands.For(_contract, 0,
+                (command, ct) => CriterionCommands.RunAsync(launcher, command, _workingDir, RunTimeout, ct),
+                suite);
+
+            Assert.IsTrue(suite.ListingFor("dotnet test").Listed);
+            Assert.AreEqual(0, suite.ListingFor("dotnet test").Tests.Count);
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None));
+            StringAssert.Contains(commands.FailureOf(TestsPass()), expected);
+        }
+
+        private static void WriteTrx(string arguments, string trx)
+        {
+            var prefix = System.Text.RegularExpressions.Regex.Match(arguments, "LogFilePrefix=([0-9a-f]+)").Groups[1].Value;
+            var resultsDir = System.Text.RegularExpressions.Regex.Match(arguments, "--results-directory \"([^\"]+)\"").Groups[1].Value;
+            File.WriteAllText(Path.Combine(resultsDir, prefix + "_net10.0_1.trx"), trx);
+        }
 
         private static string CannedTrx(string summaryOutcome, params (string Name, string Outcome)[] results)
             => "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
@@ -495,7 +618,7 @@ namespace AQueen.Tests.Engine
         // the loop's own run of the test command.
         private async Task<CriterionCommands> CommandsAfterAsync(Func<Task> change)
         {
-            var suite = await TestSuiteBaseline.CaptureAsync(Lister(), ProcessLauncher.Shared, _contract, RunTimeout, CancellationToken.None);
+            var suite = await CaptureSuiteAsync(Lister(), ProcessLauncher.Shared);
             await change();
             var loopRun = await ProcessLauncher.Shared.RunAsync(
                 ProcessLaunch.ForCommand(_contract.Environment.TestCommand, _workingDir, RunTimeout), CancellationToken.None);

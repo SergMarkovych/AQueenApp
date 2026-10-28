@@ -54,6 +54,16 @@ namespace AQueen.Tests.Data.Runs
                 all.Select(r => r.RunId).ToList(),
                 "GetAll must return runs most-recent-first by CreatedAt.");
 
+            // AB#857: a keyed run is found by its key with its follow-up lineage; the unique
+            // index refuses a second run with the same key (asserted on the unproxied index,
+            // whose exception the proxy would wrap).
+            var keyed = index.Register("keyed goal", "wd", idempotencyKey: "key-0123456789", followsRunId: running.RunId);
+            var byKey = index.FindByIdempotencyKey("key-0123456789");
+            Assert.AreEqual(keyed.RunId, byKey?.RunId);
+            Assert.AreEqual(running.RunId, byKey.FollowsRunId);
+            Assert.IsNull(index.FindByIdempotencyKey("key-never-used"));
+            Assert.ThrowsExactly<DuplicateIdempotencyKeyException>(() => real.Register("other goal", "wd", idempotencyKey: "key-0123456789"));
+
             // Terminal transitions, each on its own run.
             index.MarkRunning(running.RunId);
             Assert.AreEqual(RunStatus.Running, index.Get(running.RunId).Status);
@@ -78,6 +88,18 @@ namespace AQueen.Tests.Data.Runs
             index.Complete(completed.RunId, MinimalOutcome(OutcomeResult.Success));
             Assert.AreEqual(RunStatus.Succeeded, index.Get(completed.RunId).Status);
             Assert.AreEqual(accepted, index.Get(completed.RunId).Acceptance);
+
+            // ADR-0025 Ship: Keep records from "not shipped" only, so a second Keep loses the
+            // compare; Discard of the kept run records from Kept and keeps the branch history.
+            var shippedAt = DateTimeOffset.Parse("2026-01-03T00:00:00Z");
+            var kept = new RunShip(ShipState.Kept, "aqueen/complete-goal", "main", new string('a', 40), shippedAt);
+            Assert.IsTrue(index.RecordShip(completed.RunId, kept, expected: null));
+            Assert.IsFalse(index.RecordShip(completed.RunId, kept, expected: null));
+            Assert.AreEqual(kept, index.Get(completed.RunId).Ship);
+            var discarded = kept with { State = ShipState.Discarded, ShippedAt = shippedAt.AddHours(1) };
+            Assert.IsTrue(index.RecordShip(completed.RunId, discarded, expected: ShipState.Kept));
+            Assert.AreEqual(discarded, index.Get(completed.RunId).Ship);
+            Assert.IsFalse(index.RecordShip("nonexistent", kept, expected: null));
 
             index.Fail(failed.RunId, "boom");
             var failedRecord = index.Get(failed.RunId);

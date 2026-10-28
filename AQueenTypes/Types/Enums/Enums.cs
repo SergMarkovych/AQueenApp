@@ -75,6 +75,18 @@ public enum GovernanceLane
     Light,
 }
 
+// AB#715 Phase 3: the run-code isolation a governed run executed under, always stamped on
+// outcome.json: isolated-attested on an attested host, non-isolated on every other host.
+[JsonConverter(typeof(JsonStringEnumConverter<RunIsolation>))]
+public enum RunIsolation
+{
+    [JsonStringEnumMemberName("non-isolated")]
+    NonIsolated,
+
+    [JsonStringEnumMemberName("isolated-attested")]
+    IsolatedAttested,
+}
+
 // ADR-0023 D3 F1-F6: the deterministic floor rules that raise a contract's effective
 // risk class.
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<RiskFloorRule>))]

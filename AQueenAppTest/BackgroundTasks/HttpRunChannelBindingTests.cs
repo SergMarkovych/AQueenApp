@@ -16,7 +16,9 @@ namespace AQueen.Tests.BackgroundTasks
     // through the same IRunChannelBinder a /goal uses — channel map, run topic,
     // completion registration, start ack — so UI/API runs report back. Without a
     // ChannelId the run is unbound, as before. Real binder, maps, index and notifier;
-    // the facade and Comms are hand-rolled doubles.
+    // the facade and Comms are hand-rolled doubles. AB#857: the request records the
+    // binding; the Comms calls (topic, ack) are announced off the request path, which
+    // these tests drive with AnnounceQueuedAsync.
     [TestClass]
     public class HttpRunChannelBindingTests
     {
@@ -36,6 +38,7 @@ namespace AQueen.Tests.BackgroundTasks
                 WorkingDir = "D:/Git/Repo",
                 ChannelId = "approvals",
             }).ConfigureAwait(false);
+            await fixture.AnnounceQueuedAsync().ConfigureAwait(false);
 
             // Assert — accepted, then bound exactly like a /goal run.
             Assert.IsInstanceOfType<AcceptedAtActionResult>(response);
@@ -64,9 +67,11 @@ namespace AQueen.Tests.BackgroundTasks
                 Goal = "make the build green",
                 WorkingDir = "D:/Git/Repo",
             }).ConfigureAwait(false);
+            await fixture.AnnounceQueuedAsync().ConfigureAwait(false);
 
             // Assert — accepted, nothing registered, no topic, no Telegram traffic.
             Assert.IsInstanceOfType<AcceptedAtActionResult>(response);
+            Assert.IsFalse(fixture.Announcements.TryDequeue(out _), "an unbound run is not announced");
             Assert.AreEqual(0, fixture.Notifier.GetRegisteredRunIds().Count);
             Assert.IsNull(fixture.ChannelMap.Get(RunId));
             Assert.IsNull(fixture.TopicMap.GetThreadId(RunId));
@@ -90,6 +95,7 @@ namespace AQueen.Tests.BackgroundTasks
                 Goal = "make the build green",
                 ProjectId = "01HV0M5W2K7Z3PXY7ZB9C0NTR1",
             }).ConfigureAwait(false);
+            await fixture.AnnounceQueuedAsync().ConfigureAwait(false);
 
             // Assert
             Assert.IsInstanceOfType<AcceptedAtActionResult>(response);
@@ -114,6 +120,7 @@ namespace AQueen.Tests.BackgroundTasks
                 WorkingDir = "D:/Git/Repo",
                 ChannelId = "approvals",
             }).ConfigureAwait(false);
+            await fixture.AnnounceQueuedAsync().ConfigureAwait(false);
 
             // Assert — the owner got the result, and no binding is left behind.
             Assert.IsInstanceOfType<AcceptedAtActionResult>(response);
@@ -124,6 +131,38 @@ namespace AQueen.Tests.BackgroundTasks
                 "A run already terminal when bound must not be left registered.");
             Assert.IsNull(fixture.TopicMap.GetThreadId(runId), "The run's topic mapping must be dropped.");
             Assert.IsNull(fixture.ChannelMap.Get(runId), "The run's channel binding must be dropped.");
+        }
+
+        // AB#857 root cause: POST /api/runs awaited the topic create and the start ack
+        // (each up to RunChannelBinder.CommsCallTimeout), so a slow Comms held a dashboard
+        // start past its 15 s fetch timeout. The start now answers once the binding is
+        // recorded; the Comms calls follow in the background.
+        [TestMethod]
+        public async Task StartRun_WithChannelId_AnswersWithoutWaitingForComms()
+        {
+            // Retrieve — a Comms that never answers.
+            var fixture = new Fixture();
+            fixture.Comms.HangNotify = true;
+            var controller = fixture.BuildController();
+
+            // Capture
+            var start = controller.StartRun(new RunRequestDto
+            {
+                Goal = "make the build green",
+                WorkingDir = "D:/Git/Repo",
+                ChannelId = "approvals",
+            });
+            var finished = await Task.WhenAny(start, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
+
+            // Assert — answered at once, already bound and registered; the ack is queued.
+            Assert.AreSame(start, finished, "POST /api/runs must not wait on Comms");
+            Assert.IsInstanceOfType<AcceptedAtActionResult>(await start.ConfigureAwait(false));
+            Assert.AreEqual("approvals", fixture.ChannelMap.Get(RunId));
+            Assert.AreEqual("approvals", fixture.Bindings.Get(RunId)?.ChannelId);
+            CollectionAssert.Contains(fixture.Notifier.GetRegisteredRunIds().ToList(), RunId);
+            Assert.IsTrue(fixture.Announcements.TryDequeue(out var queued));
+            Assert.AreEqual(RunId, queued.RunId);
+            Assert.AreEqual(0, fixture.Comms.Notifications.Count);
         }
 
         private sealed class Fixture
@@ -156,18 +195,30 @@ namespace AQueen.Tests.BackgroundTasks
 
             public OwnerRunCompletionNotifier Notifier { get; }
 
+            public RunAnnouncementQueue Announcements { get; } = new();
+
             public RunsController BuildController(string runId = RunId, TelegramStubRunFacade facade = null)
+                => new(facade ?? new TelegramStubRunFacade { NextRunId = runId }, shipFacade: null, Binder(), Announcements);
+
+            // What RunAnnouncementService does, one queued run at a time.
+            public async Task AnnounceQueuedAsync()
+            {
+                while (Announcements.TryDequeue(out var announcement))
+                {
+                    await Binder().AnnounceAsync(announcement.RunId, announcement.Goal, announcement.ChannelId, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+
+            private RunChannelBinder Binder()
                 => new(
-                    facade ?? new TelegramStubRunFacade { NextRunId = runId },
-                    new RunChannelBinder(
-                        Comms,
-                        TopicMap,
-                        ChannelMap,
-                        Notifier,
-                        Index,
-                        Bindings,
-                        _options,
-                        NullLogger<RunChannelBinder>.Instance));
+                    Comms,
+                    TopicMap,
+                    ChannelMap,
+                    Notifier,
+                    Index,
+                    Bindings,
+                    _options,
+                    NullLogger<RunChannelBinder>.Instance);
         }
     }
 }

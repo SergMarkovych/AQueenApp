@@ -9,8 +9,8 @@ namespace AQueen.App.Engine.Runtime;
 
 // AB#861: the run-start state an ExitCodeCheck with RequireBaselineTests is graded against:
 // the tests each such command listed, and the test-relevant shape of every project file.
-// Journaled at step 0 like FileBaseline, so a resume grades against the pre-edit suite and
-// never against a tree the agent already changed.
+// AB#766: it is read from the run's one run-start capture (JournaledRunStartBaseline, step 0),
+// so a resume grades against the pre-edit suite and never against a tree the agent changed.
 internal sealed record TestSuiteBaseline(IReadOnlyList<CommandListing> Listings, IReadOnlyList<ProjectShape> Projects)
 {
     public static TestSuiteBaseline None { get; } = new([], []);
@@ -29,41 +29,6 @@ internal sealed record TestSuiteBaseline(IReadOnlyList<CommandListing> Listings,
             .ToList();
     }
 
-    // Lists each RequireBaselineTests command in the working dir and, when it listed tests,
-    // runs it once with the host TRX logger, so a test skipped at run start (NotExecuted)
-    // is known (one at a time: the runs build in one tree). Reads the project files first.
-    // Call it before the agent acts.
-    public static async Task<TestSuiteBaseline> CaptureAsync(IKnownTestsLister lister, IProcessLauncher launcher, ExecutionContract contract, TimeSpan? cap, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(lister);
-        ArgumentNullException.ThrowIfNull(launcher);
-        ArgumentNullException.ThrowIfNull(contract);
-        var commands = CommandsOf(contract);
-        if (commands.Count == 0)
-        {
-            return None;
-        }
-
-        var workingDir = contract.Environment.WorkingDir;
-        var projects = ProjectShapes.Capture(workingDir);
-        var listings = new List<CommandListing>(commands.Count);
-        foreach (var command in commands)
-        {
-            var listing = await lister.ListAsync(command, workingDir, cap, ct).ConfigureAwait(false);
-            var startRun = listing.Listed
-                ? await CriterionCommands.RunAsync(launcher, command, workingDir, cap ?? CriterionCommands.DefaultRunTimeout, ct).ConfigureAwait(false)
-                : null;
-            listings.Add(new CommandListing(command, listing, startRun));
-        }
-
-        return new TestSuiteBaseline(listings, projects);
-    }
-
-    // For a run resumed on an edited tree with no run-start suite on record: every listing is
-    // unavailable (with the reason) and no project file is compared.
-    public static TestSuiteBaseline Unrecorded(ExecutionContract contract, string reason)
-        => new([.. CommandsOf(contract).Select(c => new CommandListing(c, KnownTestsListing.Unavailable(reason)))], []);
-
     // Unavailable when the command was not listed at run start (no baseline was captured).
     public KnownTestsListing ListingFor(string command)
     {
@@ -80,8 +45,8 @@ internal sealed record TestSuiteBaseline(IReadOnlyList<CommandListing> Listings,
     }
 }
 
-// StartRun: the command's TRX run at run start (null when it listed no test, or in a journal
-// written before it was recorded).
+// StartRun: the command's TRX run at run start (null when it was not run with the TRX logger,
+// or in a journal written before it was recorded).
 internal sealed record CommandListing(string Command, KnownTestsListing Listing, CriterionRun StartRun = null);
 
 // Path: the project file relative to the working dir, '/'-separated. Facts: the parts of it

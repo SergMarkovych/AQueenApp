@@ -44,6 +44,16 @@ namespace AQueenApp
                     logger.LogInformation("Approval gate: gated action kinds = {GatedActionKinds}.", string.Join(", ", ApprovalGating.Effective(gatedKinds)));
                 }
 
+                // AB#715 Phase 3: reading the options validates them, so the bench-only switch on a
+                // host that is not Development fails here, before the migration below.
+                var laneOptions = scope.ServiceProvider.GetRequiredService<IOptions<GovernanceLaneOptions>>().Value;
+                if (scope.ServiceProvider.GetRequiredService<BenchNonIsolatedSwitch>().Present)
+                {
+                    logger.LogWarning(
+                        "{Switch} is ON (bench only): the Light lane runs WITHOUT run-code isolation (AB#845) and every governed run is stamped non-isolated. Light lane enabled: {LightLaneEnabled}.",
+                        BenchNonIsolatedSwitch.Argument, laneOptions.LightLaneEnabled);
+                }
+
                 // AB#809: the run working-dir allowlist. Off is a back-compat default, so
                 // say so loudly; on, flag an inbox default that /goal runs would be denied.
                 var workingDirPolicy = scope.ServiceProvider.GetRequiredService<IWorkingDirPolicy>();
@@ -136,8 +146,14 @@ namespace AQueenApp
             }
         }
 
-        public static IHostBuilder CreateHostBuilder(string[] args) =>
-            Host.CreateDefaultBuilder(args)
+        // AB#715 Phase 3: the bench-only --bench-non-isolated switch is taken from the host's own
+        // args and removed before the configuration providers see them, so neither appsettings nor
+        // env vars nor a config-style argument can set it; the result is a singleton.
+        public static IHostBuilder CreateHostBuilder(string[] args)
+        {
+            var benchSwitch = BenchNonIsolatedSwitch.FromArgs(args ?? [], out var hostArgs);
+            return Host.CreateDefaultBuilder(hostArgs)
+                .ConfigureServices(services => services.AddSingleton(benchSwitch))
                 .ConfigureWebHostDefaults(webBuilder =>
                 {
                     webBuilder.UseStartup<Startup>();
@@ -150,5 +166,6 @@ namespace AQueenApp
                     options.ValidateScopes = context.HostingEnvironment.IsDevelopment();
                     options.ValidateOnBuild = true;
                 });
+        }
     }
 }

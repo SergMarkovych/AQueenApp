@@ -617,6 +617,9 @@ namespace AQueen.Tests.Engine
 
             public KillAfterFirstRestoreCompensator(RunStore runStore) => _runStore = runStore;
 
+            public Task RollbackGuardedAsync(Ulid runId, string workingDir, Func<string, string, bool> mayTouch, CancellationToken ct)
+                => throw new NotSupportedException();
+
             public async Task RollbackAsync(Ulid runId, string workingDir, CancellationToken ct)
             {
                 var log = await _runStore.ReadCompensationLogAsync(runId, ct).ConfigureAwait(false);

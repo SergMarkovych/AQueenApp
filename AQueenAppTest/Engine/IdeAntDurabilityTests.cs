@@ -73,7 +73,7 @@ namespace AQueen.Tests.Engine
 
             var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEquivalent(
-                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
+                new[] { (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
                 journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
                 "Pass 1 must journal the step-0 baseline + observe, step 1's clock/model/compensation-snapshot/action/verify (AB#529: a side-effecting edit captures its before-image), and step 2's clock (written before the step-2 model call faults).");
 
@@ -310,7 +310,7 @@ namespace AQueen.Tests.Engine
 
             var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEquivalent(
-                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model"), (1, "ask_owner"), (2, "clock") },
+                new[] { (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model"), (1, "ask_owner"), (2, "clock") },
                 journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
                 "Pass 1 must journal the step-0 baseline + observe, step 1's clock/model/ask_owner, and step 2's clock (written before the step-2 model call faults).");
 
@@ -363,7 +363,7 @@ namespace AQueen.Tests.Engine
 
             var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEquivalent(
-                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model"), (1, "approval"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
+                new[] { (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model"), (1, "approval"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
                 journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
                 "Pass 1 must journal step 1's approval BEFORE its compensation-snapshot and action — the gate decision is durable.");
 
@@ -496,7 +496,7 @@ namespace AQueen.Tests.Engine
 
             var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEquivalent(
-                new[] { (0, "baseline"), (0, "verify"), (1, "clock"), (1, "model") },
+                new[] { (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model") },
                 journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
                 "An un-resolved ask_owner is NOT journaled: only the step-0 baseline + observe and step 1's clock/model are present (the await died before the ask_owner append).");
 
@@ -577,8 +577,10 @@ namespace AQueen.Tests.Engine
 
             public RunRecord Get(string runId) => _records.Find(r => r.RunId == runId);
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
                 => throw new NotSupportedException();
+
+            public RunRecord FindByIdempotencyKey(string idempotencyKey) => throw new NotSupportedException();
 
             public bool MarkRunning(string runId) => throw new NotSupportedException();
 
@@ -604,6 +606,8 @@ namespace AQueen.Tests.Engine
             public bool ResumePaused(string runId) => throw new NotSupportedException();
 
             public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false) => throw new NotSupportedException();
+
+            public bool RecordShip(string runId, RunShip ship, AQueen.Messages.ShipState? expected) => throw new NotSupportedException();
         }
 
         private IdeAnt BuildAnt(IModelGateway gateway, SpyEditFileHandler spyEdit, RunStore runStore)

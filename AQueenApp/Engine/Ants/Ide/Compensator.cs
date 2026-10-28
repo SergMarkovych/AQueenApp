@@ -20,7 +20,20 @@ public sealed class Compensator : ICompensator
         _runStore = runStore;
     }
 
-    public async Task RollbackAsync(Ulid runId, string workingDir, CancellationToken ct)
+    public Task RollbackAsync(Ulid runId, string workingDir, CancellationToken ct)
+        => ReplayAsync(runId, workingDir, mayTouch: null, ct);
+
+    public Task RollbackGuardedAsync(Ulid runId, string workingDir, Func<string, string, bool> mayTouch, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(mayTouch);
+        return ReplayAsync(runId, workingDir, mayTouch, ct);
+    }
+
+    // mayTouch null: the AB#529 rollback, unchanged (failures surface as they are). Set: it is
+    // asked right before each rewrite or delete, and a failed replace or delete is reported
+    // as CompensationBlockedException naming the file. A replace that fails never leaves its
+    // .comp.tmp behind.
+    private async Task ReplayAsync(Ulid runId, string workingDir, Func<string, string, bool> mayTouch, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(workingDir);
 
@@ -35,26 +48,30 @@ public sealed class Compensator : ICompensator
                 continue;
             }
 
-            if (entry.ExistedBefore)
+            if (!entry.ExistedBefore && !File.Exists(fullPath))
             {
-                var bytes = entry.PriorContentBase64 is null
-                    ? Array.Empty<byte>()
-                    : Convert.FromBase64String(entry.PriorContentBase64);
-                var dir = Path.GetDirectoryName(fullPath);
-                if (dir != null)
-                {
-                    Directory.CreateDirectory(dir);
-                }
-
-                var tmp = Path.Combine(
-                    Path.GetDirectoryName(fullPath)!,
-                    $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.comp.tmp");
-                await File.WriteAllBytesAsync(tmp, bytes, ct).ConfigureAwait(false);
-                File.Move(tmp, fullPath, overwrite: true);
+                continue;
             }
-            else if (File.Exists(fullPath))
+
+            if (mayTouch is not null && !mayTouch(entry.FilePath, fullPath))
             {
-                File.Delete(fullPath);
+                throw new CompensationBlockedException(entry.FilePath, locked: false);
+            }
+
+            try
+            {
+                if (entry.ExistedBefore)
+                {
+                    await RestoreAsync(entry, fullPath, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    File.Delete(fullPath);
+                }
+            }
+            catch (Exception ex) when (mayTouch is not null && ex is IOException or UnauthorizedAccessException)
+            {
+                throw new CompensationBlockedException(entry.FilePath, locked: true, ex);
             }
 
             RemoveCreatedDirectories(workingDir, entry.CreatedDirectories);
@@ -88,6 +105,40 @@ public sealed class Compensator : ICompensator
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
             }
+        }
+    }
+
+    private static async Task RestoreAsync(CompensationEntry entry, string fullPath, CancellationToken ct)
+    {
+        var bytes = entry.PriorContentBase64 is null
+            ? Array.Empty<byte>()
+            : Convert.FromBase64String(entry.PriorContentBase64);
+        var dir = Path.GetDirectoryName(fullPath);
+        if (dir != null)
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var tmp = Path.Combine(
+            Path.GetDirectoryName(fullPath)!,
+            $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.comp.tmp");
+        await File.WriteAllBytesAsync(tmp, bytes, ct).ConfigureAwait(false);
+        try
+        {
+            File.Move(tmp, fullPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            try
+            {
+                File.Delete(tmp);
+            }
+            catch (IOException)
+            {
+                // The original failure is the one to report.
+            }
+
+            throw;
         }
     }
 }

@@ -41,9 +41,9 @@ public sealed record ProcessLaunch
     // The variables the child starts from. Null: the host's environment.
     public IReadOnlyDictionary<string, string> Environment { get; init; }
 
-    // Variables of that environment to withhold from the child. Default: the AB#818
-    // repo-code scrub.
-    public Func<string, bool> WithholdVariable { get; init; } = ChildEnvironment.IsSecret;
+    // Variables of that environment to withhold from the child. Default: the AB#818 /
+    // AB#831 repo-code allowlist (everything ChildEnvironment.IsInherited refuses).
+    public Func<string, bool> WithholdVariable { get; init; } = name => !ChildEnvironment.IsInherited(name);
 
     // Set on the child's environment after the scrub.
     public IReadOnlyDictionary<string, string> EnvironmentOverrides { get; init; }

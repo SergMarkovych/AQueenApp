@@ -188,7 +188,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IRunPhaseRecorder>(),
             sp.GetRequiredService<IOptions<ContractBudgetOptions>>(),
             sp.GetRequiredService<IProcessLauncher>(),
-            sp.GetRequiredService<IKnownTestsLister>()));
+            sp.GetRequiredService<IKnownTestsLister>(),
+            sp.GetRequiredService<IRunStartBaseline>()));
 
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
@@ -206,6 +207,11 @@ public static partial class ServicesExtensions
         services.AddScoped<IContractCompilerLive, ContractCompilerLive>();
         services.AddHostedService<LiveCompilerStartupGuard>();
         services.AddSingleton<IKnownTestsLister, DotnetKnownTestsLister>();
+
+        // AB#766 (ADR-0022 Phase 5 precondition): the run-start test baseline. Stateless; the
+        // snapshot lives in the run's journal, so the Live compile and IdeAnt in one run scope
+        // (or across a resume) read the same capture. Scoped like the run's other roles.
+        services.AddScoped<IRunStartBaseline, JournaledRunStartBaseline>();
 
         // AB#751 / ADR-0015: governance-controlled acceptance policy (L2 threshold,
         // sample rate, ensemble aggregation, version). Bound from configuration; the
@@ -227,6 +233,7 @@ public static partial class ServicesExtensions
         // per-run Queen (submit) and the hosted drain (LightLaneAuditService); it keys the
         // sample and signs pending markers with the ledger signer. The auditor is scoped like
         // the Critic it drives, resolved per audit from its own scope.
+        services.AddSingleton<ILowRiskCorroboration, NoLowRiskCorroboration>();
         services.AddSingleton<LightLaneAuditQueue>();
         services.AddSingleton<ILightLaneAuditQueue>(sp => sp.GetRequiredService<LightLaneAuditQueue>());
         services.AddScoped<ILightLaneAuditor, LightLaneAuditor>();
