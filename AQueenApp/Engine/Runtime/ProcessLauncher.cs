@@ -132,7 +132,7 @@ internal sealed class ProcessLauncher : IProcessLauncher
             }
         }
 
-        var withhold = launch.WithholdVariable ?? ChildEnvironment.IsSecret;
+        var withhold = launch.WithholdVariable ?? (name => !ChildEnvironment.IsInherited(name));
         foreach (var name in environment.Keys.Where(withhold).ToList())
         {
             environment.Remove(name);
