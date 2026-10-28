@@ -200,6 +200,45 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, true), call.Summary);
         }
 
+        // The Queen records the row's verdict only after sealing acceptance.json, so a row with a
+        // verdict and no acceptance.json means the file was deleted: the row moves to review.
+        [TestMethod]
+        public async Task LightLaneAudit_Rederive_DeletedAcceptance_RecordedRun_RecordsTheUnverifiedRowSummary()
+        {
+            // Arrange
+            var acceptance = new RecordingAcceptanceRecorder();
+            var (runStore, runId) = await RunSignedLightRunAsync(acceptance).ConfigureAwait(false);
+            Assert.AreEqual(AcceptanceVerdict.Accepted, acceptance.Calls.Last(c => c.RunId == runId).Summary.Verdict, "precondition");
+            File.Delete(Path.Combine(runStore.RunDirectory(runId), "acceptance.json"));
+
+            // Act
+            var rederived = await LightLanes.Queue(runStore, acceptance: acceptance).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived);
+            var last = acceptance.Calls.Last(c => c.RunId == runId);
+            Assert.AreEqual(RecordingAcceptanceRecorder.Record, last.Op);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, false), last.Summary);
+        }
+
+        // A run with no recorded verdict and no acceptance.json is mid-flight or was never decided.
+        [TestMethod]
+        public async Task LightLaneAudit_Rederive_NoAcceptance_UnrecordedRun_IsLeftAlone()
+        {
+            // Arrange
+            var runStore = SignedLightLaneStore();
+            var runId = Ulid.New();
+            Directory.CreateDirectory(runStore.RunDirectory(runId));
+            var acceptance = new RecordingAcceptanceRecorder();
+
+            // Act
+            var rederived = await LightLanes.Queue(runStore, acceptance: acceptance).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived);
+            Assert.AreEqual(0, acceptance.Calls.Count);
+        }
+
         // A Full-lane run whose sealed decision proves L2 ran needs no Light-lane audit, outcome or not.
         [TestMethod]
         public async Task LightLaneAudit_Rederive_UnreadableOutcome_FullLaneRun_WritesNoAudit()
@@ -227,12 +266,13 @@ namespace AQueen.Tests.Engine
         private RunStore SignedLightLaneStore()
             => new(_runsRoot, ChainSigner(), new HmacOutcomeSigner(ChainSigner()));
 
-        private async Task<(RunStore Store, Ulid RunId)> RunSignedLightRunAsync()
+        private async Task<(RunStore Store, Ulid RunId)> RunSignedLightRunAsync(IRunAcceptanceRecorder acceptance = null)
         {
             var runStore = SignedLightLaneStore();
             var queen = BuildQueen(
                 new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),
-                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: LightLanes.Queue(runStore, sampleRate: 1.0));
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: LightLanes.Queue(runStore, sampleRate: 1.0),
+                acceptance: acceptance);
             var runId = Ulid.New();
             var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
             Assert.AreEqual(OutcomeResult.Success, outcome.Result, "precondition: " + outcome.CriticNotes);

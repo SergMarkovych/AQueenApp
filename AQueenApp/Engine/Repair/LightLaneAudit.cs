@@ -171,6 +171,13 @@ public sealed class LightLaneAuditQueue(
         // outcome.json is not the gate: deleting it must not skip the audit.
         if (!File.Exists(Path.Combine(runStore.RunDirectory(runId), "acceptance.json")))
         {
+            // The Queen records the row's verdict only after sealing acceptance.json, so a row
+            // with a verdict and no file means the file was deleted: the row moves to review.
+            if (acceptance.Recorded(runId) is not null)
+            {
+                logger.LogError("Run {RunId} has a recorded acceptance verdict but no acceptance.json; it is served for human review.", runId);
+                await RecordServedAsync(runId, ct).ConfigureAwait(false);
+            }
             return null;
         }
 
