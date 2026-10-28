@@ -30,6 +30,10 @@ public sealed record RunStartBaseline
 
     public IReadOnlyList<string> TestIds { get; init; } = [];
 
+    // The listing ran and named no test: the working dir has no tests yet. Captured is then
+    // false (zero tests run is no evidence), but a new test cannot pass before it exists.
+    public bool NoTestsAtStart { get; init; }
+
     // The run-start TRX outcomes of the test command's run; null when no TRX was read.
     public IReadOnlyList<string> PassedTests { get; init; }
 

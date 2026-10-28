@@ -411,6 +411,16 @@ public sealed class ContractCompiler
         List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
     {
         var exact = context.Baseline.Verdict(criterion.Check);
+        if (exact == BaselineVerdict.Unknown
+            && context.NoTestsAtStart
+            && criterion.Check is ExitCodeCheck newTest
+            && TriviallyTrueCriteria.HasFilter(newTest)
+            && TriviallyTrueCriteria.WithinRunTestsBound(newTest, runTests)
+            && IsNewTestCriterion(criterion, deliverables))
+        {
+            // The working dir has no test, so a new test's filter matches nothing before the work.
+            return BaselineVerdict.Red;
+        }
         if (exact != BaselineVerdict.Unknown
             || criterion.Check is not ExitCodeCheck exitCode
             || context.KnownTestsUnavailable

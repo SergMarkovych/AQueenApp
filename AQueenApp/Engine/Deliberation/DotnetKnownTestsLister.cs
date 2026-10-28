@@ -9,8 +9,8 @@ namespace AQueen.App.Engine.Deliberation;
 // ADR-0022 Phase 4: runs "<test command> --list-tests" in the working dir with the criterion-run
 // bound of AB#843 (ContractBudget:CriterionRunTimeoutMinutes, optionally capped lower; no shell,
 // host secrets scrubbed, the whole process tree in a kill-on-close job: IProcessLauncher, AB#845).
-// A non-zero exit, a timeout or an output with no test names is Unavailable, never an empty
-// "listed" set.
+// A non-zero exit or a timeout is Unavailable. AB#766: a listing that exited 0 and named no
+// test is listed with an empty set (a repo with no tests yet).
 public sealed class DotnetKnownTestsLister(IOptions<ContractBudgetOptions> budgets, ILogger<DotnetKnownTestsLister> logger, IProcessLauncher launcher = null) : IKnownTestsLister
 {
     private const string ListedHeader = "The following Tests are available:";
@@ -44,8 +44,14 @@ public sealed class DotnetKnownTestsLister(IOptions<ContractBudgetOptions> budge
                 return Unavailable($"listing exited {outcome.ExitCode}");
             }
 
+            // AB#766: a listing that ran and named no test is a repo with no tests (listed, empty),
+            // not a failure. Callers that need tests check the count (TestSuiteBaseline fallbacks).
             var tests = Parse(outcome.Stdout);
-            return tests.Count == 0 ? Unavailable("listing named no tests") : new KnownTestsListing(true, tests, null);
+            if (tests.Count == 0)
+            {
+                logger.LogInformation("Listing the tests in {WorkingDir} named no test.", workingDir);
+            }
+            return new KnownTestsListing(true, tests, null);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

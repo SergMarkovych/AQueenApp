@@ -207,6 +207,7 @@ public sealed class JournaledRunStartBaseline : IRunStartBaseline
             Output = capture.Output ?? legacy?.TrimmedOutput,
             TestsListed = listed,
             TestIds = listed ? listing.Tests : [],
+            NoTestsAtStart = listing is { Listed: true, Tests.Count: 0 },
             PassedTests = trxRead ? startRun.PassedTests ?? [] : null,
             FailedTests = trxRead ? startRun.FailedTests ?? [] : null,
             Suite = suite,
@@ -226,9 +227,13 @@ public sealed class JournaledRunStartBaseline : IRunStartBaseline
         {
             return "the run-start test run recorded no exit code";
         }
-        if (listing is not { Listed: true, Tests.Count: > 0 })
+        if (listing is { Listed: true, Tests.Count: 0 })
         {
-            return $"the run-start listing named no tests ({listing?.Failure ?? "none"})";
+            return "the run-start listing named no test (the working dir has none yet)";
+        }
+        if (listing is not { Listed: true })
+        {
+            return $"the run-start listing failed ({listing?.Failure ?? "none"})";
         }
         if (startRun is not { RanTests: not null })
         {

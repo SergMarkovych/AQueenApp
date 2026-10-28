@@ -215,6 +215,70 @@ namespace AQueen.Tests.Engine
             ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome);
         }
 
+        // --- a repo with no tests (round-2 review of #237) ---
+
+        [TestMethod]
+        public async Task NoTestsAtStart_ANewTestFilter_CannotPassBeforeTheWork_BindsTheGoal_Compiles()
+        {
+            // Retrieve
+            var draft = AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass(), NewRegressionTest("dotnet test --filter NegativeAdd"));
+            var compiler = ContractCompilerTests.NewCompiler(AmbiguityTriggerTests.Gateway(draft));
+
+            // Capture
+            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, RegressionIntent, NoTests()).ConfigureAwait(false);
+
+            // Assert
+            ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome);
+        }
+
+        [TestMethod]
+        public async Task NoTestsAtStart_APlainSuiteRun_PassesOnNothing_Clarifies()
+        {
+            // Retrieve
+            var compiler = ContractCompilerTests.NewCompiler(AmbiguityTriggerTests.Gateway(ContractCompilerTests.ValidDraft()));
+
+            // Capture
+            var outcome = await AmbiguityTriggerTests.CompileAsync(compiler, "Add tests to this untested repo", NoTests()).ConfigureAwait(false);
+
+            // Assert
+            AmbiguityTriggerTests.AssertClarify(outcome, AmbiguityTrigger.UnverifiableCriterion);
+        }
+
+        [TestMethod]
+        [DataRow(0, "The following Tests are available:\n", true)]
+        [DataRow(0, "  Calc -> C:\\src\\Calc\\bin\\Calc.dll\n", true)]
+        [DataRow(1, "error MSB1003: Specify a project or solution file.", false)]
+        public async Task Lister_ASuccessfulListingOfNoTests_IsListedEmpty_AFailedOneIsUnavailable(int exitCode, string stdout, bool listed)
+        {
+            // Retrieve
+            var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, ScriptedLauncher.Exits(exitCode, stdout));
+
+            // Capture
+            var listing = await lister.ListAsync(TestCommand, _runsRoot, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(listed, listing.Listed, listing.Failure);
+            Assert.AreEqual(0, listing.Tests.Count);
+        }
+
+        [TestMethod]
+        [DataRow(0)]
+        [DataRow(8)]
+        public async Task Capture_NoTestsAtStart_IsListedEmpty_ButNeverGreenOrRed(int exitCode)
+        {
+            // Retrieve: VSTest exits 0 when no test is available; Microsoft.Testing.Platform exits 8.
+            var runStore = new RunStore(_runsRoot);
+            var launcher = ScriptedLauncher.Suite(exitCode, "No test is available");
+
+            // Capture
+            var snapshot = await Seam(runStore, launcher).CaptureAsync(Ulid.New(), TestCommand, [TestCommand], _runsRoot, point: 0, listTests: true, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(snapshot.NoTestsAtStart);
+            Assert.IsFalse(snapshot.Captured, "zero tests run is no evidence the suite is green or red");
+            Assert.AreEqual(BaselineVerdict.Unknown, snapshot.ToTestBaseline().Verdict(new ExitCodeCheck(TestCommand, 0)));
+        }
+
         // --- the seam: one capture per point, replayed ---
 
         [TestMethod]
@@ -425,6 +489,13 @@ namespace AQueen.Tests.Engine
             {
                 Baseline = TestBaseline.FromRun(new Dictionary<string, int>(StringComparer.Ordinal) { [TestCommand] = exitCode }, passed, failed),
                 KnownTests = [AddPositive, AddZero],
+            };
+
+        private static CompileContext NoTests()
+            => CompileContext.Default with
+            {
+                BaselineUnavailable = true,
+                NoTestsAtStart = true,
             };
 
         private static CompileContext Unavailable()

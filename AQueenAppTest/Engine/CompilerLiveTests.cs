@@ -989,6 +989,50 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        [DataRow(0)]
+        [DataRow(8)]
+        public async Task Live_AddTestsToAnUntestedRepo_ANewTestFilter_Compiles(int exitCode)
+        {
+            // Retrieve: ADR-0025 NewApp / Feature: the repo has no test at all.
+            var launcher = ScriptedLauncher.Suite(exitCode, "No test is available");
+            var draft = new JsonObject
+            {
+                ["goal"] = "add a regression test for Calc.Add",
+                ["successCriteria"] = new JsonArray
+                {
+                    ContractCompilerTests.Criterion("negative-add-regression-test", "the new regression test for negative Add passes", ContractCompilerTests.ExitCodeCheck("dotnet test --filter NegativeAdd", 0)),
+                },
+            };
+            var harness = Harness(Script(draft), configure: o => o.ClarifyTimeoutSeconds = 1, launcher: launcher);
+
+            // Capture
+            var outcome = await harness.Queen.RunAsync(Ulid.New(), "Add tests to this untested repo: add a regression test for Calc.Add.", WorkingDir(), null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            Assert.AreEqual(0, harness.Comms.Sent.Count, "a new test cannot pass before it exists, so it binds the goal");
+            CollectionAssert.AreEqual(new[] { "negative-add-regression-test" }, harness.Ant.Contract.SuccessCriteria.Select(c => c.Id).ToArray());
+        }
+
+        [TestMethod]
+        [DataRow(0)]
+        [DataRow(8)]
+        public async Task Live_UntestedRepo_APlainSuiteRunDoesNotBind_Clarifies(int exitCode)
+        {
+            // Retrieve
+            var launcher = ScriptedLauncher.Suite(exitCode, "No test is available");
+            var harness = Harness(Script(TestsPassOnlyDraft()), configure: o => o.ClarifyTimeoutSeconds = 1, launcher: launcher);
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<ClarifyTimedOutException>(
+                () => harness.Queen.RunAsync(Ulid.New(), "Add tests to this untested repo.", WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(harness.Ant.Invoked);
+            StringAssert.Contains(harness.Comms.Sent.Single().Text, "'tests-pass'");
+        }
+
+        [TestMethod]
         public async Task Live_TheCompileAndTheAntReadTheSameRunStartBaseline_FromOneTestRun()
         {
             // Retrieve

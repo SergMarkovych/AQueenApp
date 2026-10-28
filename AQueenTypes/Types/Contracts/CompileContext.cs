@@ -24,6 +24,10 @@ public sealed record CompileContext
     // baseline and could not, so nothing shows a machine check fails before the work. Trigger 1
     // fails closed: such a check binds the goal only when a pinned criterion or a new test does.
     public bool BaselineUnavailable { get; init; }
+
+    // AB#766: the run-start listing ran and named no test. A new test's filter then cannot pass
+    // before the work, so it binds the goal; a plain suite run passes on nothing and does not.
+    public bool NoTestsAtStart { get; init; }
 }
 
 public sealed record CompileScope(string Name, string WorkingDir, string ChannelId);

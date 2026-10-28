@@ -381,6 +381,7 @@ public sealed class ContractCompilerLive(
             KnownTestsUnavailable = !baseline.TestsListed,
             Baseline = baseline.ToTestBaseline(),
             BaselineUnavailable = !baseline.Captured,
+            NoTestsAtStart = baseline.NoTestsAtStart,
         };
         var intentHash = AcceptanceRefs.ContentRef(intent);
         CompileOutcome outcome;

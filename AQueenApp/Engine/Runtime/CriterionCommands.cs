@@ -160,7 +160,8 @@ internal sealed class CriterionCommands
             return Fail(command, shortfall);
         }
 
-        return ProjectViolations(strict: !listing.Listed) is not { Count: > 0 } violations
+        // An empty listing (no test at run start) keeps the unavailable-listing fallback.
+        return ProjectViolations(strict: listing is not { Listed: true, Tests.Count: > 0 }) is not { Count: > 0 } violations
             || Fail(command, "a project file changed which tests are built or run: " + string.Join("; ", violations));
     }
 
@@ -198,7 +199,7 @@ internal sealed class CriterionCommands
 
         var ran = (run.RanTests ?? []).ToHashSet(StringComparer.Ordinal);
         var passed = (run.PassedTests ?? []).ToHashSet(StringComparer.Ordinal);
-        if (listing is not { Listed: true })
+        if (listing is not { Listed: true, Tests.Count: > 0 })
         {
             return passed.Count > 0
                 ? null

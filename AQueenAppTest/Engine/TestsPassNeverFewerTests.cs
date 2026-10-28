@@ -502,6 +502,44 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(commands.FailureOf(TestsPass()), expected);
         }
 
+        // Round-2 review of #237: a listing that ran and named no tests is listed empty, yet the
+        // tests-pass check keeps the unavailable-listing fallback: zero tests never pass, and a
+        // project-file change is judged strictly.
+        [TestMethod]
+        [DataRow("zero-tests-at-the-end", "0 tests ran")]
+        [DataRow("project-file-changed", "changed beyond an added PackageReference or ProjectReference")]
+        public async Task UnifiedCapture_EmptyListing_KeepsTheStrictFallback(string change, string expected)
+        {
+            var runs = 0;
+            var launcher = new TestBase.ScriptedLauncher(launch =>
+            {
+                var arguments = launch.Arguments ?? string.Empty;
+                if (arguments.Contains("--list-tests", StringComparison.Ordinal))
+                {
+                    return new ProcessOutcome(0, "The following Tests are available:\n", string.Empty);
+                }
+                runs++;
+                WriteTrx(arguments, runs > 1 && change == "project-file-changed"
+                    ? TestBase.ScriptedLauncher.Trx("Completed", ("A.B.Added", "Passed"))
+                    : TestBase.ScriptedLauncher.Trx("Completed"));
+                return new ProcessOutcome(0, "No test is available", string.Empty);
+            });
+            var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher);
+            var suite = await CaptureSuiteAsync(lister, launcher);
+            if (change == "project-file-changed")
+            {
+                await AppendToCsprojAsync("  <PropertyGroup>\n    <LangVersion>latest</LangVersion>\n  </PropertyGroup>\n");
+            }
+            var commands = CriterionCommands.For(_contract, 0,
+                (command, ct) => CriterionCommands.RunAsync(launcher, command, _workingDir, RunTimeout, ct),
+                suite);
+
+            Assert.IsTrue(suite.ListingFor("dotnet test").Listed);
+            Assert.AreEqual(0, suite.ListingFor("dotnet test").Tests.Count);
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None));
+            StringAssert.Contains(commands.FailureOf(TestsPass()), expected);
+        }
+
         private static void WriteTrx(string arguments, string trx)
         {
             var prefix = System.Text.RegularExpressions.Regex.Match(arguments, "LogFilePrefix=([0-9a-f]+)").Groups[1].Value;
