@@ -59,6 +59,34 @@ function Assert-BenchCommsSafe {
     Write-Warning ("!!! -AllowLiveComms: this bench host talks to LIVE Comms at $CommsUrl. Every ask_owner will page the owner. !!!")
 }
 
+# The owner's live AQueen host listens on :5000 (scripts/run-local.ps1). A bench must never drive
+# it: runs would land in the owner's run list and page through its live Comms.
+$script:DefaultLiveHostUrl = 'http://localhost:5000'
+
+function Test-LiveHostUrl {
+    param([string] $Url, [string] $LiveHostUrl = $script:DefaultLiveHostUrl)
+    $e = ConvertTo-CommsEndpoint $Url
+    if (-not $e) { return $false }
+    foreach ($live in @($script:DefaultLiveHostUrl, $LiveHostUrl)) {
+        if ($live -and $e -eq (ConvertTo-CommsEndpoint $live)) { return $true }
+    }
+    return $false
+}
+
+function Assert-BenchApiBaseSafe {
+    [CmdletBinding()]
+    param([string] $ApiBase, [string] $LiveHostUrl = $script:DefaultLiveHostUrl, [switch] $AllowLiveHost)
+    if ([string]::IsNullOrWhiteSpace($ApiBase) -or -not (ConvertTo-CommsEndpoint $ApiBase)) {
+        throw "-ApiBase '$ApiBase' is not an absolute URL. Pass the bench host URL start-bench-host.ps1 printed."
+    }
+    if (-not (Test-LiveHostUrl -Url $ApiBase -LiveHostUrl $LiveHostUrl)) { return }
+    if (-not $AllowLiveHost) {
+        throw ("-ApiBase $ApiBase is the owner's LIVE host: the bench would run in the live run list and page through its live Comms. " +
+            "Refusing. Start a bench host with start-bench-host.ps1 and pass the URL it prints, or pass -AllowLiveHost to drive the live host on purpose.")
+    }
+    Write-Warning ("!!! -AllowLiveHost: this bench drives the owner's LIVE host at $ApiBase. Its runs and owner pages are real. !!!")
+}
+
 function Get-BenchHostEnvironment {
     [CmdletBinding()]
     param([string] $CommsUrl = $script:BenchDeadCommsUrl, [string] $LiveCommsUrl = $script:DefaultLiveCommsUrl, [switch] $AllowLiveComms)

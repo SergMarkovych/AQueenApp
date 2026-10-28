@@ -91,4 +91,7 @@ while ($true) {
     Start-Sleep -Seconds 2
 }
 Write-Host ("Bench host pid {0} on {1} (Light lane: {2}; Comms: {3})" -f $proc.Id, $spec.ApiBase, [bool]$BenchNonIsolated, $HostCommsUrl) -ForegroundColor Cyan
+Write-Host ("ApiBase: {0}" -f $spec.ApiBase) -ForegroundColor Green
+Write-Host ("run-bench.ps1 args: -ApiBase {0} -RunsRoot {1} -MemoryStorePath {2} -HostCommsUrl {3}" -f `
+    $spec.ApiBase, (Join-Path $HostDir 'runs'), (Join-Path $HostDir 'memory\store.jsonl'), $HostCommsUrl) -ForegroundColor Green
 [pscustomobject]@{ Pid = $proc.Id; ApiBase = $spec.ApiBase; HostDir = $HostDir; RunsRoot = Join-Path $HostDir 'runs'; MemoryStorePath = Join-Path $HostDir 'memory\store.jsonl'; HostCommsUrl = $HostCommsUrl }

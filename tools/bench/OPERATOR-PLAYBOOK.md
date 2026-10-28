@@ -38,7 +38,9 @@ Build once first: `dotnet build D:\git\AQueenApp\AQueenApp.slnx -c Debug -p:NuGe
 3. **Start the next inference server** per the section below.
 4. **Start the bench host** with the launcher line of that config. It returns
    once `/health` is green.
-5. **Run the bench** against the host's port, runs root and memory store.
+5. **Run the bench** with the `-ApiBase` / `-RunsRoot` / `-MemoryStorePath` / `-HostCommsUrl`
+   line the launcher printed. `-ApiBase` is required. The live host
+   (`localhost:5000`) is refused unless you pass `-AllowLiveHost`, which warns loudly.
 
 Run the launcher in a terminal, or redirect its output to a file; do not pipe
 it, because the host inherits the pipe.

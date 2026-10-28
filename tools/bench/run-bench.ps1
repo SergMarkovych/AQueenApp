@@ -33,7 +33,11 @@ param(
         'C06_NestedTransaction'
     ),
 
-    [string] $ApiBase = 'http://localhost:5000',
+    # AB#715: required, no default. Pass the bench host URL start-bench-host.ps1 prints; the
+    # owner's live host (localhost:5000, or -LiveHostUrl) is refused unless -AllowLiveHost.
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
+    [string] $ApiBase,
 
     # AB#555: which orchestrator the API routes the run to. Governed (default) is
     # the full Queen pipeline and reproduces today's exact behavior; APrime is the
@@ -123,7 +127,12 @@ param(
     # ask_owner would page the owner and park the run queue. -AllowLiveComms overrides, loudly.
     [string] $HostCommsUrl = 'http://127.0.0.1:9',
     [string] $LiveCommsUrl = 'http://localhost:5113',
-    [switch] $AllowLiveComms
+    [switch] $AllowLiveComms,
+
+    # AB#715: the owner's live host URL (localhost:5000 is always refused too). -AllowLiveHost is
+    # the only way to drive it, with a loud warning.
+    [string] $LiveHostUrl = 'http://localhost:5000',
+    [switch] $AllowLiveHost
 )
 
 $ErrorActionPreference = 'Stop'
@@ -138,6 +147,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'compile-shadow.ps1')
 # AB#715: a bench host never reaches the owner's live Comms. Preflight before any API call.
 . (Join-Path $PSScriptRoot 'bench-host.ps1')
+Assert-BenchApiBaseSafe -ApiBase $ApiBase -LiveHostUrl $LiveHostUrl -AllowLiveHost:$AllowLiveHost
 Assert-BenchCommsSafe -CommsUrl $HostCommsUrl -LiveCommsUrl $LiveCommsUrl -AllowLiveComms:$AllowLiveComms
 
 # pwsh -File passes array args as separate string tokens with literal commas;
@@ -377,6 +387,7 @@ $batchMeta = [ordered]@{
     projectRiskHint  = if ($ProjectRiskHint) { $ProjectRiskHint } else { $null }
     hostCommsUrl     = $HostCommsUrl
     allowLiveComms   = [bool]$AllowLiveComms
+    allowLiveHost    = [bool]$AllowLiveHost
     # AB#784: the code the batch actually ran against. Without this a result set is not
     # attributable: the GATE-B control arm of 2026-07-23 recorded model and config but no
     # version, so when the Critic verdict path changed under it (213bbaa made score-based

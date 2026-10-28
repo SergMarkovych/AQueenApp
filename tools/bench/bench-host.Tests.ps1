@@ -86,6 +86,20 @@ $x = Get-BenchHostLaunchSpec -Port 5101 -HostDir 'C:\b' -RepoRoot 'C:\repo' -Pro
 Assert-Equal 'http://localhost:8080' $x.Environment['LlamaCppSettings__BaseUrl'] 'other host settings pass through -ExtraEnv'
 Assert-Equal 'qwen3-8b-spec' $x.Environment['LlamaCppSettings__ModelLabel'] 'llamacpp model label'
 
+Write-Host 'live host detection (ApiBase)' -ForegroundColor Cyan
+foreach ($u in 'http://localhost:5000', 'http://127.0.0.1:5000/', 'http://[::1]:5000') {
+    Assert-True (Test-LiveHostUrl -Url $u) "$u is the live host"
+}
+Assert-True (Test-LiveHostUrl -Url 'http://myserver:7000' -LiveHostUrl 'http://myserver:7000/') 'a URL matching the configured live host URL is live'
+Assert-True (-not (Test-LiveHostUrl -Url 'http://localhost:5101')) 'a bench port is not the live host'
+Assert-Throws { Assert-BenchApiBaseSafe -ApiBase 'http://localhost:5000' } '*LIVE host*-AllowLiveHost*' 'ApiBase :5000 refuses'
+Assert-Throws { Assert-BenchApiBaseSafe -ApiBase '' } '*ApiBase*' 'empty ApiBase refuses'
+$warned = @()
+Assert-BenchApiBaseSafe -ApiBase 'http://localhost:5000' -AllowLiveHost -WarningVariable warned -WarningAction SilentlyContinue
+Assert-True ([string]($warned -join ' ') -like '*LIVE host*') '-AllowLiveHost passes with a loud warning'
+Assert-BenchApiBaseSafe -ApiBase 'http://localhost:5101'
+Assert-True $true 'a bench host ApiBase passes'
+
 Write-Host 'run-bench preflight' -ForegroundColor Cyan
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqueen-715-comms-" + [guid]::NewGuid())
 try {
@@ -98,6 +112,24 @@ try {
     $ok = (& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'run-bench.ps1') -Config preflight -Trials 1 -Fixtures SampleProject `
         -ApiBase 'http://127.0.0.1:9' -ResultsRoot $tmp 2>&1 | Out-String)
     Assert-True ($ok -match 'API not reachable') 'default (dead endpoint) passes the Comms preflight and reaches the API check'
+
+    # -ApiBase has no default: omitting it fails (non-interactive, so no prompt) before any API call.
+    $noApi = (& pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'run-bench.ps1') -Config preflight -Trials 1 -Fixtures SampleProject `
+        -ResultsRoot $tmp 2>&1 | Out-String)
+    Assert-True ($LASTEXITCODE -ne 0) 'run-bench without -ApiBase exits non-zero'
+    Assert-True ($noApi -match 'ApiBase') 'run-bench without -ApiBase names the missing parameter'
+    Assert-True (-not ($noApi -match 'API not reachable')) 'no -ApiBase: nothing is called'
+
+    $live = (& pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'run-bench.ps1') -Config preflight -Trials 1 -Fixtures SampleProject `
+        -ApiBase 'http://localhost:5000' -ResultsRoot $tmp 2>&1 | Out-String)
+    Assert-True ($LASTEXITCODE -ne 0) 'run-bench with -ApiBase :5000 exits non-zero'
+    Assert-True ($live -match 'LIVE host') 'run-bench names the live host refusal'
+    Assert-True (-not ($live -match 'API not reachable')) ':5000 refused at preflight, before any API call'
+    Assert-True (-not (Test-Path -LiteralPath $tmp) -or @(Get-ChildItem -LiteralPath $tmp -Recurse -Filter results.jsonl).Count -eq 0) 'no batch written for the live host'
+
+    $liveOk = (& pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'run-bench.ps1') -Config preflight -Trials 1 -Fixtures SampleProject `
+        -ApiBase 'http://127.0.0.1:9' -LiveHostUrl 'http://127.0.0.1:9' -AllowLiveHost -ResultsRoot $tmp 2>&1 | Out-String)
+    Assert-True ($liveOk -match 'LIVE host' -and $liveOk -match 'API not reachable') '-AllowLiveHost warns and proceeds to the API check'
 }
 finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
