@@ -1,8 +1,9 @@
 # ADR 0025 — Feature-building tasks: a regular SDLC flow for the owner, per-test red-then-green proof underneath
 
-- Status: **Proposed** (2026-10-27; revised the same day after critic review, then
-  reshaped around the owner's direction: "we will go with the regular SDLC app building
-  flow"). Docs only; no code yet. One owner question remains, at the end.
+- Status: **Accepted** (2026-10-27) for the owner-facing SDLC flow (D0) and the architect
+  decisions AD-3 to AD-8. AD-1 and AD-2, the two ADR-0022 amendments, are **accepted
+  pending AB#766 agreement**. The governing owner decision is "the regular SDLC
+  app-building flow". Docs only; no code yet. See "Owner decisions (2026-10-27)" at the end.
 - Date: 2026-10-27
 - Deciders: Serg
 - Tracking: AB#860
@@ -217,7 +218,7 @@ highlighted:
 | **Build** | Live steps, cost and time against the limits | None (Stop is always available) | IdeAnt with goal-aware prompts (D3); add-only tests (D2); greenfield scaffold first (D4) | `Recall`, `Acting` |
 | **Verify** | "Each acceptance criterion: proven by N new tests. Existing tests: all M still pass. Build settings: unchanged." | None | Per-test red-then-green and coverage (D1), old suite by id, frozen config (D2), reference tests | `ReferenceTests`, `DomainChecks`, plus the new proof step |
 | **Review** | Critic and judge notes against the requirements, a "what changed" summary (files changed and created, tests added) and the diff | Review the result | Critic L2 and the semantic grader score against the approved requirements | `Diff`, `Critic`, `Grading` |
-| **Ship** | **Keep** (commit on a branch, optional PR) or **Discard** | Keep or Discard | Host git commits only the run's own changed and created files. Discard replays the compensation log and deletes created files. This is AB#857 part 2's Keep/Discard. | New, after `Finished`, triggered by the owner |
+| **Ship** | **Keep** (commit on a new feature branch named after the task, optional PR; owner decision 2) or **Discard** | Keep or Discard | Host git commits only the run's own changed and created files. Discard replays the compensation log and deletes created files. This is AB#857 part 2's Keep/Discard. | New, after `Finished`, triggered by the owner |
 
 **The task-kind labels the owner sees are "Fix a bug", "Add a feature", "New app" and
 "Clean up code"** (engine kinds `Fix`, `Feature`, `NewApp`, `Refactor`; see D2). AQueen
@@ -810,16 +811,48 @@ AD-1 amends ADR-0022 §8, and AD-2 amends ADR-0022 Option C. ADR-0022 belongs to
 Both amendments need that session's agreement before Phase 2 (AD-1) and Phase 3 (AD-2)
 merge. Phase 1, the baseline in the Live compile, is AB#766's own work.
 
-## Owner question
+## Owner decisions (2026-10-27)
 
-1. **Where does Keep commit?**
-   - (a) **On a new branch** named after the task, for example
-     `aqueen/discount-codes-01M5ZV`. The folder is left on that branch, with a one-click
-     "back to `<previous branch>`".
-   - (b) On the branch the folder is on now.
+1. **Governing decision: the regular SDLC app-building flow.** The owner's direction was
+   "we will go with the regular SDLC app building flow". The flow the owner sees is D0:
+   Requirements, Design, Build, Verify, Review, Ship. The owner makes only product
+   decisions at its checkpoints. Every engine mechanism in D1 to D8 serves that flow and
+   stays out of the owner's questions. Technical choices are architect decisions (AD-1 to
+   AD-8).
+2. **Keep commits to a new feature branch named after the task, with an optional PR.**
+   An example name is `aqueen/add-discount-codes`.
 
-   **Recommended: (a), a new branch.** Your current branch only changes when you merge,
-   which is the safety line users praise in Copilot and Jules (AB#857 research: "never
-   push to main"). Several tasks in a row stay separable, and Discard after Keep is just
-   deleting the branch. The cost is one merge step per kept task, and the optional PR
-   makes that step one click.
+   Consequences:
+   - **Branch name.** The name is `aqueen/<slug of the approved user story's title>`. If
+     that name already exists, the short run id is added
+     (`aqueen/add-discount-codes-01m5zv`).
+   - **Where it starts.** The branch is created from the folder's current `HEAD`. In an
+     empty "New app" folder whose `HEAD` has no commit yet, the new branch becomes the
+     first branch. Host git runs with ADR-0024's hardening (no repo hooks, fsmonitor or
+     filters).
+   - **The folder is switched to the new branch,** as in a normal feature-branch flow,
+     so the owner keeps seeing the change in their editor. The task page shows "You're
+     now on `aqueen/add-discount-codes`" and a "Back to `<previous branch>`" action.
+   - **Only the task's own files are committed.** That means the files the agent changed
+     (from the compensation log) and the files it created, with the approved user story
+     as the commit message. The owner's other uncommitted changes carry over the switch
+     and stay uncommitted, untouched. If a task file already had uncommitted owner
+     changes before the task, Keep lists it and asks before including it.
+   - **The optional PR** opens only on the owner's click. It is never a silent push. The
+     push and the PR use the owner's own git and `gh` credentials, never run code's (the
+     ADR-0024 boundary).
+   - **Discard of a kept task.** AQueen switches the folder back to the previous branch
+     and deletes the local feature branch. The commit holds only the task's files, so the
+     owner's other uncommitted changes carry back unchanged. If the branch was pushed or
+     a PR was opened, Discard asks before it closes the PR and deletes the remote branch.
+     It never does either silently.
+   - **Discard of a task that was not kept** restores the pre-task state from the
+     compensation log and deletes the created files, as D0 says.
+   - **Ledger.** Keep records `ship.kept` (branch, base commit, commit). Discard records
+     `ship.discarded` (what was undone).
+3. **Status.** The owner-facing flow (D0) and the architect decisions AD-3 to AD-8 are
+   **Accepted**. AD-1 (amends ADR-0022 §8) and AD-2 (amends ADR-0022 Option C) are
+   **Accepted pending AB#766 agreement**. Neither amendment merges until that session
+   agrees (see "Coordination with AB#766").
+
+No owner questions remain.
