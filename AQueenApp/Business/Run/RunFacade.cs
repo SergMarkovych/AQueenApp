@@ -28,7 +28,8 @@ namespace AQueen.App.Business.Run
         IRunPhaseRecorder phaseRecorder,
         IRunPauseService pauses,
         ILogger<RunFacade> logger,
-        TimeProvider clock = null) : IRunFacade
+        TimeProvider clock = null,
+        IShipFolderGate shipGate = null) : IRunFacade
     {
         // AB#857: how long a repeated Idempotency-Key returns the run it started.
         internal static readonly TimeSpan IdempotencyWindow = TimeSpan.FromHours(24);
@@ -146,6 +147,16 @@ namespace AQueen.App.Business.Run
             {
                 var payload = request.DomainPayload ?? EmptyPayload;
                 domain = new DomainContext(request.DomainId, payload);
+            }
+
+            // ADR-0025 Ship: Keep commits and Discard rewrites the folder's working tree, so a
+            // task never starts while one of them holds the folder. The hold covers the
+            // registration; after it, the ship side refuses because this run is unfinished.
+            using var shipHold = shipGate?.TryEnter(workingDir);
+            if (shipGate is not null && shipHold is null)
+            {
+                return Result<RunAcceptedMessage>.Fail(
+                    RunErrorCodes.ShipInProgress, "A Keep or Discard is in progress for this folder. Start the task once it has finished.");
             }
 
             RunRecord record;

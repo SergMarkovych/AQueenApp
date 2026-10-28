@@ -35,7 +35,7 @@ namespace AQueen.App.Controllers
             var result = await runFacade.StartRunAsync(request, SourceOf(Request), idempotencyKey: idempotencyKey).ConfigureAwait(false);
             if (!result.IsSuccess)
             {
-                return result.Error.Code == RunErrorCodes.IdempotencyKeyConflict ? Conflict(result.Error) : BadRequest(result.Error);
+                return result.Error.Code is RunErrorCodes.IdempotencyKeyConflict or RunErrorCodes.ShipInProgress ? Conflict(result.Error) : BadRequest(result.Error);
             }
 
             // AB#806: a run started with a ChannelId reports to that Telegram channel

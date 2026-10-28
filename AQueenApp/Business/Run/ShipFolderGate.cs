@@ -8,6 +8,10 @@ namespace AQueen.App.Business.Run
     public interface IShipFolderGate
     {
         Task<IDisposable> EnterAsync(string folder, CancellationToken ct);
+
+        // Without waiting: the hold, or null while a Keep or Discard holds the folder. Run
+        // start takes it around registration, so no task starts in a folder being shipped.
+        IDisposable TryEnter(string folder);
     }
 
     // Singleton: the gates must outlive the scoped ShipFacade. One semaphore per folder ever
@@ -25,6 +29,13 @@ namespace AQueen.App.Business.Run
             var gate = _gates.GetOrAdd(Key(folder), _ => new SemaphoreSlim(1, 1));
             await gate.WaitAsync(ct).ConfigureAwait(false);
             return new Release(gate);
+        }
+
+        public IDisposable TryEnter(string folder)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(folder);
+            var gate = _gates.GetOrAdd(Key(folder), _ => new SemaphoreSlim(1, 1));
+            return gate.Wait(0) ? new Release(gate) : null;
         }
 
         internal static string Key(string folder)

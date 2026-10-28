@@ -77,8 +77,14 @@ namespace AQueen.App.Business.Run
         // The task branch has commits that are not Keep's.
         public const string ShipBranchMoved = "ERRRUN023";
 
+        // A Keep or Discard holds the folder, so a task cannot start in it now (POST /api/runs, 409).
+        public const string ShipInProgress = "ERRRUN024";
+
+        // A Discard of this task did not finish; it must be finished before a Keep.
+        public const string ShipDiscardUnfinished = "ERRRUN025";
+
         public static bool IsShipRefusal(string code) => code is ShipRunActive or ShipNothingChanged or ShipNotGitRepo
             or ShipDetachedHead or ShipGitBusy or ShipNoCommit or ShipConfirmRequired or ShipFilesEdited or ShipFolderBusy
-            or ShipGitFailed or ShipRecordsUnverified or ShipBranchMoved;
+            or ShipGitFailed or ShipRecordsUnverified or ShipBranchMoved or ShipInProgress or ShipDiscardUnfinished;
     }
 }

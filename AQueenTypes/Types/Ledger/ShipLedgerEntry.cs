@@ -20,6 +20,15 @@ public sealed record ShipLedgerEntry(
 
 public static class ShipLedger
 {
+    // Keep is about to create its branch: branch, base branch, base commit, files. One with no
+    // kept / keep_abandoned after it is a Keep the host did not finish; the next Keep or
+    // Discard adopts its commit (tip's parent is the base commit, trailer names the run) or
+    // undoes its empty branch, going back to the base branch recorded here.
+    public const string KeepStarted = "ship.keep_started";
+
+    // An unfinished Keep was undone (its branch held no commit) or never got a branch.
+    public const string KeepAbandoned = "ship.keep_abandoned";
+
     // Keep committed the run's files: branch, base branch, base commit, commit, files.
     public const string Kept = "ship.kept";
 

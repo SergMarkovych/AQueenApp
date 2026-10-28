@@ -26,6 +26,10 @@ namespace AQueen.Tests.Business.Run
         private RunStore _store;
         private ShipFacade _facade;
 
+        private ShipFolderGate _gate;
+        private string _previousGlobalConfig;
+        private string _previousNoSystem;
+
         [TestInitialize]
         public void Setup()
         {
@@ -33,13 +37,32 @@ namespace AQueen.Tests.Business.Run
             _runsRoot = Path.Combine(_repo.Root, "runs");
             _index = new InMemoryRunIndex(TimeProvider.System);
             _store = SignedRunStores.Create(_runsRoot);
-            _facade = new ShipFacade(_index, _store, new Compensator(_store), new ShipFolderGate(), ProcessLauncher.Shared, TimeProvider.System, NullLogger<ShipFacade>.Instance);
+            _gate = new ShipFolderGate();
+            _facade = FacadeWith(ProcessLauncher.Shared);
             _repo.Write("src/a.txt", "a\n");
             _repo.Write("src/b.txt", "b\n");
+
+            // Hermetic host git config: the machine's own system and global config (an
+            // identity, core.autocrlf) must not leak into these tests. Tests run sequentially.
+            _previousGlobalConfig = Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL");
+            _previousNoSystem = Environment.GetEnvironmentVariable("GIT_CONFIG_NOSYSTEM");
+            File.WriteAllText(GlobalConfigPath, string.Empty);
+            Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", GlobalConfigPath);
+            Environment.SetEnvironmentVariable("GIT_CONFIG_NOSYSTEM", "1");
         }
 
         [TestCleanup]
-        public void Cleanup() => _repo.Dispose();
+        public void Cleanup()
+        {
+            Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", _previousGlobalConfig);
+            Environment.SetEnvironmentVariable("GIT_CONFIG_NOSYSTEM", _previousNoSystem);
+            _repo.Dispose();
+        }
+
+        private string GlobalConfigPath => Path.Combine(_repo.Root, "global.gitconfig");
+
+        private ShipFacade FacadeWith(IProcessLauncher launcher)
+            => new(_index, _store, new Compensator(_store), _gate, launcher, TimeProvider.System, NullLogger<ShipFacade>.Instance);
 
         // ---- Keep ----
 
@@ -110,7 +133,7 @@ namespace AQueen.Tests.Business.Run
 
             // Assert
             Assert.IsTrue(result.IsSuccess, result.Error?.Message);
-            Assert.AreEqual($"{Goal} (AQueen task {runId[..8]})", _repo.GitOut("log", "-1", "--format=%B"));
+            Assert.AreEqual($"{Goal} (AQueen task {runId[..8]})", _repo.GitOut("log", "-1", "--format=%s"));
             Assert.AreEqual("AQueen <aqueen@localhost>", _repo.GitOut("log", "-1", "--format=%an <%ae>"));
         }
 
@@ -182,8 +205,8 @@ namespace AQueen.Tests.Business.Run
             Assert.AreEqual(ShipState.Kept, ship.State);
             Assert.AreEqual(result.Value.Branch, ship.Branch);
             var events = await _store.ReadShipEventsAsync(Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(ShipLedger.Kept, events.Single().Event);
-            Assert.AreEqual(result.Value.Commit, events.Single().Payload.GetProperty("commit").GetString());
+            CollectionAssert.AreEqual(new[] { ShipLedger.KeepStarted, ShipLedger.Kept }, events.Select(e => e.Event).ToArray());
+            Assert.AreEqual(result.Value.Commit, events[^1].Payload.GetProperty("commit").GetString());
         }
 
         [TestMethod]
@@ -605,6 +628,265 @@ namespace AQueen.Tests.Business.Run
                 default:
                     _repo.TryGit(_repo.Repo, "commit", "-q", "--allow-empty", "-m", "control");
                     break;
+            }
+        }
+
+        // ---- critic round 1: failed and resumed Discard ----
+
+        // An editor, antivirus or sync client holding a file without delete sharing makes the
+        // restore's replace fail. Discard answers with the file's name instead of throwing.
+        [TestMethod]
+        public async Task Discard_FileHeldOpenMidRestore_IsRefusedNamingIt_AndLeavesNoTempFile()
+        {
+            // Arrange
+            RequireWindows();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            Result<RunShipMessage> result;
+
+            // Act
+            using (new FileStream(_repo.PathOf("src/a.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                result = await _facade.DiscardAsync(runId, confirm: false).ConfigureAwait(false);
+            }
+
+            // Assert
+            Assert.AreEqual(RunErrorCodes.ShipFilesEdited, result.Error?.Code);
+            StringAssert.Contains(result.Error.Message, "src/a.txt");
+            Assert.AreEqual(0, Directory.EnumerateFiles(_repo.PathOf("src"), "*.comp.tmp", SearchOption.AllDirectories).Count());
+            Assert.IsNull(_index.Get(runId).Ship);
+        }
+
+        // The repro: a Discard fails part way (file held open), the owner then edits a task file,
+        // and Discards again. The resumed Discard must not overwrite that edit.
+        [TestMethod]
+        public async Task Discard_ResumedAfterAFailedRestore_RefusesAFileTheOwnerEditedSince()
+        {
+            // Arrange
+            RequireWindows();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            using (new FileStream(_repo.PathOf("src/a.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                await TryAsync(() => _facade.DiscardAsync(runId, confirm: false)).ConfigureAwait(false);
+            }
+
+            _repo.Write("src/a.txt", "owner edit after the failed discard\n");
+
+            // Act
+            var result = await _facade.DiscardAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunErrorCodes.ShipFilesEdited, result.Error?.Code);
+            StringAssert.Contains(result.Error.Message, "src/a.txt");
+            Assert.AreEqual("owner edit after the failed discard\n", _repo.Read("src/a.txt"));
+        }
+
+        [TestMethod]
+        public async Task Discard_ResumedAfterAFailedRestore_FinishesWhenNothingWasEdited()
+        {
+            // Arrange
+            RequireWindows();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            using (new FileStream(_repo.PathOf("src/a.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                await TryAsync(() => _facade.DiscardAsync(runId, confirm: false)).ConfigureAwait(false);
+            }
+
+            // Act
+            var result = await _facade.DiscardAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual("a\n", _repo.Read("src/a.txt"));
+            Assert.IsFalse(File.Exists(_repo.PathOf("src/c.txt")));
+        }
+
+        // ---- critic round 1: Keep is cancel-, timeout- and crash-safe ----
+
+        // A client that disconnects after the branch exists must not leave the folder on an
+        // empty task branch: from the branch on, Keep runs to the end.
+        [TestMethod]
+        public async Task Keep_RequestCancelledAfterTheBranchIsCreated_StillCommits()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            using var cts = new CancellationTokenSource();
+            var facade = FacadeWith(new ScriptedGitLauncher("add", async (launch, ct, next) =>
+            {
+                await cts.CancelAsync().ConfigureAwait(false);
+                return await next().ConfigureAwait(false);
+            }));
+            Result<RunShipMessage> result = null;
+
+            // Act
+            await TryAsync(async () => result = await facade.KeepAsync(runId, confirm: false, cts.Token).ConfigureAwait(false)).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result?.IsSuccess == true, result?.Error?.Message ?? "Keep threw");
+            Assert.AreEqual("aqueen/add-discount-codes-to-the-invoice", _repo.GitOut("symbolic-ref", "--short", "HEAD"));
+            CollectionAssert.AreEquivalent(new[] { "src/a.txt", "src/c.txt" }, _repo.GitOut("show", "--name-only", "--format=", "HEAD").Split('\n'));
+        }
+
+        [TestMethod]
+        public async Task Keep_GitTimesOutBeforeTheCommit_LeavesTheFolderAsItWas()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            var facade = FacadeWith(new ScriptedGitLauncher("commit", (_, _, _) => Task.FromResult(ScriptedGitLauncher.TimedOut())));
+
+            // Act
+            var result = await facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunErrorCodes.ShipGitFailed, result.Error?.Code);
+            Assert.AreEqual("main", _repo.GitOut("symbolic-ref", "--short", "HEAD"));
+            Assert.AreEqual(string.Empty, _repo.GitOut("branch", "--list", "aqueen/*"));
+            Assert.AreEqual(" M src/a.txt\n?? src/c.txt", _repo.GitOut("status", "--porcelain=v1"));
+        }
+
+        // The host dies right after git committed: the retry adopts that commit (same branch,
+        // base taken from the record of the started Keep) instead of failing forever.
+        [TestMethod]
+        public async Task Keep_HostDiesAfterTheCommit_RetryAdoptsIt()
+        {
+            // Arrange
+            _repo.Init();
+            var baseCommit = _repo.GitOut("rev-parse", "HEAD");
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            var dying = FacadeWith(new ScriptedGitLauncher("commit", async (_, _, next) =>
+            {
+                await next().ConfigureAwait(false);
+                throw new SimulatedHostDeathException();
+            }));
+            await TryAsync(() => dying.KeepAsync(runId, confirm: false)).ConfigureAwait(false);
+            var committed = _repo.GitOut("rev-parse", "HEAD");
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual("aqueen/add-discount-codes-to-the-invoice", result.Value.Branch);
+            Assert.AreEqual("main", result.Value.BaseBranch);
+            Assert.AreEqual(committed, result.Value.Commit);
+            Assert.AreEqual(baseCommit, _repo.GitOut("rev-parse", "HEAD~1"));
+            Assert.AreEqual("aqueen/add-discount-codes-to-the-invoice", _repo.GitOut("branch", "--list", "--format=%(refname:short)", "aqueen/*"));
+        }
+
+        // The host dies after the branch was created but before the commit: the retry goes
+        // back to the base the started Keep recorded, never to the stray branch it is on.
+        [TestMethod]
+        public async Task Keep_HostDiesBeforeTheCommit_RetryStartsFromTheRecordedBase()
+        {
+            // Arrange
+            _repo.Init();
+            var baseCommit = _repo.GitOut("rev-parse", "HEAD");
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            var dying = FacadeWith(new ScriptedGitLauncher("add", (_, _, _) => throw new SimulatedHostDeathException()));
+            await TryAsync(() => dying.KeepAsync(runId, confirm: false)).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual("main", result.Value.BaseBranch);
+            Assert.AreEqual("aqueen/add-discount-codes-to-the-invoice", result.Value.Branch);
+            Assert.AreEqual(baseCommit, _repo.GitOut("rev-parse", "HEAD~1"));
+        }
+
+        [TestMethod]
+        public async Task Keep_CommitCarriesTheRunTrailer()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual(runId, _repo.GitOut("log", "-1", "--format=%(trailers:key=AQueen-Run,valueonly)"));
+        }
+
+        [TestMethod]
+        public async Task Keep_AnotherTaskStillWorksInTheFolder_IsRefused()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            var other = _index.Register("another task", _repo.Repo);
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunErrorCodes.ShipFolderBusy, result.Error?.Code);
+            StringAssert.Contains(result.Error.Message, other.RunId[..8]);
+        }
+
+        // ---- critic round 1: the owner's host git settings ----
+
+        // Git for Windows sets core.autocrlf=true in system config; a working tree checked out
+        // with it has CRLF files over LF blobs. A one-line change must commit as one line.
+        [TestMethod]
+        public async Task Keep_HostAutocrlf_OneLineChangeCommitsAsOneLineWithAnLfBlob()
+        {
+            // Arrange
+            await File.WriteAllTextAsync(GlobalConfigPath, "[core]\n\tautocrlf = true\n").ConfigureAwait(false);
+            _repo.Write("src/lines.txt", "one\ntwo\nthree\n");
+            _repo.Init();
+            _repo.Write("src/lines.txt", "one\r\ntwo\r\nthree\r\n");
+            var runId = await _repo.FinishedRunAsync(_index, _store, Goal, ("src/lines.txt", "one\r\nTWO\r\nthree\r\n")).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual("1\t1\tsrc/lines.txt", _repo.GitOut("diff", "--numstat", "HEAD~1", "HEAD"));
+            Assert.AreEqual("one\nTWO\nthree\n", ShipTestRepo.RunGit(_repo.Repo, "cat-file", "blob", "HEAD:src/lines.txt").Output);
+        }
+
+        [TestMethod]
+        public async Task Keep_HostGlobalIdentity_IsTheAuthor()
+        {
+            // Arrange
+            await File.WriteAllTextAsync(GlobalConfigPath, "[user]\n\tname = Global Owner\n\temail = global@example.invalid\n").ConfigureAwait(false);
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual("Global Owner <global@example.invalid>", _repo.GitOut("log", "-1", "--format=%an <%ae>"));
+        }
+
+        private static void RequireWindows()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("Only Windows refuses to replace a file another handle holds without delete sharing.");
+            }
+        }
+
+        // A step that may throw (the old behaviour, or a simulated host death); the test
+        // asserts on the state it leaves.
+        private static Task TryAsync<T>(Func<Task<T>> step) => TryAsync(async () => { _ = await step().ConfigureAwait(false); });
+
+        private static async Task TryAsync(Func<Task> step)
+        {
+            try
+            {
+                await step().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException or SimulatedHostDeathException or InvalidOperationException)
+            {
+                // Expected for the arrange step.
             }
         }
 

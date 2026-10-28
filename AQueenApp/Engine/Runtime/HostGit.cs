@@ -101,7 +101,76 @@ internal static class HostGit
             launch = launch with { EnvironmentOverrides = merged };
         }
 
-        return await StartAsync(launcher, launch, arguments[0], ct).ConfigureAwait(false);
+        var subcommand = arguments.FirstOrDefault(a => !a.StartsWith('-') && !a.Contains('=', StringComparison.Ordinal)) ?? arguments[0];
+        return await StartAsync(launcher, launch, subcommand, ct).ConfigureAwait(false);
+    }
+
+    // ADR-0025 Ship writes with system and global config off, so the owner's line-ending and
+    // identity settings (Git for Windows sets core.autocrlf=true in system config) would be
+    // lost: a CRLF working tree would commit as whole-file CRLF rewrites, and a global
+    // user.name would be ignored. Only these keys are read back, from the system then the
+    // global file (global wins), with `git config --system|--global`, which reads that one
+    // file (includes off) and runs no program. Repo config is never read here. The host's
+    // GIT_CONFIG_GLOBAL / GIT_CONFIG_NOSYSTEM are honoured for this read only.
+    internal const string HostConfigPattern = @"^(core\.(autocrlf|eol|safecrlf)|user\.(name|email))$";
+
+    private const int MaxHostConfigValueLength = 256;
+
+    private static readonly Dictionary<string, string[]> HostConfigValues = new(StringComparer.Ordinal)
+    {
+        ["core.autocrlf"] = ["true", "false", "input"],
+        ["core.eol"] = ["lf", "crlf", "native"],
+        ["core.safecrlf"] = ["true", "false", "warn"],
+        ["user.name"] = null,
+        ["user.email"] = null,
+    };
+
+    internal static async Task<IReadOnlyDictionary<string, string>> ReadHostConfigAsync(IProcessLauncher launcher, string workingDir, TimeSpan timeout, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(launcher);
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        string[] scopes = string.IsNullOrEmpty(Environment.GetEnvironmentVariable("GIT_CONFIG_NOSYSTEM")) ? ["--system", "--global"] : ["--global"];
+        var hostGlobal = Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL");
+        foreach (var scope in scopes)
+        {
+            string[] arguments = ["config", scope, "--null", "--get-regexp", HostConfigPattern];
+            var launch = CreateLaunch(workingDir, arguments, [], timeout);
+            var environment = new Dictionary<string, string>(launch.EnvironmentOverrides, StringComparer.Ordinal);
+            environment.Remove("GIT_CONFIG_NOSYSTEM");
+            environment.Remove("GIT_CONFIG_GLOBAL");
+            if (!string.IsNullOrEmpty(hostGlobal))
+            {
+                environment["GIT_CONFIG_GLOBAL"] = hostGlobal;
+            }
+
+            var result = await StartAsync(launcher, launch with { EnvironmentOverrides = environment }, arguments[0], ct).ConfigureAwait(false);
+            if (result is not { ExitCode: 0 } listed)
+            {
+                continue;
+            }
+
+            foreach (var item in listed.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var separator = item.IndexOf('\n', StringComparison.Ordinal);
+                if (separator <= 0)
+                {
+                    continue;
+                }
+
+                var key = item[..separator].ToLowerInvariant();
+                var value = item[(separator + 1)..].Trim();
+                if (HostConfigValues.TryGetValue(key, out var allowed)
+                    && value.Length > 0
+                    && value.Length <= MaxHostConfigValueLength
+                    && !value.Contains('\n', StringComparison.Ordinal)
+                    && (allowed is null || allowed.Contains(value.ToLowerInvariant(), StringComparer.Ordinal)))
+                {
+                    values[key] = allowed is null ? value : value.ToLowerInvariant();
+                }
+            }
+        }
+
+        return values;
     }
 
     // Subsection names of every filter.<name>.<key> in the config git would read here.
