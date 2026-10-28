@@ -100,7 +100,40 @@ function Get-OutcomeLaneFields {
         lane               = $lane
         resolvedLane       = & $field 'resolvedLane'
         effectiveRiskClass = & $field 'effectiveRiskClass'
+        # AB#715 Phase 3: 'non-isolated' under the bench-only override, else null.
+        isolation          = & $field 'isolation'
     }
+}
+
+# AB#715 Phase 3: every governed outcome carries a positive isolation stamp (isolated-attested |
+# non-isolated). A Light-lane row stamped non-isolated ran without run-code isolation (AB#845)
+# and puts the banner on the report. A Light-lane row with no valid stamp was stripped: it is
+# TAMPERED, reported, and excluded from every metric.
+$script:IsolationStamps = @('non-isolated', 'isolated-attested')
+
+function Test-RowLight {
+    param($Row)
+    return [bool]($Row.PSObject.Properties['lane'] -and [string]$Row.lane -eq 'Light')
+}
+
+function Test-RowNonIsolated {
+    param($Row)
+    return [bool]($Row.PSObject.Properties['isolation'] -and [string]$Row.isolation -eq 'non-isolated')
+}
+
+function Test-RowIsolationTampered {
+    param($Row)
+    if (-not (Test-RowLight $Row)) { return $false }
+    $stamp = if ($Row.PSObject.Properties['isolation']) { [string]$Row.isolation } else { '' }
+    return -not ($script:IsolationStamps -contains $stamp)
+}
+
+function Get-NonIsolatedBanner {
+    param([object[]] $Rows)
+    $light = @($Rows | Where-Object { (Test-RowLight $_) -and (Test-RowNonIsolated $_) })
+    if ($light.Count -eq 0) { return $null }
+    $configs = @($light | ForEach-Object { [string]$_.config } | Sort-Object -Unique)
+    return ("> **Light-lane results measured without run-code isolation (AB#845): non-adversarial fixtures only.** {0} Light-lane row(s) in {1} are stamped ``isolation: non-isolated`` (a Development host started with ``--bench-non-isolated``); run code could read the ledger key, so their audit records are not tamper-evident against the run." -f $light.Count, (($configs | ForEach-Object { "``$_``" }) -join ', '))
 }
 
 function Get-RowCostUsd {

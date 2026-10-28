@@ -9,24 +9,46 @@ single comparison table.
 
 ## Usage
 
-### 1. Start AQueen with the model config you want to measure
+### 1. Start a bench host with the model config you want to measure
+
+Bench hosts MUST be started through `start-bench-host.ps1`, never with
+`dotnet run` or the launch profile. Those use the shipped appsettings,
+which point CommsClient at the owner's live Comms (`localhost:5113`), so
+every `ask_owner` pages the owner and parks the run queue. The launcher:
+
+- runs the built `AQueenApp.dll` on its own port;
+- gives the host its own `-HostDir` (runs\, memory\, aqueen.db);
+- sets Comms to a dead endpoint, turns the inbox consumer off and clears
+  inherited Comms/inbox env vars;
+- never touches the live host on :5000.
+
+Build first (`dotnet build -c Debug -p:NuGetAudit=false`).
 
 ```powershell
-$env:ModelGateway__Provider = 'llamacpp'
-$env:LlamaCppSettings__BaseUrl = 'http://localhost:8080'
-$env:LlamaCppSettings__ModelLabel = 'qwen3-8b-spec'
-dotnet run --project D:\git\AQueenApp\AQueenApp\AQueenApp.csproj --no-launch-profile
+# llama.cpp
+& D:\git\AQueenApp\tools\bench\start-bench-host.ps1 -Port 5101 -HostDir D:\bench\qwen3\host `
+    -Provider llamacpp -Model qwen3-8b-spec -ExtraEnv 'LlamaCppSettings__BaseUrl=http://localhost:8080'
+# Ollama
+& D:\git\AQueenApp\tools\bench\start-bench-host.ps1 -Port 5101 -HostDir D:\bench\q14\host -Model qwen2.5-coder:14b
+# Light lane before AB#845 (Development bench only; stamps every run non-isolated)
+& D:\git\AQueenApp\tools\bench\start-bench-host.ps1 -Port 5103 -HostDir D:\bench\lane\host -BenchNonIsolated
+# Stop (only the process the launcher recorded)
+& D:\git\AQueenApp\tools\bench\start-bench-host.ps1 -Stop -HostDir D:\bench\q14\host
 ```
 
-(or Ollama: `$env:ModelGateway__Provider='ollama'; $env:OllamaSettings__Model='qwen2.5-coder:7b'`)
+Run it in a terminal, or redirect its output to a file. Do not pipe it
+(`| tail`): the host inherits the pipe, so the pipe stays open until the
+host exits.
 
-### 2. Run the bench for that config
+### 2. Run the bench against that host
 
 ```powershell
 pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 `
     -Config qwen3-8b-spec `
     -Trials 5 `
-    -ApiBase http://localhost:5000
+    -ApiBase http://localhost:5101 `
+    -RunsRoot D:\bench\qwen3\host\runs `
+    -MemoryStorePath D:\bench\qwen3\host\memory\store.jsonl
 ```
 
 Output lands in `tools\bench\results\<Config>-<timestamp>\`:
@@ -41,8 +63,14 @@ delete all sibling batch sandboxes at the start of a new run:
 
 ```powershell
 pwsh -NoProfile -File D:\git\AQueenApp\tools\bench\run-bench.ps1 `
-    -Config qwen3-8b-spec -Trials 5 -PruneOldBatches
+    -Config qwen3-8b-spec -Trials 5 -PruneOldBatches -ApiBase http://localhost:5101
 ```
+
+`-ApiBase` is required and has no default. Pass the `ApiBase:` line
+`start-bench-host.ps1` prints; it also prints the matching `-RunsRoot`,
+`-MemoryStorePath` and `-HostCommsUrl` arguments. The owner's live host
+(`localhost:5000`, or `-LiveHostUrl`) is refused before any call. Only
+`-AllowLiveHost` drives it, with a loud warning.
 
 If `/health` probe fails the driver now classifies the common errors
 (DNS, connection refused, TLS, timeout, 404) and surfaces a one-line hint
@@ -136,6 +164,39 @@ across spaces and tokens leak into other positional parameters.
   McNemar over per-run pairs, non-inferiority at `-NonInferiorityMarginPp`
   (5; issued only with >= 10 paired fixtures, else `INCONCLUSIVE (n<10)`),
   and the cost ratio. Tests: `tier-metrics.Tests.ps1`.
+- **Bench hosts never reach live Comms (AB#715).**
+  - Every bench host starts through `start-bench-host.ps1`, which applies
+    `Get-BenchHostLaunchSpec` / `Get-BenchHostEnvironment` from `bench-host.ps1`.
+  - Its `CommsClient__BaseAddress` is the dead endpoint `http://127.0.0.1:9`.
+    An `ask_owner` question is undelivered, so the run safe-pauses at once. It
+    no longer pages the owner or parks the queue for the 1 h answer timeout.
+  - The inbox consumer is off, and every inherited `Comms__*` /
+    `CommsClient__*` / `InboxConsumer__*` variable is cleared. Comms and inbox
+    keys are refused in `-ExtraEnv`.
+  - A host started with `--bench-non-isolated` also checks itself: it fails
+    startup when its effective CommsClient base address is the live Comms
+    (loopback:5113, or `BenchHost:LiveCommsUrl`) or is not an absolute URL,
+    or when the inbox consumer is on. This holds however the host was started.
+  - `run-bench.ps1 -HostCommsUrl` is the URL the host was started with
+    (default: the dead endpoint). It is checked before any API call and
+    refused when it is the live Comms. Only `-AllowLiveComms` overrides that
+    check, with a warning, and only for a host without the switch.
+  - Tests: `bench-host.Tests.ps1`.
+- **Lane arms (AB#715, ADR-0023 Phase 3).** `-ProjectRiskHint low|medium|high`
+  declares the owner hint the only way the runtime accepts it, as a project
+  default: each cell creates a project over its fresh sandbox with that
+  `defaultRiskHint` and starts the run for the project (rows record
+  `projectRiskHint`). Until run code is isolated (AB#845) the Light lane can
+  only be benched on a Development host started with
+  `GovernanceLanes__LightLaneEnabled=true` and the `--bench-non-isolated`
+  command-line switch (never configuration: a `GovernanceLanes:BenchNonIsolatedOverride`
+  key or env var fails startup); the switch on any other environment fails
+  startup. Every governed outcome carries a positive stamp, `isolation:
+  isolated-attested` or `isolation: non-isolated`, copied to the row. A
+  Light-lane row stamped non-isolated puts the "measured without run-code
+  isolation (AB#845): non-adversarial fixtures only" banner on the
+  `metrics.ps1` report; a Light-lane row with no valid stamp was stripped and
+  is reported as TAMPERED and excluded from every metric.
 - **Compiler shadow (AB#766, ADR-0022 Phase 3).** With the host started on
   `ContractCompiler__Mode=Shadow`, every Governed run also compiles its goal and
   writes `runs/<runId>/compile-shadow.json`; Plan still decides. The driver reads

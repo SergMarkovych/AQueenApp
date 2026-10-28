@@ -44,6 +44,7 @@ public sealed class Queen
     private readonly IRunPhaseRecorder _phaseRecorder;
     private readonly IRunRiskHintSource _riskHints;
     private readonly bool _lightLaneEnabled;
+    private readonly RunIsolation _isolation;
     private readonly ILightLaneAuditQueue _audits;
     private readonly IReadOnlyDictionary<ActionKind, ActionCapability> _capabilities;
     private readonly ContractCompilerMode _compilerMode;
@@ -54,7 +55,7 @@ public sealed class Queen
 
     // v1 has one Ant type; IdeAnt is injected directly. Routing logic (the King
     // role per ADR-0004) becomes a separate component when a second Ant ships.
-    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, IContractCompilerShadow compilerShadow, IContractCompilerLive compilerLive, IRunAcceptanceRecorder acceptance, ILogger<Queen> logger)
+    public Queen(Planner planner, Critic critic, Healer healer, IExecutionAnt ant, RunStore runStore, IContentStore contentStore, IDiffSnapshotter diffSnapshotter, SemanticGrader semanticGrader, IReferenceTestsRunner referenceTestsRunner, IDomainVerificationRunner domainVerificationRunner, IMemoryRecall recall, IMemoryProvenanceResolver provenanceResolver, IRunPhaseRecorder phaseRecorder, IRunRiskHintSource riskHints, IOptions<GovernanceLaneOptions> laneOptions, ILightLaneAuditQueue audits, IOptions<ContractCompilerOptions> compilerOptions, IContractCompilerShadow compilerShadow, IContractCompilerLive compilerLive, IRunAcceptanceRecorder acceptance, ILogger<Queen> logger, BenchNonIsolatedSwitch benchSwitch = null)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(critic);
@@ -92,6 +93,7 @@ public sealed class Queen
         _phaseRecorder = phaseRecorder;
         _riskHints = riskHints;
         _lightLaneEnabled = laneOptions.Value.LightLaneEnabled;
+        _isolation = GovernanceLaneOptions.IsolationStamp(laneOptions.Value, benchSwitch?.Present == true);
         _audits = audits;
         _capabilities = compilerOptions.Value.RequireActionCapabilities();
         _compilerMode = compilerOptions.Value.Mode;
@@ -374,7 +376,8 @@ public sealed class Queen
             ResolvedLane: lane.Lane,
             EffectiveRiskClass: lane.EffectiveRiskClass,
             RiskFloorRules: lane.FloorRules,
-            FloorCauseClasses: review.FloorCauseClasses);
+            FloorCauseClasses: review.FloorCauseClasses,
+            Isolation: _isolation);
 
         await _runStore.WriteOutcomeAsync(outcome, ct).ConfigureAwait(false);
 
