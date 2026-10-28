@@ -591,6 +591,50 @@ namespace AQueen.Tests.Business.Run
             Assert.IsTrue(File.Exists(_repo.Marker), "control: the planted payload never runs, so the test proves nothing");
         }
 
+        // Critic round 2: the unfinished-Keep recovery reads the tip with `git log`. With
+        // log.showSignature=true in repo config and a gpgsig header on that commit, git runs
+        // gpg.program to verify it. The tip here is Keep's own commit re-written with a
+        // signature header, as an agent with write access to the repo could leave it.
+        [TestMethod]
+        public async Task PlantedShowSignature_UnfinishedKeepRecoveryDoesNotRunGpgProgram()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            var dying = FacadeWith(new ScriptedGitLauncher("commit", async (_, _, next) =>
+            {
+                await next().ConfigureAwait(false);
+                throw new SimulatedHostDeathException();
+            }));
+            await TryAsync(() => dying.KeepAsync(runId, confirm: false)).ConfigureAwait(false);
+            var branch = _repo.GitOut("symbolic-ref", "--short", "HEAD");
+            var signed = SignedCopyOfHead();
+            _repo.Git("update-ref", "refs/heads/" + branch, signed);
+            _repo.Git("config", "log.showSignature", "true");
+            _repo.Git("config", "gpg.program", _repo.Payload("gpg", passThroughStdin: false, exitCode: 1));
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual(signed, result.Value.Commit);
+            Assert.IsFalse(File.Exists(_repo.Marker), "the planted gpg.program ran as the host");
+            _repo.TryGit(_repo.Repo, "log", "-1", "--format=%H", signed);
+            Assert.IsTrue(File.Exists(_repo.Marker), "control: plain git log never verifies the signature, so the test proves nothing");
+        }
+
+        // HEAD's commit object with a (fake) gpgsig header after the committer line.
+        private string SignedCopyOfHead()
+        {
+            var lines = ShipTestRepo.RunGit(_repo.Repo, "cat-file", "commit", "HEAD").Output.Split('\n').ToList();
+            var committer = lines.FindIndex(l => l.StartsWith("committer ", StringComparison.Ordinal));
+            lines.InsertRange(committer + 1, ["gpgsig -----BEGIN PGP SIGNATURE-----", " ", " iQEzBAABCAAdFiEEfakefakefakefakefakefakefakefakefake=", " -----END PGP SIGNATURE-----"]);
+            var file = Path.Combine(_repo.Payloads, "signed-commit.txt");
+            File.WriteAllText(file, string.Join('\n', lines));
+            return _repo.GitOut("hash-object", "-t", "commit", "-w", ShipTestRepo.ShellPath(file));
+        }
+
         private void Plant(string plant)
         {
             switch (plant)

@@ -24,9 +24,12 @@ namespace AQueen.App.Engine.Runtime;
 // (AB#845), in a kill-on-close job like every other child.
 //
 // ADR-0025 Ship also commits and switches branches through here, so the options also turn
-// off what those run: commit signing (gpg.program / gpg.ssh.program name programs),
-// auto gc and maintenance, and submodule recursion (a child git whose filter names were
-// never read here). A switch runs smudge filters (neutralised above) and post-checkout
+// off what those run: commit signing, signature verification on `log` / `show`
+// (log.showSignature runs gpg.program on any signed commit it prints) and every signing
+// program itself (gpg.program / gpg.ssh.program / gpg.x509.program emptied, so no signature
+// path can start one), auto gc and maintenance, and submodule recursion (a child git whose
+// filter names were never read here). Ship prints no patches, so textconv is never reached;
+// it runs no network command, so core.sshCommand / askpass / credential helpers are not. A switch runs smudge filters (neutralised above) and post-checkout
 // (hooks are off); it never merges, because Ship never passes --merge.
 //
 // Not neutralised: textconv and diff drivers, merge drivers. Callers that diff or merge
@@ -52,6 +55,10 @@ internal static class HostGit
         "-c", "protocol.file.allow=never",
         "-c", "safe.bareRepository=explicit",
         "-c", "commit.gpgSign=false",
+        "-c", "log.showSignature=false",
+        "-c", "gpg.program=",
+        "-c", "gpg.ssh.program=",
+        "-c", "gpg.x509.program=",
         "-c", "gc.auto=0",
         "-c", "maintenance.auto=false",
         "-c", "submodule.recurse=false",

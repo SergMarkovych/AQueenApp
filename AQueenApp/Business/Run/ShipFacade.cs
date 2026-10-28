@@ -256,7 +256,7 @@ namespace AQueen.App.Business.Run
             await runStore.AppendShipEventAsync(runUlid, ShipLedger.KeepStarted, start.ToJson(), clock.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
             try
             {
-                var created = await git.RunAsync(["switch", "-c", start.Branch], CancellationToken.None).ConfigureAwait(false);
+                var created = await git.RunAsync(["switch", "-q", "-c", start.Branch], CancellationToken.None).ConfigureAwait(false);
                 if (created.ExitCode != 0)
                 {
                     await AbandonKeepAsync(runUlid, start).ConfigureAwait(false);
@@ -267,7 +267,7 @@ namespace AQueen.App.Business.Run
                 var committed = added.ExitCode != 0
                     ? added
                     : await git.RunAsync(
-                        ["commit", "--only", "--no-verify", "--no-gpg-sign", "--cleanup=whitespace", "-m", CommitSubject(record), "-m", RunTrailer(record), "--", .. start.Paths],
+                        ["commit", "--quiet", "--only", "--no-verify", "--no-gpg-sign", "--cleanup=whitespace", "-m", CommitSubject(record), "-m", RunTrailer(record), "--", .. start.Paths],
                         CancellationToken.None,
                         identity).ConfigureAwait(false);
                 if (committed.ExitCode != 0)
@@ -357,7 +357,7 @@ namespace AQueen.App.Business.Run
                         await git.RunAsync(["restore", "--staged", "--", path], none).ConfigureAwait(false);
                     }
 
-                    var back = await git.RunAsync(["switch", start.BaseBranch], none).ConfigureAwait(false);
+                    var back = await git.RunAsync(["switch", "-q", start.BaseBranch], none).ConfigureAwait(false);
                     if (back.ExitCode != 0)
                     {
                         return GitFailed($"A Keep of this task did not finish and left the folder on {start.Branch}; switching back to {start.BaseBranch} failed", back);
@@ -801,7 +801,7 @@ namespace AQueen.App.Business.Run
 
             if (onTaskBranch)
             {
-                var back = await git.RunAsync(["switch", ship.BaseBranch], CancellationToken.None).ConfigureAwait(false);
+                var back = await git.RunAsync(["switch", "-q", ship.BaseBranch], CancellationToken.None).ConfigureAwait(false);
                 if (back.ExitCode != 0)
                 {
                     return GitFailed($"Could not switch back to {ship.BaseBranch}", back);
