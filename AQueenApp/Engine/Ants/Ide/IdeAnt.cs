@@ -1501,7 +1501,7 @@ public sealed class IdeAnt : IExecutionAnt
         {
             var (canary, _) = await journal
                 .RunActivityAsync(step, AssertionCanaryKind + TestBaseline.NormalizeCommand(command),
-                    t => AssertionCanary.RunAsync(_launcher, command, workingDir, runTimeout(), t), token)
+                    t => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
         });
@@ -1537,7 +1537,7 @@ public sealed class IdeAnt : IExecutionAnt
         var workingDir = contract.Environment.WorkingDir;
         return CriterionCommands.For(contract, testExitCode,
             (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token), suite,
-            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token));
+            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), _criterionRunTimeout, token));
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;

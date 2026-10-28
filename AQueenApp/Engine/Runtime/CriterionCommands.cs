@@ -123,7 +123,7 @@ internal sealed class CriterionCommands
             run ?? ((command, ct) => RunAsync(ProcessLauncher.Shared, command, workingDir, DefaultRunTimeout, ct)),
             workingDir,
             suite,
-            canary ?? ((command, ct) => AssertionCanary.RunAsync(ProcessLauncher.Shared, command, workingDir, DefaultRunTimeout, ct)));
+            canary ?? ((command, ct) => AssertionCanary.RunAsync(ProcessLauncher.Shared, command, workingDir, AssertionCanary.TrustedGlob(contract), DefaultRunTimeout, ct)));
     }
 
     public async Task<bool> PassesAsync(ExitCodeCheck check, CancellationToken ct)

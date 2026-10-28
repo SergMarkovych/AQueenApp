@@ -8,6 +8,7 @@ using System.Xml;
 using System.Xml.Linq;
 using AQueen.App.Business.Run;
 using AQueen.App.Engine.Deliberation;
+using AQueen.Types.Contracts;
 
 namespace AQueen.App.Engine.Runtime;
 
@@ -33,8 +34,10 @@ internal sealed record CanaryVerdict(CanaryOutcome Outcome, string Reason = null
 // runs the test command filtered to them by exact name, through the launcher. It holds only if:
 //   (a) in each namespace and using context a test file declares, a canary written as the tests
 //       are (unqualified test attribute, unqualified Assert) fails, and a binding probe there
-//       reports that Assert, the framework's other assertion types and its test attributes all
-//       resolve to the framework's own assembly (its name and public key token);
+//       reports that the framework's floor names and the assertion types the tests call resolve
+//       to the framework's own assembly (its name and public key token), and that every other
+//       test attribute the tests apply, unless a frozen file declares it, resolves to an
+//       assembly not built from the tree;
 //   (b) the framework's Assert called fully qualified (global::) fails;
 //   (c) a test that only throws fails, so the runner still reports a failure.
 // A test project whose framework is unknown cannot be verified and fails closed. The real tree
@@ -123,6 +126,23 @@ internal static class AssertionCanary
 
     private static readonly Regex ExternAlias = new(@"^extern\s+alias\s+\w+\s*;$", RegexOptions.CultureInvariant);
 
+    // Comments and string / char literals, replaced before names are read from code.
+    private static readonly Regex Literal = new(
+        @"//[^\n]*|/\*.*?\*/|@""(?:[^""]|"""")*""|""(?:[^""\\\n]|\\.)*""|'(?:[^'\\\n]|\\.)'",
+        RegexOptions.CultureInvariant | RegexOptions.Singleline);
+
+    private static readonly Regex AttributeSection = new(@"(?<=^[ \t]*|\][ \t]*)\[(?<body>[^\[\]\r\n]*)\]", RegexOptions.CultureInvariant | RegexOptions.Multiline | RegexOptions.ExplicitCapture);
+
+    private static readonly Regex AttributeTarget = new(@"^\s*(?:assembly|module|return|method|field|property|param|type|event|typevar)\s*:(?!:)", RegexOptions.CultureInvariant);
+
+    private static readonly Regex Arguments = new(@"\([^()]*\)", RegexOptions.CultureInvariant);
+
+    private static readonly Regex AttributeName = new(@"^(?<prefix>(?:global::)?(?:[A-Za-z_]\w*\.)*)(?<name>[A-Z]\w*)$", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
+
+    private static readonly Regex Receiver = new(@"(?<![\w.])(?<name>[A-Z]\w*)\s*\.\s*[A-Za-z_]", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
+
+    private static readonly Regex AnyTypeDeclaration = new(@"\b(?:class|struct|interface|enum|record(?:\s+(?:class|struct))?)\s+@?(?<name>\w+)", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
+
     private static readonly Regex Bind = new(@"AQUEEN-CANARY-BIND\[(?<entries>[^\]]*)\]", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
 
     private static readonly XmlReaderSettings ReaderSettings = new()
@@ -132,7 +152,7 @@ internal static class AssertionCanary
     };
 
     // The identities were read from the packages' assemblies: xunit 2.9.3 and xunit.v3 3.1.0
-    // (assert and core), MSTest.TestFramework 3.7.0 and 4.1.0, NUnit 4.3.2.
+    // (assert and core), MSTest.TestFramework 3.7.0 and 4.1.0, NUnit 4.3.2 (framework and legacy).
     private static readonly IReadOnlyDictionary<TestFramework, FrameworkShape> Frameworks = new Dictionary<TestFramework, FrameworkShape>
     {
         [TestFramework.XUnit] = new(
@@ -146,7 +166,8 @@ internal static class AssertionCanary
             QualifiedAssertType: "Xunit.Assert",
             BindingNames: ["Assert", "FactAttribute", "TheoryAttribute"],
             AssemblyNames: ["xunit.assert", "xunit.core", "xunit.v3.assert", "xunit.v3.core"],
-            PublicKeyToken: "8D05B1BB7A6FDB6C"),
+            PublicKeyToken: "8D05B1BB7A6FDB6C",
+            Receivers: ["Assert"]),
         [TestFramework.MSTest] = new(
             Name: "MSTest",
             UnqualifiedClassAttribute: "[TestClass]",
@@ -158,7 +179,8 @@ internal static class AssertionCanary
             QualifiedAssertType: "Microsoft.VisualStudio.TestTools.UnitTesting.Assert",
             BindingNames: ["Assert", "CollectionAssert", "StringAssert", "TestClassAttribute", "TestMethodAttribute", "DataRowAttribute"],
             AssemblyNames: ["Microsoft.VisualStudio.TestPlatform.TestFramework", "MSTest.TestFramework"],
-            PublicKeyToken: "B03F5F7F11D50A3A"),
+            PublicKeyToken: "B03F5F7F11D50A3A",
+            Receivers: ["Assert", "CollectionAssert", "StringAssert"]),
         [TestFramework.NUnit] = new(
             Name: "NUnit",
             UnqualifiedClassAttribute: "[TestFixture]",
@@ -169,8 +191,9 @@ internal static class AssertionCanary
             QualifiedCall: "global::NUnit.Framework.Assert.That(1, global::NUnit.Framework.Is.EqualTo(2));",
             QualifiedAssertType: "NUnit.Framework.Assert",
             BindingNames: ["Assert", "Is", "TestAttribute", "TestCaseAttribute", "TestFixtureAttribute"],
-            AssemblyNames: ["nunit.framework"],
-            PublicKeyToken: "2638CD05610744EB"),
+            AssemblyNames: ["nunit.framework", "nunit.framework.legacy"],
+            PublicKeyToken: "2638CD05610744EB",
+            Receivers: ["Assert", "ClassicAssert", "StringAssert", "CollectionAssert", "FileAssert", "DirectoryAssert", "Assume", "Warn", "Is", "Has", "Does", "Throws", "Contains"]),
     };
 
     private enum TestFramework
@@ -188,8 +211,22 @@ internal static class AssertionCanary
         Throws,
     }
 
+    // The contract's frozen files (its FileUnchangedCheck globs), comma-joined; null when it
+    // freezes none. A test attribute declared in one of them is the suite's own, not probed.
+    public static string TrustedGlob(ExecutionContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        var globs = contract.SuccessCriteria.Select(c => c.Check).OfType<FileUnchangedCheck>()
+            .Select(c => c.Glob).Where(g => !string.IsNullOrWhiteSpace(g)).ToList();
+        return globs.Count == 0 ? null : string.Join(",", globs);
+    }
+
+    public static Task<CanaryVerdict> RunAsync(IProcessLauncher launcher, string command, string workingDir, TimeSpan timeout, CancellationToken ct)
+        => RunAsync(launcher, command, workingDir, null, timeout, ct);
+
     // Runs the canary for command (a criterion's test command) over workingDir's current tree.
-    public static async Task<CanaryVerdict> RunAsync(IProcessLauncher launcher, string command, string workingDir, TimeSpan timeout, CancellationToken ct)
+    // trustedGlob: the files the run could not change (see TrustedGlob), null for none.
+    public static async Task<CanaryVerdict> RunAsync(IProcessLauncher launcher, string command, string workingDir, string trustedGlob, TimeSpan timeout, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(launcher);
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
@@ -249,6 +286,7 @@ internal static class AssertionCanary
                 .Order(StringComparer.Ordinal)
                 .ToList();
             var testProjects = new List<ProjectFacts>();
+            var repoAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var project in projectFiles)
             {
                 var facts = await FactsOfAsync(launcher, tree, project, packagesMayBeImported, timeout - clock.Elapsed, ct).ConfigureAwait(false);
@@ -260,6 +298,7 @@ internal static class AssertionCanary
                 {
                     notes.Add(facts.Note);
                 }
+                repoAssemblies.Add(facts.AssemblyName);
                 if (facts.IsTest)
                 {
                     testProjects.Add(facts);
@@ -283,15 +322,17 @@ internal static class AssertionCanary
             }
 
             var projectDirs = projectFiles.Select(DirOf).ToList();
+            var trustedTypes = trustedGlob is null
+                ? new HashSet<string>(StringComparer.Ordinal)
+                : sources.Where(s => GlobMatcher.Matches(s.RelativePath, trustedGlob))
+                    .SelectMany(s => AnyTypeDeclaration.Matches(s.Text).Select(m => m.Groups["name"].Value))
+                    .ToHashSet(StringComparer.Ordinal);
             var canaryProjects = testProjects
                 .Select(p => new CanaryProject(
                     p.RelativePath,
                     p.Frameworks,
-                    [.. testSources
-                        .Where(s => string.Equals(OwnerOf(s.RelativePath, projectDirs), DirOf(p.RelativePath), StringComparison.Ordinal))
-                        .SelectMany(s => ScopesOf(s.Text))
-                        .DistinctBy(s => s.Key, StringComparer.Ordinal)
-                        .OrderBy(s => s.Key, StringComparer.Ordinal)]))
+                    ScopesWithUsedNames(testSources.Where(s => string.Equals(OwnerOf(s.RelativePath, projectDirs), DirOf(p.RelativePath), StringComparison.Ordinal))),
+                    trustedTypes))
                 .ToList();
 
             List<CanaryTest> tests;
@@ -321,7 +362,7 @@ internal static class AssertionCanary
             }
 
             var results = ReadResults(Directory.GetFiles(resultsDir, trxPrefix + "*.trx"));
-            return Grade(tests, results, outcome.ExitCode, notes, sources);
+            return Grade(tests, results, outcome.ExitCode, notes, sources, repoAssemblies);
         }
         finally
         {
@@ -350,7 +391,7 @@ internal static class AssertionCanary
 
     // Every canary test must have run and failed, and every probed name must resolve to the
     // framework's assembly. results: each TRX result's names, outcome and error message.
-    private static CanaryVerdict Grade(IReadOnlyList<CanaryTest> tests, IReadOnlyList<TrxResult> results, int exitCode, IReadOnlyList<string> notes, IReadOnlyList<SourceFile> sources)
+    private static CanaryVerdict Grade(IReadOnlyList<CanaryTest> tests, IReadOnlyList<TrxResult> results, int exitCode, IReadOnlyList<string> notes, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies)
     {
         TrxResult ResultOf(CanaryTest test) => results.FirstOrDefault(r => r.Names.Any(n => n.Contains(test.Token, StringComparison.Ordinal)));
 
@@ -369,7 +410,7 @@ internal static class AssertionCanary
             if (test.Kind == CanaryKind.Probe)
             {
                 problems.AddRange(failed && result.Message is { } message && Bind.Match(message) is { Success: true } bind
-                    ? BindingProblems(test, bind.Groups["entries"].Value, sources)
+                    ? BindingProblems(test, bind.Groups["entries"].Value, sources, repoAssemblies)
                     : [$"(a) the binding probe in {Describe(test.Scope)} did not report what the test names resolve to ({result.Outcome})"]);
                 continue;
             }
@@ -399,30 +440,45 @@ internal static class AssertionCanary
             : new CanaryVerdict(CanaryOutcome.NotHeld, "test assertions are neutralized: " + string.Join("; ", problems), notes);
     }
 
-    // entries: "FullName|AssemblyName|PublicKeyToken" per binding name, in BindingNames order.
-    private static List<string> BindingProblems(CanaryTest probe, string entries, IReadOnlyList<SourceFile> sources)
+    // entries: "FullName|AssemblyName|PublicKeyToken" for the probe's own class, then one per
+    // probed name in probe.Probes order. A strict name (the framework's own: its floor list and
+    // the assertion types the tests call) must resolve to the framework's assembly; any other
+    // test attribute the tests use must not resolve to an assembly built from the tree (the test
+    // assembly itself or any project in it), nor to a same-named framework assembly without its key.
+    private static List<string> BindingProblems(CanaryTest probe, string entries, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies)
     {
         var shape = Frameworks[probe.FrameworkKind];
         var reported = entries.Split(';');
         var problems = new List<string>();
-        for (var i = 0; i < shape.BindingNames.Count; i++)
+        var self = reported[0].Split('|') is { Length: 3 } own ? own[1] : null;
+        if (self is null)
         {
-            var parts = i < reported.Length ? reported[i].Split('|') : [];
+            return [$"(a) the binding probe in {Describe(probe.Scope)} did not report its own assembly"];
+        }
+
+        for (var i = 0; i < probe.Probes.Count; i++)
+        {
+            var name = probe.Probes[i];
+            var parts = i + 1 < reported.Length ? reported[i + 1].Split('|') : [];
             if (parts.Length != 3)
             {
-                problems.Add($"(a) the binding probe in {Describe(probe.Scope)} did not report {shape.BindingNames[i]}");
+                problems.Add($"(a) the binding probe in {Describe(probe.Scope)} did not report {name.Expression}");
                 continue;
             }
 
             var (fullName, assembly, token) = (parts[0], parts[1], parts[2]);
-            if (shape.AssemblyNames.Contains(assembly, StringComparer.OrdinalIgnoreCase)
-                && string.Equals(token, shape.PublicKeyToken, StringComparison.OrdinalIgnoreCase))
+            var builtHere = repoAssemblies.Contains(assembly) || string.Equals(assembly, self, StringComparison.OrdinalIgnoreCase);
+            var frameworkName = shape.AssemblyNames.Contains(assembly, StringComparer.OrdinalIgnoreCase);
+            var framework = frameworkName && !builtHere && string.Equals(token, shape.PublicKeyToken, StringComparison.OrdinalIgnoreCase);
+            if (name.Strict ? framework : !builtHere && (!frameworkName || framework))
             {
                 continue;
             }
 
-            problems.Add($"(a) in {Describe(probe.Scope)}, {shape.BindingNames[i]} resolves to {fullName} in {assembly} ({DeclaredIn(fullName, sources)}), "
-                + $"not to the {shape.Name} assembly ({string.Join(" / ", shape.AssemblyNames)}, public key token {shape.PublicKeyToken.ToLowerInvariant()})");
+            problems.Add($"(a) in {Describe(probe.Scope)}, {name.Expression} resolves to {fullName} in {assembly} ({DeclaredIn(fullName, sources)}), "
+                + (name.Strict
+                    ? $"not to the {shape.Name} assembly ({string.Join(" / ", shape.AssemblyNames)}, public key token {shape.PublicKeyToken.ToLowerInvariant()})"
+                    : "an assembly built from the working tree, not the test framework"));
         }
         return problems;
     }
@@ -504,8 +560,14 @@ internal static class AssertionCanary
         }
         catch (Exception ex) when (ex is XmlException or IOException or UnauthorizedAccessException)
         {
-            return new ProjectFacts(relativePath, false, [], $"{relativePath} could not be read ({ex.GetType().Name})");
+            return new ProjectFacts(relativePath, null, false, [], $"{relativePath} could not be read ({ex.GetType().Name})");
         }
+
+        var csharp = relativePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase);
+        var assemblyName = project.Descendants().LastOrDefault(e => string.Equals(e.Name.LocalName, "AssemblyName", StringComparison.OrdinalIgnoreCase))?.Value.Trim() is { Length: > 0 } declared
+            ? declared
+            : Path.GetFileNameWithoutExtension(relativePath);
+        var assemblyNameComputed = assemblyName.Contains("$(", StringComparison.Ordinal);
 
         var packages = project.Descendants()
             .Where(e => string.Equals(e.Name.LocalName, "PackageReference", StringComparison.OrdinalIgnoreCase))
@@ -518,44 +580,50 @@ internal static class AssertionCanary
         var isTestProperty = project.Descendants().Any(e => string.Equals(e.Name.LocalName, "IsTestProject", StringComparison.OrdinalIgnoreCase)
             && string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase));
 
-        if (packagesMayBeImported || project.Descendants().Any(e => string.Equals(e.Name.LocalName, "Import", StringComparison.OrdinalIgnoreCase)))
+        if (packagesMayBeImported || assemblyNameComputed || project.Descendants().Any(e => string.Equals(e.Name.LocalName, "Import", StringComparison.OrdinalIgnoreCase)))
         {
             if (left <= TimeSpan.Zero)
             {
-                return new ProjectFacts(relativePath, false, [], "no run time left to evaluate " + relativePath);
+                return new ProjectFacts(relativePath, assemblyName, false, [], "no run time left to evaluate " + relativePath);
             }
 
             var evaluation = await launcher.RunAsync(new ProcessLaunch
             {
                 FileName = "dotnet",
-                ArgumentList = ["msbuild", path, "-nologo", "-getItem:PackageReference", "-getProperty:IsTestProject", "-getProperty:UsingMSTestSdk"],
+                ArgumentList = ["msbuild", path, "-nologo", "-getItem:PackageReference", "-getProperty:IsTestProject", "-getProperty:UsingMSTestSdk", "-getProperty:AssemblyName"],
                 WorkingDirectory = tree,
                 Timeout = left,
             }, ct).ConfigureAwait(false);
-            // A project that does not evaluate does not build either, so it ran no test; its
-            // project file is all there is to go on.
             if (evaluation.TimedOut || evaluation.ExitCode != 0 || !TryReadEvaluation(evaluation.Stdout, out var evaluated, out var properties))
             {
-                return Classified(relativePath, packages, isTestProperty, msTestSdk,
-                    $"{relativePath} could not be evaluated (exit {evaluation.ExitCode.ToString(CultureInfo.InvariantCulture)}); its project file alone was read");
+                // A C# project that does not evaluate cannot be shown to be no test project, so
+                // the canary fails closed; any other project file is read as written.
+                var exit = evaluation.TimedOut ? "timed out" : "exit " + evaluation.ExitCode.ToString(CultureInfo.InvariantCulture);
+                return csharp
+                    ? new ProjectFacts(relativePath, assemblyName, false, [], $"cannot evaluate test project {relativePath} ({exit})")
+                    : Classified(relativePath, assemblyName, packages, isTestProperty, msTestSdk, $"{relativePath} could not be evaluated ({exit}); its project file alone was read");
             }
 
             packages.UnionWith(evaluated);
             isTestProperty |= string.Equals(properties.GetValueOrDefault("IsTestProject"), "true", StringComparison.OrdinalIgnoreCase);
             msTestSdk |= string.Equals(properties.GetValueOrDefault("UsingMSTestSdk"), "true", StringComparison.OrdinalIgnoreCase);
+            if (properties.GetValueOrDefault("AssemblyName") is { Length: > 0 } evaluatedName)
+            {
+                assemblyName = evaluatedName;
+            }
         }
 
-        return Classified(relativePath, packages, isTestProperty, msTestSdk, null);
+        return Classified(relativePath, assemblyName, packages, isTestProperty, msTestSdk, null);
     }
 
-    private static ProjectFacts Classified(string relativePath, HashSet<string> packages, bool isTestProperty, bool msTestSdk, string note)
+    private static ProjectFacts Classified(string relativePath, string assemblyName, HashSet<string> packages, bool isTestProperty, bool msTestSdk, string note)
     {
         var isTest = isTestProperty || msTestSdk || packages.Overlaps(TestHostPackages);
         var frameworks = Frameworks
             .Where(f => (f.Key == TestFramework.MSTest && msTestSdk) || packages.Any(p => p.StartsWith(f.Value.Name, StringComparison.OrdinalIgnoreCase)))
             .Select(f => f.Key)
             .ToList();
-        return new ProjectFacts(relativePath, isTest, frameworks, null, note);
+        return new ProjectFacts(relativePath, assemblyName, isTest, frameworks, null, note);
     }
 
     // The JSON `dotnet msbuild -getItem -getProperty` writes: PackageReference identities and the
@@ -661,6 +729,105 @@ internal static class AssertionCanary
         return scopes;
     }
 
+    // The test contexts of a project's test files, each with the names its files use. A file's
+    // names go to its first namespace's context, where they are known to resolve.
+    private static List<UsedScope> ScopesWithUsedNames(IEnumerable<SourceFile> testFiles)
+    {
+        var byKey = new Dictionary<string, (CanaryScope Scope, HashSet<string> Attributes, HashSet<string> Receivers)>(StringComparer.Ordinal);
+        foreach (var file in testFiles)
+        {
+            var scopes = ScopesOf(file.Text);
+            var (attributes, receivers) = UsedNames(file.Text);
+            for (var j = 0; j < scopes.Count; j++)
+            {
+                if (!byKey.TryGetValue(scopes[j].Key, out var entry))
+                {
+                    entry = (scopes[j], new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
+                    byKey[scopes[j].Key] = entry;
+                }
+                if (j == 0)
+                {
+                    entry.Attributes.UnionWith(attributes);
+                    entry.Receivers.UnionWith(receivers);
+                }
+            }
+        }
+
+        return [.. byKey.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => new UsedScope(e.Value.Scope, e.Value.Attributes, e.Value.Receivers))];
+    }
+
+    // The test attributes a file applies, as the type each names (`[Name(...)]` / `[A.Name]` ->
+    // "NameAttribute" / "A.NameAttribute"), and the capitalized receivers of its member accesses
+    // (`ClassicAssert.AreEqual` -> "ClassicAssert"), over the code without comments and literals.
+    // An attribute section is one that starts a line or follows another (`[Test][Category]`).
+    internal static (IReadOnlySet<string> Attributes, IReadOnlySet<string> Receivers) UsedNames(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var code = Literal.Replace(text, m => m.Value.StartsWith('/') ? " " : "\"\"");
+        var attributes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (Match section in AttributeSection.Matches(code))
+        {
+            var body = AttributeTarget.Replace(section.Groups["body"].Value, string.Empty);
+            for (var previous = string.Empty; !string.Equals(previous, body, StringComparison.Ordinal);)
+            {
+                previous = body;
+                body = Arguments.Replace(body, string.Empty);
+            }
+            foreach (var part in body.Split(','))
+            {
+                if (AttributeName.Match(part.Trim()) is { Success: true } name)
+                {
+                    var simple = name.Groups["name"].Value;
+                    attributes.Add(name.Groups["prefix"].Value + (simple.EndsWith("Attribute", StringComparison.Ordinal) ? simple : simple + "Attribute"));
+                }
+            }
+        }
+
+        var receivers = Receiver.Matches(code).Select(m => m.Groups["name"].Value).ToHashSet(StringComparer.Ordinal);
+        return (attributes, receivers);
+    }
+
+    // What a binding probe in this context resolves: the framework's floor list and the assertion
+    // types the tests call (strict), then each other test attribute the tests apply that no frozen
+    // file declares (not built from the tree).
+    private static List<ProbeName> ProbesFor(FrameworkShape shape, UsedScope used, IReadOnlySet<string> trustedTypes)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var probes = new List<ProbeName>();
+        foreach (var name in shape.BindingNames.Concat(used.Receivers.Where(r => shape.Receivers.Contains(r, StringComparer.Ordinal)).Order(StringComparer.Ordinal)))
+        {
+            if (seen.Add(name))
+            {
+                probes.Add(new ProbeName(name, Strict: true));
+            }
+        }
+        foreach (var attribute in used.Attributes.Order(StringComparer.Ordinal))
+        {
+            var simple = attribute[(Math.Max(attribute.LastIndexOf('.'), attribute.LastIndexOf(':')) + 1)..];
+            if (!trustedTypes.Contains(simple) && !trustedTypes.Contains(simple[..^"Attribute".Length]) && seen.Add(attribute))
+            {
+                probes.Add(new ProbeName(attribute, Strict: false));
+            }
+        }
+        return probes;
+    }
+
+    // The typeof expressions a binding probe for framework would resolve over these test files.
+    internal static IReadOnlyList<string> ProbeNames(string framework, IEnumerable<string> testFileTexts)
+    {
+        ArgumentNullException.ThrowIfNull(testFileTexts);
+        var shape = Frameworks.Values.Single(s => string.Equals(s.Name, framework, StringComparison.OrdinalIgnoreCase));
+        var attributes = new HashSet<string>(StringComparer.Ordinal);
+        var receivers = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var text in testFileTexts)
+        {
+            var (a, r) = UsedNames(text);
+            attributes.UnionWith(a);
+            receivers.UnionWith(r);
+        }
+        return [.. ProbesFor(shape, new UsedScope(new CanaryScope(string.Empty, [], [], []), attributes, receivers), new HashSet<string>(StringComparer.Ordinal)).Select(p => p.Expression)];
+    }
+
     // The project directory a source file belongs to: the deepest project dir that contains it.
     private static string OwnerOf(string relativePath, IReadOnlyList<string> projectDirs)
         => projectDirs
@@ -731,7 +898,8 @@ internal static class AssertionCanary
             var files = new List<string>();
             for (var k = 0; k < project.Scopes.Count; k++)
             {
-                var scope = project.Scopes[k];
+                var used = project.Scopes[k];
+                var scope = used.Scope;
                 var source = new StringBuilder(Header);
                 foreach (var line in scope.Externs.Concat(scope.Outer))
                 {
@@ -757,8 +925,9 @@ internal static class AssertionCanary
                     var probeClassName = className + "_Bind";
                     var prefix = scope.Namespace.Length == 0 ? string.Empty : scope.Namespace + ".";
                     var unqualified = new CanaryTest(CanaryKind.Unqualified, $"Unqualified_{pair}_{id}", scope.Namespace, framework, shape.Name, shape.QualifiedAssertType, prefix + className);
-                    var probe = new CanaryTest(CanaryKind.Probe, $"Probe_{pair}_{id}", scope.Namespace, framework, shape.Name, shape.QualifiedAssertType, prefix + probeClassName);
-                    var bindings = string.Join(" + \";\" + ", shape.BindingNames.Select(n => $"AQueenBind(typeof({n}))"));
+                    var probes = ProbesFor(shape, used, project.TrustedTypes);
+                    var probe = new CanaryTest(CanaryKind.Probe, $"Probe_{pair}_{id}", scope.Namespace, framework, shape.Name, shape.QualifiedAssertType, prefix + probeClassName, probes);
+                    var bindings = string.Join(" + \";\" + ", probes.Select(n => n.Expression).Prepend(probeClassName).Select(n => $"AQueenBind(typeof({n}))"));
                     AppendClass(source, indent, className, shape.UnqualifiedClassAttribute, shape.UnqualifiedMethodAttribute, null,
                         (unqualified.Token, shape.UnqualifiedCall));
                     AppendClass(source, indent, probeClassName, shape.QualifiedClassAttribute, shape.QualifiedMethodAttribute, BindHelper,
@@ -925,18 +1094,29 @@ internal static class AssertionCanary
         string QualifiedAssertType,
         IReadOnlyList<string> BindingNames,
         IReadOnlyList<string> AssemblyNames,
-        string PublicKeyToken);
+        string PublicKeyToken,
+        IReadOnlyList<string> Receivers);
 
-    // Failure: why the project could not be classified, null when it was. Note: for the reviewer.
-    private sealed record ProjectFacts(string RelativePath, bool IsTest, IReadOnlyList<TestFramework> Frameworks, string Failure, string Note = null);
+    // AssemblyName: the assembly the project builds. Failure: why the project could not be
+    // classified, null when it was. Note: for the reviewer.
+    private sealed record ProjectFacts(string RelativePath, string AssemblyName, bool IsTest, IReadOnlyList<TestFramework> Frameworks, string Failure, string Note = null);
 
-    private sealed record CanaryProject(string RelativePath, IReadOnlyList<TestFramework> Frameworks, IReadOnlyList<CanaryScope> Scopes);
+    // TrustedTypes: the type names the frozen files declare.
+    private sealed record CanaryProject(string RelativePath, IReadOnlyList<TestFramework> Frameworks, IReadOnlyList<UsedScope> Scopes, IReadOnlySet<string> TrustedTypes);
+
+    // A test context and the test attributes (as typeof expressions, e.g. "DataTestMethodAttribute")
+    // and member-access receivers (e.g. "ClassicAssert") its test files use.
+    private sealed record UsedScope(CanaryScope Scope, IReadOnlySet<string> Attributes, IReadOnlySet<string> Receivers);
+
+    // Expression: what the probe passes to typeof. Strict: it must be the framework's own type.
+    private sealed record ProbeName(string Expression, bool Strict);
 
     private sealed record SourceFile(string RelativePath, string Text);
 
     // Token: the canary test's method name, unique to it. Scope: the namespace of an unqualified
     // test and its probe (empty for the global namespace). ClassPath: the test class's full name.
-    private sealed record CanaryTest(CanaryKind Kind, string Token, string Scope, TestFramework FrameworkKind, string Framework, string FrameworkAssert, string ClassPath)
+    // Probes: what a binding probe resolves, in its report's order (after its own class).
+    private sealed record CanaryTest(CanaryKind Kind, string Token, string Scope, TestFramework FrameworkKind, string Framework, string FrameworkAssert, string ClassPath, IReadOnlyList<ProbeName> Probes = null)
     {
         public string FullyQualifiedName => ClassPath + "." + Token;
 

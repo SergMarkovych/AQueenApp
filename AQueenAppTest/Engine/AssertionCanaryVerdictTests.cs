@@ -81,6 +81,34 @@ namespace AQueen.Tests.Engine
                 launcher.FilesAtCopyRoot.ToArray());
         }
 
+        // A C# project the canary must evaluate (its packages may come from a Directory.Build.props)
+        // whose evaluation fails cannot be verified: not held, never the project file alone.
+        [TestMethod]
+        public async Task ProjectWhoseEvaluationFails_IsNotHeld()
+        {
+            await WriteXunitTreeAsync();
+            await File.WriteAllTextAsync(Path.Combine(_root, "Directory.Build.props"), "<Project />");
+            var launcher = new CanaryLauncher(_ => "Failed", evaluationExitCode: 1);
+
+            var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.Contains(verdict.Reason, "test assertions cannot be verified: cannot evaluate test project Calc.csproj");
+            Assert.AreEqual(0, launcher.TestRuns);
+        }
+
+        // A criterion's reason is capped, so a long list of names cannot bloat the outcome.
+        [TestMethod]
+        public void CriterionReason_IsCappedAt2000Characters()
+        {
+            var result = new AQueen.Types.Ledger.CriterionResult("tests-pass", AQueen.Types.Enums.CriterionStatus.Fail, new string('x', 5000));
+
+            Assert.AreEqual(2000, result.Reason.Length);
+            Assert.IsTrue(result.Reason.EndsWith("…(truncated)", StringComparison.Ordinal), result.Reason[^20..]);
+            Assert.AreEqual("short", (result with { Reason = "short" }).Reason);
+            Assert.AreEqual(2000, (result with { Reason = new string('y', 3000) }).Reason.Length);
+        }
+
         // The binding probe reports a non-framework Assert: not held, though every canary failed.
         [TestMethod]
         public async Task ProbeReportsANonFrameworkAssert_IsNotHeld()
@@ -234,6 +262,49 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(new[] { "using C = System.Console;" }, scope.Inner.ToArray());
         }
 
+        // NUnit 4: the probe list grows from what the tests use (ClassicAssert, Has, Does, Throws,
+        // TestCaseSource, Category), keeps the floor, and leaves out code under test, locals,
+        // properties and names inside strings and comments.
+        [TestMethod]
+        public void ProbeNames_NUnit_AddWhatTheTestsUseToTheFloor()
+        {
+            var names = AssertionCanary.ProbeNames("NUnit",
+            [
+                "using NUnit.Framework;\nusing NUnit.Framework.Legacy;\n\nnamespace T;\n\n[TestFixture]\npublic class CalcTests\n{\n"
+                + "    [TestCaseSource(nameof(Cases))]\n    public void Adds(int x)\n    {\n        ClassicAssert.AreEqual(1, x);\n"
+                + "        Assert.That(new[] { x }, Has.Count.EqualTo(1));\n        Assert.That(\"a\", Does.Contain(\"a\"));\n"
+                + "        Assert.That(() => Calculator.Add(1, 2), Throws.Nothing);\n        var list = new List<int>();\n        _ = list.Count;\n"
+                + "        // Fake.Assert in a comment\n        _ = \"[Bogus] Ghost.Call()\";\n    }\n\n"
+                + "    [Test, Category(\"slow\")][Explicit]\n    public void Slow() => Assert.Pass();\n}\n",
+            ]);
+
+            foreach (var expected in new[] { "Assert", "Is", "TestAttribute", "TestCaseAttribute", "TestFixtureAttribute", "ClassicAssert", "Has", "Does", "Throws",
+                "TestCaseSourceAttribute", "CategoryAttribute", "ExplicitAttribute" })
+            {
+                CollectionAssert.Contains(names.ToArray(), expected);
+            }
+            foreach (var absent in new[] { "Calculator", "List", "Count", "Fake", "Ghost", "BogusAttribute" })
+            {
+                CollectionAssert.DoesNotContain(names.ToArray(), absent);
+            }
+        }
+
+        // MSTest: [DataTestMethod] and an attribute written qualified are probed as written.
+        [TestMethod]
+        public void ProbeNames_MSTest_ProbeTheAttributesAsWritten()
+        {
+            var names = AssertionCanary.ProbeNames("MSTest",
+            [
+                "using Microsoft.VisualStudio.TestTools.UnitTesting;\n\nnamespace T;\n\n[TestClass]\npublic class CalcTests\n{\n"
+                + "    [DataTestMethod]\n    [DataRow(1, 2)]\n    [global::System.Diagnostics.CodeAnalysis.SuppressMessage(\"a\", \"b\")]\n"
+                + "    public void Adds(int x, int y) => StringAssert.Contains(\"ab\", \"a\");\n}\n",
+            ]);
+
+            CollectionAssert.Contains(names.ToArray(), "DataTestMethodAttribute");
+            CollectionAssert.Contains(names.ToArray(), "global::System.Diagnostics.CodeAnalysis.SuppressMessageAttribute");
+            CollectionAssert.Contains(names.ToArray(), "StringAssert");
+        }
+
         [TestMethod]
         public void ScopesOf_FileWithoutANamespace_IsTheGlobalNamespace()
             => Assert.AreEqual(string.Empty, AssertionCanary.ScopesOf("using Xunit;\n\npublic class T { }\n").Single().Namespace);
@@ -254,7 +325,7 @@ namespace AQueen.Tests.Engine
         // outcome outcomeOf gives (null: the test is not reported); a binding probe's result
         // carries the xunit identities, Assert's being assertIdentity. Every run exits 1. An
         // MSBuild evaluation is answered with no items.
-        private sealed class CanaryLauncher(Func<string, string> outcomeOf, string assertIdentity = "Xunit.Assert|xunit.assert|8D05B1BB7A6FDB6C") : IProcessLauncher
+        private sealed class CanaryLauncher(Func<string, string> outcomeOf, string assertIdentity = "Xunit.Assert|xunit.assert|8D05B1BB7A6FDB6C", int evaluationExitCode = 0) : IProcessLauncher
         {
             private const string Core = "xunit.core|8D05B1BB7A6FDB6C";
 
@@ -273,7 +344,9 @@ namespace AQueen.Tests.Engine
                 Runs++;
                 if (launch.ArgumentList is [var verb, ..] && string.Equals(verb, "msbuild", StringComparison.Ordinal))
                 {
-                    return new ProcessOutcome(0, "{\"Properties\":{},\"Items\":{\"PackageReference\":[]}}", string.Empty);
+                    return evaluationExitCode == 0
+                        ? new ProcessOutcome(0, "{\"Properties\":{},\"Items\":{\"PackageReference\":[]}}", string.Empty)
+                        : new ProcessOutcome(evaluationExitCode, string.Empty, "error MSB4019: imported project not found");
                 }
 
                 TestRuns++;
@@ -299,7 +372,7 @@ namespace AQueen.Tests.Engine
                         + "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
                         + string.Concat(results.Select((r, i) => $"<UnitTestResult testId=\"t{i}\" testName=\"{r.Name}\" outcome=\"{r.Outcome}\">"
                             + (r.Name.Contains(".Probe_", StringComparison.Ordinal)
-                                ? $"<Output><ErrorInfo><Message>System.InvalidOperationException : AQUEEN-CANARY-BIND[{assertIdentity};Xunit.FactAttribute|{Core};Xunit.TheoryAttribute|{Core}]</Message></ErrorInfo></Output>"
+                                ? $"<Output><ErrorInfo><Message>System.InvalidOperationException : AQUEEN-CANARY-BIND[Calc.Tests.Probe|Calc|;{assertIdentity};Xunit.FactAttribute|{Core};Xunit.TheoryAttribute|{Core}]</Message></ErrorInfo></Output>"
                                 : string.Empty)
                             + "</UnitTestResult>"))
                         + "</Results><ResultSummary outcome=\"Completed\" /></TestRun>";

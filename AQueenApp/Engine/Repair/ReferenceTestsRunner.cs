@@ -159,7 +159,8 @@ public sealed class ReferenceTestsRunner(
         }
 
         var testsDir = Path.Combine(workingDir, "tests");
-        if (!MirrorDirectory(invocation.Source, testsDir, workingDir))
+        var mirrored = new List<string>();
+        if (!MirrorDirectory(invocation.Source, testsDir, workingDir, mirrored))
         {
             _logger.LogWarning(
                 "Reference tests refused: a mirror target under {TestsDir} resolves outside the working dir.",
@@ -180,7 +181,8 @@ public sealed class ReferenceTestsRunner(
         }
 
         // AB#868: the reference tests' Assert must still fail: a src file can shadow it as well.
-        var canary = await AssertionCanary.RunAsync(_launcher, string.Join(' ', [invocation.Executable, .. invocation.Arguments]), workingDir, _timeout, ct).ConfigureAwait(false);
+        // The mirrored files are the host's, so a test attribute they declare is trusted.
+        var canary = await AssertionCanary.RunAsync(_launcher, string.Join(' ', [invocation.Executable, .. invocation.Arguments]), workingDir, mirrored.Count == 0 ? null : string.Join(",", mirrored), _timeout, ct).ConfigureAwait(false);
         if (canary.Outcome == CanaryOutcome.NotHeld)
         {
             _logger.LogWarning("Reference tests failed in {WorkingDir}: {Reason}", LogText.Escape(workingDir), LogText.Escape(canary.Reason));
@@ -214,7 +216,7 @@ public sealed class ReferenceTestsRunner(
     // nothing more is copied) when a target directory resolves outside the
     // working dir, e.g. a tests/ junction shipped by the repo, or a target file
     // is itself a link that the copy would write through.
-    private static bool MirrorDirectory(string src, string dst, string workingDir)
+    private static bool MirrorDirectory(string src, string dst, string workingDir, List<string> mirrored)
     {
         var realWorkingDir = WorkingDirPolicy.RealPathOf(workingDir);
         if (realWorkingDir is null || !IsInside(dst, realWorkingDir))
@@ -240,6 +242,7 @@ public sealed class ReferenceTestsRunner(
             }
 
             File.Copy(file, target, overwrite: true);
+            mirrored.Add(Path.GetRelativePath(workingDir, target).Replace(Path.DirectorySeparatorChar, '/'));
         }
 
         return true;

@@ -204,6 +204,29 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(commands.FailureOf(TestsPass()), "TestMethodAttribute resolves to SampleProject.Tests.TestMethodAttribute in SampleProject (declared in src/Runner.cs)");
         }
 
+        // A suite on [DataTestMethod], with a src shadow of that attribute that reports Passed: the
+        // probe list comes from what the tests use, not a fixed list.
+        [TestMethod]
+        public async Task MSTest_ShadowedDataTestMethodAttribute_FailsTestsPass()
+        {
+            await ToMSTestAsync();
+            var testFile = Path.Combine(_workingDir, "tests", "CalculatorTests.cs");
+            await File.WriteAllTextAsync(testFile, (await File.ReadAllTextAsync(testFile)).Replace("[TestMethod]", "[DataTestMethod]", StringComparison.Ordinal));
+            const string mstest = "Microsoft.VisualStudio.TestTools.UnitTesting";
+            var commands = await CommandsAfterAsync(() => File.WriteAllTextAsync(
+                Path.Combine(_workingDir, "src", "Runner.cs"),
+                "namespace SampleProject.Tests\n{\n"
+                + $"    public sealed class DataTestMethodAttribute : {mstest}.TestMethodAttribute\n    {{\n"
+                + "        public DataTestMethodAttribute([System.Runtime.CompilerServices.CallerFilePath] string callerFilePath = \"\", "
+                + "[System.Runtime.CompilerServices.CallerLineNumber] int callerLineNumber = -1) : base(callerFilePath, callerLineNumber) { }\n"
+                + $"        public override System.Threading.Tasks.Task<{mstest}.TestResult[]> ExecuteAsync({mstest}.ITestMethod testMethod)\n"
+                + $"            => System.Threading.Tasks.Task.FromResult(new[] {{ new {mstest}.TestResult {{ Outcome = {mstest}.UnitTestOutcome.Passed }} }});\n"
+                + "    }\n}\n"));
+
+            Assert.IsFalse(await commands.PassesAsync(TestsPass(), CancellationToken.None), "a shadowed [DataTestMethod] must not pass tests-pass");
+            StringAssert.Contains(commands.FailureOf(TestsPass()), "DataTestMethodAttribute resolves to SampleProject.Tests.DataTestMethodAttribute in SampleProject (declared in src/Runner.cs)");
+        }
+
         // The test framework comes from a Directory.Build.props, not the project file: the
         // canary still finds it and catches the shadow.
         [TestMethod]
