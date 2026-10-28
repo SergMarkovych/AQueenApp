@@ -112,6 +112,7 @@ namespace AQueen.Tests.Integration
 
         [TestMethod]
         [DataRow("judged: 'Judged by the reviewer'")]
+        [DataRow("if (checkKind === 'judged') return { glyph: 'dash', text: kind, cls: 'faint', kind: '' };")]
         [DataRow("clarify_timeout: \"you didn't answer its question in time\"")]
         [DataRow("clarify_undeliverable: \"its question couldn't be sent to you\"")]
         public async Task GetAppJs_NamesEveryServerCodeInPlainWords(string mapping)

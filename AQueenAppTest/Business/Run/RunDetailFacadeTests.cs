@@ -102,7 +102,8 @@ namespace AQueen.Tests.Business.Run
         {
             // Arrange — AB#859: a prose-only criterion has no machine check (check is null).
             var runId = await StartedRunIdAsync().ConfigureAwait(false);
-            await WriteContractWithProseOnlyCriterionAsync(runId).ConfigureAwait(false);
+            await WriteContractWithExtraCriterionAsync(runId, new AQueen.Types.Contracts.SuccessCriterion(
+                "importer-readable", "the importer stays readable", Check: null, ProseOnly: true)).ConfigureAwait(false);
 
             // Act
             var result = await _facade.GetContractAsync(runId).ConfigureAwait(false);
@@ -112,6 +113,22 @@ namespace AQueen.Tests.Business.Run
             var prose = result.Value.Criteria.Single(c => c.Id == "importer-readable");
             Assert.AreEqual("judged", prose.CheckKind);
             Assert.AreEqual("the importer stays readable", prose.Description);
+        }
+
+        [TestMethod]
+        public async Task GetContractAsync_CheckLessCriterionThatIsNotProseOnly_ProjectsNoKind()
+        {
+            // Arrange — no machine check and not marked prose-only: no kind can be claimed for it.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteContractWithExtraCriterionAsync(runId, new AQueen.Types.Contracts.SuccessCriterion(
+                "unchecked", "nothing checks this", Check: null)).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetContractAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.IsNull(result.Value.Criteria.Single(c => c.Id == "unchecked").CheckKind);
         }
 
         [TestMethod]
@@ -1049,15 +1066,14 @@ namespace AQueen.Tests.Business.Run
             File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", fileName), Path.Combine(dir, fileName));
         }
 
-        private async Task WriteContractWithProseOnlyCriterionAsync(string runId)
+        private async Task WriteContractWithExtraCriterionAsync(string runId, AQueen.Types.Contracts.SuccessCriterion extra)
         {
             var fixture = await File.ReadAllTextAsync(
                 Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", "contract.json")).ConfigureAwait(false);
             var contract = JsonSerializer.Deserialize<AQueen.Types.Contracts.ExecutionContract>(
                 fixture, AQueen.Types.Serialization.AQueenJson.Options);
-            var prose = new AQueen.Types.Contracts.SuccessCriterion("importer-readable", "the importer stays readable", Check: null, ProseOnly: true);
             await _runStore.WriteContractAsync(
-                contract with { RunId = Ulid.Parse(runId), SuccessCriteria = [.. contract.SuccessCriteria, prose] },
+                contract with { RunId = Ulid.Parse(runId), SuccessCriteria = [.. contract.SuccessCriteria, extra] },
                 CancellationToken.None).ConfigureAwait(false);
         }
 
