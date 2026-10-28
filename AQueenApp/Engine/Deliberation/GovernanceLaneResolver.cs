@@ -30,6 +30,7 @@ public static class GovernanceLaneResolver
         ActionKind.RunTests,
         ActionKind.EditFile,
         ActionKind.ReplaceInFile,
+        ActionKind.CreateFile,
         ActionKind.AskOwner,
     }.ToFrozenSet();
 
@@ -125,7 +126,7 @@ public static class GovernanceLaneResolver
             ActionKind.AskOwner => true,
             ActionKind.RunTests => bounds.Count > 0
                 && bounds.All(b => b is CommandBound { Command: var command } && !string.IsNullOrWhiteSpace(command)),
-            ActionKind.EditFile or ActionKind.ReplaceInFile => HasWorkspaceGlobs(bounds),
+            ActionKind.EditFile or ActionKind.ReplaceInFile or ActionKind.CreateFile => HasWorkspaceGlobs(bounds),
             _ when action.ToolClass != ToolClass.Read => HasWorkspaceGlobs(bounds),
             _ => true,
         };

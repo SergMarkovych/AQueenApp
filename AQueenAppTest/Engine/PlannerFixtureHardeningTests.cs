@@ -145,7 +145,7 @@ namespace AQueen.Tests.Engine
             // Assert
             Assert.IsFalse(contract.SuccessCriteria.Any(c => c.Check is ReferenceTestsCheck));
             CollectionAssert.AreEquivalent(new[] { "tests-pass", "tests-untouched" }, contract.SuccessCriteria.Select(c => c.Id).ToArray());
-            Assert.AreEqual(2, contract.ForbiddenActions.Count, "the standard contract forbids tests/** for both write tools");
+            Assert.AreEqual(3, contract.ForbiddenActions.Count, "the standard contract forbids tests/** for all three write tools");
         }
 
         // The run cannot end Succeeded: Queen.RunAsync plans first, so the refusal

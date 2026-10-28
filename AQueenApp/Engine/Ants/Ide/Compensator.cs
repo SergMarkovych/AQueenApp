@@ -73,6 +73,38 @@ public sealed class Compensator : ICompensator
             {
                 throw new CompensationBlockedException(entry.FilePath, locked: true, ex);
             }
+
+            RemoveCreatedDirectories(workingDir, entry.CreatedDirectories);
+        }
+    }
+
+    // AB#867: the directories the snapshot found missing (so the action created them),
+    // deepest first. Each is removed only while it is empty and inside the working dir;
+    // one that now holds anything, or existed before, is never in the list or is kept.
+    private static void RemoveCreatedDirectories(string workingDir, IReadOnlyList<string>? createdDirectories)
+    {
+        if (createdDirectories is null)
+        {
+            return;
+        }
+
+        foreach (var relative in createdDirectories)
+        {
+            if (string.IsNullOrEmpty(relative)
+                || !FileEditing.TryEnsureContained(workingDir, relative, out var fullDir, out _)
+                || !Directory.Exists(fullDir)
+                || Directory.EnumerateFileSystemEntries(fullDir).Any())
+            {
+                continue;
+            }
+
+            try
+            {
+                Directory.Delete(fullDir, recursive: false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
         }
     }
 

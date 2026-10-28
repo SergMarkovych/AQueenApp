@@ -199,6 +199,24 @@ def test_file_edits_handles_replace_in_file_string_fields(tmp_path):
     assert edits == [{"path": "src/Calculator.cs", "new_content": "x + y", "old_content": "x - y"}]
 
 
+def test_file_edits_counts_create_file_as_an_edit(tmp_path):
+    """AB#867: `create_file` carries the whole new file under `content` and has no
+    before-image, so it surfaces as a FileEdit with no old_content."""
+    run_dir = tmp_path / "01TESTCRT012345678900000AB"
+    run_dir.mkdir()
+    for name in ("contract.json", "outcome.json"):
+        (run_dir / name).write_text((SUCCESS_RUN / name).read_text(encoding="utf-8"), encoding="utf-8")
+
+    entry = _ledger_entry(
+        1,
+        {"kind": "create_file", "input": {"path": "src/Multiplier.cs", "content": "class Multiplier { }"}},
+    )
+    (run_dir / "ledger.jsonl").write_text(json.dumps(entry), encoding="utf-8")
+
+    edits = file_edits(load_run(run_dir))
+    assert edits == [{"path": "src/Multiplier.cs", "new_content": "class Multiplier { }"}]
+
+
 def test_file_edits_empty_for_read_only_run():
     """The success fixture's edit_file action carries only a path (no content),
     so it yields no extractable edit; a read-only/path-only run returns []."""

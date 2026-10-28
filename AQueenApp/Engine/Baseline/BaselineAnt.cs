@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AQueen.App.Engine.Ants;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Runtime;
@@ -53,6 +54,7 @@ public sealed class BaselineAnt : IExecutionAnt
         + "- Use read_file to inspect a file before editing it.\n"
         + "- Use replace_in_file for targeted edits (oldString copied verbatim, unique in the file) "
         + "or edit_file for a whole-file rewrite (oldContent must equal the file's exact current content).\n"
+        + "- Use create_file to add a new file; it refuses a path that already exists.\n"
         + "- Use run_tests to check your work as you go.\n"
         + "- Before you finish, VERIFY the goal is actually met: re-run the tests and review your own "
         + "changes for correctness and completeness — do not declare done on a guess.\n"
@@ -246,6 +248,7 @@ public sealed class BaselineAnt : IExecutionAnt
             + "oldContent must equal the file's exact current content.",
         ActionKind.ReplaceInFile => "Find/replace a unique snippet in a source file. Input: { path, oldString, newString }. "
             + "oldString MUST occur EXACTLY ONCE in the file.",
+        ActionKind.CreateFile => CreateFileHandler.ToolDescription,
         ActionKind.RunTests => "Run the project's test command. Input: {}.",
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
@@ -258,6 +261,7 @@ public sealed class BaselineAnt : IExecutionAnt
         ActionKind.ReplaceInFile => "replace_in_file",
         ActionKind.RunTests => "run_tests",
         ActionKind.AskOwner => "ask_owner",
+        ActionKind.CreateFile => "create_file",
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 
@@ -269,6 +273,7 @@ public sealed class BaselineAnt : IExecutionAnt
             case "read_file": kind = ActionKind.ReadFile; return true;
             case "edit_file": kind = ActionKind.EditFile; return true;
             case "replace_in_file": kind = ActionKind.ReplaceInFile; return true;
+            case "create_file": kind = ActionKind.CreateFile; return true;
             case "run_tests": kind = ActionKind.RunTests; return true;
             default: kind = default; return false;
         }

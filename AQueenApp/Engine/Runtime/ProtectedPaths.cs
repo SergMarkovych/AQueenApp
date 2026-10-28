@@ -107,6 +107,23 @@ internal static class ProtectedPaths
             || string.Equals(realParent, realRoot, WorkingDirPolicy.PathComparison);
     }
 
+    // AB#867: a project file, by its last path segment's extension ending in "proj"
+    // (.csproj, .fsproj, .vbproj, .proj, ...), the *.*proj pattern MSBuild and dotnet test
+    // use to find a project in a folder. Editing one stays allowed (see above); adding one
+    // is frozen build configuration under ADR-0025 D2, so create_file refuses it.
+    internal static bool IsProjectFile(string relativePath)
+    {
+        if (string.IsNullOrEmpty(relativePath))
+        {
+            return false;
+        }
+
+        var name = SegmentName(relativePath.Split(SegmentSeparators, StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty);
+        var extension = Path.GetExtension(name);
+        return extension.Length >= ".proj".Length
+            && extension.EndsWith("proj", StringComparison.OrdinalIgnoreCase);
+    }
+
     // AB#861: a build or test configuration file, by its last path segment.
     internal static bool IsBuildConfig(string relativePath)
         => !string.IsNullOrEmpty(relativePath)

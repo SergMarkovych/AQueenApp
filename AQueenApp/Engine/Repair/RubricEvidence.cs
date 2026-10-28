@@ -154,7 +154,7 @@ public sealed record RubricEvidence(
         var omitted = new List<OmittedFile>();
         foreach (var entry in ledger)
         {
-            if (entry.ChosenAction.Kind is not (ActionKind.EditFile or ActionKind.ReplaceInFile)
+            if (entry.ChosenAction.Kind is not (ActionKind.EditFile or ActionKind.ReplaceInFile or ActionKind.CreateFile)
                 || entry.ActualResult.Status != ActionResultStatus.Ok
                 || entry.ChosenAction.Input.ValueKind != JsonValueKind.Object
                 || !entry.ChosenAction.Input.TryGetProperty("path", out var pathElement)

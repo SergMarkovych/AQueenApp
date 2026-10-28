@@ -26,7 +26,7 @@ ground truth says wrong).
 | Capability (13.1) | Where in A-prime | Note |
 |---|---|---|
 | Model + system prompt | `BaselineAnt.BaselineSystemRole` | A genuinely STRONG prompt: it directs the model to self-check in its own reasoning (re-run tests, review the diff before declaring done). Allowed scaffolding per 13.1's guard — the model still self-signals done; nothing blocks it. A weak prompt here would inflate B−A-prime (R3 direct). |
-| Allow-listed tools | `BaselineContractBuilder` allow-list | `list_files`/`read_file`/`edit_file`/`replace_in_file`/`run_tests` (Planner's set minus `ask_owner`). `ActionDispatcher` still enforces allow-list + input-schema + path/command bounds. |
+| Allow-listed tools | `BaselineContractBuilder` allow-list | `list_files`/`read_file`/`edit_file`/`replace_in_file`/`create_file`/`run_tests` (Planner's set minus `ask_owner`). `ActionDispatcher` still enforces allow-list + input-schema + path/command bounds. |
 | Retries / backoff | `IModelGateway` (reused) | `BaselineAnt` calls the gateway directly, preserving its transient-error retry/backoff. |
 | Memory READ | **N/A (vacuous)** | 13.1 lists memory READ as KEEP, but the runtime has **no learned-memory layer** today (only run-journal, used for governed resume — not a knowledge store). Both A-prime and B lack a memory-READ layer, so this does not affect B−A-prime. **When a memory-READ layer is added, A-prime MUST include it.** A-prime is deliberately not journal-resumable (governed-only convenience, not memory). |
 | Structured-output parsing | `ToolUseBlock` extraction | Same tool-use parsing as the governed loop. |

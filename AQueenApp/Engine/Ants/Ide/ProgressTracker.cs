@@ -53,7 +53,7 @@ internal sealed partial class ProgressTracker
 
         var advancing = status == ActionResultStatus.Ok && kind switch
         {
-            ActionKind.EditFile or ActionKind.ReplaceInFile =>
+            ActionKind.EditFile or ActionKind.ReplaceInFile or ActionKind.CreateFile =>
                 _observedWrites.Add(kind + ":" + NormalizePath(path) + ":" + effectFingerprint),
             ActionKind.ReadFile or ActionKind.ListFiles => _observedPaths.Add(kind + ":" + NormalizePath(path)),
             ActionKind.RunTests => IsNewTestOutcome(effectFingerprint),
@@ -82,7 +82,7 @@ internal sealed partial class ProgressTracker
         => kind switch
         {
             ActionKind.RunTests => DescribeTestOutcome(output),
-            ActionKind.EditFile or ActionKind.ReplaceInFile => DescribeWriteEffect(kind, input),
+            ActionKind.EditFile or ActionKind.ReplaceInFile or ActionKind.CreateFile => DescribeWriteEffect(kind, input),
             _ => null,
         };
 
@@ -92,6 +92,7 @@ internal sealed partial class ProgressTracker
         var written = kind switch
         {
             ActionKind.EditFile => StringProperty(input, "newContent"),
+            ActionKind.CreateFile => StringProperty(input, "content"),
             ActionKind.ReplaceInFile when StringProperty(input, "oldString") is { } oldString
                 && StringProperty(input, "newString") is { } newString => oldString + "\0" + newString,
             _ => null,
