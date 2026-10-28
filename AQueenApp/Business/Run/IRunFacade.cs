@@ -14,7 +14,14 @@ namespace AQueen.App.Business.Run
         // ADR-0021 D2: inboxMessageId is the Comms message id of a Telegram /goal; its
         // receipt commits with the run, and a message that already started a run fails
         // with RunErrorCodes.DuplicateInboundMessage.
-        Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, RunSource source = RunSource.Api, Guid? inboxMessageId = null);
+        // AB#857: idempotencyKey (the client's Idempotency-Key) makes the start repeatable:
+        // a key already used for the same request within the window returns that run
+        // (Replayed, nothing registered or enqueued); one used for a different request, or
+        // past the window, fails IdempotencyKeyConflict. Concurrent repeats start one run.
+        Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, RunSource source = RunSource.Api, Guid? inboxMessageId = null, string idempotencyKey = null);
+
+        // AB#857: the run started with this Idempotency-Key; NotFound when none was.
+        Task<Result<RunMessage>> GetRunByIdempotencyKeyAsync(string idempotencyKey);
 
         // Current status + outcome (outcome is null until the run finishes).
         Task<Result<RunMessage>> GetRunAsync(string runId);

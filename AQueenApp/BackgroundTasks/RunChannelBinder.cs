@@ -33,6 +33,12 @@ namespace AQueen.App.BackgroundTasks
 
         public async Task BindAsync(string aqueenRunId, string goal, string channelId, CancellationToken ct)
         {
+            Record(aqueenRunId, goal, channelId);
+            await AnnounceAsync(aqueenRunId, goal, channelId, ct).ConfigureAwait(false);
+        }
+
+        public void Record(string aqueenRunId, string goal, string channelId)
+        {
             ArgumentException.ThrowIfNullOrWhiteSpace(aqueenRunId);
 
             // AB#729: every later OUTBOUND call for the run (status, completion, topic
@@ -51,6 +57,12 @@ namespace AQueen.App.BackgroundTasks
             // run is already enqueued and can finish while the topic is being created;
             // registering late would make the executor's completion notify a no-op.
             completionNotifier.Register(aqueenRunId, goal);
+        }
+
+        public async Task AnnounceAsync(string aqueenRunId, string goal, string channelId, CancellationToken ct)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(aqueenRunId);
+            var boundChannelId = RunChannel.Resolve(channelId, _options.ChannelId);
 
             // AB#453: a per-run forum topic lets an /answer or /control sent inside it
             // be routed to THIS run by its (channel, thread id).

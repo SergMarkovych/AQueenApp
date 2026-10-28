@@ -34,5 +34,14 @@ namespace AQueen.App.Business.Run
         // ADR-0022 Phase 4: the run waits on a compile clarify, which only the run's owner
         // channel may answer; the HTTP API has no auth yet (403).
         public const string OwnerChannelOnly = "ERRRUN403";
+
+        // AB#857: an Idempotency-Key reused for a different request, or after its window (409).
+        public const string IdempotencyKeyConflict = "ERRRUN009";
+
+        // AB#857: an Idempotency-Key that is not 8-64 letters, digits, '-' or '_'.
+        public const string InvalidIdempotencyKey = "ERRRUN010";
+
+        // AB#857: followsRunId names no run.
+        public const string FollowsRunNotFound = "ERRRUN011";
     }
 }

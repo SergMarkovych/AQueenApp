@@ -118,7 +118,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void AppendStep(string runId, ExecutionLedgerEntry entry)
             => _ledgers.GetOrAdd(runId, _ => []).Add(entry);
 
-        public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null)
+        public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null, string idempotencyKey = null)
         {
             StartedRequests.Add(request);
             if (request?.ChannelId is not null)
@@ -132,6 +132,9 @@ namespace AQueen.Tests.BackgroundTasks
                 Status = RunStatus.Pending,
             }));
         }
+
+        public Task<Result<RunMessage>> GetRunByIdempotencyKeyAsync(string idempotencyKey)
+            => throw new NotSupportedException("Unused here.");
 
         public Task<Result<RunMessage>> GetRunAsync(string runId)
             => Task.FromResult(Result<RunMessage>.Ok(new RunMessage
