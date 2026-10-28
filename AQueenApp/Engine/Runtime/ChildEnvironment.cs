@@ -50,7 +50,7 @@ namespace AQueen.App.Engine.Runtime;
 //
 // IsSecretForClaudeCli (AB#833) is IsSecret for a claude CLI child: ANTHROPIC_* and
 // CLAUDE_* are kept because the CLI reads its own configuration from them. It stays a
-// denylist; the allowlist is for repo-code children and host git only.
+// denylist; the allowlist is for repo-code children only.
 internal static class ChildEnvironment
 {
     private const string PersonalAccessTokenSuffix = "_PAT";

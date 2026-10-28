@@ -4,8 +4,8 @@ namespace AQueen.App.Engine.Runtime;
 
 // AB#845 / ADR-0024 D1: the one way the host starts a process. Every agent-executed command
 // (run_tests and the loop's verify runs, criterion commands, the --list-tests listing,
-// reference tests, the Claude CLI gateway and delegate) and the host's own git go through
-// it. The launcher owns the environment (host secrets scrubbed, build servers off), the
+// reference tests, the Claude CLI gateway and delegate) goes through it; the host runs no
+// git of its own (AB#851). The launcher owns the environment (host secrets scrubbed, build servers off), the
 // time limit, output capture and the process containment: the command's whole tree is
 // killed when it exits, times out, is cancelled, or the host stops.
 public interface IProcessLauncher
