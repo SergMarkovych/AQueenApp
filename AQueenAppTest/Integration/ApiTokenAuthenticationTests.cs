@@ -92,6 +92,13 @@ namespace AQueen.Tests.Integration
             ["GET", $"/api/runs/{UnknownRunId}"],
             ["GET", "/api/projects"],
             ["GET", "/api/system/model"],
+            // AB#857 (#231 / #238): safe task start lookup, limits, working tree, Ship stage.
+            ["POST", $"/api/runs/{UnknownRunId}/keep"],
+            ["POST", $"/api/runs/{UnknownRunId}/discard"],
+            ["GET", $"/api/runs/{UnknownRunId}/ship"],
+            ["GET", "/api/runs/by-key/0d2b1c9e-7a52-4c1f-9a0e-3f6f8f1f2a10"],
+            ["GET", $"/api/projects/{UnknownRunId}/working-tree"],
+            ["GET", "/api/system/limits"],
         ];
 
         [TestMethod]
@@ -131,7 +138,11 @@ namespace AQueen.Tests.Integration
         [DataRow("api_key")]
         public async Task PostEndpoint_WithTokenInQueryString_Returns401(string parameter)
         {
-            foreach (var path in new[] { "/api/runs", $"/api/runs/{UnknownRunId}/answer", $"/api/runs/{UnknownRunId}/cancel", "/api/projects" })
+            foreach (var path in new[]
+            {
+                "/api/runs", $"/api/runs/{UnknownRunId}/answer", $"/api/runs/{UnknownRunId}/cancel", "/api/projects",
+                $"/api/runs/{UnknownRunId}/keep", $"/api/runs/{UnknownRunId}/discard",
+            })
             {
                 // Arrange
                 using var request = Request("POST", $"{path}?{parameter}={Uri.EscapeDataString(ApiTokens.TestToken)}");
@@ -267,6 +278,38 @@ namespace AQueen.Tests.Integration
 
             // Assert — a refusal, not a 500 from the comparison.
             Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        // AB#857 safe start / Follow up: an Idempotency-Key start (with followsRunId) without the
+        // token is refused before the key is looked at.
+        [TestMethod]
+        public async Task PostRun_IdempotentFollowUpStart_WithoutToken_Returns401()
+        {
+            // Arrange
+            using var request = Request("POST", "/api/runs", $"{{\"goal\":\"g\",\"workingDir\":{Json(_root)},\"followsRunId\":\"{UnknownRunId}\"}}");
+            request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+
+            // Act
+            using var response = await _client.SendAsync(request);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        [TestMethod]
+        [DataRow("keep")]
+        [DataRow("discard")]
+        public async Task PostShipAction_WithToken_ReachesTheController(string action)
+        {
+            // Arrange
+            using var request = Request("POST", $"/api/runs/{UnknownRunId}/{action}", "{\"confirm\":false}");
+            request.Headers.Authorization = Bearer();
+
+            // Act
+            using var response = await _client.SendAsync(request);
+
+            // Assert — the controller's own 404 for the unknown run, not 401.
+            Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
         }
 
         [TestMethod]
