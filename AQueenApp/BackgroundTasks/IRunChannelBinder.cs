@@ -14,6 +14,17 @@ namespace AQueen.App.BackgroundTasks
         // configured InboxConsumer:ChannelId (unchanged single-channel behavior). The
         // run is registered for completion before any Comms call, and a run that is
         // already terminal once bound gets its completion notice immediately.
+        // BindAsync = Record + AnnounceAsync.
         Task BindAsync(string aqueenRunId, string goal, string channelId, CancellationToken ct);
+
+        // AB#857: the part of binding that makes no Comms call: the durable binding row,
+        // the channel map and the completion registration. Fast, so POST /api/runs does it
+        // before it answers.
+        void Record(string aqueenRunId, string goal, string channelId);
+
+        // AB#857: the Comms part of binding a Recorded run: its forum topic, the start ack,
+        // and the completion notice of a run that already ended. Each call is bounded; POST
+        // /api/runs leaves this to RunAnnouncementService so a slow Comms never holds it.
+        Task AnnounceAsync(string aqueenRunId, string goal, string channelId, CancellationToken ct);
     }
 }

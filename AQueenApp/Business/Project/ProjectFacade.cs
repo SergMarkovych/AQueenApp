@@ -15,6 +15,7 @@ namespace AQueen.App.Business.Project
         IProjectStore projectStore,
         IRunIndex runIndex,
         IWorkingDirPolicy workingDirPolicy,
+        IUncommittedChangesProbe changesProbe,
         ILogger<ProjectFacade> logger) : IProjectFacade
     {
         private const int MaxNameLength = 100;
@@ -315,6 +316,25 @@ namespace AQueen.App.Business.Project
             _ => Result<ProjectMessage>.Fail(
                 ProjectErrorCodes.Conflict, $"workingDir is already used by project \"{write.Holder.Name}\"."),
         };
+
+        // AB#857: the run start's own folder checks come first (allowed roots, and the folder
+        // still resolving where it did when the project was saved), so git only ever runs
+        // in a folder a run for this project could work in.
+        public async Task<Result<ProjectWorkingTreeMessage>> GetWorkingTreeAsync(string projectId, CancellationToken ct = default)
+        {
+            var project = projectStore.Get(projectId);
+            if (project is null)
+            {
+                return NotFound<ProjectWorkingTreeMessage>(projectId);
+            }
+
+            var usable = workingDirPolicy.Evaluate(project.WorkingDir) == WorkingDirVerdict.Allowed
+                && ProjectWorkingDir.AreSame(workingDirPolicy.ResolveRealPath(project.WorkingDir), project.NormalizedWorkingDir);
+            var dirty = usable
+                ? await changesProbe.HasUncommittedChangesAsync(project.WorkingDir, ct).ConfigureAwait(false)
+                : null;
+            return Result<ProjectWorkingTreeMessage>.Ok(new ProjectWorkingTreeMessage { HasUncommittedChanges = dirty });
+        }
 
         private static Result<T> NotFound<T>(string projectId)
             => Result<T>.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}");
