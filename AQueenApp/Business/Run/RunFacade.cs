@@ -152,7 +152,7 @@ namespace AQueen.App.Business.Run
             // ADR-0025 Ship: Keep commits and Discard rewrites the folder's working tree, so a
             // task never starts while one of them holds the folder. The hold covers the
             // registration; after it, the ship side refuses because this run is unfinished.
-            using var shipHold = shipGate?.TryEnter(workingDir);
+            using var shipHold = shipGate?.TryEnterStart(workingDir);
             if (shipGate is not null && shipHold is null)
             {
                 return Result<RunAcceptedMessage>.Fail(
