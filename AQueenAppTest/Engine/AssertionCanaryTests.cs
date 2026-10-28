@@ -329,7 +329,9 @@ namespace AQueen.Tests.Engine
         private async Task<CriterionCommands> CommandsAfterAsync(Func<Task> change)
         {
             var lister = new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, ProcessLauncher.Shared);
-            var suite = await TestSuiteBaseline.CaptureAsync(lister, ProcessLauncher.Shared, _contract, RunTimeout, CancellationToken.None);
+            var suite = (await JournaledRunStartBaseline.CaptureOnceAsync(
+                lister, ProcessLauncher.Shared, _contract.Environment.TestCommand, TriviallyTrueCriteria.RunTestsCommands(_contract), _workingDir,
+                listTests: true, unrecorded: false, point: 0, RunTimeout, CancellationToken.None)).Suite;
             await change();
             var loopRun = await ProcessLauncher.Shared.RunAsync(
                 ProcessLaunch.ForCommand(_contract.Environment.TestCommand, _workingDir, RunTimeout), CancellationToken.None);

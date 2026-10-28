@@ -81,7 +81,8 @@ namespace AQueen.Tests.Business.Run
             return record.RunId;
         }
 
-        public async Task ApplyEditAsync(RunStore store, Ulid runId, int step, string path, string content)
+        // kind: EditFile (the default) or CreateFile (AB#867), recorded with that action's input.
+        public async Task ApplyEditAsync(RunStore store, Ulid runId, int step, string path, string content, ActionKind kind = ActionKind.EditFile)
         {
             ArgumentNullException.ThrowIfNull(store);
             var full = PathOf(path);
@@ -94,12 +95,14 @@ namespace AQueen.Tests.Business.Run
             var bytes = Encoding.UTF8.GetBytes(content);
             WriteBytes(path, bytes);
 
-            var input = JsonSerializer.SerializeToElement(new JsonObject
-            {
-                ["path"] = path,
-                ["oldContent"] = before is null ? string.Empty : Encoding.UTF8.GetString(before),
-                ["newContent"] = content,
-            });
+            var input = kind == ActionKind.CreateFile
+                ? JsonSerializer.SerializeToElement(new JsonObject { ["path"] = path, ["content"] = content })
+                : JsonSerializer.SerializeToElement(new JsonObject
+                {
+                    ["path"] = path,
+                    ["oldContent"] = before is null ? string.Empty : Encoding.UTF8.GetString(before),
+                    ["newContent"] = content,
+                });
             var output = JsonSerializer.SerializeToElement(new JsonObject
             {
                 ["bytesWritten"] = bytes.Length,
@@ -107,7 +110,7 @@ namespace AQueen.Tests.Business.Run
             });
             var entry = LedgerEntries.For(runId, step) with
             {
-                ChosenAction = new AgentAction(ActionKind.EditFile, input),
+                ChosenAction = new AgentAction(kind, input),
                 ActualResult = new ActionResult(ActionResultStatus.Ok, output, null, 0),
             };
             await store.AppendLedgerEntryAsync(entry, CancellationToken.None).ConfigureAwait(false);
