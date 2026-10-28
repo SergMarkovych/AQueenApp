@@ -46,10 +46,8 @@ namespace AQueenApp
 
             services.AddApplicationServices();
 
-            // Placeholder authorization. Add a real auth scheme:
-            //   dotnet add package Microsoft.AspNetCore.Authentication.JwtBearer
-            //   services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(...);
-            services.AddAuthorization();
+            // AB#862: every API endpoint needs the host's bearer token (fallback policy).
+            services.AddApiTokenAuthentication();
 
             services.AddDbContexts(Configuration);
 
@@ -74,13 +72,14 @@ namespace AQueenApp
             app.ApplicationServices.GetRequiredService<IHostStartTime>();
 
             // AB#805: the web UI (wwwroot/index.html + app.js) is served same-origin
-            // ahead of routing, so "/" resolves to index.html and the static files
-            // short-circuit before MVC. No CORS: the UI only calls its own origin.
-            // The UI has no auth (v1) — keep the host bound to localhost.
+            // ahead of routing and authentication, so the static files short-circuit
+            // before MVC and need no token. No CORS: the UI only calls its own origin.
             // AB#814: CSP / frame / sniffing / referrer headers on every response,
             // registered first because the static files short-circuit.
+            // AB#862: "/" and "/index.html" are the page with the API token written in
+            // (loopback requests only), so they come before the plain static files.
             app.UseSecurityHeaders();
-            app.UseDefaultFiles();
+            app.UseApiTokenIndexPage();
             app.UseStaticFiles();
 
             // AB#805/#806: refuse cross-site state-changing /api requests (Sec-Fetch-Site)
@@ -88,12 +87,13 @@ namespace AQueenApp
             app.UseCrossSiteApiRequestGuard();
 
             app.UseRouting();
+            app.UseAuthentication();
             app.UseAuthorization();
 
             app.UseEndpoints(endpoints =>
             {
                 endpoints.MapControllers();
-                endpoints.MapHealthChecks("/health");
+                endpoints.MapHealthChecks("/health").AllowAnonymous();
             });
         }
     }

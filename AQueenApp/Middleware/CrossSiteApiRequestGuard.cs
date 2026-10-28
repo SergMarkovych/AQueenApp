@@ -3,10 +3,11 @@ using Microsoft.AspNetCore.Http;
 
 namespace AQueen.App.Middleware
 {
-    // AB#805/#806: the run API has no auth (v1) and the web UI is same-origin, so a
-    // page on another site must not be able to drive it from the owner's browser
-    // (cross-site form/fetch POSTs, DNS-rebinding pages). Browsers stamp every request
-    // with Sec-Fetch-Site; a state-changing /api request whose value is anything but
+    // AB#805/#806: the web UI is same-origin, so a page on another site must not be able
+    // to drive the run API from the owner's browser (cross-site form/fetch POSTs,
+    // DNS-rebinding pages); kept alongside AB#862's bearer token as a second check.
+    // Browsers stamp every request with Sec-Fetch-Site; a state-changing /api request
+    // whose value is anything but
     // same-origin (the UI) or none (typed / bookmarked) is refused with 403. Requests
     // without the header — curl, server-to-server, Comms — are not browser-originated
     // and pass unchanged.

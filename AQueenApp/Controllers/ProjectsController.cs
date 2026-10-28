@@ -6,8 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace AQueen.App.Controllers
 {
     // AB#821: projects — named working directories runs (tasks) are started for.
-    // TODO: protect endpoints once an authentication scheme is wired in
-    //       ServiceExtensions.cs, then add [Authorize] here.
+    // AB#862: protected by the API-token fallback policy (AddApiTokenAuthentication).
     [ApiController]
     [Route("api/projects")]
     public class ProjectsController(IProjectFacade projectFacade) : ControllerBase

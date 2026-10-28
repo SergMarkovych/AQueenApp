@@ -11,7 +11,8 @@ namespace AQueen.Helper
     /// <summary>
     /// Typed client for the AQueenApp run API. Inject via IHttpClientFactory:
     ///
-    ///     services.AddHttpClient&lt;IRunHelper, RunHelper&gt;(c => c.BaseAddress = new Uri(...));
+    ///     services.AddHttpClient&lt;IRunHelper, RunHelper&gt;(c => c.BaseAddress = new Uri(...))
+    ///         .AddAQueenApiToken(); // AB#862: the API needs its bearer token
     ///
     /// AQueen types carry their own JsonConverter attributes (Ulid, enums,
     /// Money, Duration), so default web JSON options round-trip correctly.

@@ -1028,18 +1028,29 @@ function codeText(text) {
 
 // ---------- API ----------
 
+// AB#862: the host writes its API token into this page (loopback requests only). Every
+// request goes through api(), the one fetch call, which sends it; options.headers adds
+// headers but cannot drop the token.
+const API_TOKEN = document.querySelector('meta[name="aqueen-api-token"]')?.content || '';
+
 // A request with no answer in FETCH_TIMEOUT_MS is aborted. Like a network failure it
 // throws an error without a status: callers leave both to the connection banner.
 async function api(path, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  const { headers, ...rest } = options;
   let response;
   let body;
   try {
     response = await fetch(path, {
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       cache: 'no-store',
-      ...options,
+      ...rest,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...headers,
+        ...(API_TOKEN ? { Authorization: `Bearer ${API_TOKEN}` } : {}),
+      },
       signal: controller.signal,
     });
     body = response.status === 204 ? '' : await response.text();
@@ -1056,7 +1067,10 @@ async function api(path, options = {}) {
     try { data = JSON.parse(body); } catch { data = null; }
   }
   if (!response.ok) {
-    const error = new Error(errorMessage(data) || `${response.status} ${response.statusText}`);
+    const refused = response.status === 401
+      ? "AQueen did not accept this page's access token. Reload the page from http://localhost."
+      : '';
+    const error = new Error(refused || errorMessage(data) || `${response.status} ${response.statusText}`);
     error.status = response.status;
     error.code = data && data.code ? String(data.code) : '';
     throw error;

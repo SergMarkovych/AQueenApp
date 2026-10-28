@@ -5,6 +5,7 @@ using AQueen.App.Data;
 using AQueen.App.Data.Runs;
 using AQueen.Helper;
 using AQueen.Types.Acceptance;
+using AQueen.Tests.TestBase;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
@@ -35,6 +36,7 @@ namespace AQueen.Tests.Integration
                 .WithWebHostBuilder(b =>
                 {
                     b.UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}");
+                    b.UseTestApiToken();
                     b.ConfigureTestServices(services =>
                     {
                         var executor = services.Single(d =>
@@ -50,7 +52,7 @@ namespace AQueen.Tests.Integration
                 context.Database.Migrate();
             }
 
-            _client = _factory.CreateClient();
+            _client = _factory.CreateClient().WithApiToken();
         }
 
         [TestCleanup]

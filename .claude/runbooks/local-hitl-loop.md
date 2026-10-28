@@ -99,6 +99,8 @@ In the Telegram chat for that channel:
 
 Runs started from the UI/API report to Telegram the same way when `POST /api/runs` carries `"channelId": "approvals"`; without a `channelId` they stay silent as before.
 
+**API token (AB#862).** The host creates its API token on first start in the same host-only store (`AQUEEN_API_TOKEN.dpapi`); every `/api` call needs `Authorization: Bearer <token>`. Open the UI at `http://localhost:5000` as before (the page carries the token; reload it after a rotation). From a script: `. ./scripts/AQueenApiToken.ps1; Invoke-RestMethod http://localhost:5000/api/runs -Headers (Get-AQueenApiHeaders)`. Rotate: stop the host, delete `%LOCALAPPDATA%\AQueen\secrets\AQUEEN_API_TOKEN.dpapi`, start it again. Same limit as the ledger key: code running as your user can still read it, until Phase 3.
+
 ## Notes
 
 - After an AQueen restart, Comms hands back the last batch of messages it had already delivered. AQueen keeps a receipt per message id (`InboxReceipt` table, kept `InboxConsumer:ReceiptRetentionDays`, default 7) and skips a message it already handled, so a replayed `/goal` starts no second run and a replayed `/answer` is not applied twice.

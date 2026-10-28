@@ -7,7 +7,8 @@ namespace AQueen.Helper
     /// <summary>
     /// Typed client for the AQueenApp project API (AB#821). Inject via IHttpClientFactory:
     ///
-    ///     services.AddHttpClient&lt;IProjectHelper, ProjectHelper&gt;(c => c.BaseAddress = new Uri(...));
+    ///     services.AddHttpClient&lt;IProjectHelper, ProjectHelper&gt;(c => c.BaseAddress = new Uri(...))
+    ///         .AddAQueenApiToken(); // AB#862: the API needs its bearer token
     /// </summary>
     public class ProjectHelper(HttpClient httpClient) : IProjectHelper
     {
