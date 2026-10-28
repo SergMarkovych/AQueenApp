@@ -28,8 +28,8 @@ public sealed class BaselineContractBuilder
     // same resource envelope a governed run gets — the baseline must not be
     // handicapped by smaller budgets. Cost and timeout come from the same
     // ContractBudgets options the Planner reads.
-    private const int DefaultMaxSteps = 30;
-    private const int DefaultTokenBudget = 200_000;
+    internal const int DefaultMaxSteps = 30;
+    internal const int DefaultTokenBudget = 200_000;
     private const string DefaultModelProfileRef = "claude-sonnet-4-6";
 
     private readonly TimeProvider _clock;
