@@ -41,8 +41,8 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `DELETE /api/projects/{projectId}` | Archive (never deletes; run history keeps its project) → `204`; `404` unknown, `409` while it has pending/running/paused runs. |
 | `GET /api/system/model` | The configured model: `provider`, default `modelId`, `host`, `location` (`local` / `cloud` / `remote`), the `fallback` provider (when a fallback chain is set) and the claude-cli `escalation` delegate → `200`. No secrets. |
 | `GET /api/system/limits` | The limits a run started now gets: `costBudget`, ISO 8601 `timeout` (agent time), and per mode `maxSteps`, `tokenBudget` and `typicalCost` — the median cost of the mode's last 20 finished runs, omitted below 5 of them (`typicalCostSampleSize` says how many) → `200`. |
-| `GET /health` | Liveness. |
-| `GET /` | The web UI (`AQueenApp/wwwroot`, static — no Node build): start runs, watch status + steps, answer questions, cancel. |
+| `GET /health` | Liveness. No token needed. |
+| `GET /` | The web UI (`AQueenApp/wwwroot`, static — no Node build): start runs, watch status + steps, answer questions, cancel. No token needed; the page carries it (below). |
 
 Answering a run's question in the web UI requires Comms to be reachable: the question
 is delivered to the owner through Comms first, and a run whose question cannot be
@@ -54,8 +54,25 @@ executor. The owner's answer, in the run's topic or the web UI, resumes it from 
 paused step; a resume is refused when the run's working tree changed since the pause.
 An unanswered pause stops (`PauseExpired`) after the project's `pauseTtlDays` (default 7).
 
-> **The web UI and the run API have no authentication (v1).** Anyone who can reach
-> the port can start, cancel, and answer runs. Keep the host bound to localhost.
+> **API token (AB#862).** Every `/api` endpoint needs `Authorization: Bearer <token>`
+> (401 otherwise; a token in the query string is ignored). `GET /`, the UI files and
+> `/health` need none. The host creates the token on its first start in the host-only
+> store (`%LOCALAPPDATA%\AQueen\secrets\AQUEEN_API_TOKEN.dpapi`, DPAPI CurrentUser) and
+> keeps it across restarts; delete that file and restart the host to rotate it.
+> - **Web UI:** open `http://localhost:5000` as before. The host writes the token into
+>   the page it serves, only to a loopback Host/Origin, with `Cache-Control: no-store`.
+>   After a rotation, reload the page.
+> - **AQueenHelper:** `services.AddHttpClient<IRunHelper, RunHelper>(...).AddAQueenApiToken()`
+>   reads the token from the store (same Windows user as the host).
+> - **Scripts / curl:** dot-source `scripts/AQueenApiToken.ps1`, then
+>   `Invoke-RestMethod ... -Headers (Get-AQueenApiHeaders -ApiBase http://localhost:5000)`
+>   (it refuses any non-loopback `-ApiBase`).
+>
+> Limit: any process running as your Windows user can read the token, either by
+> GETting the page from localhost or by decrypting the store. So the token keeps out
+> callers that do not have it (stray scripts, a run's leftover code posting blind), not
+> same-user code that goes looking for it. A separate run identity (AB#845 Phase 3)
+> is what closes that. The host still answers only loopback Host headers.
 
 Each run writes a tree to `runs/<runId>/`: `contract.json`, append-only
 `ledger.jsonl`, `outcome.json` + `outcome.md`, `model-calls.jsonl`, `artifacts/`.

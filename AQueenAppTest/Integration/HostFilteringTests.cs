@@ -1,5 +1,6 @@
 using System.Net;
 using AQueen.App.Data;
+using AQueen.Tests.TestBase;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
@@ -27,7 +28,8 @@ namespace AQueen.Tests.Integration
             _factory = new WebApplicationFactory<AQueenApp.Program>()
                 .WithWebHostBuilder(b => b
                     .UseEnvironment(environment)
-                    .UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}"));
+                    .UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}")
+                    .UseTestApiToken());
 
             var dbFactory = _factory.Services.GetRequiredService<IDbContextFactory<AQueenContext>>();
             using (var context = dbFactory.CreateDbContext())

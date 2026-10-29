@@ -16,5 +16,8 @@ namespace AQueen.Tests.TestBase
         void IRunAcceptanceRecorder.Record(Ulid runId, RunAcceptanceSummary summary) => Calls.Add((Record, runId, summary));
 
         void IRunAcceptanceRecorder.Clear(Ulid runId) => Calls.Add((Clear, runId, null));
+
+        RunAcceptanceSummary IRunAcceptanceRecorder.Recorded(Ulid runId)
+            => Calls.LastOrDefault(c => c.RunId == runId).Summary;
     }
 }

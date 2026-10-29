@@ -18,6 +18,12 @@ public static class ControlPlaneLedger
 
     public const string ClarifyAnswered = "contract.clarify_answered";
 
+    // AB#849: the Ant's step-0 run-start captures are journaled; from here on the run edits its
+    // tree. Written once per run, before any step-1 activity, carrying the journal head.
+    public const string RunActorId = "control-plane/run";
+
+    public const string RunStarted = "run.started";
+
     private const string ActorPrefix = "control-plane/";
 
     public static bool IsControlPlane(ExecutionLedgerEntry entry)

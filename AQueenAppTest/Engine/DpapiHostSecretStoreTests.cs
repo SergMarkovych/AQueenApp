@@ -182,6 +182,27 @@ namespace AQueen.Tests.Engine
             Assert.IsNotNull(thrown);
         }
 
+        // AB#862: create-if-absent never replaces an existing entry.
+        [TestMethod]
+        public async Task CreateAsync_WritesOnlyWhenAbsent()
+        {
+            // Setup
+            var store = new DpapiHostSecretStore(_directory);
+
+            // Retrieve
+            var created = await store.CreateAsync(Name, "first", CancellationToken.None).ConfigureAwait(false);
+            var again = await store.CreateAsync(Name, "second", CancellationToken.None).ConfigureAwait(false);
+
+            // Capture
+            var value = await store.ReadAsync(Name, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(created);
+            Assert.IsFalse(again);
+            Assert.AreEqual("first", value);
+            Assert.AreEqual(1, Directory.GetFiles(_directory).Length, "no temp file is left behind");
+        }
+
         [TestMethod]
         public void ARelativeDirectory_IsRejected()
         {
@@ -195,8 +216,9 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public void TheDefaultDirectory_IsUnderLocalAppData()
         {
-            // Capture
-            var directory = DpapiHostSecretStore.DefaultDirectory;
+            // Capture — the production default; in this test process DefaultDirectory is the
+            // temp root (TestSecretRoot, AB#862).
+            var directory = DpapiHostSecretStore.RealDefaultDirectory;
 
             // Assert
             StringAssert.StartsWith(directory, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));

@@ -99,6 +99,13 @@ Assert-BenchApiBaseSafe -ApiBase 'http://localhost:5000' -AllowLiveHost -Warning
 Assert-True ([string]($warned -join ' ') -like '*LIVE host*') '-AllowLiveHost passes with a loud warning'
 Assert-BenchApiBaseSafe -ApiBase 'http://localhost:5101'
 Assert-True $true 'a bench host ApiBase passes'
+foreach ($u in 'http://192.168.1.20:5101', 'https://bench.example:5101', 'http://localhost.evil.example:5101', 'http://user@localhost:5101', 'ftp://localhost:5101') {
+    Assert-Throws { Assert-BenchApiBaseSafe -ApiBase $u } '*not a loopback URL*' "AB#862: non-loopback ApiBase $u refuses"
+}
+foreach ($u in 'http://127.0.0.1:5101', 'https://localhost:5101', 'http://[::1]:5101') {
+    Assert-BenchApiBaseSafe -ApiBase $u
+    Assert-True $true "AB#862: loopback ApiBase $u passes"
+}
 
 Write-Host 'run-bench preflight' -ForegroundColor Cyan
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqueen-715-comms-" + [guid]::NewGuid())

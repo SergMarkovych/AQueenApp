@@ -391,6 +391,30 @@ namespace AQueen.Tests.Business.Run
             Assert.IsFalse(File.Exists(_repo.PathOf("src/c.txt")));
         }
 
+        // AB#867 + AB#857: a file the agent made with create_file is one of the run's files, so
+        // Discard deletes it along with putting back the files it edited.
+        [TestMethod]
+        public async Task Discard_DeletesAFileTheAgentMadeWithCreateFile()
+        {
+            // Arrange
+            _repo.Init();
+            var record = _index.Register(Goal, _repo.Repo);
+            var runId = Ulid.Parse(record.RunId);
+            Assert.IsTrue(_index.MarkRunning(record.RunId));
+            await _repo.ApplyEditAsync(_store, runId, 1, "src/a.txt", "a fixed\n").ConfigureAwait(false);
+            await _repo.ApplyEditAsync(_store, runId, 2, "src/d.txt", "d created\n", ActionKind.CreateFile).ConfigureAwait(false);
+            Assert.IsTrue(_index.Complete(record.RunId, LedgerEntries.Outcome(runId, OutcomeResult.Success)));
+
+            // Act
+            var result = await _facade.DiscardAsync(record.RunId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess, result.Error?.Message);
+            Assert.AreEqual("a\n", _repo.Read("src/a.txt"));
+            Assert.IsFalse(File.Exists(_repo.PathOf("src/d.txt")));
+            Assert.AreEqual(string.Empty, _repo.GitOut("status", "--porcelain=v1"));
+        }
+
         [TestMethod]
         public async Task Discard_LeavesTheOwnersOtherChangesUntouched()
         {

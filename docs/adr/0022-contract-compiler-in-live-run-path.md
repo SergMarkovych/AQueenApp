@@ -383,7 +383,13 @@ synchronously as a 4xx. **Ruled out** for four reasons:
      `outcome.json` and the stall tracker reads the Ant's own steps, so neither sees them.
      A refused run's outcome is its `contract.refused` event plus the run error
      `compile_refused:<reason_code>: <detail>`.
-   - *Hardening (PR #219 review):* `journal.jsonl` is unsigned, so a replayed compiled
+   - *Hardening (PR #219 review):* `journal.jsonl` was unsigned when this was written. Since
+     AB#849 it is a hash-chained MAC log under the ledger key, verified on every read (a forged,
+     edited, reordered, foreign or duplicate line fails the run). A chain cannot show a clean cut
+     of its own tail, so every signed ledger entry records the journal head and the journal must
+     still hold it, and a signed `run.started` entry (written after the step-0 captures, before
+     step 1) forbids re-capturing them. A consistent cut of both journal and ledger is closed only
+     by ADR-0024 P3. The ledger check below stays as defence in depth: a replayed compiled
      contract runs only when a signed `contract.compiled` event on a fully signed chain
      names its `contract_ref`. A replayed clarify answer runs only when a signed
      `contract.clarify_answered` event names its `answer_hash`. Anything else is refused

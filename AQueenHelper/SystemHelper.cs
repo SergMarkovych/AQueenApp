@@ -6,7 +6,8 @@ namespace AQueen.Helper
     /// <summary>
     /// Typed client for the AQueenApp system API. Inject via IHttpClientFactory:
     ///
-    ///     services.AddHttpClient&lt;ISystemHelper, SystemHelper&gt;(c => c.BaseAddress = new Uri(...));
+    ///     services.AddHttpClient&lt;ISystemHelper, SystemHelper&gt;(c => c.BaseAddress = new Uri(...))
+    ///         .AddAQueenApiToken(); // AB#862: the API needs its bearer token
     /// </summary>
     public class SystemHelper(HttpClient httpClient) : ISystemHelper
     {
