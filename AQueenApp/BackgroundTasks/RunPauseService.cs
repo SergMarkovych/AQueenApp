@@ -81,11 +81,11 @@ namespace AQueen.App.BackgroundTasks
         internal const int MaxQuestionLength = 4000;
 
         private static readonly string CapText =
-            $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} changed files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024)} MB of changed content";
+            $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024 * 1024)} GB of content, build output not counted";
 
         // The pause notice and every resume reply of a run paused without a fingerprint.
         internal static readonly string NotResumableText =
-            $"cannot be resumed: its working tree was too large or unreadable to verify when it paused ({CapText}; gitignored files are not counted). "
+            $"cannot be resumed: its working tree was too large or unreadable to verify when it paused ({CapText}). "
                 + "Stop the run and start it again.";
 
         private readonly SemaphoreSlim _gate = new(1, 1);
@@ -322,7 +322,7 @@ namespace AQueen.App.BackgroundTasks
                 return new RunResumeResult(
                     RunResumeStatus.WorkingTreeChanged,
                     $"Run {shortId} cannot resume now: its working tree could not be verified (unreadable, or too large to verify: {CapText}), "
-                        + "so it cannot be shown to be unchanged since the pause. Shrink or commit the changes and answer again, or stop the run.");
+                        + "so it cannot be shown to be unchanged since the pause. Shrink the working tree and answer again, or stop the run.");
             }
 
             if (!string.Equals(pause.Fingerprint, tree, StringComparison.Ordinal))
@@ -330,7 +330,7 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogWarning("Run {RunId} not resumed: its working tree {WorkingDir} changed since the pause.", runId, record.WorkingDir);
                 return new RunResumeResult(
                     RunResumeStatus.WorkingTreeChanged,
-                    $"Run {shortId} cannot resume: its working tree changed while it was paused (a commit, or edited or new files; gitignored files are not checked), "
+                    $"Run {shortId} cannot resume: its working tree changed while it was paused (edited, new or removed files, gitignored ones included, or a commit or branch move; build output is not checked), "
                         + "so it would continue on files it has not seen. Restore the tree and answer again, or stop the run.");
             }
 

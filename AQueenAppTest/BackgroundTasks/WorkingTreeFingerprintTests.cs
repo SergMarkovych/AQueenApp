@@ -6,8 +6,9 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace AQueen.Tests.BackgroundTasks
 {
     // ADR-0021 D3: the fingerprint a resume compares against. It must move on every change
-    // a resumed run could trip over (a commit, an edit to a clean or an already-dirty file,
-    // a new file) and stay put when nothing changed; in git, ignored files are not part of it.
+    // a resumed run could trip over (a commit, an edit to a clean or an already-dirty file, a
+    // new or ignored file) and stay put when nothing changed. AB#851: git is never run, so an
+    // ignored file is part of it; HEAD is read from the git dir's files.
     [TestClass]
     public class WorkingTreeFingerprintTests
     {
@@ -121,7 +122,7 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
-        public async Task InGit_EveryKindOfChangeMovesIt_ButAnIgnoredFileDoesNot()
+        public async Task InGit_EveryKindOfChangeMovesIt_IncludingAnIgnoredFileAndACommit()
         {
             // Arrange
             InitRepo();
@@ -131,11 +132,12 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(clean, await FingerprintAsync().ConfigureAwait(false), "nothing changed");
 
             await File.WriteAllTextAsync(Path.Combine(_dir, "ignored.log"), "noise").ConfigureAwait(false);
-            Assert.AreEqual(clean, await FingerprintAsync().ConfigureAwait(false), "an ignored file is not part of the tree");
+            var ignored = await FingerprintAsync().ConfigureAwait(false);
+            Assert.AreNotEqual(clean, ignored, "a new gitignored file is drift by design");
 
             await File.WriteAllTextAsync(Path.Combine(_dir, "src", "a.cs"), "class A { int x; }").ConfigureAwait(false);
             var dirty = await FingerprintAsync().ConfigureAwait(false);
-            Assert.AreNotEqual(clean, dirty, "an edit to a tracked file");
+            Assert.AreNotEqual(ignored, dirty, "an edit to a tracked file");
 
             await File.WriteAllTextAsync(Path.Combine(_dir, "src", "a.cs"), "class A { int y; }").ConfigureAwait(false);
             var dirtier = await FingerprintAsync().ConfigureAwait(false);

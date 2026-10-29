@@ -233,6 +233,23 @@ The table has an index on `(channel, thread)` for inbound routing.
   refused with that reason. A run paused without a fingerprint can never be
   resumed: its pause notice and every reply say so and tell the owner to stop
   and restart it.
+  *Amended (AB#851):* the fingerprint no longer asks git. It hashes every file
+  under the working dir except build output (`BuildArtifactDirs`, `.git` among
+  them), plus every file of the git dir (and its common dir) that can change what
+  this worktree resolves, builds or commits: HEAD, refs, packed-refs, reftable,
+  index, config, info and hooks. Object stores are content-addressed (a commit is
+  built from the hashed tree and index); reflogs, `FETCH_HEAD`, loose
+  `refs/remotes` and other worktrees' `worktrees/<name>` state are left out, so a
+  fetch or a sibling worktree's detached work does not refuse a resume. Git index flags, `info/exclude`, `.gitignore` and `core.worktree` live
+  in the agent-writable repo and could hide an edit; their files are hashed,
+  never trusted. A link inside the tree is recorded by its target; one that
+  leaves the tree or lands in skipped build output, any link in the git dir, and
+  any file that exists but cannot be read make the tree unverifiable. So an edit
+  to a gitignored file, a branch move and a HEAD move over identical files all
+  refuse a resume; an empty directory does not. The caps cover the whole tree
+  and git dir, so they are raised to 200,000 entries and 2 GB of content. Runs
+  paused before this change hold the old git-based fingerprint and fail closed
+  on resume.
 - **Notice delivery.** Pause and completion notices are at-least-once: a crash
   between the send and the record of it, or the narrow window where a pause and
   the sweeper's owed-notice retry both send, can deliver one twice; neither is
