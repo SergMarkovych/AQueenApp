@@ -272,6 +272,7 @@ main:focus { outline: none; }
 .pick-opt .n { font-weight: var(--fw-bold); }
 .pick-opt .d { font-size: var(--fs-12); color: var(--text-3); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick-opt .a { font-size: var(--fs-12); color: var(--run); font-weight: var(--fw-bold); }
+.pick-opt .k { font-size: var(--fs-12); color: var(--text-3); }
 .pick-opt:has(input:checked) { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); background: var(--primary-tint); }
 .pick-opt:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
 details.more { margin-top: var(--sp-5); }

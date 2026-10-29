@@ -3,7 +3,13 @@
 - Status: **Accepted** (2026-10-27) for the owner-facing SDLC flow (D0) and the architect
   decisions AD-3 to AD-8. AD-1 and AD-2, the two ADR-0022 amendments, are **agreed by
   AB#766 (2026-10-27) with conditions**, listed under each. The governing owner decision is "the regular SDLC
-  app-building flow". Docs only; no code yet. See "Owner decisions (2026-10-27)" at the end.
+  app-building flow". See "Owner decisions (2026-10-27)" at the end.
+- Build status (2026-10-28): Phase 0 is built (AB#861, `9822440`; AB#866, `28f64b7`).
+  Phase 1 is built by AB#766 (`c218578`). Phase 4's Keep and Discard is built (AB#857
+  part 2, `abdd058`); its Review summary is not. Ahead of Phase 2: the `create_file`
+  action (AB#867, `ed835d2`) and the assertion canary (AB#868, `c925d70`). Nothing runs
+  behind `FeatureTasks:Enabled` yet; the flag is not in the code. Each phase below
+  carries a dated *As built* note.
 - Date: 2026-10-27
 - Deciders: Serg
 - Tracking: AB#860
@@ -137,6 +143,11 @@ runs, about US$0.37). Raw captures are in the AB#857 session scratchpad, not in 
    The dashboard gives up on any request after 15 s (`wwwroot/app.js:20`); AB#857 part 1
    is fixing that.
 
+   *As built (2026-10-28):* the `GET /contract` null reference in item 8 and the
+   `AllowedHosts` of item 9 are fixed (AB#866), the Start request no longer gives up
+   after 15 s (AB#857 part 1), and every `/api` endpoint now needs a host-generated
+   bearer token (AB#862).
+
 ### What users of other build agents ask for
 
 The AB#857 research survey (36 sources) points the same way:
@@ -218,7 +229,7 @@ highlighted:
 | **Build** | Live steps, cost and time against the limits | None (Stop is always available) | IdeAnt with goal-aware prompts (D3); add-only tests (D2); greenfield scaffold first (D4) | `Recall`, `Acting` |
 | **Verify** | "Each acceptance criterion: proven by N new tests. Existing tests: all M still pass. Build settings: unchanged." | None | Per-test red-then-green and coverage (D1), old suite by id, frozen config (D2), reference tests | `ReferenceTests`, `DomainChecks`, plus the new proof step |
 | **Review** | Critic and judge notes against the requirements, a "what changed" summary (files changed and created, tests added) and the diff | Review the result | Critic L2 and the semantic grader score against the approved requirements | `Diff`, `Critic`, `Grading` |
-| **Ship** | **Keep** (commit on a new feature branch named after the task, optional PR; owner decision 2) or **Discard** | Keep or Discard | Host git commits only the run's own changed and created files. Discard replays the compensation log and deletes created files. This is AB#857 part 2's Keep/Discard. | New, after `Finished`, triggered by the owner |
+| **Ship** | **Keep** (commit on a new feature branch named after the task, optional PR; owner decision 2; as built, AQueen shows the push and PR commands and does not run them) or **Discard** | Keep or Discard | Host git commits only the run's own changed and created files. Discard replays the compensation log and deletes created files. This is AB#857 part 2's Keep/Discard. | New, after `Finished`, triggered by the owner |
 
 **The task-kind labels the owner sees are "Fix a bug", "Add a feature", "New app" and
 "Clean up code"** (engine kinds `Fix`, `Feature`, `NewApp`, `Refactor`; see D2). AQueen
@@ -354,6 +365,15 @@ build-level red (rejected by Probe 1).
   template (D4). A feature that needs a new package cannot be done in a run (ADR-0024,
   `0024:45-46`). The compiler refuses it with that reason, or the preview offers a
   host-made project from a template whose packages the host restores.
+
+  *As built (AB#861, 2026-10-28, in every mode, flag or not):* the protected set is
+  `*.props`, `*.targets`, `*.sln`, `*.slnx`, `*.slnf`, `*.runsettings`, `*.user`,
+  `global.json`, `nuget.config` and `Directory.Build.rsp`, at any depth. `*.csproj` is
+  not frozen: existing project files stay editable, because a real fix may add a
+  `PackageReference`. `ProjectShapes` guards them instead: `tests-pass` fails when a
+  project file gains a `Compile Remove/Update/Exclude` or an `Import`, changes a
+  test-discovery property or its `Sdk`, or loses a test-framework package. A new project
+  file is refused (`create_file`, AB#867).
 - **The old suite is proven by test id.** At run start, the host lists the tests (the
   `--list-tests` step ADR-0022 Phase 4 already runs) and records the set of ids. At the
   end, every id in that set must be among the tests that **ran and passed**, read from
@@ -511,6 +531,8 @@ proves the test exists and works?", is not acceptable.
 - **Host allowlist first.** `AllowedHosts` is `"*"` (`appsettings.json:9`), so a
   DNS-rebinding page is "same-origin" to the guard. Restricting it to the loopback names
   is a prerequisite for the preview, and is worth doing on its own (Phase 0).
+  *As built (AB#866, 2026-10-28):* `AllowedHosts` is `localhost;127.0.0.1;[::1]`, so a
+  DNS-rebinding page gets 400 and is no longer "same-origin" to the guard.
 - **The 403 stays for in-run compile clarifies.** It protects a run that is already
   registered, possibly started from Telegram, from being steered by another local caller.
   A preview answer comes from the caller who then presses Start, before any run exists,
@@ -518,8 +540,13 @@ proves the test exists and works?", is not acceptable.
   `POST /api/runs`, which any local process can already send, including run code, which
   can reach `localhost` (`0024:168-169`). The preview adds no new power, but it does not
   remove that one either. A dashboard session token is a follow-up (architect decision AD-5).
+  *As built (AB#862, 2026-10-28):* every `/api` endpoint needs a host-generated bearer
+  token, which the page the host serves carries. Same-user code can still read it until
+  ADR-0024 Phase 3, so this trust argument still holds.
 - The dialog's 15 s fetch timeout (`app.js:20`) does not apply to a job. The Start
-  request itself is being fixed in AB#857 part 1.
+  request itself is being fixed in AB#857 part 1. *As built (2026-10-28):* the Start
+  request carries an `Idempotency-Key`, waits up to 60 s, and on a timeout looks the run
+  up by key instead of reporting a failure.
 
 **Options considered.** (a) An async, ledgered preview job, then a sealed Start
 (recommended). (b) Let the in-run compile clarify be answered from the dashboard: this
@@ -682,7 +709,9 @@ the failing tests pass"):
   Start; the vague-goal gate prevents the worst spend; the bench reports cost per task.
 - **Local trust model.** Any local process, including run code, can call the API (D5).
   Mitigation: the Host allowlist, POST-only preview, the same launcher and allowed roots.
-  A session token is a follow-up (AD-5).
+  A session token is a follow-up (AD-5). *As built (AB#862, 2026-10-28):* the API now
+  needs a host-generated bearer token; it keeps out callers that do not have it, not
+  same-user code that reads it.
 - **`Off` byte-identity drift.** Templating the prompts could change fix-kind text.
   Mitigation: golden-prompt tests on every prompt the Ant, Gate-1, the critic and the
   grader send under `Off`.
@@ -715,9 +744,19 @@ change, when either of these happens:
    - A clarify delivery failure labelled as such, not as `clarify_timeout`.
 
    *Verifiable:* Probe 2 fails under `Off`; unit tests for the rest.
+
+   *As built (2026-10-28):* all five fixes are on main. AB#861 (`9822440`): the default
+   `tests-pass` sets `requireBaselineTests`, and build config is a protected path at any
+   depth (see D2's as-built note for `*.csproj`). AB#866 (`28f64b7`): loopback
+   `AllowedHosts`, `judged` for a prose-only criterion in `GET /contract`, and the
+   `clarify_undeliverable` stop reason.
 1. **(Dependency, AB#766) baseline into the Live compile,** with exit codes and the test
-   id list. This is ADR-0022's Phase 5 precondition. AB#766 is building it now; this ADR
-   does not build it in parallel.
+   id list. This is ADR-0022's Phase 5 precondition. AB#766 built it, so this ADR does
+   not build it in parallel.
+
+   *As built (AB#766, `c218578`, 2026-10-28):* one journaled run-start capture
+   (`IRunStartBaseline`, step 0) serves the Live compile, the IDE Ant and the
+   `tests-pass` baseline.
 2. **Build + Verify for "Add a feature" on a repo with tests.** The owner writes the
    requirements in the goal, and the owner picks "Add a feature". There is no
    Requirements stage yet.
@@ -732,6 +771,12 @@ change, when either of these happens:
    *Verifiable:* FB2 Accepted in an integration test with a scripted gateway and once
    live; the adversarial suite (Probes 1 and 2 included) all caught; golden prompts
    byte-identical for "Fix a bug" and `Off`.
+
+   *Built ahead (2026-10-28), in every mode:* the `create_file` action (AB#867,
+   `ed835d2`), so the agent can add new test and production files; it refuses new
+   project files. The assertion canary (AB#868, `c925d70`): `tests-pass` fails when the
+   tests' `Assert` or test attributes do not resolve to the framework's own assembly. The
+   rest of this phase, and the flag itself, are not built.
 3. **Requirements, only after FB2 is Accepted on the bench.**
    - The async preview job and its signed record, and the user story with acceptance
      criteria.
@@ -751,6 +796,12 @@ change, when either of these happens:
 
    *Verifiable:* Keep leaves the owner's other uncommitted changes untouched; Discard
    restores a byte-identical tree; both are recorded on the ledger.
+
+   *As built (AB#857 part 2, `abdd058`, 2026-10-28):* Keep and Discard, in every mode
+   (`POST /api/runs/{id}/keep`, `/discard`, `GET /ship`, and the task page). Both are
+   recorded in `runs/<id>/ship.jsonl`, not `ledger.jsonl`; see owner decision 2's
+   as-built note. The "what changed" summary with notes against the requirements is not
+   built yet.
 5. **Design.** The read-only design draft, the small-or-larger rule, approval for larger
    tasks, and the critic's "outside the plan" review note. *Verifiable:* a small FB2
    auto-approves; FB6 step 1 asks for approval; an edit outside the plan shows in Review.
@@ -838,8 +889,8 @@ with its reason.
 AD-1 amends ADR-0022 §8, and AD-2 amends ADR-0022 Option C. ADR-0022 belongs to AB#766.
 **AB#766 agreed to both on 2026-10-27, with conditions.** AD-1's conditions (a)-(d) and
 AD-2's changes (1)-(4) bind Phase 2 and Phase 3, and each phase's PR shows them met.
-**Phase 1, the baseline in the Live compile, is being built by AB#766 now.** ADR-0025
-does not build it in parallel. Phase 2 starts on top of it.
+**Phase 1, the baseline in the Live compile, was built by AB#766** (`c218578`,
+2026-10-28). ADR-0025 did not build it in parallel. Phase 2 starts on top of it.
 
 ## Owner decisions (2026-10-27)
 
@@ -880,6 +931,23 @@ does not build it in parallel. Phase 2 starts on top of it.
      compensation log and deletes the created files, as D0 says.
    - **Ledger.** Keep records `ship.kept` (branch, base commit, commit). Discard records
      `ship.discarded` (what was undone).
+
+   *As built (AB#857 part 2, `abdd058`, 2026-10-28):*
+   - The ship events (`ship.keep_started`, `ship.kept`, `ship.discard_started`,
+     `ship.discarded` and the rest) go to `runs/<id>/ship.jsonl`, not `ledger.jsonl`. That
+     file's HMAC chain starts at the ledger's last entry, under the same key. Appending to
+     the ledger itself would break the check of the sealed acceptance against the ledger
+     head.
+   - There is no Requirements stage yet, so the branch slug comes from the goal, and the
+     commit message is `<goal> (AQueen task <shortId>)`.
+   - AQueen never pushes, opens a PR or touches a remote. While kept, the task page shows
+     the `git push` and `gh pr create` commands for the owner to run. The optional PR on
+     the owner's click is not built yet.
+   - Discard of a kept task deletes only the local branch. When the branch was pushed, it
+     asks first and says that the pushed copy and any PR stay; it never closes a PR or
+     deletes a remote branch.
+   - Keep in a folder whose `HEAD` has no commit yet is refused ("make a first commit,
+     then Keep"). The first-branch case for an empty "New app" folder waits for Phase 6.
 3. **Status.** The owner-facing flow (D0) and the architect decisions AD-3 to AD-8 are
    **Accepted**. AD-1 (amends ADR-0022 §8) and AD-2 (amends ADR-0022 Option C) are
    **agreed by AB#766 (2026-10-27) with conditions**, which are recorded under AD-1 and

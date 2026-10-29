@@ -21,10 +21,10 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/runs` | Submit `{ goal, workingDir }` (or `{ goal, projectId }` — the project supplies `workingDir` and defaults `channelId` / `runMode`) → `202 Accepted` + `{ runId, status }`. Optional `followsRunId` records the finished run this one follows up on (`400 ERRRUN011` when it names no run). An `Idempotency-Key` header (8-64 letters, digits, `-`, `_`) makes the start repeatable: the same request with the same key within 24 h returns the run the first one started (`202`, `replayed: true`, nothing new registered), even when the two arrive at once; the key reused for a different request, or after 24 h, is `409 ERRRUN009`. A run with a Telegram `channelId` is bound before the answer; its topic and start message are sent in the background. |
+| `POST /api/runs` | Submit `{ goal, workingDir }` (or `{ goal, projectId }` — the project supplies `workingDir` and defaults `channelId` / `runMode`) → `202 Accepted` + `{ runId, status }`. Optional `followsRunId` records the finished run this one follows up on (`400 ERRRUN011` when it names no run). An `Idempotency-Key` header (8-64 letters, digits, `-`, `_`) makes the start repeatable: the same request with the same key within 24 h returns the run the first one started (`202`, `replayed: true`, nothing new registered), even when the two arrive at once; the key reused for a different request, or after 24 h, is `409 ERRRUN009`; a key that is not 8-64 letters, digits, `-` or `_` is `400 ERRRUN010`. While a Keep or Discard holds the same folder, a start is `409 ERRRUN024`. A run with a Telegram `channelId` is bound before the answer; its topic and start message are sent in the background. |
 | `GET /api/runs/by-key/{idempotencyKey}` | The run a `POST /api/runs` with that `Idempotency-Key` started → `200`; `404` when none did. |
 | `GET /api/runs` | Runs, most-recent-first, each with `projectId` / `projectName` (the run's project, or the project whose directory it ran in) and `currentPhase` while Pending/Running. `?projectId=` and `?status=active` filter (active includes `paused`). |
-| `GET /api/runs/{runId}` | Run status; the full `Outcome` once terminal. A `paused` run (ADR-0021: its question timed out, it has not ended) carries `pendingQuestion` and `pauseExpiresAt`. |
+| `GET /api/runs/{runId}` | Run status; the full `Outcome` once terminal. A `paused` run (ADR-0021: its question timed out, it has not ended) carries `pendingQuestion` and `pauseExpiresAt`. A run started as a follow-up carries `followsRunId` (omitted otherwise). Once the owner keeps or discards it: `shipState`, `shipBranch`, `shipBaseBranch`, `shippedAt`. |
 | `GET /api/runs/{runId}/ledger` | The run's ExecutionLedger entries. |
 | `GET /api/runs/{runId}/contract` | Criteria (`id`, `description`, `holdout`, `checkKind`; `judged` for a prose-only criterion the reviewer judges) and budgets (`maxSteps`, ISO 8601 `timeout`, `tokenBudget`, `costBudget`) → `200`; `204` not sealed yet, `404` unknown. |
 | `GET /api/runs/{runId}/acceptance` | Verdict, next action, L1/L2 gate scores → `200`; `204` no decision (not judged yet, or an APrime run), `404` unknown. |
@@ -33,6 +33,9 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `GET /api/runs/{runId}/progress` | The pipeline stage the run is in: `phase`, `phaseStartedAt`, `history[phase, startedAt]`; `ownerWaitMs` (owner waits that have ended this drive — not counted against the time limit, which measures agent time only) and, while the run waits for an answer, `awaitingAnswerSince` and `answerDeadline` (when the wait times out and the run safe-pauses). Absent fields are omitted → `200`; `204` no stage yet, `404` unknown. |
 | `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running/Paused run (or one interrupted by a restart and waiting to resume) → `202` with `status` `stopped` when nothing was executing it (stopped at once), or `running` when its executor was signalled (poll for `stopped`); `404` unknown, `409` already terminal. |
 | `POST /api/runs/{runId}/answer` | `{ answer }` for a run awaiting input (`pendingQuestion` set): a run waiting on the question now, else a `paused` one, which the answer resumes → `200`; `400` blank, `404` unknown, `409` no pending question, or a paused run that cannot resume (pause expired, working tree changed since the pause, ledger failed verification; the message says which). |
+| `GET /api/runs/{runId}/ship` | What the owner did with a finished task's changes: `state` (`kept` / `discarded`; omitted while neither), `branch`, `baseBranch`, `commit`, `shippedAt`, `files[path, kind]` (`changed` / `created`, from the run's own records, never `git status`), and while kept the `pushCommand` / `pullRequestCommand` for the owner to run → `200`; `404` unknown. |
+| `POST /api/runs/{runId}/keep` | Optional `{ confirm }`. Creates `aqueen/<goal slug>` from the folder's `HEAD` (the short run id is added when the name is taken), commits only the task's own files and leaves the folder on that branch; the owner's other uncommitted changes stay uncommitted → `200` (a second Keep returns the same branch); `404` unknown; `409` with a plain reason when the folder or run is not in a state to keep (`ERRRUN012`-`ERRRUN025`; `ERRRUN018` means repeat with `confirm: true`, e.g. a task file also holds the owner's edits); `400 ERRRUN002` when the task's folder no longer exists. AQueen never pushes or opens a PR. |
+| `POST /api/runs/{runId}/discard` | Optional `{ confirm }`. Not kept: restores the task's changed files from the compensation log and deletes the files it created, only when every task file still matches the task's end state. Kept: switches back to the base branch and deletes the local task branch (asks first, `409 ERRRUN018`, when the branch was pushed, the folder has other uncommitted changes, or Keep also committed the owner's own edits). Never forces a checkout, never touches a remote branch or PR → `200`; `404`, `409` and `400` as for keep. |
 | `GET /api/projects` | Projects ordered by name, with `activeTaskCount` / `lastTaskAt`; `?includeArchived=true` adds archived ones. |
 | `GET /api/projects/{projectId}` | One project → `200`; `404` unknown. |
 | `POST /api/projects` | `{ name, workingDir, channelId?, defaultRunMode?, defaultRiskHint?, pauseTtlDays? }` (`defaultRiskHint`: `low` / `medium` / `high`, ADR-0023 project-level risk hint; `pauseTtlDays`: 1-365, how long a paused run started for the project stays resumable, default 7) → `201` + `Location`; `400` invalid name / dir / hint (`ERRPRJ001`, `ERRRUN002`, `ERRRUN004`), `409` name or dir used by a non-archived project. |
@@ -42,7 +45,7 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `GET /api/system/model` | The configured model: `provider`, default `modelId`, `host`, `location` (`local` / `cloud` / `remote`), the `fallback` provider (when a fallback chain is set) and the claude-cli `escalation` delegate → `200`. No secrets. |
 | `GET /api/system/limits` | The limits a run started now gets: `costBudget`, ISO 8601 `timeout` (agent time), and per mode `maxSteps`, `tokenBudget` and `typicalCost` — the median cost of the mode's last 20 finished runs, omitted below 5 of them (`typicalCostSampleSize` says how many) → `200`. |
 | `GET /health` | Liveness. No token needed. |
-| `GET /` | The web UI (`AQueenApp/wwwroot`, static — no Node build): start runs, watch status + steps, answer questions, cancel. No token needed; the page carries it (below). |
+| `GET /` | The web UI (`AQueenApp/wwwroot`, static — no Node build): start runs (the New task dialog shows the limits and warns about uncommitted changes), watch status + steps, answer questions, cancel, keep or discard a finished task's changes, run it again, or follow it up with a new goal in the same folder. No token needed; the page carries it (below). |
 
 Answering a run's question in the web UI requires Comms to be reachable: the question
 is delivered to the owner through Comms first, and a run whose question cannot be
@@ -73,9 +76,16 @@ An unanswered pause stops (`PauseExpired`) after the project's `pauseTtlDays` (d
 > callers that do not have it (stray scripts, a run's leftover code posting blind), not
 > same-user code that goes looking for it. A separate run identity (AB#845 Phase 3)
 > is what closes that. The host still answers only loopback Host headers.
+>
+> **Loopback hosts only (AB#866).** `AllowedHosts` is `localhost;127.0.0.1;[::1]`, so a
+> request whose `Host` header names anything else, the machine name included, gets `400`.
+> This blocks DNS-rebinding pages. To reach the host under another name, add that name to
+> `AllowedHosts` (semicolon-separated, no port); the Azure template does this for the App
+> Service hostname (`DevOps/DEPLOY.md` §6).
 
 Each run writes a tree to `runs/<runId>/`: `contract.json`, append-only
 `ledger.jsonl`, `outcome.json` + `outcome.md`, `model-calls.jsonl`, `artifacts/`.
+A Keep or Discard adds `ship.jsonl`.
 
 ## Projects
 
@@ -88,7 +98,9 @@ Each run writes a tree to `runs/<runId>/`: `contract.json`, append-only
 - **AQueenAppTest** — MSTest; real DI, real subprocesses, the LLM faked.
 - **AQueenHelper** — a typed `RunHelper` HTTP client for the run API.
 - **AQueenNuGet** / **AQueenTester** — packaging and a manual smoke harness.
-- **DevOps/** — Bicep + Azure-DevOps pipeline placeholders.
+- **DevOps/** — Bicep, the deployment guide (`DEPLOY.md`) and a release pipeline. The CI
+  pipeline that runs is `azure-pipelines.yml` at the repo root;
+  `DevOps/BuildPipelines/azure-pipelines.yml` is an unused scaffold template.
 
 ## Getting started
 
@@ -132,7 +144,11 @@ bench sandbox (`tests\Fixtures\.aqueen-runs`) is agent-writable and must sit out
 root (AB#831). Roots must be absolute local paths
 and both settings must be lists, or the host fails at startup; a root that does not exist
 is only a startup warning (it admits nothing). Agent write tools can never modify the
-working dir's `aqueen-fixture.json`, whatever the editable glob.
+working dir's `aqueen-fixture.json`, whatever the editable glob. After the reference
+tests or the default `tests-pass` command pass, the host also runs an assertion canary on
+a copy of the tree (AB#868): a few host-written tests that must fail. If one passes, the
+tests' assertions were neutralized (for example by a local type named `Assert`), and the
+criterion fails with the reason. See [docs/03-execution-truth.md §3.2](docs/03-execution-truth.md#32-successcriterion-and-checkspec).
 
 The repo ships `tests/Fixtures/SampleProject` — a standalone project with one
 deliberately buggy method — as the v1 demo target.
@@ -151,6 +167,16 @@ run against the real fixture with only the LLM faked (real Action Sandbox, real
 file handlers, real `dotnet test` subprocesses) and asserts the failing test
 ends green. `AnthropicIsolationTests` enforces that Anthropic SDK types never
 leak outside `AQueen.App.Engine.ModelGateway`.
+
+CI (`azure-pipelines.yml`) builds, tests and publishes on every PR to `main` and every
+push to `main`. Since AB#864 (2026-10-27) it runs on the self-hosted agent
+`AQUEEN-LOCAL` in the `Default` pool: an agent service running as NETWORK SERVICE on the
+owner's PC, because the organization's free Microsoft-hosted minutes ran out. The
+tag-only Deploy placeholder uses the same pool. When that machine is off or its agent
+service is stopped, builds queue and wait; they do not fail. The agent needs network
+access to the `myaitesting2026` Azure Artifacts feed; the pipeline installs the .NET 10
+SDK itself (`UseDotNet@2`). To go back to hosted agents, set each job's pool back to a
+`vmImage`.
 
 ## History
 

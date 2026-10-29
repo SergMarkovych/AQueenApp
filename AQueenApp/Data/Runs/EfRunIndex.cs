@@ -27,7 +27,7 @@ namespace AQueen.App.Data.Runs
             _clock = clock;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null, TaskKind kind = TaskKind.FixBug)
         {
             var entity = new RunEntity
             {
@@ -43,6 +43,7 @@ namespace AQueen.App.Data.Runs
                 Source = source,
                 IdempotencyKey = idempotencyKey,
                 FollowsRunId = followsRunId,
+                Kind = kind,
             };
 
             // ADR-0021 D2: one SaveChanges is one transaction, so the run and its Goal
@@ -272,6 +273,7 @@ namespace AQueen.App.Data.Runs
                 Source = entity.Source,
                 IdempotencyKey = entity.IdempotencyKey,
                 FollowsRunId = entity.FollowsRunId,
+                Kind = entity.Kind ?? TaskKind.FixBug,
                 ResumedAt = entity.ResumedAt,
                 Acceptance = entity.Verdict is { } verdict
                     ? new RunAcceptanceSummary(verdict, entity.VerdictReason, entity.EvidencePresent ?? false)

@@ -41,5 +41,11 @@ namespace AQueen.Dto
         // on the folder as that run left it, and the goal is this request's own.
         [StringLength(26)]
         public string? FollowsRunId { get; set; }
+
+        // ADR-0025: what the owner asks for, "fix-bug" or "add-feature". Absent: a follow-up takes
+        // the kind of the run it follows, any other run is fix-bug. add-feature needs
+        // FeatureTasks:Enabled. Not length-checked here, so any unknown value gets the facade's
+        // unknown-kind error.
+        public string? Kind { get; set; }
     }
 }

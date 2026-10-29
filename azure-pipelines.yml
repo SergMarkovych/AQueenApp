@@ -96,8 +96,10 @@ stages:
         # Per D2: tag prefix selects Environment.
         # environment: ${{ contains(variables['Build.SourceBranch'], 'refs/tags/auto/') && 'prod-canadacentral-aqueenapp-auto' || 'prod-canadacentral-aqueenapp' }}
         environment: 'placeholder'
+        # AB#878: hosted minutes are exhausted (AB#864), so the tag-only placeholder runs on the
+        # self-hosted Default pool too. Its echo steps run under cmd on the Windows agent.
         pool:
-          vmImage: 'ubuntu-latest'
+          name: 'Default'
         strategy:
           runOnce:
             deploy:

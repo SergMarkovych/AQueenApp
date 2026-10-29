@@ -32,7 +32,7 @@ namespace AQueen.App.Data.Runs
             _receipts = receipts;
         }
 
-        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
+        public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null, TaskKind kind = TaskKind.FixBug)
         {
             var record = new RunRecord
             {
@@ -48,6 +48,7 @@ namespace AQueen.App.Data.Runs
                 Source = source,
                 IdempotencyKey = idempotencyKey,
                 FollowsRunId = followsRunId,
+                Kind = kind,
             };
 
             lock (_registerGate)

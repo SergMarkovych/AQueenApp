@@ -178,7 +178,8 @@ The floor raises the effective class when any rule fires:
 
 - **F1, action surface.** Allowing any action kind outside the *reversible-local* set
   sets the class to **high**. The set is read_file, list_files, run_tests, edit_file,
-  replace_in_file, and ask_owner. An unknown or future kind also counts as high (fail
+  replace_in_file, create_file (added by AB#867, 2026-10-28; F2 confines it like the edit
+  tools), and ask_owner. An unknown or future kind also counts as high (fail
   closed). F1 cannot fire on today's closed set. It guards the network, shell, deploy,
   and messaging tools that come next.
 - **F2, write scope.** A write-class action whose bounds do not confine it to the

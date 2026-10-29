@@ -296,6 +296,39 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
         }
 
+        // ADR-0025: a start with a task kind (valid or not) without the token is refused before the
+        // kind is looked at, so an unknown kind never gets its own 400 unauthenticated.
+        [TestMethod]
+        [DataRow("add-feature")]
+        [DataRow("new-app")]
+        public async Task PostRun_WithAKind_WithoutToken_Returns401(string kind)
+        {
+            // Arrange
+            using var request = Request("POST", "/api/runs", $"{{\"goal\":\"g\",\"workingDir\":{Json(_root)},\"kind\":\"{kind}\"}}");
+
+            // Act
+            using var response = await _client.SendAsync(request);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        // ADR-0025: with the token, the kind reaches the facade: an unknown kind is its 400.
+        [TestMethod]
+        public async Task PostRun_WithAnUnknownKind_WithToken_ReachesTheFacade()
+        {
+            // Arrange
+            using var request = Request("POST", "/api/runs", $"{{\"goal\":\"g\",\"workingDir\":{Json(_root)},\"kind\":\"new-app\"}}");
+            request.Headers.Authorization = Bearer();
+
+            // Act
+            using var response = await _client.SendAsync(request);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            StringAssert.Contains(await response.Content.ReadAsStringAsync(), "ERRRUN026");
+        }
+
         [TestMethod]
         [DataRow("keep")]
         [DataRow("discard")]
