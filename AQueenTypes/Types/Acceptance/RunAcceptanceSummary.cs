@@ -50,4 +50,7 @@ public static class RunAcceptanceReasons
 
     // ADR-0023 D5: a post-hoc Light-lane audit superseded the decision into review.
     public const string AuditFinding = "audit_finding";
+
+    // AB#847: an accepted decision whose seal does not verify is served for human review.
+    public const string Unverified = "unverified";
 }

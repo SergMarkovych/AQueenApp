@@ -61,7 +61,8 @@ namespace AQueen.Tests.Integration
 
             // Assert — AB#814: every container app.js renders into is in the shell
             // (Projects nav, task list, Now view, task detail with tabs, both dialogs). AB#836: the
-            // sidebar's Recent list is gone (Recently finished on Now is the one list).
+            // sidebar's Recent list is gone (Recently finished on Now is the one list). AB#857: Follow
+            // up, and the New task dialog's limits, uncommitted-changes and start-status lines.
             foreach (var id in new[]
             {
                 "project-list", "view-list", "new-project-button", "project-form", "active-list",
@@ -70,6 +71,7 @@ namespace AQueen.Tests.Integration
                 "verdict", "question-panel", "answer-form", "cancel-button", "announcer", "about", "system-model", "all-view", "all-list", "status-filters", "project-filter",
                 "now-cards-waiting", "now-cards-running", "now-cards-queued", "see-all", "goal-toggle", "answer-echo",
                 "working-dir-error", "project-channel-error", "conn", "all-search", "run-again-button", "archive-button",
+                "follow-up-button", "again-hint", "task-limits", "task-dirty", "start-status",
             })
             {
                 StringAssert.Contains(body, $"id=\"{id}\"", $"index.html is missing #{id}");
@@ -108,6 +110,20 @@ namespace AQueen.Tests.Integration
             }
             StringAssert.Contains(script, "$('project-risk').value = editing && own(RISK_HINTS, projectEditing.defaultRiskHint)");
             StringAssert.Contains(script, "defaultRiskHint: own(RISK_HINTS, riskHint) ? riskHint : null");
+        }
+
+        [TestMethod]
+        [DataRow("judged: 'Judged by the reviewer'")]
+        [DataRow("if (checkKind === 'judged') return { glyph: 'dash', text: kind, cls: 'faint', kind: '' };")]
+        [DataRow("clarify_timeout: \"you didn't answer its question in time\"")]
+        [DataRow("clarify_undeliverable: \"its question couldn't be sent to you\"")]
+        public async Task GetAppJs_NamesEveryServerCodeInPlainWords(string mapping)
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert — AB#859 / AB#866: the prose-only check kind and both clarify stop reasons.
+            StringAssert.Contains(script, mapping);
         }
 
         [TestMethod]

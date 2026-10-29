@@ -396,8 +396,9 @@ public sealed class Queen
             await _healer.HandleAsync(failure, contract, ct).ConfigureAwait(false);
         }
 
-        // ADR-0023 D5: an accepted Light review that skipped the judge may be sampled for the
-        // post-hoc L2 audit. An acceptance-audit.json already in place was written by run code
+        // ADR-0023 D5: an accepted Light review that skipped the judge is due for the post-hoc
+        // L2 audit: every time while only the owner hint supports its Low (owner decision
+        // 2026-10-27), else by the keyed sample. An acceptance-audit.json already in place was written by run code
         // (the audit has not run yet): that is tampering, so the audit is forced. Submitting
         // only samples and enqueues; the judge runs after the run, off this path.
         if (executedLane == GovernanceLane.Light)

@@ -24,5 +24,10 @@ namespace AQueen.App.Business.Project
         // Archives — never deletes — so run history keeps its project. Fails NotFound
         // for an unknown id and Conflict while the project has Pending / Running runs.
         Task<Result> ArchiveProjectAsync(string projectId);
+
+        // AB#857: whether the project's folder has uncommitted changes (null when that cannot
+        // be told, including a folder the run policy would refuse). Fails NotFound for an
+        // unknown id.
+        Task<Result<ProjectWorkingTreeMessage>> GetWorkingTreeAsync(string projectId, CancellationToken ct = default);
     }
 }

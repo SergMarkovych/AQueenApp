@@ -18,5 +18,9 @@ namespace AQueen.Helper
 
         // Archives the project (DELETE never hard-deletes).
         Task ArchiveProjectAsync(string projectId, CancellationToken ct = default);
+
+        // AB#857: GET /api/projects/{projectId}/working-tree — whether the project's folder
+        // has uncommitted changes.
+        Task<ProjectWorkingTreeMessage> GetWorkingTreeAsync(string projectId, CancellationToken ct = default);
     }
 }

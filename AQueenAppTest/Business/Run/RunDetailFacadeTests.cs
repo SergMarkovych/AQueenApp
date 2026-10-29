@@ -98,6 +98,40 @@ namespace AQueen.Tests.Business.Run
         }
 
         [TestMethod]
+        public async Task GetContractAsync_ProseOnlyCriterion_ProjectsAsJudged()
+        {
+            // Arrange — AB#859: a prose-only criterion has no machine check (check is null).
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteContractWithExtraCriterionAsync(runId, new AQueen.Types.Contracts.SuccessCriterion(
+                "importer-readable", "the importer stays readable", Check: null, ProseOnly: true)).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetContractAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            var prose = result.Value.Criteria.Single(c => c.Id == "importer-readable");
+            Assert.AreEqual("judged", prose.CheckKind);
+            Assert.AreEqual("the importer stays readable", prose.Description);
+        }
+
+        [TestMethod]
+        public async Task GetContractAsync_CheckLessCriterionThatIsNotProseOnly_ProjectsNoKind()
+        {
+            // Arrange — no machine check and not marked prose-only: no kind can be claimed for it.
+            var runId = await StartedRunIdAsync().ConfigureAwait(false);
+            await WriteContractWithExtraCriterionAsync(runId, new AQueen.Types.Contracts.SuccessCriterion(
+                "unchecked", "nothing checks this", Check: null)).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.GetContractAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.IsNull(result.Value.Criteria.Single(c => c.Id == "unchecked").CheckKind);
+        }
+
+        [TestMethod]
         public async Task GetContractAsync_UnknownRun_FailsNotFound()
         {
             // Act
@@ -143,12 +177,13 @@ namespace AQueen.Tests.Business.Run
         [TestMethod]
         public async Task GetAcceptanceAsync_AcceptedDecision_ProjectsVerdictAndBothGates()
         {
-            // Arrange
-            var runId = await StartedRunIdAsync().ConfigureAwait(false);
-            CopyFixture(runId, "acceptance.json");
+            // Arrange — AB#847: sealed as production seals it; an unverified accepted decision is never served as accepted.
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            await SealFixtureAcceptanceAsync(store, runId).ConfigureAwait(false);
 
             // Act
-            var result = await _facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
 
             // Assert
             Assert.IsTrue(result.IsSuccess);
@@ -290,6 +325,84 @@ namespace AQueen.Tests.Business.Run
             // Assert
             Assert.IsTrue(result.IsSuccess);
             Assert.AreEqual(AcceptanceVerdict.Accepted, result.Value.Verdict, "a planted record is not honoured");
+        }
+
+        // AB#847: whether the audit applies is decided by the verified sealed decision (an L2
+        // lane skip), never by the Lane in outcome.json, which run code can rewrite.
+        [TestMethod]
+        public async Task GetAcceptanceAsync_LightLane_VerifiedFinding_OutcomeLaneFlippedToFull_ServesReviewQueue()
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            var sealedDecision = await SealLightDecisionAsync(store, runId, GovernanceLane.Light).ConfigureAwait(false);
+            await WriteFindingAsync(store, runId, sealedDecision).ConfigureAwait(false);
+            var outcomePath = Path.Combine(store.RunDirectory(Ulid.Parse(runId)), "outcome.json");
+            var outcome = JsonSerializer.Deserialize<Outcome>(await File.ReadAllTextAsync(outcomePath).ConfigureAwait(false), AQueen.Types.Serialization.AQueenJson.Options);
+            await File.WriteAllTextAsync(
+                outcomePath, JsonSerializer.Serialize(outcome with { Lane = GovernanceLane.Full }, AQueen.Types.Serialization.AQueenJson.Indented)).ConfigureAwait(false);
+
+            // Act
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict, "a flipped Lane does not hide the finding");
+        }
+
+        [TestMethod]
+        public async Task GetAcceptanceAsync_LightLane_VerifiedFinding_GarbageOutcome_ServesReviewQueue()
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            var sealedDecision = await SealLightDecisionAsync(store, runId, GovernanceLane.Light).ConfigureAwait(false);
+            await WriteFindingAsync(store, runId, sealedDecision).ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(store.RunDirectory(Ulid.Parse(runId)), "outcome.json"), "{ not json").ConfigureAwait(false);
+
+            // Act
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict, "a corrupted outcome does not hide the finding");
+        }
+
+        // AB#847: an accepted decision is served as accepted only when its seal verifies. One
+        // that does not (rewritten by run code) is served for human review.
+        [TestMethod]
+        public async Task GetAcceptanceAsync_AcceptedDecisionThatDoesNotVerify_ServesReviewQueue()
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            await SealLightDecisionAsync(store, runId, GovernanceLane.Full).ConfigureAwait(false);
+            var acceptancePath = Path.Combine(store.RunDirectory(Ulid.Parse(runId)), "acceptance.json");
+            var text = await File.ReadAllTextAsync(acceptancePath).ConfigureAwait(false);
+            await File.WriteAllTextAsync(acceptancePath, text.Replace("\"attempt\": 1", "\"attempt\": 2", StringComparison.Ordinal)).ConfigureAwait(false);
+            Assert.IsNull(await store.ReadVerifiedAcceptanceAsync(Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false), "precondition");
+
+            // Act
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict);
+            Assert.AreEqual(NextAction.EscalateHuman, result.Value.NextAction);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, true), served.Summary);
+        }
+
+        private static async Task WriteFindingAsync(RunStore store, string runId, AcceptanceDecision sealedDecision)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var fail = new GateL2Result(GateL2Status.Fail, 0.2, 0.8, false, now);
+            await store.WriteAcceptanceAuditAsync(
+                Ulid.Parse(runId),
+                new AcceptanceAuditRecord(
+                    sealedDecision.DecisionId, sealedDecision.LedgerEventRef, fail, true, now,
+                    AcceptanceDecisionFactory.SupersedeOnAudit(sealedDecision, fail, "acc-policy-1.0+audit", now)),
+                CancellationToken.None).ConfigureAwait(false);
         }
 
         private (RunFacade Facade, RunStore Store) SignedFacade()
@@ -1025,11 +1138,29 @@ namespace AQueen.Tests.Business.Run
             return started.Value.RunId;
         }
 
+        private static async Task SealFixtureAcceptanceAsync(RunStore store, string runId)
+        {
+            var json = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", "acceptance.json")).ConfigureAwait(false);
+            var decision = JsonSerializer.Deserialize<AcceptanceDecision>(json, AQueen.Types.Serialization.AQueenJson.Options);
+            await store.WriteAcceptanceAsync(decision, Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
+        }
+
         private void CopyFixture(string runId, string fileName)
         {
             var dir = Path.Combine(_runsRoot, runId);
             Directory.CreateDirectory(dir);
             File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", fileName), Path.Combine(dir, fileName));
+        }
+
+        private async Task WriteContractWithExtraCriterionAsync(string runId, AQueen.Types.Contracts.SuccessCriterion extra)
+        {
+            var fixture = await File.ReadAllTextAsync(
+                Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", "contract.json")).ConfigureAwait(false);
+            var contract = JsonSerializer.Deserialize<AQueen.Types.Contracts.ExecutionContract>(
+                fixture, AQueen.Types.Serialization.AQueenJson.Options);
+            await _runStore.WriteContractAsync(
+                contract with { RunId = Ulid.Parse(runId), SuccessCriteria = [.. contract.SuccessCriteria, extra] },
+                CancellationToken.None).ConfigureAwait(false);
         }
 
         private async Task WriteRunFileAsync(string runId, string fileName, string content)

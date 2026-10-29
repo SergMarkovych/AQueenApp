@@ -39,7 +39,8 @@ namespace AQueen.Messages
         public bool Holdout { get; set; }
 
         // The contract's check discriminator: exitCode | fileUnchanged |
-        // referenceTests | domainCheck.
+        // referenceTests | domainCheck, or judged for a prose-only criterion
+        // (no machine check; the reviewer judges it).
         public string CheckKind { get; set; }
     }
 

@@ -76,10 +76,21 @@ namespace AQueen.Tests.BackgroundTasks
         public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, CancellationToken ct)
             => CreateTopicAsync(runId, name, null, ct);
 
-        public Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
+        // When set, CreateTopicAsync for this run never completes until its token is cancelled.
+        public string HangTopicForRunId { get; set; }
+
+        public async Task<Comms.Messages.Result<int>> CreateTopicAsync(string runId, string name, string channelId, CancellationToken ct)
         {
-            CreatedTopics.Add((runId, name, channelId));
-            return Task.FromResult(Comms.Messages.Result<int>.Ok(FixedThreadId ?? ++_nextThreadId));
+            if (runId == HangTopicForRunId)
+            {
+                await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+            }
+
+            lock (CreatedTopics)
+            {
+                CreatedTopics.Add((runId, name, channelId));
+                return Comms.Messages.Result<int>.Ok(FixedThreadId ?? ++_nextThreadId);
+            }
         }
 
         public Task<Comms.Messages.Result> CloseTopicAsync(int messageThreadId, CancellationToken ct)
@@ -118,7 +129,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void AppendStep(string runId, ExecutionLedgerEntry entry)
             => _ledgers.GetOrAdd(runId, _ => []).Add(entry);
 
-        public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null)
+        public Task<Result<RunAcceptedMessage>> StartRunAsync(RunRequestDto request, AQueen.Types.Enums.RunSource source = AQueen.Types.Enums.RunSource.Api, Guid? inboxMessageId = null, string idempotencyKey = null)
         {
             StartedRequests.Add(request);
             if (request?.ChannelId is not null)
@@ -132,6 +143,9 @@ namespace AQueen.Tests.BackgroundTasks
                 Status = RunStatus.Pending,
             }));
         }
+
+        public Task<Result<RunMessage>> GetRunByIdempotencyKeyAsync(string idempotencyKey)
+            => throw new NotSupportedException("Unused here.");
 
         public Task<Result<RunMessage>> GetRunAsync(string runId)
             => Task.FromResult(Result<RunMessage>.Ok(new RunMessage

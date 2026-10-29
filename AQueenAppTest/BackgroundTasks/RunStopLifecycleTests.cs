@@ -425,8 +425,10 @@ namespace AQueen.Tests.BackgroundTasks
 
             public Action BeforeMarkStopped { get; set; }
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null)
-                => inner.Register(goal, workingDir, channelId, domain, mode, projectId, source, inboxMessageId);
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, RunMode mode = RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
+                => inner.Register(goal, workingDir, channelId, domain, mode, projectId, source, inboxMessageId, idempotencyKey, followsRunId);
+
+            public RunRecord FindByIdempotencyKey(string idempotencyKey) => inner.FindByIdempotencyKey(idempotencyKey);
 
             public RunRecord Get(string runId) => inner.Get(runId);
 
@@ -455,6 +457,8 @@ namespace AQueen.Tests.BackgroundTasks
             public bool ResumePaused(string runId) => inner.ResumePaused(runId);
 
             public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false) => inner.RecordAcceptance(runId, summary, onlyIfUnrecorded);
+
+            public bool RecordShip(string runId, RunShip ship, AQueen.Messages.ShipState? expected) => inner.RecordShip(runId, ship, expected);
 
             private static void Fire(Action hook) => hook?.Invoke();
         }

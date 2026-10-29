@@ -45,6 +45,18 @@ namespace AQueen.App.Data
                 entity.HasIndex(x => x.Status);
                 entity.HasIndex(x => x.CreatedAt);
                 entity.HasIndex(x => x.ProjectId);
+
+                // AB#857: the unique index is the idempotency guard (SQLite lets NULLs repeat).
+                entity.Property(x => x.IdempotencyKey).HasMaxLength(64);
+                entity.Property(x => x.FollowsRunId).HasMaxLength(26);
+                entity.HasIndex(x => x.IdempotencyKey).IsUnique();
+
+                // ADR-0025 Ship: 255 is git's practical ref-name length; a commit id is 40
+                // (SHA-1) or 64 (SHA-256) hex characters.
+                entity.Property(x => x.ShipState).HasConversion<string>().HasMaxLength(20);
+                entity.Property(x => x.ShipBranch).HasMaxLength(255);
+                entity.Property(x => x.ShipBaseBranch).HasMaxLength(255);
+                entity.Property(x => x.ShipCommit).HasMaxLength(64);
             });
 
             // AB#821: no unique index on Name or NormalizedWorkingDir — both are unique

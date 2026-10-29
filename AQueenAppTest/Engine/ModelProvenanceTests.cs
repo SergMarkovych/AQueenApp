@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using AQueen.App.Business.SystemModel;
+using AQueen.App.Data.Runs;
 using AQueen.App.DependencyInjection;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.Tests.Mocks;
@@ -347,7 +348,9 @@ namespace AQueen.Tests.Engine
 
             // Act
             var gateway = provider.GetRequiredService<IModelGateway>();
-            var reported = ActivatorUtilities.CreateInstance<SystemFacade>(provider).GetModel().Value.Provider;
+            // This graph has no run infrastructure; GetModel never reads the run index (AB#857
+            // gave SystemFacade one for GetLimits), so an empty one stands in.
+            var reported = ActivatorUtilities.CreateInstance<SystemFacade>(provider, new InMemoryRunIndex(TimeProvider.System)).GetModel().Value.Provider;
 
             // Assert
             Assert.AreEqual(expectedGateway, gateway.GetType());
