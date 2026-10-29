@@ -93,13 +93,17 @@ EnvironmentSpec {
 SuccessCriterion {
   id          : string           // stable identifier, surfaces in ledger.verificationResult
   description : string
-  check       : CheckSpec
+  check       : CheckSpec?       // null only when proseOnly
+  holdout     : bool             // default false; withheld from the producer (AB#749)
+  proseOnly   : bool             // default false, omitted when false; no machine check (ADR-0022)
 }
 
 CheckSpec (discriminated union, v1 cases only):
   | { kind: "exitCode",      command: string, expected: int, requireBaselineTests?: bool }
   | { kind: "fileUnchanged", glob:    string }
 ```
+
+A `proseOnly` criterion has no machine check. `GET /api/runs/{id}/contract` reports its `checkKind` as `judged` (AB#859 / AB#866).
 
 `requireBaselineTests` (AB#861, set on the Planner's default `tests-pass`): the command's run must write a TRX in which at least one test ran and every test `<command> --list-tests` named at run start ran and passed. A listed test that a TRX run of the command at run start skipped (`NotExecuted`) may stay skipped, and one that run did not execute at all is not required; a test that ran at start and is skipped now fails. No `.csproj` / `.fsproj` / `.vbproj` may gain a `Compile Remove` / `Update` / `Exclude`, an `Import`, a change to `IsTestProject` / `EnableDefaultCompileItems` / `EnableDefaultItems` / `DefaultItemExcludes` / `DefaultExcludesInProjectFolder` / `DefaultLanguageSourceExtension` / `RunSettingsFilePath` / any `VSTest*` property, a different `Sdk`, or lose a test framework `PackageReference`. The listing, the run-start TRX run and the project shapes are journaled at step 0, so a resume grades against the pre-edit suite. If the listing fails, the check falls back to "at least one test ran and passed" (the journal keeps the reason), and a project file may then only gain a `PackageReference` / `ProjectReference`. The build and test configuration files (`*.props`, `*.targets`, `*.sln`, `*.slnx`, `*.slnf`, `*.runsettings`, `*.user`, `global.json`, `nuget.config`, `Directory.Build.rsp`) are protected paths at any depth; after an escalation delegate's run, every file it added or changed under `bin/` or `obj/` is deleted, because MSBuild imports `obj/<project>.*.targets` and a no-op restore keeps a planted one.
 
@@ -129,7 +133,7 @@ VerificationRule {
 
 ### 3.5 ActionDescriptor (v1)
 
-`ActionKind` at v1: `read_file`, `edit_file`, `run_tests`.
+`ActionKind` at v1: `read_file`, `edit_file`, `run_tests`. Post-v1 kinds: `list_files`, `replace_in_file`, `ask_owner`, and `create_file` (AB#867: `{ path, content }`, new files only; the diff reports it as `Added`).
 
 ```
 ActionDescriptor {
@@ -268,12 +272,14 @@ runs/<runId>/
   outcome.json         machine-readable summary, written at run end
   outcome.json.sig     HMAC-SHA256 of outcome.json under the ledger key (AB#832)
   outcome.md           human-readable summary, generated from outcome.json
+  ship.jsonl           owner Keep / Discard events (ship.keep_started, ship.kept, ship.discard_started, ship.discarded, ...), written after the run by the Ship facade (ADR-0025)
   artifacts/           captured files (test logs, snapshots of edited files)
 ```
 
 ### 5.1 JSONL discipline
 
 - One writer (the Execution Ant) opens `ledger.jsonl` for the run.
+- `ship.jsonl` is written only by the Ship facade, after the run ended, under the folder's gate. Its HMAC chain starts at the ledger's last entry and uses the ledger key, and it is verified on every read. Ship events never go into `ledger.jsonl`, because the sealed acceptance is checked against the ledger's current head.
 - Each entry is fully serialized to a buffer first, then a single `WriteLine` + `Flush`.
 - A crash mid-write leaves a partial last line. Readers MUST tolerate this and skip the last line if it does not parse.
 - Encoding: UTF-8, no BOM, LF line endings.
