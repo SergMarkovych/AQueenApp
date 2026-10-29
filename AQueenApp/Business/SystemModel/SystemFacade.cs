@@ -27,7 +27,8 @@ namespace AQueen.App.Business.SystemModel
         ModelPricingTable pricing,
         IHostStartTime hostStart,
         IOptions<ContractBudgetOptions> budgets,
-        IRunIndex runIndex) : ISystemFacade
+        IRunIndex runIndex,
+        IOptions<FeatureTasksOptions> featureTasks = null) : ISystemFacade
     {
         internal const int TypicalCostWindow = 20;
         internal const int TypicalCostMinimumSample = 5;
@@ -46,6 +47,7 @@ namespace AQueen.App.Business.SystemModel
                     ModeLimits(RunMode.Governed, Planner.DefaultMaxSteps, Planner.DefaultTokenBudget, costs),
                     ModeLimits(RunMode.APrime, BaselineContractBuilder.DefaultMaxSteps, BaselineContractBuilder.DefaultTokenBudget, costs),
                 ],
+                FeatureTasksEnabled = featureTasks?.Value.Enabled == true,
             });
         }
 

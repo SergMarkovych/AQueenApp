@@ -163,7 +163,7 @@ public sealed class ActionDispatcher : IActionDispatcher
         }
     }
 
-    private static bool MatchesForbidden(AgentAction action, ForbiddenAction forbidden)
+    internal static bool MatchesForbidden(AgentAction action, ForbiddenAction forbidden)
     {
         // ForbiddenAction.pattern is a JsonElement matcher. v1 only encodes
         // { "kind": "<action-kind>", "pathGlob": "<glob>" } shape.

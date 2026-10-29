@@ -83,14 +83,12 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#868: the journal kind of one assertion canary run, suffixed with the command.
     private const string AssertionCanaryKind = "assertion-canary ";
 
+    // ADR-0025 D2: the journal kind (at step 0) of the task kind and prompt template the run is
+    // sealed with.
+    internal const string TaskKindSealKind = "task-kind-seal";
+
     private const string Gate1ActorId = "gate1";
     private const string Gate1Tool = "gate_verdict";
-
-    private const string Gate1SystemRole =
-        "You are Gate-1, a fast inline reviewer of an IDE coding agent's run. Given the "
-        + "recent conversation, decide whether the run is on-track and the last action is "
-        + "well-formed. Reply ONLY by calling gate_verdict: 'proceed' if fine, 'flag' with a "
-        + "one-sentence reason if the agent is off-track or its last action is malformed.";
 
     private static readonly JsonElement Gate1ToolSchema = JsonDocument.Parse(
         """
@@ -108,44 +106,6 @@ public sealed class IdeAnt : IExecutionAnt
     // a flat value meaning "took a contract-valid action". Structured confidence
     // extraction is a later refinement.
     private const decimal StepConfidence = 1.0m;
-
-    // Generic rules that apply regardless of contract — independent of which
-    // bounds the contract carries. Cached as a static system part so the
-    // model gateway can re-use it across every step of every run. Per-contract
-    // constraints (allowed-action bounds, forbidden actions) are rendered
-    // dynamically by BuildContractContext below.
-    private const string GeneralRules =
-        "You are the IDE Execution Ant for AQueen. You operate inside an ExecutionContract "
-        + "with a bounded set of tools. Your goal: make the project's failing tests pass by "
-        + "editing source files.\n"
-        + "General rules:\n"
-        + "- Start with list_files to discover the actual file structure of the working directory. "
-        + "Do NOT guess paths from typical project conventions — the real layout often differs. "
-        + "Drill into subdirectories with list_files before reading or editing files.\n"
-        + "- All file paths in tool inputs MUST be RELATIVE to the working directory. "
-        + "Use 'src/Foo.cs', NOT an absolute path like 'D:/...' or '/home/...'. "
-        + "Absolute or rooted paths are rejected by the sandbox.\n"
-        + "- Use read_file to inspect a source file before editing it.\n"
-        + "- PREFER replace_in_file for targeted fixes: pass the exact snippet to change as "
-        + "oldString (copied verbatim from read_file, with enough surrounding context that it is "
-        + "UNIQUE in the file) and its replacement as newString. oldString must match EXACTLY ONCE — "
-        + "if it is rejected as not-found or ambiguous, re-read the file and copy a longer unique snippet.\n"
-        + "- Use edit_file only to rewrite a WHOLE file. You MUST pass the exact current whole-file content as "
-        + "oldContent (the edit is a whole-file compare-and-swap). Copy oldContent verbatim "
-        + "from what read_file returned — do not reformat, trim, or 'clean up' whitespace.\n"
-        + "- Use run_tests to check progress.\n"
-        + "- Make the SMALLEST change that makes the failing test pass. Edit only the specific "
-        + "method(s) named or exercised by the failing test. Do NOT modify unrelated methods or "
-        + "files, even if they look similar or you think they could be improved.\n"
-        + "- After you read a file and identify the bug, immediately call replace_in_file (or edit_file "
-        + "for a whole-file rewrite) with the fix — do not describe the fix in prose. Reply without a tool "
-        + "call only when the tests already pass.\n"
-        + "- When the tests pass, reply with a short confirmation and NO tool call.\n"
-        + "- Use ask_owner ONLY when you are genuinely blocked on a decision a human must make "
-        + "(ambiguous requirement, a choice with no safe default). The run pauses for the owner's "
-        + "reply, which arrives as the next observation. Use it sparingly — avoid approval fatigue.\n"
-        + "The next message lists the EXACT bounds for THIS contract. Any out-of-bounds "
-        + "action is rejected by the sandbox, so stay inside them.";
 
     private readonly IModelGateway _gateway;
     private readonly IActionDispatcher _dispatcher;
@@ -167,6 +127,9 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#766 / AB#861: the one run-start test run and listing (the step-0 verify, the
     // tests-pass baseline and the Live compile's trigger 1), shared through the run's journal.
     private readonly IRunStartBaseline _runStartBaseline;
+
+    // ADR-0025 D3: the prompt template of the run's task kind, resolved once per run.
+    private readonly IAntPromptTemplateResolver _prompts;
 
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
@@ -203,10 +166,11 @@ public sealed class IdeAnt : IExecutionAnt
         IOptions<ContractBudgetOptions>? budgetOptions = null,
         IProcessLauncher? processLauncher = null,
         IKnownTestsLister? knownTestsLister = null,
-        IRunStartBaseline? runStartBaseline = null)
+        IRunStartBaseline? runStartBaseline = null,
+        IAntPromptTemplateResolver? promptTemplates = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
             inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
-            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline)
+            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline, promptTemplates)
     {
     }
 
@@ -263,7 +227,8 @@ public sealed class IdeAnt : IExecutionAnt
         TimeSpan? criterionRunTimeout = null,
         IProcessLauncher? processLauncher = null,
         IKnownTestsLister? knownTestsLister = null,
-        IRunStartBaseline? runStartBaseline = null)
+        IRunStartBaseline? runStartBaseline = null,
+        IAntPromptTemplateResolver? promptTemplates = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -287,6 +252,7 @@ public sealed class IdeAnt : IExecutionAnt
         _launcher = processLauncher ?? ProcessLauncher.Shared;
         _runStartBaseline = runStartBaseline ?? new JournaledRunStartBaseline(
             runStore, _launcher, knownTestsLister ?? new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, _launcher), _criterionRunTimeout);
+        _prompts = promptTemplates ?? FixBugPrompts.Instance;
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -312,7 +278,8 @@ public sealed class IdeAnt : IExecutionAnt
     {
         ArgumentNullException.ThrowIfNull(contract);
 
-        var coreResult = await RunCoreAsync(contract, recall, inlineCritic: lane != GovernanceLane.Light, ct).ConfigureAwait(false);
+        var prompts = await SealedPromptsAsync(contract, ct).ConfigureAwait(false);
+        var coreResult = await RunCoreAsync(contract, recall, prompts, inlineCritic: lane != GovernanceLane.Light, ct).ConfigureAwait(false);
 
         // ADR-0021 D3: a pause is not an end, so nothing that finalizes a run (terminal
         // re-verify, escalation) runs on it, whatever the escalation config lists.
@@ -343,7 +310,24 @@ public sealed class IdeAnt : IExecutionAnt
             return coreResult;
         }
 
-        return await TryEscalateAsync(contract, coreResult, ct).ConfigureAwait(false);
+        return await TryEscalateAsync(contract, coreResult, prompts, ct).ConfigureAwait(false);
+    }
+
+    // ADR-0025 D2: the task kind is chosen once, on the run's first pass, and journaled at step 0
+    // with the template it picked; every later pass reads it back, whatever the run index or the
+    // flag say now. A sealed feature run whose flag was turned off throws (For) before any step.
+    private async Task<IAntPromptTemplate> SealedPromptsAsync(ExecutionContract contract, CancellationToken ct)
+    {
+        var testsCanBeAdded = ContractTestAdditions.Allowed(contract);
+        var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
+        var (seal, _) = await journal
+            .RunActivityAsync(0, TaskKindSealKind, _ =>
+            {
+                var kind = _prompts.KindFor(contract.RunId);
+                return Task.FromResult(new TaskKindSeal(kind, _prompts.For(kind, testsCanBeAdded).Name));
+            }, ct)
+            .ConfigureAwait(false);
+        return _prompts.For(seal.Kind, testsCanBeAdded);
     }
 
     // Terminal re-verify applies to NON-success outcomes where the loop genuinely
@@ -463,12 +447,13 @@ public sealed class IdeAnt : IExecutionAnt
     private async Task<AntRunResult> TryEscalateAsync(
         ExecutionContract contract,
         AntRunResult walledResult,
+        IAntPromptTemplate prompts,
         CancellationToken ct)
     {
         var workingDir = contract.Environment.WorkingDir;
 
         var delegateResult = await _delegate!
-            .RunAsync(BuildEscalationPrompt(contract), workingDir, ct)
+            .RunAsync(BuildEscalationPrompt(contract, prompts), workingDir, ct)
             .ConfigureAwait(false);
 
         // AB#570: durable audit of the delegation, attached to every escalation outcome.
@@ -524,26 +509,24 @@ public sealed class IdeAnt : IExecutionAnt
         };
     }
 
-    // The chore handed to the full agent: the contract goal plus a tight directive
-    // to make the test command pass by editing source only. The delegate is
-    // sandbox-contained (cwd + no --add-dir + protected-path backstop), so the
+    // The chore handed to the full agent: the contract goal plus the task kind's tight
+    // directive (for a fix, make the test command pass by editing source only). The delegate
+    // is sandbox-contained (cwd + no --add-dir + protected-path backstop), so the
     // prompt does not re-state path bounds — containment is enforced, not asked.
-    private static string BuildEscalationPrompt(ExecutionContract contract)
+    private static string BuildEscalationPrompt(ExecutionContract contract, IAntPromptTemplate prompts)
         => "A local coding agent attempted this task and could not complete it. "
             + "Take over and finish it.\n\n"
             + "Goal: " + contract.Goal + "\n\n"
-            + "Make the project's test command pass: " + contract.Environment.TestCommand + "\n"
-            + "Edit only source files needed to make the failing test pass. Do not modify the tests. "
-            + "When you are done, run the test command and confirm it passes.";
+            + prompts.EditInstruction(contract);
 
     // Every exit of the step loop (each Stop and Success) returns through here, so the
     // shadow-mode progress measurement and the claim-then-stall signal land on all of
     // them without threading the trackers into each result builder.
-    private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, RecallContext? recall, bool inlineCritic, CancellationToken ct)
+    private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, RecallContext? recall, IAntPromptTemplate prompts, bool inlineCritic, CancellationToken ct)
     {
         var progress = new ProgressTracker();
         var claim = new CompletionClaimTracker();
-        var result = await RunStepsAsync(contract, recall, progress, claim, inlineCritic, ct).ConfigureAwait(false);
+        var result = await RunStepsAsync(contract, recall, prompts, progress, claim, inlineCritic, ct).ConfigureAwait(false);
         return result with
         {
             MaxNonAdvancingStreak = progress.MeasuredMaxStreak,
@@ -551,7 +534,7 @@ public sealed class IdeAnt : IExecutionAnt
         };
     }
 
-    private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, ProgressTracker progress, CompletionClaimTracker claim, bool inlineCritic, CancellationToken ct)
+    private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, IAntPromptTemplate prompts, ProgressTracker progress, CompletionClaimTracker claim, bool inlineCritic, CancellationToken ct)
     {
         var workingDir = contract.Environment.WorkingDir;
         var runStart = _clock.GetUtcNow();
@@ -610,8 +593,7 @@ public sealed class IdeAnt : IExecutionAnt
         var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
         [
-            new TextBlock(
-                "Observation:\n" + observation.RawText + "\nDecide the next action to make the tests pass."),
+            new TextBlock(prompts.Observation(observation.RawText)),
         ]));
 
         // AB#575 sub-item 1: finish (or re-run) compensation BEFORE the step loop
@@ -676,7 +658,7 @@ public sealed class IdeAnt : IExecutionAnt
                 StepNumber: step,
                 CallerActorId: ActorId,
                 ModelProfileRef: contract.ModelProfileRef,
-                SystemPrompt: BuildSystemPrompt(contract, recall),
+                SystemPrompt: BuildSystemPrompt(contract, recall, prompts),
                 Messages: messages,
                 Tools: tools,
                 MaxOutputTokens: MaxOutputTokens,
@@ -732,10 +714,7 @@ public sealed class IdeAnt : IExecutionAnt
                     consecutiveNoToolUseNudges++;
                     messages.Add(new Message(MessageRole.User,
                     [
-                        new TextBlock(
-                            "Your previous reply contained no tool call. To make progress you MUST respond "
-                            + "with a tool call — call edit_file with the corrected whole-file content to apply "
-                            + "the fix, or run_tests to check progress. Do not describe the change in prose."),
+                        new TextBlock(prompts.NoToolCall),
                     ]));
                     continue;
                 }
@@ -890,7 +869,7 @@ public sealed class IdeAnt : IExecutionAnt
                 messages.Add(new Message(MessageRole.User,
                 [
                     new ToolResultBlock(toolUse.ToolCallId, askResult.Output, false),
-                    new TextBlock($"Owner answered: {answer}\nContinue making the tests pass."),
+                    new TextBlock(prompts.OwnerAnswered(answer)),
                 ]));
                 observation = BuildObservation(
                     lastTestExitCode,
@@ -1038,7 +1017,7 @@ public sealed class IdeAnt : IExecutionAnt
             messages.Add(new Message(MessageRole.User,
             [
                 new ToolResultBlock(toolUse.ToolCallId, actionResult.Output, actionResult.Status == ActionResultStatus.Error),
-                new TextBlock($"Verification: test command exit code is {FormatExitCode(lastTestExitCode)}. Continue or, if tests pass, stop."),
+                new TextBlock(prompts.Verification(FormatExitCode(lastTestExitCode))),
             ]));
 
             // Overall success check runs BEFORE the Gate-1 block: on a cadence step
@@ -1064,7 +1043,7 @@ public sealed class IdeAnt : IExecutionAnt
                 // budget identical fresh-vs-resumed.
                 var (gate1Result, _) = await journal
                     .RunActivityAsync(step, Gate1ActorId,
-                        token => CallGate1Async(contract, messages, step, token), ct)
+                        token => CallGate1Async(contract, messages, step, prompts, token), ct)
                     .ConfigureAwait(false);
                 gate1Verdict = gate1Result.Verdict;
                 usage.Add(gate1Result.Usage);
@@ -1253,15 +1232,16 @@ public sealed class IdeAnt : IExecutionAnt
         return sb.ToString().TrimEnd();
     }
 
-    // AB#746: GeneralRules + per-contract context, plus the recall section ONLY when
-    // it renders something. With recall null/empty the list is byte-identical to the
-    // pre-recall prompt (two parts) so the default-OFF spine is unchanged.
-    private static IReadOnlyList<SystemPromptPart> BuildSystemPrompt(ExecutionContract contract, RecallContext? recall)
+    // AB#746: the task kind's general rules + per-contract context, plus the recall section ONLY
+    // when it renders something. With recall null/empty the list is byte-identical to the
+    // pre-recall prompt (two parts) so the default-OFF spine is unchanged. The rules part is the
+    // same for every step of every run of a kind, so the gateway caches it.
+    private static IReadOnlyList<SystemPromptPart> BuildSystemPrompt(ExecutionContract contract, RecallContext? recall, IAntPromptTemplate prompts)
     {
         var cache = new CacheControl("ephemeral");
         var parts = new List<SystemPromptPart>
         {
-            new(GeneralRules, cache),
+            new(prompts.SystemRules, cache),
             new(BuildContractContext(contract), cache),
         };
 
@@ -1733,6 +1713,7 @@ public sealed class IdeAnt : IExecutionAnt
         ExecutionContract contract,
         IReadOnlyList<Message> messages,
         int step,
+        IAntPromptTemplate prompts,
         CancellationToken ct)
     {
         var tools = new[]
@@ -1751,7 +1732,7 @@ public sealed class IdeAnt : IExecutionAnt
             StepNumber: step,
             CallerActorId: Gate1ActorId,
             ModelProfileRef: contract.ModelProfileRef,
-            SystemPrompt: [new SystemPromptPart(Gate1SystemRole, null)],
+            SystemPrompt: [new SystemPromptPart(prompts.Gate1Role(contract), null)],
             Messages: messages,
             Tools: tools,
             MaxOutputTokens: Gate1MaxOutputTokens,
@@ -1854,6 +1835,16 @@ public sealed class IdeAnt : IExecutionAnt
     // Default awaiter for the test/contract ctors that don't wire one. AskOwner is
     // never emitted by those test scripts, so AwaitAnswerAsync is unreachable in
     // them; if it ever is reached it throws loudly rather than silently hanging.
+    // Default resolver for the test/contract ctors that don't wire one: every run is a fix.
+    private sealed class FixBugPrompts : IAntPromptTemplateResolver
+    {
+        public static readonly FixBugPrompts Instance = new();
+
+        public TaskKind KindFor(Ulid runId) => TaskKind.FixBug;
+
+        public IAntPromptTemplate For(TaskKind sealedKind, bool testsCanBeAdded) => AntPromptTemplateResolver.FixBug;
+    }
+
     private sealed class UnconfiguredRunInputAwaiter : IRunInputAwaiter
     {
         public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
@@ -1920,6 +1911,9 @@ public sealed class IdeAnt : IExecutionAnt
     // before-image was stored vs delete-on-rollback). Only its presence in the journal
     // matters for replay; no field is read back.
     private sealed record CompensationSnapshotToken(int StepNumber, string FilePath, bool Captured);
+
+    // ADR-0025 D2: the run's sealed task kind and the template it was first given.
+    private sealed record TaskKindSeal(TaskKind Kind, string Template);
 
     // Durable-Functions-style replay cursor for one run. Holds the journal loaded
     // at run start keyed by (stepNumber, kind); RunActivityAsync replays a present

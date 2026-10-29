@@ -49,6 +49,7 @@ namespace AQueen.App.Data
                 // AB#857: the unique index is the idempotency guard (SQLite lets NULLs repeat).
                 entity.Property(x => x.IdempotencyKey).HasMaxLength(64);
                 entity.Property(x => x.FollowsRunId).HasMaxLength(26);
+                entity.Property(x => x.Kind).HasConversion<string>().HasMaxLength(20);
                 entity.HasIndex(x => x.IdempotencyKey).IsUnique();
 
                 // ADR-0025 Ship: 255 is git's practical ref-name length; a commit id is 40

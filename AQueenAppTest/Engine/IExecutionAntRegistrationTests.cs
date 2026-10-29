@@ -78,6 +78,10 @@ namespace AQueen.Tests.Engine
             // registers the project-backed source; this engine-only graph has no project store.
             services.AddSingleton<IRunRiskHintSource>(FixedRiskHint.None);
 
+            // ADR-0025: IdeAnt's prompt resolver reads the run's task kind. AddRunInfrastructure
+            // registers the run-index-backed source; there is no index here.
+            services.AddSingleton<IRunTaskKindSource>(FixedTaskKind.FixBug);
+
             // ADR-0022 Phase 4: the Queen's live compiler sends the governance_weakening review
             // notice. Register it here too — the same singleton AddRunInfrastructure adds.
             services.AddSingleton<ICompilerRefusalNotifier, CommsCompilerRefusalNotifier>();
