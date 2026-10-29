@@ -259,7 +259,10 @@ The table has an index on `(channel, thread)` for inbound routing.
   git: a `core.hooksPath`, `include.path`, `includeIf.<cond>.path`,
   `core.attributesFile` or `core.excludesFile` that resolves outside the walked
   tree and the hashed part of the git dir, or a config that does not parse,
-  refuses. Includes are not followed. Residual: `node_modules/` is still skipped,
+  refuses. An included file inside that set is read and checked the same way;
+  an include inside it refuses. The owner is told which pointer or link refused
+  (in the pause notice, and in the reply to a resume refused then); the cause is
+  not stored with the pause, so later replies list every possible cause. Residual: `node_modules/` is still skipped,
   and node test runners load code from it; closing that needs a
   reinstall-on-resume design.
 - **Notice delivery.** Pause and completion notices are at-least-once: a crash

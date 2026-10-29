@@ -94,10 +94,11 @@ namespace AQueen.Tests.BackgroundTasks
             var fingerprint = new WorkingTreeFingerprint(NullLogger<WorkingTreeFingerprint>.Instance) { LinkResolver = resolver };
 
             // Act
-            var result = await fingerprint.ComputeAsync(_root, CancellationToken.None).ConfigureAwait(false);
+            var result = await fingerprint.ComputeWithReasonAsync(_root, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
-            Assert.IsNull(result);
+            Assert.IsNull(result.Value);
+            Assert.AreEqual("a link in the tree leads outside it (src/Lib)", result.Refusal);
             Assert.AreEqual(Path.GetFullPath(Path.Combine(_root, "src", "Lib")), Path.GetFullPath(resolver.Asked.Single()));
         }
 

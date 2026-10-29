@@ -265,6 +265,120 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
         }
 
+        // The included file is hashed, but what it points git at must be checked too: a
+        // hooksPath set there before the pause would run a hook dropped in obj/ while paused.
+        [TestMethod]
+        public async Task IncludedFileInsideTheTreeSetsHooksPathIntoObj_RefusesTheResume()
+        {
+            // Arrange
+            FakeGitDir("[include]\n\tpath = ../shared.gitconfig\n");
+            Write(InRepo("shared.gitconfig"), "[core]\n\thooksPath = obj/hooks\n");
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(fingerprint);
+        }
+
+        [TestMethod]
+        [DataRow("[include]\n\tpath = more.gitconfig\n")]
+        [DataRow("[includeIf \"gitdir:x/\"]\n\tpath = more.gitconfig\n")]
+        [DataRow("[core\n")]
+        [DataRow("[core]\n\texcludesFile = ~/.gitignore_global\n")]
+        public async Task IncludedFileThatIncludesAgainOrPointsOutside_RefusesTheResume(string included)
+        {
+            // Arrange
+            FakeGitDir("[includeIf \"onbranch:main\"]\n\tpath = ../shared.gitconfig\n");
+            Write(InRepo("shared.gitconfig"), included);
+            Write(InRepo("more.gitconfig"), "[user]\n\tname = a\n");
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(fingerprint);
+        }
+
+        [TestMethod]
+        public async Task IncludedFileWithPointersInsideTheTree_IsFingerprinted()
+        {
+            // Arrange
+            FakeGitDir("[include]\n\tpath = ../shared.gitconfig\n");
+            Write(InRepo("shared.gitconfig"), "[core]\n\thooksPath = .husky\n\texcludesFile = src/.excludes\n");
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNotNull(fingerprint);
+        }
+
+        // The owner is told which pointer to fix, in git's spelling of the key.
+        [TestMethod]
+        [DataRow("[core]\n\thooksPath = obj/hooks\n", "git config points git outside the checked files (core.hooksPath -> obj/hooks)")]
+        [DataRow("[CORE]\n\tEXCLUDESFILE = ~/.gitignore_global\n", "git config points git outside the checked files (core.excludesFile -> ~/.gitignore_global)")]
+        [DataRow("[includeIf \"onbranch:main\"]\n\tpath = ../../x.gitconfig\n", "git config points git outside the checked files (includeIf.onbranch:main.path -> ../../x.gitconfig)")]
+        [DataRow("[core]\n\thooksPath =\n", "git config points git outside the checked files (core.hooksPath -> )")]
+        public async Task ConfigPointerRefusal_NamesTheKeyAndValue(string config, string expected)
+        {
+            // Arrange
+            FakeGitDir(config);
+
+            // Act
+            var result = await _fingerprint.ComputeWithReasonAsync(_repo, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(result.Value);
+            Assert.AreEqual(expected, result.Refusal);
+        }
+
+        [TestMethod]
+        public async Task NestedIncludeRefusal_NamesTheIncludedFile()
+        {
+            // Arrange
+            FakeGitDir("[include]\n\tpath = ../shared.gitconfig\n");
+            var shared = InRepo("shared.gitconfig");
+            Write(shared, "[include]\n\tpath = more.gitconfig\n");
+
+            // Act
+            var result = await _fingerprint.ComputeWithReasonAsync(_repo, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(result.Value);
+            Assert.AreEqual($"git config includes a file from an included one (include.path -> more.gitconfig in {shared})", result.Refusal);
+        }
+
+        [TestMethod]
+        public async Task MalformedConfigRefusal_NamesTheFile()
+        {
+            // Arrange
+            FakeGitDir("[core\n");
+
+            // Act
+            var result = await _fingerprint.ComputeWithReasonAsync(_repo, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(result.Value);
+            Assert.AreEqual($"git config cannot be read the way git reads it ({InRepo(".git/config")})", result.Refusal);
+        }
+
+        // Size and read failures keep the generic owner text: there is nothing specific to fix.
+        [TestMethod]
+        public async Task TreePastTheCap_HasNoSpecificRefusal()
+        {
+            // Arrange
+            var capped = new WorkingTreeFingerprint(NullLogger<WorkingTreeFingerprint>.Instance) { MaxFiles = 1 };
+            Write(InRepo("src/B/b.cs"), "class B {}");
+
+            // Act
+            var result = await capped.ComputeWithReasonAsync(_repo, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(result.Value);
+            Assert.IsNull(result.Refusal);
+        }
+
         // git reads config.worktree too once extensions.worktreeConfig is on.
         [TestMethod]
         public async Task WorktreeConfigHooksPathIntoObj_RefusesTheResume()

@@ -211,9 +211,31 @@ namespace AQueen.Tests.BackgroundTasks
             StringAssert.Contains(notice.Text, "Stop the run and start it again");
             Assert.IsFalse(notice.Text.Contains("to resume", StringComparison.Ordinal), notice.Text);
             Assert.AreEqual(RunErrorCodes.Conflict, result.Error.Code);
-            StringAssert.Contains(result.Error.Message, "cannot be resumed: its working tree was too large or unreadable to verify when it paused");
+            StringAssert.Contains(result.Error.Message, "cannot be resumed: its working tree could not be verified when it paused (too large:");
             StringAssert.Contains(result.Error.Message, "Stop the run and start it again");
             Assert.IsFalse(result.Error.Message.Contains("answer again", StringComparison.Ordinal), result.Error.Message);
+            Assert.AreEqual(RunStatus.Paused, host.Index.Get(runId).Status);
+        }
+
+        // AB#879: a cause the owner can fix is named in the pause notice, not "too large".
+        [TestMethod]
+        public async Task PausedWithoutAFingerprintForAConfigPointer_TheNoticeNamesIt()
+        {
+            // Arrange
+            const string refusal = "git config points git outside the checked files (core.hooksPath -> obj/hooks)";
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _tree.Value = null;
+            _tree.Refusal = refusal;
+
+            // Act
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            var notice = host.Comms.Notifications.Single();
+            StringAssert.Contains(notice.Text, $"cannot be resumed: {refusal}. Stop the run and start it again.");
+            Assert.IsFalse(notice.Text.Contains("too large", StringComparison.Ordinal), notice.Text);
             Assert.AreEqual(RunStatus.Paused, host.Index.Get(runId).Status);
         }
 

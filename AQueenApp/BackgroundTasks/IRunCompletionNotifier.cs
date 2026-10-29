@@ -36,8 +36,9 @@ namespace AQueen.App.BackgroundTasks
         // No-ops for an unregistered run. Default no-op for a notifier with no owner. True
         // only when the notice was delivered; a false one stays owed (RunPauseService).
         // resumable false: the pause had no working-tree fingerprint, so no answer can resume
-        // it and the notice says to stop and restart the run instead.
-        Task<bool> NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, bool resumable, CancellationToken ct) => Task.FromResult(false);
+        // it and the notice says to stop and restart the run instead, naming
+        // notResumableReason (AB#879) when the fingerprint gave one.
+        Task<bool> NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, bool resumable, string notResumableReason, CancellationToken ct) => Task.FromResult(false);
 
         // ADR-0021 D3: a free-text notice in a registered run's topic (e.g. a refused
         // resume). No-ops for an unregistered run; changes no registration or binding.
