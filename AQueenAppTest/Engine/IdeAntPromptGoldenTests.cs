@@ -122,8 +122,7 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         [DataRow(TaskKind.FixBug, false, DisplayName = "fix-bug, flag off")]
         [DataRow(TaskKind.FixBug, true, DisplayName = "fix-bug, flag on")]
-        [DataRow(TaskKind.AddFeature, false, DisplayName = "stored add-feature, flag off")]
-        public async Task FixBugOrFlagOff_SendsTheGoldenPrompts(TaskKind storedKind, bool featureTasksEnabled)
+        public async Task FixBugRun_FlagOnOrOff_SendsTheGoldenPrompts(TaskKind storedKind, bool featureTasksEnabled)
         {
             // Arrange
             var contract = ScriptedRun.Contract(_workingDir, Ulid.New());

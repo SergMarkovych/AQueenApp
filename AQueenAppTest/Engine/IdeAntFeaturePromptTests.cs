@@ -241,6 +241,28 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task UnsealedFeatureRun_WithTheFlagOff_StopsWithThePlainReason_AndSealsNothing()
+        {
+            // Arrange — started as "Add a feature" with the flag on; the host restarted with it off
+            // before step 0.
+            var runStore = new RunStore(_runsRoot);
+            var contract = ScriptedRun.AddOnlyTestsContract(_workingDir, Ulid.New());
+            var gateway = new ScriptedRun.Gateway();
+
+            // Act
+            var thrown = await Assert.ThrowsExactlyAsync<AQueen.App.Engine.Exceptions.FeatureTasksTurnedOffException>(
+                () => ScriptedRun.Ant(gateway, runStore, new ScriptedRun.CapturingDelegate(), ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: false))
+                    .RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            StringAssert.Contains(thrown.Message, "so it was stopped instead of continuing under bug-fix rules");
+            Assert.AreEqual(0, gateway.MainCalls, "no step may run under bug-fix rules");
+            Assert.IsFalse(
+                (await runStore.ReadJournalAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false)).Any(e => e.Kind == IdeAnt.TaskKindSealKind),
+                "a refused run is not sealed");
+        }
+
+        [TestMethod]
         public async Task Resume_AfterTheFlagWasTurnedOff_StopsWithAPlainReason_AndCallsNoModel()
         {
             // Arrange
@@ -270,7 +292,6 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         [DataRow(TaskKind.FixBug, false, TaskKind.FixBug)]
         [DataRow(TaskKind.FixBug, true, TaskKind.FixBug)]
-        [DataRow(TaskKind.AddFeature, false, TaskKind.FixBug)]
         [DataRow(TaskKind.AddFeature, true, TaskKind.AddFeature)]
         public void KindFor_IsAddFeature_OnlyForAnAddFeatureRunWithTheFlagOn(TaskKind stored, bool enabled, TaskKind expected)
         {
@@ -279,6 +300,14 @@ namespace AQueen.Tests.Engine
             var kind = resolver.KindFor(Ulid.New());
 
             Assert.AreEqual(expected, kind);
+        }
+
+        [TestMethod]
+        public void KindFor_AnAddFeatureRunWithTheFlagOff_IsRefused_NotTurnedIntoAFix()
+        {
+            var resolver = ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: false);
+
+            Assert.ThrowsExactly<AQueen.App.Engine.Exceptions.FeatureTasksTurnedOffException>(() => resolver.KindFor(Ulid.New()));
         }
 
         [TestMethod]

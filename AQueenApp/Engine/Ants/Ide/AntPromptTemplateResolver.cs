@@ -6,8 +6,8 @@ using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Ants.Ide;
 
-// A run started as AddFeature after the flag was turned off is sealed as FixBug before its first
-// step; a run already sealed as AddFeature stops instead (For throws).
+// Fail-closed: a run started as AddFeature never runs under bug-fix rules. With the flag off it
+// throws FeatureTasksTurnedOffException, whether it is not sealed yet (KindFor) or sealed (For).
 public sealed class AntPromptTemplateResolver(IRunTaskKindSource taskKinds, IOptions<FeatureTasksOptions> options) : IAntPromptTemplateResolver
 {
     public static IAntPromptTemplate FixBug { get; } = new FixBugPromptTemplate();
@@ -21,7 +21,12 @@ public sealed class AntPromptTemplateResolver(IRunTaskKindSource taskKinds, IOpt
         => kind == TaskKind.AddFeature ? (testsCanBeAdded ? AddFeatureWithTests : AddFeatureTestsFrozen) : FixBug;
 
     public TaskKind KindFor(Ulid runId)
-        => taskKinds.KindFor(runId) == TaskKind.AddFeature && options.Value.Enabled ? TaskKind.AddFeature : TaskKind.FixBug;
+        => taskKinds.KindFor(runId) switch
+        {
+            TaskKind.AddFeature when options.Value.Enabled => TaskKind.AddFeature,
+            TaskKind.AddFeature => throw new FeatureTasksTurnedOffException(),
+            _ => TaskKind.FixBug,
+        };
 
     public IAntPromptTemplate For(TaskKind sealedKind, bool testsCanBeAdded)
         => sealedKind == TaskKind.AddFeature && !options.Value.Enabled
