@@ -22,6 +22,8 @@ public sealed class DpapiHostSecretStore : IHostSecretStore
     private const string FileExtension = ".dpapi";
     private const string EntropyPrefix = "aqueen-host-secret-v1:";
 
+    private static string s_testDirectory;
+
     private readonly string _directory;
 
     public DpapiHostSecretStore(string directory)
@@ -32,11 +34,44 @@ public sealed class DpapiHostSecretStore : IHostSecretStore
             throw new ArgumentException($"The host secret store directory must be an absolute path; got '{directory}'.", nameof(directory));
         }
 
+        if (s_testDirectory is not null && IsUnder(directory, RealRoot))
+        {
+            throw new InvalidOperationException(
+                $"A test process must not open the real host secret store under {RealRoot}; use the test root {s_testDirectory}.");
+        }
+
         _directory = directory;
     }
 
-    public static string DefaultDirectory => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AQueen", "secrets");
+    // %LOCALAPPDATA%\AQueen\secrets; in a test process, the per-process root UseTestRoot set.
+    public static string DefaultDirectory => s_testDirectory ?? RealDefaultDirectory;
+
+    internal static string RealDefaultDirectory => Path.Combine(RealRoot, "secrets");
+
+    private static string RealRoot => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AQueen");
+
+    // AB#862: test-process seam, called once by the test assembly's module initializer before
+    // any host is built. DefaultDirectory then points at the temp root, and a store aimed at
+    // the real root throws. Internal: production has no way to set it.
+    internal static void UseTestRoot(string directory)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(directory);
+        if (!Path.IsPathFullyQualified(directory) || IsUnder(directory, RealRoot))
+        {
+            throw new ArgumentException($"The test secret root must be an absolute path outside {RealRoot}; got '{directory}'.", nameof(directory));
+        }
+
+        s_testDirectory = directory;
+    }
+
+    private static bool IsUnder(string directory, string root)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        var rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        return string.Equals(full, rootFull, StringComparison.OrdinalIgnoreCase)
+            || full.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
 
     public string Location => _directory;
 
@@ -62,7 +97,13 @@ public sealed class DpapiHostSecretStore : IHostSecretStore
         }
     }
 
-    public async Task WriteAsync(string name, string value, CancellationToken ct)
+    public Task WriteAsync(string name, string value, CancellationToken ct) => WriteCoreAsync(name, value, overwrite: true, ct);
+
+    // AB#862: the file appears atomically only if absent (a move without overwrite), so two
+    // hosts creating the same secret at once cannot both win; the loser gets false.
+    public Task<bool> CreateAsync(string name, string value, CancellationToken ct) => WriteCoreAsync(name, value, overwrite: false, ct);
+
+    private async Task<bool> WriteCoreAsync(string name, string value, bool overwrite, CancellationToken ct)
     {
         var path = PathFor(name);
         ArgumentException.ThrowIfNullOrEmpty(value);
@@ -93,7 +134,16 @@ public sealed class DpapiHostSecretStore : IHostSecretStore
                 await stream.WriteAsync(blob, ct).ConfigureAwait(false);
             }
 
-            File.Move(temp, path, overwrite: true);
+            try
+            {
+                File.Move(temp, path, overwrite);
+            }
+            catch (IOException) when (!overwrite && File.Exists(path))
+            {
+                return false;
+            }
+
+            return true;
         }
         finally
         {

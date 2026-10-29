@@ -42,6 +42,7 @@ namespace AQueen.Tests.Integration
             _factory = new WebApplicationFactory<AQueenApp.Program>()
                 .WithWebHostBuilder(b => b
                     .UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}")
+                    .UseTestApiToken()
                     .ConfigureTestServices(services => services.AddSingleton(SignedRunStores.LedgerSigner())));
 
             var dbFactory = _factory.Services.GetRequiredService<IDbContextFactory<AQueenContext>>();
@@ -50,7 +51,7 @@ namespace AQueen.Tests.Integration
                 context.Database.Migrate();
             }
 
-            _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+            _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false }).WithApiToken();
         }
 
         [TestMethod]
@@ -105,7 +106,7 @@ namespace AQueen.Tests.Integration
         {
             // Arrange
             var runId = RegisterRun();
-            CopyFixtureIntoRunDirectory(runId, "acceptance.json");
+            await SealFixtureAcceptanceAsync(runId);
 
             // Act
             var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/acceptance", UriKind.Relative));
@@ -402,6 +403,17 @@ namespace AQueen.Tests.Integration
             CriticNotes: "ok",
             FailureHandling: null);
 
+        [TestMethod]
+        public void ProductionRunStore_SignsTheLedgerAndTheJournal()
+        {
+            // Arrange / Act — AB#849: the host's RunStore, from the real DI graph.
+            var store = _factory.Services.GetRequiredService<RunStore>();
+
+            // Assert — an unsigned journal is reachable only from a test-built RunStore.
+            Assert.IsTrue(store.HasLedgerSigner);
+            Assert.IsTrue(store.HasJournalSigner);
+        }
+
         private string RegisterRun()
             => _factory.Services.GetRequiredService<IRunIndex>().Register("detail goal", "wd").RunId;
 
@@ -410,6 +422,17 @@ namespace AQueen.Tests.Integration
             var store = _factory.Services.GetRequiredService<RunStore>();
             _runDirectories.Add(store.RunDirectory(Ulid.Parse(runId)));
             store.WriteProgress(progress);
+        }
+
+        // AB#847: sealed by the production RunStore, as the Queen seals it; an accepted decision
+        // that does not verify is never served as accepted.
+        private async Task SealFixtureAcceptanceAsync(string runId)
+        {
+            var store = _factory.Services.GetRequiredService<RunStore>();
+            _runDirectories.Add(store.RunDirectory(Ulid.Parse(runId)));
+            var json = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", "acceptance.json"));
+            var decision = JsonSerializer.Deserialize<AQueen.Types.Acceptance.AcceptanceDecision>(json, AQueen.Types.Serialization.AQueenJson.Options);
+            await store.WriteAcceptanceAsync(decision, Ulid.Parse(runId), CancellationToken.None);
         }
 
         private void CopyFixtureIntoRunDirectory(string runId, string fileName)

@@ -1,6 +1,7 @@
 using System.Net;
 using AQueen.App.Data;
 using AQueen.App.Data.Runs;
+using AQueen.Tests.TestBase;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -28,7 +29,7 @@ namespace AQueen.Tests.Integration
 
             _factory = new WebApplicationFactory<AQueenApp.Program>()
                 .WithWebHostBuilder(b =>
-                    b.UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}"));
+                    b.UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}").UseTestApiToken());
 
             var dbFactory = _factory.Services.GetRequiredService<IDbContextFactory<AQueenContext>>();
             using (var context = dbFactory.CreateDbContext())
@@ -36,7 +37,7 @@ namespace AQueen.Tests.Integration
                 context.Database.Migrate();
             }
 
-            _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+            _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false }).WithApiToken();
         }
 
         [TestMethod]
@@ -157,6 +158,21 @@ namespace AQueen.Tests.Integration
 
             // Assert — AB#859 / AB#866: the prose-only check kind and both clarify stop reasons.
             StringAssert.Contains(script, mapping);
+        }
+
+        // AB#862: one fetch wrapper (api()) sends the API token, so every API call carries it.
+        [TestMethod]
+        public async Task GetAppJs_SendsTheApiTokenThroughItsOneFetchCall()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            Assert.AreEqual(1, System.Text.RegularExpressions.Regex.Count(script, @"\bfetch\("), "app.js must call fetch only inside api()");
+            Assert.IsFalse(script.Contains("XMLHttpRequest", StringComparison.Ordinal), "app.js must not bypass api()");
+            Assert.IsFalse(script.Contains("EventSource", StringComparison.Ordinal), "app.js must not bypass api()");
+            StringAssert.Contains(script, "document.querySelector('meta[name=\"aqueen-api-token\"]')");
+            StringAssert.Contains(script, "Authorization: `Bearer ${API_TOKEN}`");
         }
 
         [TestMethod]

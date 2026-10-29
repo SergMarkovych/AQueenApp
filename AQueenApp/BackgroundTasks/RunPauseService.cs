@@ -19,6 +19,7 @@ namespace AQueen.App.BackgroundTasks
         WorkingTreeChanged,
         AlreadyAnswered,
         LedgerFailed,
+        JournalFailed,
     }
 
     // Message is the owner-facing reason when the run did not resume.
@@ -81,11 +82,11 @@ namespace AQueen.App.BackgroundTasks
         internal const int MaxQuestionLength = 4000;
 
         private static readonly string CapText =
-            $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} changed files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024)} MB of changed content";
+            $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024 * 1024)} GB of content, build output not counted";
 
         // The pause notice and every resume reply of a run paused without a fingerprint.
         internal static readonly string NotResumableText =
-            $"cannot be resumed: its working tree was too large or unreadable to verify when it paused ({CapText}; gitignored files are not counted). "
+            $"cannot be resumed: its working tree was too large or unreadable to verify when it paused ({CapText}). "
                 + "Stop the run and start it again.";
 
         private readonly SemaphoreSlim _gate = new(1, 1);
@@ -280,7 +281,18 @@ namespace AQueen.App.BackgroundTasks
                 return new RunResumeResult(RunResumeStatus.LedgerFailed, $"Run {shortId} cannot resume: its ledger failed verification.");
             }
 
-            var journal = await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
+            // AB#849: the answer is written into a journal only when that journal verifies.
+            var journal = await TryReadJournalAsync(runId, runUlid, ct).ConfigureAwait(false);
+            if (journal is null)
+            {
+                if (runIndex.Fail(runId, RunInterruption.JournalFailedReason, RunStatus.Paused))
+                {
+                    await notifier.NotifyCompletedAsync(runId, nameof(RunStatus.Failed), RunInterruption.JournalFailedReason, ct).ConfigureAwait(false);
+                }
+
+                return new RunResumeResult(RunResumeStatus.JournalFailed, $"Run {shortId} cannot resume: its journal failed verification.");
+            }
+
             if (journal.Any(e => e.StepNumber == pause.Step && string.Equals(e.Kind, IdeAnt.AskOwnerKind, StringComparison.Ordinal)))
             {
                 // An earlier resume journaled its answer and never reached the status write (or
@@ -322,7 +334,7 @@ namespace AQueen.App.BackgroundTasks
                 return new RunResumeResult(
                     RunResumeStatus.WorkingTreeChanged,
                     $"Run {shortId} cannot resume now: its working tree could not be verified (unreadable, or too large to verify: {CapText}), "
-                        + "so it cannot be shown to be unchanged since the pause. Shrink or commit the changes and answer again, or stop the run.");
+                        + "so it cannot be shown to be unchanged since the pause. Shrink the working tree and answer again, or stop the run.");
             }
 
             if (!string.Equals(pause.Fingerprint, tree, StringComparison.Ordinal))
@@ -330,7 +342,7 @@ namespace AQueen.App.BackgroundTasks
                 logger.LogWarning("Run {RunId} not resumed: its working tree {WorkingDir} changed since the pause.", runId, record.WorkingDir);
                 return new RunResumeResult(
                     RunResumeStatus.WorkingTreeChanged,
-                    $"Run {shortId} cannot resume: its working tree changed while it was paused (a commit, or edited or new files; gitignored files are not checked), "
+                    $"Run {shortId} cannot resume: its working tree changed while it was paused (edited, new or removed files, gitignored ones included, or a commit or branch move; build output is not checked), "
                         + "so it would continue on files it has not seen. Restore the tree and answer again, or stop the run.");
             }
 
@@ -389,6 +401,24 @@ namespace AQueen.App.BackgroundTasks
             {
                 logger.LogError(ex, "Ledger of paused run {RunId} could not be read or verified; refusing to resume it.", runId);
                 return false;
+            }
+        }
+
+        private async Task<IReadOnlyList<ActivityJournalEntry>> TryReadJournalAsync(string runId, Ulid runUlid, CancellationToken ct)
+        {
+            try
+            {
+                return await runStore.ReadJournalAsync(runUlid, ct).ConfigureAwait(false);
+            }
+            catch (JournalVerificationException ex)
+            {
+                logger.LogError(ex, "Journal verification failed for paused run {RunId}; refusing to resume it.", runId);
+                return null;
+            }
+            catch (Exception ex) when (RunResumptionService.IsLedgerUnverifiable(ex))
+            {
+                logger.LogError(ex, "Journal of paused run {RunId} could not be read or verified; refusing to resume it.", runId);
+                return null;
             }
         }
 

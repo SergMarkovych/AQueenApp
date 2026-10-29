@@ -79,6 +79,12 @@ function Assert-BenchApiBaseSafe {
     if ([string]::IsNullOrWhiteSpace($ApiBase) -or -not (ConvertTo-CommsEndpoint $ApiBase)) {
         throw "-ApiBase '$ApiBase' is not an absolute URL. Pass the bench host URL start-bench-host.ps1 printed."
     }
+    # AB#862: the bench sends the host's API token to -ApiBase, and a bench host only ever
+    # listens on localhost (start-bench-host.ps1), so anything but a loopback http(s) URL is refused.
+    $u = [Uri]$ApiBase
+    if ($u.Scheme -notin @('http', 'https') -or $u.UserInfo -or $u.Host.ToLowerInvariant() -notin @('localhost', '127.0.0.1', '[::1]')) {
+        throw "-ApiBase $ApiBase is not a loopback URL: only http(s)://localhost, 127.0.0.1 or [::1] (any port) may receive the AQueen API token."
+    }
     if (-not (Test-LiveHostUrl -Url $ApiBase -LiveHostUrl $LiveHostUrl)) { return }
     if (-not $AllowLiveHost) {
         throw ("-ApiBase $ApiBase is the owner's LIVE host: the bench would run in the live run list and page through its live Comms. " +

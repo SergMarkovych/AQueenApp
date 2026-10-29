@@ -241,6 +241,30 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task Resume_OnASignedJournal_ReplaysTheSeal_WithoutAppendingItAgain()
+        {
+            // Arrange — the journal is signed and refuses a duplicate (kind, key) (AB#849).
+            var runStore = SignedRunStores.Create(_runsRoot);
+            var contract = ScriptedRun.AddOnlyTestsContract(_workingDir, Ulid.New());
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ScriptedRun.Ant(new ScriptedRun.Gateway(killOnStep: 2), runStore, new ScriptedRun.CapturingDelegate(), ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: true))
+                    .RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+            var resumed = new ScriptedRun.Gateway();
+
+            // Act
+            await ScriptedRun.Ant(resumed, runStore, new ScriptedRun.CapturingDelegate(), ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: true))
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var seals = (await runStore.ReadJournalAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false))
+                .Where(e => e.Kind == IdeAnt.TaskKindSealKind)
+                .ToList();
+            Assert.AreEqual(1, seals.Count, "the resume replays the seal; it never appends a second one");
+            Assert.AreEqual(0, seals[0].StepNumber);
+            Assert.IsTrue(resumed.MainCalls > 0, "the resumed pass ran its remaining steps");
+        }
+
+        [TestMethod]
         public async Task UnsealedFeatureRun_WithTheFlagOff_StopsWithThePlainReason_AndSealsNothing()
         {
             // Arrange — started as "Add a feature" with the flag on; the host restarted with it off

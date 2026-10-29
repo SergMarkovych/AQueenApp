@@ -52,12 +52,14 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# AB#862: every /api call sends the host's API token.
+. (Join-Path $PSScriptRoot 'AQueenApiToken.ps1')
 
 $terminal = @('succeeded', 'failed', 'stopped')
 
 function Get-Run {
     param([string]$RunId)
-    Invoke-RestMethod -Method Get -Uri "$AQueenUrl/api/runs/$RunId"
+    Invoke-RestMethod -Method Get -Uri "$AQueenUrl/api/runs/$RunId" -Headers (Get-AQueenApiHeaders -ApiBase $AQueenUrl)
 }
 
 function Wait-RunStatus {
@@ -97,7 +99,7 @@ if ($Phase -eq 'Start') {
     }
 
     $body = @{ goal = $Goal; workingDir = $WorkingDir; channelId = $ChannelId } | ConvertTo-Json
-    $accepted = Invoke-RestMethod -Method Post -Uri "$AQueenUrl/api/runs" -ContentType 'application/json' -Body $body
+    $accepted = Invoke-RestMethod -Method Post -Uri "$AQueenUrl/api/runs" -Headers (Get-AQueenApiHeaders -ApiBase $AQueenUrl) -ContentType 'application/json' -Body $body
     $runId = $accepted.runId
     Write-Host "Started run $runId; waiting for it to pause (the model must call ask_owner, and the question must time out)..."
 
@@ -130,7 +132,7 @@ $runId = $state.runId
 Write-Host "Waiting for run $runId to finish after the answer..."
 $run = Wait-RunStatus -RunId $runId -Until $terminal
 
-$ledger = @(Invoke-RestMethod -Method Get -Uri "$AQueenUrl/api/runs/$runId/ledger")
+$ledger = @(Invoke-RestMethod -Method Get -Uri "$AQueenUrl/api/runs/$runId/ledger" -Headers (Get-AQueenApiHeaders -ApiBase $AQueenUrl))
 $asks = @($ledger | Where-Object { $_.chosenAction.kind -eq 'ask_owner' })
 $pauseEntry = $asks | Where-Object { $_.verificationResult.status -eq 'partial' } | Select-Object -First 1
 if ($null -eq $pauseEntry) {

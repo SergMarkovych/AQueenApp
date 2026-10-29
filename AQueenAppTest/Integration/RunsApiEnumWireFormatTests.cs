@@ -10,6 +10,7 @@ using AQueen.Types;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Tests.TestBase;
 using MvcJsonOptions = Microsoft.AspNetCore.Mvc.JsonOptions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -45,6 +46,7 @@ namespace AQueen.Tests.Integration
                 .WithWebHostBuilder(b =>
                 {
                     b.UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}");
+                    b.UseTestApiToken();
                     b.ConfigureTestServices(services =>
                     {
                         var executor = services.Single(d =>
@@ -60,7 +62,7 @@ namespace AQueen.Tests.Integration
                 context.Database.Migrate();
             }
 
-            _client = _factory.CreateClient();
+            _client = _factory.CreateClient().WithApiToken();
         }
 
         [TestMethod]
