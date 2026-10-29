@@ -27,9 +27,18 @@ public sealed class FixBugPromptTemplate : IAntPromptTemplate
         + "well-formed. Reply ONLY by calling gate_verdict: 'proceed' if fine, 'flag' with a "
         + "one-sentence reason if the agent is off-track or its last action is malformed.";
 
+    private const string NoToolCallNudge =
+        "Your previous reply contained no tool call. To make progress you MUST respond "
+        + "with a tool call — call edit_file with the corrected whole-file content to apply "
+        + "the fix, or run_tests to check progress. Do not describe the change in prose.";
+
     public TaskKind Kind => TaskKind.FixBug;
 
+    public string Name => "fix-bug";
+
     public string SystemRules => Rules;
+
+    public string NoToolCall => NoToolCallNudge;
 
     public string Observation(string observationText)
         => "Observation:\n" + observationText + "\nDecide the next action to make the tests pass.";

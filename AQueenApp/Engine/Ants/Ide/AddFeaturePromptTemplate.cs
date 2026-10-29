@@ -4,37 +4,56 @@ using AQueen.Types.Enums;
 
 namespace AQueen.App.Engine.Ants.Ide;
 
-// "Add a feature" (ADR-0025 D3): build what the goal asks, satisfy each visible criterion, prove
-// each with new tests, leave existing tests alone. Gate-1 sees the goal and the producer-visible
-// criteria (holdouts stay withheld), so work that serves them is not flagged as unrequested.
-public sealed class AddFeaturePromptTemplate : IAntPromptTemplate
+// "Add a feature" (ADR-0025 D3): build what the goal asks and satisfy each visible criterion. When
+// the contract lets the run add tests, prove each criterion with new test files; when it keeps
+// tests frozen, the agent is told not to touch tests at all. Gate-1 sees the goal and the
+// producer-visible criteria (holdouts stay withheld), so work that serves them is not flagged.
+public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptTemplate
 {
-    private const string Rules =
-        AntPromptRules.Role
-        + "Your goal: build what the contract goal asks for, by editing and creating files.\n"
-        + AntPromptRules.ToolRules
-        + "- Build what the goal asks for and satisfy each success criterion listed in the next message.\n"
-        + "- Add new tests that prove each criterion. Put them in new test files (create_file). "
-        + "Do not edit or delete existing tests.\n"
-        + "- Keep the change small and within the goal. Do NOT modify unrelated methods or files.\n"
-        + "- Make each change with a tool call — do not describe it in prose.\n"
-        + "- When every criterion is met and the tests pass, reply with a short summary of what you built "
-        + "and which tests prove each criterion, and NO tool call.\n"
-        + AntPromptRules.AskOwnerAndBounds;
+    private const string NewTestsRules =
+        "- Add new tests that prove each criterion. Put them in new test files (create_file). "
+        + "Do not edit or delete existing tests.\n";
 
-    private const string Gate1Intro =
-        "You are Gate-1, a fast inline reviewer of an IDE coding agent's run. The agent is adding a "
-        + "feature: it builds what the goal below asks for and adds new tests that prove each criterion. "
+    private const string FrozenTestsRules =
+        "- The tests are fixed for this task. Do not add, edit or delete tests; build the change in the source files.\n";
+
+    private const string NewTestsInstruction =
+        "Add new tests that prove each criterion. Do not edit or delete existing tests. ";
+
+    private const string FrozenTestsInstruction =
+        "Do not add, edit or delete tests. ";
+
+    private const string NewTestsGate1 =
+        "it builds what the goal below asks for and adds new tests that prove each criterion. "
         + "Work that serves the goal or one of its criteria is requested work, including new code, new "
-        + "files and new tests; do not flag it as unrequested. Given the recent conversation, decide "
-        + "whether the run is on track for this goal and the last action is well-formed. Reply ONLY by "
-        + "calling gate_verdict: 'proceed' if fine, 'flag' with a one-sentence reason if the agent works "
-        + "on something the goal does not ask for, edits or deletes existing tests, or its last action "
-        + "is malformed.";
+        + "files and new tests; ";
+
+    private const string FrozenTestsGate1 =
+        "it builds what the goal below asks for, and the tests stay as they are. "
+        + "Work that serves the goal or one of its criteria is requested work, including new code and "
+        + "new source files; ";
 
     public TaskKind Kind => TaskKind.AddFeature;
 
-    public string SystemRules => Rules;
+    public string Name => testsCanBeAdded ? "add-feature" : "add-feature-tests-frozen";
+
+    public string SystemRules
+        => AntPromptRules.Role
+            + "Your goal: build what the contract goal asks for, by editing and creating files.\n"
+            + AntPromptRules.ToolRules
+            + "- Build what the goal asks for and satisfy each success criterion listed in the next message.\n"
+            + (testsCanBeAdded ? NewTestsRules : FrozenTestsRules)
+            + "- Keep the change small and within the goal. Do NOT modify unrelated methods or files.\n"
+            + "- Make each change with a tool call — do not describe it in prose.\n"
+            + "- When every criterion is met and the tests pass, reply with a short summary of what you built"
+            + (testsCanBeAdded ? " and which tests prove each criterion" : string.Empty)
+            + ", and NO tool call.\n"
+            + AntPromptRules.AskOwnerAndBounds;
+
+    public string NoToolCall
+        => "Your previous reply contained no tool call. To make progress you MUST respond with a tool call: "
+            + "replace_in_file, edit_file or create_file to make the next change, or run_tests to check progress. "
+            + "Do not describe the change in prose.";
 
     public string Observation(string observationText)
         => "Observation:\n" + observationText + "\nDecide the next action to build what the goal asks for.";
@@ -49,7 +68,7 @@ public sealed class AddFeaturePromptTemplate : IAntPromptTemplate
     {
         ArgumentNullException.ThrowIfNull(contract);
         return "Build what the goal asks for and satisfy each success criterion. "
-            + "Add new tests that prove each criterion. Do not edit or delete existing tests. "
+            + (testsCanBeAdded ? NewTestsInstruction : FrozenTestsInstruction)
             + "Keep the change within the goal.\n"
             + "The project's test command must pass: " + contract.Environment.TestCommand + "\n"
             + "When you are done, run the test command and confirm it passes.";
@@ -58,7 +77,13 @@ public sealed class AddFeaturePromptTemplate : IAntPromptTemplate
     public string Gate1Role(ExecutionContract contract)
     {
         ArgumentNullException.ThrowIfNull(contract);
-        var sb = new StringBuilder(Gate1Intro);
+        var sb = new StringBuilder("You are Gate-1, a fast inline reviewer of an IDE coding agent's run. The agent is adding a feature: ");
+        sb.Append(testsCanBeAdded ? NewTestsGate1 : FrozenTestsGate1)
+            .Append("do not flag it as unrequested. Given the recent conversation, decide whether the run is on track ")
+            .Append("for this goal and the last action is well-formed. Reply ONLY by calling gate_verdict: 'proceed' if ")
+            .Append("fine, 'flag' with a one-sentence reason if the agent works on something the goal does not ask for, ")
+            .Append(testsCanBeAdded ? "edits or deletes existing tests" : "adds, edits or deletes tests")
+            .Append(", or its last action is malformed.");
         sb.Append("\n\nGoal: ").Append(contract.Goal).Append('\n');
         var visibleCriteria = contract.ProducerVisibleCriteria();
         if (visibleCriteria.Count > 0)

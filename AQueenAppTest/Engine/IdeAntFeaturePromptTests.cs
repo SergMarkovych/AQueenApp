@@ -29,7 +29,7 @@ namespace AQueen.Tests.Engine
             Directory.CreateDirectory(Path.Combine(_workingDir, "src"));
             await File.WriteAllTextAsync(Path.Combine(_workingDir, "src", "Calculator.cs"), "public static class Calculator { }\n").ConfigureAwait(false);
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-feature-runs-{Guid.NewGuid():N}");
-            _contract = ScriptedRun.Contract(_workingDir, Ulid.New());
+            _contract = ScriptedRun.AddOnlyTestsContract(_workingDir, Ulid.New());
             _gateway = new ScriptedRun.Gateway();
             _escalation = new ScriptedRun.CapturingDelegate();
             var ant = ScriptedRun.Ant(_gateway, new RunStore(_runsRoot), _escalation, ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: true));
@@ -84,6 +84,16 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public void NoToolCallNudge_AsksForAToolCall_WithoutTalkingAboutAFix()
+        {
+            var nudge = ScriptedRun.Text(_gateway.Main(5).Messages[^1]);
+
+            StringAssert.StartsWith(nudge, "Your previous reply contained no tool call.");
+            Assert.IsFalse(nudge.Contains("fix", StringComparison.OrdinalIgnoreCase), nudge);
+            Assert.AreNotEqual(GoldenNoToolCallNudge, nudge);
+        }
+
+        [TestMethod]
         public void Gate1_SeesTheGoalAndVisibleCriteria_AndTreatsGoalWorkAsRequested()
         {
             var role = _gateway.Gate1.SystemPrompt.Single().Text;
@@ -109,6 +119,151 @@ namespace AQueen.Tests.Engine
         }
     }
 
+    // A feature run whose contract keeps tests frozen is never told to add tests it cannot add.
+    [TestClass]
+    public class IdeAntFeaturePromptFrozenTestsTests
+    {
+        private string _workingDir;
+        private string _runsRoot;
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-frozen-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path.Combine(_workingDir, "src"));
+            File.WriteAllText(Path.Combine(_workingDir, "src", "Calculator.cs"), "public static class Calculator { }\n");
+            _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-frozen-runs-{Guid.NewGuid():N}");
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_workingDir, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(_runsRoot, recursive: true); } catch (IOException) { }
+        }
+
+        [TestMethod]
+        public async Task FrozenTestsContract_NeverGetsTheCreateTestsInstruction()
+        {
+            // Arrange
+            var contract = ScriptedRun.Contract(_workingDir, Ulid.New());
+            var gateway = new ScriptedRun.Gateway();
+            var escalation = new ScriptedRun.CapturingDelegate();
+            var ant = ScriptedRun.Ant(gateway, new RunStore(_runsRoot), escalation, ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: true));
+
+            // Act
+            await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var rules = gateway.Main(1).SystemPrompt[0].Text;
+            StringAssert.Contains(rules, "Your goal: build what the contract goal asks for");
+            StringAssert.Contains(rules, "Do not add, edit or delete tests");
+            foreach (var text in new[] { rules, escalation.Prompt, gateway.Gate1.SystemPrompt.Single().Text })
+            {
+                Assert.IsFalse(text.Contains("Add new tests", StringComparison.Ordinal), text);
+                Assert.IsFalse(text.Contains("new test files", StringComparison.Ordinal), text);
+                Assert.IsFalse(text.Contains("adds new tests", StringComparison.Ordinal), text);
+            }
+        }
+
+        [TestMethod]
+        public void TestAdditions_FollowTheContract()
+        {
+            var frozen = ScriptedRun.Contract(_workingDir, Ulid.New());
+            var addOnly = ScriptedRun.AddOnlyTestsContract(_workingDir, Ulid.New());
+
+            Assert.IsFalse(ContractTestAdditions.Allowed(frozen));
+            Assert.IsTrue(ContractTestAdditions.Allowed(addOnly));
+        }
+    }
+
+    // ADR-0025 D2: the kind is sealed into the run's journal at step 0. A resume uses the sealed
+    // kind, whatever the run index or the flag say now; a sealed feature run whose flag was turned
+    // off stops instead of continuing under bug-fix rules.
+    [TestClass]
+    public class IdeAntTaskKindSealTests
+    {
+        private string _workingDir;
+        private string _runsRoot;
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-seal-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path.Combine(_workingDir, "src"));
+            File.WriteAllText(Path.Combine(_workingDir, "src", "Calculator.cs"), "public static class Calculator { }\n");
+            _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-seal-runs-{Guid.NewGuid():N}");
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_workingDir, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(_runsRoot, recursive: true); } catch (IOException) { }
+        }
+
+        [TestMethod]
+        public async Task FirstPass_SealsTheKindAndTemplate_AtStepZero()
+        {
+            // Arrange
+            var runStore = new RunStore(_runsRoot);
+            var contract = ScriptedRun.AddOnlyTestsContract(_workingDir, Ulid.New());
+            var ant = ScriptedRun.Ant(new ScriptedRun.Gateway(), runStore, new ScriptedRun.CapturingDelegate(), ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: true));
+
+            // Act
+            await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var seal = (await runStore.ReadJournalAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false))
+                .Single(e => e.Kind == IdeAnt.TaskKindSealKind);
+            Assert.AreEqual(0, seal.StepNumber);
+            StringAssert.Contains(seal.ResultJson, "\"add-feature\"");
+            StringAssert.Contains(seal.ResultJson, AntPromptTemplateResolver.Template(TaskKind.AddFeature, testsCanBeAdded: true).Name);
+        }
+
+        [TestMethod]
+        public async Task Resume_KeepsTheSealedKind_WhenTheRunIndexNowSaysFixBug()
+        {
+            // Arrange
+            var runStore = new RunStore(_runsRoot);
+            var contract = ScriptedRun.AddOnlyTestsContract(_workingDir, Ulid.New());
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ScriptedRun.Ant(new ScriptedRun.Gateway(killOnStep: 2), runStore, new ScriptedRun.CapturingDelegate(), ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: true))
+                    .RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+            var resumed = new ScriptedRun.Gateway();
+
+            // Act
+            await ScriptedRun.Ant(resumed, runStore, new ScriptedRun.CapturingDelegate(), ScriptedRun.Prompts(TaskKind.FixBug, featureTasksEnabled: true))
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            StringAssert.Contains(resumed.Main(2).SystemPrompt[0].Text, "Your goal: build what the contract goal asks for");
+        }
+
+        [TestMethod]
+        public async Task Resume_AfterTheFlagWasTurnedOff_StopsWithAPlainReason_AndCallsNoModel()
+        {
+            // Arrange
+            var runStore = new RunStore(_runsRoot);
+            var contract = ScriptedRun.AddOnlyTestsContract(_workingDir, Ulid.New());
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => ScriptedRun.Ant(new ScriptedRun.Gateway(killOnStep: 2), runStore, new ScriptedRun.CapturingDelegate(), ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: true))
+                    .RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+            var resumed = new ScriptedRun.Gateway();
+
+            // Act
+            var thrown = await Assert.ThrowsExactlyAsync<AQueen.App.Engine.Exceptions.FeatureTasksTurnedOffException>(
+                () => ScriptedRun.Ant(resumed, runStore, new ScriptedRun.CapturingDelegate(), ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: false))
+                    .RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(
+                "This feature task was started with feature tasks on; they are now off, so it was stopped instead of continuing under bug-fix rules.",
+                thrown.Message);
+            Assert.AreEqual(0, resumed.MainCalls, "no step may run under bug-fix rules");
+        }
+    }
+
     [TestClass]
     public class AntPromptTemplateResolverTests
     {
@@ -117,13 +272,13 @@ namespace AQueen.Tests.Engine
         [DataRow(TaskKind.FixBug, true, TaskKind.FixBug)]
         [DataRow(TaskKind.AddFeature, false, TaskKind.FixBug)]
         [DataRow(TaskKind.AddFeature, true, TaskKind.AddFeature)]
-        public void ForRun_UsesAddFeature_OnlyForAnAddFeatureRunWithTheFlagOn(TaskKind stored, bool enabled, TaskKind expected)
+        public void KindFor_IsAddFeature_OnlyForAnAddFeatureRunWithTheFlagOn(TaskKind stored, bool enabled, TaskKind expected)
         {
             var resolver = ScriptedRun.Prompts(stored, enabled);
 
-            var template = resolver.ForRun(Ulid.New());
+            var kind = resolver.KindFor(Ulid.New());
 
-            Assert.AreEqual(expected, template.Kind);
+            Assert.AreEqual(expected, kind);
         }
 
         [TestMethod]

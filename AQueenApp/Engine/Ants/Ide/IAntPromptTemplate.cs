@@ -9,6 +9,9 @@ public interface IAntPromptTemplate
 {
     TaskKind Kind { get; }
 
+    // Which template this is, as sealed in the run's journal.
+    string Name { get; }
+
     // The general rules: the first system-prompt part of every step.
     string SystemRules { get; }
 
@@ -17,6 +20,9 @@ public interface IAntPromptTemplate
 
     // After each action, with the test command's exit code as the model sees it.
     string Verification(string exitCode);
+
+    // After a reply with no tool call while the criteria still fail.
+    string NoToolCall { get; }
 
     // After the owner answers an ask_owner question.
     string OwnerAnswered(string answer);
