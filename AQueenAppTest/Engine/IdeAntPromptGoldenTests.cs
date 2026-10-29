@@ -70,6 +70,11 @@ namespace AQueen.Tests.Engine
             + "well-formed. Reply ONLY by calling gate_verdict: 'proceed' if fine, 'flag' with a "
             + "one-sentence reason if the agent is off-track or its last action is malformed.";
 
+        internal const string GoldenNoToolCallNudge =
+            "Your previous reply contained no tool call. To make progress you MUST respond "
+            + "with a tool call — call edit_file with the corrected whole-file content to apply "
+            + "the fix, or run_tests to check progress. Do not describe the change in prose.";
+
         internal const string Answer = "use the second option";
 
         internal static string GoldenEscalationPrompt(ExecutionContract contract)
@@ -142,6 +147,7 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(observation.EndsWith(GoldenObservationTail, StringComparison.Ordinal), observation);
             Assert.AreEqual(GoldenVerificationNudge, ScriptedRun.Text(gateway.Main(2).Messages[^1]));
             Assert.AreEqual(GoldenOwnerAnswerNudge, ScriptedRun.Text(gateway.Main(3).Messages[^1]));
+            Assert.AreEqual(GoldenNoToolCallNudge, ScriptedRun.Text(gateway.Main(5).Messages[^1]));
             var gate1 = gateway.Gate1;
             Assert.IsNotNull(gate1, "Gate-1 runs on step 3.");
             Assert.AreEqual(1, gate1.SystemPrompt.Count);
@@ -151,27 +157,45 @@ namespace AQueen.Tests.Engine
         }
 
         // The scripted run every golden and feature-prompt test drives: list_files, ask_owner,
-        // read_file, never converging, so the observation, verification and owner-answer nudges,
-        // Gate-1 at step 3 and the escalation prompt are all sent once.
+        // read_file, a prose-only turn, list_files, never converging, so the observation,
+        // verification, owner-answer and no-tool-call nudges, Gate-1 at step 3 and the escalation
+        // prompt are all sent.
         internal static class ScriptedRun
         {
             public static string FailingCommand => OperatingSystem.IsWindows() ? "cmd /c exit 1" : "false";
 
+            // The Planner's contract: tests frozen (no new test may be created).
             public static ExecutionContract Contract(string workingDir, Ulid runId)
             {
-                var planned = new AQueen.App.Engine.Deliberation.Planner().Plan("add a discount code to the order total", workingDir, runId);
+                var planned = new AQueen.App.Engine.Deliberation.Planner().Plan(Goal, workingDir, runId);
                 return planned with
                 {
                     Environment = planned.Environment with { TestCommand = FailingCommand },
-                    SuccessCriteria =
-                    [
-                        new SuccessCriterion("discount-applies", "a valid code lowers the total by its percentage", new ExitCodeCheck(FailingCommand, 0)),
-                        new SuccessCriterion("hidden-guard", "holdout guard text", new ExitCodeCheck(FailingCommand, 0), Holdout: true),
-                    ],
+                    SuccessCriteria = Criteria,
                     FailureConditions = [],
-                    MaxSteps = 3,
+                    MaxSteps = 5,
                 };
             }
+
+            // A contract that lets the run add new tests (ADR-0022 §8 add-only test edits).
+            public static ExecutionContract AddOnlyTestsContract(string workingDir, Ulid runId)
+            {
+                var built = new AQueen.App.Engine.Deliberation.Planner().BuildContract(
+                    Goal, workingDir, runId, null, Criteria, AQueen.App.Engine.Deliberation.TestEditPolicy.AddOnly);
+                return built with
+                {
+                    Environment = built.Environment with { TestCommand = FailingCommand },
+                    MaxSteps = 5,
+                };
+            }
+
+            private const string Goal = "add a discount code to the order total";
+
+            private static IReadOnlyList<SuccessCriterion> Criteria =>
+            [
+                new SuccessCriterion("discount-applies", "a valid code lowers the total by its percentage", new ExitCodeCheck(FailingCommand, 0)),
+                new SuccessCriterion("hidden-guard", "holdout guard text", new ExitCodeCheck(FailingCommand, 0), Holdout: true),
+            ];
 
             public static IdeAnt Ant(IModelGateway gateway, RunStore runStore, CapturingDelegate escalation, IAntPromptTemplateResolver prompts = null)
                 => new(
@@ -203,13 +227,15 @@ namespace AQueen.Tests.Engine
             public static string Text(Message message)
                 => string.Concat(message.Content.OfType<TextBlock>().Select(t => t.Text));
 
-            internal sealed class Gateway : IModelGateway
+            internal sealed class Gateway(int? killOnStep = null) : IModelGateway
             {
                 private readonly Dictionary<int, ModelRequest> _main = [];
 
                 public ModelRequest Gate1 { get; private set; }
 
                 public ModelRequest Main(int step) => _main[step];
+
+                public int MainCalls => _main.Count;
 
                 public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
                 {
@@ -220,14 +246,31 @@ namespace AQueen.Tests.Engine
                         return Task.FromResult(ToolUse("gate", "gate_verdict", new JsonObject { ["verdict"] = "proceed", ["reason"] = "fine" }));
                     }
 
+                    if (killOnStep is { } kill && request.StepNumber == kill)
+                    {
+                        throw new InvalidOperationException($"simulated kill at step {kill}");
+                    }
+
                     _main[request.StepNumber] = request with { Messages = [.. request.Messages] };
                     return Task.FromResult(request.StepNumber switch
                     {
                         1 => ToolUse("c1", "list_files", new JsonObject { ["path"] = "." }),
                         2 => ToolUse("c2", "ask_owner", new JsonObject { ["question"] = "Which option?" }),
-                        _ => ToolUse("c3", "read_file", new JsonObject { ["path"] = "src/Calculator.cs" }),
+                        3 => ToolUse("c3", "read_file", new JsonObject { ["path"] = "src/Calculator.cs" }),
+                        4 => Prose(),
+                        _ => ToolUse("c5", "list_files", new JsonObject { ["path"] = "src" }),
                     });
                 }
+
+                private static ModelResponse Prose() => new(
+                    CallId: Ulid.New(),
+                    ModelId: "fake-model",
+                    Content: [new TextBlock("I would change the method.")],
+                    StopReason: StopReason.EndTurn,
+                    Usage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0.000000")),
+                    Attempt: 1,
+                    DurationMs: 1,
+                    TotalDurationMs: 1);
 
                 private static ModelResponse ToolUse(string id, string name, JsonObject input) => new(
                     CallId: Ulid.New(),

@@ -83,6 +83,10 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#868: the journal kind of one assertion canary run, suffixed with the command.
     private const string AssertionCanaryKind = "assertion-canary ";
 
+    // ADR-0025 D2: the journal kind (at step 0) of the task kind and prompt template the run is
+    // sealed with.
+    internal const string TaskKindSealKind = "task-kind-seal";
+
     private const string Gate1ActorId = "gate1";
     private const string Gate1Tool = "gate_verdict";
 
@@ -274,7 +278,7 @@ public sealed class IdeAnt : IExecutionAnt
     {
         ArgumentNullException.ThrowIfNull(contract);
 
-        var prompts = _prompts.ForRun(contract.RunId);
+        var prompts = await SealedPromptsAsync(contract, ct).ConfigureAwait(false);
         var coreResult = await RunCoreAsync(contract, recall, prompts, inlineCritic: lane != GovernanceLane.Light, ct).ConfigureAwait(false);
 
         // ADR-0021 D3: a pause is not an end, so nothing that finalizes a run (terminal
@@ -307,6 +311,23 @@ public sealed class IdeAnt : IExecutionAnt
         }
 
         return await TryEscalateAsync(contract, coreResult, prompts, ct).ConfigureAwait(false);
+    }
+
+    // ADR-0025 D2: the task kind is chosen once, on the run's first pass, and journaled at step 0
+    // with the template it picked; every later pass reads it back, whatever the run index or the
+    // flag say now. A sealed feature run whose flag was turned off throws (For) before any step.
+    private async Task<IAntPromptTemplate> SealedPromptsAsync(ExecutionContract contract, CancellationToken ct)
+    {
+        var testsCanBeAdded = ContractTestAdditions.Allowed(contract);
+        var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
+        var (seal, _) = await journal
+            .RunActivityAsync(0, TaskKindSealKind, _ =>
+            {
+                var kind = _prompts.KindFor(contract.RunId);
+                return Task.FromResult(new TaskKindSeal(kind, _prompts.For(kind, testsCanBeAdded).Name));
+            }, ct)
+            .ConfigureAwait(false);
+        return _prompts.For(seal.Kind, testsCanBeAdded);
     }
 
     // Terminal re-verify applies to NON-success outcomes where the loop genuinely
@@ -690,10 +711,7 @@ public sealed class IdeAnt : IExecutionAnt
                     consecutiveNoToolUseNudges++;
                     messages.Add(new Message(MessageRole.User,
                     [
-                        new TextBlock(
-                            "Your previous reply contained no tool call. To make progress you MUST respond "
-                            + "with a tool call — call edit_file with the corrected whole-file content to apply "
-                            + "the fix, or run_tests to check progress. Do not describe the change in prose."),
+                        new TextBlock(prompts.NoToolCall),
                     ]));
                     continue;
                 }
@@ -1839,9 +1857,9 @@ public sealed class IdeAnt : IExecutionAnt
     {
         public static readonly FixBugPrompts Instance = new();
 
-        public IAntPromptTemplate For(TaskKind kind) => AntPromptTemplateResolver.FixBug;
+        public TaskKind KindFor(Ulid runId) => TaskKind.FixBug;
 
-        public IAntPromptTemplate ForRun(Ulid runId) => AntPromptTemplateResolver.FixBug;
+        public IAntPromptTemplate For(TaskKind sealedKind, bool testsCanBeAdded) => AntPromptTemplateResolver.FixBug;
     }
 
     private sealed class UnconfiguredRunInputAwaiter : IRunInputAwaiter
@@ -1910,6 +1928,9 @@ public sealed class IdeAnt : IExecutionAnt
     // before-image was stored vs delete-on-rollback). Only its presence in the journal
     // matters for replay; no field is read back.
     private sealed record CompensationSnapshotToken(int StepNumber, string FilePath, bool Captured);
+
+    // ADR-0025 D2: the run's sealed task kind and the template it was first given.
+    private sealed record TaskKindSeal(TaskKind Kind, string Template);
 
     // Durable-Functions-style replay cursor for one run. Holds the journal loaded
     // at run start keyed by (stepNumber, kind); RunActivityAsync replays a present
