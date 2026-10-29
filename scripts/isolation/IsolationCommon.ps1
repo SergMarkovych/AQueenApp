@@ -171,6 +171,9 @@ function Get-IsolationLocalRootViolations {
     )
     if ([string]::IsNullOrWhiteSpace($Path)) { return 'is empty' }
     $syntax = [System.Collections.Generic.List[string]]::new()
+    if ($Path -match '^[A-Za-z]:[\\/]+$') {
+        return 'is a volume root; the boundary is a folder such as D:\Git (owner decision 2026-10-28)'
+    }
     if ($Path -match '^[\\/]{2}[?.][\\/]' -or $Path -match '^[\\/]\?\?[\\/]') {
         $syntax.Add('is a Win32 device path (\\?\, \\.\ or \??\ prefix); pass the plain drive path, e.g. D:\Git')
     } elseif ($Path -match '^[\\/]{2}') {

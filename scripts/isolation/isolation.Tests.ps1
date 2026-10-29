@@ -607,6 +607,8 @@ $notLocal = [ordered]@{
     '\\.\D:\Git'         = 'device path'
     'Git\sub'            = 'relative'
     'D:\Git\..\Windows'  = "'..'"
+    'D:\'                = 'is a volume root; the boundary is a folder such as D:\Git (owner decision 2026-10-28)'
+    'C:\'                = 'is a volume root; the boundary is a folder such as D:\Git (owner decision 2026-10-28)'
 }
 foreach ($scriptName in 'new-run-user.ps1', 'set-fs-boundary.ps1', 'spike-check.ps1') {
     $path = Join-Path $PSScriptRoot $scriptName
@@ -641,6 +643,7 @@ Assert-Case "violations: 'D:\Git\' (trailing backslash) -> none" { @(Get-Isolati
 Assert-Case "Assert-IsolationLocalRoot: 'D:\Git' passes" { Invoke-LocalRootAssert -Path 'D:\Git'; $true }
 Assert-Case "violations: 'D:\Git\.\x' is not canonical" { (@(Get-IsolationLocalRootViolations -Path 'D:\Git\.\x') -join ' ').Contains('canonical') }
 Assert-Case "violations: trailing dot or space ('D:\Git.', 'D:\Git ') is not canonical" { @('D:\Git.', 'D:\Git ').Where({ -not (@(Get-IsolationLocalRootViolations -Path $_) -join ' ').Contains('canonical') }).Count -eq 0 }
+Assert-Case "violations: 'D:/' and 'e:\\' are volume roots" { @('D:/', 'e:\\').Where({ -not (@(Get-IsolationLocalRootViolations -Path $_ -SyntaxOnly) -join ' ').Contains('is a volume root') }).Count -eq 0 }
 Assert-Case "violations: 'D:/Git' (forward slash) rejected" { @(Get-IsolationLocalRootViolations -Path 'D:/Git').Count -ge 1 }
 Assert-Case "violations: 'D:Git' is drive-relative" { (@(Get-IsolationLocalRootViolations -Path 'D:Git') -join ' ').Contains('drive-relative') }
 Assert-Case "violations: '\Git' has no drive letter" { (@(Get-IsolationLocalRootViolations -Path '\Git') -join ' ').Contains('no drive letter') }

@@ -61,7 +61,7 @@ param(
     [string]$RunUserSid,
 
     [ValidateNotNullOrEmpty()]
-    [ValidateScript({ $_ -match '^[A-Za-z]:\\(?!\\)[^:*?"<>|]*$' -and $_ -notmatch '(^|[\\/])\.\.([\\/]|$)' }, ErrorMessage = "-GitRoot '{0}' must be an absolute path on a local drive, like D:\Git. UNC (\\server\share), device paths (\\?\, \\.\), relative paths and '..' segments are rejected.")]
+    [ValidateScript({ $_ -match '^[A-Za-z]:\\(?!\\)[^:*?"<>|]+$' -and $_ -notmatch '(^|[\\/])\.\.([\\/]|$)' }, ErrorMessage = "-GitRoot '{0}' must be an absolute path on a local drive, like D:\Git. UNC (\\server\share), device paths (\\?\, \\.\), relative paths, volume roots (D:\) and '..' segments are rejected.")]
     [string]$GitRoot = 'D:\Git',
 
     [string]$ScratchRoot,
