@@ -3,11 +3,11 @@ using Microsoft.AspNetCore.Http;
 
 namespace AQueen.App.Middleware
 {
-    // AB#814: the dashboard has no auth (v1), so another page must not be able to
+    // AB#814: the dashboard carries the API token (AB#862), so another page must not be able to
     // frame it (clickjacking a Stop / Send answer click) or load foreign script into
     // it. Every response — static UI files included — carries a strict same-origin
-    // CSP and the matching legacy headers. Registered before UseDefaultFiles /
-    // UseStaticFiles because static files short-circuit the pipeline.
+    // CSP and the matching legacy headers. Registered before the index page and
+    // UseStaticFiles because both short-circuit the pipeline.
     public static class SecurityHeaders
     {
         internal const string ContentSecurityPolicy =

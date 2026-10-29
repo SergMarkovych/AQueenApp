@@ -37,9 +37,10 @@ namespace AQueen.Tests.Mocks
     }
 
     // A host secret store for the provider and guard logic, which does not depend on DPAPI.
+    // Thread-safe, so concurrent host starts can share one (AB#862).
     internal sealed class InMemoryHostSecretStore : IHostSecretStore
     {
-        private readonly Dictionary<string, string> _values = new(StringComparer.Ordinal);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _values = new(StringComparer.Ordinal);
 
         public string Location => "in-memory";
 
@@ -60,9 +61,12 @@ namespace AQueen.Tests.Mocks
             return Task.CompletedTask;
         }
 
+        public Task<bool> CreateAsync(string name, string value, CancellationToken ct)
+            => Task.FromResult(_values.TryAdd(name, value));
+
         public Task RemoveAsync(string name, CancellationToken ct)
         {
-            _values.Remove(name);
+            _values.TryRemove(name, out _);
             return Task.CompletedTask;
         }
     }

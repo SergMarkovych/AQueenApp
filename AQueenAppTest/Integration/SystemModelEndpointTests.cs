@@ -5,6 +5,7 @@ using AQueen.App.Data;
 using AQueen.Helper;
 using AQueen.Messages;
 using AQueen.Types.Configurations;
+using AQueen.Tests.TestBase;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
@@ -39,6 +40,7 @@ namespace AQueen.Tests.Integration
                 .WithWebHostBuilder(b =>
                 {
                     b.UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}");
+                    b.UseTestApiToken();
                     // Startup binds options from its own appsettings-based configuration,
                     // so the gateway settings are overridden on the bound options.
                     b.ConfigureTestServices(services =>
@@ -58,7 +60,7 @@ namespace AQueen.Tests.Integration
                 context.Database.Migrate();
             }
 
-            _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+            _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false }).WithApiToken();
         }
 
         [TestMethod]

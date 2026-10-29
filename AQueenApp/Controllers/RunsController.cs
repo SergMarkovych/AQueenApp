@@ -9,8 +9,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AQueen.App.Controllers
 {
-    // TODO: protect endpoints once an authentication scheme is wired in
-    //       ServiceExtensions.cs, then add [Authorize] here.
+    // AB#862: protected by the API-token fallback policy (AddApiTokenAuthentication).
     [ApiController]
     [Route("api/[controller]")]
     public class RunsController(IRunFacade runFacade, IShipFacade shipFacade, IRunChannelBinder channelBinder, RunAnnouncementQueue announcements) : ControllerBase

@@ -40,6 +40,7 @@ namespace AQueen.Tests.Integration
             _factory = new WebApplicationFactory<AQueenApp.Program>()
                 .WithWebHostBuilder(b => b
                     .UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}")
+                    .UseTestApiToken()
                     .ConfigureTestServices(services => services.AddSingleton(SignedRunStores.LedgerSigner())));
 
             var dbFactory = _factory.Services.GetRequiredService<IDbContextFactory<AQueenContext>>();
@@ -48,7 +49,7 @@ namespace AQueen.Tests.Integration
                 context.Database.Migrate();
             }
 
-            _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+            _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false }).WithApiToken();
             _repo = new ShipTestRepo();
             _repo.Write("src/a.txt", "a\n");
         }

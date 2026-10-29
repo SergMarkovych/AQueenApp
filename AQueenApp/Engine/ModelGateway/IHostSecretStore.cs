@@ -15,5 +15,9 @@ public interface IHostSecretStore
 
     Task WriteAsync(string name, string value, CancellationToken ct);
 
+    // Writes the entry only when there is none, atomically: true when this call created it,
+    // false when it already existed (left unchanged).
+    Task<bool> CreateAsync(string name, string value, CancellationToken ct);
+
     Task RemoveAsync(string name, CancellationToken ct);
 }

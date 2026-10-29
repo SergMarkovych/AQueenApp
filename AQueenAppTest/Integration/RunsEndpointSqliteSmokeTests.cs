@@ -1,5 +1,6 @@
 using AQueen.App.Data;
 using AQueen.App.Data.Runs;
+using AQueen.Tests.TestBase;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -28,7 +29,7 @@ namespace AQueen.Tests.Integration
 
             _factory = new WebApplicationFactory<AQueenApp.Program>()
                 .WithWebHostBuilder(b =>
-                    b.UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}"));
+                    b.UseSetting("ConnectionStrings:Default", $"Data Source={_dbPath}").UseTestApiToken());
 
             // WebApplicationFactory never runs Program.Main, so the startup
             // Database.Migrate() does not fire — apply the schema ourselves.
@@ -43,7 +44,7 @@ namespace AQueen.Tests.Integration
             var index = _factory.Services.GetRequiredService<IRunIndex>();
             _seededRunId = index.Register("smoke goal", "wd").RunId;
 
-            _client = _factory.CreateClient();
+            _client = _factory.CreateClient().WithApiToken();
         }
 
         [TestMethod]

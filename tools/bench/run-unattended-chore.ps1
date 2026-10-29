@@ -38,6 +38,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# AB#862: every /api call sends the host's API token.
+. (Join-Path $PSScriptRoot '../../scripts/AQueenApiToken.ps1')
 $reviewAccounted = $PSBoundParameters.ContainsKey('ReviewMinutes')
 
 # --- guards ---------------------------------------------------------------
@@ -84,14 +86,14 @@ Write-Host ("  Precondition OK: target test is RED (exit {0}) — the defect is 
 function Start-AqueenRun {
     param([string]$ApiBase, [string]$Goal, [string]$WorkingDir)
     $body = @{ goal = $Goal; workingDir = ($WorkingDir -replace '\\', '/') } | ConvertTo-Json -Compress
-    return (Invoke-RestMethod -Method POST -Uri "$ApiBase/api/runs" -ContentType 'application/json' -Body $body).runId
+    return (Invoke-RestMethod -Method POST -Uri "$ApiBase/api/runs" -Headers (Get-AQueenApiHeaders -ApiBase $ApiBase) -ContentType 'application/json' -Body $body).runId
 }
 function Wait-AqueenRun {
     param([string]$ApiBase, [string]$RunId, [int]$TimeoutSec, [int]$PollSec)
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds $PollSec
-        try { $r = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId" }
+        try { $r = Invoke-RestMethod -Method GET -Uri "$ApiBase/api/runs/$RunId" -Headers (Get-AQueenApiHeaders -ApiBase $ApiBase) }
         catch { Write-Host "    [poll error: $($_.Exception.Message)]" -ForegroundColor DarkYellow; continue }
         # ADR-0021: a paused run waits for an owner who is not coming; stop waiting too.
         if ($r.status -in @('succeeded', 'failed', 'stopped', 'paused')) { return $r }
