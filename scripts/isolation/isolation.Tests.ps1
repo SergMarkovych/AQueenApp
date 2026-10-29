@@ -600,6 +600,82 @@ foreach ($bad in '\Git', 'D:Git', 'Git') {
 }
 Assert-Case "Get-IsolationDefaults -GitRoot 'D:\Git' accepted" { (Get-IsolationDefaults -GitRoot 'D:\Git').ScratchRoot -eq 'D:\Git\_aqueen-run-scratch' }
 
+Write-Host 'AB#871: GitRoot must be a local fixed-drive path'
+$notLocal = [ordered]@{
+    '\\server\share\Git' = 'UNC'
+    '\\?\D:\Git'         = 'device path'
+    '\\.\D:\Git'         = 'device path'
+    'Git\sub'            = 'relative'
+    'D:\Git\..\Windows'  = "'..'"
+}
+foreach ($scriptName in 'new-run-user.ps1', 'set-fs-boundary.ps1', 'spike-check.ps1') {
+    $path = Join-Path $PSScriptRoot $scriptName
+    foreach ($bad in $notLocal.Keys) {
+        Assert-Case "$scriptName : -GitRoot '$bad' rejected at binding" { -not (Test-ParamAccepts -ScriptPath $path -ParamName 'GitRoot' -Value $bad) }
+    }
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+    $topLevel = @($ast.EndBlock.Statements | ForEach-Object { $_.Extent.Text })
+    $dotIndex = [array]::FindIndex([string[]]$topLevel, [Predicate[string]] { param($s) $s -like "*IsolationCommon.ps1*" })
+    $assertIndex = [array]::FindIndex([string[]]$topLevel, [Predicate[string]] { param($s) $s -match '^Assert-IsolationLocalRoot -Path \$GitRoot -Cmdlet \$PSCmdlet$' })
+    Assert-Case "$scriptName : calls Assert-IsolationLocalRoot on -GitRoot right after loading IsolationCommon" { $dotIndex -ge 0 -and $assertIndex -eq $dotIndex + 1 }
+}
+foreach ($bad in $notLocal.Keys) {
+    Assert-Case "Get-IsolationDefaults -GitRoot '$bad' rejected" { $threw = $false; try { Get-IsolationDefaults -GitRoot $bad | Out-Null } catch { $threw = $true }; $threw }
+    Assert-Case "violations for '$bad' name the reason ($($notLocal[$bad]))" {
+        $r = @(Get-IsolationLocalRootViolations -Path $bad -SyntaxOnly)
+        $r.Count -ge 1 -and ($r -join ' ').Contains($notLocal[$bad])
+    }
+}
+
+$savedDrive = ${function:Get-IsolationDriveType}
+$savedSubst = ${function:Get-SubstDriveMap}
+$savedReparse = ${function:Get-IsolationReparseInfo}
+$script:fakeDriveType = 'Fixed'; $script:fakeSubst = @{}; $script:fakeReparse = @{}
+function Get-IsolationDriveType { param([string]$Root) $script:fakeDriveType }
+function Get-SubstDriveMap { $script:fakeSubst }
+function Get-IsolationReparseInfo { param([string]$Path) $script:fakeReparse[$Path] }
+function Invoke-LocalRootAssert { [CmdletBinding()] param([string]$Path) Assert-IsolationLocalRoot -Path $Path -Cmdlet $PSCmdlet }
+
+Assert-Case "violations: 'D:\Git' on a fixed, non-subst drive with no links -> none" { @(Get-IsolationLocalRootViolations -Path 'D:\Git').Count -eq 0 }
+Assert-Case "violations: 'D:\Git\' (trailing backslash) -> none" { @(Get-IsolationLocalRootViolations -Path 'D:\Git\').Count -eq 0 }
+Assert-Case "Assert-IsolationLocalRoot: 'D:\Git' passes" { Invoke-LocalRootAssert -Path 'D:\Git'; $true }
+Assert-Case "violations: 'D:\Git\.\x' is not canonical" { (@(Get-IsolationLocalRootViolations -Path 'D:\Git\.\x') -join ' ').Contains('canonical') }
+Assert-Case "violations: trailing dot or space ('D:\Git.', 'D:\Git ') is not canonical" { @('D:\Git.', 'D:\Git ').Where({ -not (@(Get-IsolationLocalRootViolations -Path $_) -join ' ').Contains('canonical') }).Count -eq 0 }
+Assert-Case "violations: 'D:/Git' (forward slash) rejected" { @(Get-IsolationLocalRootViolations -Path 'D:/Git').Count -ge 1 }
+Assert-Case "violations: 'D:Git' is drive-relative" { (@(Get-IsolationLocalRootViolations -Path 'D:Git') -join ' ').Contains('drive-relative') }
+Assert-Case "violations: '\Git' has no drive letter" { (@(Get-IsolationLocalRootViolations -Path '\Git') -join ' ').Contains('no drive letter') }
+Assert-Case "violations: 'D:\Git:ads' rejected" { @(Get-IsolationLocalRootViolations -Path 'D:\Git:ads').Count -ge 1 }
+$script:fakeDriveType = 'Network'
+Assert-Case 'violations: a mapped network drive is rejected' { (@(Get-IsolationLocalRootViolations -Path 'Z:\Git') -join ' ').Contains('network drive') }
+Assert-Case 'Assert-IsolationLocalRoot: a mapped network drive throws with the reason' {
+    $msg = ''; try { Invoke-LocalRootAssert -Path 'Z:\Git' } catch { $msg = $_.Exception.Message }
+    $msg.Contains("Z:\Git") -and $msg.Contains('network drive')
+}
+$script:fakeDriveType = 'NoRootDirectory'
+Assert-Case 'violations: a drive that does not exist is rejected' { (@(Get-IsolationLocalRootViolations -Path 'Q:\Git') -join ' ').Contains('NoRootDirectory') }
+$script:fakeDriveType = 'Removable'
+Assert-Case 'violations: a removable drive is rejected' { (@(Get-IsolationLocalRootViolations -Path 'E:\Git') -join ' ').Contains('not a fixed local volume') }
+$script:fakeDriveType = 'Fixed'; $script:fakeSubst = @{ 'S' = 'C:\elsewhere' }
+Assert-Case 'violations: a subst drive is rejected and names its target' { $t = @(Get-IsolationLocalRootViolations -Path 's:\Git') -join ' '; $t.Contains('subst') -and $t.Contains('C:\elsewhere') }
+Assert-Case 'violations: another drive is not affected by a subst on S:' { @(Get-IsolationLocalRootViolations -Path 'D:\Git').Count -eq 0 }
+$script:fakeSubst = @{}; $script:fakeReparse = @{ 'D:\Git' = [pscustomobject]@{ Target = 'C:\real' } }
+Assert-Case 'violations: GitRoot that is a junction/symlink is rejected and names the target' { $t = @(Get-IsolationLocalRootViolations -Path 'D:\Git') -join ' '; $t.Contains('junction') -and $t.Contains('C:\real') }
+Assert-Case 'violations: a junction on an ancestor of GitRoot is rejected' { (@(Get-IsolationLocalRootViolations -Path 'D:\Git\sub') -join ' ').Contains("'D:\Git'") }
+$script:fakeReparse = @{}
+Assert-Case 'violations: syntax failures skip the system checks (no drive/subst read on a UNC path)' {
+    $script:systemRead = $false
+    ${function:Get-IsolationDriveType} = { param([string]$Root) $script:systemRead = $true; 'Fixed' }
+    $null = Get-IsolationLocalRootViolations -Path '\\server\share\Git'
+    -not $script:systemRead
+}
+${function:Get-IsolationDriveType} = $savedDrive
+${function:Get-SubstDriveMap} = $savedSubst
+${function:Get-IsolationReparseInfo} = $savedReparse
+Assert-Case 'ConvertFrom-SubstOutput parses subst listing lines' {
+    $m = ConvertFrom-SubstOutput -Lines @('S:\: => C:\elsewhere', '', 'T:\: => D:\Some Dir')
+    $m.Count -eq 2 -and $m['S'] -eq 'C:\elsewhere' -and $m['T'] -eq 'D:\Some Dir'
+}
+
 Write-Host 'static guards'
 $mutating = @('New-LocalUser', 'Set-LocalUser', 'Enable-LocalUser', 'Remove-LocalUser', 'Add-LocalGroupMember', 'Remove-LocalGroupMember', 'New-ItemProperty', 'Remove-ItemProperty',
     'New-NetFirewallRule', 'Remove-NetFirewallRule', 'Remove-CimInstance', 'Write-HostSecretFile', 'Invoke-AclPlanItem', 'icacls', 'icacls.exe')

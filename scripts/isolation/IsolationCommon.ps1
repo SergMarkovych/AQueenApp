@@ -48,7 +48,7 @@ function Get-IsolationDefaults {
     [OutputType([hashtable])]
     param(
         [ValidateNotNullOrEmpty()]
-        [ValidateScript({ [IO.Path]::IsPathFullyQualified($_) })]
+        [ValidateScript({ Assert-IsolationRootSyntax -Path $_ })]
         [string]$GitRoot = $script:AqIsolation.GitRoot
     )
 
@@ -119,6 +119,128 @@ function Assert-CanApply {
     if (-not (Test-IsElevated)) {
         $exception = [System.UnauthorizedAccessException]::new("This step needs an elevated shell ($Reason). Re-run as administrator, or add -WhatIf to only print the plan.")
         $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new($exception, 'AqIsolationNotElevated', 'PermissionDenied', $null))
+    }
+}
+
+# ---------------------------------------------------------------------------- GitRoot: local fixed drive only (AB#871)
+
+function Get-IsolationDriveType {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Root)
+    [IO.DriveInfo]::new($Root).DriveType.ToString()
+}
+
+function ConvertFrom-SubstOutput {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory)][AllowEmptyString()][AllowEmptyCollection()][string[]]$Lines)
+    $map = @{}
+    foreach ($line in $Lines) {
+        if ("$line" -match '^(?<letter>[A-Za-z]):\\: => (?<target>.+)$') { $map[$Matches.letter.ToUpperInvariant()] = $Matches.target.Trim() }
+    }
+    $map
+}
+
+function Get-SubstDriveMap {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+    $output = @(& subst.exe 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) {
+        throw "subst.exe failed (exit $LASTEXITCODE), so a subst drive cannot be ruled out: $($output -join ' ')"
+    }
+    ConvertFrom-SubstOutput -Lines $output
+}
+
+function Get-IsolationReparseInfo {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item -or -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+    [pscustomobject]@{ Target = "$($item.LinkTarget)" }
+}
+
+function Get-IsolationLocalRootViolations {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Path,
+        [switch]$SyntaxOnly
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return 'is empty' }
+    $syntax = [System.Collections.Generic.List[string]]::new()
+    if ($Path -match '^[\\/]{2}[?.][\\/]' -or $Path -match '^[\\/]\?\?[\\/]') {
+        $syntax.Add('is a Win32 device path (\\?\, \\.\ or \??\ prefix); pass the plain drive path, e.g. D:\Git')
+    } elseif ($Path -match '^[\\/]{2}') {
+        $syntax.Add('is a UNC network path (\\server\share); the boundary must be on a local fixed drive')
+    } elseif ($Path -match '^[A-Za-z]:(?![\\/])') {
+        $syntax.Add("is drive-relative (no '\' after the drive letter); pass an absolute path like D:\Git")
+    } elseif ($Path -match '^[\\/]') {
+        $syntax.Add('has no drive letter (root-relative); pass an absolute path like D:\Git')
+    } elseif ($Path -notmatch '^[A-Za-z]:') {
+        $syntax.Add('is a relative path; pass an absolute path like D:\Git')
+    }
+    if ($Path -match '(^|[\\/])\.\.([\\/]|$)') {
+        $syntax.Add("contains a '..' segment; pass the resolved path")
+    }
+    if ($Path.Length -gt 2 -and $Path.Substring(2) -match '[:*?"<>|]') {
+        $syntax.Add("contains ':', '*', '?', '`"', '<', '>' or '|' after the drive letter (alternate data stream or wildcard)")
+    }
+    if ($syntax.Count -eq 0) {
+        $full = [IO.Path]::GetFullPath($Path)
+        if (-not [string]::Equals($full.TrimEnd('\'), $Path.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+            $syntax.Add("is not in canonical form (Windows resolves it to '$full'); pass that path with '\' separators")
+        }
+    }
+    if ($syntax.Count -gt 0 -or $SyntaxOnly) { return $syntax.ToArray() }
+
+    $root = $Path.Substring(0, 3)
+    $driveType = Get-IsolationDriveType -Root $root
+    if ($driveType -eq 'Network') {
+        return "is on a mapped network drive ($root); the boundary must be on a local fixed drive"
+    }
+    if ($driveType -ne 'Fixed') {
+        return "is on drive $root of type $driveType, not a fixed local volume"
+    }
+    $substTarget = (Get-SubstDriveMap)[$root.Substring(0, 1).ToUpperInvariant()]
+    if ($substTarget) {
+        return "is on a subst drive ($root => $substTarget); pass the real path under $substTarget"
+    }
+    $segments = $Path.TrimEnd('\').Substring(3).Split('\')
+    $current = $root.TrimEnd('\')
+    foreach ($segment in $segments) {
+        $current = $current + '\' + $segment
+        $link = Get-IsolationReparseInfo -Path $current
+        if ($null -ne $link) {
+            $target = if ($link.Target) { $link.Target } else { 'an unknown target' }
+            return "goes through '$current', a junction/symlink/mount point to $target; ACLs would land on the link target, pass the real path"
+        }
+    }
+}
+
+function Assert-IsolationRootSyntax {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    $violations = @(Get-IsolationLocalRootViolations -Path $Path -SyntaxOnly)
+    if ($violations.Count -gt 0) {
+        throw [System.ArgumentException]::new("-GitRoot '$Path' $($violations -join '; ').")
+    }
+    $true
+}
+
+function Assert-IsolationLocalRoot {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Path,
+        [Parameter(Mandatory)][System.Management.Automation.PSCmdlet]$Cmdlet
+    )
+    $violations = @(Get-IsolationLocalRootViolations -Path $Path)
+    if ($violations.Count -gt 0) {
+        $exception = [System.ArgumentException]::new("-GitRoot '$Path' $($violations -join '; '). The ACL boundary must be a real directory on a local fixed drive.")
+        $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new($exception, 'AqIsolationGitRootNotLocal', 'InvalidArgument', $Path))
     }
 }
 
@@ -1235,7 +1357,7 @@ function Get-SpikeDenyWriteDirs {
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
-        [Parameter(Mandatory)][ValidateScript({ [IO.Path]::IsPathFullyQualified($_) })][string]$GitRoot,
+        [Parameter(Mandatory)][ValidateScript({ Assert-IsolationRootSyntax -Path $_ })][string]$GitRoot,
         [Parameter(Mandatory)][string]$SiblingRepo,
         [Parameter(Mandatory)][string]$ScratchRoot,
         [Parameter(Mandatory)][string]$AQueenProjectDir
