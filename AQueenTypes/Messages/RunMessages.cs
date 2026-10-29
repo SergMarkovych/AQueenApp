@@ -122,6 +122,9 @@ namespace AQueen.Messages
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string FollowsRunId { get; set; }
 
+        // ADR-0025: what the owner asked the run to do: fix-bug or add-feature.
+        public TaskKind Kind { get; set; }
+
         // ADR-0025 Ship: Kept / Discarded, the task's branch and the branch the folder was on
         // before Keep, and when. All null (omitted) while the task is not kept yet.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

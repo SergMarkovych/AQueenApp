@@ -3,6 +3,7 @@ using AQueen.App.Business.Project;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
 
@@ -25,6 +26,9 @@ public static partial class ServicesExtensions
 
         // ADR-0023: the Queen's project-default risk hint. Stateless over the two singletons above.
         services.AddSingleton<IRunRiskHintSource, ProjectRiskHintSource>();
+
+        // ADR-0025: the IDE Ant's task kind for a run. Stateless over the run index.
+        services.AddSingleton<IRunTaskKindSource, RunIndexTaskKindSource>();
 
         // AB#839: the Queen's and the Light-lane auditor's acceptance summary for the run list.
         services.AddSingleton<IRunAcceptanceRecorder, RunIndexAcceptanceRecorder>();

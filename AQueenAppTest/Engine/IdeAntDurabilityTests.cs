@@ -73,9 +73,9 @@ namespace AQueen.Tests.Engine
 
             var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEquivalent(
-                new[] { (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
+                new[] { (0, "task-kind-seal"), (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
                 journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
-                "Pass 1 must journal the step-0 baseline + observe, step 1's clock/model/compensation-snapshot/action/verify (AB#529: a side-effecting edit captures its before-image), and step 2's clock (written before the step-2 model call faults).");
+                "Pass 1 must journal the step-0 task-kind seal, baseline + observe, step 1's clock/model/compensation-snapshot/action/verify (AB#529: a side-effecting edit captures its before-image), and step 2's clock (written before the step-2 model call faults).");
 
             // Pass 2 (resume): re-invoke RunAsync with the SAME runId + SAME RunStore.
             // The journaled step-1 activities replay from disk — the edit handler is
@@ -429,9 +429,9 @@ namespace AQueen.Tests.Engine
 
             var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEquivalent(
-                new[] { (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model"), (1, "ask_owner"), (2, "clock") },
+                new[] { (0, "task-kind-seal"), (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model"), (1, "ask_owner"), (2, "clock") },
                 journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
-                "Pass 1 must journal the step-0 baseline + observe, step 1's clock/model/ask_owner, and step 2's clock (written before the step-2 model call faults).");
+                "Pass 1 must journal the step-0 task-kind seal, baseline + observe, step 1's clock/model/ask_owner, and step 2's clock (written before the step-2 model call faults).");
 
             // Pass 2 (resume): SAME runId + SAME RunStore. The journaled step-1 model
             // and ask_owner activities replay from disk — the awaiter is NOT called
@@ -482,7 +482,7 @@ namespace AQueen.Tests.Engine
 
             var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEquivalent(
-                new[] { (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model"), (1, "approval"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
+                new[] { (0, "task-kind-seal"), (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model"), (1, "approval"), (1, "compensation-snapshot"), (1, "action"), (1, "verify"), (2, "clock") },
                 journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
                 "Pass 1 must journal step 1's approval BEFORE its compensation-snapshot and action — the gate decision is durable.");
 
@@ -615,9 +615,9 @@ namespace AQueen.Tests.Engine
 
             var journalAfterPass1 = await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEquivalent(
-                new[] { (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model") },
+                new[] { (0, "task-kind-seal"), (0, "test-suite-baseline"), (0, "baseline"), (1, "clock"), (1, "model") },
                 journalAfterPass1.Select(e => (e.StepNumber, e.Kind)).ToArray(),
-                "An un-resolved ask_owner is NOT journaled: only the step-0 baseline + observe and step 1's clock/model are present (the await died before the ask_owner append).");
+                "An un-resolved ask_owner is NOT journaled: only the step-0 task-kind seal, baseline + observe and step 1's clock/model are present (the await died before the ask_owner append).");
 
             // Pass 2 (resume): SAME runId + SAME RunStore. Step 1's clock + model
             // replay from disk, but the un-journaled ask_owner re-executes LIVE — the
@@ -696,7 +696,7 @@ namespace AQueen.Tests.Engine
 
             public RunRecord Get(string runId) => _records.Find(r => r.RunId == runId);
 
-            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null)
+            public RunRecord Register(string goal, string workingDir, string channelId = null, DomainContext domain = null, AQueen.Types.Enums.RunMode mode = AQueen.Types.Enums.RunMode.Governed, string projectId = null, AQueen.Types.Enums.RunSource? source = null, Guid? inboxMessageId = null, string idempotencyKey = null, string followsRunId = null, AQueen.Types.Enums.TaskKind kind = AQueen.Types.Enums.TaskKind.FixBug)
                 => throw new NotSupportedException();
 
             public RunRecord FindByIdempotencyKey(string idempotencyKey) => throw new NotSupportedException();

@@ -68,6 +68,10 @@ namespace AQueen.Messages
         public Duration Timeout { get; set; }
 
         public IReadOnlyList<RunModeLimitsMessage> Modes { get; set; }
+
+        // ADR-0025: whether a task may be started as "Add a feature" (FeatureTasks:Enabled), so the
+        // New task dialog offers the choice only then.
+        public bool FeatureTasksEnabled { get; set; }
     }
 
     public class RunModeLimitsMessage

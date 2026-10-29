@@ -283,6 +283,20 @@
           <textarea id="goal" class="input" name="goal" rows="3" maxlength="2000" required></textarea>
         </div>
 
+        <fieldset id="task-kind" class="pick task-kind spaced" hidden>
+          <legend>What kind of task?</legend>
+          <label class="pick-opt">
+            <input type="radio" name="kind" value="fix-bug" checked>
+            <span class="n">Fix a bug</span>
+            <span class="k">Make the failing tests pass.</span>
+          </label>
+          <label class="pick-opt">
+            <input type="radio" name="kind" value="add-feature">
+            <span class="n">Add a feature</span>
+            <span class="k">Build what the goal asks for, with new tests that prove it.</span>
+          </label>
+        </fieldset>
+
         <p id="task-dirty" class="prefill-note task-dirty" hidden></p>
         <p id="task-limits" class="hint task-limits" hidden></p>
 

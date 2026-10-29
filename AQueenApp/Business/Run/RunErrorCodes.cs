@@ -83,6 +83,12 @@ namespace AQueen.App.Business.Run
         // A Discard of this task did not finish; it must be finished before a Keep.
         public const string ShipDiscardUnfinished = "ERRRUN025";
 
+        // ADR-0025: kind is neither "fix-bug" nor "add-feature" (400).
+        public const string UnknownTaskKind = "ERRRUN026";
+
+        // ADR-0025: kind "add-feature" while FeatureTasks:Enabled is off (400).
+        public const string FeatureTasksOff = "ERRRUN027";
+
         public static bool IsShipRefusal(string code) => code is ShipRunActive or ShipNothingChanged or ShipNotGitRepo
             or ShipDetachedHead or ShipGitBusy or ShipNoCommit or ShipConfirmRequired or ShipFilesEdited or ShipFolderBusy
             or ShipGitFailed or ShipRecordsUnverified or ShipBranchMoved or ShipInProgress or ShipDiscardUnfinished;

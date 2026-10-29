@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 
 namespace AQueen.Types.Enums;
 
-// Two converter shims so each enum picks its own JSON naming policy via attribute.
+// Converter shims so each enum picks its own JSON naming policy via attribute.
 public sealed class SnakeCaseLowerEnumConverter<TEnum> : JsonStringEnumConverter<TEnum>
     where TEnum : struct, Enum
 {
@@ -14,6 +14,12 @@ public sealed class CamelCaseEnumConverter<TEnum> : JsonStringEnumConverter<TEnu
     where TEnum : struct, Enum
 {
     public CamelCaseEnumConverter() : base(JsonNamingPolicy.CamelCase) { }
+}
+
+public sealed class KebabCaseLowerEnumConverter<TEnum> : JsonStringEnumConverter<TEnum>
+    where TEnum : struct, Enum
+{
+    public KebabCaseLowerEnumConverter() : base(JsonNamingPolicy.KebabCaseLower) { }
 }
 
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<ActionKind>))]
@@ -162,6 +168,39 @@ public enum RunMode
 {
     Governed,
     APrime,
+}
+
+// ADR-0025: what the owner asked the run to do, chosen at start: "Fix a bug" (fix-bug, the
+// default and what every run did before kinds existed) or "Add a feature" (add-feature).
+[JsonConverter(typeof(KebabCaseLowerEnumConverter<TaskKind>))]
+public enum TaskKind
+{
+    FixBug = 0,
+    AddFeature = 1,
+}
+
+// ADR-0025: the wire names of TaskKind on the run-start request and the run.
+public static class TaskKindNames
+{
+    public const string FixBug = "fix-bug";
+
+    public const string AddFeature = "add-feature";
+
+    public static bool TryParse(string value, out TaskKind kind)
+    {
+        switch (value)
+        {
+            case FixBug:
+                kind = TaskKind.FixBug;
+                return true;
+            case AddFeature:
+                kind = TaskKind.AddFeature;
+                return true;
+            default:
+                kind = TaskKind.FixBug;
+                return false;
+        }
+    }
 }
 
 // AB#836: where a run was started from, persisted at Register so run history can
