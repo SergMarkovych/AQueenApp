@@ -74,11 +74,11 @@ internal sealed class CriterionCommands
     private readonly Func<string, CancellationToken, Task<CriterionRun>> _run;
     private readonly string _workingDir;
     private readonly TestSuiteBaseline _suite;
-    private readonly Dictionary<(string Command, int Generation), CriterionRun> _runs = [];
-    private readonly Dictionary<(string Command, int Generation), string> _failures = [];
+    private readonly TreeMemo<CriterionRun> _runs;
+    private readonly TreeMemo<string> _failures;
     private readonly Dictionary<(bool Strict, int Generation), IReadOnlyList<string>> _projectViolations = [];
     private readonly Func<string, CancellationToken, Task<CanaryVerdict>> _canary;
-    private readonly Dictionary<(string Command, int Generation), CanaryVerdict> _canaries = [];
+    private readonly TreeMemo<CanaryVerdict> _canaries;
     private readonly TreeGeneration _generation;
 
     private CriterionCommands(
@@ -103,6 +103,9 @@ internal sealed class CriterionCommands
         _suite = suite ?? TestSuiteBaseline.None;
         _canary = canary;
         _generation = generation;
+        _runs = new TreeMemo<CriterionRun>(generation);
+        _failures = new TreeMemo<string>(generation);
+        _canaries = new TreeMemo<CanaryVerdict>(generation);
     }
 
     public static TimeSpan DefaultRunTimeout { get; } = new ContractBudgetOptions().CriterionRunTimeout;
@@ -145,7 +148,6 @@ internal sealed class CriterionCommands
         }
 
         var command = TestBaseline.NormalizeCommand(check.Command);
-        var key = (command, _generation.Value);
         var plain = _plainTestCommands.Contains(command);
         if (plain && !check.RequireBaselineTests)
         {
@@ -159,14 +161,10 @@ internal sealed class CriterionCommands
 
         if (check.RequireBaselineTests && plain && _testExitCode != check.Expected)
         {
-            return Fail(key, $"the test command exited {_testExitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}, expected {check.Expected}");
+            return Fail(command, $"the test command exited {_testExitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}, expected {check.Expected}");
         }
 
-        if (!_runs.TryGetValue(key, out var run))
-        {
-            run = await _run(check.Command.Trim(), ct).ConfigureAwait(false);
-            _runs[key] = run;
-        }
+        var run = await _runs.GetOrRunAsync(command, t => _run(check.Command.Trim(), t), ct).ConfigureAwait(false);
 
         if (!check.RequireBaselineTests)
         {
@@ -176,23 +174,19 @@ internal sealed class CriterionCommands
         var listing = _suite.ListingFor(command);
         if (BaselineShortfall(run, check.Expected, listing, _suite.StartRunFor(command)) is { } shortfall)
         {
-            return Fail(key, shortfall);
+            return Fail(command, shortfall);
         }
 
         // An empty listing (no test at run start) keeps the unavailable-listing fallback.
         if (ProjectViolations(strict: listing is not { Listed: true, Tests.Count: > 0 }) is { Count: > 0 } violations)
         {
-            return Fail(key, "a project file changed which tests are built or run: " + string.Join("; ", violations));
+            return Fail(command, "a project file changed which tests are built or run: " + string.Join("; ", violations));
         }
 
         // AB#868: last, as it builds a copy of the tree: the tests' Assert must still fail.
-        if (!_canaries.TryGetValue(key, out var canary))
-        {
-            canary = await _canary(check.Command.Trim(), ct).ConfigureAwait(false);
-            _canaries[key] = canary;
-        }
+        var canary = await _canaries.GetOrRunAsync(command, t => _canary(check.Command.Trim(), t), ct).ConfigureAwait(false);
 
-        return canary.Outcome != CanaryOutcome.NotHeld || Fail(key, canary.Reason);
+        return canary.Outcome != CanaryOutcome.NotHeld || Fail(command, canary.Reason);
     }
 
     // AB#868: the assertion canary of this check's command in the current tree generation, null
@@ -203,7 +197,7 @@ internal sealed class CriterionCommands
         ArgumentNullException.ThrowIfNull(check);
         return string.IsNullOrWhiteSpace(check.Command)
             ? null
-            : _canaries.GetValueOrDefault((TestBaseline.NormalizeCommand(check.Command), _generation.Value));
+            : _canaries[check.Command];
     }
 
     // Why the last grading of this check's command in the current tree generation failed, null
@@ -214,7 +208,7 @@ internal sealed class CriterionCommands
         ArgumentNullException.ThrowIfNull(check);
         return string.IsNullOrWhiteSpace(check.Command)
             ? null
-            : _failures.GetValueOrDefault((TestBaseline.NormalizeCommand(check.Command), _generation.Value));
+            : _failures[check.Command];
     }
 
     // AB#861: null when the run kept the run-start suite: it exited expected, at least one test
@@ -469,9 +463,9 @@ internal sealed class CriterionCommands
         return violations;
     }
 
-    private bool Fail((string Command, int Generation) key, string reason)
+    private bool Fail(string command, string reason)
     {
-        _failures[key] = reason;
+        _failures[command] = reason;
         return false;
     }
 }

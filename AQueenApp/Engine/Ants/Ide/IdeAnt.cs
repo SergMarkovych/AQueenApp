@@ -1489,9 +1489,9 @@ public sealed class IdeAnt : IExecutionAnt
     // against an already-mutated working dir.
     // Each run is bounded by runTimeout, read when the run starts: the smaller of the
     // criterion run cap and the run's remaining time limit.
-    // AB#881: a run graded at a later tree generation than the instance was made at (after
-    // run_tests) gets its own kind, "<kind><command> @tree<generation>", so it runs live and a
-    // resume replays it; the kind of a run at the instance's own generation is unchanged.
+    // AB#881: the kinds come from TreeGeneration.JournalKindOf: a run graded at a later tree
+    // generation than the instance was made at (after run_tests) gets its own kind, so it runs
+    // live and a resume replays it; the kind at the instance's own generation is unchanged.
     private CriterionCommands JournaledCriterionCommands(
         RunJournalContext journal,
         ExecutionContract contract,
@@ -1503,21 +1503,18 @@ public sealed class IdeAnt : IExecutionAnt
     {
         var workingDir = contract.Environment.WorkingDir;
         var madeAt = generation.Value;
-        string KindOf(string kind, string command)
-            => kind + TestBaseline.NormalizeCommand(command)
-                + (generation.Value == madeAt ? string.Empty : " @tree" + generation.Value.ToString(CultureInfo.InvariantCulture));
 
         return CriterionCommands.For(contract, testExitCode, async (command, token) =>
         {
             var (run, _) = await journal
-                .RunActivityAsync(step, KindOf(CriterionRunKind, command),
+                .RunActivityAsync(step, generation.JournalKindOf(CriterionRunKind, command, madeAt),
                     t => CriterionCommands.RunAsync(_launcher, command, workingDir, runTimeout(), t), token)
                 .ConfigureAwait(false);
             return run;
         }, suite, async (command, token) =>
         {
             var (canary, _) = await journal
-                .RunActivityAsync(step, KindOf(AssertionCanaryKind, command),
+                .RunActivityAsync(step, generation.JournalKindOf(AssertionCanaryKind, command, madeAt),
                     t => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;

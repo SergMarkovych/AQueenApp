@@ -73,6 +73,23 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CanaryOutcome.Held, commands.CanaryOf(check).Outcome);
         }
 
+        [TestMethod]
+        public void JournalKindOf_IsUnsuffixedAtTheStepsGeneration_AndNamesALaterOne()
+        {
+            // Arrange
+            var generation = new TreeGeneration();
+            generation.Advance();
+            var madeAt = generation.Value;
+
+            // Act
+            var atMadeAt = generation.JournalKindOf("criterion-run ", "dotnet   test", madeAt);
+            generation.Advance();
+            var later = generation.JournalKindOf("criterion-run ", "dotnet   test", madeAt);
+
+            // Assert
+            Assert.AreEqual(("criterion-run dotnet test", "criterion-run dotnet test @tree2"), (atMadeAt, later));
+        }
+
         private (CriterionCommands Commands, ExitCodeCheck Check, Counts Counts, TreeGeneration Generation) Build(Func<int, CanaryOutcome> canaryAt)
         {
             var contract = ContractFactory.IdeContract(_root);
