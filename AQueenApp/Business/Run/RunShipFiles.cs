@@ -104,7 +104,7 @@ namespace AQueen.App.Business.Run
             foreach (var entry in ControlPlaneLedger.ExecutionSteps(ledger))
             {
                 if (entry.ActualResult.Status != ActionResultStatus.Ok
-                    || entry.ChosenAction.Kind is not (ActionKind.EditFile or ActionKind.ReplaceInFile)
+                    || entry.ChosenAction.Kind is not (ActionKind.EditFile or ActionKind.ReplaceInFile or ActionKind.CreateFile)
                     || entry.ChosenAction.Input.ValueKind != JsonValueKind.Object
                     || !entry.ChosenAction.Input.TryGetProperty("path", out var path)
                     || path.ValueKind != JsonValueKind.String)

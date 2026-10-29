@@ -11,10 +11,16 @@ namespace AQueen.Types.Ledger;
 // line endings survive the round-trip. Written to compensation.jsonl, one line
 // per snapshot; file order is chronological. Mirrors ActivityJournalEntry —
 // record only, no behavior.
+//
+// AB#867: CreatedDirectories lists the target's ancestor directories (working-dir
+// relative, '/'-separated, deepest first) that did not exist when the snapshot was
+// taken, so rollback can remove the ones the action created once they are empty.
+// Null on entries written before it existed and when every ancestor existed.
 public sealed record CompensationEntry(
     Ulid RunId,
     int StepNumber,
     string FilePath,
     string? PriorContentBase64,
     bool ExistedBefore,
-    DateTimeOffset RecordedAt);
+    DateTimeOffset RecordedAt,
+    IReadOnlyList<string>? CreatedDirectories = null);

@@ -50,7 +50,7 @@ namespace AQueen.Tests.Engine
                 .Select(f => f.Pattern.GetProperty("kind").GetString())
                 .ToList();
 
-            CollectionAssert.AreEqual(new[] { "edit_file", "replace_in_file" }, writeKinds);
+            CollectionAssert.AreEqual(new[] { "edit_file", "replace_in_file", "create_file" }, writeKinds);
             CollectionAssert.AreEqual(writeKinds, forbiddenKinds);
             Assert.IsTrue(
                 contract.ForbiddenActions.All(f => string.Equals(
@@ -96,7 +96,7 @@ namespace AQueen.Tests.Engine
             var contract = planner.Plan("g", _tempDir, Ulid.New());
             var writeToolCount = contract.AllowedActions.Count(a => a.ToolClass == ToolClass.Write);
 
-            Assert.AreEqual(3, writeToolCount, "edit_file, replace_in_file and ask_owner are write-class.");
+            Assert.AreEqual(4, writeToolCount, "edit_file, replace_in_file, create_file and ask_owner are write-class.");
             Assert.AreEqual(0, contract.ForbiddenActions.Count);
         }
     }

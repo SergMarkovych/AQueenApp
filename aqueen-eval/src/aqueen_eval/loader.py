@@ -197,10 +197,11 @@ def _parse_contract(d: dict) -> Contract:
 # Edit action kinds observed in real run-trees under AQueenApp/runs/*/ledger.jsonl
 # (the loader's verified corpus): `edit_file` carries the full file body in
 # oldContent/newContent; `replace_in_file` carries the changed fragment in
-# oldString/newString. Other kinds (read_file, run_tests, list_files, dir, file,
-# ask_owner) make no file change. Kept as a set so an as-yet-unseen edit kind can
-# be added without touching the parser.
-_EDIT_KINDS = {"edit_file", "replace_in_file"}
+# oldString/newString; `create_file` (AB#867) carries the whole new file in
+# `content` and has no before-image. Other kinds (read_file, run_tests, list_files,
+# dir, file, ask_owner) make no file change. Kept as a set so an as-yet-unseen edit
+# kind can be added without touching the parser.
+_EDIT_KINDS = {"edit_file", "replace_in_file", "create_file"}
 
 
 def _extract_file_edit(action: dict) -> FileEdit | None:
@@ -215,6 +216,8 @@ def _extract_file_edit(action: dict) -> FileEdit | None:
     new_content = inp.get("newContent")
     if new_content is None:
         new_content = inp.get("newString")
+    if new_content is None:
+        new_content = inp.get("content")
     if not path or new_content is None:
         return None
     old_content = inp.get("oldContent")

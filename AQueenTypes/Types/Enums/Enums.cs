@@ -33,6 +33,10 @@ public enum ActionKind
     // it to ask the owner a free-text question mid-run; the IdeAnt loop resolves it
     // via IRunInputAwaiter rather than the action dispatcher. Wire name: ask_owner.
     AskOwner,
+
+    // AB#867: adds a NEW file (wire name create_file). Refuses a path that already
+    // exists, so it never bypasses edit_file's compare-and-swap.
+    CreateFile,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<AutonomyLevel>))]

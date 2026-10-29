@@ -605,6 +605,78 @@ public class LedgerDiffSnapshotterTests
         Assert.AreEqual(0, snapshot.Entries.Count);
     }
 
+    // AB#867: a created file is an Added entry with no before-image.
+    [TestMethod]
+    public void Compute_CreateFile_IsAdded()
+    {
+        var ledger = new[] { CreateEntry("src/Invoice.cs", "class Invoice { }\n") };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        var e = snapshot.Entries[0];
+        Assert.AreEqual("src/Invoice.cs", e.Path);
+        Assert.AreEqual(DiffStatus.Added, e.Status);
+        Assert.AreEqual(string.Empty, e.BeforeContent);
+        Assert.AreEqual(string.Empty, e.BeforeHash);
+        Assert.AreEqual("class Invoice { }\n", e.AfterContent);
+        Assert.AreEqual(HashOf("class Invoice { }\n"), e.AfterHash);
+    }
+
+    // The created content is a known base, so a later replace replays on it and the
+    // file stays Added with its final content.
+    [TestMethod]
+    public void Compute_CreateThenReplace_IsAddedWithTheFinalContent()
+    {
+        var ledger = new[]
+        {
+            CreateEntry("src/Invoice.cs", "int total = 1;\n"),
+            ReplaceEntry("src/Invoice.cs", "int total = 1;", "int total = 2;", "int total = 2;\n"),
+        };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(1, snapshot.Entries.Count);
+        Assert.AreEqual(DiffStatus.Added, snapshot.Entries[0].Status);
+        Assert.AreEqual("int total = 2;\n", snapshot.Entries[0].AfterContent);
+    }
+
+    [TestMethod]
+    public void Compute_FailedCreateFile_IsIgnored()
+    {
+        var ledger = new[] { CreateEntry("src/Invoice.cs", "class Invoice { }", ok: false) };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    // A reported hash that disagrees with the input content means the snapshotter
+    // cannot say what is on disk, so the entry is dropped rather than fabricated.
+    [TestMethod]
+    public void Compute_CreateFileWhoseReportedHashDisagrees_IsDropped()
+    {
+        var ledger = new[] { CreateEntry("src/Invoice.cs", "class Invoice { }", writtenContent: "something else") };
+
+        var snapshot = _sut.Compute(_runId, ledger);
+
+        Assert.AreEqual(0, snapshot.Entries.Count);
+    }
+
+    private ExecutionLedgerEntry CreateEntry(string path, string content, bool ok = true, string writtenContent = null)
+    {
+        var written = writtenContent ?? content;
+        var input = JsonSerializer.SerializeToElement(new { path, content });
+        var output = JsonSerializer.SerializeToElement(new
+        {
+            path,
+            bytesWritten = Encoding.UTF8.GetByteCount(written),
+            sha256 = HashOf(written),
+            created = true,
+        });
+        return BuildEntry(ActionKind.CreateFile, input, ok, output);
+    }
+
     private ExecutionLedgerEntry RangedReadEntry(string path, string content)
     {
         var input = JsonSerializer.SerializeToElement(new { path, limit = 200 });

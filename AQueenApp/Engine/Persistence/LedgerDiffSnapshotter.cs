@@ -15,7 +15,7 @@ namespace AQueen.App.Engine.Persistence;
 // grouped by a normalized key (separators, "." segments, and case on Windows)
 // so aliases of one file share state; DiffEntry.Path keeps the first spelling.
 //
-// edit_file carries whole-file content in its input. replace_in_file carries
+// edit_file and create_file carry whole-file content in their input. replace_in_file carries
 // only a snippet, so it is replayed (with the handler's own find/replace) on
 // top of the last content known to be on disk for that path: a complete
 // read_file output, an edit_file write, or an earlier replayed replace. A
@@ -61,6 +61,23 @@ public sealed class LedgerDiffSnapshotter : IDiffSnapshotter
                         var newContent = TryGetString(input, "newContent") ?? string.Empty;
                         Record(perPath, order, stale, key, path, oldContent, newContent);
                         SetKnown(knownContent, key, WrittenEditContent(knownContent, key, oldContent, newContent, output));
+                        break;
+                    }
+
+                // AB#867: the file did not exist, so it is Added from an empty before-image.
+                // The created content is checked against the handler's reported hash, and
+                // a mismatch drops the entry rather than reporting content not on disk.
+                case ActionKind.CreateFile:
+                    {
+                        var content = TryGetString(input, "content");
+                        if (content is null || !MatchesWritten(output, content))
+                        {
+                            knownContent.Remove(key);
+                            stale.Add(key);
+                            break;
+                        }
+                        Record(perPath, order, stale, key, path, string.Empty, content);
+                        knownContent[key] = content;
                         break;
                     }
 

@@ -28,7 +28,7 @@ public static class RuleOfTwo
 
         var gated = contract.HumanGatePolicy?.RequireApprovalFor ?? [];
         var ungated = actions
-            .Where(a => IsStateChanging(a, capabilities) && !gated.Contains(a.Kind))
+            .Where(a => IsStateChanging(a, capabilities) && !ApprovalGating.IsGated(gated, a.Kind))
             .Select(a => a.Kind)
             .Distinct()
             .ToList();
