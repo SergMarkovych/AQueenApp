@@ -190,7 +190,8 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IProcessLauncher>(),
             sp.GetRequiredService<IKnownTestsLister>(),
             sp.GetRequiredService<IRunStartBaseline>(),
-            sp.GetRequiredService<IAntPromptTemplateResolver>()));
+            sp.GetRequiredService<IAntPromptTemplateResolver>(),
+            sp.GetRequiredService<ITestEditPolicy>()));
 
         // ADR-0025 D3: the IDE Ant's prompt template per task kind. Singleton: stateless over the
         // FeatureTasks options and the singleton task-kind source (AddRunInfrastructure).

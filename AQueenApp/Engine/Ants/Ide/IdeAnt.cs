@@ -131,6 +131,9 @@ public sealed class IdeAnt : IExecutionAnt
     // ADR-0025 D3: the prompt template of the run's task kind, resolved once per run.
     private readonly IAntPromptTemplateResolver _prompts;
 
+    // ADR-0025 AD-1: whether the contract lets the run add tests (null: the contract alone says).
+    private readonly ITestEditPolicy? _testEditPolicy;
+
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
     // (the pure-spine path stays byte-identical — the delegate is never called).
@@ -167,10 +170,11 @@ public sealed class IdeAnt : IExecutionAnt
         IProcessLauncher? processLauncher = null,
         IKnownTestsLister? knownTestsLister = null,
         IRunStartBaseline? runStartBaseline = null,
-        IAntPromptTemplateResolver? promptTemplates = null)
+        IAntPromptTemplateResolver? promptTemplates = null,
+        ITestEditPolicy? testEditPolicy = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
             inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
-            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline, promptTemplates)
+            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline, promptTemplates, testEditPolicy)
     {
     }
 
@@ -228,7 +232,8 @@ public sealed class IdeAnt : IExecutionAnt
         IProcessLauncher? processLauncher = null,
         IKnownTestsLister? knownTestsLister = null,
         IRunStartBaseline? runStartBaseline = null,
-        IAntPromptTemplateResolver? promptTemplates = null)
+        IAntPromptTemplateResolver? promptTemplates = null,
+        ITestEditPolicy? testEditPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -253,6 +258,7 @@ public sealed class IdeAnt : IExecutionAnt
         _runStartBaseline = runStartBaseline ?? new JournaledRunStartBaseline(
             runStore, _launcher, knownTestsLister ?? new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, _launcher), _criterionRunTimeout);
         _prompts = promptTemplates ?? FixBugPrompts.Instance;
+        _testEditPolicy = testEditPolicy;
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -318,7 +324,7 @@ public sealed class IdeAnt : IExecutionAnt
     // flag say now. A sealed feature run whose flag was turned off throws (For) before any step.
     private async Task<IAntPromptTemplate> SealedPromptsAsync(ExecutionContract contract, CancellationToken ct)
     {
-        var testsCanBeAdded = ContractTestAdditions.Allowed(contract);
+        var testsCanBeAdded = ContractTestAdditions.Allowed(contract, _testEditPolicy);
         var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
         var (seal, _) = await journal
             .RunActivityAsync(0, TaskKindSealKind, _ =>

@@ -177,11 +177,15 @@ namespace AQueen.Tests.Engine
                 };
             }
 
-            // A contract that lets the run add new tests (ADR-0022 §8 add-only test edits).
+            // A contract that lets the run add new tests (ADR-0025 AD-1 add-only test edits). The
+            // test roots come from project discovery, so the working dir gets a test project.
             public static ExecutionContract AddOnlyTestsContract(string workingDir, Ulid runId)
             {
+                var testProject = Path.Combine(workingDir, "tests", "Feature.Tests", "Feature.Tests.csproj");
+                Directory.CreateDirectory(Path.GetDirectoryName(testProject)!);
+                File.WriteAllText(testProject, "<Project Sdk=\"Microsoft.NET.Sdk\" />");
                 var built = new AQueen.App.Engine.Deliberation.Planner().BuildContract(
-                    Goal, workingDir, runId, null, Criteria, AQueen.App.Engine.Deliberation.TestEditPolicy.AddOnly);
+                    Goal, workingDir, runId, null, Criteria, AQueen.App.Engine.Deliberation.TestEditPolicy.AddOnlyInTestRoots);
                 return built with
                 {
                     Environment = built.Environment with { TestCommand = FailingCommand },
