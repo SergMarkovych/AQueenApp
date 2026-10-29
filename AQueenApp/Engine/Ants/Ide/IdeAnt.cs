@@ -605,7 +605,8 @@ public sealed class IdeAnt : IExecutionAnt
         TimeSpan CriterionRunTimeout() => Min(_criterionRunTimeout, contract.Timeout.Value - agentClock.ElapsedNow);
 
         int? lastTestExitCode = start.ExitCode;
-        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode, CriterionRunTimeout, suiteBaseline);
+        var treeGeneration = new TreeGeneration();
+        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode, CriterionRunTimeout, suiteBaseline, treeGeneration);
 
         var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
@@ -955,6 +956,13 @@ public sealed class IdeAnt : IExecutionAnt
                     .ConfigureAwait(false);
             }
 
+            // AB#881: from here the tree may differ (run_tests runs test code that can write it),
+            // so a criterion graded later in the run runs again. Replayed actions advance it too.
+            if (MayChangeTree(action.Kind))
+            {
+                treeGeneration.Advance();
+            }
+
             ActionResult actionResult;
             bool actionReplayed;
             try
@@ -981,7 +989,7 @@ public sealed class IdeAnt : IExecutionAnt
             // command runs no longer describe it.
             if (!IsReadOnlyAction(action.Kind))
             {
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline, treeGeneration);
             }
 
             // Verify: VerificationRules that apply to this action kind.
@@ -1011,7 +1019,7 @@ public sealed class IdeAnt : IExecutionAnt
                         ct)
                     .ConfigureAwait(false);
                 lastTestExitCode = verifyResult.ExitCode;
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline, treeGeneration);
                 var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
                     rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
@@ -1422,6 +1430,11 @@ public sealed class IdeAnt : IExecutionAnt
     private static bool IsReadOnlyAction(ActionKind kind)
         => kind is ActionKind.ReadFile or ActionKind.ListFiles or ActionKind.RunTests;
 
+    // AB#881: every action but a file read or listing may change the working tree; run_tests
+    // runs the repo's test code, which can write it.
+    private static bool MayChangeTree(ActionKind kind)
+        => kind is not (ActionKind.ReadFile or ActionKind.ListFiles);
+
     // AB#529: snapshot the target file's before-image for a side-effecting action.
     // The target path lives in the action input under "path" (edit_file /
     // replace_in_file / create_file), relative to the working dir. A sandbox-escaping path yields
@@ -1496,30 +1509,39 @@ public sealed class IdeAnt : IExecutionAnt
     // against an already-mutated working dir.
     // Each run is bounded by runTimeout, read when the run starts: the smaller of the
     // criterion run cap and the run's remaining time limit.
+    // AB#881: a run graded at a later tree generation than the instance was made at (after
+    // run_tests) gets its own kind, "<kind><command> @tree<generation>", so it runs live and a
+    // resume replays it; the kind of a run at the instance's own generation is unchanged.
     private CriterionCommands JournaledCriterionCommands(
         RunJournalContext journal,
         ExecutionContract contract,
         int step,
         int? testExitCode,
         Func<TimeSpan> runTimeout,
-        TestSuiteBaseline suite)
+        TestSuiteBaseline suite,
+        TreeGeneration generation)
     {
         var workingDir = contract.Environment.WorkingDir;
+        var madeAt = generation.Value;
+        string KindOf(string kind, string command)
+            => kind + TestBaseline.NormalizeCommand(command)
+                + (generation.Value == madeAt ? string.Empty : " @tree" + generation.Value.ToString(CultureInfo.InvariantCulture));
+
         return CriterionCommands.For(contract, testExitCode, async (command, token) =>
         {
             var (run, _) = await journal
-                .RunActivityAsync(step, CriterionRunKind + TestBaseline.NormalizeCommand(command),
+                .RunActivityAsync(step, KindOf(CriterionRunKind, command),
                     t => CriterionCommands.RunAsync(_launcher, command, workingDir, runTimeout(), t), token)
                 .ConfigureAwait(false);
             return run;
         }, suite, async (command, token) =>
         {
             var (canary, _) = await journal
-                .RunActivityAsync(step, AssertionCanaryKind + TestBaseline.NormalizeCommand(command),
+                .RunActivityAsync(step, KindOf(AssertionCanaryKind, command),
                     t => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
-        });
+        }, generation);
     }
 
     // AB#766: the run's latest run-start capture (one per point; the Live compile may have made
