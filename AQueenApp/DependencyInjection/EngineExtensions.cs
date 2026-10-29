@@ -42,10 +42,16 @@ public static partial class ServicesExtensions
         // AB#832: outcome.json is signed with the same key, through the ledger signer.
         services.AddSingleton<IOutcomeSigner, HmacOutcomeSigner>();
 
+        // AB#849: and so is every journal.jsonl line, chained and verified on read.
+        services.AddSingleton<IJournalSigner, HmacJournalSigner>();
+
         // AB#754: RunStore is chained in production (signer injected); AB#753: the
         // content-addressed blob store shares the same runs/ tree.
         services.AddSingleton(sp => new RunStore(
-            "runs", sp.GetRequiredService<ILedgerChainSigner>(), sp.GetRequiredService<IOutcomeSigner>()));
+            "runs",
+            sp.GetRequiredService<ILedgerChainSigner>(),
+            sp.GetRequiredService<IOutcomeSigner>(),
+            sp.GetRequiredService<IJournalSigner>()));
         services.AddSingleton<IContentStore>(_ => new FileContentStore("runs"));
         services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
         services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();

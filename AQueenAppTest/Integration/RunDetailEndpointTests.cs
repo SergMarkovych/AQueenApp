@@ -374,6 +374,17 @@ namespace AQueen.Tests.Integration
             CriticNotes: "ok",
             FailureHandling: null);
 
+        [TestMethod]
+        public void ProductionRunStore_SignsTheLedgerAndTheJournal()
+        {
+            // Arrange / Act — AB#849: the host's RunStore, from the real DI graph.
+            var store = _factory.Services.GetRequiredService<RunStore>();
+
+            // Assert — an unsigned journal is reachable only from a test-built RunStore.
+            Assert.IsTrue(store.HasLedgerSigner);
+            Assert.IsTrue(store.HasJournalSigner);
+        }
+
         private string RegisterRun()
             => _factory.Services.GetRequiredService<IRunIndex>().Register("detail goal", "wd").RunId;
 

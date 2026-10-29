@@ -409,7 +409,7 @@ public sealed class IdeAnt : IExecutionAnt
         var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
         var suiteBaseline = (await RunStartAsync(contract, ct).ConfigureAwait(false)).Suite;
         var (baselineHashes, _) = await journal
-            .RunActivityAsync(0, "baseline",
+            .RunStartActivityAsync("baseline",
                 _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
                     FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
                 ct)
@@ -497,7 +497,7 @@ public sealed class IdeAnt : IExecutionAnt
         var escalationJournal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
         var suiteBaseline = (await RunStartAsync(contract, ct).ConfigureAwait(false)).Suite;
         var (baselineHashes, _) = await escalationJournal
-            .RunActivityAsync(0, "baseline",
+            .RunStartActivityAsync("baseline",
                 _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
                     FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
                 ct)
@@ -576,12 +576,16 @@ public sealed class IdeAnt : IExecutionAnt
         // resumed. Captured live once, then replayed deterministically on resume.
         var fileUnchangedGlob = FindFileUnchangedGlob(contract);
         var (baselineHashes, _) = await journal
-            .RunActivityAsync(0, "baseline",
+            .RunStartActivityAsync("baseline",
                 _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
                     FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
+
+        // AB#849: the step-0 captures are journaled; mark on the signed ledger, with the journal
+        // head, that the run has started, before any step-1 activity can run edited code.
+        await _runStore.MarkRunStartedAsync(contract, ct).ConfigureAwait(false);
 
         // AB#528: the timeout budget measures LIVE work time (wall time actually
         // spent executing steps across the original + any resumed passes), NOT
@@ -1908,6 +1912,9 @@ public sealed class IdeAnt : IExecutionAnt
     // at run start keyed by (stepNumber, kind); RunActivityAsync replays a present
     // key without executing, else executes once and appends. The journal IS the
     // cursor — no explicit resumeFromStep is threaded.
+    // AB#849: the journal is read verified (RunStore.ReadJournalAsync throws on a journal that
+    // does not verify, and nothing is replayed then), and a (step, kind) is held once: never the
+    // last of several.
     private sealed class RunJournalContext
     {
         private readonly RunStore _runStore;
@@ -1925,14 +1932,35 @@ public sealed class IdeAnt : IExecutionAnt
         {
             var journal = await runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
             var replay = new Dictionary<(int, string), string>(journal.Count);
-            foreach (var entry in journal)
+            // The run-start captures are IRunStartBaseline's (one per capture point at step 0),
+            // not activities of this cursor.
+            foreach (var entry in journal.Where(e => !JournaledRunStartBaseline.IsCaptureEntry(e)))
             {
-                replay[(entry.StepNumber, entry.Kind)] = entry.ResultJson;
+                if (!replay.TryAdd((entry.StepNumber, entry.Kind), entry.ResultJson))
+                {
+                    throw new JournalVerificationException(
+                        $"The journal of run {runId.Value} holds (step {entry.StepNumber}, kind '{entry.Kind}') twice and is not replayed.");
+                }
             }
             return new RunJournalContext(runStore, runId, replay);
         }
 
         public bool Contains(int stepNumber, string kind) => _replay.ContainsKey((stepNumber, kind));
+
+        // AB#849: a step-0 run-start capture. Replayed when journaled; otherwise captured only
+        // while the ledger records no step yet, never on the tree a started run has edited.
+        public async Task<(T Value, bool Replayed)> RunStartActivityAsync<T>(
+            string kind,
+            Func<CancellationToken, Task<T>> activity,
+            CancellationToken ct)
+        {
+            if (!Contains(0, kind))
+            {
+                await _runStore.ThrowIfRunStartedAsync(_runId, kind, ct).ConfigureAwait(false);
+            }
+
+            return await RunActivityAsync(0, kind, activity, ct).ConfigureAwait(false);
+        }
 
         // Replay-or-execute. On a journaled key: deserialize the stored result and
         // return it WITHOUT running activity (no model call, no side-effect),
@@ -1957,6 +1985,8 @@ public sealed class IdeAnt : IExecutionAnt
             await _runStore
                 .AppendActivityAsync(new ActivityJournalEntry(_runId, stepNumber, kind, json, DateTimeOffset.UtcNow), ct)
                 .ConfigureAwait(false);
+            // A second call for the key replays this result, as a resume would.
+            _replay[(stepNumber, kind)] = json;
             return (value, false);
         }
     }

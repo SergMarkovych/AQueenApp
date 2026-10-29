@@ -334,6 +334,72 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task Scan_LegacyUnsignedJournal_IsNotResumed_AndFailsOnTheJournal()
+        {
+            // Arrange — AB#849: an in-flight run whose journal was written before signing. Its
+            // ledger verifies, but nothing of its journal is replayed: the run fails instead.
+            var runId = Ulid.New();
+            _index.Add(runId.Value, RunStatus.Running, error: null);
+            await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(runId, 0, "baseline", "{}", DateTimeOffset.UtcNow), CancellationToken.None).ConfigureAwait(false);
+            var queue = new RunQueue();
+
+            // Act
+            await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, enqueued.Count, "an unsigned journal is not replayed");
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId.Value).Status);
+            Assert.AreEqual(RunInterruption.JournalFailedReason, _index.Get(runId.Value).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_ForgedJournalLine_IsNotResumed_AndFailsOnTheJournal()
+        {
+            // Arrange — AB#849: run code appended a passing verify result with a made-up mac.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            var path = Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), RunStore.JournalFileName);
+            var forged = System.Text.Json.Nodes.JsonNode.Parse((await File.ReadAllTextAsync(path).ConfigureAwait(false)).TrimEnd('\n')).AsObject();
+            forged["seq"] = 2;
+            forged["kind"] = "verify";
+            forged["prevMac"] = forged["mac"].GetValue<string>();
+            forged["resultJson"] = "{\"exitCode\":0}";
+            forged["mac"] = new string('c', 64);
+            await File.AppendAllTextAsync(path, forged.ToJsonString() + "\n").ConfigureAwait(false);
+            var queue = new RunQueue();
+
+            // Act
+            await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, enqueued.Count);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.JournalFailedReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
+        public async Task Scan_JournalCutBelowTheLedgersRecordedHead_IsNotResumed_AndFailsOnTheJournal()
+        {
+            // Arrange — AB#849: step 1's ledger entry records the journal head; run code then
+            // empties the journal (a valid, empty chain) and the host dies.
+            var runId = await Seed(RunStatus.Running, error: null, journal: true, outcome: false).ConfigureAwait(false);
+            await _store.AppendLedgerEntryAsync(LedgerEntries.For(Ulid.Parse(runId), 1), CancellationToken.None).ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), RunStore.JournalFileName), string.Empty).ConfigureAwait(false);
+            var queue = new RunQueue();
+
+            // Act
+            await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var enqueued = await DrainAsync(queue).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, enqueued.Count);
+            Assert.AreEqual(RunStatus.Failed, _index.Get(runId).Status);
+            Assert.AreEqual(RunInterruption.JournalFailedReason, _index.Get(runId).Error);
+        }
+
+        [TestMethod]
         public async Task Scan_OversizedOutcomeFile_IsNotTrusted_AndTheRunFails()
         {
             // Arrange — a valid outcome padded past the 1 MiB cap (trailing whitespace is valid JSON),
@@ -697,7 +763,9 @@ namespace AQueen.Tests.BackgroundTasks
             Directory.CreateDirectory(dir);
             if (journal)
             {
-                await File.WriteAllTextAsync(Path.Combine(dir, "journal.jsonl"), "{}\n").ConfigureAwait(false);
+                // AB#849: a signed journal, as production writes it (an unsigned one is not resumed).
+                await _store.AppendActivityAsync(
+                    new ActivityJournalEntry(runId, 0, "baseline", "{}", DateTimeOffset.UtcNow), CancellationToken.None).ConfigureAwait(false);
             }
 
             if (outcome)

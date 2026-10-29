@@ -26,6 +26,11 @@ namespace AQueen.App.Data.Runs
         // check or could not be read, so neither a resume nor its outcome.json is trusted.
         public const string LedgerFailedReason = "Ledger failed verification (not resumable)";
 
+        // AB#849: the run's signed journal.jsonl failed verification (a forged, edited, reordered,
+        // duplicated or foreign line, or a journal written before signing), so nothing of it is
+        // replayed and the run is not resumed.
+        public const string JournalFailedReason = "Journal failed verification (not resumable)";
+
         // AB#828: a governed run with a Success outcome.json but an empty ledger. A real
         // run can end with no ledger entries, but never successfully, so it is not trusted.
         // AB#832: also any run whose outcome.json.sig is missing or does not verify.
