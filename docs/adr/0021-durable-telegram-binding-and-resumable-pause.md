@@ -250,6 +250,18 @@ The table has an index on `(channel, thread)` for inbound routing.
   and git dir, so they are raised to 200,000 entries and 2 GB of content. Runs
   paused before this change hold the old git-based fingerprint and fail closed
   on resume.
+  *Amended (AB#879):* the restore output MSBuild imports from each skipped `obj/`
+  (`*.g.props`, `*.g.targets`, `project.assets.json`, `*.nuget.dgspec.json`,
+  `*.nuget.cache` at any depth, and any `*.props` / `*.targets` directly in it) is
+  hashed with the tree, so a target planted there while paused is drift; the rest
+  of `obj/` and `bin/` stay out, and an `obj/` that is or holds a link refuses. The
+  repo config (each git dir's `config` and `config.worktree`) is parsed without
+  git: a `core.hooksPath`, `include.path`, `includeIf.<cond>.path`,
+  `core.attributesFile` or `core.excludesFile` that resolves outside the walked
+  tree and the hashed part of the git dir, or a config that does not parse,
+  refuses. Includes are not followed. Residual: `node_modules/` is still skipped,
+  and node test runners load code from it; closing that needs a
+  reinstall-on-resume design.
 - **Notice delivery.** Pause and completion notices are at-least-once: a crash
   between the send and the record of it, or the narrow window where a pause and
   the sweeper's owed-notice retry both send, can deliver one twice; neither is
