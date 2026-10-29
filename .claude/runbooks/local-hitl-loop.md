@@ -36,13 +36,14 @@ Tracked defaults are already correct as of AB#549/AB#550:
 |---|---|
 | `CommsClient:BaseAddress` | `http://localhost:5113` |
 | `CommsClient:ApiKey` | **must equal** `Comms:ApiKey` (else 401 / fail-closed) |
-| `Approval:RequireApprovalForActionKinds` | empty = gate off; set e.g. `["edit_file","shell_command"]` to arm |
+| `Approval:RequireApprovalForActionKinds` | empty = gate off; set e.g. `["edit_file","shell_command"]` to arm. Listing `edit_file` or `replace_in_file` also gates `create_file` (AB#867); listing `create_file` alone does not gate the edit tools |
 | `Approval:ChannelId` / `PolicyName` | per your Comms channel/policy |
 
 AQueen's own launch profile defaults to `5001`/`7001`, which collides with a default-profile Comms — so launch AQueen on a distinct port:
 ```powershell
 dotnet run --project D:/Git/AQueenApp/AQueenApp --no-launch-profile --urls http://localhost:5000
 ```
+Open it as `http://localhost:5000`. Any other host name, the machine name included, gets 400 (`AllowedHosts` is loopback only, AB#866).
 
 ## 4. Arm the Claude Code hook
 
