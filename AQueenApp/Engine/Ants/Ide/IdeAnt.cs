@@ -589,7 +589,10 @@ public sealed class IdeAnt : IExecutionAnt
 
         int? lastTestExitCode = start.ExitCode;
         var treeGeneration = new TreeGeneration();
-        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode, CriterionRunTimeout, suiteBaseline, treeGeneration);
+
+        // AB#881: the tree generation lastTestExitCode was recorded at.
+        var lastTestExitCodeGeneration = treeGeneration.Value;
+        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration);
 
         var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
@@ -968,7 +971,7 @@ public sealed class IdeAnt : IExecutionAnt
             // command runs no longer describe it.
             if (!IsReadOnlyAction(action.Kind))
             {
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline, treeGeneration);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration);
             }
 
             // Verify: VerificationRules that apply to this action kind.
@@ -998,7 +1001,8 @@ public sealed class IdeAnt : IExecutionAnt
                         ct)
                     .ConfigureAwait(false);
                 lastTestExitCode = verifyResult.ExitCode;
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline, treeGeneration);
+                lastTestExitCodeGeneration = treeGeneration.Value;
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration);
                 var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
                     rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
@@ -1492,11 +1496,14 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#881: the kinds come from TreeGeneration.JournalKindOf: a run graded at a later tree
     // generation than the instance was made at (after run_tests) gets its own kind, so it runs
     // live and a resume replays it; the kind at the instance's own generation is unchanged.
+    // testExitCode carries the generation it was recorded at: graded at a later one it is
+    // unknown, so a plain command fails until the next verify (AB#725's terminal re-verify
+    // still runs the real test command once the loop stops).
     private CriterionCommands JournaledCriterionCommands(
         RunJournalContext journal,
         ExecutionContract contract,
         int step,
-        int? testExitCode,
+        (int? ExitCode, int Generation) testExitCode,
         Func<TimeSpan> runTimeout,
         TestSuiteBaseline suite,
         TreeGeneration generation)
@@ -1504,7 +1511,7 @@ public sealed class IdeAnt : IExecutionAnt
         var workingDir = contract.Environment.WorkingDir;
         var madeAt = generation.Value;
 
-        return CriterionCommands.For(contract, testExitCode, async (command, token) =>
+        return CriterionCommands.For(contract, testExitCode.ExitCode, async (command, token) =>
         {
             var (run, _) = await journal
                 .RunActivityAsync(step, generation.JournalKindOf(CriterionRunKind, command, madeAt),
@@ -1518,7 +1525,7 @@ public sealed class IdeAnt : IExecutionAnt
                     t => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
-        }, generation);
+        }, generation, testExitCode.Generation);
     }
 
     // AB#766: the run's latest run-start capture (one per point; the Live compile may have made

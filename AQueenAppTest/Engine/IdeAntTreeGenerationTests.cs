@@ -140,6 +140,40 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(journaled, await ProbeEntriesAsync(runStore, contract.RunId));
         }
 
+        [TestMethod]
+        public async Task PlainCriterion_AfterRunTestsBreaksTheSuite_IsNotGradedFromTheOlderVerify()
+        {
+            // Arrange — the edit's verify passes; run_tests' test code then writes a file that
+            // makes the next run of the suite fail. The plain tests-pass criterion is graded from
+            // the verify exit code, which describes the tree before run_tests.
+            var launcher = new SuiteLauncher(() => File.Exists(_markerPath));
+            var runTestsLauncher = new TreeLauncher(() => false, _markerPath);
+            var runStore = SignedRunStores.Create(_runsRoot);
+            var planned = ContractFactory.IdeContract(_workingDir);
+            var contract = planned with
+            {
+                SuccessCriteria =
+                [
+                    new SuccessCriterion(TestsPassId, "the suite passes", new ExitCodeCheck("dotnet test", 0)),
+                    new SuccessCriterion("never", "a test that never passes", new ExitCodeCheck("dotnet test --filter Never", 0)),
+                ],
+                FailureConditions = [],
+            };
+            var ant = BuildAnt(new FakeModelGateway(Script(killOnStep: null, EditCalculator, RunTests)), runStore, launcher, runTestsLauncher);
+
+            // Act
+            var result = await ant.RunAsync(contract, null, CancellationToken.None);
+
+            // Assert
+            Assert.IsTrue(File.Exists(_markerPath), "the run_tests test code wrote the tree");
+            var editStep = ControlPlaneLedger.ExecutionSteps(result.Ledger)[0];
+            Assert.AreEqual(VerificationStatus.Pass, editStep.VerificationResult.Status, "the edit's verify passed");
+            Assert.AreEqual(CriterionStatus.Fail, Status(result, TestsPassId), "the suite run_tests left behind fails");
+            Assert.AreNotEqual(OutcomeResult.Success, result.Result, "the terminal re-verify sees the failing suite too");
+        }
+
+        private const string TestsPassId = "tests-pass";
+
         private const string KilledMessage = "host killed";
 
         private const string ListFiles = "list_files";
@@ -161,7 +195,7 @@ namespace AQueen.Tests.Engine
             };
         }
 
-        private static IdeAnt BuildAnt(IModelGateway gateway, RunStore runStore, IProcessLauncher launcher)
+        private static IdeAnt BuildAnt(IModelGateway gateway, RunStore runStore, IProcessLauncher launcher, IProcessLauncher runTestsLauncher = null)
             => new(
                 gateway,
                 new ActionDispatcher(
@@ -169,7 +203,7 @@ namespace AQueen.Tests.Engine
                     new ListFilesHandler(),
                     new ReadFileHandler(),
                     new EditFileHandler(),
-                    new RunTestsHandler(launcher, Options.Create(new ContractBudgetOptions())),
+                    new RunTestsHandler(runTestsLauncher ?? launcher, Options.Create(new ContractBudgetOptions())),
                 ]),
                 runStore,
                 TimeProvider.System,
@@ -261,6 +295,24 @@ namespace AQueen.Tests.Engine
                 }
 
                 return _suite.RunAsync(launch, ct);
+            }
+        }
+
+        // The suite passes while broken() is false; dotnet test --filter Never always fails.
+        private sealed class SuiteLauncher(Func<bool> broken) : IProcessLauncher
+        {
+            private readonly ScriptedLauncher _suite = ScriptedLauncher.Suite(() => broken()
+                ? (1, "1 failed", "Completed", new[] { ("SampleProject.Tests.CalculatorTests.Add", "Failed") })
+                : (0, "1 passed", "Completed", new[] { ("SampleProject.Tests.CalculatorTests.Add", "Passed") }));
+
+            private readonly ScriptedLauncher _never = ScriptedLauncher.Suite(1, "1 failed", ("Never", "Failed"));
+
+            public Task<ProcessOutcome> RunAsync(ProcessLaunch launch, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(launch);
+                return (launch.Arguments ?? string.Empty).Contains("--filter Never", StringComparison.Ordinal)
+                    ? _never.RunAsync(launch, ct)
+                    : _suite.RunAsync(launch, ct);
             }
         }
 

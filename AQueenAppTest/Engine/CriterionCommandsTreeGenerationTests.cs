@@ -90,10 +90,51 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(("criterion-run dotnet test", "criterion-run dotnet test @tree2"), (atMadeAt, later));
         }
 
+        [TestMethod]
+        public async Task PlainCriterion_ExitCodeOfAnEarlierGeneration_IsUnknownAndFails()
+        {
+            // Arrange — the loop's green exit code was recorded at generation 0.
+            var generation = new TreeGeneration();
+            var commands = CriterionCommands.For(ContractFactory.IdeContract(_root), 0, generation: generation, testExitCodeGeneration: 0);
+            var plain = new ExitCodeCheck("dotnet test", 0);
+            Assert.IsTrue(await commands.PassesAsync(plain, CancellationToken.None), "graded on the tree the exit code describes");
+
+            // Act
+            generation.Advance();
+            var passes = await commands.PassesAsync(plain, CancellationToken.None);
+
+            // Assert
+            Assert.IsFalse(passes, "an exit code of an earlier tree is unknown, never a pass");
+        }
+
+        [TestMethod]
+        public async Task PlainBaselineCriterion_ExitCodeOfAnEarlierGeneration_FailsBeforeRunning()
+        {
+            // Arrange
+            var generation = new TreeGeneration();
+            generation.Advance();
+            var contract = ContractFactory.IdeContract(_root);
+            var check = (ExitCodeCheck)contract.SuccessCriteria.Single(c => string.Equals(c.Id, "tests-pass", StringComparison.Ordinal)).Check;
+            var runs = 0;
+            var commands = CriterionCommands.For(contract, 0, (_, _) =>
+            {
+                runs++;
+                return Task.FromResult(new CriterionRun(0, true, null, 1, ["A.B.C"], ["A.B.C"]));
+            }, generation: generation, testExitCodeGeneration: 0);
+
+            // Act
+            var passes = await commands.PassesAsync(check, CancellationToken.None);
+
+            // Assert
+            Assert.IsFalse(passes);
+            Assert.AreEqual("the test command exited unknown, expected 0", commands.FailureOf(check));
+            Assert.AreEqual(0, runs);
+        }
+
         private (CriterionCommands Commands, ExitCodeCheck Check, Counts Counts, TreeGeneration Generation) Build(Func<int, CanaryOutcome> canaryAt)
         {
             var contract = ContractFactory.IdeContract(_root);
-            var check = (ExitCodeCheck)contract.SuccessCriteria.Single(c => string.Equals(c.Id, "tests-pass", StringComparison.Ordinal)).Check;
+            var check = new ExitCodeCheck("dotnet test --filter A", 0) { RequireBaselineTests = true };
             var generation = new TreeGeneration();
             var counts = new Counts();
             var commands = CriterionCommands.For(
