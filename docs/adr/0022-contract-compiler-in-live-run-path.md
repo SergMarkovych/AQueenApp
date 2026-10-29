@@ -11,6 +11,9 @@
   AB#559 (`risk_class` and other contract fields), AB#520 (parked: success criteria must
   bind the goal), AB#449 / AB#438 (owner ask path), AB#767 (shadow-mode precedent),
   ADR-0010 (ambiguous-goal fixtures), ADR-0004 (King folded into Planner)
+- Amended by: [ADR-0025](0025-feature-building-tasks.md) AD-1 (§8, add-only tests while
+  `FeatureTasks:Enabled` is on) and AD-2 (Option C, an async preview compile), both agreed
+  by AB#766 with conditions (2026-10-27). Neither is built yet.
 
 ## Context
 
@@ -242,6 +245,11 @@ where the compiler changes the scaffold's anti-gaming rule. It is granted only w
 trigger 3 has matched a test deliverable, and never on lexically flagged weakening
 ("modify the tests").
 
+*Amended by ADR-0025 AD-1 (AB#860, agreed by AB#766 on 2026-10-27; not built yet):* while
+`FeatureTasks:Enabled` is on, every governed `Live` task gets add-only test edits, not
+only one whose intent matched a test deliverable. With the flag off, this section holds
+as written.
+
 ### 9. Migration: three modes, with shadow diffs
 
 - **Scope:** the modes apply to Governed runs only. APrime keeps its template contract
@@ -302,6 +310,14 @@ synchronously as a 4xx. **Ruled out** for four reasons:
 - the inbox starter would stall the Comms poll loop;
 - a refusal before registration has no run and no ledger, which breaks spec §6
   ("ledger-visible").
+
+*Amended by ADR-0025 AD-2 (AB#860, agreed by AB#766 on 2026-10-27; not built yet):* a
+compile may run before registration as an async, ledgered dry-run preview job (202 +
+poll), dashboard only. It never runs inside the request, and it writes a signed preview
+record, so a refusal there is still ledger-visible. Start seals the previewed draft, and
+the run's deliberation phase re-checks it deterministically against the run-start baseline
+(`preview_stale` when it no longer holds). Inbox and Telegram starts keep the in-run
+compile as built.
 
 ## Consequences
 
@@ -382,7 +398,10 @@ synchronously as a 4xx. **Ruled out** for four reasons:
      the Light-lane audit and aqueen-eval skip these entries. Bench metrics read
      `outcome.json` and the stall tracker reads the Ant's own steps, so neither sees them.
      A refused run's outcome is its `contract.refused` event plus the run error
-     `compile_refused:<reason_code>: <detail>`.
+     `compile_refused:<reason_code>: <detail>`. A clarify round with no answer in time
+     stops the run with the reason `clarify_timeout`; one that could not be delivered at
+     all (Comms unreachable) stops at once with `clarify_undeliverable` (AB#866,
+     2026-10-28). Neither guesses an answer.
    - *Hardening (PR #219 review):* `journal.jsonl` was unsigned when this was written. Since
      AB#849 it is a hash-chained MAC log under the ledger key, verified on every read (a forged,
      edited, reordered, foreign or duplicate line fails the run). A chain cannot show a clean cut
