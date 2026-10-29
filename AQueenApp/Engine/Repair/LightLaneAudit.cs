@@ -280,7 +280,7 @@ public sealed class LightLaneAuditQueue(
         AQueen.App.Business.Run.ServedAcceptance? served;
         try
         {
-            served = await AQueen.App.Business.Run.ServedAcceptance.ReadAsync(runStore, runId, ct).ConfigureAwait(false);
+            served = await AQueen.App.Business.Run.ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), ct).ConfigureAwait(false);
         }
         catch (JsonException)
         {

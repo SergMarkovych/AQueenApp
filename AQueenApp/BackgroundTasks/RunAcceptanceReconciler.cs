@@ -59,7 +59,7 @@ namespace AQueen.App.BackgroundTasks
                         continue;
                     }
 
-                    var served = await ServedAcceptance.ReadAsync(runStore, runId, ct).ConfigureAwait(false);
+                    var served = await ServedAcceptance.ReadAsync(runStore, runId, record.Acceptance, ct).ConfigureAwait(false);
                     if (served is not null && runIndex.RecordAcceptance(record.RunId, served.Summary, onlyIfUnrecorded: true))
                     {
                         filled++;

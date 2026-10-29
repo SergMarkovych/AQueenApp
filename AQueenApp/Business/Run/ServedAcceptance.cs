@@ -7,19 +7,48 @@ namespace AQueen.App.Business.Run
 {
     // AB#839: the acceptance decision a run serves, read the one way for
     // GET /api/runs/{id}/acceptance and for the startup reconcile of the run list's summary.
-    // AB#847: Unverified marks an accepted decision whose seal does not verify; it is served
-    // for human review, never as accepted.
-    internal sealed record ServedAcceptance(AcceptanceDecision Sealed, AcceptanceAuditRecord HonouredAudit, bool Unverified = false)
+    // AB#847: an accepted decision whose seal does not verify is served for human review, never
+    // as accepted. AB#880: so is an accepted decision the run row has already moved off accepted.
+    // ReviewReason is the RunAcceptanceReasons value it is served for review with; null when
+    // the decision is served as it reads.
+    internal sealed record ServedAcceptance(AcceptanceDecision Sealed, AcceptanceAuditRecord HonouredAudit, string ReviewReason = null)
     {
         public AcceptanceDecision Decision => HonouredAudit?.Decision
-            ?? (Unverified ? Sealed with { Verdict = AcceptanceVerdict.ReviewQueue, NextAction = NextAction.EscalateHuman } : Sealed);
+            ?? (ReviewReason is null ? Sealed : Sealed with { Verdict = AcceptanceVerdict.ReviewQueue, NextAction = NextAction.EscalateHuman });
 
-        public RunAcceptanceSummary Summary => Unverified
-            ? RunAcceptanceSummary.From(Decision, RunAcceptanceReasons.Unverified)
-            : RunAcceptanceSummary.Served(Sealed, HonouredAudit);
+        public RunAcceptanceSummary Summary => ReviewReason is null
+            ? RunAcceptanceSummary.Served(Sealed, HonouredAudit)
+            : RunAcceptanceSummary.From(Decision, ReviewReason);
 
-        // Null until the Critic decides, and never written for an APrime run.
-        public static async Task<ServedAcceptance> ReadAsync(RunStore runStore, Ulid runId, CancellationToken ct)
+        // Null until the Critic decides, and never written for an APrime run. recorded is the
+        // run row's summary (IRunIndex, which run code cannot write); null when none is recorded.
+        public static async Task<ServedAcceptance> ReadAsync(RunStore runStore, Ulid runId, RunAcceptanceSummary recorded, CancellationToken ct)
+        {
+            var fromFiles = await ReadFilesAsync(runStore, runId, ct).ConfigureAwait(false);
+            return Floored(fromFiles, recorded);
+        }
+
+        // AB#880: the run row is a floor. Run code can delete or rewrite files in the run tree, so
+        // the files can make the served verdict worse than the row records, never better: once
+        // the row holds anything but accepted, an accepted decision on disk is served for review.
+        // A row that records an audit finding names the missing audit record as the reason.
+        internal static ServedAcceptance Floored(ServedAcceptance fromFiles, RunAcceptanceSummary recorded)
+        {
+            if (fromFiles is null
+                || recorded is null
+                || recorded.Verdict == AcceptanceVerdict.Accepted
+                || fromFiles.Decision.Verdict != AcceptanceVerdict.Accepted)
+            {
+                return fromFiles;
+            }
+
+            var reason = recorded.Reason is RunAcceptanceReasons.AuditFinding or RunAcceptanceReasons.AuditRecordMissing
+                ? RunAcceptanceReasons.AuditRecordMissing
+                : RunAcceptanceReasons.Unverified;
+            return fromFiles with { ReviewReason = reason };
+        }
+
+        private static async Task<ServedAcceptance> ReadFilesAsync(RunStore runStore, Ulid runId, CancellationToken ct)
         {
             var verified = await runStore.ReadVerifiedAcceptanceAsync(runId, ct).ConfigureAwait(false);
             if (verified is null)
@@ -28,7 +57,8 @@ namespace AQueen.App.Business.Run
                 var decision = await RunArtifactReader.ReadJsonAsync<AcceptanceDecision>(acceptancePath, ct).ConfigureAwait(false);
                 return decision is null
                     ? null
-                    : new ServedAcceptance(decision, null, Unverified: decision.Verdict == AcceptanceVerdict.Accepted);
+                    : new ServedAcceptance(
+                        decision, null, decision.Verdict == AcceptanceVerdict.Accepted ? RunAcceptanceReasons.Unverified : null);
             }
 
             // ADR-0023 D5: a Light-lane audit finding supersedes the sealed decision (which

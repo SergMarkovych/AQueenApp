@@ -485,12 +485,12 @@ namespace AQueen.App.Business.Run
 
         public async Task<Result<RunAcceptanceMessage>> GetAcceptanceAsync(string runId, CancellationToken ct = default)
         {
-            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
+            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is not { } record)
             {
                 return Result<RunAcceptanceMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
-            var served = await ServedAcceptance.ReadAsync(runStore, runUlid, ct).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(runStore, runUlid, record.Acceptance, ct).ConfigureAwait(false);
             if (served is null)
             {
                 return Result<RunAcceptanceMessage>.Fail(

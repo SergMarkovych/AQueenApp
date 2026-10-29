@@ -169,7 +169,7 @@ namespace AQueen.Tests.Engine
 
             // Act
             var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
-            var served = await ServedAcceptance.ReadAsync(runStore, runId, CancellationToken.None).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(runStore, runId, recorded: null, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.AreEqual(0, rederived, "nothing is queued for the judge");
