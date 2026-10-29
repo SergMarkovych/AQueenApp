@@ -279,7 +279,7 @@ public sealed class Planner
                     ExistingTestsUnchangedId,
                     "no test file that existed at the start is changed, renamed or deleted, and no build configuration file is added, changed or deleted",
                     new ExistingFilesUnchangedCheck(testRoots)),
-                .. successCriteria,
+                .. WithOldSuiteVerdict(successCriteria),
             ];
         }
 
@@ -482,6 +482,33 @@ public sealed class Planner
     }
 
     internal const string ExistingTestsUnchangedId = "tests-existing-unchanged";
+
+    internal const string TestsPassId = "tests-pass";
+
+    private const string OldSuiteFallbackId = "existing-tests-pass";
+
+    // ADR-0025 AD-1 (AB#874): an add-only contract grades the old suite by test id against the
+    // run-start baseline, and again without the run's new test files (CriterionCommands). Every
+    // plain "dotnet test" exit-0 criterion gets RequireBaselineTests; with none, tests-pass is added.
+    private static List<SuccessCriterion> WithOldSuiteVerdict(IReadOnlyList<SuccessCriterion> criteria)
+    {
+        var plain = TestBaseline.NormalizeCommand(PlannedTestCommand);
+        var upgraded = criteria
+            .Select(c => c.Check is ExitCodeCheck { Expected: 0 } e && !string.IsNullOrWhiteSpace(e.Command) && string.Equals(TestBaseline.NormalizeCommand(e.Command), plain, StringComparison.Ordinal)
+                ? c with { Check = e with { RequireBaselineTests = true } }
+                : c)
+            .ToList();
+        if (upgraded.Exists(c => c.Check is ExitCodeCheck { RequireBaselineTests: true }))
+        {
+            return upgraded;
+        }
+
+        var id = upgraded.Exists(c => string.Equals(c.Id, TestsPassId, StringComparison.Ordinal)) ? OldSuiteFallbackId : TestsPassId;
+        upgraded.Add(new SuccessCriterion(id, "dotnet test exits 0 and every test there at the start still runs and passes", new ExitCodeCheck(PlannedTestCommand, 0) { RequireBaselineTests = true }));
+        return upgraded;
+    }
+
+    private const string PlannedTestCommand = "dotnet test";
 
     // OR-glob of the files under tests/; "" when there are none, null (keep tests/ frozen) when one cannot be globbed.
     internal static string ExistingTestsGlob(string workingDir)

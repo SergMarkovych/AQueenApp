@@ -33,7 +33,7 @@ namespace AQueen.Tests.Engine
             + "        public static T Throws<T>(System.Action a) where T : System.Exception => default!;\n"
             + "    }\n}\n";
 
-        private const string MSTestProject =
+        internal const string MSTestProject =
             "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net10.0</TargetFramework>\n"
             + "    <ImplicitUsings>enable</ImplicitUsings>\n    <Nullable>enable</Nullable>\n    <IsPackable>false</IsPackable>\n"
             + "    <IsTestProject>true</IsTestProject>\n  </PropertyGroup>\n  <ItemGroup>\n"
@@ -43,7 +43,7 @@ namespace AQueen.Tests.Engine
             + "  </ItemGroup>\n</Project>\n";
 
         // A per-file using, so the canary must carry the test file's own usings.
-        private const string MSTestTests =
+        internal const string MSTestTests =
             "using Microsoft.VisualStudio.TestTools.UnitTesting;\n\nnamespace SampleProject.Tests;\n\n[TestClass]\npublic class CalculatorTests\n{\n"
             + "    [TestMethod]\n    public void Add_TwoAndThree_ReturnsFive() => Assert.AreEqual(5, Calculator.Add(2, 3));\n\n"
             + "    [TestMethod]\n    public void Add_ZeroAndZero_ReturnsZero() => Assert.AreEqual(0, Calculator.Add(0, 0));\n}\n";

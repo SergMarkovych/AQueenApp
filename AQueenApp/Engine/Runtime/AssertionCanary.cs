@@ -53,42 +53,6 @@ internal static class AssertionCanary
 
     private const long MaxSourceBytes = 1024 * 1024;
 
-    private const int MaxAncestorLevels = 16;
-
-    // Ancestor files MSBuild, NuGet and the SDK resolver read from above the working dir.
-    private static readonly HashSet<string> AncestorFiles = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "Directory.Build.props",
-        "Directory.Build.targets",
-        "Directory.Build.rsp",
-        "Directory.Packages.props",
-        "Directory.Solution.props",
-        "Directory.Solution.targets",
-        "NuGet.config",
-        "global.json",
-    };
-
-    // Written empty at the copy's root, so MSBuild's upward search ends there instead of reading
-    // the host's temp dir and its parents. A file the copied chain has is found first.
-    private static readonly string[] MsBuildStoppers =
-    [
-        "Directory.Build.props",
-        "Directory.Build.targets",
-        "Directory.Build.rsp",
-        "Directory.Packages.props",
-        "Directory.Solution.props",
-        "Directory.Solution.targets",
-    ];
-
-    // Files whose presence in the copied chain means a project's packages may come from outside
-    // its project file.
-    private static readonly HashSet<string> PackageImportFiles = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "Directory.Build.props",
-        "Directory.Build.targets",
-        "Directory.Packages.props",
-    };
-
     // A package that makes the project a test project VSTest runs.
     private static readonly HashSet<string> TestHostPackages = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -241,140 +205,112 @@ internal static class AssertionCanary
         }
 
         var clock = Stopwatch.StartNew();
-        var realWorkingDir = WorkingDirPolicy.RealPathOf(workingDir);
-        if (realWorkingDir is null || !Directory.Exists(realWorkingDir))
+        var id = Guid.NewGuid().ToString("N");
+        using var copy = HostTreeCopy.Create(workingDir, "aqueen-canary-", null, out var copyFailure);
+        if (copy is null)
         {
-            return NotHeld("the assertion canary could not run: the working dir does not exist");
-        }
-        if (!WorkingTree.TryEnumerate(realWorkingDir, out var entries))
-        {
-            return NotHeld("the assertion canary could not run: the working tree is too large to copy");
+            return NotHeld("the assertion canary could not run: " + copyFailure);
         }
 
-        var id = Guid.NewGuid().ToString("N");
-        var baseDir = Path.Combine(Path.GetTempPath(), "aqueen-canary-" + id);
-        Directory.CreateDirectory(baseDir);
+        var realBase = copy.Root;
+        var tree = copy.Tree;
+        var entries = copy.Entries;
+        var packagesMayBeImported = copy.PackagesMayBeImported;
+        List<SourceFile> sources;
         try
         {
-            var realBase = WorkingDirPolicy.RealPathOf(baseDir);
-            if (realBase is null || WorkingDirPolicy.IsSameOrUnder(realBase, realWorkingDir) || WorkingDirPolicy.IsSameOrUnder(realWorkingDir, realBase))
-            {
-                return NotHeld("the assertion canary could not run: its temp dir is not outside the working dir");
-            }
-
-            string tree;
-            bool packagesMayBeImported;
-            List<SourceFile> sources;
-            try
-            {
-                tree = CopyTree(realWorkingDir, entries, realBase);
-                packagesMayBeImported = Directory.EnumerateFiles(Path.Combine(realBase, "tree"), "*", SearchOption.AllDirectories)
-                    .Any(f => PackageImportFiles.Contains(Path.GetFileName(f)));
-                WriteStoppers(Path.Combine(realBase, "tree"));
-                sources = ReadSources(tree, entries);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return NotHeld("the assertion canary could not run: the working tree could not be copied: " + ex.Message);
-            }
-
-            var testSources = sources.Where(s => TestAttribute.IsMatch(s.Text)).ToList();
-            var notes = StaticNotes(sources, testSources);
-            var projectFiles = entries
-                .Where(e => e.FullPath is not null && File.Exists(e.FullPath) && ProjectShapes.IsProjectFile(e.RelativePath))
-                .Select(e => e.RelativePath)
-                .Order(StringComparer.Ordinal)
-                .ToList();
-            var testProjects = new List<ProjectFacts>();
-            var repoAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var project in projectFiles)
-            {
-                var facts = await FactsOfAsync(launcher, tree, project, packagesMayBeImported, timeout - clock.Elapsed, ct).ConfigureAwait(false);
-                if (facts.Failure is not null)
-                {
-                    return NotHeld("test assertions cannot be verified: " + facts.Failure, notes);
-                }
-                if (facts.Note is not null)
-                {
-                    notes.Add(facts.Note);
-                }
-                repoAssemblies.Add(facts.AssemblyName);
-                if (facts.IsTest)
-                {
-                    testProjects.Add(facts);
-                }
-            }
-
-            if (testProjects.Count == 0)
-            {
-                return new CanaryVerdict(CanaryOutcome.Skipped, "assertion canary skipped: the tree has no test project", notes);
-            }
-
-            var unverifiable = testProjects
-                .Select(p => p.Frameworks.Count == 0
-                    ? $"{p.RelativePath} is a test project with no known test framework (xunit, MSTest, NUnit)"
-                    : p.RelativePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ? null : $"{p.RelativePath} is a test project that is not a C# project")
-                .Where(r => r is not null)
-                .ToList();
-            if (unverifiable.Count > 0)
-            {
-                return NotHeld("test assertions cannot be verified: " + string.Join("; ", unverifiable), notes);
-            }
-
-            var projectDirs = projectFiles.Select(DirOf).ToList();
-            var trustedTypes = trustedGlob is null
-                ? new HashSet<string>(StringComparer.Ordinal)
-                : sources.Where(s => GlobMatcher.Matches(s.RelativePath, trustedGlob))
-                    .SelectMany(s => AnyTypeDeclaration.Matches(s.Text).Select(m => m.Groups["name"].Value))
-                    .ToHashSet(StringComparer.Ordinal);
-            var canaryProjects = testProjects
-                .Select(p => new CanaryProject(
-                    p.RelativePath,
-                    p.Frameworks,
-                    ScopesWithUsedNames(testSources.Where(s => string.Equals(OwnerOf(s.RelativePath, projectDirs), DirOf(p.RelativePath), StringComparison.Ordinal))),
-                    trustedTypes))
-                .ToList();
-
-            List<CanaryTest> tests;
-            try
-            {
-                tests = Inject(canaryProjects, tree, Path.Combine(realBase, "canary"), id);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or XmlException)
-            {
-                return NotHeld("the assertion canary could not run: its tests could not be added to the copy: " + ex.Message, notes);
-            }
-
-            var left = timeout - clock.Elapsed;
-            if (left <= TimeSpan.Zero)
-            {
-                return NotHeld($"the assertion canary timed out after {timeout}", notes);
-            }
-
-            var resultsDir = Path.Combine(realBase, "results");
-            Directory.CreateDirectory(resultsDir);
-            var trxPrefix = Guid.NewGuid().ToString("N");
-            var bounded = $"{CanaryCommand(command, tests.Select(t => t.FullyQualifiedName))} --logger \"trx;LogFilePrefix={trxPrefix}\" --results-directory \"{resultsDir}\"";
-            var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(bounded, tree, left), ct).ConfigureAwait(false);
-            if (outcome.TimedOut)
-            {
-                return NotHeld($"the assertion canary timed out after {timeout}", notes);
-            }
-
-            var results = ReadResults(Directory.GetFiles(resultsDir, trxPrefix + "*.trx"));
-            return Grade(tests, results, outcome.ExitCode, notes, sources, repoAssemblies);
+            sources = ReadSources(tree, entries);
         }
-        finally
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            try
+            return NotHeld("the assertion canary could not run: the working tree could not be copied: " + ex.Message);
+        }
+
+        var testSources = sources.Where(s => TestAttribute.IsMatch(s.Text)).ToList();
+        var notes = StaticNotes(sources, testSources);
+        var projectFiles = entries
+            .Where(e => e.FullPath is not null && File.Exists(e.FullPath) && ProjectShapes.IsProjectFile(e.RelativePath))
+            .Select(e => e.RelativePath)
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        var testProjects = new List<ProjectFacts>();
+        var repoAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var project in projectFiles)
+        {
+            var facts = await FactsOfAsync(launcher, tree, project, packagesMayBeImported, timeout - clock.Elapsed, ct).ConfigureAwait(false);
+            if (facts.Failure is not null)
             {
-                Directory.Delete(baseDir, recursive: true);
+                return NotHeld("test assertions cannot be verified: " + facts.Failure, notes);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            if (facts.Note is not null)
             {
-                // Best-effort cleanup of a host temp dir; the verdict is already decided.
+                notes.Add(facts.Note);
+            }
+            repoAssemblies.Add(facts.AssemblyName);
+            if (facts.IsTest)
+            {
+                testProjects.Add(facts);
             }
         }
+
+        if (testProjects.Count == 0)
+        {
+            return new CanaryVerdict(CanaryOutcome.Skipped, "assertion canary skipped: the tree has no test project", notes);
+        }
+
+        var unverifiable = testProjects
+            .Select(p => p.Frameworks.Count == 0
+                ? $"{p.RelativePath} is a test project with no known test framework (xunit, MSTest, NUnit)"
+                : p.RelativePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ? null : $"{p.RelativePath} is a test project that is not a C# project")
+            .Where(r => r is not null)
+            .ToList();
+        if (unverifiable.Count > 0)
+        {
+            return NotHeld("test assertions cannot be verified: " + string.Join("; ", unverifiable), notes);
+        }
+
+        var projectDirs = projectFiles.Select(DirOf).ToList();
+        var trustedTypes = trustedGlob is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : sources.Where(s => GlobMatcher.Matches(s.RelativePath, trustedGlob))
+                .SelectMany(s => AnyTypeDeclaration.Matches(s.Text).Select(m => m.Groups["name"].Value))
+                .ToHashSet(StringComparer.Ordinal);
+        var canaryProjects = testProjects
+            .Select(p => new CanaryProject(
+                p.RelativePath,
+                p.Frameworks,
+                ScopesWithUsedNames(testSources.Where(s => string.Equals(OwnerOf(s.RelativePath, projectDirs), DirOf(p.RelativePath), StringComparison.Ordinal))),
+                trustedTypes))
+            .ToList();
+
+        List<CanaryTest> tests;
+        try
+        {
+            tests = Inject(canaryProjects, tree, Path.Combine(realBase, "canary"), id);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or XmlException)
+        {
+            return NotHeld("the assertion canary could not run: its tests could not be added to the copy: " + ex.Message, notes);
+        }
+
+        var left = timeout - clock.Elapsed;
+        if (left <= TimeSpan.Zero)
+        {
+            return NotHeld($"the assertion canary timed out after {timeout}", notes);
+        }
+
+        var resultsDir = Path.Combine(realBase, "results");
+        Directory.CreateDirectory(resultsDir);
+        var trxPrefix = Guid.NewGuid().ToString("N");
+        var bounded = $"{CanaryCommand(command, tests.Select(t => t.FullyQualifiedName))} --logger \"trx;LogFilePrefix={trxPrefix}\" --results-directory \"{resultsDir}\"";
+        var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(bounded, tree, left), ct).ConfigureAwait(false);
+        if (outcome.TimedOut)
+        {
+            return NotHeld($"the assertion canary timed out after {timeout}", notes);
+        }
+
+        var results = ReadResults(Directory.GetFiles(resultsDir, trxPrefix + "*.trx"));
+        return Grade(tests, results, outcome.ExitCode, notes, sources, repoAssemblies);
     }
 
     // The command with its own filter and no-build / no-restore switches dropped (the copy has
@@ -382,12 +318,16 @@ internal static class AssertionCanary
     internal static string CanaryCommand(string command, IEnumerable<string> fullyQualifiedNames)
     {
         ArgumentNullException.ThrowIfNull(fullyQualifiedNames);
-        var tokens = TriviallyTrueCriteria.WithoutFilter(command)
-            .Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
-            .Where(t => !string.Equals(t, "--no-build", StringComparison.OrdinalIgnoreCase) && !string.Equals(t, "--no-restore", StringComparison.OrdinalIgnoreCase));
         var filter = string.Join('|', fullyQualifiedNames.Select(n => "FullyQualifiedName=" + n));
-        return string.Join(' ', tokens) + $" --filter \"{filter}\"";
+        return WithoutBuildSwitches(TriviallyTrueCriteria.WithoutFilter(command)) + $" --filter \"{filter}\"";
     }
+
+    // The command without --no-build / --no-restore, for a run on a host copy (HostTreeCopy),
+    // which has no build output.
+    internal static string WithoutBuildSwitches(string command)
+        => string.Join(' ', command
+            .Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => !string.Equals(t, "--no-build", StringComparison.OrdinalIgnoreCase) && !string.Equals(t, "--no-restore", StringComparison.OrdinalIgnoreCase)));
 
     // Every canary test must have run and failed, and every probed name must resolve to the
     // framework's assembly. results: each TRX result's names, outcome and error message.
@@ -839,51 +779,6 @@ internal static class AssertionCanary
     {
         var slash = relativePath.LastIndexOf('/');
         return slash < 0 ? string.Empty : relativePath[..slash];
-    }
-
-    // Copies the tree (no build output, no link that leaves it) under baseDir at the working
-    // dir's depth, with the build files of each ancestor directory at the matching level above
-    // it, so the copy builds as the original does. Returns the copy's working dir.
-    private static string CopyTree(string root, IReadOnlyList<WorkingTree.Entry> entries, string baseDir)
-    {
-        var ancestors = new List<DirectoryInfo>();
-        for (var dir = Directory.GetParent(root); dir is not null && ancestors.Count < MaxAncestorLevels; dir = dir.Parent)
-        {
-            ancestors.Add(dir);
-        }
-
-        var levels = Enumerable.Range(1, ancestors.Count).Select(i => "d" + i.ToString(CultureInfo.InvariantCulture)).ToArray();
-        var tree = Path.Combine([baseDir, "tree", .. levels, "w"]);
-        Directory.CreateDirectory(tree);
-        for (var k = 0; k < ancestors.Count; k++)
-        {
-            var target = Path.GetFullPath(Path.Combine(tree, string.Concat(Enumerable.Repeat("../", k + 1))));
-            foreach (var file in ancestors[k].EnumerateFiles().Where(f => AncestorFiles.Contains(f.Name) && !f.Attributes.HasFlag(FileAttributes.ReparsePoint)))
-            {
-                File.Copy(file.FullName, Path.Combine(target, file.Name), overwrite: true);
-            }
-        }
-
-        foreach (var entry in entries.Where(e => e.FullPath is not null && File.Exists(e.FullPath)))
-        {
-            var destination = Path.Combine(tree, entry.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(destination));
-            File.Copy(entry.FullPath, destination, overwrite: true);
-        }
-        return tree;
-    }
-
-    // Empty MSBuild files and a neutral global.json at the copy's root end MSBuild's and the SDK
-    // resolver's upward search there; both take the nearest file, so one the copied chain has
-    // is still found first. NuGet merges every NuGet.config up to the drive root, so no file
-    // here can stop that walk.
-    private static void WriteStoppers(string copyRoot)
-    {
-        foreach (var name in MsBuildStoppers)
-        {
-            File.WriteAllText(Path.Combine(copyRoot, name), name.EndsWith(".rsp", StringComparison.OrdinalIgnoreCase) ? string.Empty : "<Project />\n");
-        }
-        File.WriteAllText(Path.Combine(copyRoot, "global.json"), "{}\n");
     }
 
     // Writes the canary sources into canaryDir (outside the copied tree, so no default compile

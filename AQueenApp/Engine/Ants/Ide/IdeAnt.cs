@@ -83,6 +83,10 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#868: the journal kind of one assertion canary run, suffixed with the command.
     private const string AssertionCanaryKind = "assertion-canary ";
 
+    // AB#874: the journal kind of one old-suite run (the command on a copy without the test files
+    // an add-only run added), suffixed with the command.
+    private const string OldSuiteRunKind = "old-suite-run ";
+
     // ADR-0025 D2: the journal kind (at step 0) of the task kind and prompt template the run is
     // sealed with.
     internal const string TaskKindSealKind = "task-kind-seal";
@@ -406,7 +410,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline), testBaseline, workingDir, ct).ConfigureAwait(false);
+        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline)), testBaseline, workingDir, ct).ConfigureAwait(false);
 
         if (!AllPass(criteria))
         {
@@ -493,7 +497,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline), testBaseline, workingDir, ct).ConfigureAwait(false);
+        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline)), testBaseline, workingDir, ct).ConfigureAwait(false);
 
         if (!AllPass(criteria))
         {
@@ -591,7 +595,7 @@ public sealed class IdeAnt : IExecutionAnt
         TimeSpan CriterionRunTimeout() => Min(_criterionRunTimeout, contract.Timeout.Value - agentClock.ElapsedNow);
 
         int? lastTestExitCode = start.ExitCode;
-        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode, CriterionRunTimeout, suiteBaseline);
+        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, lastTestExitCode, CriterionRunTimeout, suiteBaseline, testEdits);
 
         var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
@@ -963,7 +967,7 @@ public sealed class IdeAnt : IExecutionAnt
             // command runs no longer describe it.
             if (!IsReadOnlyAction(action.Kind))
             {
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline, testEdits);
             }
 
             // Verify: VerificationRules that apply to this action kind.
@@ -993,7 +997,7 @@ public sealed class IdeAnt : IExecutionAnt
                         ct)
                     .ConfigureAwait(false);
                 lastTestExitCode = verifyResult.ExitCode;
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, lastTestExitCode, CriterionRunTimeout, suiteBaseline, testEdits);
                 var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
                     rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
@@ -1493,9 +1497,21 @@ public sealed class IdeAnt : IExecutionAnt
         int step,
         int? testExitCode,
         Func<TimeSpan> runTimeout,
-        TestSuiteBaseline suite)
+        TestSuiteBaseline suite,
+        TestEditSnapshot testEdits)
     {
         var workingDir = contract.Environment.WorkingDir;
+        var testRoots = TestEditRules.RootsOf(contract);
+        Func<string, CancellationToken, Task<CriterionRun>> oldSuite = testRoots is null
+            ? null
+            : async (command, token) =>
+            {
+                var (run, _) = await journal
+                    .RunActivityAsync(step, OldSuiteRunKind + TestBaseline.NormalizeCommand(command),
+                        t => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, runTimeout(), t), token)
+                    .ConfigureAwait(false);
+                return run;
+            };
         return CriterionCommands.For(contract, testExitCode, async (command, token) =>
         {
             var (run, _) = await journal
@@ -1510,7 +1526,7 @@ public sealed class IdeAnt : IExecutionAnt
                     t => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
-        });
+        }, oldSuite);
     }
 
     // AB#766: the run's latest run-start capture (one per point; the Live compile may have made
@@ -1527,12 +1543,16 @@ public sealed class IdeAnt : IExecutionAnt
             ct);
 
     // Terminal re-verify and escalation run after the loop, bounded by the cap alone.
-    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite)
+    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite, TestEditSnapshot testEdits)
     {
         var workingDir = contract.Environment.WorkingDir;
+        var testRoots = TestEditRules.RootsOf(contract);
         return CriterionCommands.For(contract, testExitCode,
             (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token), suite,
-            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), _criterionRunTimeout, token));
+            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), _criterionRunTimeout, token),
+            testRoots is null
+                ? null
+                : (command, token) => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, _criterionRunTimeout, token));
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
