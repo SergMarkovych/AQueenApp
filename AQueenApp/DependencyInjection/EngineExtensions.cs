@@ -196,6 +196,13 @@ public static partial class ServicesExtensions
         // FeatureTasks options and the singleton task-kind source (AddRunInfrastructure).
         services.AddSingleton<IAntPromptTemplateResolver, AntPromptTemplateResolver>();
 
+        // ADR-0025 AD-1: add-only tests for an "Add a feature" run with the flag on. Singleton for
+        // the same reason; the Planner builds contracts with it and the dispatcher judges writes.
+        // The task-kind source is resolved on first use from the root provider (a singleton too).
+        services.AddSingleton<ITestEditPolicy>(sp => new RunTestEditPolicy(
+            sp.GetRequiredService<IRunTaskKindSource>,
+            sp.GetRequiredService<IOptions<FeatureTasksOptions>>()));
+
         // Deliberation + Repair roles.
         services.AddScoped<Planner>();
 

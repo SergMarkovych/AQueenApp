@@ -9,6 +9,7 @@ namespace AQueen.Types.Contracts;
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
 [JsonDerivedType(typeof(ExitCodeCheck), typeDiscriminator: "exitCode")]
 [JsonDerivedType(typeof(FileUnchangedCheck), typeDiscriminator: "fileUnchanged")]
+[JsonDerivedType(typeof(ExistingFilesUnchangedCheck), typeDiscriminator: "existingFilesUnchanged")]
 [JsonDerivedType(typeof(ReferenceTestsCheck), typeDiscriminator: "referenceTests")]
 [JsonDerivedType(typeof(DomainCheck), typeDiscriminator: "domainCheck")]
 public abstract record CheckSpec;
@@ -24,6 +25,13 @@ public sealed record ExitCodeCheck(string Command, int Expected) : CheckSpec
 }
 
 public sealed record FileUnchangedCheck(string Glob) : CheckSpec;
+
+// ADR-0025 AD-1: harness-only, never drafted by a model. Glob is the test roots (an OR-list of
+// "<dir>/**"). Passes while every file under Glob at run start keeps its path, letter case and
+// content, no new file there takes the name of one in another letter case, and no build
+// configuration file anywhere in the tree is added, changed or removed. A new file under Glob is
+// allowed. Compared by content hash against the run-start snapshot.
+public sealed record ExistingFilesUnchangedCheck(string Glob) : CheckSpec;
 
 // ADR-0010: Source is a path OUTSIDE the contract's EnvironmentSpec.WorkingDir,
 // holding a hidden test set. At run end, the ReferenceTestsRunner (phase 2)

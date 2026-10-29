@@ -68,6 +68,48 @@ namespace AQueen.Tests.Engine
             }
         }
 
+        // AB#874 (ADR-0025 AD-1): with the flag on, an "Add a feature" run compiles to add-only tests
+        // whatever the goal's wording. "add SAVE10 discount" names no test, so the word-list gate
+        // (ADR-0022 §8) would freeze tests/; the sealed contract instead lets a new test file in
+        // and still catches an edit to an existing one, at dispatch and at Verify.
+        [TestMethod]
+        public async Task Live_AddFeatureWithTheFlag_GoalWithoutTestWording_AllowsNewTestsAndFreezesExistingOnes()
+        {
+            // Retrieve
+            var dir = Path.Combine(_runsRoot, "feature-repo");
+            Directory.CreateDirectory(Path.Combine(dir, "src"));
+            Directory.CreateDirectory(Path.Combine(dir, "tests"));
+            await File.WriteAllTextAsync(Path.Combine(dir, "App.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(dir, "src", "Pricing.cs"), "public static class Pricing { }").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(dir, "tests", "PricingTests.cs"), "public class PricingTests { }").ConfigureAwait(false);
+            var policy = FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature);
+            var harness = Harness(Script(TestsPassOnlyDraft()), planner: FeatureTestEditPolicyTests.PlannerWith(policy));
+
+            // Capture
+            var outcome = await harness.Queen.RunAsync(Ulid.New(), "add SAVE10 discount", dir, null, CancellationToken.None).ConfigureAwait(false);
+            var contract = harness.Ant.Contract;
+            var runStart = IdeAnt.CaptureRunStartFiles(contract, dir);
+            var snapshot = TestEditSnapshot.From(contract, runStart);
+            var dispatcher = FeatureTestEditPolicyTests.Dispatcher(policy);
+            var created = await dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Create("tests/Save10Tests.cs", "public class Save10Tests { }"), contract, snapshot, CancellationToken.None).ConfigureAwait(false);
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Replace("tests/PricingTests.cs", "PricingTests", "Gone"), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+            var withNewTest = CriteriaEvaluator.ExistingFilesFailure(new ExistingFilesUnchangedCheck("tests/**"), runStart, dir);
+            await File.WriteAllTextAsync(Path.Combine(dir, "tests", "PricingTests.cs"), "public class Gone { }").ConfigureAwait(false);
+            var afterBypassEdit = CriteriaEvaluator.ExistingFilesFailure(new ExistingFilesUnchangedCheck("tests/**"), runStart, dir);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result);
+            Assert.IsTrue(policy.AllowsNewTests(contract), "the contract's allowance is what the Add-a-feature prompt reads");
+            Assert.AreEqual(new ExistingFilesUnchangedCheck("tests/**"), contract.SuccessCriteria[0].Check);
+            Assert.IsFalse(contract.SuccessCriteria.Any(c => c.Check is FileUnchangedCheck), "no criterion freezes the whole tests folder");
+            Assert.IsFalse(contract.FailureConditions.Any(f => f.Trigger is FileUnchangedCheck), "no failure condition freezes the whole tests folder");
+            Assert.AreEqual(ActionResultStatus.Ok, created.Status, created.Error);
+            Assert.AreEqual("frozen-test", refused.Rule);
+            Assert.IsNull(withNewTest, "a new test file is not a change to an existing one");
+            StringAssert.Contains(afterBypassEdit, "existing test file 'tests/PricingTests.cs' was changed");
+        }
+
         [TestMethod]
         public async Task Live_UnambiguousIntent_TheAntRunsTheCompiledContract()
         {
@@ -1295,7 +1337,8 @@ namespace AQueen.Tests.Engine
             IKnownTestsLister lister = null,
             IProcessLauncher launcher = null,
             Func<RunStore, IExecutionAnt> antFactory = null,
-            bool realShadow = false)
+            bool realShadow = false,
+            Planner planner = null)
         {
             var compilerOptions = new ContractCompilerOptions { Mode = mode };
             configure?.Invoke(compilerOptions);
@@ -1307,7 +1350,7 @@ namespace AQueen.Tests.Engine
             var comms = new RecordingComms();
             var awaiter = Awaiter(comms);
             var refusals = new RecordingRefusalNotifier();
-            var planner = new Planner();
+            planner ??= new Planner();
             launcher ??= FailingTests();
             lister ??= new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher);
             var live = new ContractCompilerLive(

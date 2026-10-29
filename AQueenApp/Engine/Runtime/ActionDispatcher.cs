@@ -15,9 +15,18 @@ public sealed class ActionDispatcher : IActionDispatcher
 {
     private readonly Dictionary<ActionKind, IActionHandler> _handlers;
 
+    // ADR-0025 AD-1: null judges add-only contracts as if no run may add tests (fail closed).
+    private readonly ITestEditPolicy _testEdits;
+
     public ActionDispatcher(IEnumerable<IActionHandler> handlers)
+        : this(handlers, null)
+    {
+    }
+
+    public ActionDispatcher(IEnumerable<IActionHandler> handlers, ITestEditPolicy testEdits)
     {
         ArgumentNullException.ThrowIfNull(handlers);
+        _testEdits = testEdits;
         var byKind = new Dictionary<ActionKind, IActionHandler>();
         foreach (var h in handlers)
         {
@@ -29,9 +38,16 @@ public sealed class ActionDispatcher : IActionDispatcher
         _handlers = byKind;
     }
 
+    public Task<ActionResult> DispatchAsync(
+        AgentAction action,
+        ExecutionContract contract,
+        CancellationToken ct)
+        => DispatchAsync(action, contract, null, ct);
+
     public async Task<ActionResult> DispatchAsync(
         AgentAction action,
         ExecutionContract contract,
+        TestEditSnapshot testEdits,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(action);
@@ -71,6 +87,15 @@ public sealed class ActionDispatcher : IActionDispatcher
                 $"action input 'path' '{writePathEl.GetString()}' is a protected file and cannot be modified.");
         }
 
+        // 3c. Test-edit gate (ADR-0025 AD-1): under an add-only contract a new test file may be
+        // written, a test file that existed at run start and build configuration may not.
+        if (descriptor.ToolClass == ToolClass.Write
+            && action.Input.TryGetProperty("path", out var testPathEl)
+            && testPathEl.ValueKind == JsonValueKind.String)
+        {
+            EnforceTestEdits(contract, testEdits, testPathEl.GetString());
+        }
+
         // 4. Forbidden-action gate.
         foreach (var forbidden in contract.ForbiddenActions)
         {
@@ -97,6 +122,23 @@ public sealed class ActionDispatcher : IActionDispatcher
             Output:     result.Output,
             Error:      result.Error,
             DurationMs: (int)stopwatch.ElapsedMilliseconds);
+    }
+
+    private void EnforceTestEdits(ExecutionContract contract, TestEditSnapshot testEdits, string path)
+    {
+        var verdict = _testEdits?.Classify(contract, testEdits, path)
+            ?? TestEditRules.Classify(contract, testEdits, path, addOnlyAllowed: false);
+        switch (verdict)
+        {
+            case TestPathClass.FrozenExistingTest:
+                throw new ContractViolationException(
+                    "frozen-test",
+                    $"'{path}' is a test file that was there when the task started; existing tests cannot be changed, renamed or deleted. Add a new test file instead.");
+            case TestPathClass.FrozenBuildConfig:
+                throw new ContractViolationException(
+                    "frozen-build-config",
+                    $"'{path}' is build configuration (a project, solution, props or targets file, test settings, or analyzer or style settings), which cannot be added or changed in this task.");
+        }
     }
 
     private static void EnforceBound(AgentAction action, BoundSpec bound, ExecutionContract contract)

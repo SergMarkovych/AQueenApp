@@ -539,14 +539,15 @@ public sealed class IdeAnt : IExecutionAnt
         // pre-edit baseline instead of recapturing from the already-mutated working
         // dir — otherwise FileUnchangedCheck could yield opposite results fresh vs
         // resumed. Captured live once, then replayed deterministically on resume.
-        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
+        // ADR-0025 AD-1: an add-only contract snapshots its test roots and the build configuration
+        // instead, and its writes are judged against that snapshot.
         var (baselineHashes, _) = await journal
             .RunActivityAsync(0, "baseline",
-                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
-                    FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
+                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(CaptureRunStartFiles(contract, workingDir).Hashes),
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
+        var testEdits = TestEditSnapshot.From(contract, testBaseline);
 
         // AB#528: the timeout budget measures LIVE work time (wall time actually
         // spent executing steps across the original + any resumed passes), NOT
@@ -918,7 +919,7 @@ public sealed class IdeAnt : IExecutionAnt
             {
                 (actionResult, actionReplayed) = await journal
                     .RunActivityAsync(step, "action",
-                        token => _dispatcher.DispatchAsync(action, contract, token), ct)
+                        token => _dispatcher.DispatchAsync(action, contract, testEdits, token), ct)
                     .ConfigureAwait(false);
             }
             catch (ContractViolationException cve)
@@ -1363,6 +1364,14 @@ public sealed class IdeAnt : IExecutionAnt
     private static string ValidWireNames()
         => string.Join(", ", Enum.GetValues<ActionKind>().Select(WireName));
 
+    internal static FileBaseline CaptureRunStartFiles(ExecutionContract contract, string workingDir)
+    {
+        var testRoots = TestEditRules.RootsOf(contract);
+        return testRoots is null
+            ? FileBaseline.Capture(workingDir, FindFileUnchangedGlob(contract))
+            : FileBaseline.Capture(workingDir, path => TestEditRules.InSnapshot(testRoots, path));
+    }
+
     private static string FindFileUnchangedGlob(ExecutionContract contract)
     {
         foreach (var criterion in contract.SuccessCriteria)
@@ -1516,7 +1525,14 @@ public sealed class IdeAnt : IExecutionAnt
         {
             var pass = await CriteriaEvaluator.PassesAsync(criterion.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
             // AB#868: a failed command criterion keeps the grader's reason (AB#861 / AB#868).
-            var reason = !pass && criterion.Check is ExitCodeCheck exitCode ? criterionCommands.FailureOf(exitCode) : null;
+            var reason = pass
+                ? null
+                : criterion.Check switch
+                {
+                    ExitCodeCheck exitCode => criterionCommands.FailureOf(exitCode),
+                    ExistingFilesUnchangedCheck existing => CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir),
+                    _ => null,
+                };
             results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail, reason));
         }
         return results;
@@ -1532,6 +1548,11 @@ public sealed class IdeAnt : IExecutionAnt
             // A FileUnchangedCheck used as a failure trigger fires when the files HAVE changed.
             if (condition.Trigger is FileUnchangedCheck fileUnchanged
                 && testBaseline.HasChanged(workingDir, fileUnchanged.Glob))
+            {
+                return true;
+            }
+            if (condition.Trigger is ExistingFilesUnchangedCheck existing
+                && CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir) is not null)
             {
                 return true;
             }

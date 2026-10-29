@@ -100,6 +100,7 @@ const ACTIONS = {
 const CHECK_KINDS = {
   exitCode: 'Exit code',
   fileUnchanged: 'File unchanged',
+  existingFilesUnchanged: 'Existing tests and build settings unchanged',
   referenceTests: 'Reference tests',
   domainCheck: 'Domain check',
   judged: 'Judged by the reviewer',

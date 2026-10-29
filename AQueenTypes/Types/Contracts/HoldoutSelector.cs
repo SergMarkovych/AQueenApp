@@ -30,7 +30,7 @@ public static class HoldoutSelector
     // oracles, so withholding one hides nothing falsifiable and only starves the
     // producer of context.
     private static bool IsMachineCheckable(SuccessCriterion c)
-        => c.Check is ExitCodeCheck or FileUnchangedCheck or ReferenceTestsCheck;
+        => c.Check is ExitCodeCheck or FileUnchangedCheck or ExistingFilesUnchangedCheck or ReferenceTestsCheck;
 
     // Returns criteria with a deterministic subset marked Holdout.
     //

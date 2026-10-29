@@ -65,11 +65,15 @@ public sealed record RubricEvidence(
         ArgumentNullException.ThrowIfNull(contract);
         ArgumentNullException.ThrowIfNull(ledger);
 
+        // ADR-0025 AD-1: an add-only contract shows the test roots, the new tests included.
         var glob = contract.SuccessCriteria
-            .Select(c => c.Check)
-            .OfType<FileUnchangedCheck>()
-            .Select(c => c.Glob)
-            .FirstOrDefault();
+            .Select(c => c.Check switch
+            {
+                FileUnchangedCheck f => f.Glob,
+                ExistingFilesUnchangedCheck x => x.Glob,
+                _ => null,
+            })
+            .FirstOrDefault(g => g is not null);
         if (glob is null)
         {
             return null;

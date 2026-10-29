@@ -169,7 +169,7 @@ internal static class ProtectedPaths
             .Any(segment => string.Equals(SegmentName(segment), GitDirName, StringComparison.OrdinalIgnoreCase));
 
     // A segment without an alternate data stream suffix or trailing dots / spaces.
-    private static string SegmentName(string segment)
+    internal static string SegmentName(string segment)
     {
         var streamSeparator = segment.IndexOf(':', StringComparison.Ordinal);
         return (streamSeparator >= 0 ? segment[..streamSeparator] : segment).TrimEnd('.', ' ');
