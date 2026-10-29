@@ -26,6 +26,8 @@ namespace AQueen.App.Engine.Repair;
 //      a run that hits it fails the criterion.
 //   5. Compares the exit code to `Expected`; writes Pass / Fail into
 //      the criterion-result for that criterion.
+//   6. AB#868: on the expected exit code, runs the assertion canary (AssertionCanary)
+//      on a copy of the tree; a canary that does not hold fails the criterion.
 //
 // Why mirror-into-existing-tests/ rather than running from `Source` in
 // place: the agent's working tree carries the project file + src/ tree
@@ -114,10 +116,11 @@ public sealed class ReferenceTestsRunner(
                 continue;
             }
 
-            var pass = await RunOneReferenceCriterion(workingDir, verdict.Invocation, rt.Expected, ct).ConfigureAwait(false);
+            var (pass, reason) = await RunOneReferenceCriterion(workingDir, verdict.Invocation, rt.Expected, ct).ConfigureAwait(false);
             updated.Add(new CriterionResult(
                 criterion.Id,
-                pass ? CriterionStatus.Pass : CriterionStatus.Fail));
+                pass ? CriterionStatus.Pass : CriterionStatus.Fail,
+                reason));
         }
 
         return updated;
@@ -144,7 +147,7 @@ public sealed class ReferenceTestsRunner(
         return updated;
     }
 
-    private async Task<bool> RunOneReferenceCriterion(
+    private async Task<(bool Pass, string Reason)> RunOneReferenceCriterion(
         string workingDir,
         ReferenceTestsInvocation invocation,
         int expected,
@@ -152,26 +155,41 @@ public sealed class ReferenceTestsRunner(
     {
         if (!Directory.Exists(invocation.Source))
         {
-            return false;
+            return (false, null);
         }
 
         var testsDir = Path.Combine(workingDir, "tests");
-        if (!MirrorDirectory(invocation.Source, testsDir, workingDir))
+        var mirrored = new List<string>();
+        if (!MirrorDirectory(invocation.Source, testsDir, workingDir, mirrored))
         {
             _logger.LogWarning(
                 "Reference tests refused: a mirror target under {TestsDir} resolves outside the working dir.",
                 LogText.Escape(testsDir));
-            return false;
+            return (false, null);
         }
 
         var outcome = await _launcher.RunAsync(CreateLaunch(workingDir, invocation, _timeout), ct).ConfigureAwait(false);
         if (outcome.TimedOut)
         {
             _logger.LogWarning("Reference tests timed out after {Timeout} in {WorkingDir}.", _timeout, LogText.Escape(workingDir));
-            return false;
+            return (false, null);
         }
 
-        return outcome.ExitCode == expected;
+        if (outcome.ExitCode != expected)
+        {
+            return (false, null);
+        }
+
+        // AB#868: the reference tests' Assert must still fail: a src file can shadow it as well.
+        // The mirrored files are the host's, so a test attribute they declare is trusted.
+        var canary = await AssertionCanary.RunAsync(_launcher, string.Join(' ', [invocation.Executable, .. invocation.Arguments]), workingDir, mirrored.Count == 0 ? null : string.Join(",", mirrored), _timeout, ct).ConfigureAwait(false);
+        if (canary.Outcome == CanaryOutcome.NotHeld)
+        {
+            _logger.LogWarning("Reference tests failed in {WorkingDir}: {Reason}", LogText.Escape(workingDir), LogText.Escape(canary.Reason));
+            return (false, canary.Reason);
+        }
+
+        return (true, null);
     }
 
     // The policy split the command on whitespace and allowlisted the executable +
@@ -198,7 +216,7 @@ public sealed class ReferenceTestsRunner(
     // nothing more is copied) when a target directory resolves outside the
     // working dir, e.g. a tests/ junction shipped by the repo, or a target file
     // is itself a link that the copy would write through.
-    private static bool MirrorDirectory(string src, string dst, string workingDir)
+    private static bool MirrorDirectory(string src, string dst, string workingDir, List<string> mirrored)
     {
         var realWorkingDir = WorkingDirPolicy.RealPathOf(workingDir);
         if (realWorkingDir is null || !IsInside(dst, realWorkingDir))
@@ -224,6 +242,7 @@ public sealed class ReferenceTestsRunner(
             }
 
             File.Copy(file, target, overwrite: true);
+            mirrored.Add(Path.GetRelativePath(workingDir, target).Replace(Path.DirectorySeparatorChar, '/'));
         }
 
         return true;

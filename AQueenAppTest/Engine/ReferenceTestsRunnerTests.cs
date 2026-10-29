@@ -142,6 +142,47 @@ namespace AQueen.Tests.Engine
                 "Reference tests should be mirrored into workingDir/tests/");
         }
 
+        // AB#868: a src file that shadows Assert in the reference tests' namespace makes the
+        // hidden suite exit 0 on a broken tree; the assertion canary fails the criterion.
+        [TestMethod]
+        public async Task RunAsync_ShadowedAssert_FailsCriterion()
+        {
+            var (workingDir, contract) = await ReferenceFixtureAsync();
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Shadow.cs"),
+                "namespace SampleProject.Tests\n{\n    public static class Assert\n    {\n        public static void Equal<T>(T a, T b) { }\n    }\n}\n");
+
+            var result = await RunnerFor([_tempRoot], ["dotnet test"]).RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Fail)], CancellationToken.None);
+
+            Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
+            StringAssert.Contains(result[0].Reason, "test assertions are neutralized");
+        }
+
+        [TestMethod]
+        public async Task RunAsync_RealFix_PassesWithTheCanary()
+        {
+            var (workingDir, contract) = await ReferenceFixtureAsync();
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Calculator.cs"),
+                "namespace SampleProject;\n\npublic static class Calculator\n{\n    public static int Add(int x, int y) => x + y;\n}\n");
+
+            var result = await RunnerFor([_tempRoot], ["dotnet test"]).RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Fail)], CancellationToken.None);
+
+            Assert.AreEqual(CriterionStatus.Pass, result[0].Status);
+        }
+
+        // A SampleProject copy whose reference suite is the fixture's own tests, held outside it.
+        private async Task<(string WorkingDir, ExecutionContract Contract)> ReferenceFixtureAsync()
+        {
+            var workingDir = SampleProjectCopy.Create(Path.Combine(_tempRoot, "work"));
+            var refSource = Path.Combine(_tempRoot, "reference", "tests");
+            Directory.CreateDirectory(refSource);
+            await File.WriteAllTextAsync(Path.Combine(refSource, "CalculatorTests.cs"), await File.ReadAllTextAsync(Path.Combine(workingDir, "tests", "CalculatorTests.cs")));
+            var contract = MinimalContract(workingDir, successCriteria:
+            [
+                new SuccessCriterion("ref-tests", "hidden reference tests pass", new ReferenceTestsCheck(refSource, "dotnet test", 0)),
+            ]);
+            return (workingDir, contract);
+        }
+
         [TestMethod]
         public async Task RunAsync_ReferenceTestsExitNonZero_FailsCriterion()
         {
