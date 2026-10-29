@@ -148,9 +148,10 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, AcceptanceDecisionValidator.Validate(record.Decision).Count);
             Assert.IsTrue(await runStore.VerifyAcceptanceAuditAsync(sealedDecision, record, CancellationToken.None).ConfigureAwait(false));
             CollectionAssert.AreEqual(
-                new[] { RecordingAcceptanceRecorder.Clear, RecordingAcceptanceRecorder.Record },
+                new[] { RecordingAcceptanceRecorder.Record, RecordingAcceptanceRecorder.Record },
                 acceptance.Calls.Select(c => c.Op).ToList());
             Assert.AreEqual(AcceptanceVerdict.ReviewQueue, acceptance.Calls[1].Summary.Verdict);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, acceptance.Calls[0].Summary.Verdict, "the row is in review before the record is written");
             Assert.AreEqual(0, await LightLanes.Queue(runStore, sampleRate: 1.0).RederiveAsync(CancellationToken.None).ConfigureAwait(false),
                 "the verified record is not superseded again");
         }

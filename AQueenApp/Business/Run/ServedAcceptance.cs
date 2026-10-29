@@ -48,6 +48,17 @@ namespace AQueen.App.Business.Run
             return fromFiles with { ReviewReason = reason };
         }
 
+        // AB#880: what the startup reconcile records on a row with no summary. Such a row cannot
+        // vouch that an accepted lane skip was never due for its audit (a host killed mid-audit),
+        // so one without a verified audit record is recorded for review, never as accepted.
+        internal ServedAcceptance ForUnrecordedRow()
+            => ReviewReason is null
+                && HonouredAudit is null
+                && Sealed.Verdict == AcceptanceVerdict.Accepted
+                && AcceptanceDecisionFactory.IsSkippedByLane(Sealed.GateL2)
+                    ? this with { ReviewReason = RunAcceptanceReasons.Unverified }
+                    : this;
+
         private static async Task<ServedAcceptance> ReadFilesAsync(RunStore runStore, Ulid runId, CancellationToken ct)
         {
             var verified = await runStore.ReadVerifiedAcceptanceAsync(runId, ct).ConfigureAwait(false);

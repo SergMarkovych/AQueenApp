@@ -3,6 +3,7 @@ using AQueen.App.Business.Run;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
+using AQueen.App.Engine.Repair;
 using AQueen.Tests.Business.Run;
 using AQueen.Tests.Mocks;
 using AQueen.Tests.TestBase;
@@ -59,6 +60,130 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict, "the restart does not restore the accepted decision");
             Assert.AreEqual(NextAction.EscalateHuman, result.Value.NextAction);
             Assert.AreEqual(RunAcceptanceReasons.AuditRecordMissing, served.Summary.Reason);
+        }
+
+        // A finding moves the row to review before the audit record is written, so a host killed
+        // in between leaves the row in review, never empty for the startup reconcile to refill
+        // from the accepted decision on disk. The corrupted contract also fails the re-derive.
+        [TestMethod]
+        public async Task LightLaneAudit_HostKilledBeforeTheFindingIsWritten_ContractCorrupted_Restart_RowIsReviewQueue()
+        {
+            // Arrange
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var killing = new KilledAfterArmedWriteRecorder(new RunIndexAcceptanceRecorder(index));
+            var (runStore, runId, audits) = await RunIndexedLightRunAsync(index, killing).ConfigureAwait(false);
+            Assert.AreEqual(AcceptanceVerdict.Accepted, index.Get(runId.Value).Acceptance.Verdict, "precondition");
+            Assert.IsTrue(audits.TryDequeue(out var request), "precondition: the live run was queued for audit");
+            killing.Arm();
+            var killed = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => Auditor(runStore, score: 0.1, [], killing).AuditAsync(request, CancellationToken.None)).ConfigureAwait(false);
+            Assert.AreEqual(KilledAfterArmedWriteRecorder.Message, killed.Message, "precondition");
+            Assert.IsFalse(runStore.HasAcceptanceAudit(runId), "precondition: the host died before the audit record was written");
+            await File.WriteAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "contract.json"), "{ not json").ConfigureAwait(false);
+
+            // Act
+            await LightLanes.Queue(runStore, sampleRate: 1.0, killing, Corroborated).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+            await new RunAcceptanceReconciler(index, runStore, NullLogger<RunAcceptanceReconciler>.Instance)
+                .ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, index.Get(runId.Value).Acceptance?.Verdict);
+        }
+
+        // A host killed before the queued audit ran, then contract.json corrupted: the re-derive
+        // cannot rebuild the request, so the run is superseded into review without the judge.
+        [TestMethod]
+        public async Task LightLaneAudit_Rederive_ContractCorrupted_BeforeTheAudit_IsSupersededIntoReviewQueue()
+        {
+            // Arrange
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var acceptance = new RunIndexAcceptanceRecorder(index);
+            var (runStore, runId, _) = await RunIndexedLightRunAsync(index, acceptance).ConfigureAwait(false);
+            Assert.AreEqual(AcceptanceVerdict.Accepted, index.Get(runId.Value).Acceptance.Verdict, "precondition");
+            await File.WriteAllTextAsync(Path.Combine(runStore.RunDirectory(runId), "contract.json"), "{ not json").ConfigureAwait(false);
+            var restarted = LightLanes.Queue(runStore, sampleRate: 1.0, acceptance, Corroborated);
+
+            // Act
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived, "nothing is queued for the judge");
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, index.Get(runId.Value).Acceptance?.Verdict);
+            var (exists, record) = await runStore.ReadAcceptanceAuditAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(exists, "an audit record is written");
+            Assert.AreEqual("acc-policy-1.0+audit:" + LightLaneAuditor.EvidenceUnreadableReason, record.Decision.DecidedBy.PolicyVersion);
+            Assert.AreEqual(NextAction.EscalateHuman, record.Decision.NextAction);
+        }
+
+        // Corrupting the other evidence the audit is rebuilt from is no way around it either.
+        [TestMethod]
+        [DataRow("ledger.jsonl")]
+        [DataRow("diff.json")]
+        public async Task LightLaneAudit_Rederive_EvidenceCorrupted_BeforeTheAudit_RowIsReviewQueue(string file)
+        {
+            // Arrange
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var acceptance = new RunIndexAcceptanceRecorder(index);
+            var (runStore, runId, _) = await RunIndexedLightRunAsync(index, acceptance).ConfigureAwait(false);
+            Assert.AreEqual(AcceptanceVerdict.Accepted, index.Get(runId.Value).Acceptance.Verdict, "precondition");
+            await File.WriteAllTextAsync(Path.Combine(runStore.RunDirectory(runId), file), "{ not json").ConfigureAwait(false);
+            var restarted = LightLanes.Queue(runStore, sampleRate: 1.0, acceptance, Corroborated);
+
+            // Act
+            var rederived = await restarted.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, rederived, "nothing is queued for the judge");
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, index.Get(runId.Value).Acceptance?.Verdict);
+        }
+
+        private async Task<(RunStore Store, Ulid RunId, LightLaneAuditQueue Audits)> RunIndexedLightRunAsync(InMemoryRunIndex index, IRunAcceptanceRecorder acceptance)
+        {
+            var runStore = SignedLightLaneStore();
+            var audits = LightLanes.Queue(runStore, sampleRate: 1.0, acceptance, Corroborated);
+            var queen = BuildQueen(
+                new FakeModelGateway(Respond), runStore, new ThrowingMemoryRecall(isArmed: false),
+                riskHints: new FixedRiskHint(RiskClass.Low), lightLaneEnabled: true, audits: audits, acceptance: acceptance);
+            var runId = Ulid.Parse(index.Register(LightGoal(), _fixtureDir).RunId);
+            index.MarkRunning(runId.Value);
+            var outcome = await queen.RunAsync(runId, LightGoal(), _fixtureDir, null, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(OutcomeResult.Success, outcome.Result, "precondition: " + outcome.CriticNotes);
+            Assert.AreEqual(GovernanceLane.Light, outcome.Lane, "precondition");
+            index.Complete(runId.Value, outcome);
+            return (runStore, runId, audits);
+        }
+
+        // Stands in for a host killed right after the first run-row write it makes once armed.
+        private sealed class KilledAfterArmedWriteRecorder(IRunAcceptanceRecorder inner) : IRunAcceptanceRecorder
+        {
+            public const string Message = "the host was killed";
+
+            private bool _armed;
+
+            public void Arm() => _armed = true;
+
+            public void Record(Ulid runId, RunAcceptanceSummary summary)
+            {
+                inner.Record(runId, summary);
+                Fire();
+            }
+
+            public void Clear(Ulid runId)
+            {
+                inner.Clear(runId);
+                Fire();
+            }
+
+            public RunAcceptanceSummary Recorded(Ulid runId) => inner.Recorded(runId);
+
+            private void Fire()
+            {
+                if (_armed)
+                {
+                    _armed = false;
+                    throw new InvalidOperationException(Message);
+                }
+            }
         }
     }
 }
