@@ -192,8 +192,7 @@ report to `%TEMP%\aqueen-ab845p3-spike-<ts>.json`.
 - The sampler skips children with inheritance disabled (protected DACL) and junctions.
   Those never receive the deny by design and are listed by the audit instead, so they
   cannot cause an endless `RepairPropagation`.
-- `-GitRoot` must be a fully qualified path (`D:\Git`). `\Git`, `D:Git` and `Git` are
-  rejected at parameter binding.
+- `-GitRoot` must be a real directory on a local fixed drive (`D:\Git`): volume-root (`D:\`), relative, UNC, `\\?\`/`\\.\` device, `..`, mapped-network, subst and junction/symlink paths are rejected with the reason (binding, then `Assert-IsolationLocalRoot`).
 - `new-run-user.ps1 -Uninstall` removes the user rights (so local policy keeps no orphaned
   SID), the profile, the account, the UserList value and the stored password. It is
   **BLOCKED** while the IMDS rule exists or while `D:\Git` still carries an explicit
