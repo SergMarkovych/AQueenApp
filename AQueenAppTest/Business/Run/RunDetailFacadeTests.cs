@@ -384,13 +384,96 @@ namespace AQueen.Tests.Business.Run
 
             // Act
             var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
-            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), _index.Get(runId).Acceptance, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.IsTrue(result.IsSuccess);
             Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict);
             Assert.AreEqual(NextAction.EscalateHuman, result.Value.NextAction);
             Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, true), served.Summary);
+        }
+
+        // AB#880: the run row is the floor. Run code can delete acceptance-audit.json, so a run
+        // the row records in review is never served accepted from the files it left behind.
+        [TestMethod]
+        public async Task GetAcceptanceAsync_AuditedLightRun_AuditRecordDeleted_ServesReviewQueue()
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            var sealedDecision = await SealLightDecisionAsync(store, runId, GovernanceLane.Light).ConfigureAwait(false);
+            await WriteFindingAsync(store, runId, sealedDecision).ConfigureAwait(false);
+            _index.RecordAcceptance(runId, new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true));
+            File.Delete(Path.Combine(store.RunDirectory(Ulid.Parse(runId)), RunStore.AcceptanceAuditFileName));
+
+            // Act
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), _index.Get(runId).Acceptance, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict, "deleting the audit record does not restore the accepted decision");
+            Assert.AreEqual(NextAction.EscalateHuman, result.Value.NextAction);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditRecordMissing, true), served.Summary);
+        }
+
+        // AB#880: a row moved off accepted for any reason other than an audit is served for
+        // review as unverified when the files still read accepted.
+        [TestMethod]
+        [DataRow(AcceptanceVerdict.Rejected, RunAcceptanceReasons.JudgeBelowBar)]
+        [DataRow(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified)]
+        public async Task GetAcceptanceAsync_RowNotAccepted_FilesAccepted_ServesReviewQueueUnverified(AcceptanceVerdict rowVerdict, string rowReason)
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            await SealLightDecisionAsync(store, runId, GovernanceLane.Full).ConfigureAwait(false);
+            _index.RecordAcceptance(runId, new RunAcceptanceSummary(rowVerdict, rowReason, true));
+
+            // Act
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), _index.Get(runId).Acceptance, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict);
+            Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, true), served.Summary);
+        }
+
+        [TestMethod]
+        public async Task GetAcceptanceAsync_RowAndFilesAccepted_ServesAccepted()
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            await SealLightDecisionAsync(store, runId, GovernanceLane.Full).ConfigureAwait(false);
+            _index.RecordAcceptance(runId, new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.Passed, true));
+
+            // Act
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.Accepted, result.Value.Verdict);
+        }
+
+        // AB#880: the files can make the served verdict worse than the row, never better.
+        [TestMethod]
+        public async Task GetAcceptanceAsync_RowAccepted_FilesInReview_ServesReviewQueue()
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            var sealedDecision = await SealLightDecisionAsync(store, runId, GovernanceLane.Light).ConfigureAwait(false);
+            await WriteFindingAsync(store, runId, sealedDecision).ConfigureAwait(false);
+            _index.RecordAcceptance(runId, new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.Passed, true));
+
+            // Act
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict);
         }
 
         private static async Task WriteFindingAsync(RunStore store, string runId, AcceptanceDecision sealedDecision)

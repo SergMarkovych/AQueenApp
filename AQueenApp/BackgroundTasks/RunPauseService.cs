@@ -3,6 +3,7 @@ using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Persistence;
+using AQueen.App.Engine.Runtime;
 using AQueen.Messages;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
@@ -81,13 +82,20 @@ namespace AQueen.App.BackgroundTasks
     {
         internal const int MaxQuestionLength = 4000;
 
+        private static readonly StringComparison PathComparison =
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
         private static readonly string CapText =
             $"more than {WorkingTreeFingerprint.DefaultMaxFiles:N0} files or {WorkingTreeFingerprint.DefaultMaxBytes / (1024 * 1024 * 1024)} GB of content, build output not counted";
 
-        // The pause notice and every resume reply of a run paused without a fingerprint.
+        // The pause notice and every resume reply of a run paused without a fingerprint. The
+        // cause is not stored with the pause, so a later reply names every one it can be;
+        // AB#879: the pause notice names the cause when the fingerprint gave one.
         internal static readonly string NotResumableText =
-            $"cannot be resumed: its working tree was too large or unreadable to verify when it paused ({CapText}). "
-                + "Stop the run and start it again.";
+            $"cannot be resumed: its working tree could not be verified when it paused (too large: {CapText}; unreadable; "
+                + "or a link or git config leading outside the checked files). Stop the run and start it again.";
+
+        internal static string NotResumableBecause(string reason) => $"cannot be resumed: {reason}. Stop the run and start it again.";
 
         private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -103,7 +111,7 @@ namespace AQueen.App.BackgroundTasks
             }
 
             var now = clock.GetUtcNow();
-            var tree = await fingerprint.ComputeAsync(record.WorkingDir, ct).ConfigureAwait(false);
+            var (tree, refusal) = await fingerprint.ComputeWithReasonAsync(record.WorkingDir, ct).ConfigureAwait(false);
             var pause = new RunPause(step, Bounded(question), now, now + TtlFor(record), tree);
             await _gate.WaitAsync(ct).ConfigureAwait(false);
             try
@@ -124,7 +132,7 @@ namespace AQueen.App.BackgroundTasks
             }
 
             logger.LogInformation("Run {RunId} paused at step {Step} until {ExpiresAt}.", runId, step, pause.ExpiresAt);
-            await SendPauseNoticeAsync(runId, pause, ct).ConfigureAwait(false);
+            await SendPauseNoticeAsync(runId, pause, refusal, ct).ConfigureAwait(false);
             return true;
         }
 
@@ -219,7 +227,7 @@ namespace AQueen.App.BackgroundTasks
                     if (record is { Status: RunStatus.Paused, Pause: { } pause } && !pause.IsExpired(now)
                         && bindingStore.Get(record.RunId) is { } binding
                         && (binding.PauseNotifiedAt is not { } notifiedAt || notifiedAt < pause.PausedAt)
-                        && await SendPauseNoticeAsync(record.RunId, pause, ct).ConfigureAwait(false))
+                        && await SendPauseNoticeAsync(record.RunId, pause, notResumableReason: null, ct).ConfigureAwait(false))
                     {
                         logger.LogInformation("Sent the owed pause notice of run {RunId}.", record.RunId);
                         sent++;
@@ -240,9 +248,9 @@ namespace AQueen.App.BackgroundTasks
             _noticeGate.Dispose();
         }
 
-        private async Task<bool> SendPauseNoticeAsync(string runId, RunPause pause, CancellationToken ct)
+        private async Task<bool> SendPauseNoticeAsync(string runId, RunPause pause, string notResumableReason, CancellationToken ct)
         {
-            if (!await notifier.NotifyPausedAsync(runId, pause.Question, pause.ExpiresAt, resumable: pause.Fingerprint is not null, ct).ConfigureAwait(false))
+            if (!await notifier.NotifyPausedAsync(runId, pause.Question, pause.ExpiresAt, resumable: pause.Fingerprint is not null, notResumableReason, ct).ConfigureAwait(false))
             {
                 return false;
             }
@@ -327,13 +335,15 @@ namespace AQueen.App.BackgroundTasks
                 return new RunResumeResult(RunResumeStatus.WorkingTreeChanged, $"Run {shortId} {NotResumableText}");
             }
 
-            var tree = await fingerprint.ComputeAsync(record.WorkingDir, ct).ConfigureAwait(false);
+            var (tree, refusal) = await fingerprint.ComputeWithReasonAsync(record.WorkingDir, ct).ConfigureAwait(false);
             if (tree is null)
             {
                 logger.LogWarning("Run {RunId} not resumed: the working tree {WorkingDir} could not be fingerprinted now.", runId, record.WorkingDir);
                 return new RunResumeResult(
                     RunResumeStatus.WorkingTreeChanged,
-                    $"Run {shortId} cannot resume now: its working tree could not be verified (unreadable, or too large to verify: {CapText}), "
+                    refusal is not null
+                        ? $"Run {shortId} cannot resume now: {refusal}, so it cannot be shown to be unchanged since the pause. Fix that and answer again, or stop the run."
+                        : $"Run {shortId} cannot resume now: its working tree could not be verified (unreadable, or too large to verify: {CapText}), "
                         + "so it cannot be shown to be unchanged since the pause. Shrink the working tree and answer again, or stop the run.");
             }
 
@@ -346,8 +356,42 @@ namespace AQueen.App.BackgroundTasks
                         + "so it would continue on files it has not seen. Restore the tree and answer again, or stop the run.");
             }
 
-            return null;
+            return BuildOutputRefusal(runId, record);
         }
+
+        // AB#879: build output survives a no-op or incremental build and the fingerprint does
+        // not hash it, so once the tree matches, every bin/ and obj/ under the working dir is
+        // deleted before the run is queued to build anything (links removed, never followed).
+        // A delete that fails refuses the resume and the run stays paused: it never continues
+        // on part-cleared output. A drive root or the temp directory is never a project folder
+        // to clear. Null when cleared.
+        private RunResumeResult? BuildOutputRefusal(string runId, RunRecord record)
+        {
+            if (string.IsNullOrWhiteSpace(record.WorkingDir))
+            {
+                return null;
+            }
+
+            var shortId = RunText.ShortId(runId);
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(record.WorkingDir));
+            var failure = IsSharedRoot(root)
+                ? new BuildOutputPurge.Failure(root, "a drive root or the temp directory, not a project folder", Listing: false)
+                : BuildOutputPurge.Purge(root, BuildOutputPurge.Everything).FirstOrDefault();
+            if (failure.RelativePath is null)
+            {
+                return null;
+            }
+
+            logger.LogWarning("Run {RunId} not resumed: build output under {WorkingDir} could not be cleared ({Path}: {Error}).", runId, root, failure.RelativePath, failure.Message);
+            return new RunResumeResult(
+                RunResumeStatus.WorkingTreeChanged,
+                $"Run {shortId} cannot resume: build output could not be cleared ({failure.RelativePath}: {failure.Message}); resume refused. "
+                    + "Close whatever holds it and answer again, or stop the run.");
+        }
+
+        private static bool IsSharedRoot(string root)
+            => string.Equals(root, Path.TrimEndingDirectorySeparator(Path.GetPathRoot(root) ?? root), PathComparison)
+                || string.Equals(root, Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath())), PathComparison);
 
         // Past the commit point, so not cancellable: Paused -> Pending, then onto the queue.
         private async Task CommitResumeAsync(string runId)

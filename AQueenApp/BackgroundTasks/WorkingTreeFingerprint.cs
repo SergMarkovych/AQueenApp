@@ -12,7 +12,15 @@ namespace AQueen.App.BackgroundTasks
     public interface IWorkingTreeFingerprint
     {
         Task<string> ComputeAsync(string workingDir, CancellationToken ct);
+
+        // AB#879: the fingerprint, or when it is null and the cause is one the owner can fix
+        // (a git config pointer, a link), that cause in owner words. Default: no cause.
+        async Task<WorkingTreeFingerprintResult> ComputeWithReasonAsync(string workingDir, CancellationToken ct)
+            => new(await ComputeAsync(workingDir, ct).ConfigureAwait(false), null);
     }
+
+    // Refusal is null unless Value is null for a cause more specific than size or a read error.
+    public sealed record WorkingTreeFingerprintResult(string Value, string Refusal);
 
     // Two walks, each entry by relative path in ordinal order with a hash of its content:
     //   - the working dir, as WorkingTree walks it (only BuildArtifactDirs directories, .git
@@ -33,6 +41,14 @@ namespace AQueen.App.BackgroundTasks
     // two git calls) can hide an edit from it. Its files are hashed, never trusted. So a
     // gitignored file is part of the fingerprint; an empty directory is not.
     //
+    // AB#879: the repo config (config and config.worktree of each git dir) can point git at
+    // hooks, includes, attributes or excludes: core.hooksPath, include.path,
+    // includeIf.<cond>.path, core.attributesFile, core.excludesFile. Each must resolve, as
+    // git resolves it, into the walked tree or the hashed part of a git dir; one that does
+    // not, or a config that does not parse or holds a NUL, fails. An included file inside
+    // the hashed set is read and checked the same way; an include in it fails. Build output
+    // (bin/, obj/) is not hashed: RunPauseService deletes it on resume (BuildOutputPurge).
+    //
     // A file that vanished between listing and reading hashes as "absent". Any other
     // failure to read one (a denied read, a sharing violation) returns null, as does a
     // tree past MaxFiles entries or MaxBytes of content: a tree that cannot be verified
@@ -48,11 +64,19 @@ namespace AQueen.App.BackgroundTasks
         // A `gitdir:` file and commondir are one line each; they are read to find the walks.
         internal const int MaxPointerBytes = 4 * 1024;
 
+        internal const int MaxConfigBytes = 1024 * 1024;
+
         private const int BufferSize = 81920;
 
         private const string GitDirPrefix = "gitdir:";
 
         private const string RefPrefix = "ref:";
+
+        private static readonly string[] ConfigFileNames = ["config", "config.worktree"];
+
+        private static readonly string[] UnhashedGitDirTops = ["worktrees", "logs", "refs", "objects", "modules", "lfs"];
+
+        private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
         private static readonly FileStreamOptions ReadOptions = new()
         {
@@ -77,11 +101,16 @@ namespace AQueen.App.BackgroundTasks
 
         internal long MaxBytes { get; init; } = DefaultMaxBytes;
 
+        internal ILinkTargetResolver LinkResolver { get; init; } = new FileSystemLinkTargetResolver();
+
         public async Task<string> ComputeAsync(string workingDir, CancellationToken ct)
+            => (await ComputeWithReasonAsync(workingDir, ct).ConfigureAwait(false)).Value;
+
+        public async Task<WorkingTreeFingerprintResult> ComputeWithReasonAsync(string workingDir, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(workingDir) || !Directory.Exists(workingDir))
             {
-                return null;
+                return new(null, null);
             }
 
             ct.ThrowIfCancellationRequested();
@@ -89,21 +118,21 @@ namespace AQueen.App.BackgroundTasks
             try
             {
                 var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
-                return await FingerprintAsync(root, budget, ct).ConfigureAwait(false);
+                return new(await FingerprintAsync(root, budget, LinkResolver, ct).ConfigureAwait(false), null);
             }
             catch (UnverifiableTreeException ex)
             {
                 logger.LogWarning("The working tree of {WorkingDir} cannot be verified: {Reason}; resume refused.", workingDir, ex.Message);
-                return null;
+                return new(null, ex.OwnerReason);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 logger.LogWarning(ex, "The working tree of {WorkingDir} could not be read; resume refused.", workingDir);
-                return null;
+                return new(null, null);
             }
         }
 
-        private static async Task<string> FingerprintAsync(string root, Budget budget, CancellationToken ct)
+        private static async Task<string> FingerprintAsync(string root, Budget budget, ILinkTargetResolver linkResolver, CancellationToken ct)
         {
             // The walk stops one entry past the cap, so an oversized tree is never listed in full.
             if (!WorkingTree.TryEnumerate(root, out var entries, budget.MaxFiles))
@@ -111,7 +140,8 @@ namespace AQueen.App.BackgroundTasks
                 throw new UnverifiableTreeException($"working tree has more than {budget.MaxFiles} files");
             }
 
-            var gitDirs = await FindGitDirsAsync(root, ct).ConfigureAwait(false);
+            var (top, gitDirs) = await FindGitDirsAsync(root, ct).ConfigureAwait(false);
+            await RefuseConfigPointersOutsideAsync(root, top, gitDirs, ct).ConfigureAwait(false);
 
             using var tree = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using var file = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -124,9 +154,9 @@ namespace AQueen.App.BackgroundTasks
                     AppendField(tree, entry.RelativePath);
                     if (entry.LinkTarget is { } target)
                     {
-                        if (!StaysInWalkedTree(root, entry.FullPath))
+                        if (!LinkTargets.StaysInWalkedTree(root, linkResolver.Resolve(Path.Combine(root, entry.RelativePath))))
                         {
-                            throw new UnverifiableTreeException($"link {entry.RelativePath} leaves the working tree or points into skipped build output");
+                            throw new UnverifiableTreeException($"link {entry.RelativePath} leaves the working tree or points into skipped build output", $"a link in the tree leads outside it ({entry.RelativePath})");
                         }
 
                         AppendField(tree, "link:" + target);
@@ -165,18 +195,227 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        // A link's resolved target (null when outside the root or unresolvable) must lie in
-        // the root and under no skipped directory, so the walk hashed whatever it exposes.
-        private static bool StaysInWalkedTree(string root, string resolved)
+        // Every path the repo config points git at must be one the fingerprint hashes, so it
+        // cannot change unseen. Resolved as git resolves it: `~/` is the user profile; a
+        // relative core.hooksPath, attributesFile or excludesFile is relative to the worktree
+        // (where the .git was found, and core.worktree too when set, relative to the git
+        // dir); a relative include path is relative to the including file's directory. Every
+        // occurrence is checked, whatever an includeIf condition says. An included file
+        // inside the hashed set is read too and its pointers checked the same way; an include
+        // in it fails rather than being followed.
+        private static async Task RefuseConfigPointersOutsideAsync(string root, string top, IReadOnlyList<(string Label, string Dir)> gitDirs, CancellationToken ct)
         {
-            if (resolved is null)
+            var entries = new List<(GitConfigFile.Entry Entry, string ConfigDir, string IncludedFrom)>();
+            foreach (var (_, dir) in gitDirs)
+            {
+                foreach (var name in ConfigFileNames)
+                {
+                    var path = Path.Combine(dir, name);
+                    if (await ReadConfigEntriesAsync(path, ct).ConfigureAwait(false) is { } parsed)
+                    {
+                        entries.AddRange(parsed.Select(e => (e, dir, (string)null)));
+                    }
+                }
+            }
+
+            foreach (var (entry, configDir, _) in entries.Where(e => IsInclude(e.Entry)).ToList())
+            {
+                foreach (var target in CheckedTargets(entry, [configDir], isDirectory: false, root, gitDirs))
+                {
+                    if (await ReadConfigEntriesAsync(target, ct).ConfigureAwait(false) is { } included)
+                    {
+                        entries.AddRange(included.Select(e => (e, Path.GetDirectoryName(target), target)));
+                    }
+                }
+            }
+
+            var worktrees = new List<string> { top };
+            worktrees.AddRange(entries
+                .Where(e => IsCoreKey(e.Entry, "worktree") && !string.IsNullOrEmpty(e.Entry.Value))
+                .Select(e => Resolve(gitDirs[0].Dir, e.Entry.Value)));
+            foreach (var (entry, _, includedFrom) in entries)
+            {
+                if (IsInclude(entry))
+                {
+                    if (includedFrom is not null)
+                    {
+                        throw new UnverifiableTreeException(
+                            $"{includedFrom} includes another config",
+                            $"git config includes a file from an included one ({DisplayName(entry)} -> {entry.Value} in {includedFrom})");
+                    }
+
+                    continue;
+                }
+
+                var isDirectory = IsCoreKey(entry, "hookspath");
+                if (isDirectory || IsCoreKey(entry, "attributesfile") || IsCoreKey(entry, "excludesfile"))
+                {
+                    _ = CheckedTargets(entry, worktrees, isDirectory, root, gitDirs);
+                }
+            }
+        }
+
+        // The entry's resolved targets, each one checked to be in the hashed set.
+        private static List<string> CheckedTargets(GitConfigFile.Entry entry, IReadOnlyList<string> bases, bool isDirectory, string root, IReadOnlyList<(string Label, string Dir)> gitDirs)
+        {
+            var targets = ConfigPathCandidates(entry, bases);
+            var outside = targets.Find(t => !IsHashed(t, isDirectory, root, gitDirs));
+            return outside is null
+                ? targets
+                : throw new UnverifiableTreeException($"{DisplayName(entry)} points at {outside}, outside what the fingerprint hashes", PointerReason(entry));
+        }
+
+        // Null when the file is absent.
+        private static async Task<IReadOnlyList<GitConfigFile.Entry>> ReadConfigEntriesAsync(string path, CancellationToken ct)
+        {
+            var text = await ReadConfigAsync(path, ct).ConfigureAwait(false);
+            if (text is null)
+            {
+                return null;
+            }
+
+            return GitConfigFile.TryParse(text, out var parsed)
+                ? parsed
+                : throw new UnverifiableTreeException($"{path} cannot be parsed", $"git config cannot be read the way git reads it ({path})");
+        }
+
+        private static bool IsInclude(GitConfigFile.Entry entry)
+            => IsKey(entry, "path") && ((IsSection(entry, "include") && entry.Subsection is null) || IsSection(entry, "includeif"));
+
+        private static bool IsCoreKey(GitConfigFile.Entry entry, string key)
+            => IsSection(entry, "core") && entry.Subsection is null && IsKey(entry, key);
+
+        private static bool IsSection(GitConfigFile.Entry entry, string section) => string.Equals(entry.Section, section, StringComparison.Ordinal);
+
+        private static bool IsKey(GitConfigFile.Entry entry, string key) => string.Equals(entry.Key, key, StringComparison.Ordinal);
+
+        // The key as git's documentation spells it, for the owner.
+        private static string DisplayName(GitConfigFile.Entry entry) => entry switch
+        {
+            _ when IsCoreKey(entry, "hookspath") => "core.hooksPath",
+            _ when IsCoreKey(entry, "attributesfile") => "core.attributesFile",
+            _ when IsCoreKey(entry, "excludesfile") => "core.excludesFile",
+            _ when IsSection(entry, "includeif") => entry.Subsection is null ? "includeIf.path" : $"includeIf.{entry.Subsection}.path",
+            _ => $"{entry.Section}.{entry.Key}",
+        };
+
+        private static string PointerReason(GitConfigFile.Entry entry)
+            => $"git config points git outside the checked files ({DisplayName(entry)} -> {entry.Value})";
+
+        // As Git for Windows expands `~`: %HOME% when set, else %USERPROFILE%. Elsewhere
+        // the user profile is $HOME too.
+        private static string HomeDirectory()
+            => Environment.GetEnvironmentVariable("HOME") is { Length: > 0 } home ? home
+                : Environment.GetEnvironmentVariable("USERPROFILE") is { Length: > 0 } profile ? profile
+                : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        private static List<string> ConfigPathCandidates(GitConfigFile.Entry entry, IReadOnlyList<string> bases)
+        {
+            var value = entry.Value;
+            if (string.IsNullOrEmpty(value))
+            {
+                throw new UnverifiableTreeException($"{DisplayName(entry)} is set without a path", PointerReason(entry));
+            }
+
+            if (value == "~" || value.StartsWith("~/", StringComparison.Ordinal))
+            {
+                var profile = HomeDirectory();
+                return string.IsNullOrEmpty(profile)
+                    ? throw new UnverifiableTreeException($"{DisplayName(entry)} names the home directory, which is unknown here", PointerReason(entry))
+                    : [Resolve(profile, value.Length > 2 ? value[2..] : ".", PointerReason(entry))];
+            }
+
+            return value[0] == '~' || value.StartsWith("%(prefix)", StringComparison.Ordinal)
+                ? throw new UnverifiableTreeException($"{DisplayName(entry)} names a path this cannot resolve: {value}", PointerReason(entry))
+                : bases.Select(b => Resolve(b, value, PointerReason(entry))).ToList();
+        }
+
+        // Lexically: the walked tree (no skipped directory on the way), or a git dir outside
+        // the parts GitDirFiles leaves out (taken coarsely: anything under worktrees, logs,
+        // refs, objects, modules or lfs, any objects directory, FETCH_HEAD).
+        private static bool IsHashed(string path, bool isDirectory, string root, IReadOnlyList<(string Label, string Dir)> gitDirs)
+        {
+            if (TryDirectoriesUnder(path, isDirectory, root, out var walked) && !Array.Exists(walked, BuildArtifactDirs.Names.Contains))
+            {
+                return true;
+            }
+
+            foreach (var (_, dir) in gitDirs)
+            {
+                if (TryDirectoriesUnder(path, isDirectory, dir, out var inGitDir)
+                    && !(inGitDir.Length > 0 && Array.Exists(UnhashedGitDirTops, t => Is(inGitDir[0], t)))
+                    && !Array.Exists(inGitDir, d => Is(d, "objects"))
+                    && !(!isDirectory && inGitDir.Length == 0 && Is(Path.GetFileName(path), "FETCH_HEAD")))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // The directories between dir and path (all of path's segments when path is a
+        // directory). False when path is not under dir, or, on Windows, when a segment could
+        // name another entry: an 8.3 short name (NODE_M~1) or an alternate stream.
+        private static bool TryDirectoriesUnder(string path, bool isDirectory, string dir, out string[] directories)
+        {
+            directories = [];
+            if (!LinkTargets.IsSameOrUnder(path, dir))
             {
                 return false;
             }
 
-            var segments = Path.GetRelativePath(root, resolved).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            var directories = Directory.Exists(resolved) ? segments : segments[..^1];
-            return !Array.Exists(directories, BuildArtifactDirs.Names.Contains);
+            if (string.Equals(path, dir, PathComparison))
+            {
+                return true;
+            }
+
+            var segments = Path.GetRelativePath(dir, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (OperatingSystem.IsWindows() && Array.Exists(segments, IsAmbiguousOnWindows))
+            {
+                return false;
+            }
+
+            directories = isDirectory ? segments : segments[..^1];
+            return true;
+        }
+
+        private static bool IsAmbiguousOnWindows(string segment)
+        {
+            var tilde = segment.IndexOf('~', StringComparison.Ordinal);
+            return segment.Contains(':', StringComparison.Ordinal)
+                || (tilde >= 0 && tilde + 1 < segment.Length && char.IsAsciiDigit(segment[tilde + 1]));
+        }
+
+        // Null when the file is absent. Strict UTF-8: a path git reads as raw bytes must not
+        // decode to a different one here.
+        private static async Task<string> ReadConfigAsync(string path, CancellationToken ct)
+        {
+            byte[] bytes;
+            try
+            {
+                bytes = await ReadBoundedAsync(path, MaxConfigBytes, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return null;
+            }
+
+            // git ends a quoted subsection at a NUL (`[core "hookspath\0"]` is core.hooksPath
+            // to it), where this reader would not; no config git reads here may hold one.
+            if (Array.IndexOf(bytes, (byte)0) >= 0)
+            {
+                throw new UnverifiableTreeException($"{path} holds a NUL byte", $"git config cannot be read the way git reads it ({path})");
+            }
+
+            try
+            {
+                return StrictUtf8.GetString(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                throw new UnverifiableTreeException($"{path} is not valid UTF-8", $"git config cannot be read the way git reads it ({path})");
+            }
         }
 
         // Each hashed file spends one of the file budget, and its length must fit the byte
@@ -212,10 +451,12 @@ namespace AQueen.App.BackgroundTasks
 
         // Found as git would, without running it: the nearest .git directory or `gitdir:`
         // file at or above the working dir, then its commondir if it names another dir.
-        // Empty when there is none. A pointer that cannot be read or parsed throws.
-        private static async Task<IReadOnlyList<(string Label, string Dir)>> FindGitDirsAsync(string root, CancellationToken ct)
+        // Empty when there is none. A pointer that cannot be read or parsed throws. Top is the
+        // directory the .git was found in (the worktree, unless core.worktree moves it).
+        private static async Task<(string Top, IReadOnlyList<(string Label, string Dir)> Dirs)> FindGitDirsAsync(string root, CancellationToken ct)
         {
             string gitDir = null;
+            string top = null;
             for (var dir = root; dir is not null && gitDir is null; dir = Path.GetDirectoryName(dir))
             {
                 var dotGit = Path.Combine(dir, ".git");
@@ -230,23 +471,25 @@ namespace AQueen.App.BackgroundTasks
                         ? Resolve(dir, pointer[GitDirPrefix.Length..].Trim())
                         : throw new UnverifiableTreeException($"{dotGit} is not a gitdir file");
                 }
+
+                top = dir;
             }
 
             if (gitDir is null)
             {
-                return [];
+                return (null, []);
             }
 
             var commonDirFile = Path.Combine(gitDir, "commondir");
             if (!File.Exists(commonDirFile))
             {
-                return [("git", gitDir)];
+                return (top, [("git", gitDir)]);
             }
 
             var commonDir = Resolve(gitDir, (await ReadPointerAsync(commonDirFile, ct).ConfigureAwait(false)).Trim());
             return string.Equals(commonDir, gitDir, PathComparison)
-                ? [("git", gitDir)]
-                : [("git", gitDir), ("gitcommon", commonDir)];
+                ? (top, [("git", gitDir)])
+                : (top, [("git", gitDir), ("gitcommon", commonDir)]);
         }
 
         // The ref HEAD names, or null when HEAD is detached. Read only to pick which ref files
@@ -373,34 +616,44 @@ namespace AQueen.App.BackgroundTasks
         {
             if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
             {
-                throw new UnverifiableTreeException($"the git dir holds a link or reparse point at {name}");
+                throw new UnverifiableTreeException($"the git dir holds a link or reparse point at {name}", $"a link in the git dir leads outside it ({name})");
             }
         }
 
         private static async Task<string> ReadPointerAsync(string path, CancellationToken ct)
+            => Encoding.UTF8.GetString(await ReadBoundedAsync(path, MaxPointerBytes, ct).ConfigureAwait(false));
+
+        private static async Task<byte[]> ReadBoundedAsync(string path, int maxBytes, CancellationToken ct)
         {
             var stream = new FileStream(path, ReadOptions);
             await using (stream.ConfigureAwait(false))
             {
-                var bytes = new byte[MaxPointerBytes + 1];
-                var total = 0;
-                int read;
-                while (total < bytes.Length && (read = await stream.ReadAsync(bytes.AsMemory(total), ct).ConfigureAwait(false)) > 0)
+                var bytes = ArrayPool<byte>.Shared.Rent(maxBytes + 1);
+                try
                 {
-                    total += read;
-                }
+                    var total = 0;
+                    int read;
+                    while (total <= maxBytes && (read = await stream.ReadAsync(bytes.AsMemory(total, maxBytes + 1 - total), ct).ConfigureAwait(false)) > 0)
+                    {
+                        total += read;
+                    }
 
-                return total > MaxPointerBytes
-                    ? throw new UnverifiableTreeException($"{path} is larger than {MaxPointerBytes} bytes")
-                    : Encoding.UTF8.GetString(bytes, 0, total);
+                    return total > maxBytes
+                        ? throw new UnverifiableTreeException($"{path} is larger than {maxBytes} bytes")
+                        : bytes.AsSpan(0, total).ToArray();
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(bytes);
+                }
             }
         }
 
-        private static string Resolve(string baseDir, string path)
+        private static string Resolve(string baseDir, string path, string ownerReason = null)
         {
             if (path.Length == 0 || path.Contains('\0', StringComparison.Ordinal))
             {
-                throw new UnverifiableTreeException($"an empty or invalid git dir pointer under {baseDir}");
+                throw new UnverifiableTreeException($"an empty or invalid git path under {baseDir}", ownerReason);
             }
 
             try
@@ -409,7 +662,7 @@ namespace AQueen.App.BackgroundTasks
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                throw new UnverifiableTreeException($"an invalid git dir pointer under {baseDir}");
+                throw new UnverifiableTreeException($"an invalid git path under {baseDir}", ownerReason);
             }
         }
 
@@ -455,6 +708,11 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        private sealed class UnverifiableTreeException(string message) : Exception(message);
+        // OwnerReason: the cause in owner words, when the owner can fix it (a git config
+        // pointer, a link); null for size and read failures.
+        private sealed class UnverifiableTreeException(string message, string ownerReason = null) : Exception(message)
+        {
+            public string OwnerReason => ownerReason;
+        }
     }
 }

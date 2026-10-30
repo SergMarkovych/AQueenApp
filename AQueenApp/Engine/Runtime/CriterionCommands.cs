@@ -343,8 +343,11 @@ internal sealed class CriterionCommands
     // Runs the command through the launcher (no shell, host secrets scrubbed, the whole process
     // tree in a kill-on-close job: AB#845) with a TRX logger the host appends, writing into a fresh
     // temp directory outside workingDir that is deleted afterwards.
+    // AB#879: a resume deletes bin/ and obj/, so a criterion's --no-build / --no-restore are
+    // dropped and the run builds what it tests (an up-to-date tree builds as a no-op). The
+    // command keeps its own text everywhere else (grading, journal key).
     public static async Task<CriterionRun> RunAsync(IProcessLauncher launcher, string command, string workingDir, TimeSpan timeout, CancellationToken ct)
-        => (await RunCapturingAsync(launcher, command, workingDir, timeout, ct).ConfigureAwait(false)).Run;
+        => (await RunCapturingAsync(launcher, command is null ? null : AssertionCanary.WithoutBuildSwitches(command), workingDir, timeout, ct).ConfigureAwait(false)).Run;
 
     // AB#766: RunAsync plus what the launch printed, for the run-start capture (IdeAnt's first
     // observation). Outcome is null when nothing was launched; its output has the lines naming

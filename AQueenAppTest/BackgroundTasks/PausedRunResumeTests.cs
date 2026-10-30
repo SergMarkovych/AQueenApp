@@ -48,6 +48,7 @@ namespace AQueen.Tests.BackgroundTasks
         private readonly InMemoryProjectStore _projects = new(TimeProvider.System);
         private string _dbPath;
         private string _runsRoot;
+        private string _workDir;
         private DbContextOptions<AQueenContext> _options;
 
         [TestInitialize]
@@ -55,6 +56,10 @@ namespace AQueen.Tests.BackgroundTasks
         {
             _dbPath = Path.Combine(Path.GetTempPath(), $"aqueen-pause-{Guid.NewGuid():N}.db");
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-pause-runs-{Guid.NewGuid():N}");
+            // AB#879: a resume clears bin/ and obj/ under the run's working dir, so each test
+            // gets its own (never the shared temp directory).
+            _workDir = Path.Combine(Path.GetTempPath(), $"aqueen-pause-work-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(_workDir);
             _options = new DbContextOptionsBuilder<AQueenContext>().UseSqlite($"Data Source={_dbPath}").Options;
             using var context = new AQueenContext(_options);
             context.Database.Migrate();
@@ -68,6 +73,7 @@ namespace AQueen.Tests.BackgroundTasks
             {
                 File.Delete(_dbPath);
                 Directory.Delete(_runsRoot, recursive: true);
+                Directory.Delete(_workDir, recursive: true);
             }
             catch (IOException)
             {
@@ -211,9 +217,31 @@ namespace AQueen.Tests.BackgroundTasks
             StringAssert.Contains(notice.Text, "Stop the run and start it again");
             Assert.IsFalse(notice.Text.Contains("to resume", StringComparison.Ordinal), notice.Text);
             Assert.AreEqual(RunErrorCodes.Conflict, result.Error.Code);
-            StringAssert.Contains(result.Error.Message, "cannot be resumed: its working tree was too large or unreadable to verify when it paused");
+            StringAssert.Contains(result.Error.Message, "cannot be resumed: its working tree could not be verified when it paused (too large:");
             StringAssert.Contains(result.Error.Message, "Stop the run and start it again");
             Assert.IsFalse(result.Error.Message.Contains("answer again", StringComparison.Ordinal), result.Error.Message);
+            Assert.AreEqual(RunStatus.Paused, host.Index.Get(runId).Status);
+        }
+
+        // AB#879: a cause the owner can fix is named in the pause notice, not "too large".
+        [TestMethod]
+        public async Task PausedWithoutAFingerprintForAConfigPointer_TheNoticeNamesIt()
+        {
+            // Arrange
+            const string refusal = "git config points git outside the checked files (core.hooksPath -> obj/hooks)";
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _tree.Value = null;
+            _tree.Refusal = refusal;
+
+            // Act
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            var notice = host.Comms.Notifications.Single();
+            StringAssert.Contains(notice.Text, $"cannot be resumed: {refusal}. Stop the run and start it again.");
+            Assert.IsFalse(notice.Text.Contains("too large", StringComparison.Ordinal), notice.Text);
             Assert.AreEqual(RunStatus.Paused, host.Index.Get(runId).Status);
         }
 
@@ -785,10 +813,10 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         private Process StartProcess(params InboxPollResult[] polls)
-            => new(_options, new RunStore(_runsRoot), _clock, _tree, _dispatcher, _projects, polls);
+            => new(_options, new RunStore(_runsRoot), _clock, _tree, _dispatcher, _projects, polls, _workDir);
 
         private Process StartSignedProcess()
-            => new(_options, SignedRunStores.Create(_runsRoot), _clock, _tree, _dispatcher, _projects, []);
+            => new(_options, SignedRunStores.Create(_runsRoot), _clock, _tree, _dispatcher, _projects, [], _workDir);
 
         private async Task<IReadOnlyList<ActivityJournalEntry>> ReadJournalAsync(string runId)
             => await new RunStore(_runsRoot).ReadJournalAsync(Ulid.Parse(runId), CancellationToken.None).ConfigureAwait(false);
@@ -837,6 +865,8 @@ namespace AQueen.Tests.BackgroundTasks
         {
             private readonly ServiceProvider _provider;
 
+            public string WorkDir { get; }
+
             public Process(
                 DbContextOptions<AQueenContext> options,
                 RunStore runStore,
@@ -844,8 +874,10 @@ namespace AQueen.Tests.BackgroundTasks
                 IWorkingTreeFingerprint fingerprint,
                 IRunModeDispatcher dispatcher,
                 IProjectStore projects,
-                InboxPollResult[] polls)
+                InboxPollResult[] polls,
+                string workDir)
             {
+                WorkDir = workDir;
                 Comms = new RecordingCommsClient(polls);
                 var services = new ServiceCollection();
                 services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
@@ -922,7 +954,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Registered and enqueued as an HTTP RunFacade.StartRunAsync does: no channel, no binding.
             public async Task<string> StartUnboundRunAsync()
             {
-                var runId = Index.Register("ship the feature", Path.GetTempPath()).RunId;
+                var runId = Index.Register("ship the feature", WorkDir).RunId;
                 await Queue.EnqueueAsync(runId, CancellationToken.None).ConfigureAwait(false);
                 return runId;
             }
@@ -930,7 +962,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Registered and enqueued as RunFacade.StartRunAsync does, then bound to its topic.
             public async Task<string> StartBoundRunAsync(int threadId, string channelId = Channel, string projectId = null)
             {
-                var runId = Index.Register("ship the feature", Path.GetTempPath(), channelId, projectId: projectId).RunId;
+                var runId = Index.Register("ship the feature", WorkDir, channelId, projectId: projectId).RunId;
                 await Queue.EnqueueAsync(runId, CancellationToken.None).ConfigureAwait(false);
                 Comms.FixedThreadId = threadId;
                 using var scope = _provider.CreateScope();

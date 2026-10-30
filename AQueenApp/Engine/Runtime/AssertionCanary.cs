@@ -344,8 +344,8 @@ internal static class AssertionCanary
         return WithoutBuildSwitches(TriviallyTrueCriteria.WithoutFilter(command)) + $" --filter \"{filter}\"";
     }
 
-    // The command without --no-build / --no-restore, for a run on a host copy (HostTreeCopy),
-    // which has no build output.
+    // The command with its --no-build / --no-restore switches dropped, for a tree whose build
+    // output is absent: this copy, or (AB#879) a working tree a resume cleared.
     internal static string WithoutBuildSwitches(string command)
         => string.Join(' ', command
             .Split((char[])null, StringSplitOptions.RemoveEmptyEntries)

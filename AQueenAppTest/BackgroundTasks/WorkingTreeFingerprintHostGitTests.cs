@@ -65,12 +65,14 @@ namespace AQueen.Tests.BackgroundTasks
             AssertPlainGitStatusRunsPayload(_repo);
         }
 
+        // AB#879: a hooksPath outside the tree refuses the resume, so the hooks sit in the
+        // tree, where the fingerprint hashes them and the whole walk runs.
         [TestMethod]
         public async Task PlantedHooksPath_FingerprintDoesNotRunIt()
         {
             // Arrange
             InitRepo(_repo);
-            var hooks = Path.Combine(_payloads, "hooks");
+            var hooks = Path.Combine(_repo, ".hooks");
             Directory.CreateDirectory(hooks);
             File.Move(Payload("post-index-change", passThroughStdin: false, exitCode: 0), Path.Combine(hooks, "post-index-change"));
             Git(_repo, "config", "core.hooksPath", ShellPath(hooks));

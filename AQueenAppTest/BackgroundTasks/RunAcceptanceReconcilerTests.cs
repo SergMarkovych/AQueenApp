@@ -79,6 +79,24 @@ namespace AQueen.Tests.BackgroundTasks
                 _index.Get(runId).Acceptance);
         }
 
+        // AB#880: a row with no summary cannot vouch that an accepted lane skip was never due for
+        // its audit (a host killed mid-audit), so without a verified audit record it goes to review.
+        [TestMethod]
+        public async Task Reconcile_AcceptedLaneSkipWithoutAVerifiedAudit_RecordsReviewQueue()
+        {
+            // Arrange
+            var runId = SucceededRun(RunMode.Governed);
+            await SealAsync(runId, GovernanceLane.Light, evidencePresent: true).ConfigureAwait(false);
+
+            // Act
+            await _reconciler.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(
+                new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, true),
+                _index.Get(runId).Acceptance);
+        }
+
         [TestMethod]
         public async Task Reconcile_LeavesEveryOtherRowAlone()
         {

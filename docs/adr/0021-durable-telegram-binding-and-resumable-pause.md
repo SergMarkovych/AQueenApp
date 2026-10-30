@@ -250,6 +250,33 @@ The table has an index on `(channel, thread)` for inbound routing.
   and git dir, so they are raised to 200,000 entries and 2 GB of content. Runs
   paused before this change hold the old git-based fingerprint and fail closed
   on resume.
+  *Amended (AB#879):* build output is cleared, not hashed: compiled output survives
+  a no-op or incremental build (a planted `obj/*.nuget.g.targets`, an
+  `obj/<cfg>/<tfm>/*.AssemblyInfo.cs` recompiled without being regenerated, a
+  same-size, same-time `bin/` dll swap). So once the fingerprint matches, a resume
+  deletes every `bin/` and `obj/` under the working tree before the run is queued
+  to build (links are removed, never followed; the other build directories such
+  as `node_modules/` are not entered). A delete that fails refuses the resume and
+  the run stays paused. The repo config (each git dir's `config` and
+  `config.worktree`) is parsed without git: a `core.hooksPath`, `include.path`,
+  `includeIf.<cond>.path`, `core.attributesFile` or `core.excludesFile` that
+  resolves outside the walked tree and the hashed part of the git dir (`~` is
+  `%HOME%`, else `%USERPROFILE%`), a config that does not parse, or one holding a
+  NUL byte refuses. An included file inside that set is read and checked the same
+  way; an include inside it refuses. The owner is told which pointer or link
+  refused (in the pause notice, and in the reply to a resume refused then); the
+  cause is not stored with the pause, so later replies list every possible cause.
+  The fingerprint check and the purge run when the resume is accepted, not when
+  the executor dequeues the run. A resumed run can wait behind a long run in the
+  serial executor, and after a restart the startup scan requeues a Pending run
+  with a journaled answer (`RunResumptionService`) without a new fingerprint. A
+  process that escaped its job could change the tree in that window: the existing
+  fingerprint TOCTOU, closed by ADR-0024 Phase 3 or by moving the fingerprint and
+  purge to dequeue time. Criterion commands run with `--no-build` /
+  `--no-restore` dropped, so a cleared tree is built before it is tested.
+  Residuals (AB#887): `node_modules/` is not cleared, and node test runners load
+  code from it; config keys that run commands (`core.fsmonitor`, `filter.*`,
+  `core.sshCommand`, `alias.*`) are not checked.
 - **Notice delivery.** Pause and completion notices are at-least-once: a crash
   between the send and the record of it, or the narrow window where a pause and
   the sweeper's owed-notice retry both send, can deliver one twice; neither is
