@@ -274,10 +274,10 @@ namespace AQueen.Tests.Engine
         }
 
         // AB#839: a finding supersedes the verdict the run API serves, so the row follows it.
-        // It is cleared before the record is written: a crash between the two leaves no
-        // summary (the list then reads the decision itself), never a stale "accepted".
+        // AB#880: it moves to review before the record is written, so a crash between the two
+        // leaves it in review, never empty for the startup reconcile to refill as "accepted".
         [TestMethod]
-        public async Task LightLaneAudit_Finding_ClearsThenRecordsTheReviewQueueSummary()
+        public async Task LightLaneAudit_Finding_RecordsTheReviewQueueSummaryBeforeAndAfterTheWrite()
         {
             // Arrange
             var (runStore, runId, request) = await RunSampledLightRunAsync().ConfigureAwait(false);
@@ -288,12 +288,13 @@ namespace AQueen.Tests.Engine
 
             // Assert
             CollectionAssert.AreEqual(
-                new[] { RecordingAcceptanceRecorder.Clear, RecordingAcceptanceRecorder.Record },
+                new[] { RecordingAcceptanceRecorder.Record, RecordingAcceptanceRecorder.Record },
                 acceptance.Calls.Select(c => c.Op).ToList());
             Assert.IsTrue(acceptance.Calls.All(c => c.RunId == runId));
             Assert.AreEqual(
                 new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true),
                 acceptance.Calls[1].Summary);
+            Assert.AreEqual(acceptance.Calls[1].Summary, acceptance.Calls[0].Summary, "the row is in review before the record is written");
         }
 
         [TestMethod]
@@ -364,8 +365,9 @@ namespace AQueen.Tests.Engine
 
             // Assert
             CollectionAssert.AreEqual(
-                new[] { RecordingAcceptanceRecorder.Clear, RecordingAcceptanceRecorder.Record },
+                new[] { RecordingAcceptanceRecorder.Record, RecordingAcceptanceRecorder.Record },
                 acceptance.Calls.Select(c => c.Op).ToList());
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, acceptance.Calls[0].Summary.Verdict, "the row is in review before the record is written");
             Assert.AreEqual(RunAcceptanceSummary.From(request.Decision), acceptance.Calls[1].Summary);
         }
 

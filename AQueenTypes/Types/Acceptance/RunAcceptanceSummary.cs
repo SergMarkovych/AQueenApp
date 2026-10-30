@@ -53,4 +53,8 @@ public static class RunAcceptanceReasons
 
     // AB#847: an accepted decision whose seal does not verify is served for human review.
     public const string Unverified = "unverified";
+
+    // AB#880: the run row records an audit finding whose acceptance-audit.json no longer
+    // verifies or is gone; the run stays in review.
+    public const string AuditRecordMissing = "audit_record_missing";
 }

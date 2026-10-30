@@ -95,9 +95,10 @@ public sealed class LightLaneAuditQueue(
     // Startup: no marker is trusted. For every finished Light run whose sealed decision
     // verifies and is an accepted lane skip, and that has no verified audit record, IsDueAsync
     // is recomputed; a due run, or one with an unverifiable audit file (planted) or outcome.json,
-    // is rebuilt from its run tree and queued; one whose outcome.json cannot be read is
-    // superseded into ReviewQueue here, without the judge. The rebuilt request carries no rubric
-    // evidence or provenance (neither is persisted), so its audit cannot pass the run (AB#847).
+    // is rebuilt from its run tree and queued; one whose outcome.json (AB#880: or any other
+    // evidence) cannot be read is superseded into ReviewQueue here, without the judge. The
+    // rebuilt request carries no rubric evidence or provenance (neither is persisted), so its
+    // audit cannot pass the run (AB#847).
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "One unreadable run must not stop the scan of the others; it is logged.")]
     public async Task<int> RederiveAsync(CancellationToken ct)
@@ -238,6 +239,28 @@ public sealed class LightLaneAuditQueue(
             return null;
         }
 
+        // AB#880: deleting or corrupting what the request is rebuilt from (contract, ledger, diff)
+        // is no way around the audit either: an accepted lane skip whose request cannot be
+        // rebuilt is superseded into ReviewQueue without the judge, as an unreadable outcome is.
+        // Only the rebuild is guarded: a verified audit record has returned above, so an audit
+        // file that exists here does not verify (tampered).
+        try
+        {
+            return await RebuildRequestAsync(runId, decision, read, exists, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+            && decision.Verdict == AcceptanceVerdict.Accepted
+            && AcceptanceDecisionFactory.IsSkippedByLane(decision.GateL2))
+        {
+            logger.LogError(ex, "Run {RunId}: its Light-lane audit cannot be rebuilt from the run tree; it is served for human review.", runId);
+            await SupersedeUnreadableOutcomeAsync(runId, decision, LightLaneAuditor.EvidenceUnreadableReason, tampered: exists, ct).ConfigureAwait(false);
+            return null;
+        }
+    }
+
+    private async Task<LightLaneAuditRequest?> RebuildRequestAsync(
+        Ulid runId, AcceptanceDecision decision, OutcomeReadResult read, bool exists, CancellationToken ct)
+    {
         var contract = await runStore.ReadContractAsync(runId, ct).ConfigureAwait(false);
         if (!exists && read.Verified && !await IsDueAsync(runId, contract, ct).ConfigureAwait(false))
         {
@@ -270,7 +293,7 @@ public sealed class LightLaneAuditQueue(
         var superseding = AcceptanceDecisionFactory.SupersedeForReview(decision, decision.GateL2, version, auditedAt);
         await LightLaneAuditor.SealAsync(runStore, acceptance, runId, decision, decision.GateL2, superseding, tampered, auditedAt, ct)
             .ConfigureAwait(false);
-        logger.LogWarning("Run {RunId}: outcome.json {AuditReason}; human review. Acceptance moves to the review queue.", runId, reason);
+        logger.LogWarning("Run {RunId}: {AuditReason}; human review. Acceptance moves to the review queue.", runId, reason);
     }
 
     // AB#847: the run row set to what GET /api/runs/{id}/acceptance serves; an acceptance.json
@@ -280,7 +303,7 @@ public sealed class LightLaneAuditQueue(
         AQueen.App.Business.Run.ServedAcceptance? served;
         try
         {
-            served = await AQueen.App.Business.Run.ServedAcceptance.ReadAsync(runStore, runId, ct).ConfigureAwait(false);
+            served = await AQueen.App.Business.Run.ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), ct).ConfigureAwait(false);
         }
         catch (JsonException)
         {
@@ -323,6 +346,9 @@ public sealed class LightLaneAuditor(
     internal const string OutcomeUnreadableReason = "outcome-unreadable";
 
     internal const string OutcomeMissingReason = "outcome-missing";
+
+    // AB#880: the contract, ledger or diff a re-derived request is rebuilt from cannot be read.
+    internal const string EvidenceUnreadableReason = "evidence-unreadable";
 
     private readonly string _policyVersion = (policy ?? throw new ArgumentNullException(nameof(policy))).Value.Version;
 
@@ -378,7 +404,10 @@ public sealed class LightLaneAuditor(
 
     // Writes the audit record against the sealed decision it audits. AB#839: a superseding
     // record changes the verdict the run API serves only once it verifies against the sealed
-    // decision, so the run row is cleared first and then set to whichever verdict the API serves.
+    // decision, so the row is set afterwards to whichever verdict the API serves. AB#880: the
+    // row moves to review before the write, never to empty: a host killed in between leaves it
+    // in review (the run API never serves better than the row), not for the startup reconcile
+    // to refill from the accepted decision on disk.
     internal static async Task<AcceptanceAuditRecord> SealAsync(
         RunStore runStore,
         IRunAcceptanceRecorder acceptance,
@@ -404,7 +433,7 @@ public sealed class LightLaneAuditor(
 
         if (superseding is not null)
         {
-            acceptance.Clear(runId);
+            acceptance.Record(runId, RunAcceptanceSummary.From(superseding, RunAcceptanceReasons.AuditFinding));
         }
 
         var sealedRecord = await runStore.WriteAcceptanceAuditAsync(runId, record, ct, replaceUnverified: tampered)
