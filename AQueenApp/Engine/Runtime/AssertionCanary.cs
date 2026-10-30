@@ -382,12 +382,16 @@ internal static class AssertionCanary
     internal static string CanaryCommand(string command, IEnumerable<string> fullyQualifiedNames)
     {
         ArgumentNullException.ThrowIfNull(fullyQualifiedNames);
-        var tokens = TriviallyTrueCriteria.WithoutFilter(command)
-            .Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
-            .Where(t => !string.Equals(t, "--no-build", StringComparison.OrdinalIgnoreCase) && !string.Equals(t, "--no-restore", StringComparison.OrdinalIgnoreCase));
         var filter = string.Join('|', fullyQualifiedNames.Select(n => "FullyQualifiedName=" + n));
-        return string.Join(' ', tokens) + $" --filter \"{filter}\"";
+        return WithoutBuildSwitches(TriviallyTrueCriteria.WithoutFilter(command)) + $" --filter \"{filter}\"";
     }
+
+    // The command with its --no-build / --no-restore switches dropped, for a tree whose build
+    // output is absent: this copy, or (AB#879) a working tree a resume cleared.
+    internal static string WithoutBuildSwitches(string command)
+        => string.Join(' ', command
+            .Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => !string.Equals(t, "--no-build", StringComparison.OrdinalIgnoreCase) && !string.Equals(t, "--no-restore", StringComparison.OrdinalIgnoreCase)));
 
     // Every canary test must have run and failed, and every probed name must resolve to the
     // framework's assembly. results: each TRX result's names, outcome and error message.
