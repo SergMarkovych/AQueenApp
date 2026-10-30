@@ -44,8 +44,10 @@ internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOn
 //   - A run passes on its exit code AND the TRX the host asked VSTest to write into a
 //     host-owned directory outside the working dir: stdout is the repo's to forge, and
 //     VSTest exits 0 when a filter matches nothing.
-//   - Each distinct command (whitespace-normalized) runs once per instance, one at a
-//     time: runs in one working tree share bin/obj.
+//   - Each distinct command (whitespace-normalized) runs once per tree generation, one at a
+//     time: runs in one working tree share bin/obj. AB#881: the generation (TreeGeneration)
+//     advances on every action that may change the tree, run_tests included, so a result
+//     recorded before it is never reused after it.
 // AB#861: a RequireBaselineTests check also needs the run-start suite (TestSuiteBaseline). No
 // project file may have changed what the build leaves out; a plain command still needs the
 // loop's exit code, and then its own TRX run too (VSTest exits 0 when no test is available);
@@ -53,7 +55,7 @@ internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOn
 // passed. When the run-start listing failed, at least one passed test is required instead.
 // AB#868: then the assertion canary (AssertionCanary) must hold on a copy of the tree: a
 // shadowed Assert or a runner that reports no failure fails the check.
-// One instance per tree state; not thread-safe.
+// One instance per loop exit code; not thread-safe.
 internal sealed class CriterionCommands
 {
     private const string TrxNamespace = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
@@ -72,11 +74,13 @@ internal sealed class CriterionCommands
     private readonly Func<string, CancellationToken, Task<CriterionRun>> _run;
     private readonly string _workingDir;
     private readonly TestSuiteBaseline _suite;
-    private readonly Dictionary<string, CriterionRun> _runs = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _failures = new(StringComparer.Ordinal);
-    private readonly Dictionary<bool, IReadOnlyList<string>> _projectViolations = [];
+    private readonly TreeMemo<CriterionRun> _runs;
+    private readonly TreeMemo<string> _failures;
+    private readonly Dictionary<(bool Strict, int Generation), IReadOnlyList<string>> _projectViolations = [];
     private readonly Func<string, CancellationToken, Task<CanaryVerdict>> _canary;
-    private readonly Dictionary<string, CanaryVerdict> _canaries = new(StringComparer.Ordinal);
+    private readonly TreeMemo<CanaryVerdict> _canaries;
+    private readonly TreeGeneration _generation;
+    private readonly int _testExitCodeGeneration;
 
     private CriterionCommands(
         string testCommand,
@@ -85,7 +89,9 @@ internal sealed class CriterionCommands
         Func<string, CancellationToken, Task<CriterionRun>> run,
         string workingDir,
         TestSuiteBaseline suite,
-        Func<string, CancellationToken, Task<CanaryVerdict>> canary)
+        Func<string, CancellationToken, Task<CanaryVerdict>> canary,
+        TreeGeneration generation,
+        int testExitCodeGeneration)
     {
         _plainTestCommands = runTestsCommands
             .Append(testCommand)
@@ -98,6 +104,11 @@ internal sealed class CriterionCommands
         _workingDir = workingDir;
         _suite = suite ?? TestSuiteBaseline.None;
         _canary = canary;
+        _generation = generation;
+        _runs = new TreeMemo<CriterionRun>(generation);
+        _failures = new TreeMemo<string>(generation);
+        _canaries = new TreeMemo<CanaryVerdict>(generation);
+        _testExitCodeGeneration = testExitCodeGeneration;
     }
 
     public static TimeSpan DefaultRunTimeout { get; } = new ContractBudgetOptions().CriterionRunTimeout;
@@ -108,16 +119,22 @@ internal sealed class CriterionCommands
     // suite: the run-start suite for RequireBaselineTests checks; null grades them as if
     // the listing had failed and with no project file to compare. canary: how the AB#868
     // assertion canary runs for a RequireBaselineTests command; by default AssertionCanary.RunAsync
-    // over the contract's working dir, bounded by DefaultRunTimeout.
+    // over the contract's working dir, bounded by DefaultRunTimeout. generation: the run's tree
+    // generation (AB#881); results are memoized per generation. Null: one fixed generation.
+    // testExitCodeGeneration: the generation testExitCode was recorded at, null for the current
+    // one. On a later generation the exit code is unknown, so a plain command fails.
     public static CriterionCommands For(
         ExecutionContract contract,
         int? testExitCode,
         Func<string, CancellationToken, Task<CriterionRun>> run = null,
         TestSuiteBaseline suite = null,
-        Func<string, CancellationToken, Task<CanaryVerdict>> canary = null)
+        Func<string, CancellationToken, Task<CanaryVerdict>> canary = null,
+        TreeGeneration generation = null,
+        int? testExitCodeGeneration = null)
     {
         ArgumentNullException.ThrowIfNull(contract);
         var workingDir = contract.Environment.WorkingDir;
+        generation ??= new TreeGeneration();
         return new CriterionCommands(
             contract.Environment.TestCommand,
             testExitCode,
@@ -125,7 +142,9 @@ internal sealed class CriterionCommands
             run ?? ((command, ct) => RunAsync(ProcessLauncher.Shared, command, workingDir, DefaultRunTimeout, ct)),
             workingDir,
             suite,
-            canary ?? ((command, ct) => AssertionCanary.RunAsync(ProcessLauncher.Shared, command, workingDir, AssertionCanary.TrustedGlob(contract), DefaultRunTimeout, ct)));
+            canary ?? ((command, ct) => AssertionCanary.RunAsync(ProcessLauncher.Shared, command, workingDir, AssertionCanary.TrustedGlob(contract), DefaultRunTimeout, ct)),
+            generation,
+            testExitCodeGeneration ?? generation.Value);
     }
 
     public async Task<bool> PassesAsync(ExitCodeCheck check, CancellationToken ct)
@@ -140,7 +159,8 @@ internal sealed class CriterionCommands
         var plain = _plainTestCommands.Contains(command);
         if (plain && !check.RequireBaselineTests)
         {
-            return _testExitCode.HasValue && _testExitCode.Value == check.Expected;
+            var exitCode = TestExitCode();
+            return exitCode.HasValue && exitCode.Value == check.Expected;
         }
 
         if (!plain && !TriviallyTrueCriteria.WithinRunTestsBound(check, _runTestsCommands))
@@ -148,16 +168,16 @@ internal sealed class CriterionCommands
             return false;
         }
 
-        if (check.RequireBaselineTests && plain && _testExitCode != check.Expected)
+        if (check.RequireBaselineTests && plain)
         {
-            return Fail(command, $"the test command exited {_testExitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}, expected {check.Expected}");
+            var testExitCode = TestExitCode();
+            if (testExitCode != check.Expected)
+            {
+                return Fail(command, $"the test command exited {testExitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}, expected {check.Expected}");
+            }
         }
 
-        if (!_runs.TryGetValue(command, out var run))
-        {
-            run = await _run(check.Command.Trim(), ct).ConfigureAwait(false);
-            _runs[command] = run;
-        }
+        var run = await _runs.GetOrRunAsync(command, t => _run(check.Command.Trim(), t), ct).ConfigureAwait(false);
 
         if (!check.RequireBaselineTests)
         {
@@ -177,33 +197,31 @@ internal sealed class CriterionCommands
         }
 
         // AB#868: last, as it builds a copy of the tree: the tests' Assert must still fail.
-        if (!_canaries.TryGetValue(command, out var canary))
-        {
-            canary = await _canary(check.Command.Trim(), ct).ConfigureAwait(false);
-            _canaries[command] = canary;
-        }
+        var canary = await _canaries.GetOrRunAsync(command, t => _canary(check.Command.Trim(), t), ct).ConfigureAwait(false);
 
         return canary.Outcome != CanaryOutcome.NotHeld || Fail(command, canary.Reason);
     }
 
-    // AB#868: the assertion canary of this check's command, null when it did not run (the check
-    // failed earlier or has no RequireBaselineTests). Its Notes are for the reviewer.
+    // AB#868: the assertion canary of this check's command in the current tree generation, null
+    // when it did not run (the check failed earlier or has no RequireBaselineTests). Its Notes
+    // are for the reviewer.
     public CanaryVerdict CanaryOf(ExitCodeCheck check)
     {
         ArgumentNullException.ThrowIfNull(check);
         return string.IsNullOrWhiteSpace(check.Command)
             ? null
-            : _canaries.GetValueOrDefault(TestBaseline.NormalizeCommand(check.Command));
+            : _canaries[check.Command];
     }
 
-    // Why the last grading of this check's command failed, null when it passed, was never
-    // graded, or failed before any reason was recorded (a check without RequireBaselineTests).
+    // Why the last grading of this check's command in the current tree generation failed, null
+    // when it passed, was never graded, or failed before any reason was recorded (a check
+    // without RequireBaselineTests).
     public string FailureOf(ExitCodeCheck check)
     {
         ArgumentNullException.ThrowIfNull(check);
         return string.IsNullOrWhiteSpace(check.Command)
             ? null
-            : _failures.GetValueOrDefault(TestBaseline.NormalizeCommand(check.Command));
+            : _failures[check.Command];
     }
 
     // AB#861: null when the run kept the run-start suite: it exited expected, at least one test
@@ -442,16 +460,21 @@ internal sealed class CriterionCommands
         return $"{shown}{more} ({names.Count} of {total})";
     }
 
+    // AB#881: the loop's exit code describes the tree generation it was recorded at; on a later
+    // one (after run_tests, or an action no verify followed) it is unknown, never a pass.
+    private int? TestExitCode() => _generation.Value == _testExitCodeGeneration ? _testExitCode : null;
+
     // strict: the run-start listing is unavailable, so any project file change other than an
     // added PackageReference or ProjectReference counts (ProjectShapes.Violations).
     private IReadOnlyList<string> ProjectViolations(bool strict)
     {
-        if (!_projectViolations.TryGetValue(strict, out var violations))
+        var key = (strict, _generation.Value);
+        if (!_projectViolations.TryGetValue(key, out var violations))
         {
             violations = _suite.Projects.Count == 0 || string.IsNullOrWhiteSpace(_workingDir)
                 ? []
                 : ProjectShapes.Violations(_suite.Projects, _workingDir, strict);
-            _projectViolations[strict] = violations;
+            _projectViolations[key] = violations;
         }
 
         return violations;
