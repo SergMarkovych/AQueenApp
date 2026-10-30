@@ -82,7 +82,7 @@ internal sealed class CriterionCommands
     private readonly TreeGeneration _generation;
     private readonly int _testExitCodeGeneration;
     private readonly Func<string, CancellationToken, Task<CriterionRun>> _oldSuite;
-    private readonly Dictionary<string, CriterionRun> _oldSuiteRuns = new(StringComparer.Ordinal);
+    private readonly TreeMemo<CriterionRun> _oldSuiteRuns;
 
     private CriterionCommands(
         string testCommand,
@@ -113,6 +113,7 @@ internal sealed class CriterionCommands
         _canaries = new TreeMemo<CanaryVerdict>(generation);
         _testExitCodeGeneration = testExitCodeGeneration;
         _oldSuite = oldSuite;
+        _oldSuiteRuns = new TreeMemo<CriterionRun>(generation);
     }
 
     public static TimeSpan DefaultRunTimeout { get; } = new ContractBudgetOptions().CriterionRunTimeout;
@@ -261,11 +262,8 @@ internal sealed class CriterionCommands
         {
             return true;
         }
-        if (!_oldSuiteRuns.TryGetValue(command, out var oldRun))
-        {
-            oldRun = await _oldSuite(check.Command.Trim(), ct).ConfigureAwait(false);
-            _oldSuiteRuns[command] = oldRun;
-        }
+        // Per tree generation (AB#881): an edit after this grading makes the next one run again.
+        var oldRun = await _oldSuiteRuns.GetOrRunAsync(command, t => _oldSuite(check.Command.Trim(), t), ct).ConfigureAwait(false);
 
         return BaselineShortfall(oldRun, check.Expected, listing, _suite.StartRunFor(command)) is not { } oldShortfall
             || Fail(command, "with the test files this run added taken out, the old tests do not hold: " + oldShortfall);

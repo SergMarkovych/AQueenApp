@@ -160,6 +160,33 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(1, oldSuiteRuns);
         }
 
+        // AB#881: on one tree the old-suite run is memoized; once the tree generation advances it is
+        // never served from the earlier tree, and its journal kind names the later generation.
+        [TestMethod]
+        public async Task OldSuiteRun_IsMemoizedPerTreeGeneration()
+        {
+            var feature = FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)).Plan("g", _workingDir, Ulid.New());
+            var generation = new TreeGeneration();
+            var oldSuiteRuns = 0;
+            var commands = CriterionCommands.For(feature, 0, (_, _) => Task.FromResult(Passing()), null, (_, _) => Task.FromResult(new CanaryVerdict(CanaryOutcome.Held)),
+                generation, oldSuite: (_, _) =>
+                {
+                    oldSuiteRuns++;
+                    return Task.FromResult(Passing());
+                });
+            var check = TestsPassOf(feature);
+
+            var first = await commands.PassesAsync(check, CancellationToken.None).ConfigureAwait(false);
+            var again = await commands.PassesAsync(check, CancellationToken.None).ConfigureAwait(false);
+            generation.Advance();
+            var later = await commands.PassesAsync(check, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(first && again);
+            Assert.IsFalse(later, "the earlier tree's verdict is not served on the later tree");
+            Assert.AreEqual(1, oldSuiteRuns, "graded twice on one tree, run once");
+            Assert.AreEqual("old-suite-run dotnet test @tree1", generation.JournalKindOf("old-suite-run ", "dotnet test", 0));
+        }
+
         // An add-only contract graded without the run-start snapshot fails closed.
         [TestMethod]
         public async Task AddOnlyContract_WithoutTheSnapshot_FailsClosed()
@@ -178,6 +205,111 @@ namespace AQueen.Tests.Engine
                 .BuildContract("g", _workingDir, Ulid.New(), null, [new SuccessCriterion("tests-pass", "dotnet test exits 0", new ExitCodeCheck("dotnet test", 0))]);
 
             Assert.IsTrue(TestsPassOf(contract).RequireBaselineTests);
+        }
+
+        // AB#874 on AB#881: the old-suite run is per tree generation. Grade after a new test file,
+        // edit production code, grade again: it runs twice under two journal keys, and a resume
+        // replays both without appending.
+        [TestMethod]
+        public async Task OldSuiteRun_IsRegradedAfterAnEdit_AndReplayedOnResume()
+        {
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(Path.Combine(_root, "runs"));
+            var planned = FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)).Plan("add Twice", _workingDir, Ulid.New());
+            var contract = planned with
+            {
+                SuccessCriteria = [.. planned.SuccessCriteria, new SuccessCriterion("never", "keeps the run going", new ExitCodeCheck("dotnet test", 1))],
+                MaxSteps = 5,
+            };
+            var actions = new[]
+            {
+                ("create_file", new System.Text.Json.Nodes.JsonObject
+                {
+                    ["path"] = "tests/TwiceTests.cs",
+                    ["content"] = "namespace SampleProject.Tests;\n\npublic class TwiceTests\n{\n    [Fact]\n    public void Twice_Three_IsSix() => Assert.Equal(6, Calculator.Add(3, 3));\n}\n",
+                }),
+                ("replace_in_file", new System.Text.Json.Nodes.JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = "    public static int Add(",
+                    ["newString"] = "    public static int Twice(int x) => Add(x, x);\n\n    public static int Add(",
+                }),
+            };
+
+            var firstLauncher = new CountingLauncher();
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => Ant(runStore, firstLauncher, actions).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+            var journaled = await OldSuiteEntriesAsync(runStore, contract.RunId).ConfigureAwait(false);
+
+            var resumeLauncher = new CountingLauncher();
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => Ant(runStore, resumeLauncher, actions).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(2, firstLauncher.OldSuiteLaunches, "graded after the new test file, then again after the edit");
+            Assert.AreEqual(2, journaled.Length);
+            Assert.AreEqual(2, journaled.Distinct().Count(), string.Join("; ", journaled));
+            Assert.IsTrue(journaled.All(j => j.Kind.StartsWith("old-suite-run dotnet test", StringComparison.Ordinal)), string.Join("; ", journaled));
+            Assert.AreEqual(0, resumeLauncher.OldSuiteLaunches, "the resume replays both old-suite runs");
+            CollectionAssert.AreEqual(journaled, await OldSuiteEntriesAsync(runStore, contract.RunId).ConfigureAwait(false), "nothing appended on the resume");
+        }
+
+        private static IdeAnt Ant(AQueen.App.Engine.Persistence.RunStore runStore, IProcessLauncher launcher, (string Tool, System.Text.Json.Nodes.JsonObject Input)[] actions)
+            => new(
+                new Mocks.FakeModelGateway(request =>
+                {
+                    if (request.StepNumber > actions.Length)
+                    {
+                        throw new InvalidOperationException("host killed");
+                    }
+                    var (tool, input) = actions[request.StepNumber - 1];
+                    return new AQueen.Types.Gateway.ModelResponse(
+                        Ulid.New(), "fake-model",
+                        [new AQueen.Types.Gateway.ToolUseBlock("call-" + request.StepNumber, tool, System.Text.Json.JsonSerializer.SerializeToElement(input))],
+                        StopReason.ToolUse,
+                        new AQueen.Types.Ledger.ModelUsage(0, 0, 0, 0, new AQueen.Types.Money("USD", "0.000000")),
+                        1, 1, 1);
+                }),
+                FeatureTestEditPolicyTests.Dispatcher(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)),
+                runStore,
+                TimeProvider.System,
+                new AllowAllApprovalGate(),
+                new AQueen.Types.Configurations.ApprovalOptions(),
+                new NoOwnerAwaiter(),
+                TimeSpan.FromMinutes(5),
+                processLauncher: launcher);
+
+        private static async Task<(int Step, string Kind)[]> OldSuiteEntriesAsync(AQueen.App.Engine.Persistence.RunStore runStore, Ulid runId)
+            => [.. (await runStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false))
+                .Where(e => e.Kind.StartsWith("old-suite-run ", StringComparison.Ordinal))
+                .Select(e => (e.StepNumber, e.Kind))];
+
+        private sealed class NoOwnerAwaiter : AQueen.App.BackgroundTasks.IRunInputAwaiter
+        {
+            public Task<string> AwaitAnswerAsync(string runId, string question, TimeSpan timeout, CancellationToken ct)
+                => throw new AssertFailedException("the scripted model never asks the owner");
+
+            public bool TryResolve(string runId, string answer) => false;
+
+            public bool TryGetPendingQuestion(string runId, out string question)
+            {
+                question = null;
+                return false;
+            }
+        }
+
+        // The real launcher, counting the launches in an old-suite copy.
+        private sealed class CountingLauncher : IProcessLauncher
+        {
+            public int OldSuiteLaunches { get; private set; }
+
+            public Task<ProcessOutcome> RunAsync(ProcessLaunch launch, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(launch);
+                if ((launch.WorkingDirectory ?? string.Empty).Contains("aqueen-old-suite-", StringComparison.OrdinalIgnoreCase))
+                {
+                    OldSuiteLaunches++;
+                }
+                return ProcessLauncher.Shared.RunAsync(launch, ct);
+            }
         }
 
         private static async Task AssertOldSuiteFailsAsync(Grading grading)

@@ -1532,7 +1532,7 @@ public sealed class IdeAnt : IExecutionAnt
             : async (command, token) =>
             {
                 var (run, _) = await journal
-                    .RunActivityAsync(step, OldSuiteRunKind + TestBaseline.NormalizeCommand(command),
+                    .RunActivityAsync(step, generation.JournalKindOf(OldSuiteRunKind, command, madeAt),
                         t => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, runTimeout(), t), token)
                     .ConfigureAwait(false);
                 return run;
