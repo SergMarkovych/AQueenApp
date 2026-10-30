@@ -498,7 +498,9 @@ public sealed class Planner
                 ? c with { Check = e with { RequireBaselineTests = true } }
                 : c)
             .ToList();
-        if (upgraded.Exists(c => c.Check is ExitCodeCheck { RequireBaselineTests: true }))
+        if (upgraded.Exists(c => c.Check is ExitCodeCheck { RequireBaselineTests: true, Expected: 0 } e
+            && !string.IsNullOrWhiteSpace(e.Command)
+            && string.Equals(TestBaseline.NormalizeCommand(e.Command), plain, StringComparison.Ordinal)))
         {
             return upgraded;
         }

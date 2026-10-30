@@ -8,8 +8,13 @@ namespace AQueen.App.Engine.Runtime;
 public sealed class TestEditSnapshot
 {
     private readonly HashSet<string> _paths;
+    private readonly Dictionary<string, int> _hooks;
 
-    private TestEditSnapshot(IEnumerable<string> paths) => _paths = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+    private TestEditSnapshot(IReadOnlyDictionary<string, string> runStart)
+    {
+        _paths = new HashSet<string>(runStart.Keys.Where(k => !TestEditRules.IsHookKey(k)), StringComparer.OrdinalIgnoreCase);
+        _hooks = TestEditRules.HookCounts(runStart);
+    }
 
     // Null when the contract is not add-only or the snapshot could not list the tree, so no
     // test-root path counts as new (fail closed).
@@ -18,16 +23,73 @@ public sealed class TestEditSnapshot
         ArgumentNullException.ThrowIfNull(contract);
         return TestEditRules.RootsOf(contract) is null || runStart is null || runStart.IsOverEntryLimit
             ? null
-            : new TestEditSnapshot(runStart.Hashes.Keys);
+            : new TestEditSnapshot(runStart.Hashes);
     }
 
     internal bool Contains(string relativePath) => _paths.Contains(relativePath);
+
+    // AB#874: the test-framework hooks a C# file outside the test roots had at run start.
+    internal int HookCountAtStart(string relativePath) => _hooks.GetValueOrDefault(relativePath);
 }
 
 // ADR-0025 AD-1: the rules ITestEditPolicy and the ExistingFilesUnchangedCheck share. Test roots
 // come from the contract (Planner.TestRootsGlob put them there); conditions (a) to (c).
 internal static class TestEditRules
 {
+    // AB#874: run-start snapshot entries holding a C# file's test-hook count, not a hash. No file
+    // name holds a NUL, so the key never collides with a path.
+    private const string HookKeyPrefix = "\0test-hooks:";
+
+    internal static bool IsHookKey(string key) => key.StartsWith(HookKeyPrefix, StringComparison.Ordinal);
+
+    internal static Dictionary<string, int> HookCounts(IReadOnlyDictionary<string, string> runStart)
+        => runStart
+            .Where(e => IsHookKey(e.Key) && int.TryParse(e.Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
+            .ToDictionary(
+                e => e.Key[HookKeyPrefix.Length..],
+                e => int.Parse(e.Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture),
+                StringComparer.OrdinalIgnoreCase);
+
+    // The step-0 snapshot of an add-only contract: content hashes of the files under the roots
+    // and of the build configuration (a, c), plus the test-hook count of each C# file outside the
+    // roots that has any (AB#874).
+    internal static FileBaseline CaptureRunStart(string workingDir, string roots)
+    {
+        var files = FileBaseline.Capture(workingDir, path => InSnapshot(roots, path));
+        var (hooks, failure) = HooksOutsideRoots(workingDir, roots);
+        if (files.IsOverEntryLimit || failure is not null)
+        {
+            return files.IsOverEntryLimit ? files : FileBaseline.FromHashes(new Dictionary<string, string>(files.Hashes) { [HookKeyPrefix] = "unreadable" });
+        }
+
+        var hashes = new Dictionary<string, string>(files.Hashes, StringComparer.Ordinal);
+        foreach (var (path, count) in hooks.Where(h => h.Value > 0))
+        {
+            hashes[HookKeyPrefix + path] = count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        return FileBaseline.FromHashes(hashes);
+    }
+
+    // AB#874: a test-framework hook (AssertionCanary.TestHookAttributes) a write would add to a C#
+    // file outside the test roots; null when it adds none. A test root shares its assembly with
+    // production code in a single-project repo, so a hook there would run before the old tests.
+    internal static string TestHookViolation(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath, string content)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        var roots = RootsOf(contract);
+        if (roots is null || content is null || string.IsNullOrEmpty(relativePath))
+        {
+            return null;
+        }
+
+        var path = NormalizeRelative(contract.Environment.WorkingDir, relativePath);
+        if (path is null || !IsCSharp(path) || IsUnderRoots(roots, path))
+        {
+            return null;
+        }
+        var atStart = snapshot?.HookCountAtStart(path) ?? 0;
+        return AssertionCanary.TestHookCount(content) > atStart ? HookReason(path, roots) : null;
+    }
     // (c) Analyzer and style settings MSBuild and the compiler pick up without being asked,
     // beyond the build and test configuration ProtectedPaths and project files already cover.
     private static readonly string[] AnalyzerConfigFileNames = ["stylecop.json", "BannedSymbols.txt"];
@@ -107,7 +169,7 @@ internal static class TestEditRules
             return "the working folder has too many files to compare with how it was at the start, so the existing tests cannot be shown unchanged";
         }
 
-        var before = runStart.Hashes;
+        var before = runStart.Hashes.Where(e => !IsHookKey(e.Key)).ToDictionary(e => e.Key, e => e.Value, StringComparer.Ordinal);
         var current = now.Hashes;
         foreach (var (path, hash) in before.OrderBy(e => e.Key, StringComparer.Ordinal))
         {
@@ -136,7 +198,60 @@ internal static class TestEditRules
                 return $"build configuration file '{path}' was added; {Rule(path)}";
             }
         }
-        return null;
+        return AddedTestHook(runStart, workingDir, roots);
+    }
+
+    // AB#874: a C# file outside the test roots holding more test-framework hooks than at run
+    // start (a new file counts from zero), including writes that bypassed the write tools.
+    private static string AddedTestHook(FileBaseline runStart, string workingDir, string roots)
+    {
+        if (runStart.Hashes.ContainsKey(HookKeyPrefix))
+        {
+            return "the source files outside the test folders could not be read at the start, so no test setup code added there can be ruled out";
+        }
+
+        var (now, failure) = HooksOutsideRoots(workingDir, roots);
+        if (failure is not null)
+        {
+            return "the source files outside the test folders could not be read (" + failure + "), so no test setup code added there can be ruled out";
+        }
+
+        var atStart = HookCounts(runStart.Hashes);
+        var added = now.Where(e => e.Value > atStart.GetValueOrDefault(e.Key)).Select(e => e.Key).Order(StringComparer.Ordinal).FirstOrDefault();
+        return added is null ? null : HookReason(added, roots);
+    }
+
+    // The test-hook count of every C# file outside the roots (no build output, no link).
+    private static (Dictionary<string, int> Hooks, string Failure) HooksOutsideRoots(string workingDir, string roots)
+    {
+        var hooks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (!WorkingTree.TryEnumerate(Path.GetFullPath(workingDir), out var entries))
+        {
+            return (hooks, "the working tree is too large");
+        }
+        try
+        {
+            foreach (var entry in entries.Where(e => e.LinkTarget is null && e.FullPath is not null && IsCSharp(e.RelativePath) && !IsUnderRoots(roots, e.RelativePath)))
+            {
+                if (File.Exists(entry.FullPath))
+                {
+                    hooks[entry.RelativePath] = AssertionCanary.TestHookCount(File.ReadAllText(entry.FullPath));
+                }
+            }
+            return (hooks, null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (hooks, ex.Message);
+        }
+    }
+
+    private static bool IsCSharp(string path) => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
+
+    private static string HookReason(string path, string roots)
+    {
+        var folders = string.Join(" or ", roots.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(r => r.EndsWith("**", StringComparison.Ordinal) ? r[..^"**".Length] : r));
+        return $"'{path}' adds test setup code (a test attribute, test initializer, fixture or test framework setting) outside the test folders; test setup code belongs in test files under {folders}";
     }
 
     private static string Describe(string path) => IsFrozenBuildConfig(path) ? "build configuration file" : "existing test file";

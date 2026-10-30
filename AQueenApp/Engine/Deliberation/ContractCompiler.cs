@@ -797,7 +797,14 @@ public sealed class ContractCompiler
             {
                 return (null, $"compile_contract draft has an undefined riskClass ({(int)riskClass}); use low, medium or high");
             }
-            return (draft, null);
+
+            // AB#874: RequireBaselineTests is the host's to set (Planner), never a draft's.
+            return (draft with
+            {
+                SuccessCriteria = [.. draft.SuccessCriteria.Select(c => c.Check is ExitCodeCheck { RequireBaselineTests: true } e
+                    ? c with { Check = e with { RequireBaselineTests = false } }
+                    : c)],
+            }, null);
         }
         catch (JsonException ex)
         {

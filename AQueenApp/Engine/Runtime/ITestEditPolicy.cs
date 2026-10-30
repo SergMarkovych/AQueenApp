@@ -34,4 +34,9 @@ public interface ITestEditPolicy
 
     // True when the contract lets this run add new test files (the prompt may then ask for them).
     bool AllowsNewTests(ExecutionContract contract);
+
+    // AB#874: why writing content to relativePath adds a test-framework hook outside the test
+    // roots under an add-only contract (test setup code belongs in the test roots); null when it
+    // does not.
+    string TestHookViolation(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath, string content);
 }

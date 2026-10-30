@@ -1397,7 +1397,7 @@ public sealed class IdeAnt : IExecutionAnt
         var testRoots = TestEditRules.RootsOf(contract);
         return testRoots is null
             ? FileBaseline.Capture(workingDir, FindFileUnchangedGlob(contract))
-            : FileBaseline.Capture(workingDir, path => TestEditRules.InSnapshot(testRoots, path));
+            : TestEditRules.CaptureRunStart(workingDir, testRoots);
     }
 
     private static string FindFileUnchangedGlob(ExecutionContract contract)

@@ -54,6 +54,9 @@ public sealed class RunTestEditPolicy : ITestEditPolicy
         return TestEditRules.RootsOf(contract) is not null && AddOnlyAllowed(contract.RunId);
     }
 
+    public string TestHookViolation(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath, string content)
+        => TestEditRules.TestHookViolation(contract, snapshot, relativePath, content);
+
     private bool AddOnlyAllowed(Ulid runId)
         => _options.Value.Enabled && _taskKinds.Value.KindFor(runId) == TaskKind.AddFeature;
 }

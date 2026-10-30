@@ -70,8 +70,30 @@ internal static class AssertionCanary
         "TestClass", "TestClassAttribute", "Test", "TestAttribute", "TestCase", "TestCaseAttribute", "Collection", "CollectionAttribute",
     ];
 
+    // The attributes that make a method a test (xUnit, MSTest, NUnit); a file applying one is a test file.
+    private static readonly string[] TestMethodAttributes = ["Fact", "Theory", "TestMethod", "DataTestMethod", "Test", "TestCase", "TestCaseSource"];
+
+    // AB#874: test-framework-only hooks, the test attributes plus setup and runner hooks
+    // (MSTest, xUnit, NUnit), the one list TestHookCount counts. [ModuleInitializer] is not here:
+    // it runs in production too.
+    internal static readonly string[] TestHookAttributes =
+    [
+        .. TestMethodAttributes,
+        "TestClass", "TestFixture", "AssemblyInitialize", "AssemblyCleanup", "ClassInitialize", "ClassCleanup", "TestInitialize", "TestCleanup",
+        "Parallelize", "DoNotParallelize", "CollectionDefinition", "TestFramework", "TestCaseOrderer", "TestCollectionOrderer", "CollectionBehavior",
+        "SetUpFixture", "OneTimeSetUp", "OneTimeTearDown", "SetUp", "TearDown",
+    ];
+
+    // AB#874: xUnit fixture interfaces, which run a fixture's constructor before the tests.
+    private static readonly Regex TestFixtureInterface = new(@"\b(?:IClassFixture|ICollectionFixture|IAssemblyFixture)\s*<", RegexOptions.CultureInvariant);
+
+    // Any bracketed run on one line, not only one that starts a line: a hook may follow code
+    // (`{ [AssemblyInitialize] public static void I() ... }`). An indexer counts only if its
+    // name is a hook name, which can only over-count.
+    private static readonly Regex AnyBracketSection = new(@"\[(?<body>[^\[\]\r\n]*)\]", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
+
     private static readonly Regex TestAttribute = new(
-        @"\[\s*(?:global::)?(?:[\w.]+\.)?(?:Fact|Theory|TestMethod|DataTestMethod|Test|TestCase|TestCaseSource)(?:Attribute)?\s*[\](,]",
+        @"\[\s*(?:global::)?(?:[\w.]+\.)?(?:" + string.Join('|', TestMethodAttributes) + @")(?:Attribute)?\s*[\](,]",
         RegexOptions.CultureInvariant);
 
     private static readonly Regex SuspectType = new(
@@ -700,6 +722,34 @@ internal static class AssertionCanary
     // "NameAttribute" / "A.NameAttribute"), and the capitalized receivers of its member accesses
     // (`ClassicAssert.AreEqual` -> "ClassicAssert"), over the code without comments and literals.
     // An attribute section is one that starts a line or follows another (`[Test][Category]`).
+    // AB#874: how many test-framework hooks (TestHookAttributes applied, assembly-level included,
+    // and xUnit fixture interfaces) the C# text holds, over the code without comments and literals.
+    internal static int TestHookCount(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var code = Literal.Replace(text, m => m.Value.StartsWith('/') ? " " : "\"\"");
+        var count = TestFixtureInterface.Count(code);
+        foreach (Match section in AnyBracketSection.Matches(code))
+        {
+            var body = AttributeTarget.Replace(section.Groups["body"].Value, string.Empty);
+            for (var previous = string.Empty; !string.Equals(previous, body, StringComparison.Ordinal);)
+            {
+                previous = body;
+                body = Arguments.Replace(body, string.Empty);
+            }
+            foreach (var part in body.Split(','))
+            {
+                if (AttributeName.Match(part.Trim()) is { Success: true } name)
+                {
+                    var simple = name.Groups["name"].Value;
+                    simple = simple.EndsWith("Attribute", StringComparison.Ordinal) && simple.Length > "Attribute".Length ? simple[..^"Attribute".Length] : simple;
+                    count += TestHookAttributes.Contains(simple, StringComparer.Ordinal) ? 1 : 0;
+                }
+            }
+        }
+        return count;
+    }
+
     internal static (IReadOnlySet<string> Attributes, IReadOnlySet<string> Receivers) UsedNames(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
