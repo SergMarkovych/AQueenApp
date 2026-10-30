@@ -111,7 +111,7 @@ namespace AQueen.App.BackgroundTasks
         // can answer inside the topic. Not recorded as a completion notice.
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "A pause notice that fails to reach the owner must not fail the pause.")]
-        public async Task<bool> NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, bool resumable, CancellationToken ct)
+        public async Task<bool> NotifyPausedAsync(string aqueenRunId, string question, DateTimeOffset expiresAt, bool resumable, string notResumableReason, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(aqueenRunId) || !_ownerRuns.ContainsKey(aqueenRunId))
             {
@@ -131,7 +131,7 @@ namespace AQueen.App.BackgroundTasks
                 : $"reply here with /answer before {expiry} UTC to resume";
             var text = resumable
                 ? $"Run {ShortId(aqueenRunId)} paused, waiting for your answer: {Truncate(question)}\n{howToResume}."
-                : $"Run {ShortId(aqueenRunId)} paused on: {Truncate(question)}\nIt {RunPauseService.NotResumableText}";
+                : $"Run {ShortId(aqueenRunId)} paused on: {Truncate(question)}\nIt {(notResumableReason is null ? RunPauseService.NotResumableText : RunPauseService.NotResumableBecause(notResumableReason))}";
             try
             {
                 using var scope = scopeFactory.CreateScope();

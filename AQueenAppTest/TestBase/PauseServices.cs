@@ -39,7 +39,13 @@ namespace AQueen.Tests.TestBase
         // When set, ComputeAsync fails with it (a fault the real fingerprint never surfaces).
         public Exception Fault { get; set; }
 
+        // AB#879: the owner-facing cause reported with a null Value.
+        public string Refusal { get; set; }
+
         public Task<string> ComputeAsync(string workingDir, CancellationToken ct)
             => Fault is null ? Task.FromResult(Value) : Task.FromException<string>(Fault);
+
+        public Task<WorkingTreeFingerprintResult> ComputeWithReasonAsync(string workingDir, CancellationToken ct)
+            => Fault is null ? Task.FromResult(new WorkingTreeFingerprintResult(Value, Value is null ? Refusal : null)) : Task.FromException<WorkingTreeFingerprintResult>(Fault);
     }
 }
