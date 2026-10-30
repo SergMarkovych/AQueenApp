@@ -61,7 +61,7 @@ param(
     [string]$RunUserSid,
 
     [ValidateNotNullOrEmpty()]
-    [ValidateScript({ [IO.Path]::IsPathFullyQualified($_) })]
+    [ValidateScript({ $_ -match '^[A-Za-z]:\\(?!\\)[^:*?"<>|]+$' -and $_ -notmatch '(^|[\\/])\.\.([\\/]|$)' }, ErrorMessage = "-GitRoot '{0}' must be an absolute path on a local drive, like D:\Git. UNC (\\server\share), device paths (\\?\, \\.\), relative paths, volume roots (D:\) and '..' segments are rejected.")]
     [string]$GitRoot = 'D:\Git',
 
     [string]$ScratchRoot,
@@ -85,6 +85,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'IsolationCommon.ps1')
+Assert-IsolationLocalRoot -Path $GitRoot -Cmdlet $PSCmdlet
 
 $defaults = Get-IsolationDefaults -GitRoot $GitRoot
 if (-not $ScratchRoot) { $ScratchRoot = $defaults.ScratchRoot }

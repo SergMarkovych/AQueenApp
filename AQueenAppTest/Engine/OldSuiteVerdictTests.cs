@@ -209,7 +209,7 @@ namespace AQueen.Tests.Engine
                 (command, ct) => CriterionCommands.RunAsync(ProcessLauncher.Shared, command, _workingDir, RunTimeout, ct),
                 suite,
                 (_, _) => Task.FromResult(new CanaryVerdict(CanaryOutcome.Held)),
-                (command, ct) =>
+                oldSuite: (command, ct) =>
                 {
                     grading.OldSuiteRuns++;
                     return CriterionCommands.RunWithoutAddedTestsAsync(ProcessLauncher.Shared, command, _workingDir, testRoots, snapshot, RunTimeout, ct);
@@ -218,7 +218,7 @@ namespace AQueen.Tests.Engine
         }
 
         private static CriterionCommands Stubbed(ExecutionContract contract, Func<string, CancellationToken, Task<CriterionRun>> oldSuite)
-            => CriterionCommands.For(contract, 0, (_, _) => Task.FromResult(Passing()), null, (_, _) => Task.FromResult(new CanaryVerdict(CanaryOutcome.Held)), oldSuite);
+            => CriterionCommands.For(contract, 0, (_, _) => Task.FromResult(Passing()), null, (_, _) => Task.FromResult(new CanaryVerdict(CanaryOutcome.Held)), oldSuite: oldSuite);
 
         private static CriterionRun Passing()
             => new(0, true, null, 1, ["SampleProject.Tests.CalculatorTests.Add_TwoAndThree_ReturnsFive"], ["SampleProject.Tests.CalculatorTests.Add_TwoAndThree_ReturnsFive"]);
