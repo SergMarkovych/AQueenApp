@@ -449,86 +449,17 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         return new ProtectedRestore(changed, failures);
     }
 
-    // AB#861: MSBuild imports obj/<project>.*.props / .targets, a no-op restore keeps a
-    // planted obj/<project>.nuget.g.targets, and an incremental build keeps a newer planted
-    // bin/ assembly. So every file under a bin/ or obj/ directory that the delegate's run
-    // added or changed is deleted (a link there is deleted whatever it points to), and the
-    // host's next build regenerates what it needs. Directory links are not followed. Best-
-    // effort, never throws; a file that cannot be deleted is a failure (an escape).
+    // AB#861: every file under a bin/ or obj/ directory that the delegate's run added or
+    // changed is deleted, and every link there it added (BuildOutputPurge). Best-effort,
+    // never throws; a file that cannot be deleted is a failure (an escape).
     private static List<string> PurgeBuildOutput(IReadOnlyDictionary<string, string> before, string sandboxRoot)
-    {
-        var failures = new List<string>();
-        var pending = new Stack<(string Dir, string Prefix, bool InOutput)>();
-        pending.Push((sandboxRoot, string.Empty, false));
-        while (pending.Count > 0)
-        {
-            var (dir, prefix, inOutput) = pending.Pop();
-            IEnumerable<FileSystemInfo> entries;
-            try
-            {
-                entries = [.. new DirectoryInfo(dir).EnumerateFileSystemInfos()];
-            }
-            catch (Exception ex) when (IsRestoreIoFailure(ex))
-            {
-                if (inOutput)
-                {
-                    failures.Add($"{prefix} could not be listed ({ex.Message})");
-                }
-
-                continue;
-            }
-
-            foreach (var entry in entries)
-            {
-                var rel = prefix.Length == 0 ? entry.Name : prefix + "/" + entry.Name;
-                var isLink = entry.Attributes.HasFlag(FileAttributes.ReparsePoint);
-                if (entry is DirectoryInfo directory)
-                {
-                    var output = inOutput || IsBuildOutputDirName(entry.Name);
-                    if (isLink)
-                    {
-                        // A link the run added in place of (or under) bin/ or obj/; one that was
-                        // there before is left alone, and its target is not walked.
-                        if (output && !before.Keys.Any(k => k.StartsWith(rel + "/", StringComparison.Ordinal)))
-                        {
-                            TryPurge(() => directory.Delete(), rel, failures);
-                        }
-
-                        continue;
-                    }
-
-                    if (!string.Equals(entry.Name, ".git", StringComparison.OrdinalIgnoreCase))
-                    {
-                        pending.Push((entry.FullName, rel, output));
-                    }
-
-                    continue;
-                }
-
-                if (inOutput && (isLink || !before.TryGetValue(rel, out var hash) || !string.Equals(HashOrNull(entry.FullName), hash, StringComparison.Ordinal)))
-                {
-                    TryPurge(entry.Delete, rel, failures);
-                }
-            }
-        }
-
-        return failures;
-    }
-
-    private static bool IsBuildOutputDirName(string name)
-        => string.Equals(name, "bin", StringComparison.OrdinalIgnoreCase) || string.Equals(name, "obj", StringComparison.OrdinalIgnoreCase);
-
-    private static void TryPurge(Action delete, string rel, List<string> failures)
-    {
-        try
-        {
-            delete();
-        }
-        catch (Exception ex) when (IsRestoreIoFailure(ex))
-        {
-            failures.Add($"{rel} could not be removed ({ex.Message})");
-        }
-    }
+        => [.. BuildOutputPurge.Purge(
+                sandboxRoot,
+                new BuildOutputPurge.Rules(
+                    KeepFile: (rel, path) => before.TryGetValue(rel, out var hash) && string.Equals(HashOrNull(path), hash, StringComparison.Ordinal),
+                    KeepLink: rel => before.Keys.Any(k => k.StartsWith(rel + "/", StringComparison.Ordinal)),
+                    Whole: false))
+            .Select(f => f.Listing ? $"{f.RelativePath} could not be listed ({f.Message})" : $"{f.RelativePath} could not be removed ({f.Message})")];
 
     private static string? HashOrNull(string path)
     {

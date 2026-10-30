@@ -52,9 +52,8 @@ internal static class WorkingTree
     }
 
     // False, with no entries, when the walk exceeds maxEntries: a caller must treat that as
-    // a tree it could not see, never as an empty one. AB#879: skippedDirs, when given,
-    // receives each skipped directory (its own path, and its target when it is a link).
-    public static bool TryEnumerate(string root, out IReadOnlyList<Entry> entries, int maxEntries = MaxEntries, ICollection<Entry>? skippedDirs = null)
+    // a tree it could not see, never as an empty one.
+    public static bool TryEnumerate(string root, out IReadOnlyList<Entry> entries, int maxEntries = MaxEntries)
     {
         var rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         var found = new List<Entry>();
@@ -69,7 +68,6 @@ internal static class WorkingTree
             {
                 if (info is DirectoryInfo && BuildArtifactDirs.Names.Contains(info.Name))
                 {
-                    skippedDirs?.Add(new Entry(prefix.Length == 0 ? info.Name : prefix + "/" + info.Name, info.FullName, info.LinkTarget));
                     continue;
                 }
                 if (++visited > maxEntries)

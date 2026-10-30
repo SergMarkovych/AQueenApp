@@ -250,21 +250,25 @@ The table has an index on `(channel, thread)` for inbound routing.
   and git dir, so they are raised to 200,000 entries and 2 GB of content. Runs
   paused before this change hold the old git-based fingerprint and fail closed
   on resume.
-  *Amended (AB#879):* the restore output MSBuild imports from each skipped `obj/`
-  (`*.g.props`, `*.g.targets`, `project.assets.json`, `*.nuget.dgspec.json`,
-  `*.nuget.cache` at any depth, and any `*.props` / `*.targets` directly in it) is
-  hashed with the tree, so a target planted there while paused is drift; the rest
-  of `obj/` and `bin/` stay out, and an `obj/` that is or holds a link refuses. The
-  repo config (each git dir's `config` and `config.worktree`) is parsed without
-  git: a `core.hooksPath`, `include.path`, `includeIf.<cond>.path`,
-  `core.attributesFile` or `core.excludesFile` that resolves outside the walked
-  tree and the hashed part of the git dir, or a config that does not parse,
-  refuses. An included file inside that set is read and checked the same way;
-  an include inside it refuses. The owner is told which pointer or link refused
-  (in the pause notice, and in the reply to a resume refused then); the cause is
-  not stored with the pause, so later replies list every possible cause. Residual: `node_modules/` is still skipped,
-  and node test runners load code from it; closing that needs a
-  reinstall-on-resume design.
+  *Amended (AB#879):* build output is cleared, not hashed: compiled output survives
+  a no-op or incremental build (a planted `obj/*.nuget.g.targets`, an
+  `obj/<cfg>/<tfm>/*.AssemblyInfo.cs` recompiled without being regenerated, a
+  same-size, same-time `bin/` dll swap). So once the fingerprint matches, a resume
+  deletes every `bin/` and `obj/` under the working tree before the run is queued
+  to build (links are removed, never followed; the other build directories such
+  as `node_modules/` are not entered). A delete that fails refuses the resume and
+  the run stays paused. The repo config (each git dir's `config` and
+  `config.worktree`) is parsed without git: a `core.hooksPath`, `include.path`,
+  `includeIf.<cond>.path`, `core.attributesFile` or `core.excludesFile` that
+  resolves outside the walked tree and the hashed part of the git dir (`~` is
+  `%HOME%`, else `%USERPROFILE%`), a config that does not parse, or one holding a
+  NUL byte refuses. An included file inside that set is read and checked the same
+  way; an include inside it refuses. The owner is told which pointer or link
+  refused (in the pause notice, and in the reply to a resume refused then); the
+  cause is not stored with the pause, so later replies list every possible cause.
+  Residuals (AB#887): `node_modules/` is not cleared, and node test runners load
+  code from it; config keys that run commands (`core.fsmonitor`, `filter.*`,
+  `core.sshCommand`, `alias.*`) are not checked.
 - **Notice delivery.** Pause and completion notices are at-least-once: a crash
   between the send and the record of it, or the narrow window where a pause and
   the sweeper's owed-notice retry both send, can deliver one twice; neither is

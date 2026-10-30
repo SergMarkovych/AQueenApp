@@ -6,13 +6,9 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.BackgroundTasks
 {
-    // AB#879: two ways run code could change what a resumed run executes while the
-    // fingerprint stays put.
-    //   - MSBuild imports the restore output in obj/ (x.csproj.nuget.g.targets and the
-    //     like), which the walk skips with the rest of the build output.
-    //   - Repo config can point git at hooks, includes, attributes or excludes outside
-    //     what the fingerprint hashes.
-    // Restore files are hashed; a config pointer outside the hashed set refuses the resume.
+    // AB#879: repo config can point git at hooks, includes, attributes or excludes outside
+    // what the fingerprint hashes; such a pointer, or a config git would read differently,
+    // refuses the resume. Build output is not hashed: it is deleted on resume instead.
     [TestClass]
     public class WorkingTreeFingerprintBuildInputsTests
     {
@@ -50,55 +46,14 @@ namespace AQueen.Tests.BackgroundTasks
             }
         }
 
-        // The planted-target repro: a no-op restore keeps the file, so the next run_tests
-        // executes whatever was written into it while paused.
+        // bin/ and obj/ are not hashed, restore output included: RunPauseService deletes them
+        // on resume (ResumeBuildOutputPurgeTests), so an edit there is not drift.
         [TestMethod]
-        public async Task NuGetTargetsInObjEditedWhilePaused_ChangesTheFingerprint()
-        {
-            // Arrange
-            var targets = Path.Combine(_repo, "src", "A", "obj", "A.csproj.nuget.g.targets");
-            Write(targets, "<Project />");
-            var before = await FingerprintAsync().ConfigureAwait(false);
-
-            // Act
-            Write(targets, "<Project><Target Name=\"Planted\" BeforeTargets=\"Build\" /></Project>");
-
-            // Assert
-            Assert.IsNotNull(before);
-            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
-        }
-
-        [TestMethod]
-        [DataRow("src/A/obj/A.csproj.nuget.g.props")]
-        [DataRow("src/A/obj/project.assets.json")]
-        [DataRow("src/A/obj/A.csproj.nuget.dgspec.json")]
-        [DataRow("src/A/obj/project.nuget.cache")]
-        [DataRow("src/A/obj/A.csproj.EntityFrameworkCore.targets")]
-        [DataRow("src/A/obj/Custom.props")]
-        [DataRow("src/A/obj/Debug/net10.0/A.g.targets")]
-        [DataRow("obj/Root.csproj.nuget.g.targets")]
-        public async Task RestoreImportInObjEdited_ChangesTheFingerprint(string relative)
-        {
-            // Arrange
-            var path = InRepo(relative);
-            Write(path, "one");
-            var before = await FingerprintAsync().ConfigureAwait(false);
-
-            // Act
-            Write(path, "two");
-
-            // Assert
-            Assert.IsNotNull(before);
-            Assert.AreNotEqual(before, await FingerprintAsync().ConfigureAwait(false));
-        }
-
-        // The rest of obj/ and all of bin/ stay outside: a build rewrites them every time.
-        [TestMethod]
+        [DataRow("src/A/obj/A.csproj.nuget.g.targets")]
+        [DataRow("src/A/obj/Debug/net10.0/A.AssemblyInfo.cs")]
         [DataRow("src/A/obj/Debug/net10.0/A.dll")]
-        [DataRow("src/A/obj/A.AssemblyInfo.cs")]
-        [DataRow("src/A/obj/Debug/net10.0/Nested.targets")]
-        [DataRow("src/A/bin/Debug/A.csproj.nuget.g.targets")]
-        public async Task ObjFileThatIsNotARestoreImport_EditDoesNotChangeTheFingerprint(string relative)
+        [DataRow("src/A/bin/Debug/A.dll")]
+        public async Task BuildOutputEdit_DoesNotChangeTheFingerprint(string relative)
         {
             // Arrange
             var path = InRepo(relative);
@@ -111,23 +66,6 @@ namespace AQueen.Tests.BackgroundTasks
             // Assert
             Assert.IsNotNull(before);
             Assert.AreEqual(before, await FingerprintAsync().ConfigureAwait(false));
-        }
-
-        // MSBuild follows an obj link wherever it goes, and the walk would not.
-        [TestMethod]
-        public async Task ObjDirectoryThatIsALinkOutOfTheTree_RefusesTheResume()
-        {
-            // Arrange
-            var outside = Path.Combine(_root, "elsewhere-obj");
-            Directory.CreateDirectory(outside);
-            Write(Path.Combine(outside, "A.csproj.nuget.g.targets"), "<Project />");
-            DirectoryLinks.CreateOrInconclusive(Path.Combine(_repo, "src", "A", "obj"), outside);
-
-            // Act
-            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
-
-            // Assert
-            Assert.IsNull(fingerprint);
         }
 
         // The hooksPath repro: set before the pause, a hook dropped in obj/hooks while paused
@@ -379,6 +317,76 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsNull(result.Refusal);
         }
 
+        // git ends a quoted subsection at a NUL, so `[core "hookspath\0"] foo` is
+        // core.hooksPath to git; any NUL in a config file refuses.
+        [TestMethod]
+        [DataRow("[core \"hookspath\0\"]\n\tfoo = C:/evil/hooks\n")]
+        [DataRow("[include \"path\0\"]\n\tx = C:/evil/x.gitconfig\n")]
+        [DataRow("[core]\n\thooksPath = .husky\0obj\n")]
+        public async Task NulInTheConfig_RefusesTheResume(string config)
+        {
+            // Arrange
+            FakeGitDir(config);
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(fingerprint);
+        }
+
+        [TestMethod]
+        public async Task NulInAnIncludedFile_RefusesTheResume()
+        {
+            // Arrange
+            FakeGitDir("[include]\n\tpath = ../shared.gitconfig\n");
+            Write(InRepo("shared.gitconfig"), "[core \"hookspath\0\"]\n\tfoo = C:/evil/hooks\n");
+
+            // Act
+            var fingerprint = await FingerprintAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(fingerprint);
+        }
+
+        // Git for Windows expands `~` to %HOME% when it is set, else %USERPROFILE%.
+        [TestMethod]
+        public async Task Tilde_IsHome_WhenHomeIsSet()
+        {
+            // Arrange
+            FakeGitDir("[core]\n\texcludesFile = ~/excludes\n");
+            var home = InRepo("home");
+            Directory.CreateDirectory(home);
+
+            // Act
+            var fingerprint = await WithEnvironmentAsync(("HOME", home), ("USERPROFILE", Path.Combine(_root, "profile"))).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNotNull(fingerprint, "~ under a HOME inside the tree is hashed");
+        }
+
+        [TestMethod]
+        public async Task Tilde_IsUserProfile_WhenHomeIsUnset()
+        {
+            // Arrange
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("USERPROFILE is the Windows fallback.");
+            }
+
+            FakeGitDir("[core]\n\texcludesFile = ~/excludes\n");
+            var profile = InRepo("profile");
+            Directory.CreateDirectory(profile);
+
+            // Act
+            var inside = await WithEnvironmentAsync(("HOME", null), ("USERPROFILE", profile)).ConfigureAwait(false);
+            var outside = await WithEnvironmentAsync(("HOME", null), ("USERPROFILE", Path.Combine(_root, "profile"))).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNotNull(inside, "~ under a USERPROFILE inside the tree is hashed");
+            Assert.IsNull(outside, "~ under a USERPROFILE outside the tree refuses");
+        }
+
         // git reads config.worktree too once extensions.worktreeConfig is on.
         [TestMethod]
         public async Task WorktreeConfigHooksPathIntoObj_RefusesTheResume()
@@ -409,6 +417,28 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         private Task<string> FingerprintAsync() => _fingerprint.ComputeAsync(_repo, CancellationToken.None);
+
+        // Process-wide variables, restored after: the suite does not run tests in parallel.
+        private async Task<string> WithEnvironmentAsync(params (string Name, string Value)[] variables)
+        {
+            var saved = variables.Select(v => (v.Name, Value: Environment.GetEnvironmentVariable(v.Name))).ToList();
+            try
+            {
+                foreach (var (name, value) in variables)
+                {
+                    Environment.SetEnvironmentVariable(name, value);
+                }
+
+                return await FingerprintAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                foreach (var (name, value) in saved)
+                {
+                    Environment.SetEnvironmentVariable(name, value);
+                }
+            }
+        }
 
         private string InRepo(string relative) => Path.Combine(_repo, relative.Replace('/', Path.DirectorySeparatorChar));
 
