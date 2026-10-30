@@ -194,26 +194,6 @@ public sealed class LightLaneAuditQueue(
             return null;
         }
 
-        // AB#880: deleting or corrupting what the request is rebuilt from (contract, ledger, diff)
-        // is no way around the audit either: an accepted lane skip whose re-derive fails is
-        // superseded into ReviewQueue without the judge, as an unreadable outcome is.
-        try
-        {
-            return await RederiveVerifiedAsync(runId, decision, ct).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException
-            && decision.Verdict == AcceptanceVerdict.Accepted
-            && AcceptanceDecisionFactory.IsSkippedByLane(decision.GateL2))
-        {
-            logger.LogError(ex, "Run {RunId}: its Light-lane audit cannot be re-derived from the run tree; it is served for human review.", runId);
-            await SupersedeUnreadableOutcomeAsync(
-                runId, decision, LightLaneAuditor.EvidenceUnreadableReason, tampered: runStore.HasAcceptanceAudit(runId), ct).ConfigureAwait(false);
-            return null;
-        }
-    }
-
-    private async Task<LightLaneAuditRequest?> RederiveVerifiedAsync(Ulid runId, AcceptanceDecision decision, CancellationToken ct)
-    {
         // Only a verified outcome's Lane can rule a run out. One that does not verify, is
         // missing, or cannot be read falls through to the sealed decision, which says whether
         // L2 was skipped by lane.
@@ -259,6 +239,28 @@ public sealed class LightLaneAuditQueue(
             return null;
         }
 
+        // AB#880: deleting or corrupting what the request is rebuilt from (contract, ledger, diff)
+        // is no way around the audit either: an accepted lane skip whose request cannot be
+        // rebuilt is superseded into ReviewQueue without the judge, as an unreadable outcome is.
+        // Only the rebuild is guarded: a verified audit record has returned above, so an audit
+        // file that exists here does not verify (tampered).
+        try
+        {
+            return await RebuildRequestAsync(runId, decision, read, exists, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+            && decision.Verdict == AcceptanceVerdict.Accepted
+            && AcceptanceDecisionFactory.IsSkippedByLane(decision.GateL2))
+        {
+            logger.LogError(ex, "Run {RunId}: its Light-lane audit cannot be rebuilt from the run tree; it is served for human review.", runId);
+            await SupersedeUnreadableOutcomeAsync(runId, decision, LightLaneAuditor.EvidenceUnreadableReason, tampered: exists, ct).ConfigureAwait(false);
+            return null;
+        }
+    }
+
+    private async Task<LightLaneAuditRequest?> RebuildRequestAsync(
+        Ulid runId, AcceptanceDecision decision, OutcomeReadResult read, bool exists, CancellationToken ct)
+    {
         var contract = await runStore.ReadContractAsync(runId, ct).ConfigureAwait(false);
         if (!exists && read.Verified && !await IsDueAsync(runId, contract, ct).ConfigureAwait(false))
         {

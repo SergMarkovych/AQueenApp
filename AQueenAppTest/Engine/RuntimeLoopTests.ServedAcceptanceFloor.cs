@@ -137,6 +137,33 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(AcceptanceVerdict.ReviewQueue, index.Get(runId.Value).Acceptance?.Verdict);
         }
 
+        // A transient failure to set the row of a run whose audit already passed is not a
+        // reason to supersede it: the verified passing record stays, and the next start sets
+        // the row from it.
+        [TestMethod]
+        public async Task LightLaneAudit_Rederive_VerifiedPassingAudit_RecordFailsOnce_StaysAcceptedOnTheNextStart()
+        {
+            // Arrange
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var flaky = new KilledAfterArmedWriteRecorder(new RunIndexAcceptanceRecorder(index));
+            var (runStore, runId, audits) = await RunIndexedLightRunAsync(index, flaky).ConfigureAwait(false);
+            Assert.IsTrue(audits.TryDequeue(out var request), "precondition: the live run was queued for audit");
+            var passed = await Auditor(runStore, score: 0.95, [], flaky).AuditAsync(request, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsFalse(passed.Finding, "precondition: the audit passed the run");
+            flaky.Arm();
+            await LightLanes.Queue(runStore, sampleRate: 1.0, flaky, Corroborated).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await LightLanes.Queue(runStore, sampleRate: 1.0, flaky, Corroborated).RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(AcceptanceVerdict.Accepted, index.Get(runId.Value).Acceptance?.Verdict);
+            var (exists, record) = await runStore.ReadAcceptanceAuditAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(exists);
+            Assert.IsFalse(record.Finding, "the passing audit record is not overwritten");
+            Assert.IsNull(record.Decision);
+        }
+
         private async Task<(RunStore Store, Ulid RunId, LightLaneAuditQueue Audits)> RunIndexedLightRunAsync(InMemoryRunIndex index, IRunAcceptanceRecorder acceptance)
         {
             var runStore = SignedLightLaneStore();
