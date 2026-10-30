@@ -81,6 +81,8 @@ internal sealed class CriterionCommands
     private readonly TreeMemo<CanaryVerdict> _canaries;
     private readonly TreeGeneration _generation;
     private readonly int _testExitCodeGeneration;
+    private readonly Func<string, CancellationToken, Task<CriterionRun>> _oldSuite;
+    private readonly TreeMemo<CriterionRun> _oldSuiteRuns;
 
     private CriterionCommands(
         string testCommand,
@@ -91,7 +93,8 @@ internal sealed class CriterionCommands
         TestSuiteBaseline suite,
         Func<string, CancellationToken, Task<CanaryVerdict>> canary,
         TreeGeneration generation,
-        int testExitCodeGeneration)
+        int testExitCodeGeneration,
+        Func<string, CancellationToken, Task<CriterionRun>> oldSuite)
     {
         _plainTestCommands = runTestsCommands
             .Append(testCommand)
@@ -109,6 +112,8 @@ internal sealed class CriterionCommands
         _failures = new TreeMemo<string>(generation);
         _canaries = new TreeMemo<CanaryVerdict>(generation);
         _testExitCodeGeneration = testExitCodeGeneration;
+        _oldSuite = oldSuite;
+        _oldSuiteRuns = new TreeMemo<CriterionRun>(generation);
     }
 
     public static TimeSpan DefaultRunTimeout { get; } = new ContractBudgetOptions().CriterionRunTimeout;
@@ -122,7 +127,10 @@ internal sealed class CriterionCommands
     // over the contract's working dir, bounded by DefaultRunTimeout. generation: the run's tree
     // generation (AB#881); results are memoized per generation. Null: one fixed generation.
     // testExitCodeGeneration: the generation testExitCode was recorded at, null for the current
-    // one. On a later generation the exit code is unknown, so a plain command fails.
+    // one. On a later generation the exit code is unknown, so a plain command fails. oldSuite
+    // (AB#874): how a RequireBaselineTests command runs on a copy without the test files an
+    // add-only run added (RunWithoutAddedTestsAsync); used only for an add-only contract, where
+    // null fails closed because the run-start snapshot is the caller's.
     public static CriterionCommands For(
         ExecutionContract contract,
         int? testExitCode,
@@ -130,11 +138,20 @@ internal sealed class CriterionCommands
         TestSuiteBaseline suite = null,
         Func<string, CancellationToken, Task<CanaryVerdict>> canary = null,
         TreeGeneration generation = null,
-        int? testExitCodeGeneration = null)
+        int? testExitCodeGeneration = null,
+        Func<string, CancellationToken, Task<CriterionRun>> oldSuite = null)
     {
         ArgumentNullException.ThrowIfNull(contract);
         var workingDir = contract.Environment.WorkingDir;
         generation ??= new TreeGeneration();
+        if (TestEditRules.RootsOf(contract) is null)
+        {
+            oldSuite = null;
+        }
+        else
+        {
+            oldSuite ??= (_, _) => Task.FromResult(new CriterionRun(-1, false, NoSnapshot));
+        }
         return new CriterionCommands(
             contract.Environment.TestCommand,
             testExitCode,
@@ -144,7 +161,42 @@ internal sealed class CriterionCommands
             suite,
             canary ?? ((command, ct) => AssertionCanary.RunAsync(ProcessLauncher.Shared, command, workingDir, AssertionCanary.TrustedGlob(contract), DefaultRunTimeout, ct)),
             generation,
-            testExitCodeGeneration ?? generation.Value);
+            testExitCodeGeneration ?? generation.Value,
+            oldSuite);
+    }
+
+    private const string NoSnapshot = "the run-start snapshot of the tests is not available, so the files the run added cannot be told apart";
+
+    // AB#874 (ADR-0025 AD-1): command run on a host copy of workingDir without the files the run
+    // added under the test roots (present now, absent from the run-start snapshot, compared
+    // case-insensitively), so a new file cannot change what the old tests prove (an assembly
+    // initializer, a module initializer or a test framework attribute). The copy has no build
+    // output, so --no-build / --no-restore are dropped. A copy that cannot be made fails closed.
+    public static async Task<CriterionRun> RunWithoutAddedTestsAsync(
+        IProcessLauncher launcher,
+        string command,
+        string workingDir,
+        string testRoots,
+        TestEditSnapshot snapshot,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(launcher);
+        ArgumentException.ThrowIfNullOrWhiteSpace(command);
+        ArgumentException.ThrowIfNullOrWhiteSpace(testRoots);
+        if (snapshot is null)
+        {
+            return new CriterionRun(-1, false, NoSnapshot);
+        }
+
+        using var copy = HostTreeCopy.Create(
+            workingDir,
+            "aqueen-old-suite-",
+            path => TestEditRules.IsUnderRoots(testRoots, path) && !snapshot.Contains(path),
+            out var failure);
+        return copy is null
+            ? new CriterionRun(-1, false, "the tree without the run's new test files could not be copied: " + failure)
+            : await RunAsync(launcher, AssertionCanary.WithoutBuildSwitches(command), copy.Tree, timeout, ct).ConfigureAwait(false);
     }
 
     public async Task<bool> PassesAsync(ExitCodeCheck check, CancellationToken ct)
@@ -199,7 +251,22 @@ internal sealed class CriterionCommands
         // AB#868: last, as it builds a copy of the tree: the tests' Assert must still fail.
         var canary = await _canaries.GetOrRunAsync(command, t => _canary(check.Command.Trim(), t), ct).ConfigureAwait(false);
 
-        return canary.Outcome != CanaryOutcome.NotHeld || Fail(command, canary.Reason);
+        if (canary.Outcome == CanaryOutcome.NotHeld)
+        {
+            return Fail(command, canary.Reason);
+        }
+
+        // AB#874: an add-only run's new test files must not change what the old tests prove, so
+        // the old suite is graded again, by test id, on a copy without them.
+        if (_oldSuite is null)
+        {
+            return true;
+        }
+        // Per tree generation (AB#881): an edit after this grading makes the next one run again.
+        var oldRun = await _oldSuiteRuns.GetOrRunAsync(command, t => _oldSuite(check.Command.Trim(), t), ct).ConfigureAwait(false);
+
+        return BaselineShortfall(oldRun, check.Expected, listing, _suite.StartRunFor(command)) is not { } oldShortfall
+            || Fail(command, "with the test files this run added taken out, the old tests do not hold: " + oldShortfall);
     }
 
     // AB#868: the assertion canary of this check's command in the current tree generation, null

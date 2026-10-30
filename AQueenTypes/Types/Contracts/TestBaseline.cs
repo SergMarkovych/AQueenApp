@@ -64,6 +64,7 @@ public sealed class TestBaseline
             ExitCodeCheck e when !string.IsNullOrWhiteSpace(e.Command) && _exitCodes.TryGetValue(NormalizeCommand(e.Command), out var code)
                 => code == e.Expected ? BaselineVerdict.Green : BaselineVerdict.Red,
             FileUnchangedCheck f when !string.IsNullOrWhiteSpace(f.Glob) => BaselineVerdict.Green,
+            ExistingFilesUnchangedCheck x when !string.IsNullOrWhiteSpace(x.Glob) => BaselineVerdict.Green,
             _ => BaselineVerdict.Unknown,
         };
     }

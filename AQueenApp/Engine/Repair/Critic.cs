@@ -990,7 +990,7 @@ public sealed class Critic
             foreach (var crit in contract.SuccessCriteria)
             {
                 if (string.Equals(crit.Id, c.CriterionId, StringComparison.Ordinal)
-                    && crit.Check is ExitCodeCheck or FileUnchangedCheck or ReferenceTestsCheck)
+                    && crit.Check is ExitCodeCheck or FileUnchangedCheck or ExistingFilesUnchangedCheck or ReferenceTestsCheck)
                 {
                     return true;
                 }

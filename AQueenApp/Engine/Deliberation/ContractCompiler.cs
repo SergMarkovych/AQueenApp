@@ -233,10 +233,12 @@ public sealed class ContractCompiler
                 return new CompileOutcome.Refused(CompileRefusalCode.GovernanceWeakening, trivial);
             }
 
+            // ADR-0025 AD-1: the run's test-edit policy may replace the word-list decision (an
+            // "Add a feature" run with the flag on takes add-only tests whatever the wording).
             var testAdditions = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Test && Covers(d, draft.SuccessCriteria));
+            var testEdits = _planner.EffectiveTestEdits(workingDir, runId, testAdditions ? TestEditPolicy.AddOnly : TestEditPolicy.Frozen);
             var criteria = draft.SuccessCriteria.Concat(pinned.Where(p => !draft.SuccessCriteria.Contains(p))).ToList();
-            var scaffold = _planner.BuildContract(
-                draft.Goal, workingDir, runId, domain, criteria, testAdditions ? TestEditPolicy.AddOnly : TestEditPolicy.Frozen);
+            var scaffold = _planner.BuildContract(draft.Goal, workingDir, runId, domain, criteria, testEdits);
 
             var refusal = CheckRefusal(draft, scaffold, runId, out var effectiveRisk) ?? CheckBudgetImpossible(statedBudget, scaffold);
             if (refusal is not null)
@@ -250,7 +252,7 @@ public sealed class ContractCompiler
                 .ToList();
 
             var shapeViolations = CollectShapeViolations(draft);
-            if (testAdditions)
+            if (testAdditions || testEdits == TestEditPolicy.AddOnlyInTestRoots)
             {
                 shapeViolations.AddRange(TestFreezeContradictions(draft));
             }
@@ -795,7 +797,14 @@ public sealed class ContractCompiler
             {
                 return (null, $"compile_contract draft has an undefined riskClass ({(int)riskClass}); use low, medium or high");
             }
-            return (draft, null);
+
+            // AB#874: RequireBaselineTests is the host's to set (Planner), never a draft's.
+            return (draft with
+            {
+                SuccessCriteria = [.. draft.SuccessCriteria.Select(c => c.Check is ExitCodeCheck { RequireBaselineTests: true } e
+                    ? c with { Check = e with { RequireBaselineTests = false } }
+                    : c)],
+            }, null);
         }
         catch (JsonException ex)
         {
@@ -829,6 +838,10 @@ public sealed class ContractCompiler
             {
                 var locator = string.IsNullOrWhiteSpace(crit.Id) ? i.ToString() : crit.Id;
                 violations.Add($"successCriteria[{locator}]: description is empty or whitespace");
+            }
+            if (crit.Check is ExistingFilesUnchangedCheck)
+            {
+                violations.Add($"successCriteria[{(string.IsNullOrWhiteSpace(crit.Id) ? i.ToString() : crit.Id)}]: check kind 'existingFilesUnchanged' is set by the harness, not by a draft; drop this criterion");
             }
         }
 

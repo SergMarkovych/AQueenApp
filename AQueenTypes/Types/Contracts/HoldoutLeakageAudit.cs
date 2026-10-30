@@ -91,6 +91,7 @@ public static class HoldoutLeakageAudit
         {
             ExitCodeCheck e => e.Command,
             FileUnchangedCheck f => f.Glob,
+            ExistingFilesUnchangedCheck x => x.Glob,
             _ => null,
         };
 
