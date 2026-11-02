@@ -10,7 +10,7 @@ using AQueen.Types.Ledger;
 namespace AQueen.App.Engine.Ants.Ide;
 
 // ADR-0025 D2 (AB#883): on an "Add a feature" run (ITestEditPolicy says AddOnlyInTestRoots) a write
-// refused by one of the four feature-test rules goes back to the agent as a tool error instead of
+// refused by one of the five feature-test rules goes back to the agent as a tool error instead of
 // stopping the run. Every other rule, and these rules on any other run, still stop it. The
 // conversion runs inside the journaled "action" activity, so the refusal is journaled like any
 // action result and a resume replays it without dispatching. After MaxRefusals refusals the next
@@ -26,7 +26,7 @@ internal static class FeatureRefusals
     private const string ErrorPrefix = "refused (";
 
     internal static bool IsRecoverable(string rule)
-        => rule is "frozen-test" or "frozen-build-config" or "test-hook" or "non-csharp-source";
+        => rule is "frozen-test" or "frozen-build-config" or "test-hook" or "non-csharp-source" or "source-map";
 
     internal static bool AppliesTo(ITestEditPolicy policy, ExecutionContract contract)
         => policy is not null && policy.For(contract.RunId, TestEditPolicy.Frozen) == TestEditPolicy.AddOnlyInTestRoots;
@@ -82,6 +82,7 @@ internal static class FeatureRefusals
             "frozen-build-config" => " Leave it as it is and make the change in the code.",
             "test-hook" => " Put that code in a new test file there instead.",
             "non-csharp-source" => " Write the change in C# instead.",
+            "source-map" => " Write the code without the directive.",
             _ => string.Empty,
         };
         return "Not allowed: " + reason + instead;

@@ -16,6 +16,9 @@ namespace AQueen.App.Engine.Runtime;
 // TRX ResultSummary says the run did not complete (Aborted, Error, Timeout). A journal
 // entry from before AB#861 replays them as 0 and null. AB#766: FailedTests names the results
 // with outcome Failed (null before AB#766), so a red run-start suite is told from a build error.
+// AB#891: HookViolation (an add-only run's old-suite run with the assembly check): why the copy's
+// build holds test setup code outside the test roots that was not there at run start; null when
+// it holds none or was not checked.
 internal sealed record CriterionRun(
     int ExitCode,
     bool TestsPassed,
@@ -25,7 +28,8 @@ internal sealed record CriterionRun(
     IReadOnlyList<string> PassedTests = null,
     IReadOnlyList<string> NotExecutedTests = null,
     bool RunAborted = false,
-    IReadOnlyList<string> FailedTests = null);
+    IReadOnlyList<string> FailedTests = null,
+    string HookViolation = null);
 
 // What a run's TRX files hold. Results counts UnitTestResult elements; Ran, Passed and
 // NotExecuted hold each result's test name and the Class.Method of its test definition. Aborted:
@@ -172,12 +176,25 @@ internal sealed class CriterionCommands
     // case-insensitively), so a new file cannot change what the old tests prove (an assembly
     // initializer, a module initializer or a test framework attribute). The copy has no build
     // output, so --no-build / --no-restore are dropped. A copy that cannot be made fails closed.
+    public static Task<CriterionRun> RunWithoutAddedTestsAsync(
+        IProcessLauncher launcher,
+        string command,
+        string workingDir,
+        string testRoots,
+        TestEditSnapshot snapshot,
+        TimeSpan timeout,
+        CancellationToken ct)
+        => RunWithoutAddedTestsAsync(launcher, command, workingDir, testRoots, snapshot, null, timeout, ct);
+
+    // AB#891: hooks (the run's assembly check, null for none) reads the copy's build once the run
+    // is done; what it finds is the run's HookViolation.
     public static async Task<CriterionRun> RunWithoutAddedTestsAsync(
         IProcessLauncher launcher,
         string command,
         string workingDir,
         string testRoots,
         TestEditSnapshot snapshot,
+        AssemblyHookGate hooks,
         TimeSpan timeout,
         CancellationToken ct)
     {
@@ -194,9 +211,21 @@ internal sealed class CriterionCommands
             "aqueen-old-suite-",
             path => TestEditRules.IsUnderRoots(testRoots, path) && !snapshot.Contains(path),
             out var failure);
-        return copy is null
-            ? new CriterionRun(-1, false, "the tree without the run's new test files could not be copied: " + failure)
-            : await RunAsync(launcher, AssertionCanary.WithoutBuildSwitches(command), copy.Tree, timeout, ct).ConfigureAwait(false);
+        if (copy is null)
+        {
+            return new CriterionRun(-1, false, "the tree without the run's new test files could not be copied: " + failure);
+        }
+
+        if (hooks is null)
+        {
+            return await RunAsync(launcher, AssertionCanary.WithoutBuildSwitches(command), copy.Tree, timeout, ct).ConfigureAwait(false);
+        }
+
+        // AB#891: build and read the copy before any of its code runs, then run it unbuilt, and
+        // check that the assemblies it ran are the ones read.
+        var reading = await hooks.BuildAndReadAsync(command, copy.Tree, null, timeout, ct).ConfigureAwait(false);
+        var (run, outcome) = await RunCapturingAsync(launcher, AssertionCanary.WithoutBuildSwitches(command) + " --no-build", copy.Tree, timeout, ct).ConfigureAwait(false);
+        return run with { HookViolation = reading.Violation() ?? reading.Ran(outcome?.Stdout) };
     }
 
     public async Task<bool> PassesAsync(ExitCodeCheck check, CancellationToken ct)
@@ -264,6 +293,13 @@ internal sealed class CriterionCommands
         }
         // Per tree generation (AB#881): an edit after this grading makes the next one run again.
         var oldRun = await _oldSuiteRuns.GetOrRunAsync(command, t => _oldSuite(check.Command.Trim(), t), ct).ConfigureAwait(false);
+
+        // AB#891: that build holds no test setup code outside the test roots it did not have at
+        // run start (first: a copy that could not be read also runs no test).
+        if (oldRun.HookViolation is { } hook)
+        {
+            return Fail(command, hook);
+        }
 
         return BaselineShortfall(oldRun, check.Expected, listing, _suite.StartRunFor(command)) is not { } oldShortfall
             || Fail(command, "with the test files this run added taken out, the old tests do not hold: " + oldShortfall);

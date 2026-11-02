@@ -663,6 +663,31 @@ the failing tests pass"):
       framework interface or base type (NUnit `ITestAction` at assembly level, an xUnit
       `BeforeAfterTestAttribute` subclass); a hook in tokens the parser skipped; a same-count
       edit of a file that already had hooks (such files are frozen for the run);
+    - AB#891, the definitive check on the BUILT test assemblies (the syntax scanner stays the
+      fast dispatch guard): at grading, the canary's build of the end state and the old-suite
+      copy's build are read as metadata with their portable PDBs (no assembly is loaded) and
+      compared with a build of the run-start copy made once at step 0 and journaled
+      (`assembly-hooks-start <command>`). A type defined in a document outside the test roots
+      (or in none), or an assembly- or module-level attribute, whose base types, interfaces,
+      attributes or overridden members resolve to a test-framework assembly (xunit*,
+      nunit.framework*, Microsoft.VisualStudio.TestPlatform.TestFramework*, MSTest.*,
+      Microsoft.Testing.*) fails grading unless the same definition (full name and document
+      hashes) was there at run start. This covers a `global using NUnit.Framework;` in a test
+      file that puts the framework in scope in src, and a hook the scanner's error-recovered
+      parse misses. A trusted unchanged attribute or custom `Assert` is trusted only when every
+      type and member its build uses resolves as at run start (namespace-prefix shadowing and
+      global-namespace helpers are refused, naming the binding that changed); a custom `Assert`
+      that passes is now trusted. A missing PDB, an unreadable assembly or a build that fails
+      fails closed. The hooked-file freeze stays as it was (relaxing it needs the dispatcher and
+      the existing-files check to know the assembly check is on);
+    - AB#891 round 1: a `#line` (other than `default` / `hidden`), `#line (...) - (...)` span or
+      `#pragma checksum` directive the run adds to any C# file, test roots included, is refused
+      at dispatch (recoverable, rule `source-map`) and fails grading against the step-0
+      snapshot, so the PDB's documents and hashes cannot be forged; one a file had at run start
+      stays allowed. Each copy is built with `dotnet build`, read, and only then run with
+      `--no-build`, so no code from the tree has run in it when its output is read (code that
+      rewrites `*.deps.json` during the run cannot hide anything); a build listing no assembly
+      built from the tree, or a run naming a test assembly that was not read, fails closed;
   - zero tests discovered at the end;
   - a test that fails its first run and passes later because of state that run left: a
     marker in `%TEMP%` (caught by the fresh scratch `TEMP` and by the second red run, each on
@@ -670,6 +695,13 @@ the failing tests pass"):
     only), a test whose result varies between identical runs, and a run counter that fails
     exactly as many times as one red-run count (AB#892, `FeatureProofStableRedTests`, its
     one-guard-off variants and `FeatureProofRandomRedRunsTests`).
+- **Residual (AB#891).** Binding trust follows the static call tokens of a trusted type's IL
+  (and the tree code they reach). Virtual or interface dispatch, and static state that code in
+  a new file sets (a `[ModuleInitializer]` that swaps a trusted Assert's reporter for a no-op,
+  say), do not change those tokens and are not seen by it. The canary's must-fail tests are
+  the backstop: a test written as the tests are must still fail on the copy, and the no-op
+  reporter case is caught that way (AssemblyHookCheckTests). State that only makes a failing
+  assertion pass for some inputs, and so still fails the canary's `1 == 2`, is not caught.
 - **Residual (AB#892).** The scratch covers only state reached through the `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_CLI_HOME` variables. Any absolute path the run can write that is shared
   between its processes defeats it: the proof copies themselves are made under the host's real
