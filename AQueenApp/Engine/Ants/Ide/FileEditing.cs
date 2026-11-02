@@ -188,6 +188,35 @@ internal static class FileEditing
             return Path.GetFullPath(Path.Combine(ResolveDirChain(parent), Path.GetFileName(dir)));
         }
 
+        // Not a visible dir: walk on lexically only when the name is truly absent (or a
+        // plain file). A name that can't be statted, or a link, must not be treated as
+        // missing, or a junction hidden by an ACL would be compared lexically.
+        bool isLink;
+        try
+        {
+            isLink = File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            isLink = false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ResolutionFailedSentinel;
+        }
+        if (isLink)
+        {
+            try
+            {
+                var linkTarget = new DirectoryInfo(dir).ResolveLinkTarget(returnFinalTarget: true);
+                return linkTarget is null ? ResolutionFailedSentinel : Path.GetFullPath(linkTarget.FullName);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return ResolutionFailedSentinel;
+            }
+        }
+
         var p = Path.GetDirectoryName(dir);
         if (p is null)
         {

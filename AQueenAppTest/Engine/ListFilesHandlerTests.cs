@@ -208,6 +208,26 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual("{}", result.Output.GetRawText());
         }
 
+        [TestMethod]
+        public async Task UnstattableJunctionToOutside_Refused()
+        {
+            var outside = OutsideWithSecret();
+            Directory.CreateDirectory(Path.Combine(outside, "sub"));
+            var box = Path.Combine(_workingDir, "src", "box");
+            Directory.CreateDirectory(box);
+            var link = Path.Combine(box, "j");
+            DirectoryLinks.CreateOrInconclusive(link, outside);
+
+            HandlerResult result;
+            using (DirectoryLinks.DenyStatOrInconclusive(box, link, Path.Combine(link, "secret.txt")))
+            {
+                result = await List("src/box/j/sub");
+            }
+
+            Assert.IsFalse(result.Ok, "a link that cannot be statted must fail the containment check closed");
+            Assert.AreEqual("{}", result.Output.GetRawText());
+        }
+
         private string OutsideWithSecret()
         {
             var outside = _workingDir + "-outside";

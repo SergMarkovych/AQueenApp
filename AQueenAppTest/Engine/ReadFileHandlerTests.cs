@@ -108,5 +108,26 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(res.Ok, "a stream suffix must not hide a junction from the containment check");
             Assert.AreEqual("{}", res.Output.GetRawText());
         }
+
+        [TestMethod]
+        public async Task UnstattableJunctionToOutside_Refused()
+        {
+            var outside = _root + "-outside";
+            Directory.CreateDirectory(outside);
+            await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "secret");
+            var box = Path.Combine(_root, "src", "box");
+            Directory.CreateDirectory(box);
+            var link = Path.Combine(box, "j");
+            DirectoryLinks.CreateOrInconclusive(link, outside);
+
+            HandlerResult res;
+            using (DirectoryLinks.DenyStatOrInconclusive(box, link, Path.Combine(link, "secret.txt")))
+            {
+                res = await Read("src/box/j/secret.txt");
+            }
+
+            Assert.IsFalse(res.Ok, "a link that cannot be statted must fail the containment check closed");
+            Assert.AreEqual("{}", res.Output.GetRawText());
+        }
     }
 }
