@@ -7,8 +7,9 @@ using AQueen.App.Engine.Runtime;
 namespace AQueen.App.Engine.Ants.Ide;
 
 // read_file handler. Bounds were already enforced by ActionDispatcher
-// (no .. traversal, relative-only, glob match). Here we resolve the path
-// inside workingDir and read the file with shared-read access.
+// (no .. traversal, relative-only, glob match). Here containment is re-checked
+// with FileEditing.TryEnsureContained, which resolves links, and the file is read
+// with shared-read access.
 public sealed class ReadFileHandler : IActionHandler
 {
     public ActionKind Kind => ActionKind.ReadFile;
@@ -21,17 +22,12 @@ public sealed class ReadFileHandler : IActionHandler
         var path = input.GetProperty("path").GetString()
             ?? throw new InvalidOperationException("input.path missing (should be caught by SchemaValidator).");
 
-        var fullPath = Path.GetFullPath(Path.Combine(contract.Environment.WorkingDir, path));
-        var rootFull = Path.GetFullPath(contract.Environment.WorkingDir);
-        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
-            ? rootFull
-            : rootFull + Path.DirectorySeparatorChar;
-        if (!fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        if (!FileEditing.TryEnsureContained(contract.Environment.WorkingDir, path, out var fullPath, out var escapeError))
         {
             return new HandlerResult(
                 Ok: false,
                 Output: JsonDocument.Parse("{}").RootElement,
-                Error: $"resolved path '{fullPath}' escaped workingDir '{rootFull}'.");
+                Error: escapeError);
         }
 
         if (!File.Exists(fullPath))
