@@ -9,6 +9,8 @@ namespace AQueen.Types.Gateway;
 // ModelGateway:Provider identifier and, for HTTP providers, the base address
 // authority (host[:port], never userinfo / path / query). Appended last and
 // optional so rows written before AB#822 still deserialize (both null).
+// NumTurns (AB#823) is the agent-loop turn count of a delegated claude CLI run, the one
+// row that covers several model turns; null on a gateway attempt, which is one turn.
 public sealed record ModelCallAuditRow(
     Ulid CallId,
     Ulid RunId,
@@ -32,4 +34,5 @@ public sealed record ModelCallAuditRow(
     string RequestHash,
     string? ResponseHash,
     string? Provider = null,
-    string? Host = null);
+    string? Host = null,
+    int? NumTurns = null);

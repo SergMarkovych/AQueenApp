@@ -1,7 +1,10 @@
 using System.Collections;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Runtime;
+using AQueen.Tests.Mocks;
 using AQueen.Types.Configurations;
+using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -51,15 +54,20 @@ namespace AQueen.Tests.Engine
         private static ClaudeCliRunner Runner(string exePath = "claude") =>
             new(Options.Create(new ClaudeCliSettings { ExePath = exePath, Model = string.Empty, TimeoutSeconds = 30 }));
 
+        private static readonly DelegateCallContext Call = new(Ulid.New(), Ulid.New(), Ulid.New(), 1, "escalation");
+
         private static ClaudeCliDelegate Delegate(IClaudeCliProcess process) =>
-            new(process, new ClaudeCliDelegateSettings
-            {
-                ExePath = "claude",
-                Model = string.Empty,
-                MaxTurns = 30,
-                TimeoutSeconds = 600,
-                ProtectedPaths = [],
-            });
+            new(
+                process,
+                new ClaudeCliDelegateSettings
+                {
+                    ExePath = "claude",
+                    Model = string.Empty,
+                    MaxTurns = 30,
+                    TimeoutSeconds = 600,
+                    ProtectedPaths = [],
+                },
+                new CollectingAuditor());
 
         private static void AssertIsolationArguments(IReadOnlyList<string> args)
         {
@@ -200,7 +208,7 @@ namespace AQueen.Tests.Engine
         {
             var process = new CapturingProcess();
 
-            await Delegate(process).RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            await Delegate(process).RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             AssertIsolationArguments(process.LastRequest.Arguments);
             Assert.AreEqual(Path.GetFullPath(_sandbox), process.LastRequest.WorkingDirectory);

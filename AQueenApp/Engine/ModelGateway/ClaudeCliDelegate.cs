@@ -1,10 +1,15 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AQueen.App.Business.Run;
 using AQueen.App.Engine.Runtime;
+using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.ModelGateway;
@@ -31,24 +36,127 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 {
     private readonly IClaudeCliProcess _process;
     private readonly ClaudeCliDelegateSettings _settings;
+    private readonly string _model;
+    private readonly IModelCallAuditor _auditor;
+    private readonly TimeProvider _clock;
+    private readonly ILogger<ClaudeCliDelegate> _logger;
 
-    public ClaudeCliDelegate(IClaudeCliProcess process, IOptions<ClaudeCliDelegateSettings> settings)
-        : this(process, settings?.Value!)
+    public ClaudeCliDelegate(
+        IClaudeCliProcess process,
+        IOptions<ClaudeCliDelegateSettings> settings,
+        IOptions<EscalationSettings> escalation,
+        IModelCallAuditor auditor,
+        TimeProvider clock,
+        ILogger<ClaudeCliDelegate> logger)
+        : this(process, settings?.Value!, auditor, escalation?.Value, clock, logger)
     {
     }
 
-    internal ClaudeCliDelegate(IClaudeCliProcess process, ClaudeCliDelegateSettings settings)
+    internal ClaudeCliDelegate(
+        IClaudeCliProcess process,
+        ClaudeCliDelegateSettings settings,
+        IModelCallAuditor auditor,
+        EscalationSettings? escalation = null,
+        TimeProvider? clock = null,
+        ILogger<ClaudeCliDelegate>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(auditor);
         _process = process;
         _settings = settings;
+        _model = EffectiveModel(settings, escalation);
+        _auditor = auditor;
+        _clock = clock ?? TimeProvider.System;
+        _logger = logger ?? NullLogger<ClaudeCliDelegate>.Instance;
     }
 
-    public async Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, CancellationToken ct)
+    // The audit row's ModelId when no model is passed and the CLI runs the subscription
+    // default; the same label ClaudeCliSettings.Model defaults to.
+    internal const string SubscriptionDefaultModelId = "claude-cli";
+
+    // AB#823: EscalationSettings.DelegateModel, when set, is the model the delegate runs;
+    // otherwise its own ClaudeCliDelegateSettings.Model. Empty means the subscription default.
+    internal static string EffectiveModel(ClaudeCliDelegateSettings settings, EscalationSettings? escalation)
+        => !string.IsNullOrWhiteSpace(escalation?.DelegateModel)
+            ? escalation.DelegateModel
+            : settings.Model ?? string.Empty;
+
+    private const string ModelErrorStopReason = "model_error";
+
+    private const string EscapeStopReason = "escape_detected";
+
+    private readonly record struct DelegateAudit(
+        bool Succeeded,
+        string StopReason,
+        string? ErrorClass,
+        decimal CostUsd,
+        int NumTurns,
+        string? Response);
+
+    // AB#823: one row per run that reached the CLI, written to the same audit the gateways
+    // write. The CLI reports no token counts, so those stay 0; cost and turns are its own.
+    // The write ignores the run's token: a cancelled run is the one whose cost would
+    // otherwise go missing. A failed write is logged and never changes the run's result,
+    // which carries the diff and escape signal the caller acts on.
+    private async Task AuditAsync(
+        DelegateCallContext call,
+        ClaudeCliProcessRequest request,
+        DateTimeOffset startedAt,
+        DateTimeOffset finishedAt,
+        DelegateAudit audit)
+    {
+        var modelId = string.IsNullOrWhiteSpace(_model) ? SubscriptionDefaultModelId : _model;
+        try
+        {
+            var row = new ModelCallAuditRow(
+                CallId: Ulid.New(),
+                RunId: call.RunId,
+                ContractId: call.ContractId,
+                TaskId: call.TaskId,
+                StepNumber: call.StepNumber,
+                CallerActorId: call.CallerActorId,
+                ModelId: modelId,
+                Attempt: 1,
+                StartedAt: startedAt,
+                FinishedAt: finishedAt,
+                DurationMs: (int)(finishedAt - startedAt).TotalMilliseconds,
+                InputTokens: 0,
+                OutputTokens: 0,
+                CacheReadTokens: 0,
+                CacheCreationTokens: 0,
+                Cost: new Money("USD", audit.CostUsd.ToString(UsdFormat, CultureInfo.InvariantCulture)),
+                StopReason: audit.StopReason,
+                Outcome: audit.Succeeded ? "success" : "failed",
+                ErrorClass: audit.ErrorClass,
+                RequestHash: HashText(string.Join('\n', request.Arguments) + "\n" + request.StdinPrompt),
+                ResponseHash: audit.Response is null ? null : HashText(audit.Response),
+                Provider: ModelProviders.ClaudeCli,
+                Host: null,
+                NumTurns: audit.NumTurns);
+            await _auditor.WriteAsync(row, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Model-call audit write failed for claude CLI delegate run {RunId} step {StepNumber}; the delegation's result is unchanged.",
+                call.RunId.Value,
+                call.StepNumber);
+        }
+    }
+
+    // Six decimals like every gateway's amounts, never rounded (RunDetailProjection.ToUsd).
+    private const string UsdFormat = "0.000000############################";
+
+    private static string HashText(string text)
+        => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+
+    public async Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, DelegateCallContext call, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(taskPrompt);
         ArgumentNullException.ThrowIfNull(sandboxDir);
+        ArgumentNullException.ThrowIfNull(call);
         ct.ThrowIfCancellationRequested();
 
         var sandboxRoot = Path.GetFullPath(sandboxDir);
@@ -63,12 +171,15 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         var beforeProtected = SnapshotProtected(protectedRoots, sandboxRoot);
 
         var request = BuildProcessRequest(taskPrompt, sandboxRoot);
+        var startedAt = _clock.GetUtcNow();
+        DateTimeOffset? finishedAt = null;
         ClaudeCliProcessResult result;
         Dictionary<string, string> afterSandbox;
         Dictionary<string, string> afterProtected;
         try
         {
             result = await _process.RunAsync(request, ct).ConfigureAwait(false);
+            finishedAt = _clock.GetUtcNow();
             afterSandbox = SnapshotTree(sandboxRoot);
             afterProtected = SnapshotProtected(protectedRoots, sandboxRoot);
         }
@@ -80,12 +191,16 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             // back as the failed, escaped result the success path reports, naming the fault,
             // and a cancellation stays a cancellation that carries the failures, so the
             // executor fails the run instead of resuming it in this sandbox.
+            // AB#823: every path out of here is audited first, with the fault's type.
+            var faultedAt = finishedAt ?? _clock.GetUtcNow();
             var faultRestore = RestoreAfterRun(protectedOriginals, beforeSandbox, sandboxRoot);
             if (faultRestore.Failures.Count == 0)
             {
+                await AuditAsync(call, request, startedAt, faultedAt, new DelegateAudit(false, ModelErrorStopReason, ex.GetType().Name, 0m, 0, null)).ConfigureAwait(false);
                 throw;
             }
 
+            await AuditAsync(call, request, startedAt, faultedAt, new DelegateAudit(false, EscapeStopReason, ex.GetType().Name, 0m, 0, null)).ConfigureAwait(false);
             var reason = EscapeReason([.. faultRestore.Changed.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)], faultRestore.Failures);
             if (ex is OperationCanceledException && ct.IsCancellationRequested)
             {
@@ -112,7 +227,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             || protectedInSandbox.Count > 0
             || restore.Failures.Count > 0;
 
-        var (envelopeOk, notes, costUsd, numTurns) = ClassifyEnvelope(result);
+        var (envelopeOk, notes, costUsd, numTurns, subtype) = ClassifyEnvelope(result);
         if (protectedInSandbox.Count > 0 || restore.Failures.Count > 0)
         {
             var reason = EscapeReason(protectedInSandbox, restore.Failures);
@@ -123,6 +238,9 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         // the run cannot be trusted once it has touched something outside the sandbox,
         // or a file inside it that ActionDispatcher's protected-path rule denies.
         var succeeded = envelopeOk && !escapeDetected;
+
+        var stopReason = escapeDetected ? EscapeStopReason : subtype ?? ModelErrorStopReason;
+        await AuditAsync(call, request, startedAt, finishedAt.Value, new DelegateAudit(succeeded, stopReason, null, costUsd, numTurns, result.Stdout)).ConfigureAwait(false);
 
         return new DelegateResult(
             Succeeded: succeeded,
@@ -151,10 +269,10 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             _settings.MaxTurns.ToString(System.Globalization.CultureInfo.InvariantCulture),
         };
         args.AddRange(ClaudeCliIsolation.Arguments);
-        if (!string.IsNullOrWhiteSpace(_settings.Model))
+        if (!string.IsNullOrWhiteSpace(_model))
         {
             args.Add("--model");
-            args.Add(_settings.Model);
+            args.Add(_model);
         }
 
         return new ClaudeCliProcessRequest(
@@ -166,11 +284,11 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             Environment: ClaudeCliIsolation.BuildEnvironment(sourceEnvironment));
     }
 
-    // (ok, notes, costUsd, numTurns). A non-zero exit, an is_error envelope, a
+    // (ok, notes, costUsd, numTurns, subtype). A non-zero exit, an is_error envelope, a
     // subscription/auth cap or a non-JSON envelope all classify as not-ok; the CLI's
     // result text (or the failure detail) is surfaced as Notes. Reuses the runner's
     // subscription-marker heuristic so a usage cap is reported, not mistaken for success.
-    internal static (bool Ok, string? Notes, decimal CostUsd, int NumTurns) ClassifyEnvelope(
+    internal static (bool Ok, string? Notes, decimal CostUsd, int NumTurns, string? Subtype) ClassifyEnvelope(
         ClaudeCliProcessResult result)
     {
         var stdout = result.Stdout?.Trim() ?? string.Empty;
@@ -179,7 +297,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 
         if (ClaudeCliRunner.LooksLikeSubscriptionOrAuthFailure(combined))
         {
-            return (false, "claude CLI hit a subscription/usage limit or auth issue: " + Truncate(combined, 400), 0m, 0);
+            return (false, "claude CLI hit a subscription/usage limit or auth issue: " + Truncate(combined, 400), 0m, 0, null);
         }
 
         DelegateEnvelope? envelope = null;
@@ -198,7 +316,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         if (envelope is null)
         {
             var detail = stderr.Length > 0 ? stderr : stdout;
-            return (false, $"claude CLI delegate failed (exit {result.ExitCode}): " + Truncate(detail, 400), 0m, 0);
+            return (false, $"claude CLI delegate failed (exit {result.ExitCode}): " + Truncate(detail, 400), 0m, 0, null);
         }
 
         var cost = envelope.TotalCostUsd ?? 0m;
@@ -208,7 +326,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             ? (ok ? null : $"claude CLI delegate reported an error (subtype: {envelope.Subtype ?? "unknown"}).")
             : envelope.Result;
 
-        return (ok, notes, cost, turns);
+        return (ok, notes, cost, turns, string.IsNullOrWhiteSpace(envelope.Subtype) ? null : envelope.Subtype);
     }
 
     // The sandbox's parent is added to the protected set at runtime so a sibling run's

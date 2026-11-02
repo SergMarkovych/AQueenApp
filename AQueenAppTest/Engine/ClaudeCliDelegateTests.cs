@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using AQueen.App.Engine.ModelGateway;
+using AQueen.Tests.Mocks;
 using AQueen.Types.Configurations;
 using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
@@ -45,18 +48,35 @@ namespace AQueen.Tests.Engine
             }
         }
 
+        private static readonly DelegateCallContext Call = new(Ulid.New(), Ulid.New(), Ulid.New(), 7, "escalation");
+
+        private readonly CollectingAuditor _auditor = new();
+
+        private readonly ManualClock _clock = new(new DateTimeOffset(2026, 11, 2, 12, 0, 0, TimeSpan.Zero));
+
         private ClaudeCliDelegate Build(FakeClaudeCliProcess process, params string[] protectedPaths)
+            => Build(process, _auditor, model: string.Empty, delegateModel: null, protectedPaths);
+
+        private ClaudeCliDelegate Build(
+            FakeClaudeCliProcess process,
+            IModelCallAuditor auditor,
+            string model,
+            string? delegateModel,
+            params string[] protectedPaths)
         {
             return new ClaudeCliDelegate(
                 process,
                 new ClaudeCliDelegateSettings
                 {
                     ExePath = "claude",
-                    Model = string.Empty,
+                    Model = model,
                     MaxTurns = 30,
                     TimeoutSeconds = 600,
                     ProtectedPaths = protectedPaths,
-                });
+                },
+                auditor,
+                new EscalationSettings { DelegateModel = delegateModel },
+                _clock);
         }
 
         private static string SuccessEnvelope(string result, decimal cost = 0.12m, int turns = 4) =>
@@ -77,7 +97,7 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("make the failing tests pass", _sandbox, CancellationToken.None)
+            var result = await sut.RunAsync("make the failing tests pass", _sandbox, Call, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsTrue(result.Succeeded);
@@ -99,7 +119,7 @@ namespace AQueen.Tests.Engine
                 .OnRun(req => File.Delete(Path.Combine(req.WorkingDirectory, "Code.cs")));
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("delete it", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("delete it", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             var deleted = result.Diff.Single(c => c.RelativePath == "Code.cs");
             Assert.AreEqual(FileChangeKind.Deleted, deleted.Kind);
@@ -121,7 +141,7 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("make the tests pass", _sandbox, CancellationToken.None)
+            var result = await sut.RunAsync("make the tests pass", _sandbox, Call, CancellationToken.None)
                 .ConfigureAwait(false);
 
             Assert.IsTrue(result.EscapeDetected, "a write to a protected path must be detected.");
@@ -135,7 +155,7 @@ namespace AQueen.Tests.Engine
                 .OnRun(_ => File.WriteAllText(Path.Combine(_protectedDir, "Sneaky.cs"), "new"));
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsTrue(result.EscapeDetected);
             Assert.IsFalse(result.Succeeded);
@@ -156,7 +176,7 @@ namespace AQueen.Tests.Engine
                 .OnRun(req => File.WriteAllText(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"), "{\"armed\":true}"));
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded, "a delegate that rewrites the fixture marker must not be trusted.");
             Assert.IsTrue(result.EscapeDetected, "a protected in-sandbox change must be recorded as an escape.");
@@ -172,7 +192,7 @@ namespace AQueen.Tests.Engine
                 .OnRun(req => File.WriteAllText(Path.Combine(req.WorkingDirectory, "AQUEEN-FIXTURE.JSON"), "{\"armed\":true}"));
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             Assert.IsTrue(result.EscapeDetected);
@@ -189,7 +209,7 @@ namespace AQueen.Tests.Engine
                 .OnRun(req => File.Delete(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json")));
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             Assert.IsTrue(result.EscapeDetected);
@@ -212,7 +232,7 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             Assert.IsTrue(result.EscapeDetected);
@@ -237,7 +257,7 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             Assert.IsTrue(result.EscapeDetected);
@@ -257,7 +277,7 @@ namespace AQueen.Tests.Engine
             var sut = Build(process, _protectedDir);
 
             await Assert.ThrowsExactlyAsync<OperationCanceledException>(
-                () => sut.RunAsync("task", _sandbox, CancellationToken.None)).ConfigureAwait(false);
+                () => sut.RunAsync("task", _sandbox, Call, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
         }
@@ -279,7 +299,7 @@ namespace AQueen.Tests.Engine
 
             try
             {
-                var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+                var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
                 Assert.IsFalse(result.Succeeded);
                 Assert.IsTrue(result.EscapeDetected);
@@ -309,7 +329,7 @@ namespace AQueen.Tests.Engine
 
             try
             {
-                var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+                var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
                 Assert.IsFalse(result.Succeeded);
                 Assert.IsTrue(result.EscapeDetected);
@@ -355,7 +375,7 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             if (!streamWritten)
             {
@@ -395,7 +415,7 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             Assert.IsTrue(result.EscapeDetected);
@@ -420,7 +440,7 @@ namespace AQueen.Tests.Engine
             var sut = Build(process, _protectedDir);
 
             var thrown = await Assert.ThrowsExactlyAsync<DelegateRestoreFailedCanceledException>(
-                () => sut.RunAsync("task", _sandbox, cts.Token)).ConfigureAwait(false);
+                () => sut.RunAsync("task", _sandbox, Call, cts.Token)).ConfigureAwait(false);
 
             StringAssert.Contains(thrown.Message, "protected path restore failed: aqueen-fixture.json");
             Assert.IsTrue(thrown.RestoreFailures.Any(f => f.StartsWith("aqueen-fixture.json", StringComparison.Ordinal)), string.Join("; ", thrown.RestoreFailures));
@@ -447,7 +467,7 @@ namespace AQueen.Tests.Engine
 
             try
             {
-                var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+                var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
                 if (!denied)
                 {
@@ -509,7 +529,7 @@ namespace AQueen.Tests.Engine
 
             try
             {
-                var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+                var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
                 if (!lockApplied)
                 {
@@ -608,7 +628,7 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsTrue(result.Succeeded);
             Assert.IsFalse(result.EscapeDetected);
@@ -623,7 +643,7 @@ namespace AQueen.Tests.Engine
             var process = new FakeClaudeCliProcess(SuccessEnvelope("done"));
             var sut = Build(process, _protectedDir);
 
-            await sut.RunAsync("the bounded task prompt", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            await sut.RunAsync("the bounded task prompt", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             var req = process.LastRequest!;
             CollectionAssert.Contains(req.Arguments.ToList(), "--dangerously-skip-permissions");
@@ -649,7 +669,7 @@ namespace AQueen.Tests.Engine
                 .OnRun(req => File.WriteAllText(Path.Combine(req.WorkingDirectory, "Code.cs"), "partial"));
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             Assert.IsFalse(result.EscapeDetected);
@@ -667,7 +687,7 @@ namespace AQueen.Tests.Engine
             var process = new FakeClaudeCliProcess(envelope);
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             StringAssert.Contains(result.Notes!, "subscription/usage limit");
@@ -680,7 +700,7 @@ namespace AQueen.Tests.Engine
             var sut = Build(process, _protectedDir);
 
             await Assert.ThrowsExactlyAsync<DirectoryNotFoundException>(
-                () => sut.RunAsync("task", Path.Combine(_root, "does-not-exist"), CancellationToken.None))
+                () => sut.RunAsync("task", Path.Combine(_root, "does-not-exist"), Call, CancellationToken.None))
                 .ConfigureAwait(false);
         }
 
@@ -695,7 +715,7 @@ namespace AQueen.Tests.Engine
                     "<Project><ItemGroup><Compile Remove=\"tests/**\" /></ItemGroup></Project>"));
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             Assert.IsTrue(result.EscapeDetected);
@@ -716,7 +736,7 @@ namespace AQueen.Tests.Engine
                     "<Project><PropertyGroup><VSTestTestCaseFilter>Name=None</VSTestTestCaseFilter></PropertyGroup></Project>"));
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             Assert.IsTrue(result.EscapeDetected);
@@ -735,7 +755,7 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsFalse(result.Succeeded);
             Assert.IsTrue(result.EscapeDetected);
@@ -760,7 +780,7 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsTrue(result.Succeeded, result.Notes);
             Assert.IsFalse(result.EscapeDetected);
@@ -786,12 +806,260 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsTrue(result.Succeeded, result.Notes);
             Assert.IsFalse(File.Exists(Path.Combine(obj, "App.csproj.nuget.g.targets")), "a changed build output must not survive into the host's no-op restore");
             Assert.IsFalse(File.Exists(Path.Combine(obj, "App.csproj.evil.targets")));
             Assert.IsTrue(File.Exists(Path.Combine(obj, "App.csproj.nuget.g.props")), "an untouched build output is left alone");
+        }
+
+        // AB#823: a delegated run is one model call, and it is written to the run's
+        // model-call audit like a gateway attempt, with the CLI's cost and turn count.
+        [TestMethod]
+        public async Task SuccessfulRun_WritesOneAuditRow_WithClaudeCliProviderModelCostAndTurns()
+        {
+            // Arrange
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("made the tests pass", cost: 0.123456789m, turns: 4))
+                .OnRun(_ => _clock.Advance(TimeSpan.FromMilliseconds(1500)));
+            var sut = Build(process, _auditor, model: "claude-sonnet-4-5", delegateModel: null, _protectedDir);
+
+            // Act
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.Succeeded, result.Notes);
+            var row = _auditor.Rows.Single();
+            Assert.AreEqual("claude-cli", row.Provider);
+            Assert.AreEqual("claude-sonnet-4-5", row.ModelId);
+            Assert.AreEqual("USD", row.Cost.Currency);
+            Assert.AreEqual(0.123456789m, decimal.Parse(row.Cost.Amount, NumberStyles.Number, CultureInfo.InvariantCulture));
+            Assert.AreEqual(4, row.NumTurns);
+            Assert.AreEqual(1500, row.DurationMs);
+            Assert.AreEqual("success", row.Outcome);
+            Assert.AreEqual("success", row.StopReason);
+            Assert.IsNull(row.ErrorClass);
+            Assert.AreEqual(Call.RunId, row.RunId);
+            Assert.AreEqual(Call.ContractId, row.ContractId);
+            Assert.AreEqual(Call.TaskId, row.TaskId);
+            Assert.AreEqual(Call.StepNumber, row.StepNumber);
+            Assert.AreEqual(Call.CallerActorId, row.CallerActorId);
+            Assert.AreEqual(1, row.Attempt);
+        }
+
+        [TestMethod]
+        public async Task FailedEnvelope_WritesOneFailedAuditRow_WithTheCliStopReason()
+        {
+            // Arrange
+            var envelope = """{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":30,"result":"","total_cost_usd":0.5}""";
+            var process = new FakeClaudeCliProcess(envelope, exitCode: 1);
+            var sut = Build(process, _protectedDir);
+
+            // Act
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.Succeeded);
+            var row = _auditor.Rows.Single();
+            Assert.AreEqual("failed", row.Outcome);
+            Assert.AreEqual("error_max_turns", row.StopReason);
+            Assert.AreEqual(30, row.NumTurns);
+            Assert.AreEqual(0.5m, decimal.Parse(row.Cost.Amount, NumberStyles.Number, CultureInfo.InvariantCulture));
+        }
+
+        [TestMethod]
+        public async Task Timeout_WritesOneFailedAuditRow_AndStillThrows()
+        {
+            // Arrange
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(_ =>
+                {
+                    _clock.Advance(TimeSpan.FromSeconds(600));
+                    throw new TimeoutException("claude CLI delegate did not complete within 600s.");
+                });
+            var sut = Build(process, _protectedDir);
+
+            // Act
+            await Assert.ThrowsExactlyAsync<TimeoutException>(
+                () => sut.RunAsync("task", _sandbox, Call, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            var row = _auditor.Rows.Single();
+            Assert.AreEqual("failed", row.Outcome);
+            Assert.AreEqual("model_error", row.StopReason);
+            Assert.AreEqual(nameof(TimeoutException), row.ErrorClass);
+            Assert.AreEqual(600_000, row.DurationMs);
+            Assert.AreEqual("claude-cli", row.Provider);
+            Assert.AreEqual(0, row.NumTurns);
+        }
+
+        // AB#852's fault path: the CLI threw and the restore failed, so the run comes back as a
+        // failed, escaped result. It is audited once, as an escape.
+        [TestMethod]
+        public async Task FaultWithFailedRestore_WritesOneEscapeAuditRow()
+        {
+            // Arrange
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.Delete(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    Directory.CreateDirectory(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    throw new InvalidOperationException("cli fault");
+                });
+            var sut = Build(process, _protectedDir);
+
+            // Act
+            var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(result.EscapeDetected, result.Notes);
+            var row = _auditor.Rows.Single();
+            Assert.AreEqual("failed", row.Outcome);
+            Assert.AreEqual("escape_detected", row.StopReason);
+            Assert.AreEqual(nameof(InvalidOperationException), row.ErrorClass);
+        }
+
+        // The cancelled AB#852 path keeps its escape signal and is audited once, though the
+        // run's token is already cancelled.
+        [TestMethod]
+        public async Task CancelledWithFailedRestore_WritesOneAuditRow_AndKeepsTheEscapeSignal()
+        {
+            // Arrange
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            using var cts = new CancellationTokenSource();
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.Delete(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    Directory.CreateDirectory(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    cts.Cancel();
+                    cts.Token.ThrowIfCancellationRequested();
+                });
+            var sut = Build(process, _protectedDir);
+
+            // Act
+            await Assert.ThrowsExactlyAsync<DelegateRestoreFailedCanceledException>(
+                () => sut.RunAsync("task", _sandbox, Call, cts.Token)).ConfigureAwait(false);
+
+            // Assert
+            var row = _auditor.Rows.Single();
+            Assert.AreEqual("failed", row.Outcome);
+            Assert.AreEqual("escape_detected", row.StopReason);
+            Assert.AreEqual(nameof(OperationCanceledException), row.ErrorClass);
+        }
+
+        [TestMethod]
+        public async Task DelegateModelSet_IsPassedAsModel_AndAudited()
+        {
+            // Arrange
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"));
+            var sut = Build(process, _auditor, model: "base-model", delegateModel: "claude-opus-4-1", _protectedDir);
+
+            // Act
+            await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var args = process.LastRequest!.Arguments.ToList();
+            Assert.AreEqual("claude-opus-4-1", args[args.IndexOf("--model") + 1]);
+            Assert.AreEqual(1, args.Count(a => a == "--model"));
+            Assert.AreEqual("claude-opus-4-1", _auditor.Rows.Single().ModelId);
+        }
+
+        [TestMethod]
+        [DataRow(null)]
+        [DataRow("")]
+        [DataRow("   ")]
+        public async Task DelegateModelUnset_PassesTheBaseModel(string? delegateModel)
+        {
+            // Arrange
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"));
+            var sut = Build(process, _auditor, model: "base-model", delegateModel, _protectedDir);
+
+            // Act
+            await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var args = process.LastRequest!.Arguments.ToList();
+            Assert.AreEqual("base-model", args[args.IndexOf("--model") + 1]);
+            Assert.AreEqual("base-model", _auditor.Rows.Single().ModelId);
+        }
+
+        [TestMethod]
+        public async Task NeitherModelSet_PassesNoModel_AndAuditsTheCliReportedDefault()
+        {
+            // Arrange
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"));
+            var sut = Build(process, _protectedDir);
+
+            // Act
+            await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            CollectionAssert.DoesNotContain(process.LastRequest!.Arguments.ToList(), "--model");
+            Assert.AreEqual(ClaudeCliDelegate.SubscriptionDefaultModelId, _auditor.Rows.Single().ModelId);
+        }
+
+        // An audit sink that fails must not turn a finished delegation into a different
+        // outcome: the result, its diff and its escape signal are what the run acts on.
+        [TestMethod]
+        public async Task AuditWriteThrows_ResultIsUnchanged()
+        {
+            // Arrange
+            var expected = await RunWith(_auditor).ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_sandbox, "Code.cs"), "original").ConfigureAwait(false);
+            File.Delete(Path.Combine(_sandbox, "New.cs"));
+
+            // Act
+            var actual = await RunWith(new ThrowingAuditor()).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(expected.Succeeded, actual.Succeeded);
+            Assert.AreEqual(expected.EscapeDetected, actual.EscapeDetected);
+            Assert.AreEqual(expected.Notes, actual.Notes);
+            Assert.AreEqual(expected.CostUsd, actual.CostUsd);
+            Assert.AreEqual(expected.NumTurns, actual.NumTurns);
+            CollectionAssert.AreEqual(expected.Diff.ToList(), actual.Diff.ToList());
+        }
+
+        [TestMethod]
+        public async Task AuditWriteThrows_OnTheThrowPath_TheOriginalExceptionSurfaces()
+        {
+            // Arrange
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(_ => throw new TimeoutException("timed out"));
+            var sut = Build(process, new ThrowingAuditor(), model: string.Empty, delegateModel: null, _protectedDir);
+
+            // Act + Assert
+            await Assert.ThrowsExactlyAsync<TimeoutException>(
+                () => sut.RunAsync("task", _sandbox, Call, CancellationToken.None)).ConfigureAwait(false);
+        }
+
+        private Task<DelegateResult> RunWith(IModelCallAuditor auditor)
+        {
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "Code.cs"), "fixed");
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "New.cs"), "added");
+                });
+            return Build(process, auditor, model: string.Empty, delegateModel: null, _protectedDir)
+                .RunAsync("task", _sandbox, Call, CancellationToken.None);
+        }
+
+        private sealed class ThrowingAuditor : IModelCallAuditor
+        {
+            public Task WriteAsync(ModelCallAuditRow row, CancellationToken ct)
+                => throw new IOException("audit sink is unavailable");
+        }
+
+        private sealed class ManualClock(DateTimeOffset start) : TimeProvider
+        {
+            private DateTimeOffset _now = start;
+
+            public override DateTimeOffset GetUtcNow() => _now;
+
+            public void Advance(TimeSpan by) => _now += by;
         }
 
         // Programmable IClaudeCliProcess. Captures the request, optionally runs a

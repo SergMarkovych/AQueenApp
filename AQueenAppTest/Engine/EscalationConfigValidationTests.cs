@@ -109,6 +109,52 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(provider.GetRequiredService<IOptions<EscalationSettings>>().Value.WalledConditions);
         }
 
+        // AB#823: DelegateModel is passed to the CLI as the value of --model, so a value the CLI
+        // would read as another option, or one carrying whitespace, crashes startup.
+        [TestMethod]
+        [DataRow("--add-dir")]
+        [DataRow("-x")]
+        [DataRow("claude opus")]
+        [DataRow(" sonnet")]
+        [DataRow("sonnet\t")]
+        public void AddConfigurations_MalformedDelegateModel_Throws(string raw)
+        {
+            var configuration = Config(("EscalationSettings:DelegateModel", raw));
+
+            var ex = Assert.ThrowsExactly<System.InvalidOperationException>(
+                () => new ServiceCollection().AddConfigurations(configuration));
+
+            StringAssert.Contains(ex.Message, "EscalationSettings:DelegateModel");
+        }
+
+        [TestMethod]
+        [DataRow("claude-sonnet-4-5")]
+        [DataRow("opus")]
+        [DataRow("claude-opus-4-1[1m]")]
+        public void AddConfigurations_WellFormedDelegateModel_Binds(string raw)
+        {
+            var services = new ServiceCollection();
+
+            services.AddConfigurations(Config(("EscalationSettings:DelegateModel", raw)));
+            using var provider = services.BuildServiceProvider();
+
+            Assert.AreEqual(raw, provider.GetRequiredService<IOptions<EscalationSettings>>().Value.DelegateModel);
+        }
+
+        // Blank is unset, as for ClaudeCliDelegateSettings:Model: the delegate's own model runs.
+        [TestMethod]
+        [DataRow("")]
+        [DataRow("   ")]
+        public void AddConfigurations_BlankDelegateModel_IsUnset(string raw)
+        {
+            var services = new ServiceCollection();
+
+            services.AddConfigurations(Config(("EscalationSettings:DelegateModel", raw)));
+            using var provider = services.BuildServiceProvider();
+
+            Assert.IsTrue(string.IsNullOrWhiteSpace(provider.GetRequiredService<IOptions<EscalationSettings>>().Value.DelegateModel));
+        }
+
         private static IConfiguration Config(params (string Key, string Value)[] entries)
         {
             var data = new Dictionary<string, string>();

@@ -22,6 +22,9 @@ public static partial class ServicesExtensions
         // Success, the spec 08 §7 hole terminal re-verify no longer has; a typo would be
         // dropped by the binder. Both crash startup.
         ValidateEscalationWalledConditions(configuration);
+        // AB#823: DelegateModel goes to the CLI as the value of --model; one the CLI would read
+        // as another option, or one carrying whitespace, crashes startup. Blank is unset.
+        ValidateEscalationDelegateModel(configuration);
         services.Configure<EscalationSettings>(configuration.GetSection("EscalationSettings"));
         services.Configure<ModelGatewayOptions>(configuration.GetSection("ModelGateway"));
 
@@ -171,6 +174,24 @@ public static partial class ServicesExtensions
         StopCondition.TokenBudgetExceeded,
         StopCondition.CostBudgetExceeded,
     ];
+
+    internal static void ValidateEscalationDelegateModel(IConfiguration configuration)
+    {
+        var raw = configuration.GetSection("EscalationSettings")[nameof(EscalationSettings.DelegateModel)];
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return;
+        }
+
+        if (!raw.StartsWith('-') && !raw.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+        {
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"Invalid EscalationSettings:{nameof(EscalationSettings.DelegateModel)} '{raw}': it is passed to the claude CLI as the value of --model, "
+            + "so it must not start with '-' or contain whitespace or control characters. Leave it empty to use ClaudeCliDelegateSettings:Model.");
+    }
 
     internal static void ValidateEscalationWalledConditions(IConfiguration configuration)
     {

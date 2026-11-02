@@ -291,7 +291,7 @@ namespace AQueen.Tests.Engine
             {
                 public string Prompt { get; private set; }
 
-                public Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, CancellationToken ct)
+                public Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, DelegateCallContext call, CancellationToken ct)
                 {
                     Prompt = taskPrompt;
                     return Task.FromResult(new DelegateResult(Succeeded: false, Diff: [], Notes: "fake", CostUsd: 0m, NumTurns: 1, EscapeDetected: false));
