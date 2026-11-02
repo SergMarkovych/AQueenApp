@@ -27,18 +27,35 @@ internal static class FileEditing
         string relativePath,
         out string fullPath,
         out string? error)
+        => TryContain(workingDir, relativePath, directory: false, out fullPath, out error);
+
+    // Directory variant (list_files): the root itself is a valid target, and the
+    // target is resolved as a directory chain rather than as a leaf file.
+    internal static bool TryEnsureContainedDirectory(
+        string workingDir,
+        string relativePath,
+        out string fullPath,
+        out string? error)
+        => TryContain(workingDir, relativePath, directory: true, out fullPath, out error);
+
+    private static bool TryContain(
+        string workingDir,
+        string relativePath,
+        bool directory,
+        out string fullPath,
+        out string? error)
     {
         fullPath = Path.GetFullPath(Path.Combine(workingDir, relativePath));
+        if (directory)
+        {
+            fullPath = Path.TrimEndingDirectorySeparator(fullPath);
+        }
         var rootFull = Path.GetFullPath(workingDir);
 
         // Anchor the containment check on a trailing separator so a sibling dir that
         // merely shares a name-prefix ("...\proj-evil" vs "...\proj") is NOT treated as
         // inside. Both paths come from GetFullPath, so the casing/prefix is consistent.
-        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
-            ? rootFull
-            : rootFull + Path.DirectorySeparatorChar;
-
-        if (!fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        if (!IsUnder(fullPath, rootFull, allowRoot: directory))
         {
             error = $"resolved path '{fullPath}' escaped workingDir '{rootFull}'.";
             return false;
@@ -50,11 +67,8 @@ internal static class FileEditing
         // UNDER workingDir pointing outside is correctly rejected — including a
         // junctioned PARENT directory, which a leaf-only resolve missed.
         var realRoot = ResolveDirChain(rootFull);
-        var realRootWithSep = realRoot.EndsWith(Path.DirectorySeparatorChar)
-            ? realRoot
-            : realRoot + Path.DirectorySeparatorChar;
-        var realPath = ResolveRealPath(fullPath);
-        if (!realPath.StartsWith(realRootWithSep, StringComparison.Ordinal))
+        var realPath = directory ? ResolveRealDir(fullPath) : ResolveRealPath(fullPath);
+        if (!IsUnder(realPath, realRoot, allowRoot: directory))
         {
             error = $"resolved path '{realPath}' escaped workingDir '{rootFull}'.";
             return false;
@@ -62,6 +76,15 @@ internal static class FileEditing
 
         error = null;
         return true;
+    }
+
+    private static bool IsUnder(string path, string root, bool allowRoot)
+    {
+        var rootWithSep = root.EndsWith(Path.DirectorySeparatorChar)
+            ? root
+            : root + Path.DirectorySeparatorChar;
+        return path.StartsWith(rootWithSep, StringComparison.Ordinal)
+            || (allowRoot && string.Equals(path, Path.TrimEndingDirectorySeparator(root), StringComparison.Ordinal));
     }
 
     // A path that cannot be contained in any workingDir — returned on a resolution
@@ -95,6 +118,18 @@ internal static class FileEditing
                 }
             }
             return leafPath;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ResolutionFailedSentinel;
+        }
+    }
+
+    private static string ResolveRealDir(string fullPath)
+    {
+        try
+        {
+            return ResolveDirChain(fullPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

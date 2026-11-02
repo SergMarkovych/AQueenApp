@@ -40,22 +40,17 @@ public sealed class ListFilesHandler : IActionHandler
             relPath = ".";
         }
 
-        var rootFull = Path.GetFullPath(contract.Environment.WorkingDir);
-        var fullPath = Path.GetFullPath(Path.Combine(rootFull, relPath));
-        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
-            ? rootFull
-            : rootFull + Path.DirectorySeparatorChar;
+        var workingDir = contract.Environment.WorkingDir;
 
-        // Bounds already checked path is under the allowed glob; double-check
-        // it didn't escape the working dir via `..` etc. The root dir itself is a
-        // valid listing target, so equality counts as contained.
-        if (!string.Equals(fullPath, rootFull, StringComparison.Ordinal)
-            && !fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        // Bounds already checked path is under the allowed glob; re-check containment
+        // in resolved space so a junction/symlink can't list outside the working dir.
+        // The root dir itself is a valid listing target.
+        if (!FileEditing.TryEnsureContainedDirectory(workingDir, relPath, out var fullPath, out var escapeError))
         {
             return Task.FromResult(new HandlerResult(
                 Ok: false,
                 Output: EmptyJson(),
-                Error: $"resolved path '{fullPath}' escaped workingDir '{rootFull}'."));
+                Error: escapeError));
         }
 
         if (!Directory.Exists(fullPath))
@@ -75,7 +70,7 @@ public sealed class ListFilesHandler : IActionHandler
         var directoryInfo = new DirectoryInfo(fullPath);
         foreach (var dir in directoryInfo.EnumerateDirectories().OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase))
         {
-            if (ExcludedDirs.Contains(dir.Name))
+            if (ExcludedDirs.Contains(dir.Name) || LinksOutside(workingDir, relPath, dir, directory: true))
             {
                 continue;
             }
@@ -91,6 +86,10 @@ public sealed class ListFilesHandler : IActionHandler
         {
             foreach (var file in directoryInfo.EnumerateFiles().OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
             {
+                if (LinksOutside(workingDir, relPath, file, directory: false))
+                {
+                    continue;
+                }
                 if (added >= MaxEntries)
                 {
                     truncated = true;
@@ -112,6 +111,19 @@ public sealed class ListFilesHandler : IActionHandler
             Ok: true,
             Output: JsonSerializer.SerializeToElement(output),
             Error: null));
+    }
+
+    // A link entry whose real target leaves the working dir is omitted, never listed.
+    private static bool LinksOutside(string workingDir, string relPath, FileSystemInfo entry, bool directory)
+    {
+        if (!entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        {
+            return false;
+        }
+        var childPath = Path.Combine(relPath, entry.Name);
+        return directory
+            ? !FileEditing.TryEnsureContainedDirectory(workingDir, childPath, out _, out _)
+            : !FileEditing.TryEnsureContained(workingDir, childPath, out _, out _);
     }
 
     private static JsonElement EmptyJson() => JsonDocument.Parse("{}").RootElement;

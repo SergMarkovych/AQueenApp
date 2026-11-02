@@ -34,8 +34,10 @@ namespace AQueen.Tests.Engine
         [TestCleanup]
         public void Cleanup()
         {
+            DirectoryLinks.DeleteLinksUnder(_workingDir);
             try { Directory.Delete(_workingDir, recursive: true); } catch (IOException) { }
             try { Directory.Delete(_workingDir + "-evil", recursive: true); } catch (IOException) { }
+            try { Directory.Delete(_workingDir + "-outside", recursive: true); } catch (IOException) { }
         }
 
         [TestMethod]
@@ -139,6 +141,77 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(result.Ok, "a path escaping workingDir to a sibling-prefix dir must be rejected");
             StringAssert.Contains(result.Error, "escaped");
         }
+
+        [TestMethod]
+        public async Task JunctionDirToOutside_RefusedAsEscape()
+        {
+            var outside = OutsideWithSecret();
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_workingDir, "src", "link"), outside);
+
+            var result = await List("src/link");
+
+            Assert.IsFalse(result.Ok, "listing a junction that resolves outside workingDir must be refused");
+            StringAssert.Contains(result.Error, "escaped");
+            Assert.AreEqual("{}", result.Output.GetRawText());
+        }
+
+        [TestMethod]
+        public async Task RootListing_OmitsJunctionChildPointingOutside()
+        {
+            var outside = OutsideWithSecret();
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_workingDir, "link"), outside);
+
+            var result = await List(".");
+
+            Assert.IsTrue(result.Ok, result.Error);
+            var names = Names(result);
+            CollectionAssert.DoesNotContain(names, "link");
+            CollectionAssert.Contains(names, "src");
+        }
+
+        [TestMethod]
+        public async Task JunctionToInside_ListedAndListable()
+        {
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_workingDir, "alias"), Path.Combine(_workingDir, "src"));
+
+            var root = await List(".");
+            var alias = await List("alias");
+
+            Assert.IsTrue(root.Ok, root.Error);
+            CollectionAssert.Contains(Names(root), "alias");
+            Assert.IsTrue(alias.Ok, alias.Error);
+            CollectionAssert.AreEquivalent(new[] { "Calculator.cs" }, Names(alias));
+        }
+
+        [TestMethod]
+        [DataRow("src/")]
+        [DataRow("./src")]
+        public async Task NestedPathSpellings_ListThatDirectory(string path)
+        {
+            var result = await List(path);
+
+            Assert.IsTrue(result.Ok, result.Error);
+            CollectionAssert.AreEquivalent(new[] { "Calculator.cs" }, Names(result));
+        }
+
+        private string OutsideWithSecret()
+        {
+            var outside = _workingDir + "-outside";
+            Directory.CreateDirectory(outside);
+            File.WriteAllText(Path.Combine(outside, "secret.txt"), "secret");
+            return outside;
+        }
+
+        private Task<HandlerResult> List(string path)
+            => new ListFilesHandler().ExecuteAsync(
+                JsonSerializer.SerializeToElement(new JsonObject { ["path"] = path }),
+                ContractFactory.IdeContract(_workingDir),
+                CancellationToken.None);
+
+        private static List<string> Names(HandlerResult result)
+            => result.Output.GetProperty("entries").EnumerateArray()
+                .Select(e => e.GetProperty("name").GetString())
+                .ToList();
 
         private static JsonElement EmptyInput() => JsonDocument.Parse("{}").RootElement;
     }

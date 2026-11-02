@@ -24,8 +24,10 @@ namespace AQueen.Tests.Engine
         [TestCleanup]
         public void Cleanup()
         {
+            DirectoryLinks.DeleteLinksUnder(_root);
             try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
             try { Directory.Delete(_root + "-evil", recursive: true); } catch { /* best-effort */ }
+            try { Directory.Delete(_root + "-outside", recursive: true); } catch { /* best-effort */ }
         }
 
         private static JsonElement Input(string path)
@@ -50,6 +52,45 @@ namespace AQueen.Tests.Engine
 
             Assert.IsFalse(res.Ok, "a path escaping workingDir to a sibling-prefix dir must be rejected");
             StringAssert.Contains(res.Error, "escaped");
+        }
+
+        [TestMethod]
+        public async Task InRootFile_Read()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_root, "src", "A.cs"), "inside");
+
+            var res = await Read("src/A.cs");
+
+            Assert.IsTrue(res.Ok, res.Error);
+            Assert.AreEqual("inside", res.Output.GetProperty("content").GetString());
+        }
+
+        [TestMethod]
+        public async Task JunctionToOutside_RefusedAsEscape()
+        {
+            var outside = _root + "-outside";
+            Directory.CreateDirectory(outside);
+            await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "secret");
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "src", "link"), outside);
+
+            var res = await Read("src/link/secret.txt");
+
+            Assert.IsFalse(res.Ok, "a read through a junction resolving outside workingDir must be refused");
+            StringAssert.Contains(res.Error, "escaped");
+            Assert.AreEqual("{}", res.Output.GetRawText());
+        }
+
+        [TestMethod]
+        public async Task JunctionToInside_Read()
+        {
+            Directory.CreateDirectory(Path.Combine(_root, "target"));
+            await File.WriteAllTextAsync(Path.Combine(_root, "target", "A.cs"), "inside");
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "src", "link"), Path.Combine(_root, "target"));
+
+            var res = await Read("src/link/A.cs");
+
+            Assert.IsTrue(res.Ok, res.Error);
+            Assert.AreEqual("inside", res.Output.GetProperty("content").GetString());
         }
     }
 }
