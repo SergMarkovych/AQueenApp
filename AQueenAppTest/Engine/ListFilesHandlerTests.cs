@@ -194,6 +194,20 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEquivalent(new[] { "Calculator.cs" }, Names(result));
         }
 
+        [TestMethod]
+        [DataRow("src/link::$INDEX_ALLOCATION")]
+        [DataRow("src/link:$I30:$INDEX_ALLOCATION")]
+        public async Task StreamSuffixOnJunctionToOutside_Refused(string path)
+        {
+            var outside = OutsideWithSecret();
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_workingDir, "src", "link"), outside);
+
+            var result = await List(path);
+
+            Assert.IsFalse(result.Ok, "a stream suffix must not hide a junction from the containment check");
+            Assert.AreEqual("{}", result.Output.GetRawText());
+        }
+
         private string OutsideWithSecret()
         {
             var outside = _workingDir + "-outside";

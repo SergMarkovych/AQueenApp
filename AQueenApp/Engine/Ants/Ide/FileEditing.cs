@@ -45,6 +45,16 @@ internal static class FileEditing
         out string fullPath,
         out string? error)
     {
+        // ':' never belongs in a working-dir-relative path: it names a drive or an NTFS
+        // stream ("link::$INDEX_ALLOCATION"), and a stream suffix hides a junction from
+        // ResolveLinkTarget, so the resolved-space check below would see a plain dir.
+        if (relativePath.Contains(':', StringComparison.Ordinal))
+        {
+            fullPath = Path.GetFullPath(workingDir);
+            error = $"'{relativePath}' is not a valid path: ':' (a drive or an NTFS stream suffix) is not allowed.";
+            return false;
+        }
+
         fullPath = Path.GetFullPath(Path.Combine(workingDir, relativePath));
         if (directory)
         {
@@ -68,7 +78,7 @@ internal static class FileEditing
         // junctioned PARENT directory, which a leaf-only resolve missed.
         var realRoot = ResolveDirChain(rootFull);
         var realPath = directory ? ResolveRealDir(fullPath) : ResolveRealPath(fullPath);
-        if (!IsUnder(realPath, realRoot, allowRoot: directory))
+        if (Unresolved(realRoot) || Unresolved(realPath) || !IsUnder(realPath, realRoot, allowRoot: directory))
         {
             error = $"resolved path '{realPath}' escaped workingDir '{rootFull}'.";
             return false;
@@ -91,6 +101,11 @@ internal static class FileEditing
     // failure (e.g. a symlink cycle) so containment fails CLOSED rather than open.
     private static readonly string ResolutionFailedSentinel =
         Path.Combine(Path.GetTempPath(), "__aqueen_unresolved__", Guid.NewGuid().ToString("N"));
+
+    // The sentinel can surface as a prefix (an ancestor failed to resolve), and the root
+    // and target can share it, so it is refused explicitly rather than by IsUnder.
+    private static bool Unresolved(string path)
+        => path.StartsWith(ResolutionFailedSentinel, StringComparison.Ordinal);
 
     // Canonicalize fullPath by resolving reparse points on the leaf AND every ancestor
     // directory — a junctioned/symlinked PARENT (e.g. src/out -> outside) escapes even
@@ -143,16 +158,22 @@ internal static class FileEditing
     {
         if (Directory.Exists(dir))
         {
-            // Defensive: ResolveLinkTarget throws on some roots (e.g. a drive root the
-            // recursion walks up to). A throw means "can't resolve here" → treat as a
-            // non-link and keep walking, rather than failing the whole resolve.
-            FileSystemInfo? target = null;
+            // ResolveLinkTarget throws on a drive root the recursion walks up to; a non-link
+            // dir that throws is kept as a non-link. A reparse point that throws fails CLOSED:
+            // an unresolved link must never fall back to its lexical path.
+            var info = new DirectoryInfo(dir);
+            FileSystemInfo? target;
             try
             {
-                target = new DirectoryInfo(dir).ResolveLinkTarget(returnFinalTarget: true);
+                target = info.ResolveLinkTarget(returnFinalTarget: true);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    return ResolutionFailedSentinel;
+                }
+                target = null;
             }
             if (target is not null)
             {

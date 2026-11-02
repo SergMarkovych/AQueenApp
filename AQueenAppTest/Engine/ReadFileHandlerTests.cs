@@ -92,5 +92,21 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(res.Ok, res.Error);
             Assert.AreEqual("inside", res.Output.GetProperty("content").GetString());
         }
+
+        [TestMethod]
+        [DataRow("src/link::$INDEX_ALLOCATION/secret.txt")]
+        [DataRow("src/link:$I30:$INDEX_ALLOCATION/secret.txt")]
+        public async Task StreamSuffixOnJunctionToOutside_Refused(string path)
+        {
+            var outside = _root + "-outside";
+            Directory.CreateDirectory(outside);
+            await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "secret");
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "src", "link"), outside);
+
+            var res = await Read(path);
+
+            Assert.IsFalse(res.Ok, "a stream suffix must not hide a junction from the containment check");
+            Assert.AreEqual("{}", res.Output.GetRawText());
+        }
     }
 }
