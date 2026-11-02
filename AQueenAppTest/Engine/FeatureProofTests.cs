@@ -131,6 +131,35 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(SingleTestStatus.AssertionFailed, outcome.Status, outcome.Detail);
         }
 
+        // A nested test class: the name says Outer+Inner, the stack says Outer.Inner (real xUnit
+        // 2.9.3 TRX of Outer.Inner.Nested_Fails => Assert.Equal(5, 2)).
+        [TestMethod]
+        public void ANestedClassAssertion_IsAnAssertion()
+        {
+            var ns = (System.Xml.Linq.XNamespace)"http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
+            var path = Path.Combine(_dir, "nested.trx");
+            new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement(ns + "TestRun",
+                new System.Xml.Linq.XElement(ns + "Results",
+                    new System.Xml.Linq.XElement(ns + "UnitTestResult",
+                        new System.Xml.Linq.XAttribute("testId", "13384d83-d00e-18fd-61f0-d3ad19252ae8"),
+                        new System.Xml.Linq.XAttribute("testName", "P.Tests.Outer+Inner.Nested_Fails"),
+                        new System.Xml.Linq.XAttribute("outcome", "Failed"),
+                        new System.Xml.Linq.XElement(ns + "Output", new System.Xml.Linq.XElement(ns + "ErrorInfo",
+                            new System.Xml.Linq.XElement(ns + "Message", "Assert.Equal() Failure: Values differ\r\nExpected: 5\r\nActual:   2"),
+                            new System.Xml.Linq.XElement(ns + "StackTrace", "   at P.Tests.Outer.Inner.Nested_Fails() in C:\\fixture\\xu\\T.cs:line 6\r\n   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)"))))),
+                new System.Xml.Linq.XElement(ns + "TestDefinitions",
+                    new System.Xml.Linq.XElement(ns + "UnitTest",
+                        new System.Xml.Linq.XAttribute("id", "13384d83-d00e-18fd-61f0-d3ad19252ae8"),
+                        new System.Xml.Linq.XAttribute("name", "P.Tests.Outer+Inner.Nested_Fails"),
+                        new System.Xml.Linq.XElement(ns + "TestMethod",
+                            new System.Xml.Linq.XAttribute("className", "P.Tests.Outer+Inner"),
+                            new System.Xml.Linq.XAttribute("name", "Nested_Fails")))))).Save(path);
+
+            var outcome = SingleTestRun.Read([path], "P.Tests.Outer+Inner.Nested_Fails", 1);
+
+            Assert.AreEqual(SingleTestStatus.AssertionFailed, outcome.Status, outcome.Detail);
+        }
+
         [TestMethod]
         public void TheFilter_SelectsByContains_SoDataRowsWithArgumentsRun()
         {
@@ -775,6 +804,75 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(RedResult.Unavailable, test.Red, test.RedDetail);
             StringAssert.Contains(test.RedDetail, "'src/Calculator.cs' changed in a way the task's records cannot undo");
             Assert.AreEqual(CriterionStatus.Fail, result.SuccessCriteria.Single(c => c.CriterionId == "c-clamp").Status);
+        }
+    }
+
+    // AB#875: a file made outside the task's records (here by the agent's own test, run by
+    // run_tests) is in neither copy, so the halves compare the same files: a test that passes
+    // only because that file exists is not green on the copy. And while such a file exists the red
+    // half is unavailable, so a real test of the change is not proven in that run either.
+    [TestClass]
+    public class FeatureProofStrayFileTests
+    {
+        private const string Filter = "dotnet test --filter \"FullyQualifiedName~SampleProject.Tests.FlagTests\"";
+
+        private string _root;
+
+        [TestInitialize]
+        public void Setup() => _root = Path.Combine(Path.GetTempPath(), $"aqueen-ab875-stray-{Guid.NewGuid():N}");
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+
+        [TestMethod]
+        public async Task AFileMadeOutsideTheRecords_IsInNeitherCopy_AndLeavesTheRedHalfUnavailable()
+        {
+            // Arrange
+            var workingDir = SampleProjectCopy.Create(_root);
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Calculator.cs"), FeatureProofScenario.StartCalculator).ConfigureAwait(false);
+            var contract = FeatureProofScenario.FeatureContract(workingDir, Filter, "c-flag", "c-clamp");
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(Path.Combine(_root, "runs"));
+            var script = new[]
+            {
+                FeatureProofScenario.Tool("create_file", new JsonObject
+                {
+                    ["path"] = "tests/FlagTests.cs",
+                    ["content"] = "namespace SampleProject.Tests;\n\npublic class FlagTests\n{\n"
+                        + "    [Fact]\n    public void FlagExisted()\n    {\n"
+                        + "        var flag = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, \"..\", \"..\", \"..\", \"feature.flag\"));\n"
+                        + "        var existed = File.Exists(flag);\n"
+                        + "        File.WriteAllText(flag, \"x\");\n"
+                        + "        Assert.True(existed);\n    }\n\n"
+                        + "    [Fact]\n    public void Clamp_Above100_Is100() => Assert.Equal(100, Calculator.Clamp(150));\n}\n",
+                }),
+                FeatureProofScenario.Tool("run_tests", new JsonObject()),
+                FeatureProofScenario.Tool("replace_in_file", new JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = "public static int Clamp(int x) => x;",
+                    ["newString"] = "public static int Clamp(int x) => Math.Min(100, Math.Max(0, x));",
+                }),
+                FeatureProofScenario.MapTests(
+                    ("c-flag", "SampleProject.Tests.FlagTests.FlagExisted"),
+                    ("c-clamp", "SampleProject.Tests.FlagTests.Clamp_Above100_Is100")),
+            };
+
+            // Act
+            var result = await FeatureProofScenario.Ant(runStore, new FeatureProofScenario.CountingLauncher(), script).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            var proof = await runStore.ReadFeatureProofAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(File.Exists(Path.Combine(workingDir, "feature.flag")), "run_tests made the flag outside the records");
+            Assert.IsNotNull(proof, FeatureProofScenario.Describe(result));
+            var flag = proof.Tests.Single(t => t.CriterionId == "c-flag");
+            Assert.AreEqual(GreenResult.Failed, flag.Green, "the flag is not in the green copy either: " + flag.GreenDetail);
+            var clamp = proof.Tests.Single(t => t.CriterionId == "c-clamp");
+            Assert.AreEqual(RedResult.Unavailable, clamp.Red, clamp.RedDetail);
+            StringAssert.Contains(clamp.RedDetail, "'feature.flag' was made outside the task's records");
+            Assert.IsTrue(result.SuccessCriteria.Where(c => c.CriterionId is "c-flag" or "c-clamp").All(c => c.Status == CriterionStatus.Fail));
         }
     }
 

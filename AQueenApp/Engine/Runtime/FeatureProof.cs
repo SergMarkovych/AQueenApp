@@ -120,7 +120,7 @@ public sealed class FeatureProof : IFeatureProof
         // Green and red run the same way: each on a fresh host copy laid out alike, built once,
         // then each test alone without a rebuild, so a test cannot tell the two apart by where
         // or how it runs. Green first: a test that does not pass at the end needs no red half.
-        var greens = await RunHalfAsync(Green, request, candidates, EndStateCopy, ct).ConfigureAwait(false);
+        var greens = await RunHalfAsync(Green, request, candidates, EndStateCopyAsync, ct).ConfigureAwait(false);
         var needRed = new List<string>();
         foreach (var test in candidates)
         {
@@ -295,24 +295,32 @@ public sealed class FeatureProof : IFeatureProof
             : $"{what} did not build (exit {outcome.ExitCode.ToString(CultureInfo.InvariantCulture)})";
     }
 
-    // The green copy: the end state as it is (build output aside).
-    private static Task<(HostTreeCopy Copy, string Failure)> EndStateCopy(FeatureProofRequest request, CancellationToken ct)
+    // The files both copies are built from, so they differ only in what the run changed through
+    // its own records: the run-start manifest (RunStartFiles), the files the run created through
+    // the compensation log, and the run's new test files. Anything else the end state holds was
+    // made outside the records (by test code run_tests ran, say); it goes into neither copy.
+    // Stray names those files, which leave the red half unavailable: a test could depend on them.
+    private sealed record FilePlan(
+        FileBaseline Manifest,
+        HashSet<string> ManifestPaths,
+        FileBaseline Now,
+        Dictionary<string, CompensationEntry> FirstLogged,
+        HashSet<string> Created,
+        Func<string, bool> IsNewTest,
+        IReadOnlyList<string> Stray)
     {
-        var copy = HostTreeCopy.Create(request.Contract.Environment.WorkingDir, CopyPrefix, null, out var failure);
-        return Task.FromResult(copy is null ? ((HostTreeCopy)null, "a fresh copy of the code at the end could not be made: " + failure) : (copy, (string)null));
+        public bool InManifest(string path) => ManifestPaths.Contains(path);
+
+        // In the green copy: what the run-start tree held, the run's logged creations, its new tests.
+        public bool InEndState(string path) => InManifest(path) || Created.Contains(path) || IsNewTest(path);
+
+        // In the red copy: what the run-start tree held and the run's new tests.
+        public bool InRunStart(string path) => InManifest(path) || IsNewTest(path);
     }
 
-    // The red copy: every file exactly as the run-start manifest (RunStartFiles) records it, plus
-    // only the run's new test files. A file the end state still holds unchanged is copied; one
-    // the run changed is put back from its first before-image in the compensation log, and only
-    // when that before-image hashes to the manifest's entry. A file changed outside the log (by
-    // test code run_tests ran, say), or one the log cannot put back, leaves the red half
-    // unavailable: the run-start code cannot be rebuilt, so nothing is proven on it. Files the
-    // manifest does not hold (created by the run) are left out unless they are new test files.
-    private async Task<(HostTreeCopy Copy, string Failure)> RunStartCopyAsync(FeatureProofRequest request, CancellationToken ct)
+    private async Task<(FilePlan Plan, string Failure)> PlanAsync(FeatureProofRequest request, CancellationToken ct)
     {
         var contract = request.Contract;
-        var workingDir = contract.Environment.WorkingDir;
         var roots = TestEditRules.RootsOf(contract);
         if (roots is null || request.Snapshot is null)
         {
@@ -324,7 +332,7 @@ public sealed class FeatureProof : IFeatureProof
         }
 
         var manifest = FileBaseline.FromHashes(request.RunStartFiles);
-        var now = FileBaseline.Capture(workingDir, _ => true);
+        var now = FileBaseline.Capture(contract.Environment.WorkingDir, _ => true);
         if (manifest.IsOverEntryLimit || now.IsOverEntryLimit)
         {
             return (null, "the folder has too many files to rebuild the code from before the change");
@@ -341,15 +349,58 @@ public sealed class FeatureProof : IFeatureProof
             }
         }
 
-        var restore = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        foreach (var (path, hash) in manifest.Hashes.OrderBy(e => e.Key, StringComparer.Ordinal))
+        var snapshot = request.Snapshot;
+        bool IsNewTest(string path) => TestEditRules.IsUnderRoots(roots, path) && !snapshot.Contains(path);
+        var created = first.Where(e => !e.Value.ExistedBefore).Select(e => e.Key).ToHashSet(LedgerDiffSnapshotter.PathKeyComparer);
+        var inManifest = new HashSet<string>(manifest.Hashes.Keys, LedgerDiffSnapshotter.PathKeyComparer);
+        var stray = now.Hashes.Keys
+            .Where(p => !inManifest.Contains(p) && !created.Contains(p) && !IsNewTest(p))
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        return (new FilePlan(manifest, inManifest, now, first, created, IsNewTest, stray), null);
+    }
+
+    // The green copy: the end state, limited to the files the plan holds (the same rule as the
+    // red copy, so a file made outside the records is in neither).
+    private async Task<(HostTreeCopy Copy, string Failure)> EndStateCopyAsync(FeatureProofRequest request, CancellationToken ct)
+    {
+        var (plan, failure) = await PlanAsync(request, ct).ConfigureAwait(false);
+        if (plan is null)
         {
-            if (now.Hashes.TryGetValue(path, out var current) && string.Equals(current, hash, StringComparison.Ordinal))
+            return (null, failure);
+        }
+
+        var copy = HostTreeCopy.Create(request.Contract.Environment.WorkingDir, CopyPrefix, path => !plan.InEndState(path), out var copyFailure);
+        return copy is null ? (null, "a fresh copy of the code at the end could not be made: " + copyFailure) : (copy, null);
+    }
+
+    // The red copy: every file exactly as the run-start manifest records it, plus only the run's
+    // new test files. A file the end state still holds unchanged is copied; one the run changed is
+    // put back from its first before-image in the compensation log, and only when that image
+    // hashes to the manifest's entry. A file changed outside the log, one the log cannot put
+    // back, or any file made outside the records (Stray) leaves the red half unavailable: the two
+    // halves would not compare the same files, so nothing is proven.
+    private async Task<(HostTreeCopy Copy, string Failure)> RunStartCopyAsync(FeatureProofRequest request, CancellationToken ct)
+    {
+        var (plan, planFailure) = await PlanAsync(request, ct).ConfigureAwait(false);
+        if (plan is null)
+        {
+            return (null, planFailure);
+        }
+        if (plan.Stray.Count > 0)
+        {
+            return (null, $"'{plan.Stray[0]}' was made outside the task's records (by test code, say), and a test could depend on it, so the code from before and after the change cannot be compared");
+        }
+
+        var restore = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (var (path, hash) in plan.Manifest.Hashes.OrderBy(e => e.Key, StringComparer.Ordinal))
+        {
+            if (plan.Now.Hashes.TryGetValue(path, out var current) && string.Equals(current, hash, StringComparison.Ordinal))
             {
                 continue;
             }
 
-            var before = BeforeImage(first, path);
+            var before = BeforeImage(plan.FirstLogged, path);
             if (before is null || !string.Equals(Convert.ToHexString(SHA256.HashData(before)), hash, StringComparison.Ordinal))
             {
                 return (null, $"'{path}' changed in a way the task's records cannot undo (it is not as it was at the start), so the code from before the change cannot be rebuilt");
@@ -358,9 +409,7 @@ public sealed class FeatureProof : IFeatureProof
             restore[path] = before;
         }
 
-        var inManifest = new HashSet<string>(manifest.Hashes.Keys, LedgerDiffSnapshotter.PathKeyComparer);
-        bool IsNewTest(string path) => TestEditRules.IsUnderRoots(roots, path) && !request.Snapshot.Contains(path);
-        var copy = HostTreeCopy.Create(workingDir, CopyPrefix, path => !inManifest.Contains(path) && !IsNewTest(path), out var failure);
+        var copy = HostTreeCopy.Create(request.Contract.Environment.WorkingDir, CopyPrefix, path => !plan.InRunStart(path), out var failure);
         if (copy is null)
         {
             return (null, "the code from before the change could not be copied: " + failure);

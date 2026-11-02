@@ -223,8 +223,9 @@ internal static class SingleTestRun
             return true;
         }
 
+        // A nested class is Outer+Inner in the test's name and Outer.Inner in the stack.
         return !first.Contains(" : ", StringComparison.Ordinal)
-            && (top.StartsWith("at " + testClass + ".", StringComparison.Ordinal) || top.StartsWith("at " + testClass + "+", StringComparison.Ordinal));
+            && top.StartsWith("at " + testClass.Replace('+', '.') + ".", StringComparison.Ordinal);
     }
 
     // The class part of a test's full name (Namespace.Class).
