@@ -4,6 +4,7 @@ using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ledger;
 using AQueen.App.Engine.Exceptions;
+using AQueen.App.Engine.Ants.Ide;
 
 namespace AQueen.App.Engine.Runtime;
 
@@ -15,9 +16,18 @@ public sealed class ActionDispatcher : IActionDispatcher
 {
     private readonly Dictionary<ActionKind, IActionHandler> _handlers;
 
+    // ADR-0025 AD-1: null judges add-only contracts as if no run may add tests (fail closed).
+    private readonly ITestEditPolicy _testEdits;
+
     public ActionDispatcher(IEnumerable<IActionHandler> handlers)
+        : this(handlers, null)
+    {
+    }
+
+    public ActionDispatcher(IEnumerable<IActionHandler> handlers, ITestEditPolicy testEdits)
     {
         ArgumentNullException.ThrowIfNull(handlers);
+        _testEdits = testEdits;
         var byKind = new Dictionary<ActionKind, IActionHandler>();
         foreach (var h in handlers)
         {
@@ -29,9 +39,16 @@ public sealed class ActionDispatcher : IActionDispatcher
         _handlers = byKind;
     }
 
+    public Task<ActionResult> DispatchAsync(
+        AgentAction action,
+        ExecutionContract contract,
+        CancellationToken ct)
+        => DispatchAsync(action, contract, null, ct);
+
     public async Task<ActionResult> DispatchAsync(
         AgentAction action,
         ExecutionContract contract,
+        TestEditSnapshot testEdits,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(action);
@@ -71,6 +88,16 @@ public sealed class ActionDispatcher : IActionDispatcher
                 $"action input 'path' '{writePathEl.GetString()}' is a protected file and cannot be modified.");
         }
 
+        // 3c. Test-edit gate (ADR-0025 AD-1): under an add-only contract a new test file may be
+        // written, a test file that existed at run start and build configuration may not.
+        if (descriptor.ToolClass == ToolClass.Write
+            && action.Input.TryGetProperty("path", out var testPathEl)
+            && testPathEl.ValueKind == JsonValueKind.String)
+        {
+            EnforceTestEdits(contract, testEdits, testPathEl.GetString());
+            await EnforceNoTestHookAsync(action, contract, testEdits, testPathEl.GetString(), ct).ConfigureAwait(false);
+        }
+
         // 4. Forbidden-action gate.
         foreach (var forbidden in contract.ForbiddenActions)
         {
@@ -97,6 +124,64 @@ public sealed class ActionDispatcher : IActionDispatcher
             Output:     result.Output,
             Error:      result.Error,
             DurationMs: (int)stopwatch.ElapsedMilliseconds);
+    }
+
+    private void EnforceTestEdits(ExecutionContract contract, TestEditSnapshot testEdits, string path)
+    {
+        var verdict = _testEdits?.Classify(contract, testEdits, path)
+            ?? TestEditRules.Classify(contract, testEdits, path, addOnlyAllowed: false);
+        switch (verdict)
+        {
+            case TestPathClass.FrozenExistingTest:
+                throw new ContractViolationException(
+                    "frozen-test",
+                    $"'{path}' is a test file that was there when the task started; existing tests cannot be changed, renamed or deleted. Add a new test file instead.");
+            case TestPathClass.FrozenBuildConfig:
+                throw new ContractViolationException(
+                    "frozen-build-config",
+                    $"'{path}' is build configuration (a project, solution, props or targets file, test settings, or analyzer or style settings), which cannot be added or changed in this task.");
+        }
+    }
+
+    // AB#874: under an add-only contract a write may not add a test-framework hook to a C# file
+    // outside the test roots: in a single-project repo it would run before the old tests.
+    private async Task EnforceNoTestHookAsync(AgentAction action, ExecutionContract contract, TestEditSnapshot testEdits, string path, CancellationToken ct)
+    {
+        if (TestEditRules.RootsOf(contract) is null || !path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var content = await ContentAfterAsync(action, contract.Environment.WorkingDir, path, ct).ConfigureAwait(false);
+        var violation = _testEdits is null
+            ? TestEditRules.TestHookViolation(contract, testEdits, path, content)
+            : _testEdits.TestHookViolation(contract, testEdits, path, content);
+        if (violation is not null)
+        {
+            throw new ContractViolationException("test-hook", violation + ".");
+        }
+    }
+
+    // The file's content after the write, null when the write would fail anyway (the handler
+    // reports why).
+    private static async Task<string> ContentAfterAsync(AgentAction action, string workingDir, string path, CancellationToken ct)
+    {
+        switch (action.Kind)
+        {
+            case ActionKind.CreateFile:
+                return action.Input.GetProperty("content").GetString();
+            case ActionKind.EditFile:
+                return action.Input.GetProperty("newContent").GetString();
+            case ActionKind.ReplaceInFile:
+                if (!FileEditing.TryEnsureContained(workingDir, path, out var fullPath, out _) || !File.Exists(fullPath))
+                {
+                    return null;
+                }
+                var current = await File.ReadAllTextAsync(fullPath, ct).ConfigureAwait(false);
+                return FileEditing.ReplaceExactlyOnce(current, action.Input.GetProperty("oldString").GetString(), action.Input.GetProperty("newString").GetString()).Content;
+            default:
+                return null;
+        }
     }
 
     private static void EnforceBound(AgentAction action, BoundSpec bound, ExecutionContract contract)

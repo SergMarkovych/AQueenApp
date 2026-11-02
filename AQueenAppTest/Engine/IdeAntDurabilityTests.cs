@@ -157,6 +157,50 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task SignedJournal_AddOnlyRun_ForgedTestSnapshot_ResumeFailsClosed()
+        {
+            // AB#874: an add-only run's step-0 snapshot (the existing test files) is read through
+            // the signed journal's verified load. Run code empties it, so every existing test would
+            // count as new, and the host dies; the resume refuses the journal before any step.
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "App.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>").ConfigureAwait(false);
+            Directory.CreateDirectory(Path.Combine(_workingDir, "tests"));
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "CalculatorTests.cs"), "public class CalculatorTests { }").ConfigureAwait(false);
+            var runId = Ulid.New();
+            var planned = FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)).Plan("add a feature", _workingDir, runId);
+            var contract = planned with
+            {
+                Environment = planned.Environment with { TestCommand = ExitZeroCommand },
+                SuccessCriteria =
+                [
+                    .. planned.SuccessCriteria.Where(c => c.Check is ExistingFilesUnchangedCheck),
+                    new SuccessCriterion("never", "keeps the run going to step 2", new ExitCodeCheck(ExitZeroCommand, 1)),
+                ],
+                FailureConditions = [],
+                MaxSteps = 2,
+            };
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(_runsRoot);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => BuildAnt(new ScriptedGateway(killOnStep: 2), new SpyEditFileHandler(), runStore).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            var journalPath = Path.Combine(runStore.RunDirectory(runId), RunStore.JournalFileName);
+            var lines = (await File.ReadAllTextAsync(journalPath).ConfigureAwait(false)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var baselineIndex = Array.FindIndex(lines, l => JsonNode.Parse(l)["kind"].GetValue<string>() == "baseline");
+            var forged = JsonNode.Parse(lines[baselineIndex]).AsObject();
+            StringAssert.Contains(forged["resultJson"].GetValue<string>(), "tests/CalculatorTests.cs", "the snapshot holds the existing test");
+            forged["resultJson"] = "{}";
+            lines[baselineIndex] = forged.ToJsonString();
+            await File.WriteAllTextAsync(journalPath, string.Join('\n', lines) + "\n").ConfigureAwait(false);
+
+            var spyEdit2 = new SpyEditFileHandler();
+            var pass2Gateway = new ScriptedGateway(killOnStep: null);
+            await Assert.ThrowsExactlyAsync<JournalVerificationException>(
+                () => BuildAnt(pass2Gateway, spyEdit2, runStore).RunAsync(contract, null, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual(0, pass2Gateway.LiveCallCount, "nothing runs on a forged test snapshot");
+            Assert.AreEqual(0, spyEdit2.InvocationCount);
+        }
+
+        [TestMethod]
         [DataRow(0, DisplayName = "journal emptied")]
         [DataRow(1, DisplayName = "journal cut after the test-suite capture")]
         public async Task SignedJournal_CutAfterTheRunStarted_NeverRecapturesTheRunStartBaseline(int keptLines)

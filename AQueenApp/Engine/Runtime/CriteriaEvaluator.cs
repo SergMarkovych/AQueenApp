@@ -29,7 +29,21 @@ internal sealed class FileBaseline
         return new FileBaseline(new Dictionary<string, string>(hashes, StringComparer.Ordinal));
     }
 
+    // True when the tree was over the entry limit when this snapshot was taken.
+    public bool IsOverEntryLimit => _hashes.ContainsKey(TreeLimitKey);
+
     public static FileBaseline Capture(string root, string glob, int maxEntries = WorkingTree.MaxEntries)
+        => Capture(root, rel => GlobMatcher.Matches(rel, glob), rel => WorkingTree.LinkCouldHideMatch(rel, glob), maxEntries);
+
+    // ADR-0025 AD-1: the files the include predicate selects, by relative path. A link is
+    // recorded when it or anything under it could be selected.
+    public static FileBaseline Capture(string root, Func<string, bool> include, int maxEntries = WorkingTree.MaxEntries)
+    {
+        ArgumentNullException.ThrowIfNull(include);
+        return Capture(root, include, rel => include(rel) || include(rel + "/x"), maxEntries);
+    }
+
+    private static FileBaseline Capture(string root, Func<string, bool> include, Func<string, bool> linkCouldHide, int maxEntries)
     {
         var fullRoot = Path.GetFullPath(root);
         var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -58,14 +72,14 @@ internal sealed class FileBaseline
                 // link's path (WorkingTree), and an in-root file target is hashed with it.
                 if (entry.LinkTarget is not null)
                 {
-                    if (WorkingTree.LinkCouldHideMatch(rel, glob))
+                    if (linkCouldHide(rel))
                     {
                         hashes[rel] = entry.FullPath is { } target && File.Exists(target)
                             ? LinkHashPrefix + entry.LinkTarget + "|" + HashFile(target)
                             : LinkHashPrefix + entry.LinkTarget;
                     }
                 }
-                else if (GlobMatcher.Matches(rel, glob))
+                else if (include(rel))
                 {
                     hashes[rel] = HashFile(entry.FullPath!);
                 }
@@ -121,8 +135,22 @@ internal static class CriteriaEvaluator
         {
             return await commands.PassesAsync(exitCode, ct).ConfigureAwait(false);
         }
+        if (check is ExistingFilesUnchangedCheck existing)
+        {
+            return ExistingFilesFailure(existing, testBaseline, workingDir) is null;
+        }
 
         return check is FileUnchangedCheck fileUnchanged
             && !testBaseline.HasChanged(workingDir, fileUnchanged.Glob);
+    }
+
+    // ADR-0025 AD-1: why an ExistingFilesUnchangedCheck fails against the run-start snapshot, in
+    // words the owner can read; null when it passes.
+    public static string ExistingFilesFailure(ExistingFilesUnchangedCheck check, FileBaseline runStart, string workingDir)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+        return string.IsNullOrWhiteSpace(check.Glob)
+            ? "the check names no test folder"
+            : TestEditRules.ExistingFilesChange(runStart, workingDir, check.Glob);
     }
 }

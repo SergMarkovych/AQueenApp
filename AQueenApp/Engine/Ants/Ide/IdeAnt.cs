@@ -83,6 +83,10 @@ public sealed class IdeAnt : IExecutionAnt
     // AB#868: the journal kind of one assertion canary run, suffixed with the command.
     private const string AssertionCanaryKind = "assertion-canary ";
 
+    // AB#874: the journal kind of one old-suite run (the command on a copy without the test files
+    // an add-only run added), suffixed with the command.
+    private const string OldSuiteRunKind = "old-suite-run ";
+
     // ADR-0025 D2: the journal kind (at step 0) of the task kind and prompt template the run is
     // sealed with.
     internal const string TaskKindSealKind = "task-kind-seal";
@@ -131,6 +135,9 @@ public sealed class IdeAnt : IExecutionAnt
     // ADR-0025 D3: the prompt template of the run's task kind, resolved once per run.
     private readonly IAntPromptTemplateResolver _prompts;
 
+    // ADR-0025 AD-1: whether the contract lets the run add tests (null: the contract alone says).
+    private readonly ITestEditPolicy? _testEditPolicy;
+
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
     // (the pure-spine path stays byte-identical — the delegate is never called).
@@ -167,10 +174,11 @@ public sealed class IdeAnt : IExecutionAnt
         IProcessLauncher? processLauncher = null,
         IKnownTestsLister? knownTestsLister = null,
         IRunStartBaseline? runStartBaseline = null,
-        IAntPromptTemplateResolver? promptTemplates = null)
+        IAntPromptTemplateResolver? promptTemplates = null,
+        ITestEditPolicy? testEditPolicy = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
             inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
-            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline, promptTemplates)
+            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline, promptTemplates, testEditPolicy)
     {
     }
 
@@ -228,7 +236,8 @@ public sealed class IdeAnt : IExecutionAnt
         IProcessLauncher? processLauncher = null,
         IKnownTestsLister? knownTestsLister = null,
         IRunStartBaseline? runStartBaseline = null,
-        IAntPromptTemplateResolver? promptTemplates = null)
+        IAntPromptTemplateResolver? promptTemplates = null,
+        ITestEditPolicy? testEditPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -253,6 +262,7 @@ public sealed class IdeAnt : IExecutionAnt
         _runStartBaseline = runStartBaseline ?? new JournaledRunStartBaseline(
             runStore, _launcher, knownTestsLister ?? new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, _launcher), _criterionRunTimeout);
         _prompts = promptTemplates ?? FixBugPrompts.Instance;
+        _testEditPolicy = testEditPolicy;
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -318,7 +328,7 @@ public sealed class IdeAnt : IExecutionAnt
     // flag say now. A sealed feature run whose flag was turned off throws (For) before any step.
     private async Task<IAntPromptTemplate> SealedPromptsAsync(ExecutionContract contract, CancellationToken ct)
     {
-        var testsCanBeAdded = ContractTestAdditions.Allowed(contract);
+        var testsCanBeAdded = ContractTestAdditions.Allowed(contract, _testEditPolicy);
         var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
         var (seal, _) = await journal
             .RunActivityAsync(0, TaskKindSealKind, _ =>
@@ -392,17 +402,15 @@ public sealed class IdeAnt : IExecutionAnt
             .RunAsync(ProcessLaunch.ForCommand(contract.Environment.TestCommand, workingDir, _criterionRunTimeout), ct)
             .ConfigureAwait(false);
 
-        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
         var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
         var suiteBaseline = (await RunStartAsync(contract, ct).ConfigureAwait(false)).Suite;
         var (baselineHashes, _) = await journal
             .RunStartActivityAsync("baseline",
-                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
-                    FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
+                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(CaptureRunStartFiles(contract, workingDir).Hashes),
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline), testBaseline, workingDir, ct).ConfigureAwait(false);
+        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline)), testBaseline, workingDir, ct).ConfigureAwait(false);
 
         if (!AllPass(criteria))
         {
@@ -477,7 +485,6 @@ public sealed class IdeAnt : IExecutionAnt
         var verify = await _launcher
             .RunAsync(ProcessLaunch.ForCommand(contract.Environment.TestCommand, workingDir, _criterionRunTimeout), ct)
             .ConfigureAwait(false);
-        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
         // Re-verify the tests-untouched criterion against the ORIGINAL run-start
         // baseline (journaled at step 0 by RunCoreAsync), NOT a fresh post-delegate
         // capture: a delegate that edited a test to force a pass would otherwise be
@@ -486,12 +493,11 @@ public sealed class IdeAnt : IExecutionAnt
         var suiteBaseline = (await RunStartAsync(contract, ct).ConfigureAwait(false)).Suite;
         var (baselineHashes, _) = await escalationJournal
             .RunStartActivityAsync("baseline",
-                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
-                    FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
+                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(CaptureRunStartFiles(contract, workingDir).Hashes),
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline), testBaseline, workingDir, ct).ConfigureAwait(false);
+        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline)), testBaseline, workingDir, ct).ConfigureAwait(false);
 
         if (!AllPass(criteria))
         {
@@ -560,14 +566,15 @@ public sealed class IdeAnt : IExecutionAnt
         // pre-edit baseline instead of recapturing from the already-mutated working
         // dir — otherwise FileUnchangedCheck could yield opposite results fresh vs
         // resumed. Captured live once, then replayed deterministically on resume.
-        var fileUnchangedGlob = FindFileUnchangedGlob(contract);
+        // ADR-0025 AD-1: an add-only contract snapshots its test roots and the build configuration
+        // instead, and its writes are judged against that snapshot.
         var (baselineHashes, _) = await journal
             .RunStartActivityAsync("baseline",
-                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
-                    FileBaseline.Capture(workingDir, fileUnchangedGlob).Hashes),
+                _ => Task.FromResult<IReadOnlyDictionary<string, string>>(CaptureRunStartFiles(contract, workingDir).Hashes),
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
+        var testEdits = TestEditSnapshot.From(contract, testBaseline);
 
         // AB#849: the step-0 captures are journaled; mark on the signed ledger, with the journal
         // head, that the run has started, before any step-1 activity can run edited code.
@@ -592,7 +599,7 @@ public sealed class IdeAnt : IExecutionAnt
 
         // AB#881: the tree generation lastTestExitCode was recorded at.
         var lastTestExitCodeGeneration = treeGeneration.Value;
-        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration);
+        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits);
 
         var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
@@ -951,7 +958,7 @@ public sealed class IdeAnt : IExecutionAnt
             {
                 (actionResult, actionReplayed) = await journal
                     .RunActivityAsync(step, "action",
-                        token => _dispatcher.DispatchAsync(action, contract, token), ct)
+                        token => _dispatcher.DispatchAsync(action, contract, testEdits, token), ct)
                     .ConfigureAwait(false);
             }
             catch (ContractViolationException cve)
@@ -971,7 +978,7 @@ public sealed class IdeAnt : IExecutionAnt
             // command runs no longer describe it.
             if (!IsReadOnlyAction(action.Kind))
             {
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits);
             }
 
             // Verify: VerificationRules that apply to this action kind.
@@ -1002,7 +1009,7 @@ public sealed class IdeAnt : IExecutionAnt
                     .ConfigureAwait(false);
                 lastTestExitCode = verifyResult.ExitCode;
                 lastTestExitCodeGeneration = treeGeneration.Value;
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits);
                 var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
                     rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
@@ -1397,6 +1404,14 @@ public sealed class IdeAnt : IExecutionAnt
     private static string ValidWireNames()
         => string.Join(", ", Enum.GetValues<ActionKind>().Select(WireName));
 
+    internal static FileBaseline CaptureRunStartFiles(ExecutionContract contract, string workingDir)
+    {
+        var testRoots = TestEditRules.RootsOf(contract);
+        return testRoots is null
+            ? FileBaseline.Capture(workingDir, FindFileUnchangedGlob(contract))
+            : TestEditRules.CaptureRunStart(workingDir, testRoots);
+    }
+
     private static string FindFileUnchangedGlob(ExecutionContract contract)
     {
         foreach (var criterion in contract.SuccessCriteria)
@@ -1506,11 +1521,22 @@ public sealed class IdeAnt : IExecutionAnt
         (int? ExitCode, int Generation) testExitCode,
         Func<TimeSpan> runTimeout,
         TestSuiteBaseline suite,
-        TreeGeneration generation)
+        TreeGeneration generation,
+        TestEditSnapshot testEdits)
     {
         var workingDir = contract.Environment.WorkingDir;
         var madeAt = generation.Value;
-
+        var testRoots = TestEditRules.RootsOf(contract);
+        Func<string, CancellationToken, Task<CriterionRun>> oldSuite = testRoots is null
+            ? null
+            : async (command, token) =>
+            {
+                var (run, _) = await journal
+                    .RunActivityAsync(step, generation.JournalKindOf(OldSuiteRunKind, command, madeAt),
+                        t => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, runTimeout(), t), token)
+                    .ConfigureAwait(false);
+                return run;
+            };
         return CriterionCommands.For(contract, testExitCode.ExitCode, async (command, token) =>
         {
             var (run, _) = await journal
@@ -1525,7 +1551,7 @@ public sealed class IdeAnt : IExecutionAnt
                     t => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
-        }, generation, testExitCode.Generation);
+        }, generation, testExitCode.Generation, oldSuite);
     }
 
     // AB#766: the run's latest run-start capture (one per point; the Live compile may have made
@@ -1542,12 +1568,16 @@ public sealed class IdeAnt : IExecutionAnt
             ct);
 
     // Terminal re-verify and escalation run after the loop, bounded by the cap alone.
-    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite)
+    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite, TestEditSnapshot testEdits)
     {
         var workingDir = contract.Environment.WorkingDir;
+        var testRoots = TestEditRules.RootsOf(contract);
         return CriterionCommands.For(contract, testExitCode,
             (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token), suite,
-            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), _criterionRunTimeout, token));
+            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), _criterionRunTimeout, token),
+            oldSuite: testRoots is null
+                ? null
+                : (command, token) => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, _criterionRunTimeout, token));
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
@@ -1564,7 +1594,14 @@ public sealed class IdeAnt : IExecutionAnt
         {
             var pass = await CriteriaEvaluator.PassesAsync(criterion.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
             // AB#868: a failed command criterion keeps the grader's reason (AB#861 / AB#868).
-            var reason = !pass && criterion.Check is ExitCodeCheck exitCode ? criterionCommands.FailureOf(exitCode) : null;
+            var reason = pass
+                ? null
+                : criterion.Check switch
+                {
+                    ExitCodeCheck exitCode => criterionCommands.FailureOf(exitCode),
+                    ExistingFilesUnchangedCheck existing => CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir),
+                    _ => null,
+                };
             results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail, reason));
         }
         return results;
@@ -1580,6 +1617,11 @@ public sealed class IdeAnt : IExecutionAnt
             // A FileUnchangedCheck used as a failure trigger fires when the files HAVE changed.
             if (condition.Trigger is FileUnchangedCheck fileUnchanged
                 && testBaseline.HasChanged(workingDir, fileUnchanged.Glob))
+            {
+                return true;
+            }
+            if (condition.Trigger is ExistingFilesUnchangedCheck existing
+                && CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir) is not null)
             {
                 return true;
             }

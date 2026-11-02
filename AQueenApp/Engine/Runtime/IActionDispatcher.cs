@@ -13,4 +13,14 @@ public interface IActionDispatcher
         AgentAction action,
         ExecutionContract contract,
         CancellationToken ct);
+
+    // ADR-0025 AD-1: testEdits is the run-start snapshot an add-only contract's writes are judged
+    // against (null when there is none). An implementation that ignores it judges every write
+    // as if there were none, so no test-root path counts as new.
+    Task<ActionResult> DispatchAsync(
+        AgentAction action,
+        ExecutionContract contract,
+        TestEditSnapshot testEdits,
+        CancellationToken ct)
+        => DispatchAsync(action, contract, ct);
 }

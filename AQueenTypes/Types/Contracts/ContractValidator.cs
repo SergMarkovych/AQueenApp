@@ -44,11 +44,11 @@ public static class ContractValidator
         // failure mode): a contract that declares success criteria but makes
         // NONE of them machine-checkable can never be mechanically verified, so
         // a "success" is unfalsifiable. Block execution. Machine-checkable =
-        // ExitCodeCheck / FileUnchangedCheck / ReferenceTestsCheck; DomainCheck
+        // ExitCodeCheck / FileUnchangedCheck / ExistingFilesUnchangedCheck / ReferenceTestsCheck; DomainCheck
         // (and any unrecognized CheckSpec) is not. Empty SuccessCriteria does
         // NOT trigger this (matches the reference rule `if crits and not machine`).
         var fullHasMachineCheckable = contract.SuccessCriteria.Any(c =>
-            c.Check is ExitCodeCheck or FileUnchangedCheck or ReferenceTestsCheck);
+            c.Check is ExitCodeCheck or FileUnchangedCheck or ExistingFilesUnchangedCheck or ReferenceTestsCheck);
         if (contract.SuccessCriteria.Count > 0 && !fullHasMachineCheckable)
         {
             violations.Add(
@@ -64,7 +64,7 @@ public static class ContractValidator
         // above: only fires when the full set HAS a machine-checkable criterion but
         // all such criteria are holdout — the case the spec-smell rule cannot see.
         var visibleHasMachineCheckable = contract.ProducerVisibleCriteria().Any(c =>
-            c.Check is ExitCodeCheck or FileUnchangedCheck or ReferenceTestsCheck);
+            c.Check is ExitCodeCheck or FileUnchangedCheck or ExistingFilesUnchangedCheck or ReferenceTestsCheck);
         if (fullHasMachineCheckable && !visibleHasMachineCheckable)
         {
             violations.Add(

@@ -45,6 +45,7 @@ public sealed class Planner
     private readonly Duration _timeout;
     private readonly string _costBudgetUsd;
     private readonly IReferenceTestsPolicy _referenceTestsPolicy;
+    private readonly ITestEditPolicy? _testEditPolicy;
     private readonly ILogger<Planner> _logger;
 
     public Planner()
@@ -92,9 +93,25 @@ public sealed class Planner
         IOptions<ContractBudgetOptions>? budgets,
         IReferenceTestsPolicy? referenceTestsPolicy,
         ILogger<Planner>? logger)
+        : this(clock, packs, acceptancePolicy, budgets, referenceTestsPolicy, logger, null)
+    {
+    }
+
+    // DI resolves this greediest ctor. ADR-0025 AD-1: the test-edit policy decides from the run's
+    // task kind and FeatureTasks:Enabled whether its contract takes add-only tests; null keeps
+    // every contract on the policy its caller asked for, as before task kinds existed.
+    public Planner(
+        TimeProvider clock,
+        IEnumerable<IDomainPack> packs,
+        IOptions<AcceptancePolicy>? acceptancePolicy,
+        IOptions<ContractBudgetOptions>? budgets,
+        IReferenceTestsPolicy? referenceTestsPolicy,
+        ILogger<Planner>? logger,
+        ITestEditPolicy? testEditPolicy)
     {
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(packs);
+        _testEditPolicy = testEditPolicy;
         _referenceTestsPolicy = referenceTestsPolicy ?? ReferenceTestsPolicy.Disabled;
         _logger = logger ?? NullLogger<Planner>.Instance;
         var budget = budgets?.Value ?? new ContractBudgetOptions();
@@ -131,8 +148,19 @@ public sealed class Planner
         // copied into tests/ at run end by ReferenceTestsRunner and scored
         // via `dotnet test` exit code. tests-untouched is dropped because
         // authoring tests is the expected workflow for these fixtures.
+        // ADR-0025 AD-1: an add-only contract freezes the existing tests by hash instead
+        // (BuildContract), so tests-untouched would refuse the new tests it allows.
+        var testEdits = EffectiveTestEdits(workingDir, runId, TestEditPolicy.Frozen, isAmbiguousGoal, out var testRoots);
         SuccessCriterion[] successCriteria = isAmbiguousGoal && fixtureMarker is not null
             ? [ReferenceCriterion(fixtureMarker)]
+            : testEdits == TestEditPolicy.AddOnlyInTestRoots
+            ?
+            [
+                new SuccessCriterion(
+                    "tests-pass",
+                    "dotnet test exits 0",
+                    new ExitCodeCheck("dotnet test", 0) { RequireBaselineTests = true }),
+            ]
             :
             [
                 // AB#861: exit 0 alone passes when build config compiles the tests out.
@@ -149,7 +177,7 @@ public sealed class Planner
         // Domain-pack criteria + the unregistered-pack guard are applied inside
         // BuildContract so the ContractCompiler (which also calls BuildContract)
         // gets identical domain handling — single source of truth for the scaffold.
-        return BuildContract(goal, workingDir, runId, domain, successCriteria, fixtureMarker, TestEditPolicy.Frozen);
+        return BuildContract(goal, workingDir, runId, domain, successCriteria, fixtureMarker, testEdits, testRoots);
     }
 
     // ADR-0022 §7: pinned criteria the compiler may add to but never remove (domain rules are pinned in BuildContract).
@@ -187,7 +215,44 @@ public sealed class Planner
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
         ArgumentNullException.ThrowIfNull(successCriteria);
-        return BuildContract(goal, workingDir, runId, domain, successCriteria, ReadAdmittedFixtureMarker(workingDir, runId), testEdits);
+        var fixtureMarker = ReadAdmittedFixtureMarker(workingDir, runId);
+        var effective = EffectiveTestEdits(workingDir, runId, testEdits, fixtureMarker?.IsAmbiguousGoal ?? false, out var testRoots);
+        return BuildContract(goal, workingDir, runId, domain, successCriteria, fixtureMarker, effective, testRoots);
+    }
+
+    // ADR-0025 AD-1: the test-edit policy a contract of this run is built with. The policy may
+    // replace what the caller asked for: an "Add a feature" run with the flag on gets
+    // AddOnlyInTestRoots whatever the goal's wording. AddOnlyInTestRoots needs a test root; with
+    // none, or for an ambiguous-goal fixture, the run gets no add-only allowance (Frozen).
+    internal TestEditPolicy EffectiveTestEdits(string workingDir, Ulid runId, TestEditPolicy requested)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
+        return EffectiveTestEdits(workingDir, runId, requested, TryReadFixtureMarker(workingDir)?.IsAmbiguousGoal ?? false, out _);
+    }
+
+    private TestEditPolicy EffectiveTestEdits(string workingDir, Ulid runId, TestEditPolicy requested, bool isAmbiguousGoal, out string testRoots)
+    {
+        testRoots = null;
+        var policy = _testEditPolicy?.For(runId, requested) ?? requested;
+        if (policy != TestEditPolicy.AddOnlyInTestRoots)
+        {
+            return policy;
+        }
+        if (isAmbiguousGoal)
+        {
+            return TestEditPolicy.Frozen;
+        }
+
+        var roots = TestRootsGlob(workingDir);
+        if (string.IsNullOrEmpty(roots))
+        {
+            _logger.LogInformation(
+                "Run {RunId}: no test project was found in the working dir, so the run gets no add-only test allowance and its tests stay frozen.",
+                runId);
+            return TestEditPolicy.Frozen;
+        }
+        testRoots = roots;
+        return policy;
     }
 
     private ExecutionContract BuildContract(
@@ -197,9 +262,26 @@ public sealed class Planner
         DomainContext domain,
         IReadOnlyList<SuccessCriterion> successCriteria,
         FixtureMarker? fixtureMarker,
-        TestEditPolicy testEdits)
+        TestEditPolicy testEdits,
+        string testRoots)
     {
         var isAmbiguousGoal = fixtureMarker?.IsAmbiguousGoal ?? false;
+
+        // ADR-0025 AD-1: the existing tests and build configuration are frozen by content hash
+        // against the run-start snapshot, and new files may be added in the test roots. Goes
+        // first because IdeAnt snapshots the first freeze criterion.
+        var featureTests = testEdits == TestEditPolicy.AddOnlyInTestRoots && !isAmbiguousGoal && !string.IsNullOrEmpty(testRoots);
+        if (featureTests)
+        {
+            successCriteria =
+            [
+                new SuccessCriterion(
+                    ExistingTestsUnchangedId,
+                    "no test file that existed at the start is changed, renamed or deleted, and no build configuration file is added, changed or deleted",
+                    new ExistingFilesUnchangedCheck(testRoots)),
+                .. WithOldSuiteVerdict(successCriteria),
+            ];
+        }
 
         // ADR-0022 §8 (AB#520): existing test files stay frozen, new ones may be added.
         // The freeze goes first because IdeAnt baselines the first FileUnchanged glob.
@@ -256,7 +338,15 @@ public sealed class Planner
         var createdAt = _clock.GetUtcNow();
         var frozenTestsGlob = addOnlyTests ? existingTests : "tests/**";
 
-        FailureCondition[] failureConditions = isAmbiguousGoal || frozenTestsGlob.Length == 0
+        FailureCondition[] failureConditions = featureTests
+            ?
+            [
+                new FailureCondition(
+                    "edit-test",
+                    "an existing test file or a build configuration file changed",
+                    new ExistingFilesUnchangedCheck(testRoots)),
+            ]
+            : isAmbiguousGoal || frozenTestsGlob.Length == 0
             ? []
             :
             [
@@ -272,6 +362,13 @@ public sealed class Planner
         if (addOnlyTests && editableGlob != "**")
         {
             editableGlob += ",tests/**";
+        }
+
+        // ADR-0025 AD-1: the test roots join the bound so a new test file can be written there;
+        // ITestEditPolicy refuses, at dispatch, a write to a test file that existed at run start.
+        if (featureTests && editableGlob != "**")
+        {
+            editableGlob += "," + testRoots;
         }
         ActionDescriptor[] allowedActions =
         [
@@ -303,7 +400,7 @@ public sealed class Planner
             new ActionDescriptor(ActionKind.AskOwner, AskOwnerSchema(), [], ToolClassFor(ActionKind.AskOwner)),
         ];
 
-        ForbiddenAction[] forbiddenActions = isAmbiguousGoal || frozenTestsGlob.Length == 0
+        ForbiddenAction[] forbiddenActions = featureTests || isAmbiguousGoal || frozenTestsGlob.Length == 0
             ? []
             : [.. allowedActions.Where(IsPathTargetingWriteTool).Select(a => ForbiddenUnderTests(a.Kind, frozenTestsGlob))];
 
@@ -385,6 +482,35 @@ public sealed class Planner
     }
 
     internal const string ExistingTestsUnchangedId = "tests-existing-unchanged";
+
+    internal const string TestsPassId = "tests-pass";
+
+    private const string OldSuiteFallbackId = "existing-tests-pass";
+
+    // ADR-0025 AD-1 (AB#874): an add-only contract grades the old suite by test id against the
+    // run-start baseline, and again without the run's new test files (CriterionCommands). Every
+    // plain "dotnet test" exit-0 criterion gets RequireBaselineTests; with none, tests-pass is added.
+    private static List<SuccessCriterion> WithOldSuiteVerdict(IReadOnlyList<SuccessCriterion> criteria)
+    {
+        var plain = TestBaseline.NormalizeCommand(PlannedTestCommand);
+        var upgraded = criteria
+            .Select(c => c.Check is ExitCodeCheck { Expected: 0 } e && !string.IsNullOrWhiteSpace(e.Command) && string.Equals(TestBaseline.NormalizeCommand(e.Command), plain, StringComparison.Ordinal)
+                ? c with { Check = e with { RequireBaselineTests = true } }
+                : c)
+            .ToList();
+        if (upgraded.Exists(c => c.Check is ExitCodeCheck { RequireBaselineTests: true, Expected: 0 } e
+            && !string.IsNullOrWhiteSpace(e.Command)
+            && string.Equals(TestBaseline.NormalizeCommand(e.Command), plain, StringComparison.Ordinal)))
+        {
+            return upgraded;
+        }
+
+        var id = upgraded.Exists(c => string.Equals(c.Id, TestsPassId, StringComparison.Ordinal)) ? OldSuiteFallbackId : TestsPassId;
+        upgraded.Add(new SuccessCriterion(id, "dotnet test exits 0 and every test there at the start still runs and passes", new ExitCodeCheck(PlannedTestCommand, 0) { RequireBaselineTests = true }));
+        return upgraded;
+    }
+
+    private const string PlannedTestCommand = "dotnet test";
 
     // OR-glob of the files under tests/; "" when there are none, null (keep tests/ frozen) when one cannot be globbed.
     internal static string ExistingTestsGlob(string workingDir)
@@ -507,15 +633,11 @@ public sealed class Planner
         try
         {
             var roots = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (var csproj in Directory.EnumerateFiles(workingDir, "*.csproj", SearchOption.AllDirectories))
+            foreach (var project in DiscoverProjects(workingDir))
             {
-                var dir = Path.GetDirectoryName(csproj);
-                if (dir is null) { continue; }
+                if (project.IsBuildOutput || project.IsTestByLayout) { continue; }
 
-                var relativeDir = Path.GetRelativePath(workingDir, dir).Replace('\\', '/');
-                if (IsExcludedProject(csproj, relativeDir)) { continue; }
-
-                roots.Add(relativeDir is "." or "" ? "**" : relativeDir + "/**");
+                roots.Add(project.RelativeDir is "." or "" ? "**" : project.RelativeDir + "/**");
             }
 
             return roots.Count == 0 ? "src/**" : string.Join(',', roots);
@@ -537,21 +659,7 @@ public sealed class Planner
     {
         try
         {
-            var count = 0;
-            foreach (var csproj in Directory.EnumerateFiles(workingDir, "*.csproj", SearchOption.AllDirectories))
-            {
-                var dir = Path.GetDirectoryName(csproj);
-                if (dir is null) { continue; }
-
-                var relativeDir = Path.GetRelativePath(workingDir, dir).Replace('\\', '/');
-                if (IsBuildOutput(relativeDir)) { continue; }
-
-                if (IsExcludedProject(csproj, relativeDir) || DeclaresTests(File.ReadAllText(csproj)))
-                {
-                    count++;
-                }
-            }
-            return count;
+            return DiscoverProjects(workingDir).Count(IsTestProject);
         }
         catch (IOException)
         {
@@ -562,6 +670,67 @@ public sealed class Planner
             return null;
         }
     }
+
+    // ADR-0025 AD-1 (b): the test roots, from the same discovery as the editable glob and
+    // CountTestProjects: one "<dir>/**" per test project. A test project at the working-dir root
+    // holds production code too, so its root is its top-level tests folder (the folder the layout
+    // rule above treats as tests), and nothing when it has none. "" when there is no test root,
+    // null when the layout cannot be read; either way the run gets no add-only allowance.
+    internal static string TestRootsGlob(string workingDir)
+    {
+        try
+        {
+            var roots = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var project in DiscoverProjects(workingDir).Where(IsTestProject))
+            {
+                if (project.RelativeDir is not ("." or ""))
+                {
+                    roots.Add(project.RelativeDir + "/**");
+                    continue;
+                }
+
+                var testsDir = Directory.EnumerateDirectories(workingDir)
+                    .Select(Path.GetFileName)
+                    .FirstOrDefault(name => string.Equals(name, "tests", StringComparison.OrdinalIgnoreCase));
+                if (testsDir is not null)
+                {
+                    roots.Add(testsDir + "/**");
+                }
+            }
+
+            return roots.Any(r => r[..^"/**".Length].Contains(',', StringComparison.Ordinal)) ? null : string.Join(',', roots);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private sealed record DiscoveredProject(string CsprojPath, string RelativeDir, bool IsBuildOutput, bool IsTestByLayout);
+
+    // Every .csproj under workingDir with its directory relative to it, whether that directory is
+    // build output, and whether the layout marks it a test project (under tests/, or "Test" in the
+    // project or folder name). Throws IOException / UnauthorizedAccessException like the walk.
+    private static List<DiscoveredProject> DiscoverProjects(string workingDir)
+    {
+        var projects = new List<DiscoveredProject>();
+        foreach (var csproj in Directory.EnumerateFiles(workingDir, "*.csproj", SearchOption.AllDirectories))
+        {
+            var dir = Path.GetDirectoryName(csproj);
+            if (dir is null) { continue; }
+
+            var relativeDir = Path.GetRelativePath(workingDir, dir).Replace('\\', '/');
+            projects.Add(new DiscoveredProject(csproj, relativeDir, IsBuildOutput(relativeDir), IsExcludedProject(csproj, relativeDir)));
+        }
+        return projects;
+    }
+
+    private static bool IsTestProject(DiscoveredProject project)
+        => !project.IsBuildOutput && (project.IsTestByLayout || DeclaresTests(File.ReadAllText(project.CsprojPath)));
 
     private static readonly string[] TestProjectMarkers =
     [
