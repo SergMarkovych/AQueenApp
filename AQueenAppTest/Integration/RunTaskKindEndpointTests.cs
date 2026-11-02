@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
 using AQueen.App.Data;
+using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Deliberation;
 using AQueen.Dto;
 using AQueen.Helper;
@@ -59,6 +60,7 @@ namespace AQueen.Tests.Integration
         {
             // Arrange
             Start(featureTasksEnabled: true);
+            WithTestProject(_root);
             var request = Request("add a discount code", TaskKindNames.AddFeature);
 
             // Act
@@ -126,6 +128,7 @@ namespace AQueen.Tests.Integration
         {
             // Arrange
             Start(featureTasksEnabled: true);
+            WithTestProject(_root);
             var parent = await _runs.StartRunAsync(Request("add a discount code", TaskKindNames.AddFeature));
             var inherit = Request("also cap the discount at 50%", kind: null);
             inherit.FollowsRunId = parent.RunId;
@@ -146,6 +149,7 @@ namespace AQueen.Tests.Integration
         {
             // Arrange
             Start(featureTasksEnabled: true);
+            WithTestProject(_root);
             var key = $"test-{Guid.NewGuid():N}";
             await _runs.StartRunAsync(Request("add a discount code", TaskKindNames.AddFeature), key);
             using var repeat = new HttpRequestMessage(HttpMethod.Post, new Uri("/api/runs", UriKind.Relative))
@@ -159,6 +163,154 @@ namespace AQueen.Tests.Integration
 
             // Assert
             Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode);
+        }
+
+        // AB#884 (ADR-0025 D2): with no test project a new feature can never be proven, so the
+        // start is refused in plain words and nothing is registered or spent.
+        [TestMethod]
+        public async Task PostRun_AddFeatureInAFolderWithoutATestProject_Returns400_AndRegistersNothing()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            Write(_root, "src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("add a discount code", TaskKindNames.AddFeature));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.NoTestProject, error.Code);
+            Assert.AreEqual("This folder has no test project, so a new feature can't be proven. Add a test project, or choose Fix a bug.", error.Message);
+            Assert.AreEqual(0, RunsIn(_root));
+        }
+
+        // A root project that references a test framework but has no tests/ folder gives no test
+        // root: the refusal says what is missing there rather than "no test project".
+        [TestMethod]
+        public async Task PostRun_AddFeatureWithARootTestProjectWithoutATestsFolder_Returns400_SayingWhatIsMissing()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            Write(_root, "App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>");
+            Write(_root, "CalcTests.cs", "class CalcTests { }");
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("add a discount code", TaskKindNames.AddFeature));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.NoTestProject, error.Code);
+            Assert.AreEqual(
+                "This folder's test project has no tests/ folder for new test files, so a new feature can't be proven. Add a tests/ folder or a separate test project, or choose Fix a bug.",
+                error.Message);
+            Assert.AreEqual(0, RunsIn(_root));
+        }
+
+        [TestMethod]
+        public async Task PostRun_AddFeatureInAFolderWithATestProject_IsAccepted()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            Write(_root, "src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            Write(_root, "src/Specs/Specs.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>");
+
+            // Act
+            var started = await _runs.StartRunAsync(Request("add a discount code", TaskKindNames.AddFeature));
+
+            // Assert
+            Assert.AreEqual(TaskKind.AddFeature, (await _runs.GetRunAsync(started.RunId)).Kind);
+        }
+
+        // A project file that cannot be read leaves it unknown whether the folder has tests: refused.
+        [TestMethod]
+        public async Task PostRun_AddFeatureWhenTheLayoutCannotBeRead_Returns400()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            WithTestProject(_root);
+            Write(_root, "src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            using var locked = new FileStream(Path.Combine(_root, "src", "App", "App.csproj"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("add a discount code", TaskKindNames.AddFeature));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.NoTestProject, error.Code);
+            StringAssert.StartsWith(error.Message, "could not find a test project: ");
+            Assert.AreEqual(0, RunsIn(_root));
+        }
+
+        [TestMethod]
+        public async Task PostRun_FollowUpInheritingAddFeature_IntoAFolderWithoutTests_Returns400()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            var withTests = Path.Combine(_root, "with-tests");
+            var withoutTests = Path.Combine(_root, "without-tests");
+            WithTestProject(withTests);
+            Write(withoutTests, "App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            var parent = await _runs.StartRunAsync(new RunRequestDto { Goal = "add a discount code", WorkingDir = withTests, Kind = TaskKindNames.AddFeature });
+            var followUp = new RunRequestDto { Goal = "also cap the discount", WorkingDir = withoutTests, FollowsRunId = parent.RunId };
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), followUp);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.AreEqual(RunErrorCodes.NoTestProject, (await response.Content.ReadFromJsonAsync<ResultError>()).Code);
+            Assert.AreEqual(0, RunsIn(withoutTests));
+        }
+
+        // Fixing a bug needs no new tests: a folder without a test project starts as before.
+        [TestMethod]
+        [DataRow(TaskKindNames.FixBug)]
+        [DataRow(null)]
+        public async Task PostRun_FixBugInAFolderWithoutATestProject_IsAccepted(string kind)
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            Write(_root, "App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+            // Act
+            var started = await _runs.StartRunAsync(Request("fix the rounding", kind));
+
+            // Assert
+            Assert.AreEqual(TaskKind.FixBug, (await _runs.GetRunAsync(started.RunId)).Kind);
+        }
+
+        // With the flag off, "add-feature" is still refused as turned off, before any folder probe.
+        [TestMethod]
+        public async Task PostRun_AddFeatureWithTheFlagOff_InAFolderWithoutTests_IsStillFeatureTasksOff()
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+            Write(_root, "App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("add a discount code", TaskKindNames.AddFeature));
+
+            // Assert
+            Assert.AreEqual(RunErrorCodes.FeatureTasksOff, (await response.Content.ReadFromJsonAsync<ResultError>()).Code);
+        }
+
+        // AB#862: without the token the start is refused before the folder is looked at.
+        [TestMethod]
+        public async Task PostRun_AddFeatureInAFolderWithoutTests_WithoutToken_Returns401()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            using var anonymous = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+
+            // Act
+            using var response = await anonymous.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("add a discount code", TaskKindNames.AddFeature));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+            Assert.AreEqual(0, RunsIn(_root));
         }
 
         [TestMethod]
@@ -218,5 +370,19 @@ namespace AQueen.Tests.Integration
         }
 
         private RunRequestDto Request(string goal, string kind) => new() { Goal = goal, WorkingDir = _root, Kind = kind };
+
+        private int RunsIn(string dir)
+            => _factory.Services.GetRequiredService<IRunIndex>().GetAll().Count(r => string.Equals(r.WorkingDir, dir, StringComparison.Ordinal));
+
+        // AB#884: an "Add a feature" start needs a discoverable test project in its folder.
+        private static void WithTestProject(string dir)
+            => Write(dir, "tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+        private static void Write(string dir, string relativePath, string content)
+        {
+            var path = Path.Combine(dir, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(path, content);
+        }
     }
 }
