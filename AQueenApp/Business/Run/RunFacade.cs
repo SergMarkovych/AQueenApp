@@ -515,7 +515,7 @@ namespace AQueen.App.Business.Run
                 return Result<RunAcceptanceMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
-            var served = await ServedAcceptance.ReadAsync(runStore, runUlid, record.Acceptance, ct).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(runStore, runUlid, record.Acceptance, record.CreatedAt, ct).ConfigureAwait(false);
             if (served is null)
             {
                 return Result<RunAcceptanceMessage>.Fail(

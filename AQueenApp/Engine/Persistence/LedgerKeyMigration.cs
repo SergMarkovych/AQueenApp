@@ -178,7 +178,8 @@ public sealed class LedgerKeyMigration(IHostSecretStore store, IUserEnvironmentV
         {
             try
             {
-                var verified = await fromStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+                // AB#888: both chain formats, since a ledger signed before AB#888 proves the key as well.
+                var verified = await fromStore.ReadLedgerForKeyCheckAsync(runId, ct).ConfigureAwait(false);
                 ledgers++;
                 entries += verified.Count;
             }

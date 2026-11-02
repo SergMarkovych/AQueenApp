@@ -130,6 +130,42 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(_store.Contains(LedgerKey), "The attacker's key is not left in the store.");
         }
 
+        // AB#888: a ledger chained before run binding (legacy format) proves the key as well as a
+        // run-bound one, so the migration verifies both.
+        [TestMethod]
+        public async Task Migrate_VerifiesLegacyAndRunBoundLedgers()
+        {
+            // Setup
+            await WriteChainedLedgerAsync(Key).ConfigureAwait(false);
+            await WriteLegacyLedgerAsync(Key).ConfigureAwait(false);
+            var user = new InMemoryUserEnvironmentVariables().With(LedgerKey, Key);
+
+            // Retrieve
+            var result = await new LedgerKeyMigration(_store, user).MigrateAsync(_runsRoot, allowNoLedger: false, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(LedgerKeyMigrationOutcome.Migrated, result.Outcome, result.Message);
+            StringAssert.Contains(result.Message, "all 2 chained ledgers");
+            Assert.IsFalse(user.Has(LedgerKey));
+        }
+
+        [TestMethod]
+        public async Task Migrate_Aborts_WhenALegacyLedgerDoesNotVerify()
+        {
+            // Setup: the legacy ledger was signed with a different key than the one in HKCU.
+            await WriteChainedLedgerAsync(Key).ConfigureAwait(false);
+            await WriteLegacyLedgerAsync("a-different-key-that-signed-the-ledger").ConfigureAwait(false);
+            var user = new InMemoryUserEnvironmentVariables().With(LedgerKey, Key);
+
+            // Retrieve
+            var result = await new LedgerKeyMigration(_store, user).MigrateAsync(_runsRoot, allowNoLedger: false, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(LedgerKeyMigrationOutcome.Aborted, result.Outcome, result.Message);
+            Assert.AreEqual(Key, user.Get(LedgerKey));
+            Assert.AreEqual(0, user.RemoveCalls);
+        }
+
         [TestMethod]
         public async Task Migrate_ReportsHowManyChainedLedgersVerified()
         {
@@ -344,6 +380,14 @@ namespace AQueen.Tests.Engine
             var store = new RunStore(_runsRoot, new HmacLedgerChainSigner(new FixedSecretProvider(LedgerKey, key)));
             await store.AppendLedgerEntryAsync(LedgerEntries.For(runId, 1), CancellationToken.None).ConfigureAwait(false);
             await store.AppendLedgerEntryAsync(LedgerEntries.For(runId, 2), CancellationToken.None).ConfigureAwait(false);
+            return runId;
+        }
+
+        private async Task<Ulid> WriteLegacyLedgerAsync(string key)
+        {
+            var runId = Ulid.New();
+            await LegacyChains.WriteLedgerAsync(
+                Path.Combine(_runsRoot, runId.Value), new HmacLedgerChainSigner(new FixedSecretProvider(LedgerKey, key)), runId).ConfigureAwait(false);
             return runId;
         }
     }

@@ -142,11 +142,11 @@ public sealed class RunStore
         }
         else
         {
-            // AB#754: chain onto the previous entry's EntryHmac (genesis for step 1).
-            // The single writer per run appends sequentially, so reading the tail here
+            // AB#754: chain onto the previous entry's EntryHmac (AB#888: this run's genesis for
+            // step 1). The single writer per run appends sequentially, so reading the tail here
             // is race-free within a run. SignAsync fails loud when no key is configured.
             var prevHash = LastEntryHmac(await ReadLedgerEntriesRawAsync(path, ct).ConfigureAwait(false))
-                ?? _chainSigner.GenesisSeed;
+                ?? await _chainSigner.RunGenesisAsync(entry.RunId, ct).ConfigureAwait(false);
 
             // AB#849: the journal head goes into the signed payload, so a resume can require the
             // journal to still hold it. The head comes from a verified journal (or the head this
@@ -187,7 +187,7 @@ public sealed class RunStore
             var prevHash = previous.Count > 0
                 ? previous[^1].EntryHmac
                 : LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false));
-            prevHash ??= _chainSigner.GenesisSeed;
+            prevHash ??= await _chainSigner.RunGenesisAsync(runId, ct).ConfigureAwait(false);
             var hmac = await _chainSigner.SignAsync(prevHash, ShipChainPayload(entry), ct).ConfigureAwait(false);
             entry = entry with { PrevHash = prevHash, EntryHmac = hmac };
         }
@@ -198,7 +198,10 @@ public sealed class RunStore
     }
 
     // The run's ship events in append order; empty when there are none. With a signer each
-    // link is verified and a break throws LedgerChainVerificationException.
+    // link is verified and a break throws LedgerChainVerificationException. AB#888: the first
+    // entry is anchored to the head of the run's VERIFIED ledger (its run-bound genesis when the
+    // ledger is empty), so another run's ship.jsonl, with or without its ledger, never verifies
+    // here. A ledger in the legacy format throws too: it cannot vouch for whose ship events these are.
     public async Task<IReadOnlyList<ShipLedgerEntry>> ReadShipEventsAsync(Ulid runId, CancellationToken ct)
     {
         var dir = RunDirectory(runId);
@@ -208,11 +211,11 @@ public sealed class RunStore
             return entries;
         }
 
-        var expectedPrev = LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false))
-            ?? _chainSigner.GenesisSeed;
+        var ledger = await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false);
+        var expectedPrev = await VerifyRunBoundChainAsync(runId, ledger, ct).ConfigureAwait(false);
         foreach (var entry in entries)
         {
-            var recomputed = entry.PrevHash is null || !string.Equals(entry.PrevHash, expectedPrev, StringComparison.Ordinal)
+            var recomputed = entry.PrevHash is null || !entry.RunId.Equals(runId) || !string.Equals(entry.PrevHash, expectedPrev, StringComparison.Ordinal)
                 ? null
                 : await _chainSigner.SignAsync(entry.PrevHash, ShipChainPayload(entry), ct).ConfigureAwait(false);
             if (recomputed is null || !string.Equals(recomputed, entry.EntryHmac, StringComparison.Ordinal))
@@ -273,27 +276,90 @@ public sealed class RunStore
     // Legacy null-chain entries are read as unchained (skipped from verification, not
     // flagged); when no signer is configured the chain cannot be verified and entries are
     // returned as-is. Tolerates a torn final line the same way the journal reader does.
+    // AB#888: the chain must start at this run's genesis; a chain in the legacy (pre-AB#888,
+    // run-independent) format throws with LegacyUnbound set.
     public async Task<IReadOnlyList<ExecutionLedgerEntry>> ReadLedgerAsync(Ulid runId, CancellationToken ct)
     {
         var path = Path.Combine(RunDirectory(runId), "ledger.jsonl");
         var entries = await ReadLedgerEntriesRawAsync(path, ct).ConfigureAwait(false);
         if (_chainSigner is not null)
         {
-            await VerifyChainAsync(entries, ct).ConfigureAwait(false);
+            await VerifyRunBoundChainAsync(runId, entries, ct).ConfigureAwait(false);
         }
         return entries;
     }
 
-    private async Task VerifyChainAsync(IReadOnlyList<ExecutionLedgerEntry> entries, CancellationToken ct)
+    // AB#888: LedgerKeyMigration only. Verifies a chain in either format, because the question
+    // there is whether the key signed it, not which run it belongs to; nothing read here is
+    // trusted as a run's ledger.
+    internal async Task<IReadOnlyList<ExecutionLedgerEntry>> ReadLedgerForKeyCheckAsync(Ulid runId, CancellationToken ct)
     {
-        var expectedPrev = _chainSigner!.GenesisSeed;
+        if (_chainSigner is null)
+        {
+            throw new InvalidOperationException("A key check needs a ledger chain signer.");
+        }
+
+        var entries = await ReadLedgerEntriesRawAsync(Path.Combine(RunDirectory(runId), "ledger.jsonl"), ct).ConfigureAwait(false);
+        await VerifyChainAsync(runId, entries, IsLegacyChain(entries), ct).ConfigureAwait(false);
+        return entries;
+    }
+
+    // AB#888: true when the run's ledger is chained in the legacy format. Names a failure
+    // reason only; it is never a reason to trust anything.
+    public async Task<bool> HasLegacyUnboundLedgerAsync(Ulid runId, CancellationToken ct)
+        => _chainSigner is not null
+            && IsLegacyChain(await ReadLedgerEntriesRawAsync(Path.Combine(RunDirectory(runId), "ledger.jsonl"), ct).ConfigureAwait(false));
+
+    // AB#888: where the chain format is decided, and the only place. Format 1 (before AB#888)
+    // linked a run's first signed entry to LegacyGenesisSeed, one public value for every run;
+    // format 2 links it to RunGenesisAsync(runId), a keyed value no other run shares. A chain
+    // whose first signed entry links to the legacy seed is format 1, any other chain is format 2
+    // and verifies only against this run's genesis. A reader that accepts format 1 has to ask
+    // for it (ReadLegacyUnboundAcceptanceAsync, ReadLedgerForKeyCheckAsync); nothing falls back
+    // to it.
+    private bool IsLegacyChain(IReadOnlyList<ExecutionLedgerEntry> entries)
+        => entries.FirstOrDefault(e => e.EntryHmac is not null) is { } first
+            && string.Equals(first.PrevHash, _chainSigner!.LegacyGenesisSeed, StringComparison.Ordinal);
+
+    // Verifies a format-2 chain of this run and returns its head (the anchor of the acceptance
+    // decision and of ship.jsonl). Throws LedgerChainVerificationException, with LegacyUnbound
+    // set for a format-1 chain.
+    private async Task<string> VerifyRunBoundChainAsync(Ulid runId, IReadOnlyList<ExecutionLedgerEntry> entries, CancellationToken ct)
+    {
+        if (IsLegacyChain(entries))
+        {
+            throw new LedgerChainVerificationException(
+                $"Ledger of run {runId.Value} is signed in the legacy format (before AB#888), which does not bind it to a run: "
+                + "it can be read, but it is not trusted as this run's execution truth.")
+            {
+                LegacyUnbound = true,
+            };
+        }
+
+        return await VerifyChainAsync(runId, entries, legacy: false, ct).ConfigureAwait(false);
+    }
+
+    // Verifies every link from the format's genesis and returns the head: the last entry's
+    // EntryHmac, or the genesis when there is none (the value the writers chain onto).
+    private async Task<string> VerifyChainAsync(Ulid runId, IReadOnlyList<ExecutionLedgerEntry> entries, bool legacy, CancellationToken ct)
+    {
+        var genesis = legacy
+            ? _chainSigner!.LegacyGenesisSeed
+            : await _chainSigner!.RunGenesisAsync(runId, ct).ConfigureAwait(false);
+        var expectedPrev = genesis;
         foreach (var entry in entries)
         {
             if (entry.EntryHmac is null)
             {
-                // Legacy/unchained entry: unverifiable, not tampered. Its (null) hmac
-                // becomes the predecessor anchor for the next link's expectation.
-                expectedPrev = entry.PrevHash ?? expectedPrev;
+                // Legacy/unchained entry: unverifiable, not tampered. AB#888: it never moves the
+                // anchor. Unchained entries carry no PrevHash; one that does could restart the
+                // chain on another run's genesis.
+                if (entry.PrevHash is not null)
+                {
+                    throw new LedgerChainVerificationException(
+                        $"Ledger entry at step {entry.StepNumber} (entry {entry.EntryId.Value}) has a PrevHash but no EntryHmac.");
+                }
+
                 continue;
             }
 
@@ -304,8 +370,7 @@ public sealed class RunStore
                     + "PrevHash does not link to the predecessor's EntryHmac.");
             }
 
-            var recomputed = await _chainSigner.SignAsync(
-                entry.PrevHash ?? _chainSigner.GenesisSeed, CanonicalChainPayload(entry), ct)
+            var recomputed = await _chainSigner.SignAsync(expectedPrev, CanonicalChainPayload(entry), ct)
                 .ConfigureAwait(false);
             if (!string.Equals(recomputed, entry.EntryHmac, StringComparison.Ordinal))
             {
@@ -316,6 +381,8 @@ public sealed class RunStore
 
             expectedPrev = entry.EntryHmac;
         }
+
+        return LastEntryHmac(entries) ?? genesis;
     }
 
     // The HMAC/verification payload is the canonical serialization of the entry with
@@ -691,7 +758,12 @@ public sealed class RunStore
         }
         catch (LedgerChainVerificationException ex)
         {
-            throw Untrusted(runId, "the ledger it is anchored to failed verification", ex);
+            throw Untrusted(
+                runId,
+                ex.LegacyUnbound
+                    ? "the ledger it is anchored to is in the legacy format (before AB#888), which is not bound to this run"
+                    : "the ledger it is anchored to failed verification",
+                ex);
         }
 
         var anchor = ledger.LastOrDefault(e => e.EntryHmac is not null && e.JournalSeq is not null);
@@ -982,11 +1054,11 @@ public sealed class RunStore
         var sealed_ = decision;
         if (_chainSigner is not null)
         {
+            // AB#888: the head of this run's chain, or this run's genesis when it has none, so the
+            // seal verifies in this run only.
             var ledgerHead = LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct)
-                .ConfigureAwait(false)) ?? _chainSigner.GenesisSeed;
-            var payload = JsonSerializer.SerializeToUtf8Bytes(
-                decision with { LedgerEventRef = null }, AQueenJson.Options);
-            var eventRef = await _chainSigner.SignAsync(ledgerHead, payload, ct).ConfigureAwait(false);
+                .ConfigureAwait(false)) ?? await _chainSigner.RunGenesisAsync(runId, ct).ConfigureAwait(false);
+            var eventRef = await _chainSigner.SignAsync(ledgerHead, AcceptancePayload(decision), ct).ConfigureAwait(false);
             sealed_ = decision with { LedgerEventRef = eventRef };
         }
 
@@ -1019,7 +1091,7 @@ public sealed class RunStore
         {
             var previous = record.AuditsLedgerEventRef
                 ?? LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false))
-                ?? _chainSigner.GenesisSeed;
+                ?? await _chainSigner.RunGenesisAsync(runId, ct).ConfigureAwait(false);
             sealed_ = record with { LedgerEventRef = await _chainSigner.SignAsync(previous, AuditPayload(record), ct).ConfigureAwait(false) };
         }
 
@@ -1052,6 +1124,8 @@ public sealed class RunStore
 
     // ADR-0023 D5: an audit record is honoured only when it is chained to the sealed decision
     // it claims to audit. Without a signer, or for an unsigned decision, nothing verifies.
+    // AB#888: the record is bound to a run through that decision, so callers pass only a
+    // decision of this run that verified (ReadVerifiedAcceptanceAsync) or that this host sealed.
     public async Task<bool> VerifyAcceptanceAuditAsync(AcceptanceDecision sealedDecision, AcceptanceAuditRecord? record, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(sealedDecision);
@@ -1070,11 +1144,74 @@ public sealed class RunStore
 
     // ADR-0023 D5: the sealed acceptance.json of a run, verified against its chain seal
     // (HMAC over the ledger head). Null when absent, unparseable, unsigned or not verifying:
-    // a decision that does not verify is never used to derive an audit.
+    // a decision that does not verify is never used to derive an audit. AB#888: the head is
+    // that of this run's verified, run-bound ledger (its genesis when the ledger is empty), so
+    // another run's acceptance.json, with or without its ledger.jsonl, is null here. So is a
+    // decision in the legacy format; ReadLegacyUnboundAcceptanceAsync reads that one.
     public async Task<AcceptanceDecision?> ReadVerifiedAcceptanceAsync(Ulid runId, CancellationToken ct)
     {
-        var dir = RunDirectory(runId);
-        var path = Path.Combine(dir, "acceptance.json");
+        var decision = await ReadSealedAcceptanceAsync(runId, ct).ConfigureAwait(false);
+        if (decision is null)
+        {
+            return null;
+        }
+
+        var ledger = await ReadLedgerEntriesRawAsync(Path.Combine(RunDirectory(runId), "ledger.jsonl"), ct).ConfigureAwait(false);
+        string head;
+        try
+        {
+            head = await VerifyRunBoundChainAsync(runId, ledger, ct).ConfigureAwait(false);
+        }
+        catch (LedgerChainVerificationException)
+        {
+            return null;
+        }
+
+        return await SealVerifiesAsync(head, decision, ct).ConfigureAwait(false) ? decision : null;
+    }
+
+    // AB#888: the sealed acceptance.json of a run signed before AB#888, verified against a
+    // ledger in the legacy format (or none). A legacy chain does not bind the decision to this
+    // run, so the result is not this run's verdict: ServedAcceptance serves the run row's
+    // verdict beside it, never the file's. Null unless runCreatedAt, the run row's CreatedAt
+    // (from the run index, never from a file), is before LedgerChainFormats.RunBoundSince: a
+    // run created since is always run-bound, and a legacy chain in it was put there.
+    public async Task<AcceptanceDecision?> ReadLegacyUnboundAcceptanceAsync(Ulid runId, DateTimeOffset? runCreatedAt, CancellationToken ct)
+    {
+        if (!LedgerChainFormats.AllowsLegacy(runCreatedAt))
+        {
+            return null;
+        }
+
+        var decision = await ReadSealedAcceptanceAsync(runId, ct).ConfigureAwait(false);
+        if (decision is null)
+        {
+            return null;
+        }
+
+        var ledger = await ReadLedgerEntriesRawAsync(Path.Combine(RunDirectory(runId), "ledger.jsonl"), ct).ConfigureAwait(false);
+        if (ledger.Any(e => e.EntryHmac is not null) && !IsLegacyChain(ledger))
+        {
+            return null;
+        }
+
+        string head;
+        try
+        {
+            head = await VerifyChainAsync(runId, ledger, legacy: true, ct).ConfigureAwait(false);
+        }
+        catch (LedgerChainVerificationException)
+        {
+            return null;
+        }
+
+        return await SealVerifiesAsync(head, decision, ct).ConfigureAwait(false) ? decision : null;
+    }
+
+    // acceptance.json with a seal, or null when there is no signer, no file, no seal or no parse.
+    private async Task<AcceptanceDecision?> ReadSealedAcceptanceAsync(Ulid runId, CancellationToken ct)
+    {
+        var path = Path.Combine(RunDirectory(runId), "acceptance.json");
         if (_chainSigner is null || !File.Exists(path))
         {
             return null;
@@ -1089,20 +1226,18 @@ public sealed class RunStore
         {
             return null;
         }
-        if (decision?.LedgerEventRef is not { } recorded)
-        {
-            return null;
-        }
 
-        var ledgerHead = LastEntryHmac(await ReadLedgerEntriesRawAsync(Path.Combine(dir, "ledger.jsonl"), ct).ConfigureAwait(false))
-            ?? _chainSigner.GenesisSeed;
-        var expected = await _chainSigner.SignAsync(
-            ledgerHead, JsonSerializer.SerializeToUtf8Bytes(decision with { LedgerEventRef = null }, AQueenJson.Options), ct)
-            .ConfigureAwait(false);
-        return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(recorded))
-            ? decision
-            : null;
+        return decision?.LedgerEventRef is null ? null : decision;
     }
+
+    private async Task<bool> SealVerifiesAsync(string ledgerHead, AcceptanceDecision decision, CancellationToken ct)
+    {
+        var expected = await _chainSigner!.SignAsync(ledgerHead, AcceptancePayload(decision), ct).ConfigureAwait(false);
+        return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(decision.LedgerEventRef!));
+    }
+
+    private static byte[] AcceptancePayload(AcceptanceDecision decision)
+        => JsonSerializer.SerializeToUtf8Bytes(decision with { LedgerEventRef = null }, AQueenJson.Options);
 
     public async Task<DiffSnapshot> ReadDiffSnapshotAsync(Ulid runId, CancellationToken ct)
     {

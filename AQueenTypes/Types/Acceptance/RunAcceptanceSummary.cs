@@ -57,4 +57,8 @@ public static class RunAcceptanceReasons
     // AB#880: the run row records an audit finding whose acceptance-audit.json no longer
     // verifies or is gone; the run stays in review.
     public const string AuditRecordMissing = "audit_record_missing";
+
+    // AB#888: the decision on disk was sealed before run binding, so no file ties it to this
+    // run; the run serves the verdict its row records.
+    public const string LegacyUnbound = "legacy_unbound";
 }

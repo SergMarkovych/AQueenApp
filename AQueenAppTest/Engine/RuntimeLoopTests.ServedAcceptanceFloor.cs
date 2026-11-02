@@ -53,7 +53,7 @@ namespace AQueen.Tests.Engine
 
             // Act
             var result = await facade.GetAcceptanceAsync(runId.Value).ConfigureAwait(false);
-            var served = await ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), CancellationToken.None).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), acceptance.RunCreatedAt(runId), CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.IsTrue(result.IsSuccess);
@@ -202,6 +202,8 @@ namespace AQueen.Tests.Engine
             }
 
             public RunAcceptanceSummary Recorded(Ulid runId) => inner.Recorded(runId);
+
+            public DateTimeOffset? RunCreatedAt(Ulid runId) => inner.RunCreatedAt(runId);
 
             private void Fire()
             {

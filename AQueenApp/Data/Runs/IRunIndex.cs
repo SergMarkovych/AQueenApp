@@ -26,6 +26,10 @@ namespace AQueen.App.Data.Runs
         // check or could not be read, so neither a resume nor its outcome.json is trusted.
         public const string LedgerFailedReason = "Ledger failed verification (not resumable)";
 
+        // AB#888: the run's ledger is signed in the legacy format (before AB#888), which does not
+        // bind it to the run, so it is readable but no resume or outcome is trusted on it.
+        public const string LedgerLegacyUnboundReason = "Ledger signed before run binding, legacy-unbound (not resumable)";
+
         // AB#849: the run's signed journal.jsonl failed verification (a forged, edited, reordered,
         // duplicated or foreign line, or a journal written before signing), so nothing of it is
         // replayed and the run is not resumed.

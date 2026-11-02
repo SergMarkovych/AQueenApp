@@ -17,5 +17,7 @@ namespace AQueen.App.Data.Runs
         public void Clear(Ulid runId) => runIndex.RecordAcceptance(runId.Value, null);
 
         public RunAcceptanceSummary Recorded(Ulid runId) => runIndex.Get(runId.Value)?.Acceptance;
+
+        public DateTimeOffset? RunCreatedAt(Ulid runId) => runIndex.Get(runId.Value)?.CreatedAt;
     }
 }

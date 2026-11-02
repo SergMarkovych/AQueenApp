@@ -19,5 +19,8 @@ namespace AQueen.Tests.TestBase
 
         RunAcceptanceSummary IRunAcceptanceRecorder.Recorded(Ulid runId)
             => Calls.LastOrDefault(c => c.RunId == runId).Summary;
+
+        // No run row: a legacy ledger chain is never read for these runs (AB#888).
+        DateTimeOffset? IRunAcceptanceRecorder.RunCreatedAt(Ulid runId) => null;
     }
 }

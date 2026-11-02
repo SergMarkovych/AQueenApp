@@ -16,6 +16,7 @@ namespace AQueen.App.BackgroundTasks
     // It records what GET /api/runs/{id}/acceptance serves (ServedAcceptance), and only where
     // the row still has none, so a verdict recorded meanwhile (a Light-lane audit) wins.
     // AB#880: an accepted lane skip without a verified audit record is recorded for review.
+    // AB#888: so is a decision sealed in the legacy, run-unbound format: never accepted.
     // Registered after RunResumptionService, so runs that pass closed are seen as succeeded.
     public sealed class RunAcceptanceReconciler(
         IRunIndex runIndex,
@@ -60,7 +61,7 @@ namespace AQueen.App.BackgroundTasks
                         continue;
                     }
 
-                    var served = (await ServedAcceptance.ReadAsync(runStore, runId, record.Acceptance, ct).ConfigureAwait(false))?.ForUnrecordedRow();
+                    var served = (await ServedAcceptance.ReadAsync(runStore, runId, record.Acceptance, record.CreatedAt, ct).ConfigureAwait(false))?.ForUnrecordedRow();
                     if (served is not null && runIndex.RecordAcceptance(record.RunId, served.Summary, onlyIfUnrecorded: true))
                     {
                         filled++;

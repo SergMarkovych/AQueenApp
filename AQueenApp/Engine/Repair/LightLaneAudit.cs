@@ -186,11 +186,23 @@ public sealed class LightLaneAuditQueue(
         if (decision is null)
         {
             // No verified decision leaves nothing to anchor an audit record to (ADR-0023 D5); the
-            // run row follows what the run API serves for it, never a stale "accepted".
-            logger.LogError(
-                "Run {RunId} has a sealed acceptance decision that does not verify; no audit is derived and it is served for human review.",
-                runId);
-            await RecordServedAsync(runId, ct).ConfigureAwait(false);
+            // run row follows what the run API serves for it, never a stale "accepted". AB#888: a
+            // decision sealed in the legacy, run-unbound format is not audited either; the run
+            // serves its row's verdict.
+            var served = await RecordServedAsync(runId, ct).ConfigureAwait(false);
+            if (served is { LegacyUnbound: true })
+            {
+                logger.LogInformation(
+                    "Run {RunId} has an acceptance decision sealed before run binding (legacy-unbound); no audit is derived and it serves its recorded verdict.",
+                    runId);
+            }
+            else
+            {
+                logger.LogError(
+                    "Run {RunId} has a sealed acceptance decision that does not verify; no audit is derived and it is served for human review.",
+                    runId);
+            }
+
             return null;
         }
 
@@ -298,12 +310,13 @@ public sealed class LightLaneAuditQueue(
 
     // AB#847: the run row set to what GET /api/runs/{id}/acceptance serves; an acceptance.json
     // that no longer parses (or is gone) reads as awaiting review, never as accepted.
-    private async Task RecordServedAsync(Ulid runId, CancellationToken ct)
+    private async Task<AQueen.App.Business.Run.ServedAcceptance?> RecordServedAsync(Ulid runId, CancellationToken ct)
     {
         AQueen.App.Business.Run.ServedAcceptance? served;
         try
         {
-            served = await AQueen.App.Business.Run.ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), ct).ConfigureAwait(false);
+            served = await AQueen.App.Business.Run.ServedAcceptance
+                .ReadAsync(runStore, runId, acceptance.Recorded(runId), acceptance.RunCreatedAt(runId), ct).ConfigureAwait(false);
         }
         catch (JsonException)
         {
@@ -312,6 +325,7 @@ public sealed class LightLaneAuditQueue(
         acceptance.Record(
             runId,
             served?.Summary ?? new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, EvidencePresent: false));
+        return served;
     }
 }
 

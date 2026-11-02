@@ -59,8 +59,9 @@ namespace AQueen.Tests.EnginePersistence
             var entries = await store.ReadLedgerAsync(runId, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(3, entries.Count);
-            var genesis = Signer().GenesisSeed;
-            Assert.AreEqual(genesis, entries[0].PrevHash, "Step 1 links to the genesis seed.");
+            var genesis = await Signer().RunGenesisAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(genesis, entries[0].PrevHash, "Step 1 links to the run's genesis (AB#888).");
+            Assert.AreNotEqual(Signer().LegacyGenesisSeed, entries[0].PrevHash, "Nothing chains onto the legacy seed any more.");
             Assert.IsNotNull(entries[0].EntryHmac);
             Assert.AreEqual(entries[0].EntryHmac, entries[1].PrevHash, "Step 2 links to step 1's hmac.");
             Assert.AreEqual(entries[1].EntryHmac, entries[2].PrevHash, "Step 3 links to step 2's hmac.");
