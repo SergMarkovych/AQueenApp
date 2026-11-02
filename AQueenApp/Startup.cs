@@ -8,9 +8,19 @@ namespace AQueenApp
     public class Startup
     {
         // AB#825: the host's configuration (appsettings, the environment's JSON, env vars,
-        // user secrets, command line and any test host's overrides), never a second builder.
-        public Startup(IConfiguration configuration)
+        // command line and any test host's overrides), never a second builder. The host loads
+        // appsettings.json as optional, so its absence from the content root fails here.
+        public Startup(IConfiguration configuration, IWebHostEnvironment env)
         {
+            ArgumentNullException.ThrowIfNull(env);
+            var appSettings = Path.Combine(env.ContentRootPath, "appsettings.json");
+            if (!File.Exists(appSettings))
+            {
+                throw new FileNotFoundException(
+                    $"appsettings.json was not found at {appSettings}. Launch the host from the app directory or pass --contentRoot <app directory>.",
+                    appSettings);
+            }
+
             Configuration = configuration;
         }
 
