@@ -268,7 +268,7 @@ namespace AQueen.App.Business.Run
                     continue;
                 }
 
-                if (verdict is { } wanted && record.Acceptance?.Verdict != wanted)
+                if (verdict is { } wanted && ServedAcceptance.ForRunStatus(record.Acceptance, record.Status)?.Verdict != wanted)
                 {
                     continue;
                 }
@@ -568,7 +568,7 @@ namespace AQueen.App.Business.Run
                 return Result<RunAcceptanceMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
-            var served = await ServedAcceptance.ReadAsync(runStore, runUlid, record.Acceptance, legacyLedgerGate, ct).ConfigureAwait(false);
+            var served = (await ServedAcceptance.ReadAsync(runStore, runUlid, record.Acceptance, legacyLedgerGate, ct).ConfigureAwait(false))?.ForRunStatus(record.Status);
             if (served is null)
             {
                 return Result<RunAcceptanceMessage>.Fail(
@@ -647,6 +647,7 @@ namespace AQueen.App.Business.Run
                 currentPhase = runStore.TryReadProgress(runUlid)?.Phase;
             }
 
+            var acceptance = ServedAcceptance.ForRunStatus(record.Acceptance, record.Status);
             return new RunMessage
             {
                 RunId = record.RunId,
@@ -665,9 +666,9 @@ namespace AQueen.App.Business.Run
                 CurrentPhase = currentPhase,
                 Source = record.Source,
                 ChannelId = string.IsNullOrWhiteSpace(record.ChannelId) ? null : record.ChannelId,
-                Verdict = record.Acceptance?.Verdict,
-                VerdictReason = record.Acceptance?.Reason,
-                EvidencePresent = record.Acceptance?.EvidencePresent,
+                Verdict = acceptance?.Verdict,
+                VerdictReason = acceptance?.Reason,
+                EvidencePresent = acceptance?.EvidencePresent,
                 FollowsRunId = record.FollowsRunId,
                 Kind = record.Kind,
                 ShipState = record.Ship?.State,
