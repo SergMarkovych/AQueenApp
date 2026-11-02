@@ -173,12 +173,14 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         var request = BuildProcessRequest(taskPrompt, sandboxRoot);
         var startedAt = _clock.GetUtcNow();
         DateTimeOffset? finishedAt = null;
+        ClaudeCliProcessResult? completed = null;
         ClaudeCliProcessResult result;
         Dictionary<string, string> afterSandbox;
         Dictionary<string, string> afterProtected;
         try
         {
             result = await _process.RunAsync(request, ct).ConfigureAwait(false);
+            completed = result;
             finishedAt = _clock.GetUtcNow();
             afterSandbox = SnapshotTree(sandboxRoot);
             afterProtected = SnapshotProtected(protectedRoots, sandboxRoot);
@@ -191,16 +193,19 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             // back as the failed, escaped result the success path reports, naming the fault,
             // and a cancellation stays a cancellation that carries the failures, so the
             // executor fails the run instead of resuming it in this sandbox.
-            // AB#823: every path out of here is audited first, with the fault's type.
+            // AB#823: every path out of here is audited first, with the fault's type. When the
+            // CLI itself finished and only the after-run walk threw, the row keeps the cost,
+            // turns and response the CLI reported.
             var faultedAt = finishedAt ?? _clock.GetUtcNow();
+            var (spentUsd, spentTurns) = completed is null ? (0m, 0) : SpendOf(completed);
             var faultRestore = RestoreAfterRun(protectedOriginals, beforeSandbox, sandboxRoot);
             if (faultRestore.Failures.Count == 0)
             {
-                await AuditAsync(call, request, startedAt, faultedAt, new DelegateAudit(false, ModelErrorStopReason, ex.GetType().Name, 0m, 0, null)).ConfigureAwait(false);
+                await AuditAsync(call, request, startedAt, faultedAt, new DelegateAudit(false, ModelErrorStopReason, ex.GetType().Name, spentUsd, spentTurns, completed?.Stdout)).ConfigureAwait(false);
                 throw;
             }
 
-            await AuditAsync(call, request, startedAt, faultedAt, new DelegateAudit(false, EscapeStopReason, ex.GetType().Name, 0m, 0, null)).ConfigureAwait(false);
+            await AuditAsync(call, request, startedAt, faultedAt, new DelegateAudit(false, EscapeStopReason, ex.GetType().Name, spentUsd, spentTurns, completed?.Stdout)).ConfigureAwait(false);
             var reason = EscapeReason([.. faultRestore.Changed.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)], faultRestore.Failures);
             if (ex is OperationCanceledException && ct.IsCancellationRequested)
             {
@@ -327,6 +332,12 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             : envelope.Result;
 
         return (ok, notes, cost, turns, string.IsNullOrWhiteSpace(envelope.Subtype) ? null : envelope.Subtype);
+    }
+
+    private static (decimal CostUsd, int NumTurns) SpendOf(ClaudeCliProcessResult result)
+    {
+        var (_, _, costUsd, numTurns, _) = ClassifyEnvelope(result);
+        return (costUsd, numTurns);
     }
 
     // The sandbox's parent is added to the protected set at runtime so a sibling run's

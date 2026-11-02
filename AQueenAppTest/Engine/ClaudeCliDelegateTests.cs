@@ -551,6 +551,50 @@ namespace AQueen.Tests.Engine
             }
         }
 
+        // AB#823: the CLI finished and reported its spend before the after-run walk threw; the
+        // audit row keeps that cost, turn count and response.
+        [TestMethod]
+        public async Task AfterRunSnapshotThrows_AuditKeepsTheCliReportedCostAndTurns()
+        {
+            // Arrange
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var locked = Path.Combine(_sandbox, "locked");
+            var lockApplied = false;
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done", cost: 0.5m, turns: 6))
+                .OnRun(req =>
+                {
+                    File.WriteAllText(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"), "{\"armed\":true}");
+                    Directory.CreateDirectory(locked);
+                    File.WriteAllText(Path.Combine(locked, "Hidden.cs"), "x");
+                    lockApplied = TryDenyListing(locked);
+                });
+            var sut = Build(process, _protectedDir);
+
+            try
+            {
+                // Act
+                var result = await sut.RunAsync("task", _sandbox, Call, CancellationToken.None).ConfigureAwait(false);
+
+                if (!lockApplied)
+                {
+                    Assert.Inconclusive("listing could not be denied on this host (e.g. running as root).");
+                }
+
+                // Assert
+                Assert.IsTrue(result.EscapeDetected, result.Notes);
+                var row = _auditor.Rows.Single();
+                Assert.AreEqual(0.5m, decimal.Parse(row.Cost.Amount, NumberStyles.Number, CultureInfo.InvariantCulture));
+                Assert.AreEqual(6, row.NumTurns);
+                Assert.IsNotNull(row.ResponseHash);
+                Assert.AreEqual("escape_detected", row.StopReason);
+                Assert.AreEqual(nameof(UnauthorizedAccessException), row.ErrorClass);
+            }
+            finally
+            {
+                AllowListing(locked);
+            }
+        }
+
         private static bool TryDenyListing(string dir)
         {
             try

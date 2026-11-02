@@ -577,8 +577,11 @@ public sealed class IdeAnt : IExecutionAnt
     {
         var workingDir = contract.Environment.WorkingDir;
 
-        // AB#823: the delegate writes the run's model-call audit row under this run's ids,
-        // as the step after the walled loop's last, so its cost reaches model-calls.jsonl.
+        // AB#823: the delegate writes the run's model-call audit row under this run's ids, so
+        // its cost reaches model-calls.jsonl. The step is one past the walled result's
+        // TotalSteps. That is not always past the loop's last model call: a VerificationFailed
+        // stop reports step - 1, so the row can share the last ide-ant call's StepNumber. The
+        // actor (escalation) tells them apart; no consumer keys a row by step alone.
         var call = new DelegateCallContext(
             RunId: contract.RunId,
             ContractId: contract.ContractId,
