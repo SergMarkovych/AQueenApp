@@ -192,6 +192,14 @@ namespace AQueen.App.Data.Runs
                     .SetProperty(x => x.PauseFingerprint, (string)null)) == 1;
         }
 
+        public bool TryCountResume(string runId, int maxResumes)
+        {
+            using var context = _contextFactory.CreateDbContext();
+            return context.Runs
+                .Where(x => x.RunId == runId && x.ResumeCount < maxResumes)
+                .ExecuteUpdate(s => s.SetProperty(x => x.ResumeCount, x => x.ResumeCount + 1)) == 1;
+        }
+
         public bool RecordAcceptance(string runId, RunAcceptanceSummary summary, bool onlyIfUnrecorded = false)
         {
             var verdict = summary?.Verdict;
@@ -275,6 +283,7 @@ namespace AQueen.App.Data.Runs
                 FollowsRunId = entity.FollowsRunId,
                 Kind = entity.Kind ?? TaskKind.FixBug,
                 ResumedAt = entity.ResumedAt,
+                ResumeCount = entity.ResumeCount,
                 Acceptance = entity.Verdict is { } verdict
                     ? new RunAcceptanceSummary(verdict, entity.VerdictReason, entity.EvidencePresent ?? false)
                     : null,

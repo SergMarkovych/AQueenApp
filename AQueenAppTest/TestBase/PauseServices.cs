@@ -2,7 +2,9 @@ using AQueen.App.BackgroundTasks;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
+using AQueen.Types.Configurations;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.Tests.TestBase
 {
@@ -19,7 +21,8 @@ namespace AQueen.Tests.TestBase
             IRunCompletionNotifier notifier = null,
             IProjectStore projects = null,
             TimeProvider clock = null,
-            IRunBindingStore bindings = null)
+            IRunBindingStore bindings = null,
+            RunResumptionOptions resumption = null)
             => new(
                 index,
                 runStore ?? new RunStore(Path.GetTempPath()),
@@ -29,6 +32,7 @@ namespace AQueen.Tests.TestBase
                 notifier ?? CompletionNotifiers.None,
                 bindings ?? new InMemoryRunBindingStore(TimeProvider.System),
                 clock ?? TimeProvider.System,
+                Options.Create(resumption ?? new RunResumptionOptions()),
                 NullLogger<RunPauseService>.Instance);
     }
 

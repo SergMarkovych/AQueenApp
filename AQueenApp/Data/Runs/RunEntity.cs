@@ -99,5 +99,10 @@ namespace AQueen.App.Data.Runs
         public string ShipCommit { get; set; }
 
         public DateTimeOffset? ShippedAt { get; set; }
+
+        // AB#882: how many times a host restart has resumed the run (an owner's answer to its
+        // pause is not counted). Kept here, not in the run's folder, because run code can
+        // write that folder; 0 on rows created before the column existed.
+        public int ResumeCount { get; set; }
     }
 }

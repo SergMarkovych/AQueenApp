@@ -174,6 +174,25 @@ namespace AQueen.App.Data.Runs
                 record.ResumedAt = _clock.GetUtcNow();
             });
 
+        public bool TryCountResume(string runId, int maxResumes)
+        {
+            if (!_runs.TryGetValue(runId, out var record))
+            {
+                return false;
+            }
+
+            lock (_transitionGate)
+            {
+                if (record.ResumeCount >= maxResumes)
+                {
+                    return false;
+                }
+
+                record.ResumeCount++;
+                return true;
+            }
+        }
+
         public bool RecordAcceptance(string runId, RunAcceptanceSummary summary, bool onlyIfUnrecorded = false)
         {
             if (!_runs.TryGetValue(runId, out var record))

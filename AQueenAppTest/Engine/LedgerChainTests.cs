@@ -468,6 +468,18 @@ namespace AQueen.Tests.EnginePersistence
 
             public bool ResumePaused(string runId) => throw new NotSupportedException();
 
+            // AB#882: counts as the real index does (no row, or at the cap: false).
+            public bool TryCountResume(string runId, int maxResumes)
+            {
+                if (Get(runId) is not { } record || record.ResumeCount >= maxResumes)
+                {
+                    return false;
+                }
+
+                record.ResumeCount++;
+                return true;
+            }
+
             public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false) => throw new NotSupportedException();
 
             public bool RecordShip(string runId, RunShip ship, AQueen.Messages.ShipState? expected) => throw new NotSupportedException();
