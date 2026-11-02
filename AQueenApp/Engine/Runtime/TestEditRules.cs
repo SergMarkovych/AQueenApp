@@ -9,11 +9,13 @@ public sealed class TestEditSnapshot
 {
     private readonly HashSet<string> _paths;
     private readonly Dictionary<string, int> _hooks;
+    private readonly Dictionary<string, IReadOnlyList<string>> _sourceMaps;
 
     private TestEditSnapshot(IReadOnlyDictionary<string, string> runStart)
     {
         _paths = new HashSet<string>(runStart.Keys.Where(k => !TestEditRules.IsHookKey(k)), StringComparer.OrdinalIgnoreCase);
         _hooks = TestEditRules.HookCounts(runStart);
+        _sourceMaps = TestEditRules.SourceMapsOf(runStart);
         FileHashes = runStart.Where(e => !TestEditRules.IsHookKey(e.Key)).ToDictionary(e => e.Key, e => e.Value, StringComparer.Ordinal);
     }
 
@@ -35,6 +37,9 @@ public sealed class TestEditSnapshot
 
     // AB#874: the test-framework hooks a C# file outside the test roots had at run start.
     internal int HookCountAtStart(string relativePath) => _hooks.GetValueOrDefault(relativePath);
+
+    // AB#891: the #line / #pragma checksum directives a C# file had at run start.
+    internal IReadOnlyList<string> SourceMapsAtStart(string relativePath) => _sourceMaps.GetValueOrDefault(relativePath) ?? [];
 }
 
 // ADR-0025 AD-1: the rules ITestEditPolicy and the ExistingFilesUnchangedCheck share. Test roots
@@ -45,11 +50,21 @@ internal static class TestEditRules
     // name holds a NUL, so the key never collides with a path.
     private const string HookKeyPrefix = "\0test-hooks:";
 
-    internal static bool IsHookKey(string key) => key.StartsWith(HookKeyPrefix, StringComparison.Ordinal);
+    // AB#891: run-start snapshot entries holding a C# file's #line / #pragma checksum directives,
+    // one per line, for every C# file (test roots included) that has any.
+    private const string SourceMapKeyPrefix = "\0source-maps:";
+
+    // A snapshot entry that is no file (a hook count, the directives of a file).
+    internal static bool IsHookKey(string key) => key.StartsWith('\0');
+
+    internal static Dictionary<string, IReadOnlyList<string>> SourceMapsOf(IReadOnlyDictionary<string, string> runStart)
+        => runStart
+            .Where(e => e.Key.StartsWith(SourceMapKeyPrefix, StringComparison.Ordinal))
+            .ToDictionary(e => e.Key[SourceMapKeyPrefix.Length..], e => (IReadOnlyList<string>)e.Value.Split('\n'), StringComparer.OrdinalIgnoreCase);
 
     internal static Dictionary<string, int> HookCounts(IReadOnlyDictionary<string, string> runStart)
         => runStart
-            .Where(e => IsHookKey(e.Key) && int.TryParse(e.Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
+            .Where(e => e.Key.StartsWith(HookKeyPrefix, StringComparison.Ordinal) && int.TryParse(e.Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
             .ToDictionary(
                 e => e.Key[HookKeyPrefix.Length..],
                 e => int.Parse(e.Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture),
@@ -59,9 +74,11 @@ internal static class TestEditRules
     // and of the build configuration (a, c), plus the test-hook count of each C# file outside the
     // roots that has any (AB#874). AB#889: and the content hash of each such file, which is
     // frozen for the run (a same-count edit could rewrite or swap a hook).
+    // AB#891: and the #line / #pragma checksum directives of each C# file that has any.
     internal static FileBaseline CaptureRunStart(string workingDir, string roots)
     {
-        var (hooks, failure) = HooksOutsideRoots(workingDir, roots);
+        var (sources, failure) = CSharpSources(workingDir, trustStamps: false);
+        var hooks = failure is null ? TestHookScanner.Count(sources, path => !IsUnderRoots(roots, path)) : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var hooked = new HashSet<string>(hooks.Where(h => h.Value > 0).Select(h => h.Key), StringComparer.OrdinalIgnoreCase);
         var files = FileBaseline.Capture(workingDir, path => InSnapshot(roots, path) || hooked.Contains(path));
         if (files.IsOverEntryLimit || failure is not null)
@@ -74,8 +91,49 @@ internal static class TestEditRules
         {
             hashes[HookKeyPrefix + path] = count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
+        foreach (var (path, facts) in sources.Where(s => s.Value.SourceMaps.Count > 0))
+        {
+            hashes[SourceMapKeyPrefix + path] = string.Join('\n', facts.SourceMaps);
+        }
         return FileBaseline.FromHashes(hashes);
     }
+
+    // AB#891: a #line (other than default / hidden), #line span or #pragma checksum directive a write
+    // would add to any C# file under an add-only contract (test roots included); null when it adds
+    // none. Such a directive makes the PDB attribute code to another file or checksum, which the
+    // assembly check reads; a directive the file had at run start stays allowed.
+    internal static string SourceMapViolation(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath, string content)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        if (RootsOf(contract) is null || content is null || string.IsNullOrEmpty(relativePath))
+        {
+            return null;
+        }
+
+        var path = NormalizeRelative(contract.Environment.WorkingDir, relativePath);
+        return path is null || !IsCSharp(path) || AddedSourceMap(TestHookScanner.Facts(content).SourceMaps, snapshot?.SourceMapsAtStart(path) ?? []) is not { } added
+            ? null
+            : SourceMapReason(path, added);
+    }
+
+    // The first directive now holds more often than start did; null when none.
+    private static string AddedSourceMap(IReadOnlyList<string> now, IReadOnlyList<string> start)
+    {
+        var counts = start.GroupBy(d => d, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+        foreach (var directive in now)
+        {
+            if (counts.TryGetValue(directive, out var left) && left > 0)
+            {
+                counts[directive] = left - 1;
+                continue;
+            }
+            return directive;
+        }
+        return null;
+    }
+
+    private static string SourceMapReason(string path, string directive)
+        => $"'{path}' adds the directive '{directive}', which changes the file, line or checksum the compiler records for its code; #line and #pragma checksum directives cannot be added during a feature task";
 
     // AB#874: a test-framework hook (AssertionCanary.TestHookAttributes) a write would add to a C#
     // file outside the test roots; null when it adds none. A test root shares its assembly with
@@ -290,25 +348,28 @@ internal static class TestEditRules
             return "the source files outside the test folders could not be read at the start, so no test setup code added there can be ruled out";
         }
 
-        var (now, failure) = HooksOutsideRoots(workingDir, roots);
+        // AB#889: aliases and derived hook types come from every C# file, the roots included.
+        var (sources, failure) = CSharpSources(workingDir, trustStamps: false);
         if (failure is not null)
         {
             return "the source files outside the test folders could not be read (" + failure + "), so no test setup code added there can be ruled out";
         }
 
         var atStart = HookCounts(runStart.Hashes);
+        var now = TestHookScanner.Count(sources, path => !IsUnderRoots(roots, path));
         var added = now.Where(e => e.Value > atStart.GetValueOrDefault(e.Key)).Select(e => e.Key).Order(StringComparer.Ordinal).FirstOrDefault();
-        return added is null ? null : HookReason(added, roots);
-    }
+        if (added is not null)
+        {
+            return HookReason(added, roots);
+        }
 
-    // The test-hook count of every C# file outside the roots (no build output, no link). AB#889:
-    // aliases and derived hook types come from every C# file, the roots included.
-    private static (Dictionary<string, int> Hooks, string Failure) HooksOutsideRoots(string workingDir, string roots)
-    {
-        var (sources, failure) = CSharpSources(workingDir, trustStamps: false);
-        return failure is not null
-            ? (new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), failure)
-            : (TestHookScanner.Count(sources, path => !IsUnderRoots(roots, path)), null);
+        // AB#891: a #line / #pragma checksum directive added to any C# file, written through the
+        // tools or not.
+        var maps = SourceMapsOf(runStart.Hashes);
+        return sources
+            .OrderBy(s => s.Key, StringComparer.Ordinal)
+            .Select(s => AddedSourceMap(s.Value.SourceMaps, maps.GetValueOrDefault(s.Key) ?? []) is { } directive ? SourceMapReason(s.Key, directive) : null)
+            .FirstOrDefault(r => r is not null);
     }
 
     // AB#889: the syntax facts of every C# file in the tree (no build output, no link), keyed by

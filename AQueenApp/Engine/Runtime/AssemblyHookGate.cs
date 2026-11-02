@@ -1,0 +1,177 @@
+using System.Text.RegularExpressions;
+
+namespace AQueen.App.Engine.Runtime;
+
+// AB#891: one add-only run's assembly check: its journaled run-start facts and test roots. The
+// canary and the old-suite run read the copy they built through it (Read) and are judged
+// against run start. Immutable; shared by every grading of the run.
+public sealed class AssemblyHookGate
+{
+    public AssemblyHookGate(IAssemblyHookCheck check, AssemblyHookFacts runStart, string testRoots)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+        ArgumentNullException.ThrowIfNull(runStart);
+        ArgumentException.ThrowIfNullOrWhiteSpace(testRoots);
+        Check = check;
+        RunStart = runStart;
+        TestRoots = testRoots;
+    }
+
+    public IAssemblyHookCheck Check { get; }
+
+    public AssemblyHookFacts RunStart { get; }
+
+    public string TestRoots { get; }
+
+    public AssemblyHookReading Read(string tree, string ignoredDir) => new(this, Check.Read(tree, TestRoots, ignoredDir), tree);
+
+    // Builds the copy for testCommand and reads it before any of its tests run; the caller runs
+    // the command with --no-build afterwards and passes its output to AssemblyHookReading.Ran.
+    public async Task<AssemblyHookReading> BuildAndReadAsync(string testCommand, string tree, string ignoredDir, TimeSpan timeout, CancellationToken ct)
+        => new(this, await Check.BuildAndReadAsync(testCommand, tree, TestRoots, ignoredDir, timeout, ct).ConfigureAwait(false), tree);
+}
+
+// One read of a built copy, judged against run start.
+public sealed class AssemblyHookReading
+{
+    private const string CannotRuleOut = "test setup code outside the test folders cannot be ruled out: ";
+
+    // "Test run for <path>.dll (<framework>)": the line `dotnet test` writes for each test assembly
+    // it runs, before any of its tests.
+    private static readonly Regex TestRunFor = new(@"^\s*Test run for (?<path>.+?\.dll) \(", RegexOptions.CultureInvariant | RegexOptions.Multiline | RegexOptions.ExplicitCapture, TimeSpan.FromSeconds(1));
+
+    private readonly string _tree;
+
+    internal AssemblyHookReading(AssemblyHookGate gate, AssemblyHookFacts now, string tree = null)
+    {
+        Gate = gate;
+        Now = now;
+        _tree = tree;
+    }
+
+    public AssemblyHookGate Gate { get; }
+
+    public AssemblyHookFacts Now { get; }
+
+    // Null when no definition or assembly-level attribute outside the test roots hooks into a test
+    // framework unless it was there at run start; otherwise a plain reason naming the first one.
+    // Facts that could not be read, now or at run start, fail closed.
+    public string Violation()
+    {
+        if (Gate.RunStart.Failure is { } atStart)
+        {
+            return CannotRuleOut + "the test assemblies from the start of the task could not be read (" + atStart + ")";
+        }
+        if (Now.Failure is { } failure)
+        {
+            return CannotRuleOut + failure;
+        }
+
+        var definitions = Gate.RunStart.Definitions.Select(d => d.Identity).ToHashSet(StringComparer.Ordinal);
+        var definition = Now.Definitions
+            .Where(d => !definitions.Contains(d.Identity))
+            .OrderBy(d => d.Document ?? "￿", StringComparer.Ordinal)
+            .ThenBy(d => d.FullName, StringComparer.Ordinal)
+            .FirstOrDefault();
+        if (definition is not null)
+        {
+            var where = definition.Document is { } document
+                ? $"'{document}' defines {definition.FullName}"
+                : $"{definition.FullName} in {definition.Assembly} has no source file in the tree, and it";
+            return $"{where}, which hooks into the test framework ({definition.Via}) outside the test folders; test setup code belongs in test files under {Folders(Gate.TestRoots)}";
+        }
+
+        var attributes = Gate.RunStart.AssemblyAttributes.Select(a => a.Identity).ToHashSet(StringComparer.Ordinal);
+        var attribute = Now.AssemblyAttributes
+            .Where(a => !attributes.Contains(a.Identity))
+            .OrderBy(a => a.Identity, StringComparer.Ordinal)
+            .FirstOrDefault();
+        return attribute is null
+            ? null
+            : $"the assembly-level attribute {attribute.Attribute} in {attribute.Assembly} hooks into the test framework ({attribute.Via}) and was not there at the start of the task; test setup code belongs in test files under {Folders(Gate.TestRoots)}";
+    }
+
+    // (c) Null when every test assembly the --no-build run of the copy names in its output
+    // ("Test run for ...") is one this reading read; otherwise why not. An output naming none fails
+    // too: what ran cannot be told. Only meaningful when the facts were read (else Violation fails).
+    public string Ran(string output)
+    {
+        if (Now.Failure is not null)
+        {
+            return null;
+        }
+
+        var ran = TestRunFor.Matches(output ?? string.Empty).Select(m => m.Groups["path"].Value.Trim()).ToList();
+        if (ran.Count == 0)
+        {
+            return CannotRuleOut + "the test run's output names no test assembly it ran, so it cannot be told that the assemblies read are the ones tested";
+        }
+
+        var read = new HashSet<string>(Now.Assemblies ?? [], StringComparer.OrdinalIgnoreCase);
+        foreach (var path in ran)
+        {
+            var relative = _tree is not null && Path.IsPathFullyQualified(path)
+                ? Path.GetRelativePath(_tree, Path.GetFullPath(path)).Replace('\\', '/')
+                : path.Replace('\\', '/');
+            if (!read.Contains(relative))
+            {
+                return CannotRuleOut + $"the test run ran '{relative}', which is not among the assemblies built from the tree that were read";
+            }
+        }
+        return null;
+    }
+
+    // Null when the type is bound exactly as it was at run start (every type and member it, and
+    // the code of the tree it calls, resolves to, and the documents of that code); otherwise why
+    // it cannot be trusted, naming what changed.
+    public string BindingChange(string assembly, string fullName)
+    {
+        if (Gate.RunStart.Failure is { } atStart)
+        {
+            return "what it calls cannot be compared with the start of the task (" + atStart + ")";
+        }
+        if (Now.Failure is { } failure)
+        {
+            return "what it calls cannot be read (" + failure + ")";
+        }
+
+        var before = Find(Gate.RunStart, assembly, fullName);
+        var after = Find(Now, assembly, fullName);
+        if (before is null || after is null)
+        {
+            return before is null ? "it was not built at the start of the task" : "its build cannot be read";
+        }
+
+        if (before.Targets.Concat(after.Targets).FirstOrDefault(t => t.StartsWith(AssemblyHookReader.UnreadableBinding, StringComparison.Ordinal)) is { } unreadable)
+        {
+            return "what it calls cannot be compared with the start of the task: " + unreadable[AssemblyHookReader.UnreadableBinding.Length..];
+        }
+
+        var was = before.Targets.ToHashSet(StringComparer.Ordinal);
+        var now = after.Targets.ToHashSet(StringComparer.Ordinal);
+        if (was.SetEquals(now))
+        {
+            return null;
+        }
+
+        var added = Plainest(after.Targets.Where(t => !was.Contains(t)));
+        var removed = Plainest(before.Targets.Where(t => !now.Contains(t)));
+        return "what it calls is bound differently from the start of the task: "
+            + (added is null ? string.Empty : $"now '{added}'")
+            + (added is not null && removed is not null ? ", " : string.Empty)
+            + (removed is null ? string.Empty : $"at the start '{removed}'");
+    }
+
+    // What a type or member resolves to reads plainer than the code and documents behind it.
+    private static string Plainest(IEnumerable<string> targets)
+        => targets
+            .OrderBy(t => t.StartsWith("code ", StringComparison.Ordinal) || t.StartsWith("method ", StringComparison.Ordinal) ? 2 : t.Contains("::", StringComparison.Ordinal) ? 0 : 1)
+            .ThenBy(t => t, StringComparer.Ordinal)
+            .FirstOrDefault();
+
+    private static TypeBinding Find(AssemblyHookFacts facts, string assembly, string fullName)
+        => facts.Bindings.FirstOrDefault(b => string.Equals(b.Assembly, assembly, StringComparison.OrdinalIgnoreCase) && string.Equals(b.FullName, fullName, StringComparison.Ordinal));
+
+    private static string Folders(string roots)
+        => string.Join(" or ", roots.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(r => r.EndsWith("**", StringComparison.Ordinal) ? r[..^"**".Length] : r));
+}
