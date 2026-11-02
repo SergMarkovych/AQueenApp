@@ -419,11 +419,73 @@ namespace AQueen.Tests.Engine
                 });
             var sut = Build(process, _protectedDir);
 
-            var thrown = await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            var thrown = await Assert.ThrowsExactlyAsync<DelegateRestoreFailedCanceledException>(
                 () => sut.RunAsync("task", _sandbox, cts.Token)).ConfigureAwait(false);
 
             StringAssert.Contains(thrown.Message, "protected path restore failed: aqueen-fixture.json");
+            Assert.IsTrue(thrown.RestoreFailures.Any(f => f.StartsWith("aqueen-fixture.json", StringComparison.Ordinal)), string.Join("; ", thrown.RestoreFailures));
             Assert.AreEqual(cts.Token, thrown.CancellationToken);
+            Assert.IsInstanceOfType<OperationCanceledException>(thrown.InnerException);
+        }
+
+        // AB#852: an intact protected file is replaced, never deleted first. When the replace
+        // cannot happen (here the sandbox refuses new files), the file the agent never touched
+        // is still there with its bytes, and the failure is reported.
+        [TestMethod]
+        public async Task IntactMarkerReplaceFails_LeavesOriginalInPlace_AndReportsFailure()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("the intact-file replace runs on Windows only.");
+            }
+
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var denied = false;
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(_ => denied = TryDenyAddFile(_sandbox));
+            var sut = Build(process, _protectedDir);
+
+            try
+            {
+                var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+                if (!denied)
+                {
+                    Assert.Inconclusive("adding files could not be denied on this host.");
+                }
+
+                Assert.IsFalse(result.Succeeded);
+                Assert.IsTrue(result.EscapeDetected);
+                StringAssert.Contains(result.Notes!, "protected path restore failed: aqueen-fixture.json");
+                Assert.IsTrue(File.Exists(MarkerPath), "an untouched protected file must never be left missing.");
+                Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+            }
+            finally
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    SetWindowsDeny(_sandbox, System.Security.AccessControl.FileSystemRights.CreateFiles, deny: false);
+                }
+            }
+        }
+
+        private static bool TryDenyAddFile(string dir)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return false;
+            }
+
+            SetWindowsDeny(dir, System.Security.AccessControl.FileSystemRights.CreateFiles, deny: true);
+            try
+            {
+                File.WriteAllText(Path.Combine(dir, "probe-" + Guid.NewGuid().ToString("N")), "x");
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
         }
 
         [TestMethod]
@@ -510,12 +572,16 @@ namespace AQueen.Tests.Engine
 
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
         private static void SetWindowsListDeny(string dir, bool deny)
+            => SetWindowsDeny(dir, System.Security.AccessControl.FileSystemRights.ListDirectory, deny);
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        private static void SetWindowsDeny(string dir, System.Security.AccessControl.FileSystemRights rights, bool deny)
         {
             var info = new DirectoryInfo(dir);
             var security = info.GetAccessControl();
             var rule = new System.Security.AccessControl.FileSystemAccessRule(
                 System.Security.Principal.WindowsIdentity.GetCurrent().User!,
-                System.Security.AccessControl.FileSystemRights.ListDirectory,
+                rights,
                 System.Security.AccessControl.AccessControlType.Deny);
             if (deny)
             {

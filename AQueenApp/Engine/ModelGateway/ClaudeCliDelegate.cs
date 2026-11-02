@@ -78,7 +78,8 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             // made unlistable) still puts the protected files back. A clean restore lets the
             // fault leave RunAsync unchanged. A failed one is an escape (AB#852): the run comes
             // back as the failed, escaped result the success path reports, naming the fault,
-            // and a cancellation stays a cancellation that names the failure.
+            // and a cancellation stays a cancellation that carries the failures, so the
+            // executor fails the run instead of resuming it in this sandbox.
             var faultRestore = RestoreAfterRun(protectedOriginals, beforeSandbox, sandboxRoot);
             if (faultRestore.Failures.Count == 0)
             {
@@ -88,7 +89,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             var reason = EscapeReason([.. faultRestore.Changed.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)], faultRestore.Failures);
             if (ex is OperationCanceledException && ct.IsCancellationRequested)
             {
-                throw new OperationCanceledException(reason, ex, ct);
+                throw new DelegateRestoreFailedCanceledException(reason, faultRestore.Failures, ex, ct);
             }
 
             return new DelegateResult(
@@ -465,7 +466,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
                 continue;
             }
 
-            var failure = Recreate(sandboxRoot, path, bytes);
+            var failure = Replace(sandboxRoot, path, bytes, intact);
             if (!intact || failure is not null)
             {
                 changed.Add(name);
@@ -506,13 +507,15 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 
     // AB#861 / AB#852: puts one protected file back; null on success, else why it failed. The
     // file's directory must still resolve inside the sandbox (not a junction the agent put in
-    // its place), and a missing directory is recreated. Whatever is at the path is deleted and
-    // the original bytes go to a new file: a link is removed, not written through, a read-only
-    // flag cannot refuse the write, and the new file carries no named stream and none of the
-    // attributes the agent set. CreateNew fails rather than follow anything that reappears
-    // at the path between the delete and the write.
-    private static string? Recreate(string sandboxRoot, string path, byte[] bytes)
+    // its place), and a missing directory is recreated. The original bytes go to a new temp
+    // file beside it, which then replaces whatever is at the path in one rename, so the name
+    // is never missing: a failed replace leaves the file as it was. A link is replaced, not
+    // written through, a read-only flag cannot refuse the replace, and the new file carries
+    // no named stream and none of the attributes the agent set. An intact file keeps its
+    // write time, so the restore alone does not make the next build rebuild.
+    private static string? Replace(string sandboxRoot, string path, byte[] bytes, bool intact)
     {
+        string? temp = null;
         try
         {
             var directory = Path.GetDirectoryName(path);
@@ -529,34 +532,67 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
                 return OutsideSandbox;
             }
 
-            DeleteRestoreTarget(new FileInfo(path));
-            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            stream.Write(bytes);
+            temp = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.restore");
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+            }
+
+            var target = new FileInfo(path);
+            if (intact)
+            {
+                File.SetLastWriteTimeUtc(temp, target.LastWriteTimeUtc);
+            }
+
+            ClearReadOnly(target);
+            File.Move(temp, path, overwrite: true);
+            temp = null;
             return null;
         }
         catch (Exception ex) when (IsRestoreIoFailure(ex))
         {
             return ex.Message;
         }
+        finally
+        {
+            if (temp is not null)
+            {
+                _ = TryDelete(temp);
+            }
+        }
     }
 
     private const string OutsideSandbox = "its directory no longer resolves inside the sandbox";
 
-    // A link is deleted as itself. Anything else has its read-only flag cleared first, which
-    // would otherwise refuse the delete.
-    private static void DeleteRestoreTarget(FileInfo file)
+    // A link is left as it is (it is replaced or deleted as itself); anything else has its
+    // read-only flag cleared, which would otherwise refuse the replace or the delete.
+    private static void ClearReadOnly(FileInfo file)
     {
-        if (!file.Exists)
-        {
-            return;
-        }
-
-        if (!file.Attributes.HasFlag(FileAttributes.ReparsePoint) && file.Attributes.HasFlag(FileAttributes.ReadOnly))
+        if (file.Exists && !file.Attributes.HasFlag(FileAttributes.ReparsePoint) && file.Attributes.HasFlag(FileAttributes.ReadOnly))
         {
             file.Attributes &= ~FileAttributes.ReadOnly;
         }
+    }
 
+    private static void DeleteRestoreTarget(FileInfo file)
+    {
+        ClearReadOnly(file);
         file.Delete();
+    }
+
+    // A temp file left by a failed replace is not a protected name; failing to remove it
+    // does not change the restore's outcome, which is already reported.
+    private static bool TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+            return true;
+        }
+        catch (Exception ex) when (IsRestoreIoFailure(ex))
+        {
+            return false;
+        }
     }
 
     private static bool ContentEquals(string path, byte[] expected)
