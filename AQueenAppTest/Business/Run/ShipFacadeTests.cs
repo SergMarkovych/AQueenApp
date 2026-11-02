@@ -1096,6 +1096,31 @@ namespace AQueen.Tests.Business.Run
             Assert.AreEqual("a fixed\n", _repo.Read("src/a.txt"), "the run's edit is still there");
         }
 
+        // AB#888: with a signer, a ledger whose lines are unsigned says nothing about which files
+        // are the run's (its writes could be anyone's), so the run is not shipped.
+        [TestMethod]
+        public async Task Keep_LedgerStrippedOfItsSignatures_IsRefused()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            var path = Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), "ledger.jsonl");
+            var stripped = (await File.ReadAllLinesAsync(path).ConfigureAwait(false))
+                .Where(line => !string.IsNullOrWhiteSpace(line))
+                .Select(line => System.Text.Json.JsonSerializer.Serialize(
+                    System.Text.Json.JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueen.Types.Serialization.AQueenJson.Options) with { PrevHash = null, EntryHmac = null },
+                    AQueen.Types.Serialization.AQueenJson.Options))
+                .ToList();
+            await File.WriteAllLinesAsync(path, stripped).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.ShipRecordsUnverified, result.Error.Code);
+        }
+
         // The run edits src/a.txt and creates src/c.txt.
         private Task<string> TaskRunAsync()
             => _repo.FinishedRunAsync(_index, _store, Goal, ("src/a.txt", "a fixed\n"), ("src/c.txt", "c new\n"));

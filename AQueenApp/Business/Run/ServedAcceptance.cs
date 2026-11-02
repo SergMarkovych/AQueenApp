@@ -13,12 +13,15 @@ namespace AQueen.App.Business.Run
     // the decision is served as it reads. AB#888: LegacyUnbound marks a decision sealed in the
     // legacy, run-independent chain format, which a file in the run tree cannot tie to this run;
     // such a run serves its row's verdict (LegacyRow) when the row has one, and review otherwise.
+    // LegacyReviewReason is set when the legacy decision is a lane skip without a verified audit
+    // record that passed: then even an accepted row is not served as accepted.
     internal sealed record ServedAcceptance(
         AcceptanceDecision Sealed,
         AcceptanceAuditRecord HonouredAudit,
         string ReviewReason = null,
         bool LegacyUnbound = false,
-        RunAcceptanceSummary LegacyRow = null)
+        RunAcceptanceSummary LegacyRow = null,
+        string LegacyReviewReason = null)
     {
         public AcceptanceDecision Decision => HonouredAudit?.Decision
             ?? (ReviewReason is not null
@@ -28,7 +31,7 @@ namespace AQueen.App.Business.Run
         public RunAcceptanceSummary Summary => ReviewReason is not null
             ? RunAcceptanceSummary.From(Decision, ReviewReason)
             : LegacyRow is { } row
-                ? row with { Reason = RunAcceptanceReasons.LegacyUnbound }
+                ? row.Reason == RunAcceptanceReasons.LegacyUnboundUnaudited ? row : row with { Reason = RunAcceptanceReasons.LegacyUnbound }
                 : RunAcceptanceSummary.Served(Sealed, HonouredAudit);
 
         // Null until the Critic decides, and never written for an APrime run. recorded is the
@@ -41,11 +44,15 @@ namespace AQueen.App.Business.Run
 
         // AB#888: a legacy decision gains nothing from the files: with a row, the row's verdict is
         // served (with the legacy_unbound reason); without one, review. So the startup reconcile
-        // never fills an empty row with accepted from a legacy chain.
+        // never fills an empty row with accepted from a legacy chain. A row that says accepted
+        // for an unaudited lane skip (the row is set before the post-hoc audit runs) is served for
+        // review too, so the startup re-derive moves it there instead of leaving it accepted.
         private ServedAcceptance FromRow(RunAcceptanceSummary recorded)
             => recorded is null
                 ? this with { ReviewReason = RunAcceptanceReasons.Unverified }
-                : this with { LegacyRow = recorded };
+                : recorded.Verdict == AcceptanceVerdict.Accepted && LegacyReviewReason is { } reason
+                    ? this with { ReviewReason = reason }
+                    : this with { LegacyRow = recorded };
 
         private static AcceptanceDecision WithVerdict(AcceptanceDecision decision, AcceptanceVerdict verdict)
             => decision.Verdict == verdict
@@ -92,6 +99,23 @@ namespace AQueen.App.Business.Run
                     ? this with { ReviewReason = RunAcceptanceReasons.Unverified }
                     : this;
 
+        // A legacy lane skip is accepted only with a verified audit record of it that found nothing.
+        private static async Task<string> LegacyReviewReasonAsync(RunStore runStore, Ulid runId, AcceptanceDecision legacy, CancellationToken ct)
+        {
+            if (!AcceptanceDecisionFactory.IsSkippedByLane(legacy.GateL2))
+            {
+                return null;
+            }
+
+            var (_, audit) = await runStore.ReadAcceptanceAuditAsync(runId, ct).ConfigureAwait(false);
+            if (!await runStore.VerifyAcceptanceAuditAsync(legacy, audit, ct).ConfigureAwait(false))
+            {
+                return RunAcceptanceReasons.LegacyUnboundUnaudited;
+            }
+
+            return audit.Finding ? RunAcceptanceReasons.AuditFinding : null;
+        }
+
         private static async Task<ServedAcceptance> ReadFilesAsync(RunStore runStore, Ulid runId, CancellationToken ct)
         {
             var verified = await runStore.ReadVerifiedAcceptanceAsync(runId, ct).ConfigureAwait(false);
@@ -100,7 +124,7 @@ namespace AQueen.App.Business.Run
                 var legacy = await runStore.ReadLegacyUnboundAcceptanceAsync(runId, ct).ConfigureAwait(false);
                 if (legacy is not null)
                 {
-                    return new ServedAcceptance(legacy, null, LegacyUnbound: true);
+                    return new ServedAcceptance(legacy, null, LegacyUnbound: true, LegacyReviewReason: await LegacyReviewReasonAsync(runStore, runId, legacy, ct).ConfigureAwait(false));
                 }
 
                 var acceptancePath = Path.Combine(runStore.RunDirectory(runId), "acceptance.json");

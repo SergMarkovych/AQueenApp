@@ -347,17 +347,19 @@ public sealed class RunStore
             ? _chainSigner!.LegacyGenesisSeed
             : await _chainSigner!.RunGenesisAsync(runId, ct).ConfigureAwait(false);
         var expectedPrev = genesis;
+        var signed = entries.Any(e => e.EntryHmac is not null);
         foreach (var entry in entries)
         {
             if (entry.EntryHmac is null)
             {
-                // Legacy/unchained entry: unverifiable, not tampered. AB#888: it never moves the
-                // anchor. Unchained entries carry no PrevHash; one that does could restart the
-                // chain on another run's genesis.
-                if (entry.PrevHash is not null)
+                // A ledger written before chaining (AB#754) has no signed line at all and is read
+                // as unchained. AB#888: in a signed ledger every line is signed, so an unsigned one,
+                // before or after the signed entries, was put there and fails the ledger; so does
+                // one that carries a PrevHash, which could restart the chain on another genesis.
+                if (signed || entry.PrevHash is not null)
                 {
                     throw new LedgerChainVerificationException(
-                        $"Ledger entry at step {entry.StepNumber} (entry {entry.EntryId.Value}) has a PrevHash but no EntryHmac.");
+                        $"Ledger entry at step {entry.StepNumber} (entry {entry.EntryId.Value}) is unsigned in a signed ledger.");
                 }
 
                 continue;
@@ -391,8 +393,10 @@ public sealed class RunStore
         => JsonSerializer.SerializeToUtf8Bytes(
             entry with { PrevHash = null, EntryHmac = null }, AQueenJson.Options);
 
+    // AB#888: the ledger head is the last SIGNED entry's hmac. An unsigned line (which anyone can
+    // write) never moves the anchor the next entry, the acceptance seal or ship.jsonl chain onto.
     private static string? LastEntryHmac(IReadOnlyList<ExecutionLedgerEntry> entries)
-        => entries.Count > 0 ? entries[^1].EntryHmac : null;
+        => entries.LastOrDefault(e => e.EntryHmac is not null)?.EntryHmac;
 
     private static async Task<IReadOnlyList<ExecutionLedgerEntry>> ReadLedgerEntriesRawAsync(
         string path, CancellationToken ct)
@@ -1173,8 +1177,7 @@ public sealed class RunStore
     // AB#888: the sealed acceptance.json of a run signed before AB#888, verified against a
     // ledger in the legacy format (or none). A legacy chain does not bind the decision to this
     // run, so the result is never this run's verdict: ServedAcceptance serves the run row's
-    // verdict for it (or review without a row), never the file's. That row gate is the whole
-    // protection, so no date gate is needed: a copied legacy file cannot gain any trust.
+    // verdict for it (or review without a row, or for an unaudited lane skip), never the file's.
     public async Task<AcceptanceDecision?> ReadLegacyUnboundAcceptanceAsync(Ulid runId, CancellationToken ct)
     {
         var decision = await ReadSealedAcceptanceAsync(runId, ct).ConfigureAwait(false);

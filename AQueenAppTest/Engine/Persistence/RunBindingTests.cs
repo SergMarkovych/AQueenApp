@@ -276,8 +276,8 @@ public class RunBindingTests
             index.Get(record.RunId).Acceptance);
     }
 
-    // A legacy chain only ever yields the row's verdict, so it needs no date gate: a run the
-    // owner's host created after 2026-10-30 (before this build was deployed) is legacy as well.
+    // A run the owner's host created after 2026-10-30 but before this build first started (the
+    // run-bound cutover) is legacy, and is served its row's verdict.
     [TestMethod]
     public async Task LegacyRun_WhoseRowWasCreatedAfter2026_10_30_IsStillServedItsRowVerdict()
     {
@@ -390,9 +390,10 @@ public class RunBindingTests
         Assert.AreEqual(RunInterruption.LedgerLegacyUnboundReason, index.Get(record.RunId).Error);
     }
 
-    // Startup re-derives every run; a legacy row already recorded as legacy_unbound is not rewritten.
+    // Startup re-derives every run. An accepted legacy lane skip with no verified audit record goes
+    // to review (never left accepted), and a row that already holds that is not rewritten.
     [TestMethod]
-    public async Task LegacyRun_RederivedAtStartup_RecordsItsRowOnce()
+    public async Task LegacyUnauditedLaneSkip_RederivedAtStartup_GoesToReview_AndIsRecordedOnce()
     {
         // Arrange
         var store = SignedRunStores.Create(_runsRoot);
@@ -410,8 +411,10 @@ public class RunBindingTests
         await audits.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
 
         // Assert
-        Assert.AreEqual(new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.LegacyUnbound, true), index.Get(record.RunId).Acceptance);
-        Assert.AreEqual(1, acceptance.Records, "the second start finds the row already legacy_unbound and does not write it");
+        Assert.AreEqual(
+            new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.LegacyUnboundUnaudited, true),
+            index.Get(record.RunId).Acceptance);
+        Assert.AreEqual(1, acceptance.Records, "the second start finds the row already in review and does not write it");
     }
 
     private sealed class CountingAcceptanceRecorder(IRunAcceptanceRecorder inner) : IRunAcceptanceRecorder
@@ -427,6 +430,82 @@ public class RunBindingTests
         public void Clear(Ulid runId) => inner.Clear(runId);
 
         public RunAcceptanceSummary Recorded(Ulid runId) => inner.Recorded(runId);
+    }
+
+    [TestMethod]
+    public async Task LegacyUnauditedLaneSkip_WithAnAcceptedRow_IsServedForReview()
+    {
+        // Arrange — the row says accepted, but nothing shows the lane skip was ever audited.
+        var store = SignedRunStores.Create(_runsRoot);
+        var index = new InMemoryRunIndex(new FixedClock(BeforeRunBinding));
+        var record = index.Register("goal", "wd");
+        var runId = Ulid.Parse(record.RunId);
+        var sealedDecision = await LegacyChains.WriteRunAsync(store.RunDirectory(runId), SignedRunStores.LedgerSigner(), runId, Decision(GovernanceLane.Light))
+            .ConfigureAwait(false);
+        index.RecordAcceptance(record.RunId, RunAcceptanceSummary.From(sealedDecision));
+
+        // Act
+        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, CancellationToken.None).ConfigureAwait(false);
+
+        // Assert
+        Assert.AreEqual(AcceptanceVerdict.ReviewQueue, served.Decision.Verdict);
+        Assert.AreEqual(NextAction.EscalateHuman, served.Decision.NextAction);
+        Assert.AreEqual(RunAcceptanceReasons.LegacyUnboundUnaudited, served.Summary.Reason);
+    }
+
+    [TestMethod]
+    public async Task LegacyAuditedLaneSkip_WithAnAcceptedRow_IsServedAccepted()
+    {
+        // Arrange — the lane skip has a verified audit record (no finding).
+        var store = SignedRunStores.Create(_runsRoot);
+        var index = new InMemoryRunIndex(new FixedClock(BeforeRunBinding));
+        var record = index.Register("goal", "wd");
+        var runId = Ulid.Parse(record.RunId);
+        var sealedDecision = await LegacyChains.WriteRunAsync(store.RunDirectory(runId), SignedRunStores.LedgerSigner(), runId, Decision(GovernanceLane.Light))
+            .ConfigureAwait(false);
+        var now = DateTimeOffset.UtcNow;
+        await store.WriteAcceptanceAuditAsync(
+            runId,
+            new AcceptanceAuditRecord(sealedDecision.DecisionId, sealedDecision.LedgerEventRef, new GateL2Result(GateL2Status.Pass, 0.9, 0.8, false, now), false, now),
+            CancellationToken.None).ConfigureAwait(false);
+        index.RecordAcceptance(record.RunId, RunAcceptanceSummary.From(sealedDecision));
+
+        // Act
+        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, CancellationToken.None).ConfigureAwait(false);
+
+        // Assert
+        Assert.AreEqual(AcceptanceVerdict.Accepted, served.Decision.Verdict);
+        Assert.AreEqual(RunAcceptanceReasons.LegacyUnbound, served.Summary.Reason);
+    }
+
+    // The ledger head is the last SIGNED entry's hmac, and a signed ledger holds no unsigned line.
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task UnchainedLine_InASignedLedger_IsNotTrusted_AndDoesNotMoveTheAnchor(bool appended)
+    {
+        // Arrange
+        var store = SignedRunStores.Create(_runsRoot);
+        var runId = Ulid.New();
+        await store.AppendLedgerEntryAsync(LedgerEntries.For(runId, 1), CancellationToken.None).ConfigureAwait(false);
+        await store.AppendLedgerEntryAsync(LedgerEntries.For(runId, 2), CancellationToken.None).ConfigureAwait(false);
+        var path = Path.Combine(store.RunDirectory(runId), "ledger.jsonl");
+        var signedLines = await File.ReadAllLinesAsync(path).ConfigureAwait(false);
+        var planted = JsonSerializer.Serialize(LedgerEntries.For(runId, 3), AQueenJson.Options);
+        await File.WriteAllLinesAsync(path, appended ? [.. signedLines, planted] : [planted, .. signedLines]).ConfigureAwait(false);
+
+        // Act
+        var read = () => store.ReadLedgerAsync(runId, CancellationToken.None);
+        await store.WriteAcceptanceAsync(Decision(GovernanceLane.Full), runId, CancellationToken.None).ConfigureAwait(false);
+        var withPlant = await store.ReadVerifiedAcceptanceAsync(runId, CancellationToken.None).ConfigureAwait(false);
+        await File.WriteAllLinesAsync(path, signedLines).ConfigureAwait(false);
+        var withoutPlant = await store.ReadVerifiedAcceptanceAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+        // Assert
+        await File.WriteAllLinesAsync(path, appended ? [.. signedLines, planted] : [planted, .. signedLines]).ConfigureAwait(false);
+        await Assert.ThrowsExactlyAsync<LedgerChainVerificationException>(read).ConfigureAwait(false);
+        Assert.IsNull(withPlant, "a ledger with an unsigned line does not verify");
+        Assert.IsNotNull(withoutPlant, "the decision was sealed onto the last signed entry, not onto the planted line");
     }
 
     private static readonly DateTimeOffset BeforeRunBinding = new(2026, 10, 1, 0, 0, 0, TimeSpan.Zero);

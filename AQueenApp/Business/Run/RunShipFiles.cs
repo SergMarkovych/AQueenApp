@@ -40,6 +40,14 @@ namespace AQueen.App.Business.Run
             }
 
             var ledger = await runStore.ReadLedgerAsync(runId, ct).ConfigureAwait(false);
+
+            // AB#888: with a signer, the only ledger the chain check lets through unsigned is one
+            // with no signed line at all, and anyone can write that one: its writes are not trusted.
+            if (runStore.HasLedgerSigner && ledger.Any(e => e.EntryHmac is null))
+            {
+                throw new LedgerChainVerificationException($"Ledger of run {runId.Value} has unsigned entries; its writes are not trusted.");
+            }
+
             var lastWrite = LastWrites(ledger);
 
             var order = new List<string>();
