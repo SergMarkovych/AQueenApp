@@ -61,6 +61,8 @@ internal sealed record ProjectShape(string Path, IReadOnlyList<string> Facts);
 // gone or no longer readable fails too. The never-fewer-tests run check catches the effect; this
 // catches the edit when the run-start listing was unavailable; then, as nothing else would
 // catch an exclusion, any change but an added PackageReference / ProjectReference fails.
+// AB#863: a <project>.csproj.user is compared as a project file too (MSBuild imports it into its
+// project unasked), and one that was not there at run start fails.
 internal static class ProjectShapes
 {
     // A tree too large to walk: the shape cannot be checked, so the criterion fails.
@@ -69,6 +71,8 @@ internal static class ProjectShapes
     private const string CompileItem = "Compile";
 
     private static readonly string[] ProjectExtensions = [".csproj", ".fsproj", ".vbproj"];
+
+    private const string UserFileSuffix = ".user";
 
     private const string GuardedPropertyPrefix = "VSTest";
 
@@ -120,7 +124,7 @@ internal static class ProjectShapes
         }
 
         return entries
-            .Where(e => e.LinkTarget is null && e.FullPath is not null && IsProjectFile(e.RelativePath))
+            .Where(e => e.LinkTarget is null && e.FullPath is not null && (IsProjectFile(e.RelativePath) || IsProjectUserFile(e.RelativePath)))
             .OrderBy(e => e.RelativePath, StringComparer.Ordinal)
             .Select(e => new ProjectShape(e.RelativePath, FactsOrUnreadable(e.FullPath)))
             .ToList();
@@ -171,6 +175,8 @@ internal static class ProjectShapes
             violations.AddRange(was.Where(f => !now.Contains(f) && IsLossGuarded(f)).Order(StringComparer.Ordinal).Select(f => $"{before.Path} dropped {f}"));
         }
 
+        var atStart = baseline.Select(p => p.Path).ToHashSet(StringComparer.Ordinal);
+        violations.AddRange(current.Keys.Where(p => IsProjectUserFile(p) && !atStart.Contains(p)).Order(StringComparer.Ordinal).Select(p => $"{p} was added"));
         return violations;
     }
 
@@ -263,6 +269,9 @@ internal static class ProjectShapes
 
     internal static bool IsProjectFile(string relativePath)
         => ProjectExtensions.Any(ext => relativePath.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsProjectUserFile(string relativePath)
+        => relativePath.EndsWith(UserFileSuffix, StringComparison.OrdinalIgnoreCase) && IsProjectFile(relativePath[..^UserFileSuffix.Length]);
 
     // Losing a test package, an Sdk or a guarded property drops tests; losing a Compile
     // Remove or an Import cannot.

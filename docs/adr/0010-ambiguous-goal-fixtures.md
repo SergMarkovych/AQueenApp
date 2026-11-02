@@ -85,6 +85,17 @@ Rejected alternatives (relaxed-`tests/**`, LLM-judge, property-based DSL) are li
 
 Each phase is independently shippable + revertible.
 
+## Amendment (AB#863) — graded on positive evidence, not the exit code
+
+The Decision above lets the exit code feed the floor. That is exploitable: the agent owns the project file in an ambiguous-goal fixture, so a `<Compile Remove="tests/**"/>` there (or in a `<project>.csproj.user`, which MSBuild imports unasked) compiles the hidden suite out; `dotnet test` prints "No test is available" and exits 0, and the check passed with no hidden test run. AB#861 had closed the root `Directory.Build.targets` route (protected paths) and guards project files for `requireBaselineTests` checks only.
+
+`ReferenceTestsRunner` now:
+
+1. Compares the project files with the run-start capture (step 0 of the run journal) before copying the suite in, strictly (only an added `PackageReference` / `ProjectReference` is allowed; a `.csproj.user` is compared too and a new one fails). No readable capture fails.
+2. Lists the tests of the tree as copied (`<command> --list-tests`) and runs the command with the host's TRX logger. It passes only when at least one test was listed, the run exited 0, the TRX is readable and complete, and every listed test ran and passed; then the AB#868 canary must hold. Zero tests, an unreadable listing or TRX, a timeout, or a non-zero `expected` fail. Reasons give counts, not the hidden tests' names.
+
+What this does not close: the listing runs in the agent's tree, so an exclusion that reaches the build by a route the project-shape check does not see (and that the protected paths do not already refuse) shrinks the listing and the run alike; only a total exclusion (zero tests) is then caught. A build step that deletes test files at build time is caught only through the project file (strict comparison). Expected test ids derived from the host's own copy of the suite, independent of the agent's tree, would close that; not done here.
+
 ## Risks
 
 - **Reference test set too narrow.** A hidden set that tests only addition would miss subtraction bugs. Mitigation: fixture-authoring guidelines (negatives, edge cases, integration) per ambiguous fixture. Optionally pair-author with a critic.

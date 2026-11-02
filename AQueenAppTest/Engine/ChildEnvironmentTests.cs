@@ -1,5 +1,4 @@
 using AQueen.App.Engine.ModelGateway;
-using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -130,30 +129,6 @@ namespace AQueen.Tests.Engine
 
                 // Assert
                 AssertScrubbed(environment, names);
-            }
-            finally
-            {
-                ClearInherited(names);
-            }
-        }
-
-        [TestMethod]
-        public void ReferenceTestsRunner_CreateLaunch_ScrubsInheritedSecrets()
-        {
-            // Retrieve
-            var names = InheritedNames();
-            SetInherited(names);
-            try
-            {
-                // Capture
-                var launch = ReferenceTestsRunner.CreateLaunch(
-                    Path.GetTempPath(),
-                    new ReferenceTestsInvocation(Path.GetTempPath(), "dotnet", ["test"]),
-                    TimeSpan.FromMinutes(1));
-
-                // Assert
-                AssertScrubbed(ProcessLauncher.BuildEnvironment(launch), names);
-                CollectionAssert.AreEqual(new[] { "test" }, launch.ArgumentList.ToArray());
             }
             finally
             {

@@ -55,6 +55,15 @@ public sealed class JournaledRunStartBaseline : IRunStartBaseline
     internal static bool IsCaptureEntry(ActivityJournalEntry entry)
         => entry is not null && entry.StepNumber == 0 && string.Equals(entry.Kind, CaptureKind, StringComparison.Ordinal);
 
+    // AB#863: the project shapes of the run's latest run-start capture (the one CaptureAsync
+    // replays for point null), null when the journal holds no capture or it recorded none.
+    internal static IReadOnlyList<ProjectShape> RunStartProjectsOf(IReadOnlyList<ActivityJournalEntry> journal)
+    {
+        ArgumentNullException.ThrowIfNull(journal);
+        var latest = journal.LastOrDefault(IsCaptureEntry);
+        return latest is null ? null : JsonSerializer.Deserialize<RunStartCapture>(latest.ResultJson, AQueenJson.Options)?.Projects;
+    }
+
     // AB#849: (kind, key) is unique in a signed journal; a capture is unique per point.
     internal static string CaptureKey(int point) => "point-" + point.ToString(CultureInfo.InvariantCulture);
 

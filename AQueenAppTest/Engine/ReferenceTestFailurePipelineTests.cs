@@ -2,12 +2,14 @@ using System.Text.Json;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
+using AQueen.App.Engine.Runtime;
 using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using AQueen.Types.Serialization;
 using AQueen.Types.Time;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -139,14 +141,22 @@ namespace AQueen.Tests.Engine
             Directory.CreateDirectory(refSource);
             await File.WriteAllTextAsync(Path.Combine(refSource, "marker.txt"), "x");
 
+            // AB#863: a pass needs positive evidence (every listed test ran and passed), so the
+            // suite is a scripted dotnet test with a TRX, and the run-start capture is journaled.
             var runId = Ulid.New();
-            var contract = BuildContractWithReferenceTests(workingDir, refSource, runId, command: "cmd /c exit 0");
+            var contract = BuildContractWithReferenceTests(workingDir, refSource, runId, command: "dotnet test");
             var antCriteria = new List<CriterionResult>
             {
                 new CriterionResult("ref-tests", CriterionStatus.Pass),
             };
+            await JournalRunStartAsync(runId);
 
-            var runner = RunnerAllowingCmd();
+            var runner = new ReferenceTestsRunner(
+                new ReferenceTestsPolicy(Options.Create(new ReferenceTestsOptions { HoldoutRoots = [_tempRoot], AllowedCommands = ["dotnet test"] })),
+                Options.Create(new ContractCompilerOptions()),
+                NullLogger<ReferenceTestsRunner>.Instance,
+                launcher: TestBase.ScriptedLauncher.Suite(0, string.Empty, ("A.B.First", "Passed")),
+                runStore: new RunStore(_runsRoot));
             var augmented = await runner.RunAsync(contract, antCriteria, CancellationToken.None);
 
             Assert.AreEqual(CriterionStatus.Pass, augmented[0].Status);
@@ -168,6 +178,13 @@ namespace AQueen.Tests.Engine
             new ReferenceTestsPolicy(Options.Create(new ReferenceTestsOptions { HoldoutRoots = [_tempRoot], AllowedCommands = ["cmd /c"] })),
             Options.Create(new ContractCompilerOptions()),
             NullLogger<ReferenceTestsRunner>.Instance);
+
+        // The run-start capture IdeAnt journals at step 0; this working dir has no project file.
+        private async Task JournalRunStartAsync(Ulid runId)
+            => await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(runId, 0, JournaledRunStartBaseline.CaptureKind, JsonSerializer.Serialize(new RunStartCapture([], [], 0, "dotnet test", 0), AQueenJson.Options), DateTimeOffset.UtcNow),
+                JournaledRunStartBaseline.CaptureKey(0),
+                CancellationToken.None);
 
         private static ExecutionContract BuildContractWithReferenceTests(
             string workingDir,
