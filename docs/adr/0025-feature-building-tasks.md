@@ -688,7 +688,13 @@ the failing tests pass"):
       `--no-build`, so no code from the tree has run in it when its output is read (code that
       rewrites `*.deps.json` during the run cannot hide anything); a build listing no assembly
       built from the tree, or a run naming a test assembly that was not read, fails closed;
-  - zero tests discovered at the end.
+  - zero tests discovered at the end;
+  - a test that fails its first run and passes later because of state that run left: a
+    marker in `%TEMP%` (caught by the fresh scratch `TEMP` and by the second red run, each on
+    its own), a marker in `GetFolderPath(LocalApplicationData)` (caught by the second red run
+    only), a test whose result varies between identical runs, and a run counter that fails
+    exactly as many times as one red-run count (AB#892, `FeatureProofStableRedTests`, its
+    one-guard-off variants and `FeatureProofRandomRedRunsTests`).
 - **Residual (AB#891).** Binding trust follows the static call tokens of a trusted type's IL
   (and the tree code they reach). Virtual or interface dispatch, and static state that code in
   a new file sets (a `[ModuleInitializer]` that swaps a trusted Assert's reporter for a no-op,
@@ -696,6 +702,19 @@ the failing tests pass"):
   the backstop: a test written as the tests are must still fail on the copy, and the no-op
   reporter case is caught that way (AssemblyHookCheckTests). State that only makes a failing
   assertion pass for some inputs, and so still fails the canary's `1 == 2`, is not caught.
+- **Residual (AB#892).** The scratch covers only state reached through the `TEMP`, `TMP`,
+  `TMPDIR` and `DOTNET_CLI_HOME` variables. Any absolute path the run can write that is shared
+  between its processes defeats it: the proof copies themselves are made under the host's real
+  `%TEMP%` (`HostTreeCopy.Create`), so a test can walk up from `AppContext.BaseDirectory` to
+  that shared parent; and `Environment.GetFolderPath(ApplicationData / LocalApplicationData /
+  UserProfile)` (the Windows known-folder API ignores the variables), `C:\Users\Public`, the
+  drive root, `HKCU` or a local service work the same way. So the proof claims no isolation
+  of that state until ADR-0024 Phase 3 gives runs their own identity. The real guard is the
+  stable-red check with its randomized count: the red half runs 2 or 3 times, picked per proof
+  from the OS's cryptographic RNG (and recorded as `redRuns`), and every run must be
+  assertion-red. A test that fails a fixed number of times n before passing is proven only
+  when n equals that proof's count (it is `unstable` when n is smaller, and not green when n
+  is larger), so a fixed counter is caught with probability at least 0.5 per proof.
 - **No regression:** A01-A20 pass^k and the false-pass rate under `Live` with the flag
   on are not worse than under `Off`, and the fix-kind prompts match the golden copies.
 
@@ -896,6 +915,30 @@ change, when either of these happens:
    `FeatureFb2Tests` (scripted gateway, real dotnet): Accepted, its new `Total(subtotal, code)`
    tests proven red on the shim (AB#890: the changed member keeps its run-start body), and
    Rejected with the plain reason when the judge scores the prose criterion below the bar.
+
+   *As built (AB#892, 2026-11-02), same flag and kind:* a test that keeps state between
+   processes could fail its first proof run and pass its second, red then green with no
+   feature. The red half now runs first and k times per mapped test, k in {2, 3} picked once
+   per proof by `RandomNumberGenerator` (each run a process on the same copy, same filter), and
+   is red only when every run is assertion-red by the AD-3 classifier; anything else after an
+   assertion-red first run is `unstable` and leaves the criterion unproven with "'<test>'
+   didn't fail the same way twice before your change (it may depend on leftover state): <the
+   runs>". Green runs once, after the reds, on its own fresh copy. Each red run is memoized
+   under its own key (`red <test>`, `red#2 <test>`, `red#3 <test>`; `shim#n` on the shim), and
+   the proof records k (`redRuns`) and per test the deciding later run (`redAgain`,
+   `redAgainDetail`) inside the journaled proof activity, so a resume replays the same k and
+   the same runs. Every proof test process
+   (red, green, coverage; all `--no-build`, which implies `--no-restore`) also gets a fresh,
+   empty scratch directory under a host-created root (`ProofScratch:Root`, default
+   `%LOCALAPPDATA%\AQueen\proof-scratch`; ADR-0024 Phase 3 re-roots it): `TEMP`, `TMP` and
+   `TMPDIR` point at its temp folder and `DOTNET_CLI_HOME` at its CLI home, through the launch's
+   `EnvironmentOverrides` (the AB#831 allowlist is unchanged), with `DOTNET_NOLOGO`,
+   `DOTNET_SKIP_FIRST_TIME_EXPERIENCE`, `DOTNET_GENERATE_ASPNET_CERTIFICATE=false` and
+   `DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK` set for the fresh CLI home. The profile variables
+   (`USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `HOME`) and NuGet's are not touched; the copy
+   builds that restore get no overrides. The directory is deleted when the process ends; a
+   locked file is retried briefly, then left and logged, never failing the verdict. Cost: one or two
+   extra red runs per mapped test, on feature runs only.
 3. **Requirements, only after FB2 is Accepted on the bench.**
    - The async preview job and its signed record, and the user story with acceptance
      criteria.

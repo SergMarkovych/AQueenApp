@@ -57,8 +57,10 @@ internal static class SingleTestRun
 
     // testCommand: the contract's test command; its own filter and --no-build / --no-restore are
     // dropped. noBuild: the tree was just built for this run, so the build step is skipped.
+    // AB#892: the process gets a fresh scratch directory (ProofScratch) as its TEMP and CLI home.
     public static async Task<SingleTestOutcome> RunAsync(
         IProcessLauncher launcher,
+        ProofScratch scratch,
         string testCommand,
         string testId,
         string workingDir,
@@ -67,6 +69,7 @@ internal static class SingleTestRun
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(launcher);
+        ArgumentNullException.ThrowIfNull(scratch);
         ArgumentException.ThrowIfNullOrWhiteSpace(testCommand);
         if (!TestMapping.IsFullName(testId))
         {
@@ -80,38 +83,46 @@ internal static class SingleTestRun
         {
             return new SingleTestOutcome(SingleTestStatus.NotRun, "no run time left");
         }
-
-        var resultsDir = Path.Combine(Path.GetTempPath(), "aqueen-single-test-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(resultsDir);
-        try
+        if (!scratch.TryOpen(out var lease, out var scratchFailure))
         {
-            var realResults = WorkingDirPolicy.RealPathOf(resultsDir);
-            var realWorkingDir = WorkingDirPolicy.RealPathOf(workingDir);
-            if (realResults is null || realWorkingDir is null || WorkingDirPolicy.IsSameOrUnder(realResults, realWorkingDir))
-            {
-                return new SingleTestOutcome(SingleTestStatus.NotRun, "the results directory is not outside the working dir");
-            }
-
-            var prefix = Guid.NewGuid().ToString("N");
-            var command = Command(testCommand, testId, noBuild)
-                + $" --logger \"trx;LogFilePrefix={prefix}\" --results-directory \"{resultsDir}\"";
-            var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(command, workingDir, timeout), ct).ConfigureAwait(false);
-            if (outcome.TimedOut)
-            {
-                return new SingleTestOutcome(SingleTestStatus.ErrorFailed, $"timed out after {timeout}");
-            }
-
-            return Read(Directory.GetFiles(resultsDir, prefix + "*.trx"), testId, outcome.ExitCode);
+            return new SingleTestOutcome(SingleTestStatus.NotRun, scratchFailure);
         }
-        finally
+
+        await using (lease.ConfigureAwait(false))
         {
+            var resultsDir = Path.Combine(Path.GetTempPath(), "aqueen-single-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(resultsDir);
             try
             {
-                Directory.Delete(resultsDir, recursive: true);
+                var realResults = WorkingDirPolicy.RealPathOf(resultsDir);
+                var realWorkingDir = WorkingDirPolicy.RealPathOf(workingDir);
+                if (realResults is null || realWorkingDir is null || WorkingDirPolicy.IsSameOrUnder(realResults, realWorkingDir))
+                {
+                    return new SingleTestOutcome(SingleTestStatus.NotRun, "the results directory is not outside the working dir");
+                }
+
+                var prefix = Guid.NewGuid().ToString("N");
+                var command = Command(testCommand, testId, noBuild)
+                    + $" --logger \"trx;LogFilePrefix={prefix}\" --results-directory \"{resultsDir}\"";
+                var launch = ProcessLaunch.ForCommand(command, workingDir, timeout) with { EnvironmentOverrides = lease.Overrides };
+                var outcome = await launcher.RunAsync(launch, ct).ConfigureAwait(false);
+                if (outcome.TimedOut)
+                {
+                    return new SingleTestOutcome(SingleTestStatus.ErrorFailed, $"timed out after {timeout}");
+                }
+
+                return Read(Directory.GetFiles(resultsDir, prefix + "*.trx"), testId, outcome.ExitCode);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            finally
             {
-                // Best-effort cleanup of a host temp dir; the outcome is already read.
+                try
+                {
+                    Directory.Delete(resultsDir, recursive: true);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort cleanup of a host temp dir; the outcome is already read.
+                }
             }
         }
     }
