@@ -110,7 +110,8 @@ internal sealed class FileBaseline
         return false;
     }
 
-    private static string HashFile(string path)
+    // AB#885: shared with the assertion canary, which compares its copy against run start.
+    internal static string HashFile(string path)
     {
         var bytes = File.ReadAllBytes(path);
         return Convert.ToHexString(SHA256.HashData(bytes));

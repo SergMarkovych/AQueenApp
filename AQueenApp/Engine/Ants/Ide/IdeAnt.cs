@@ -1710,7 +1710,7 @@ public sealed class IdeAnt : IExecutionAnt
         {
             var (canary, _) = await journal
                 .RunActivityAsync(step, generation.JournalKindOf(AssertionCanaryKind, command, madeAt),
-                    t => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), runTimeout(), t), token)
+                    t => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
         }, generation, testExitCode.Generation, oldSuite);
@@ -1736,7 +1736,7 @@ public sealed class IdeAnt : IExecutionAnt
         var testRoots = TestEditRules.RootsOf(contract);
         return CriterionCommands.For(contract, testExitCode,
             (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token), suite,
-            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, AssertionCanary.TrustedGlob(contract), _criterionRunTimeout, token),
+            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits), _criterionRunTimeout, token),
             oldSuite: testRoots is null
                 ? null
                 : (command, token) => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, _criterionRunTimeout, token));
