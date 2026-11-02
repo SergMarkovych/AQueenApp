@@ -614,7 +614,7 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, test.CoveredChangedLines);
             StringAssert.StartsWith(test.CoverageDetail, "doesn't run your change");
             Assert.AreEqual(CriterionStatus.Fail, Criterion("c-reflect").Status);
-            StringAssert.StartsWith(Criterion("c-reflect").Reason, "built, tests pass, red half unavailable: 'SampleProject.Tests.FeatureTests.HalfExists' doesn't run your change");
+            StringAssert.StartsWith(Criterion("c-reflect").Reason, "built, tests pass, coverage: 'SampleProject.Tests.FeatureTests.HalfExists' doesn't run your change");
         }
 
         private static int ClampLine()

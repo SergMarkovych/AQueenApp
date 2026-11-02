@@ -809,11 +809,16 @@ change, when either of these happens:
    *As built (AB#890, 2026-11-02), same flag and kind:* when the new tests do not compile on
    the run-start copy, the red half runs on the shim (method `shim`): the end-state file set
    with each changed production C# file rewritten by `IBehaviourShim` (Roslyn syntax, no model)
-   against its manifest-verified run-start content. Added or changed members get neutral
-   bodies (`default!`, nothing for `void`, `yield break` for iterators, a completed task for
-   async `Task`/`Task<T>`/`ValueTask`/`ValueTask<T>` with `async` dropped, out parameters
-   assigned); a constructor body is emptied and its initializer kept only when unchanged or
-   passing just its own parameters. New constants, enum members, fields and auto-properties
+   against its manifest-verified run-start content, so the shim is the run-start behaviour plus
+   the new API surface. A CHANGED member (matched by key, else by name across a signature change
+   or a move between files, one-to-one or refused) keeps its end-state signature and gets its
+   run-start body back; if that body does not compile there the shim does not build and the
+   reason names the member. An ADDED member gets a neutral body (`default!`, nothing for `void`,
+   `yield break` for iterators, a completed task for async `Task`/`Task<T>`/`ValueTask`/
+   `ValueTask<T>` with `async` dropped, out parameters assigned); an added constructor body is
+   emptied and its initializer kept only when it passes just its own parameters. Changed lines
+   for coverage are every executable line of an added member and the line-diffed executable
+   lines of a changed one. New constants, enum members, fields and auto-properties
    without initializers, types and usings stay. The shim is unavailable, with the reason, for a
    changed type declaration (record/struct shape, base types, attributes, constraints), changed
    member constraints, an added or changed field/property/event initializer, a changed constant
@@ -823,8 +828,8 @@ change, when either of these happens:
    deleted non-C# production file. Per-test coverage runs each passing test alone on the green
    copy with `--collect "XPlat Code Coverage"` (coverlet.collector, test assembly included,
    Cobertura); no report (the repo does not reference the collector; its files are never
-   edited) is "coverage unavailable", and no executed line inside an added or changed member's
-   statements or expression bodies is "doesn't run your change". The `feature.proof` event
+   edited) is "coverage unavailable: <reason>", and no executed changed line is "coverage: <test>
+   doesn't run your change" (the filter is the exact test name first). The `feature.proof` event
    carries per test `coveredChangedLines`, `coveredLineSamples` and `coverageDetail`, and
    `shim` (`not-needed`/`built`/`unavailable`/`did-not-build`) with `shimBuildFailures`.
 3. **Requirements, only after FB2 is Accepted on the bench.**

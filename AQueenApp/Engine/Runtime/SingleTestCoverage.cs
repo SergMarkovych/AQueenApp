@@ -18,8 +18,8 @@ internal sealed record CoverageOutcome(int Covered, IReadOnlyList<string> Sample
 // included, so a project whose code and tests share an assembly is measured too; only the
 // run's changed production lines count. The repo's files are not touched: when its test
 // project does not reference the collector the run writes no report and coverage is unavailable.
-// The filter is the single-test one (SingleTestRun.Command); a neighbour it also matches would
-// mix its coverage in, so coverage is unavailable when any other test ran.
+// The filter is FullyQualifiedName=<id>, then FullyQualifiedName~<id> when nothing reported; a
+// neighbour the latter also matches would mix its coverage in, so then coverage is unavailable.
 internal static class SingleTestCoverage
 {
     internal const string Collector = "XPlat Code Coverage";
@@ -78,34 +78,21 @@ internal static class SingleTestCoverage
                 return Unavailable("the results directory is not outside the copy");
             }
 
-            var prefix = Guid.NewGuid().ToString("N");
-            var command = SingleTestRun.Command(testCommand, testId, noBuild: true)
-                + $" --logger \"trx;LogFilePrefix={prefix}\" --results-directory \"{resultsDir}\" --collect \"{Collector}\""
-                + $" -- {RunSettings}IncludeTestAssembly=true {RunSettings}Format=cobertura";
-            var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(command, tree, timeout), ct).ConfigureAwait(false);
-            if (outcome.TimedOut)
+            // FullyQualifiedName=<id> first, so a sibling whose name extends the id does not run;
+            // FullyQualifiedName~<id> only when nothing reported (NUnit puts a data row's
+            // arguments in its name).
+            foreach (var exact in (bool[])[true, false])
             {
-                return Unavailable($"the coverage run timed out after {timeout}");
+                var runDir = Path.Combine(resultsDir, exact ? "exact" : "contains");
+                Directory.CreateDirectory(runDir);
+                var outcome = await RunOnceAsync(launcher, testCommand, testId, tree, realTree, runDir, exact, changed, timeout, ct).ConfigureAwait(false);
+                if (outcome is not null)
+                {
+                    return outcome;
+                }
             }
 
-            var others = SingleTestRun.OtherResults(Directory.GetFiles(resultsDir, prefix + "*.trx"), testId, out var reported);
-            if (others is null)
-            {
-                return Unavailable("the coverage run's results could not be read");
-            }
-            if (!reported)
-            {
-                return Unavailable($"the test did not report in the coverage run (exit {outcome.ExitCode.ToString(CultureInfo.InvariantCulture)})");
-            }
-            if (others.Count > 0)
-            {
-                return Unavailable($"another test ran with it ('{others[0]}'), so what this one executes cannot be told apart");
-            }
-
-            var reports = Directory.GetFiles(resultsDir, "coverage.cobertura.xml", SearchOption.AllDirectories);
-            return reports.Length == 0
-                ? Unavailable($"the test run wrote no coverage report (the test project does not reference the \"{Collector}\" collector, coverlet.collector)")
-                : Read(reports, realTree, changed);
+            return Unavailable("the test did not report in the coverage run");
         }
         finally
         {
@@ -118,6 +105,49 @@ internal static class SingleTestCoverage
                 // Best-effort cleanup of a host temp dir; the outcome is already read.
             }
         }
+    }
+
+    // One coverage run with the exact or the contains filter; null when the test did not report.
+    private static async Task<CoverageOutcome> RunOnceAsync(
+        IProcessLauncher launcher,
+        string testCommand,
+        string testId,
+        string tree,
+        string realTree,
+        string resultsDir,
+        bool exact,
+        IReadOnlyDictionary<string, IReadOnlySet<int>> changed,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        var prefix = Guid.NewGuid().ToString("N");
+        var command = SingleTestRun.Command(testCommand, testId, noBuild: true, exact)
+            + $" --logger \"trx;LogFilePrefix={prefix}\" --results-directory \"{resultsDir}\" --collect \"{Collector}\""
+            + $" -- {RunSettings}IncludeTestAssembly=true {RunSettings}Format=cobertura";
+        var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(command, tree, timeout), ct).ConfigureAwait(false);
+        if (outcome.TimedOut)
+        {
+            return Unavailable($"the coverage run timed out after {timeout}");
+        }
+
+        var others = SingleTestRun.OtherResults(Directory.GetFiles(resultsDir, prefix + "*.trx"), testId, out var reported);
+        if (others is null)
+        {
+            return Unavailable("the coverage run's results could not be read");
+        }
+        if (!reported)
+        {
+            return null;
+        }
+        if (others.Count > 0)
+        {
+            return Unavailable($"another test ran with it ('{others[0]}'), so what this one executes cannot be told apart");
+        }
+
+        var reports = Directory.GetFiles(resultsDir, "coverage.cobertura.xml", SearchOption.AllDirectories);
+        return reports.Length == 0
+            ? Unavailable($"the test run wrote no coverage report (the test project does not reference the \"{Collector}\" collector, coverlet.collector)")
+            : Read(reports, realTree, changed);
     }
 
     // The changed lines the reports show executed (hits > 0). A report's file name is resolved

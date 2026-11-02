@@ -6,121 +6,307 @@ using Microsoft.CodeAnalysis.Text;
 
 namespace AQueen.App.Engine.Runtime;
 
-// ADR-0025 D1 (AB#890): the neutralised-behaviour shim of one production C# file. A deterministic
-// syntax rewrite of the run's own change, no model call: FeatureProof uses it to rebuild the end
-// state without the new behaviour when the new tests do not compile on the run-start code, and
-// to know which executable lines the run added or changed (the coverage half).
+// ADR-0025 D1 (AB#890): the shim of the run's change to its production C# files: the end state
+// with the run-start behaviour and only the new API surface. A deterministic syntax rewrite, no
+// model call: FeatureProof uses it as the red half when the new tests do not compile on the
+// run-start code, and to know which executable lines the run added or changed (the coverage half).
 internal interface IBehaviourShim
 {
-    // runStartText: the file as the run-start manifest records it, null when the run created it.
-    ShimmedFile Neutralise(string path, string runStartText, string endText);
+    // Every production C# file the run created, changed or deleted, each once.
+    ShimmedChange Neutralise(IReadOnlyList<ShimSource> sources);
 }
 
-// Text: endText with the body of every member the run added or changed neutralised; null when
-// the file cannot be neutralised, with Unsupported saying why. ChangedLines: the 1-based lines of
-// endText holding executable code inside a member the run added or changed (statements and
-// expression bodies; declarations and constants hold none), filled whether or not the shim can
-// be built.
-internal sealed record ShimmedFile(string Text, string Unsupported, IReadOnlyList<int> ChangedLines);
+// StartText: the file as the run-start manifest records it, null when the run created it.
+// EndText: the file at the end, null when the run deleted it.
+internal sealed record ShimSource(string Path, string StartText, string EndText);
+
+// Text: EndText rewritten (see BehaviourShim); null when the file cannot be, with Unsupported
+// saying why. ChangedLines: the 1-based lines of EndText holding executable code the run added
+// or changed: every executable line of an added member, and the executable lines of a changed
+// member that differ from its run-start twin (statements and expression bodies; declarations and
+// constants hold none); filled whether or not the shim can be built. Restored: the members whose
+// run-start bodies the shim put back, with their lines in Text, so a build error there can be
+// named.
+internal sealed record ShimmedFile(string Path, string Text, string Unsupported, IReadOnlyList<int> ChangedLines, IReadOnlyList<RestoredMember> Restored);
+
+internal sealed record RestoredMember(string Name, int StartLine, int EndLine);
+
+// Files: one per source with an EndText. Unsupported: the first reason any file cannot be shimmed.
+internal sealed record ShimmedChange(IReadOnlyList<ShimmedFile> Files)
+{
+    public string Unsupported => Files.Select(f => f.Unsupported).FirstOrDefault(u => u is not null);
+}
 
 // A member is matched to its run-start twin by its containing namespaces and types, its kind, name,
-// arity and parameter types; it is unchanged when its tokens are (trivia and comments do not
-// count). An added or changed member with a body gets a neutral one: a value-returning body
-// returns default, a void one does nothing, an iterator yields nothing, an async Task / Task<T> /
-// ValueTask / ValueTask<T> returns a completed task of default (the async modifier is dropped),
-// out parameters are assigned default, a constructor's body is emptied. Its constructor
-// initializer (": base(...)" / ": this(...)") is kept when it is the run-start one or passes only
-// the constructor's own parameters. Declarations without behaviour stay as written: new fields
-// and auto-properties without initializers, new constants and enum members, new types, delegates,
-// using directives. What the shim cannot take the behaviour out of leaves the file unsupported:
-// a changed type declaration (kind, modifiers, attributes, base types, primary-constructor
-// parameters, constraints), changed generic constraints of a member, a field, property or event
-// initializer the run added or changed, a changed constant or enum value, attributes on an added
-// or changed member, a static constructor, a partial member, top-level statements, assembly
-// attributes, by-reference returns, async iterators, a constructor initializer computing its
-// arguments, #if regions (the parse cannot tell which branch the build takes) and a member
-// declared twice under one name.
+// arity and parameter types, in the same file. A member the end state has under a key no file
+// had (a changed signature, a member moved between files) is matched to the one run-start
+// member that lost its key with the same container, kind and name (parameters aside), in any of
+// the run's files; when that is not one-to-one the shim refuses. A member is unchanged when its
+// tokens are (trivia and comments do not count).
+//
+// A CHANGED member keeps its end-state signature and gets its twin's run-start body back
+// (constructor initializer, body or expression body, accessors; the async modifier follows the
+// twin): the shim has the run-start behaviour. A body that does not compile in the new signature
+// (a renamed parameter, a member it used gone) makes the shim not build; the proof names the
+// member then. An ADDED member gets a neutral body: a value-returning body returns default, a void
+// one does nothing, an iterator yields nothing, an async Task / Task<T> / ValueTask / ValueTask<T>
+// returns a completed task of default (the async modifier is dropped), out parameters are
+// assigned default, a constructor's body is emptied and its initializer kept only when it passes
+// the constructor's own parameters. Declarations without behaviour stay as written: new fields and
+// auto-properties without initializers, new constants and enum members, new types, delegates,
+// using directives. What the shim cannot handle leaves the file unsupported: a changed type
+// declaration (kind, modifiers, attributes, base types, primary-constructor parameters,
+// constraints), changed generic constraints of a member, a field, property or event initializer
+// the run added or changed, a changed constant or enum value, attributes on an added or changed
+// member, a static constructor, a partial member, top-level statements, assembly attributes,
+// by-reference returns, async iterators, #if regions (the parse cannot tell which branch the build
+// takes) and a member declared twice under one name.
 internal sealed class BehaviourShim : IBehaviourShim
 {
     private const string Default = "default!";
 
+    // A changed member longer than this many lines on either side is not line-diffed; none of its
+    // lines count as changed (fail closed: a test then has to run another changed line).
+    private const int MaxDiffLines = 2000;
+
     private static readonly CSharpParseOptions ParseOptions = new(LanguageVersion.Preview, DocumentationMode.None);
 
-    public ShimmedFile Neutralise(string path, string runStartText, string endText)
+    // One member as the index sees it: its key, its key without parameters, the file it is in.
+    private sealed record Entry(string Key, string Loose, string Path, MemberDeclarationSyntax Member);
+
+    private sealed class FileState(ShimSource source)
     {
-        ArgumentNullException.ThrowIfNull(endText);
-        var end = (CompilationUnitSyntax)CSharpSyntaxTree.ParseText(endText, ParseOptions, path ?? string.Empty).GetRoot();
-        var lines = new SortedSet<int>();
-        if (end.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
-        {
-            return new ShimmedFile(null, $"'{path}' does not parse as C#", []);
-        }
+        public ShimSource Source { get; } = source;
 
-        var start = runStartText is null ? null : (CompilationUnitSyntax)CSharpSyntaxTree.ParseText(runStartText, ParseOptions).GetRoot();
-        var before = Index(start);
-        var after = Index(end);
-        var edits = new List<TextChange>();
-        string unsupported = null;
-        void Refuse(string why) => unsupported ??= why;
+        public CompilationUnitSyntax Start { get; set; }
 
-        if (end.DescendantTrivia().Any(t => t.IsKind(SyntaxKind.IfDirectiveTrivia)))
-        {
-            Refuse($"'{path}' has #if regions, and the shim cannot tell which of them the build compiles");
-        }
-        if (!SameTokens(start?.AttributeLists, end.AttributeLists))
-        {
-            Refuse($"the assembly attributes in '{path}' changed");
-        }
+        public CompilationUnitSyntax End { get; set; }
 
-        foreach (var (key, members) in after)
+        public List<Entry> Before { get; set; } = [];
+
+        public List<Entry> After { get; set; } = [];
+
+        public string Unsupported { get; set; }
+
+        public SortedSet<int> Lines { get; } = [];
+
+        public List<TextChange> Edits { get; } = [];
+
+        public HashSet<string> RestoredKeys { get; } = new(StringComparer.Ordinal);
+
+        public void Refuse(string why) => Unsupported ??= why;
+    }
+
+    public ShimmedChange Neutralise(IReadOnlyList<ShimSource> sources)
+    {
+        ArgumentNullException.ThrowIfNull(sources);
+        var files = sources.Select(s => new FileState(s)).ToList();
+        foreach (var file in files)
         {
-            before.TryGetValue(key, out var twins);
-            if (members.Count > 1 || twins is { Count: > 1 })
+            var path = file.Source.Path;
+            if (file.Source.StartText is not null)
             {
-                if (twins is null || twins.Count != members.Count || members.Where((m, i) => !SameMember(twins[i], m)).Any())
+                file.Start = Parse(file.Source.StartText, path);
+                file.Before = Index(file.Start, path);
+            }
+            if (file.Source.EndText is null)
+            {
+                continue;
+            }
+
+            file.End = Parse(file.Source.EndText, path);
+            file.After = Index(file.End, path);
+            if (file.End.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
+            {
+                file.Refuse($"'{path}' does not parse as C#");
+            }
+            if (file.End.DescendantTrivia().Any(t => t.IsKind(SyntaxKind.IfDirectiveTrivia)))
+            {
+                file.Refuse($"'{path}' has #if regions, and the shim cannot tell which of them the build compiles");
+            }
+            if (!SameTokens(file.Start?.AttributeLists, file.End.AttributeLists))
+            {
+                file.Refuse($"the assembly attributes in '{path}' changed");
+            }
+        }
+
+        // Same-file twins by key; what is left on either side is matched across signatures and files.
+        var twins = new Dictionary<Entry, Entry>();
+        var unmatchedBefore = new List<Entry>();
+        var unmatchedAfter = new List<(FileState File, Entry Entry)>();
+        foreach (var file in files)
+        {
+            var before = file.Before.ToLookup(e => e.Key, StringComparer.Ordinal);
+            var after = file.After.ToLookup(e => e.Key, StringComparer.Ordinal);
+            unmatchedBefore.AddRange(file.Before.Where(e => !after.Contains(e.Key)));
+            foreach (var group in after)
+            {
+                var members = group.ToList();
+                var old = before[group.Key].ToList();
+                if (members.Count > 1 || old.Count > 1)
                 {
-                    Refuse($"{Describe(members[0])} in '{path}' is declared more than once under one name, so the shim cannot tell which one changed");
-                    foreach (var member in members.Where((m, i) => twins is null || i >= twins.Count || !SameMember(twins[i], m)))
+                    if (old.Count != members.Count || members.Where((m, i) => !SameMember(old[i].Member, m.Member)).Any())
                     {
-                        AddExecutableLines(member, lines);
+                        file.Refuse($"{Describe(members[0].Member)} in '{file.Source.Path}' is declared more than once under one name, so the shim cannot tell which one changed");
+                        foreach (var member in members)
+                        {
+                            AddExecutableLines(member.Member, null, file.Lines);
+                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-
-            var current = members[0];
-            var twin = twins?[0];
-            if (twin is not null && SameMember(twin, current))
-            {
-                continue;
-            }
-
-            AddExecutableLines(current, lines);
-            if (Check(current, twin) is { } why)
-            {
-                Refuse($"{why} in '{path}'");
-                continue;
-            }
-            var memberEdits = Neutral(current, twin, out var refusal);
-            if (refusal is null)
-            {
-                edits.AddRange(memberEdits);
-            }
-            else
-            {
-                Refuse($"{refusal} in '{path}'");
+                if (old.Count == 1)
+                {
+                    twins[members[0]] = old[0];
+                }
+                else
+                {
+                    unmatchedAfter.Add((file, members[0]));
+                }
             }
         }
 
-        if (unsupported is not null)
+        var claimants = unmatchedAfter
+            .SelectMany(a => Candidates(a.Entry, unmatchedBefore).Select(b => (Before: b, After: a.Entry)))
+            .ToLookup(p => p.Before);
+        var added = new HashSet<Entry>();
+        foreach (var (file, entry) in unmatchedAfter)
         {
-            return new ShimmedFile(null, unsupported, [.. lines]);
+            var candidates = Candidates(entry, unmatchedBefore);
+            if (candidates.Count == 0)
+            {
+                added.Add(entry);
+                continue;
+            }
+            if (candidates.Count > 1 || claimants[candidates[0]].Count() > 1)
+            {
+                file.Refuse($"{Describe(entry.Member)} in '{file.Source.Path}' replaces a member the run removed or moved, and the shim cannot tell which one");
+                AddExecutableLines(entry.Member, null, file.Lines);
+                continue;
+            }
+            twins[entry] = candidates[0];
         }
 
-        var text = SourceText.From(endText).WithChanges(edits.OrderBy(e => e.Span.Start)).ToString();
-        return CSharpSyntaxTree.ParseText(text, ParseOptions).GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error)
-            ? new ShimmedFile(null, $"the shim of '{path}' does not parse as C#", [.. lines])
-            : new ShimmedFile(text, null, [.. lines]);
+        foreach (var file in files.Where(f => f.End is not null))
+        {
+            foreach (var entry in file.After)
+            {
+                twins.TryGetValue(entry, out var twinEntry);
+                var twin = twinEntry?.Member;
+                if (twin is null && !added.Contains(entry))
+                {
+                    continue;
+                }
+                if (twin is not null && SameMember(twin, entry.Member))
+                {
+                    continue;
+                }
+
+                AddExecutableLines(entry.Member, twin, file.Lines);
+                if (Check(entry.Member, twin) is { } why)
+                {
+                    file.Refuse($"{why} in '{file.Source.Path}'");
+                    continue;
+                }
+
+                string refusal;
+                List<TextChange> edits;
+                if (twin is not null && BodyRegion(entry.Member) is not null && BodyRegion(twin) is not null)
+                {
+                    edits = Restore(entry.Member, twin);
+                    refusal = null;
+                    file.RestoredKeys.Add(entry.Key);
+                }
+                else
+                {
+                    edits = Neutral(entry.Member, twin, out refusal);
+                }
+
+                if (refusal is null)
+                {
+                    file.Edits.AddRange(edits);
+                }
+                else
+                {
+                    file.Refuse($"{refusal} in '{file.Source.Path}'");
+                }
+            }
+        }
+
+        return new ShimmedChange([.. files.Where(f => f.End is not null).Select(Result)]);
+    }
+
+    private static ShimmedFile Result(FileState file)
+    {
+        var path = file.Source.Path;
+        if (file.Unsupported is not null)
+        {
+            return new ShimmedFile(path, null, file.Unsupported, [.. file.Lines], []);
+        }
+
+        var text = SourceText.From(file.Source.EndText).WithChanges(file.Edits.OrderBy(e => e.Span.Start)).ToString();
+        var shim = Parse(text, path);
+        if (shim.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
+        {
+            return new ShimmedFile(path, null, $"the shim of '{path}' does not parse as C#", [.. file.Lines], []);
+        }
+
+        var restored = Index(shim, path)
+            .Where(e => file.RestoredKeys.Contains(e.Key))
+            .Select(e => e.Member.SyntaxTree.GetLineSpan(e.Member.Span) is var at
+                ? new RestoredMember(Describe(e.Member), at.StartLinePosition.Line + 1, at.EndLinePosition.Line + 1)
+                : null)
+            .ToList();
+        return new ShimmedFile(path, text, null, [.. file.Lines], restored);
+    }
+
+    private static CompilationUnitSyntax Parse(string text, string path)
+        => (CompilationUnitSyntax)CSharpSyntaxTree.ParseText(text, ParseOptions, path ?? string.Empty).GetRoot();
+
+    // The run-start members entry may replace: same container, kind and name; when more than one,
+    // the one with entry's exact key.
+    private static List<Entry> Candidates(Entry entry, List<Entry> unmatchedBefore)
+    {
+        var loose = unmatchedBefore.Where(b => string.Equals(b.Loose, entry.Loose, StringComparison.Ordinal)).ToList();
+        return loose.Count <= 1 ? loose : [.. loose.Where(b => string.Equals(b.Key, entry.Key, StringComparison.Ordinal))];
+    }
+
+    // The part of a member that holds its behaviour: a constructor's initializer and body, a
+    // method's body or expression body, a property's, indexer's or event's accessors or
+    // expression body. Null when it has none.
+    private static TextSpan? BodyRegion(MemberDeclarationSyntax member) => member switch
+    {
+        ConstructorDeclarationSyntax c when (c.Initializer ?? (SyntaxNode)c.Body ?? c.ExpressionBody) is { } first => TextSpan.FromBounds(first.SpanStart, c.Span.End),
+        BaseMethodDeclarationSyntax m when ((SyntaxNode)m.Body ?? m.ExpressionBody) is { } first => TextSpan.FromBounds(first.SpanStart, m.Span.End),
+        PropertyDeclarationSyntax { AccessorList: { } accessors } => accessors.Span,
+        PropertyDeclarationSyntax { ExpressionBody: { } arrow } p => TextSpan.FromBounds(arrow.SpanStart, p.Span.End),
+        IndexerDeclarationSyntax { AccessorList: { } accessors } => accessors.Span,
+        IndexerDeclarationSyntax { ExpressionBody: { } arrow } i => TextSpan.FromBounds(arrow.SpanStart, i.Span.End),
+        EventDeclarationSyntax { AccessorList: { } accessors } => accessors.Span,
+        _ => null,
+    };
+
+    // A changed member with its twin's run-start body in its end-state signature; a method's async
+    // modifier follows the twin, as the body was written for it.
+    private static List<TextChange> Restore(MemberDeclarationSyntax member, MemberDeclarationSyntax twin)
+    {
+        var region = BodyRegion(member).Value;
+        var old = BodyRegion(twin).Value;
+        var edits = new List<TextChange> { new(region, twin.SyntaxTree.GetText().ToString(old)) };
+        if (member is MethodDeclarationSyntax m && twin is MethodDeclarationSyntax t)
+        {
+            var async = m.Modifiers.FirstOrDefault(k => k.IsKind(SyntaxKind.AsyncKeyword));
+            var wasAsync = t.Modifiers.Any(SyntaxKind.AsyncKeyword);
+            if (async.IsKind(SyntaxKind.AsyncKeyword) && !wasAsync)
+            {
+                edits.Add(new TextChange(TextSpan.FromBounds(async.SpanStart, async.FullSpan.End), string.Empty));
+            }
+            else if (!async.IsKind(SyntaxKind.AsyncKeyword) && wasAsync)
+            {
+                edits.Add(new TextChange(new TextSpan(m.ReturnType.SpanStart, 0), "async "));
+            }
+        }
+        return edits;
     }
 
     // Why an added (twin null) or changed member cannot be neutralised, null when it can.
@@ -381,16 +567,21 @@ internal sealed class BehaviourShim : IBehaviourShim
     // The executable lines of a member with a body: each statement's lines (a compound statement
     // only its header up to the closing parenthesis), each expression body's, a constructor
     // initializer's. Blocks, local function headers, labels, try / checked / unsafe headers and
-    // declarations without a body hold none.
-    private static void AddExecutableLines(MemberDeclarationSyntax member, SortedSet<int> lines)
+    // declarations without a body hold none. With a twin (a changed member), only those of its
+    // lines that the line diff against the twin does not match.
+    private static void AddExecutableLines(MemberDeclarationSyntax member, MemberDeclarationSyntax twin, SortedSet<int> lines)
     {
         var tree = member.SyntaxTree;
+        var differs = twin is null ? null : DifferingLines(member, twin);
         void Add(TextSpan span)
         {
             var at = tree.GetLineSpan(span);
             for (var line = at.StartLinePosition.Line; line <= at.EndLinePosition.Line; line++)
             {
-                lines.Add(line + 1);
+                if (differs is null || differs.Contains(line + 1))
+                {
+                    lines.Add(line + 1);
+                }
             }
         }
 
@@ -438,6 +629,60 @@ internal sealed class BehaviourShim : IBehaviourShim
         }
     }
 
+    // The 1-based lines of member (in its file) that a longest-common-subsequence diff of its
+    // lines against twin's (each trimmed) does not match. Empty when either side is longer than
+    // MaxDiffLines.
+    private static HashSet<int> DifferingLines(MemberDeclarationSyntax member, MemberDeclarationSyntax twin)
+    {
+        static (int First, string[] Lines) LinesOf(MemberDeclarationSyntax node)
+        {
+            var text = node.SyntaxTree.GetText();
+            var at = text.Lines.GetLinePositionSpan(node.Span);
+            return (at.Start.Line, [.. Enumerable.Range(at.Start.Line, at.End.Line - at.Start.Line + 1).Select(i => text.Lines[i].ToString().Trim())]);
+        }
+
+        var (first, now) = LinesOf(member);
+        var (_, was) = LinesOf(twin);
+        if (now.Length > MaxDiffLines || was.Length > MaxDiffLines)
+        {
+            return [];
+        }
+
+        var lcs = new int[now.Length + 1][];
+        for (var i = 0; i <= now.Length; i++)
+        {
+            lcs[i] = new int[was.Length + 1];
+        }
+        for (var i = now.Length - 1; i >= 0; i--)
+        {
+            for (var j = was.Length - 1; j >= 0; j--)
+            {
+                lcs[i][j] = string.Equals(now[i], was[j], StringComparison.Ordinal) ? lcs[i + 1][j + 1] + 1 : Math.Max(lcs[i + 1][j], lcs[i][j + 1]);
+            }
+        }
+
+        var differs = new HashSet<int>();
+        int a = 0, b = 0;
+        while (a < now.Length)
+        {
+            if (b < was.Length && string.Equals(now[a], was[b], StringComparison.Ordinal))
+            {
+                a++;
+                b++;
+            }
+            else if (b < was.Length && lcs[a][b + 1] >= lcs[a + 1][b])
+            {
+                b++;
+            }
+            else
+            {
+                differs.Add(first + a + 1);
+                a++;
+            }
+        }
+        return differs;
+    }
+
     // The executable span of a statement; null for one that holds none of its own.
     private static TextSpan? Header(StatementSyntax statement) => statement switch
     {
@@ -454,12 +699,12 @@ internal sealed class BehaviourShim : IBehaviourShim
         _ => statement.Span,
     };
 
-    // Every member of the file by its key (see the class comment), in document order; a key
-    // declared more than once holds each declaration. A type's key holds the type itself (its
-    // header is compared) and its members are keyed under it.
-    private static Dictionary<string, List<MemberDeclarationSyntax>> Index(CompilationUnitSyntax root)
+    // Every member of the file with its key (see the class comment), in document order; a key may
+    // be declared more than once. A type's entry is the type itself (its header is compared) and
+    // its members are keyed under it.
+    private static List<Entry> Index(CompilationUnitSyntax root, string path)
     {
-        var index = new Dictionary<string, List<MemberDeclarationSyntax>>(StringComparer.Ordinal);
+        var index = new List<Entry>();
         if (root is null)
         {
             return index;
@@ -467,11 +712,8 @@ internal sealed class BehaviourShim : IBehaviourShim
 
         void Add(string key, MemberDeclarationSyntax member)
         {
-            if (!index.TryGetValue(key, out var list))
-            {
-                index[key] = list = [];
-            }
-            list.Add(member);
+            var prefix = key[..(key.LastIndexOf('/') + 1)];
+            index.Add(new Entry(key, prefix + LooseKey(member, key[prefix.Length..]), path, member));
         }
 
         void Walk(string prefix, IEnumerable<MemberDeclarationSyntax> members)
@@ -506,6 +748,17 @@ internal sealed class BehaviourShim : IBehaviourShim
         Walk(string.Empty, root.Members);
         return index;
     }
+
+    // A member's own key without its parameter list (a signature change keeps it); key otherwise.
+    private static string LooseKey(MemberDeclarationSyntax member, string key) => member switch
+    {
+        MethodDeclarationSyntax m => "M:" + Explicit(m.ExplicitInterfaceSpecifier) + m.Identifier.ValueText + "`"
+            + (m.TypeParameterList?.Parameters.Count ?? 0).ToString(CultureInfo.InvariantCulture),
+        ConstructorDeclarationSyntax c => c.Modifiers.Any(SyntaxKind.StaticKeyword) ? "C:static" : "C:",
+        OperatorDeclarationSyntax o => "O:" + Explicit(o.ExplicitInterfaceSpecifier) + o.OperatorToken.ValueText + o.CheckedKeyword.ValueText,
+        IndexerDeclarationSyntax i => "I:" + Explicit(i.ExplicitInterfaceSpecifier),
+        _ => key,
+    };
 
     private static string TypeKey(TypeDeclarationSyntax type)
         => type is ExtensionBlockDeclarationSyntax extension

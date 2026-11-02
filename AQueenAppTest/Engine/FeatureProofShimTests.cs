@@ -238,6 +238,29 @@ namespace AQueen.Tests.Engine
             StringAssert.StartsWith(criterion.Reason, FeatureProof.UnprovenPrefix + FeatureProof.ShimNotBuiltPrefix);
         }
 
+        // Round-1 critic: the shim puts the run-start body of a changed member back; when that body
+        // does not compile in the new signature (a renamed parameter) the shim does not build, and
+        // the reason names the member. Never a neutral body instead.
+        [TestMethod]
+        public async Task ARenamedParameter_LeavesTheShimUnbuilt_NamingTheMember()
+        {
+            var (result, test, proof) = await RunAsync(
+                FeatureProofScenario.StartCalculator.Replace("public static int Clamp(int x) => x;", "public static int Clamp(int x) => x;\n\n    public static int Scale(int x) => x * 2;", StringComparison.Ordinal),
+                "public static int Scale(int x) => x * 2;",
+                "public static int Scale(int factor) => factor * 3;",
+                "public static int Clamp(int x) => x;",
+                "public static int Clamp(int x) => x;\n\n    public static int Twice(int x) => Add(x, x);",
+                "Assert.Equal(6, Calculator.Twice(3))").ConfigureAwait(false);
+
+            Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
+            Assert.AreEqual(ProofMethod.Shim, test.Method);
+            Assert.AreEqual(RedResult.Unavailable, test.Red, test.RedDetail);
+            StringAssert.StartsWith(test.RedDetail, FeatureProof.ShimCouldNotRebuild + "Calculator.Scale()'s old behaviour in its new signature (CS0103");
+            Assert.AreEqual(ShimStatus.DidNotBuild, proof.Shim);
+            Assert.AreEqual(1, proof.ShimBuildFailures);
+            Assert.AreEqual(CriterionStatus.Fail, result.SuccessCriteria.Single(c => c.CriterionId == "c-new").Status);
+        }
+
         // The red half is proven on the old code; the test project has no coverage collector, so
         // coverage is unavailable and the criterion is not proven.
         [TestMethod]
@@ -266,7 +289,7 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(ShimStatus.NotNeeded, proof.Shim);
             var criterion = result.SuccessCriteria.Single(c => c.CriterionId == "c-new");
             Assert.AreEqual(CriterionStatus.Fail, criterion.Status);
-            StringAssert.StartsWith(criterion.Reason, FeatureProof.UnprovenPrefix + "coverage unavailable: ");
+            StringAssert.StartsWith(criterion.Reason, "built, tests pass, coverage unavailable: the test run wrote no coverage report");
         }
 
         private static void AssertShimUnavailable(AntRunResult result, MappedTestProof test, FeatureProofRecord proof, string why)
@@ -312,5 +335,141 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(OutcomeResult.Success, result.Result, FeatureProofScenario.Describe(result));
             return (result, proof.Tests.Single(), proof);
         }
+    }
+
+    // AB#890 round-1 critic: the shim is the run-start behaviour plus the new API surface. A
+    // changed member gets its run-start body back, so a new test of what it already did passes
+    // there (NotRed) instead of being proven; a test of what the change added is still proven.
+    // One run on the SampleProject fixture (real dotnet): Clamp already capped at 100 and the run
+    // also floors it at 0; an existing constructor gets one more assignment; Total gets a discount
+    // code parameter (ADR-0025 FB2's shape) whose old body still compiles. A sibling test whose
+    // name extends a mapped one does not spoil that test's coverage.
+    [TestClass]
+    public class FeatureProofShimOldBehaviourTests
+    {
+        private const string Filter = "dotnet test --filter \"FullyQualifiedName~SampleProject.Tests.OldBehaviourTests\"";
+
+        private const string Start =
+            "namespace SampleProject;\n\npublic static class Calculator\n{\n"
+            + "    public static int Add(int x, int y) => x + y;\n\n"
+            + "    public static int Clamp(int x) => Math.Min(100, x);\n\n"
+            + "    public static decimal Total(decimal subtotal) => subtotal;\n}\n\n"
+            + "public sealed class Account\n{\n"
+            + "    public Account(int id)\n    {\n        Id = id;\n    }\n\n"
+            + "    public int Id { get; }\n}\n";
+
+        private static string _root;
+        private static AntRunResult _result;
+        private static FeatureProofRecord _proof;
+
+        [ClassInitialize]
+        public static async Task Run(TestContext context)
+        {
+            _root = Path.Combine(Path.GetTempPath(), $"aqueen-ab890-old-{Guid.NewGuid():N}");
+            var workingDir = SampleProjectCopy.Create(_root);
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Calculator.cs"), Start).ConfigureAwait(false);
+            var contract = FeatureProofScenario.FeatureContract(workingDir, Filter, "c-clamp", "c-floor", "c-id", "c-label", "c-discount", "c-nocode");
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(Path.Combine(_root, "runs"));
+            var script = new[]
+            {
+                FeatureProofScenario.Tool("create_file", new JsonObject
+                {
+                    ["path"] = "tests/OldBehaviourTests.cs",
+                    ["content"] = "namespace SampleProject.Tests;\n\npublic class OldBehaviourTests\n{\n"
+                        + "    [Fact]\n    public void Clamp_150_Is100() => Assert.Equal(100, Calculator.Clamp(150));\n\n"
+                        + "    [Fact]\n    public void Clamp_Minus5_Is0() => Assert.Equal(0, Calculator.Clamp(-5));\n\n"
+                        + "    [Fact]\n    public void Account_KeepsItsId() => Assert.Equal(7, new Account(7).Id);\n\n"
+                        + "    [Fact]\n    public void Account_HasALabel() => Assert.Equal(\"acct-7\", new Account(7).Label);\n\n"
+                        + "    [Fact]\n    public void Total_Save10_Is90() => Assert.Equal(90m, Calculator.Total(100m, \"SAVE10\"));\n\n"
+                        + "    [Fact]\n    public void Total_Save10_Is90_ForTwo() => Assert.Equal(180m, Calculator.Total(200m, \"SAVE10\"));\n\n"
+                        + "    [Fact]\n    public void Total_NoCode_IsTheSubtotal() => Assert.Equal(100m, Calculator.Total(100m));\n}\n",
+                }),
+                FeatureProofScenario.Tool("replace_in_file", new JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = "public static int Clamp(int x) => Math.Min(100, x);",
+                    ["newString"] = "public static int Clamp(int x) => Math.Min(100, Math.Max(0, x));",
+                }),
+                FeatureProofScenario.Tool("replace_in_file", new JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = "public static decimal Total(decimal subtotal) => subtotal;",
+                    ["newString"] = "public static decimal Total(decimal subtotal, string code = \"\") => code == \"SAVE10\" ? subtotal * 0.9m : subtotal;",
+                }),
+                FeatureProofScenario.Tool("replace_in_file", new JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = "        Id = id;\n    }\n\n    public int Id { get; }",
+                    ["newString"] = "        Id = id;\n        Label = \"acct-\" + id;\n    }\n\n    public int Id { get; }\n\n    public string? Label { get; }",
+                }),
+                FeatureProofScenario.MapTests(
+                    ("c-clamp", "SampleProject.Tests.OldBehaviourTests.Clamp_150_Is100"),
+                    ("c-floor", "SampleProject.Tests.OldBehaviourTests.Clamp_Minus5_Is0"),
+                    ("c-id", "SampleProject.Tests.OldBehaviourTests.Account_KeepsItsId"),
+                    ("c-label", "SampleProject.Tests.OldBehaviourTests.Account_HasALabel"),
+                    ("c-discount", "SampleProject.Tests.OldBehaviourTests.Total_Save10_Is90"),
+                    ("c-nocode", "SampleProject.Tests.OldBehaviourTests.Total_NoCode_IsTheSubtotal")),
+            };
+
+            _result = await FeatureProofScenario.Ant(runStore, new FeatureProofScenario.CountingLauncher(), script).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            _proof = await runStore.ReadFeatureProofAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        [ClassCleanup]
+        public static void Cleanup()
+        {
+            try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+
+        [TestMethod]
+        public void TheShimWasBuilt()
+        {
+            Assert.AreEqual(OutcomeResult.Success, _result.Result, FeatureProofScenario.Describe(_result));
+            Assert.IsNotNull(_proof, FeatureProofScenario.Describe(_result));
+            Assert.AreEqual(ShimStatus.Built, _proof.Shim, string.Join("; ", _proof.Tests.Select(t => t.RedDetail)));
+        }
+
+        // Repro 1: Clamp(150) was already 100 before the change.
+        [TestMethod]
+        [DataRow("c-clamp", DisplayName = "Clamp(150) is 100: the old cap")]
+        [DataRow("c-id", DisplayName = "an old constructor assignment")]
+        [DataRow("c-nocode", DisplayName = "Total without a code: the old body")]
+        public void ATestOfWhatTheChangedMemberAlreadyDid_IsNotRedOnTheShim_SoUnproven(string criterion)
+        {
+            var test = Test(criterion);
+            Assert.AreEqual(ProofMethod.Shim, test.Method);
+            Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
+            Assert.AreEqual(RedResult.NotRed, test.Red, test.RedDetail);
+            Assert.AreEqual(CriterionStatus.Fail, Criterion(criterion).Status);
+            StringAssert.Contains(Criterion(criterion).Reason, "already passes on the shim of the change");
+        }
+
+        [TestMethod]
+        [DataRow("c-floor", DisplayName = "the new floor at 0")]
+        [DataRow("c-label", DisplayName = "the constructor's new assignment")]
+        [DataRow("c-discount", DisplayName = "the new discount code (FB2)")]
+        public void ATestOfWhatTheChangeAdded_IsProvenOnTheShim(string criterion)
+        {
+            var test = Test(criterion);
+            Assert.AreEqual(ProofMethod.Shim, test.Method);
+            Assert.AreEqual(RedResult.Assertion, test.Red, test.RedDetail);
+            Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
+            Assert.IsTrue(test.CoveredChangedLines >= 1, test.CoverageDetail);
+            Assert.AreEqual(CriterionStatus.Pass, Criterion(criterion).Status, Criterion(criterion).Reason);
+        }
+
+        // Total_Save10_Is90_ForTwo extends Total_Save10_Is90's name; the coverage run of the
+        // mapped test filters by its exact name, so the sibling does not run with it.
+        [TestMethod]
+        public void ASiblingWhoseNameExtendsTheMappedOne_DoesNotSpoilItsCoverage()
+        {
+            var test = Test("c-discount");
+            Assert.IsNull(test.CoverageDetail, test.CoverageDetail);
+            Assert.AreEqual(1, test.CoveredChangedLines);
+        }
+
+        private static CriterionResult Criterion(string id) => _result.SuccessCriteria.Single(c => c.CriterionId == id);
+
+        private static MappedTestProof Test(string criterion) => _proof.Tests.Single(t => t.CriterionId == criterion);
     }
 }

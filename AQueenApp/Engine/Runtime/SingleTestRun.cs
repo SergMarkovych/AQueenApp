@@ -118,9 +118,11 @@ internal static class SingleTestRun
 
     // The test command filtered to testId (FullyQualifiedName~, see the class comment), without
     // its own filter and build switches.
-    internal static string Command(string testCommand, string testId, bool noBuild)
+    // AB#890: exact filters FullyQualifiedName=<id> (the coverage run, where a neighbour cannot
+    // be told apart).
+    internal static string Command(string testCommand, string testId, bool noBuild, bool exact = false)
         => AssertionCanary.WithoutBuildSwitches(TriviallyTrueCriteria.WithoutFilter(testCommand)).Trim()
-            + $" --filter \"FullyQualifiedName~{testId}\""
+            + $" --filter \"FullyQualifiedName{(exact ? "=" : "~")}{testId}\""
             + (noBuild ? " --no-build" : string.Empty);
 
     // testId's results across the run's TRX files. exitCode is only named in a reason.

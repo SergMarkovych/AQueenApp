@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
@@ -34,9 +35,16 @@ public sealed class FeatureProof : IFeatureProof
 
     internal const string ShimNotBuiltPrefix = "the new tests need the new code, and its shim did not build: ";
 
+    internal const string ShimCouldNotRebuild = "the new tests need the new code, and the shim could not rebuild ";
+
     internal const string DoesNotRunTheChange = "doesn't run your change";
 
     internal const string CoverageUnavailablePrefix = "coverage unavailable: ";
+
+    // A mapped test that executes no changed line: "coverage: '<test>' doesn't run your change ...".
+    internal const string CoveragePrefix = "coverage: ";
+
+    internal const string BuiltPrefix = "built, tests pass, ";
 
     private readonly ITestEditPolicy _policy;
     private readonly RunStore _runStore;
@@ -76,16 +84,23 @@ public sealed class FeatureProof : IFeatureProof
         return feature.Count > 0 ? feature : testCommands;
     }
 
-    // The run's criteria with every criterion the record leaves unproven failed, with the reason.
+    // The run's criteria with every criterion the record leaves unproven failed, with the reason:
+    // "built, tests pass, red half unavailable: ..." or, for coverage, "built, tests pass, coverage...".
     public static IReadOnlyList<CriterionResult> Apply(IReadOnlyList<CriterionResult> criteria, FeatureProofRecord record)
     {
         ArgumentNullException.ThrowIfNull(criteria);
         ArgumentNullException.ThrowIfNull(record);
         var unproven = record.Criteria.Where(c => !c.Proven).ToDictionary(c => c.CriterionId, c => c.Reason, StringComparer.Ordinal);
         return [.. criteria.Select(c => unproven.TryGetValue(c.CriterionId, out var reason)
-            ? new CriterionResult(c.CriterionId, CriterionStatus.Fail, UnprovenPrefix + reason)
+            ? new CriterionResult(c.CriterionId, CriterionStatus.Fail, VerdictOf(reason))
             : c)];
     }
+
+    // A criterion's unproven reason as the verdict shows it.
+    public static string VerdictOf(string reason)
+        => reason is not null && (reason.StartsWith(CoveragePrefix, StringComparison.Ordinal) || reason.StartsWith(CoverageUnavailablePrefix, StringComparison.Ordinal))
+            ? BuiltPrefix + reason
+            : UnprovenPrefix + reason;
 
     public async Task<FeatureProofRecord> ProveAsync(FeatureProofRequest request, CancellationToken ct)
     {
@@ -170,7 +185,7 @@ public sealed class FeatureProof : IFeatureProof
         if (reds.Values.Any(r => r.Outcome is null && string.Equals(r.Unavailable, NeedsNewCode, StringComparison.Ordinal)))
         {
             method = ProofMethod.Shim;
-            reds = await RunHalfAsync(ShimHalf, request, needRed, proof.ShimCopyAsync, null, ct).ConfigureAwait(false);
+            reds = await RunHalfAsync(ShimHalf, request, needRed, proof.ShimCopyAsync, null, ct, proof.ExplainShimBuild).ConfigureAwait(false);
             shim = request.Memo.Builds[ShimHalf + BuildSuffix] is { Length: > 0 } ? ShimStatus.DidNotBuild
                 : reds.Values.Any(r => r.Outcome is null) ? ShimStatus.Unavailable
                 : ShimStatus.Built;
@@ -246,12 +261,12 @@ public sealed class FeatureProof : IFeatureProof
                 : $"'{test.TestId}' did not pass when run on its own at the end ({test.GreenDetail})";
         }
 
-        var where = test.Method == ProofMethod.Shim ? "the shim of the change (the code at the end with what the change added or changed emptied)" : "the code from before the change";
+        var where = test.Method == ProofMethod.Shim ? "the shim of the change (the code from before the change with the new members added empty)" : "the code from before the change";
         return test.Red switch
         {
             RedResult.Assertion => test.CoverageDetail is { } coverage && coverage.StartsWith(CoverageUnavailablePrefix, StringComparison.Ordinal)
                 ? $"{coverage} ('{test.TestId}')"
-                : $"'{test.TestId}' {test.CoverageDetail}",
+                : $"{CoveragePrefix}'{test.TestId}' {test.CoverageDetail}",
             RedResult.NotRed when test.RedDetail?.Contains("cases failed", StringComparison.Ordinal) == true
                 => $"'{test.TestId}' did not fail on {where} in every case ({test.RedDetail}), so not all of it shows the change",
             RedResult.NotRed => $"'{test.TestId}' already passes on {where}, so it does not show the change",
@@ -317,7 +332,8 @@ public sealed class FeatureProof : IFeatureProof
         IReadOnlyList<string> tests,
         Func<CancellationToken, Task<(HostTreeCopy Copy, string Failure)>> prepare,
         Func<string, HostTreeCopy, CancellationToken, Task<CoverageOutcome>> afterPass,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, string, string> explainBuild = null)
     {
         var command = request.Contract.Environment.TestCommand;
         var buildKey = half + BuildSuffix;
@@ -330,7 +346,7 @@ public sealed class FeatureProof : IFeatureProof
             var (copy, failure) = await prepare(ct).ConfigureAwait(false);
             using (copy)
             {
-                unavailable = failure ?? await request.Memo.Builds.GetOrRunAsync(buildKey, t => BuildAsync(half, command, copy.Tree, request.RunTimeout, t), ct).ConfigureAwait(false);
+                unavailable = failure ?? await request.Memo.Builds.GetOrRunAsync(buildKey, t => BuildAsync(half, command, copy.Tree, request.RunTimeout, explainBuild, t), ct).ConfigureAwait(false);
                 if (unavailable.Length == 0)
                 {
                     foreach (var test in pending)
@@ -354,8 +370,9 @@ public sealed class FeatureProof : IFeatureProof
 
     // "" when the copy builds and lists its tests; otherwise why the half is unavailable. On the
     // red copy a compile error is the new tests calling code the run added (the usual case): the
-    // shim runs then (NeedsNewCode).
-    private async Task<string> BuildAsync(string half, string testCommand, string tree, TimeSpan timeout, CancellationToken ct)
+    // shim runs then (NeedsNewCode). explain (tree, output): the reason for a failed build when it
+    // can name one, else null.
+    private async Task<string> BuildAsync(string half, string testCommand, string tree, TimeSpan timeout, Func<string, string, string> explain, CancellationToken ct)
     {
         var what = half switch
         {
@@ -379,7 +396,7 @@ public sealed class FeatureProof : IFeatureProof
         return half switch
         {
             Red when output.Contains("error CS", StringComparison.Ordinal) => NeedsNewCode,
-            ShimHalf => ShimNotBuiltPrefix + (FirstCompileError(output) ?? $"exit {exit}"),
+            ShimHalf => explain?.Invoke(tree, output) ?? ShimNotBuiltPrefix + (FirstCompileError(output) ?? $"exit {exit}"),
             _ => $"{what} did not build (exit {exit})",
         };
     }
@@ -430,7 +447,44 @@ public sealed class FeatureProof : IFeatureProof
     private sealed record ChangeSet(
         IReadOnlyDictionary<string, string> Texts,
         IReadOnlyDictionary<string, IReadOnlySet<int>> Lines,
+        IReadOnlyDictionary<string, IReadOnlyList<RestoredMember>> Restored,
         string Unsupported);
+
+    // A compile error line: "<file>(<line>,<column>): error CS<n>: <message> [<project>]".
+    private static readonly Regex CompileError = new(
+        @"^\s*(?<file>.+?)\((?<line>\d+),\d+\): error (?<code>CS\d+): (?<message>.*?)(?: \[[^\]]*\])?\s*$",
+        RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture,
+        TimeSpan.FromSeconds(1));
+
+    // The member whose run-start body the shim put back and that the first such compile error is
+    // in, as the reason the shim did not build; null when no error is in a restored member.
+    private static string RestoredMemberError(ChangeSet change, string tree, string output)
+    {
+        foreach (var line in output.Split('\n'))
+        {
+            var match = CompileError.Match(line);
+            if (!match.Success)
+            {
+                continue;
+            }
+
+            string path;
+            try
+            {
+                path = Path.GetRelativePath(tree, match.Groups["file"].Value.Trim()).Replace('\\', '/');
+            }
+            catch (ArgumentException)
+            {
+                continue;
+            }
+            var number = int.Parse(match.Groups["line"].Value, CultureInfo.InvariantCulture);
+            if (change.Restored.TryGetValue(path, out var members) && members.FirstOrDefault(m => m.StartLine <= number && number <= m.EndLine) is { } member)
+            {
+                return $"{ShimCouldNotRebuild}{member.Name.Trim('\'')}'s old behaviour in its new signature ({match.Groups["code"].Value}: {match.Groups["message"].Value})";
+            }
+        }
+        return null;
+    }
 
     // One proof's copies and its reading of the change, each made at most once.
     // Not thread-safe: the halves run one after another.
@@ -453,6 +507,10 @@ public sealed class FeatureProof : IFeatureProof
 
         public async Task<(HostTreeCopy Copy, string Failure)> ShimCopyAsync(CancellationToken ct)
             => await owner.ShimCopyAsync(request, await PlanAsync(ct).ConfigureAwait(false), await ChangeAsync(ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+
+        // Called only after ShimCopyAsync read the change.
+        public string ExplainShimBuild(string tree, string output)
+            => _change is { Change: { } change } ? RestoredMemberError(change, tree, output) : null;
 
         public async Task<CoverageOutcome> CoverAsync(string test, HostTreeCopy copy, CancellationToken ct)
         {
@@ -642,8 +700,8 @@ public sealed class FeatureProof : IFeatureProof
     // C# one compared with its run-start content (the manifest-verified first before-image) by
     // the shim. A file whose run-start content cannot be read back fails the whole reading, as
     // the red copy does. A changed non-C# production file, a changed existing test file or a link
-    // makes the shim unsupported; a deleted C# file takes its members out of both the end state
-    // and the shim, so it needs nothing.
+    // makes the shim unsupported. A deleted C# file is passed with its run-start content only, so
+    // a member moved out of it is matched to its old body.
     private async Task<(ChangeSet Change, string Failure)> ChangeAsync(FeatureProofRequest request, (FilePlan Plan, string Failure) planned, CancellationToken ct)
     {
         var (plan, planFailure) = planned;
@@ -654,8 +712,7 @@ public sealed class FeatureProof : IFeatureProof
 
         var roots = TestEditRules.RootsOf(request.Contract);
         var workingDir = request.Contract.Environment.WorkingDir;
-        var texts = new Dictionary<string, string>(LedgerDiffSnapshotter.PathKeyComparer);
-        var lines = new Dictionary<string, IReadOnlySet<int>>(LedgerDiffSnapshotter.PathKeyComparer);
+        var sources = new List<ShimSource>();
         string unsupported = null;
         var paths = plan.Manifest.Hashes.Keys
             .Concat(plan.Now.Hashes.Keys.Where(p => !plan.InManifest(p) && plan.InEndState(p)))
@@ -685,11 +742,7 @@ public sealed class FeatureProof : IFeatureProof
                 unsupported ??= $"'{path}' is not C# and the run {what} it, so its new behaviour cannot be taken out";
                 continue;
             }
-            if (!has)
-            {
-                continue;
-            }
-            if (endHash.StartsWith("link:", StringComparison.Ordinal) || (startHash?.StartsWith("link:", StringComparison.Ordinal) ?? false))
+            if ((endHash?.StartsWith("link:", StringComparison.Ordinal) ?? false) || (startHash?.StartsWith("link:", StringComparison.Ordinal) ?? false))
             {
                 unsupported ??= $"'{path}' is a link";
                 continue;
@@ -706,38 +759,48 @@ public sealed class FeatureProof : IFeatureProof
                 startText = Decode(before);
             }
 
-            if (!FileEditing.TryEnsureContained(workingDir, path, out var full, out _))
+            string endText = null;
+            if (has)
             {
-                return (null, $"'{path}' is outside the folder");
+                if (!FileEditing.TryEnsureContained(workingDir, path, out var full, out _))
+                {
+                    return (null, $"'{path}' is outside the folder");
+                }
+
+                byte[] end;
+                try
+                {
+                    end = await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return (null, $"'{path}' could not be read: {ex.Message}");
+                }
+                if (!string.Equals(Convert.ToHexString(SHA256.HashData(end)), endHash, StringComparison.Ordinal))
+                {
+                    return (null, $"'{path}' changed while the change was being proven");
+                }
+                endText = Decode(end);
             }
 
-            byte[] end;
-            try
-            {
-                end = await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return (null, $"'{path}' could not be read: {ex.Message}");
-            }
-            if (!string.Equals(Convert.ToHexString(SHA256.HashData(end)), endHash, StringComparison.Ordinal))
-            {
-                return (null, $"'{path}' changed while the change was being proven");
-            }
+            sources.Add(new ShimSource(path, startText, endText));
+        }
 
-            var shimmed = _shim.Neutralise(path, startText, Decode(end));
-            lines[path] = shimmed.ChangedLines.ToHashSet();
-            if (shimmed.Unsupported is not null)
+        var shimmed = _shim.Neutralise(sources);
+        var texts = new Dictionary<string, string>(LedgerDiffSnapshotter.PathKeyComparer);
+        var lines = new Dictionary<string, IReadOnlySet<int>>(LedgerDiffSnapshotter.PathKeyComparer);
+        var restored = new Dictionary<string, IReadOnlyList<RestoredMember>>(LedgerDiffSnapshotter.PathKeyComparer);
+        foreach (var file in shimmed.Files)
+        {
+            lines[file.Path] = file.ChangedLines.ToHashSet();
+            restored[file.Path] = file.Restored;
+            if (file.Text is not null)
             {
-                unsupported ??= shimmed.Unsupported;
-            }
-            else
-            {
-                texts[path] = shimmed.Text;
+                texts[file.Path] = file.Text;
             }
         }
 
-        return (new ChangeSet(texts, lines, unsupported), null);
+        return (new ChangeSet(texts, lines, restored, unsupported ?? shimmed.Unsupported), null);
     }
 
     private static string Decode(byte[] bytes)

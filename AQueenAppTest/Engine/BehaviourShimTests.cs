@@ -43,15 +43,122 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(new[] { LineOf(end, "x * 2") }, shimmed.ChangedLines.ToArray());
         }
 
+        // Round-1 critic: a changed member keeps its run-start behaviour in the shim, so a test of
+        // what it already did is not red there.
         [TestMethod]
-        public void AChangedVoidBlockMethod_DoesNothing()
+        public void AChangedMember_GetsItsRunStartBodyBack_AndOnlyItsDifferingLinesAreChanged()
         {
-            var end = Cart.Replace("_count += n;", "_count += n * 2;", StringComparison.Ordinal);
+            // Arrange
+            var start = Cart.Replace("        _count += n;\n", "        var before = _count;\n        _count += n;\n        Console.WriteLine(before);\n", StringComparison.Ordinal);
+            var end = start.Replace("_count += n;", "_count += n * 2;", StringComparison.Ordinal);
 
-            var shimmed = Shim(Cart, end);
+            // Act
+            var shimmed = Shim(start, end);
 
-            StringAssert.Contains(shimmed.Text, "public void Add(int n)\n    { }");
-            CollectionAssert.AreEqual(new[] { LineOf(end, "_count += n * 2;") }, shimmed.ChangedLines.ToArray());
+            // Assert
+            StringAssert.Contains(shimmed.Text, "        _count += n;\n");
+            Assert.IsFalse(shimmed.Text.Contains("n * 2", StringComparison.Ordinal), shimmed.Text);
+            CollectionAssert.AreEqual(new[] { LineOf(end, "_count += n * 2;") }, shimmed.ChangedLines.ToArray(), "only the changed statement, not the unchanged ones around it");
+            Assert.AreEqual("'Cart.Add()'", shimmed.Restored.Single().Name);
+        }
+
+        // ADR-0025 FB2's shape: a parameter added to an existing method. The member is matched by
+        // name; its old body still compiles in the new signature.
+        [TestMethod]
+        public void AChangedSignature_IsMatchedByName_AndKeepsTheOldBody()
+        {
+            var start = With(Cart, "    public decimal Total(decimal subtotal) => subtotal;\n");
+            var end = start.Replace("public decimal Total(decimal subtotal) => subtotal;",
+                "public decimal Total(decimal subtotal, string code = \"\") => code == \"SAVE10\" ? subtotal * 0.9m : subtotal;", StringComparison.Ordinal);
+
+            var shimmed = Shim(start, end);
+
+            StringAssert.Contains(shimmed.Text, "public decimal Total(decimal subtotal, string code = \"\") => subtotal;");
+            CollectionAssert.AreEqual(new[] { LineOf(end, "code == \"SAVE10\"") }, shimmed.ChangedLines.ToArray());
+        }
+
+        // A renamed parameter: the old body does not compile in the new signature, so the shim
+        // does not build (the proof names the restored member); never a silent neutral body.
+        [TestMethod]
+        public void ARenamedParameter_RestoresTheOldBody_WhichDoesNotCompile()
+        {
+            // Arrange
+            var start = With(Cart, "    public int Scale(int x) => x * 2;\n");
+            var end = start.Replace("public int Scale(int x) => x * 2;", "public int Scale(int factor) => factor * 3;", StringComparison.Ordinal);
+
+            // Act
+            var shimmed = Shim(start, end, shimCompiles: false);
+
+            // Assert
+            StringAssert.Contains(shimmed.Text, "public int Scale(int factor) => x * 2;");
+            var restored = shimmed.Restored.Single();
+            Assert.AreEqual("'Cart.Scale()'", restored.Name);
+            var error = CompileErrors(shimmed.Text).Single();
+            var line = error.Location.GetLineSpan().StartLinePosition.Line + 1;
+            Assert.IsTrue(restored.StartLine <= line && line <= restored.EndLine, $"{error} at {line}, restored {restored.StartLine}-{restored.EndLine}");
+        }
+
+        [TestMethod]
+        public void TheAsyncModifier_FollowsTheRestoredBody()
+        {
+            var start = With(Cart, "    public async Task<int> GetAsync() { await Task.Yield(); return _count; }\n    public Task<int> PeekAsync() => Task.FromResult(_count);\n");
+            var end = start
+                .Replace("public async Task<int> GetAsync() { await Task.Yield(); return _count; }", "public Task<int> GetAsync() => Task.FromResult(_count + 1);", StringComparison.Ordinal)
+                .Replace("public Task<int> PeekAsync() => Task.FromResult(_count);", "public async Task<int> PeekAsync() { await Task.Yield(); return _count + 1; }", StringComparison.Ordinal);
+
+            var shimmed = Shim(start, end);
+
+            StringAssert.Contains(shimmed.Text, "public async Task<int> GetAsync() { await Task.Yield(); return _count; }");
+            StringAssert.Contains(shimmed.Text, "public Task<int> PeekAsync() => Task.FromResult(_count);");
+        }
+
+        [TestMethod]
+        public void AChangedPropertyShape_GetsItsOldAccessorsBack()
+        {
+            var start = With(Cart, "    public int Size => _count;\n");
+
+            var shimmed = Shim(start, start.Replace("public int Size => _count;", "public int Size { get => _count * 2; }", StringComparison.Ordinal));
+
+            StringAssert.Contains(shimmed.Text, "public int Size => _count;");
+        }
+
+        // A member moved to another file (here with its body changed) is matched to its old body,
+        // whether its old file stays or is deleted.
+        [TestMethod]
+        [DataRow(true, DisplayName = "the old file stays")]
+        [DataRow(false, DisplayName = "the old file is deleted")]
+        public void AMovedMember_IsMatchedAcrossFiles_AndKeepsItsOldBody(bool oldFileStays)
+        {
+            // Arrange
+            var helper = "public static class Helper\n{\n    public static int Half(int x) => x / 2;\n}\n";
+            var startA = Cart.TrimEnd('\n') + "\n\n" + helper;
+            var endB = Usings + helper.Replace("x / 2;", "x >> 1;\n\n    public static int Quarter(int x) => x / 4;", StringComparison.Ordinal);
+            var sources = new List<ShimSource>
+            {
+                new("src/Cart.cs", startA, oldFileStays ? Cart : null),
+                new("src/Helper.cs", null, endB),
+            };
+
+            // Act
+            var change = _shim.Neutralise(sources);
+
+            // Assert
+            Assert.IsNull(change.Unsupported, change.Unsupported);
+            var b = change.Files.Single(f => f.Path == "src/Helper.cs");
+            AssertCompiles(b.Text, OutputKind.DynamicallyLinkedLibrary, "the shim");
+            StringAssert.Contains(b.Text, "public static int Half(int x) => x / 2;");
+            StringAssert.Contains(b.Text, "public static int Quarter(int x) => default!;");
+            CollectionAssert.AreEqual(new[] { LineOf(endB, "x >> 1"), LineOf(endB, "x / 4") }, b.ChangedLines.ToArray());
+        }
+
+        [TestMethod]
+        public void ARemovedMemberThatTwoNewOnesCouldReplace_IsRefused()
+        {
+            var start = With(Cart, "    public int F(int x) => x;\n");
+
+            var end = start.Replace("    public int F(int x) => x;\n", "    public long F(long x) => x;\n    public double F(double x) => x;\n", StringComparison.Ordinal);
+
+            Refused(Shim(start, end), "replaces a member the run removed or moved, and the shim cannot tell which one");
         }
 
         [TestMethod]
@@ -213,37 +320,40 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(shimmed.Unsupported, shimmed.Unsupported);
         }
 
+        // Round-1 critic, repro 2: one assignment added to an existing constructor keeps the old
+        // assignments in the shim; an added constructor is emptied, its parameter-only
+        // initializer kept.
         [TestMethod]
-        public void Constructors_AreEmptied_AndAParameterOnlyInitializerIsKept()
+        public void AChangedConstructor_KeepsItsOldBody_AnAddedOneIsEmptied()
         {
             // Arrange
-            var start = Usings + "public class Base\n{\n    public Base(int x) { }\n}\n\npublic class Basket : Base\n{\n    public int Seed;\n\n    public Basket(int x) : base(x) { }\n}\n";
-            var end = start.Replace("public Basket(int x) : base(x) { }", "public Basket(int x) : base(x) { Seed = x; }\n\n    public Basket(int x, int y) : this(x) { Seed = y; }", StringComparison.Ordinal);
+            var start = Usings + "public class Base\n{\n    public Base(int x) { }\n}\n\npublic class Basket : Base\n{\n    public int Id;\n    public int Seed;\n\n    public Basket(int x) : base(x) { Id = x; }\n}\n";
+            var end = start.Replace("public Basket(int x) : base(x) { Id = x; }", "public Basket(int x) : base(x) { Id = x; Seed = x; }\n\n    public Basket(int x, int y) : this(x) { Seed = y; }", StringComparison.Ordinal);
 
             // Act
             var shimmed = Shim(start, end);
 
             // Assert
-            StringAssert.Contains(shimmed.Text, "public Basket(int x) : base(x) { }");
+            StringAssert.Contains(shimmed.Text, "public Basket(int x) : base(x) { Id = x; }");
             StringAssert.Contains(shimmed.Text, "public Basket(int x, int y) : this(x) { }");
         }
 
         [TestMethod]
-        public void AConstructorInitializerTheRunMadeCompute_IsRefused()
+        public void AChangedConstructorInitializer_GetsItsRunStartOneBack()
         {
             var start = Usings + "public class Base\n{\n    public Base(int x) { }\n}\n\npublic class Basket : Base\n{\n    public Basket(int x) : base(x) { }\n}\n";
 
-            Refused(Shim(start, start.Replace(": base(x) { }", ": base(x + 1) { }", StringComparison.Ordinal)), "passes computed arguments to base(...)");
+            var shimmed = Shim(start, start.Replace(": base(x) { }", ": base(x + 1) { }", StringComparison.Ordinal));
+
+            StringAssert.Contains(shimmed.Text, "public Basket(int x) : base(x) { }");
         }
 
         [TestMethod]
-        public void AnUnchangedComputingInitializer_IsKept_WhenOnlyTheBodyChanged()
+        public void AnAddedConstructorWhoseInitializerComputes_IsRefused()
         {
-            var start = Usings + "public class Base\n{\n    public Base(int x) { }\n}\n\npublic class Basket : Base\n{\n    public int Seed;\n\n    public Basket(int x) : base(x + 1) { }\n}\n";
+            var start = Usings + "public class Base\n{\n    public Base(int x) { }\n}\n\npublic class Basket : Base\n{\n    public Basket(int x) : base(x) { }\n}\n";
 
-            var shimmed = Shim(start, start.Replace("base(x + 1) { }", "base(x + 1) { Seed = x; }", StringComparison.Ordinal));
-
-            StringAssert.Contains(shimmed.Text, "public Basket(int x) : base(x + 1) { }");
+            Refused(Shim(start, start.Replace("public Basket(int x) : base(x) { }", "public Basket(int x) : base(x) { }\n    public Basket(int x, int y) : base(x + y) { }", StringComparison.Ordinal)), "passes computed arguments to base(...)");
         }
 
         [TestMethod]
@@ -349,18 +459,19 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        public void ANestedTypesMember_IsNeutralised_AndOverloadsAreToldApart()
+        public void ANestedTypesMember_IsHandled_AndOverloadsAreToldApart()
         {
             // Arrange
             var start = Usings + "public class Outer\n{\n    public class Inner\n    {\n        public int F(int x) => x;\n        public int F(string s) => s.Length;\n    }\n}\n";
-            var end = start.Replace("public int F(int x) => x;", "public int F(int x) => x + 1;", StringComparison.Ordinal);
+            var end = start.Replace("public int F(int x) => x;", "public int F(int x) => x + 1;\n        public int G(int x) => x * 3;", StringComparison.Ordinal);
 
             // Act
             var shimmed = Shim(start, end);
 
             // Assert
-            StringAssert.Contains(shimmed.Text, "public int F(int x) => default!;");
+            StringAssert.Contains(shimmed.Text, "public int F(int x) => x;", "the changed overload gets its old body back");
             StringAssert.Contains(shimmed.Text, "public int F(string s) => s.Length;", "the unchanged overload keeps its body");
+            StringAssert.Contains(shimmed.Text, "public int G(int x) => default!;", "the added member is neutralised");
         }
 
         [TestMethod]
@@ -401,21 +512,32 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEquivalent(new[] { LineOf(end, "Console.WriteLine(1)"), LineOf(end, "x * 2") }, shimmed.ChangedLines.ToArray());
         }
 
-        // The shim of start -> end for src/Cart.cs; both the end and a supported shim must compile.
-        private ShimmedFile Shim(string start, string end, bool compiles = true, OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary)
+        // The shim of start -> end for src/Cart.cs; the end and (unless shimCompiles is false) a
+        // supported shim must compile.
+        private ShimmedFile Shim(string start, string end, bool compiles = true, OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary, bool shimCompiles = true)
         {
             if (compiles)
             {
                 AssertCompiles(end, outputKind, "the end state");
             }
 
-            var shimmed = _shim.Neutralise("src/Cart.cs", start, end);
-            if (shimmed.Text is not null)
+            var shimmed = _shim.Neutralise([new ShimSource("src/Cart.cs", start, end)]).Files.Single();
+            if (shimmed.Text is not null && shimCompiles)
             {
                 AssertCompiles(shimmed.Text, outputKind, "the shim");
             }
             return shimmed;
         }
+
+        private static List<Diagnostic> CompileErrors(string source)
+            => [.. Compilation(source, OutputKind.DynamicallyLinkedLibrary).GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error)];
+
+        private static CSharpCompilation Compilation(string source, OutputKind outputKind)
+            => CSharpCompilation.Create(
+                "Shim" + Guid.NewGuid().ToString("N"),
+                [CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Preview))],
+                References.Value,
+                new CSharpCompilationOptions(outputKind, nullableContextOptions: NullableContextOptions.Enable));
 
         private static void Refused(ShimmedFile shimmed, string reason)
         {
@@ -426,12 +548,7 @@ namespace AQueen.Tests.Engine
 
         private static void AssertCompiles(string source, OutputKind outputKind, string what)
         {
-            var compilation = CSharpCompilation.Create(
-                "Shim" + Guid.NewGuid().ToString("N"),
-                [CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Preview))],
-                References.Value,
-                new CSharpCompilationOptions(outputKind, nullableContextOptions: NullableContextOptions.Enable));
-            var problems = compilation.GetDiagnostics()
+            var problems = Compilation(source, outputKind).GetDiagnostics()
                 .Where(d => d.Severity == DiagnosticSeverity.Error || d.Id is "CS1998" || d.Id.StartsWith("CS86", StringComparison.Ordinal))
                 .ToList();
             Assert.AreEqual(0, problems.Count, $"{what} does not compile cleanly: {string.Join("; ", problems)}\n{source}");
