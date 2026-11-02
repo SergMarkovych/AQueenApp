@@ -17,6 +17,25 @@ namespace AQueen.App.Migrations
 #pragma warning disable 612, 618
             modelBuilder.HasAnnotation("ProductVersion", "10.0.14");
 
+            modelBuilder.Entity("AQueen.App.Data.Host.HostMetadataEntity", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Value")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("WrittenAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("HostMetadata", (string)null);
+                });
+
             modelBuilder.Entity("AQueen.App.Data.Projects.ProjectEntity", b =>
                 {
                     b.Property<string>("Id")

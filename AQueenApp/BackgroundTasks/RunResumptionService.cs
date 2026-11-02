@@ -214,7 +214,11 @@ namespace AQueen.App.BackgroundTasks
             var journal = await TryReadJournalAsync(record.RunId, runUlid, ct).ConfigureAwait(false);
             if (journal is null)
             {
-                runIndex.Fail(record.RunId, RunInterruption.JournalFailedReason, RunStatus.Paused);
+                // AB#888: a journal anchored to a legacy-unbound ledger fails for that reason; name it.
+                var reason = await runStore.HasLegacyUnboundLedgerAsync(runUlid, ct).ConfigureAwait(false)
+                    ? RunInterruption.LedgerLegacyUnboundReason
+                    : RunInterruption.JournalFailedReason;
+                runIndex.Fail(record.RunId, reason, RunStatus.Paused);
                 return;
             }
 
@@ -222,9 +226,9 @@ namespace AQueen.App.BackgroundTasks
 
             // AB#754: as for any run re-driven at startup, a ledger that fails its chain check
             // is not continued; the run fails and the drain sends its notice.
-            if (answered && !await LedgerVerifiesAsync(record.RunId, runUlid, ct).ConfigureAwait(false))
+            if (answered && await LedgerDistrustReasonAsync(record.RunId, runUlid, ct).ConfigureAwait(false) is { } distrust)
             {
-                runIndex.Fail(record.RunId, RunInterruption.LedgerFailedReason, RunStatus.Paused);
+                runIndex.Fail(record.RunId, distrust, RunStatus.Paused);
                 return;
             }
 
@@ -436,9 +440,9 @@ namespace AQueen.App.BackgroundTasks
             // null-chain ledgers verify clean (handled in RunStore). A ledger that cannot
             // be read at all (a corrupt line mid-file) is treated the same way.
             if (Ulid.TryParse(record.RunId, out var verifyRunId)
-                && !await LedgerVerifiesAsync(record.RunId, verifyRunId, ct).ConfigureAwait(false))
+                && await LedgerDistrustReasonAsync(record.RunId, verifyRunId, ct).ConfigureAwait(false) is { } distrust)
             {
-                AddIfRunning(notResumed, record, RunInterruption.LedgerFailedReason);
+                AddIfRunning(notResumed, record, distrust);
                 return false;
             }
 
@@ -494,24 +498,30 @@ namespace AQueen.App.BackgroundTasks
             }
         }
 
-        // False when the ledger fails its chain check or cannot be read; logged here.
-        private async Task<bool> LedgerVerifiesAsync(string runId, Ulid runUlid, CancellationToken ct)
+        // Null when the ledger verifies; otherwise the reason the run fails with, logged here.
+        private async Task<string> LedgerDistrustReasonAsync(string runId, Ulid runUlid, CancellationToken ct)
         {
             try
             {
                 await runStore.ReadLedgerAsync(runUlid, ct).ConfigureAwait(false);
-                return true;
+                return null;
+            }
+            catch (LedgerChainVerificationException ex) when (ex.LegacyUnbound)
+            {
+                logger.LogError(ex,
+                    "Ledger of run {RunId} is signed in the legacy format, not bound to the run; refusing to resume it.", runId);
+                return RunInterruption.LedgerLegacyUnboundReason;
             }
             catch (LedgerChainVerificationException ex)
             {
                 logger.LogError(ex,
                     "Ledger chain verification failed for run {RunId}; refusing to resume a tampered run.", runId);
-                return false;
+                return RunInterruption.LedgerFailedReason;
             }
             catch (Exception ex) when (IsLedgerUnverifiable(ex))
             {
                 logger.LogError(ex, "Ledger of run {RunId} could not be read or verified; refusing to trust it.", runId);
-                return false;
+                return RunInterruption.LedgerFailedReason;
             }
         }
 
@@ -664,7 +674,7 @@ namespace AQueen.App.BackgroundTasks
             catch (LedgerChainVerificationException ex)
             {
                 logger.LogError(ex, "Ledger chain verification failed for run {RunId}; its outcome is not trusted.", record.RunId);
-                return RunInterruption.LedgerFailedReason;
+                return ex.LegacyUnbound ? RunInterruption.LedgerLegacyUnboundReason : RunInterruption.LedgerFailedReason;
             }
             catch (Exception ex) when (IsLedgerUnverifiable(ex))
             {

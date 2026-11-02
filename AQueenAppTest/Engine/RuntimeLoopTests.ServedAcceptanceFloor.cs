@@ -53,7 +53,7 @@ namespace AQueen.Tests.Engine
 
             // Act
             var result = await facade.GetAcceptanceAsync(runId.Value).ConfigureAwait(false);
-            var served = await ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), CancellationToken.None).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), legacyGate: null, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.IsTrue(result.IsSuccess);

@@ -1,3 +1,4 @@
+using AQueen.App.Data.Host;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.Types.Acceptance;
@@ -22,6 +23,9 @@ namespace AQueen.App.Data
         public DbSet<RunBindingEntity> RunBindings { get; set; }
 
         public DbSet<InboxReceiptEntity> InboxReceipts { get; set; }
+
+        // AB#888: write-once host facts (the run-bound ledger cutover).
+        public DbSet<HostMetadataEntity> HostMetadata { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -95,6 +99,15 @@ namespace AQueen.App.Data
                 entity.Property(x => x.Kind).HasConversion<string>().HasMaxLength(20);
                 entity.Property(x => x.RunId).HasMaxLength(26);
                 entity.HasIndex(x => x.ProcessedAtUtc);
+            });
+
+            // AB#888: the Key primary key is the write-once guard (INSERT OR IGNORE).
+            modelBuilder.Entity<HostMetadataEntity>(entity =>
+            {
+                entity.ToTable("HostMetadata");
+                entity.HasKey(x => x.Key);
+                entity.Property(x => x.Key).HasMaxLength(HostMetadataEntity.MaxKeyLength);
+                entity.Property(x => x.Value).IsRequired().HasMaxLength(HostMetadataEntity.MaxValueLength);
             });
         }
     }

@@ -33,7 +33,8 @@ namespace AQueen.App.Business.Run
         ILogger<RunFacade> logger,
         TimeProvider clock = null,
         IShipFolderGate shipGate = null,
-        IOptions<FeatureTasksOptions> featureTasks = null) : IRunFacade
+        IOptions<FeatureTasksOptions> featureTasks = null,
+        ILegacyLedgerGate legacyLedgerGate = null) : IRunFacade
     {
         // AB#857: how long a repeated Idempotency-Key returns the run it started.
         internal static readonly TimeSpan IdempotencyWindow = TimeSpan.FromHours(24);
@@ -545,7 +546,7 @@ namespace AQueen.App.Business.Run
                 return Result<RunAcceptanceMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
-            var served = await ServedAcceptance.ReadAsync(runStore, runUlid, record.Acceptance, ct).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(runStore, runUlid, record.Acceptance, legacyLedgerGate, ct).ConfigureAwait(false);
             if (served is null)
             {
                 return Result<RunAcceptanceMessage>.Fail(

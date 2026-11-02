@@ -384,7 +384,7 @@ namespace AQueen.Tests.Business.Run
 
             // Act
             var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
-            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), _index.Get(runId).Acceptance, CancellationToken.None).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), _index.Get(runId).Acceptance, legacyGate: null, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.IsTrue(result.IsSuccess);
@@ -408,7 +408,7 @@ namespace AQueen.Tests.Business.Run
 
             // Act
             var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
-            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), _index.Get(runId).Acceptance, CancellationToken.None).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), _index.Get(runId).Acceptance, legacyGate: null, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.IsTrue(result.IsSuccess);
@@ -432,7 +432,7 @@ namespace AQueen.Tests.Business.Run
 
             // Act
             var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
-            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), _index.Get(runId).Acceptance, CancellationToken.None).ConfigureAwait(false);
+            var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(runId), _index.Get(runId).Acceptance, legacyGate: null, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.IsTrue(result.IsSuccess);

@@ -1054,6 +1054,73 @@ namespace AQueen.Tests.Business.Run
                 result.Value.Files.Select(f => $"{f.Path}:{f.Kind}").ToArray());
         }
 
+        // AB#888: a run recorded before run binding has ship records nothing ties to it, so Keep and
+        // Discard stay refused; the refusal tells the owner where to settle the changes by hand.
+        [TestMethod]
+        public async Task Keep_LegacyUnboundRun_IsRefused_AndSaysWhereToKeepItByHand()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            await LegacyChains.RechainLedgerAsync(_store.RunDirectory(Ulid.Parse(runId)), SignedRunStores.LedgerSigner()).ConfigureAwait(false);
+            var status = _repo.GitOut("status", "--porcelain=v1");
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.ShipRecordsUnverified, result.Error.Code);
+            StringAssert.Contains(result.Error.Message, "recorded before AB#888");
+            StringAssert.Contains(result.Error.Message, "by hand");
+            StringAssert.Contains(result.Error.Message, _repo.Repo);
+            Assert.AreEqual(status, _repo.GitOut("status", "--porcelain=v1"), "nothing was changed");
+        }
+
+        [TestMethod]
+        public async Task Discard_LegacyUnboundRun_IsRefused_AndSaysWhereToDiscardItByHand()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            await LegacyChains.RechainLedgerAsync(_store.RunDirectory(Ulid.Parse(runId)), SignedRunStores.LedgerSigner()).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.DiscardAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.ShipRecordsUnverified, result.Error.Code);
+            StringAssert.Contains(result.Error.Message, "recorded before AB#888");
+            StringAssert.Contains(result.Error.Message, _repo.Repo);
+            Assert.AreEqual("a fixed\n", _repo.Read("src/a.txt"), "the run's edit is still there");
+        }
+
+        // AB#888: with a signer, a ledger whose lines are unsigned says nothing about which files
+        // are the run's (its writes could be anyone's), so the run is not shipped.
+        [TestMethod]
+        public async Task Keep_LedgerStrippedOfItsSignatures_IsRefused()
+        {
+            // Arrange
+            _repo.Init();
+            var runId = await TaskRunAsync().ConfigureAwait(false);
+            var path = Path.Combine(_store.RunDirectory(Ulid.Parse(runId)), "ledger.jsonl");
+            var stripped = (await File.ReadAllLinesAsync(path).ConfigureAwait(false))
+                .Where(line => !string.IsNullOrWhiteSpace(line))
+                .Select(line => System.Text.Json.JsonSerializer.Serialize(
+                    System.Text.Json.JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueen.Types.Serialization.AQueenJson.Options) with { PrevHash = null, EntryHmac = null },
+                    AQueen.Types.Serialization.AQueenJson.Options))
+                .ToList();
+            await File.WriteAllLinesAsync(path, stripped).ConfigureAwait(false);
+
+            // Act
+            var result = await _facade.KeepAsync(runId, confirm: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.ShipRecordsUnverified, result.Error.Code);
+        }
+
         // The run edits src/a.txt and creates src/c.txt.
         private Task<string> TaskRunAsync()
             => _repo.FinishedRunAsync(_index, _store, Goal, ("src/a.txt", "a fixed\n"), ("src/c.txt", "c new\n"));
