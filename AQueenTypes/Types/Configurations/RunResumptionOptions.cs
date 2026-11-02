@@ -6,8 +6,8 @@ namespace AQueen.Types.Configurations
     // Zero closes every Pending run. Negative or longer than MaxPendingRequeueWindow fails
     // the host at boot (ValidateOnStart).
     //
-    // AB#882: MaxResumes caps how many times one run may be resumed (re-driven after a host
-    // restart, or by an owner's answer to its pause); the resume past it fails the run. Below 1
+    // AB#882: MaxResumes caps how many times one run may be resumed after a host restart (an
+    // owner's answer to its pause is not counted); the resume past it fails the run. Below 1
     // fails the host at boot.
     public class RunResumptionOptions
     {

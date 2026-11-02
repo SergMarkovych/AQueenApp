@@ -48,8 +48,8 @@ namespace AQueen.App.BackgroundTasks
     //
     // ADR-0021 D3: a Paused run is never re-enqueued here; see HandlePausedRunsAsync.
     //
-    // AB#882: every resume is counted in the run index before the run is queued (a Pending run
-    // only when it was resumed from a pause: a fresh one never ran). A kill mid-step cuts the
+    // AB#882: every resume this restart makes is counted in the run index before the run is
+    // queued (a Pending run only when it was resumed from a pause: a fresh one never ran). A kill mid-step cuts the
     // journal back to the step's start, so the replay makes that step's model call again and
     // the budget never sees the cut one; past RunResumption:MaxResumes the run fails instead.
     public sealed class RunResumptionService(
