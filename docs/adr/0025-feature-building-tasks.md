@@ -842,6 +842,28 @@ change, when either of these happens:
    doesn't run your change" (the filter is the exact test name first). The `feature.proof` event
    carries per test `coveredChangedLines`, `coveredLineSamples` and `coverageDetail`, and
    `shim` (`not-needed`/`built`/`unavailable`/`did-not-build`) with `shimBuildFailures`.
+
+   *As built (AB#876, 2026-11-02), "Add a feature" with the flag on only:* a prose-only
+   criterion gets `CriterionStatus.Judged`, never graded in the loop. The loop converges when
+   every criterion is `Pass` or `Judged` and at least one is `Pass` (plus the mapping); a run
+   with no `Judged` criterion converges exactly as before. The L2 judge (the existing critic
+   call) is asked, on such runs only, for a score per judged criterion in a `criteria` field of
+   `submit_assessment`; each is aggregated across judges like the run score and compared by code
+   to the same `L2Threshold` (ADR-0015-b). One below the bar fails L2, so the run is rejected
+   with "judged not met: <criterion>"; a missing score counts 0. The scores go on the sealed
+   acceptance record (`gateL2.criteria`, signed with it) and are served by `GET .../acceptance`
+   (`criteria[]` with `met`); `Judged` criteria are not Layer-1 checks (`gateL1` counts the
+   machine ones), and a Light-lane run with one falls back to the judge
+   (`>full:judged-criteria`). The judge's answer on such a run is journaled (`critic-judge`,
+   step = judge index), so a resume replays it with no model call. **The machine floor is one
+   rule with `ProvableCriteria`:** `tests-pass` stands in for the goal only in a contract with
+   no goal criterion of its own (the Planner scaffold); a contract with prose criteria and no
+   feature criterion (a test command other than the old-suite check) has nothing the tests prove
+   about the goal, so each judged criterion fails with "a feature needs at least one requirement
+   the tests can prove" and the run is never accepted. FB2 runs end to end in
+   `FeatureFb2Tests` (scripted gateway, real dotnet): Accepted, its new `Total(subtotal, code)`
+   tests proven red on the shim (AB#890: the changed member keeps its run-start body), and
+   Rejected with the plain reason when the judge scores the prose criterion below the bar.
 3. **Requirements, only after FB2 is Accepted on the bench.**
    - The async preview job and its signed record, and the user story with acceptance
      criteria.

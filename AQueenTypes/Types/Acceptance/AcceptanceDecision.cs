@@ -52,11 +52,20 @@ public sealed record GateL2Result(
     string? RubricRef = null,
     string? RationaleRef = null,
     IReadOnlyList<JudgeScore>? Judges = null,
-    GateL2SkipReason? SkippedBy = null);
+    GateL2SkipReason? SkippedBy = null,
+    IReadOnlyList<JudgedCriterionScore>? Criteria = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record JudgeScore(
     string JudgeId,
+    double Score);
+
+// ADR-0025 (AB#876): the judges' score for one prose-only criterion of a feature run, aggregated
+// across judges the way the run score is. Met is derived by code (Score >= the gate's Threshold),
+// never by the model. Null Criteria on the gate: the run had no judged criterion.
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record JudgedCriterionScore(
+    string CriterionId,
     double Score);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]

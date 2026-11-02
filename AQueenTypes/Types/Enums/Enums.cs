@@ -260,11 +260,15 @@ public enum VerificationStatus
     Partial,
 }
 
+// ADR-0025 (AB#876): Judged is a prose-only criterion of an "Add a feature" run with
+// FeatureTasks:Enabled on. No machine check grades it: it neither passes nor fails in the loop, and
+// the judge's score can only reject the run (Critic). Every other run never sees it.
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<CriterionStatus>))]
 public enum CriterionStatus
 {
     Pass,
     Fail,
+    Judged,
 }
 
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<OutcomeResult>))]
