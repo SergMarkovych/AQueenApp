@@ -149,6 +149,39 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(user.Has(LedgerKey));
         }
 
+        // A run resumed across the AB#754 upgrade: unsigned steps, then signed ones. The signed lines
+        // prove the key; the unsigned prefix proves nothing and is not held against it.
+        [TestMethod]
+        public async Task Migrate_VerifiesALedgerWithAnUnsignedPrefix()
+        {
+            // Setup
+            await WriteLegacyLedgerAsync(Key, unsignedPrefix: 2).ConfigureAwait(false);
+            var user = new InMemoryUserEnvironmentVariables().With(LedgerKey, Key);
+
+            // Retrieve
+            var result = await new LedgerKeyMigration(_store, user).MigrateAsync(_runsRoot, allowNoLedger: false, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(LedgerKeyMigrationOutcome.Migrated, result.Outcome, result.Message);
+            Assert.IsFalse(user.Has(LedgerKey));
+        }
+
+        [TestMethod]
+        public async Task Migrate_Aborts_WhenALedgerWithAnUnsignedPrefixWasSignedWithAnotherKey()
+        {
+            // Setup
+            await WriteLegacyLedgerAsync("a-different-key-that-signed-the-ledger", unsignedPrefix: 2).ConfigureAwait(false);
+            var user = new InMemoryUserEnvironmentVariables().With(LedgerKey, Key);
+
+            // Retrieve
+            var result = await new LedgerKeyMigration(_store, user).MigrateAsync(_runsRoot, allowNoLedger: false, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(LedgerKeyMigrationOutcome.Aborted, result.Outcome, result.Message);
+            Assert.AreEqual(Key, user.Get(LedgerKey));
+            Assert.AreEqual(0, user.RemoveCalls);
+        }
+
         [TestMethod]
         public async Task Migrate_Aborts_WhenALegacyLedgerDoesNotVerify()
         {
@@ -383,11 +416,12 @@ namespace AQueen.Tests.Engine
             return runId;
         }
 
-        private async Task<Ulid> WriteLegacyLedgerAsync(string key)
+        private async Task<Ulid> WriteLegacyLedgerAsync(string key, int unsignedPrefix = 0)
         {
             var runId = Ulid.New();
             await LegacyChains.WriteLedgerAsync(
-                Path.Combine(_runsRoot, runId.Value), new HmacLedgerChainSigner(new FixedSecretProvider(LedgerKey, key)), runId).ConfigureAwait(false);
+                Path.Combine(_runsRoot, runId.Value), new HmacLedgerChainSigner(new FixedSecretProvider(LedgerKey, key)), runId, unsignedPrefix: unsignedPrefix)
+                .ConfigureAwait(false);
             return runId;
         }
     }

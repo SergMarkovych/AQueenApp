@@ -11,13 +11,20 @@ namespace AQueen.Tests.TestBase
     // run-independent legacy seed, and the acceptance decision sealed onto that chain's head.
     internal static class LegacyChains
     {
-        public static async Task<string> WriteLedgerAsync(string runDirectory, ILedgerChainSigner signer, Ulid runId, int steps = 2)
+        // unsignedPrefix: steps written before AB#754 chained the ledger (a run resumed across that
+        // upgrade); the signed steps after them chain from the legacy seed.
+        public static async Task<string> WriteLedgerAsync(string runDirectory, ILedgerChainSigner signer, Ulid runId, int steps = 2, int unsignedPrefix = 0)
         {
             ArgumentNullException.ThrowIfNull(signer);
             Directory.CreateDirectory(runDirectory);
             var prevHash = signer.LegacyGenesisSeed;
             var lines = new List<string>();
-            for (var step = 1; step <= steps; step++)
+            for (var step = 1; step <= unsignedPrefix; step++)
+            {
+                lines.Add(JsonSerializer.Serialize(LedgerEntryHash.Stamp(LedgerEntries.For(runId, step)), AQueenJson.Options));
+            }
+
+            for (var step = unsignedPrefix + 1; step <= unsignedPrefix + steps; step++)
             {
                 var stamped = LedgerEntryHash.Stamp(LedgerEntries.For(runId, step));
                 var hmac = await signer.SignAsync(

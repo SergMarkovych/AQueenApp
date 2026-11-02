@@ -291,7 +291,9 @@ public sealed class RunStore
 
     // AB#888: LedgerKeyMigration only. Verifies a chain in either format, because the question
     // there is whether the key signed it, not which run it belongs to; nothing read here is
-    // trusted as a run's ledger.
+    // trusted as a run's ledger. For the same reason it tolerates unsigned lines BEFORE the first
+    // signed one (a run resumed across the AB#754 upgrade): they say nothing about the key. Every
+    // signed line is still verified with it, and an unsigned line after one still fails.
     internal async Task<IReadOnlyList<ExecutionLedgerEntry>> ReadLedgerForKeyCheckAsync(Ulid runId, CancellationToken ct)
     {
         if (_chainSigner is null)
@@ -300,7 +302,7 @@ public sealed class RunStore
         }
 
         var entries = await ReadLedgerEntriesRawAsync(Path.Combine(RunDirectory(runId), "ledger.jsonl"), ct).ConfigureAwait(false);
-        await VerifyChainAsync(runId, entries, IsLegacyChain(entries), ct).ConfigureAwait(false);
+        await VerifyChainAsync(runId, entries, IsLegacyChain(entries), allowUnsignedPrefix: true, ct).ConfigureAwait(false);
         return entries;
     }
 
@@ -336,22 +338,30 @@ public sealed class RunStore
             };
         }
 
-        return await VerifyChainAsync(runId, entries, legacy: false, ct).ConfigureAwait(false);
+        return await VerifyChainAsync(runId, entries, legacy: false, allowUnsignedPrefix: false, ct).ConfigureAwait(false);
     }
 
     // Verifies every link from the format's genesis and returns the head: the last entry's
     // EntryHmac, or the genesis when there is none (the value the writers chain onto).
-    private async Task<string> VerifyChainAsync(Ulid runId, IReadOnlyList<ExecutionLedgerEntry> entries, bool legacy, CancellationToken ct)
+    // allowUnsignedPrefix is for the key check only; every trusted read keeps it false.
+    private async Task<string> VerifyChainAsync(
+        Ulid runId, IReadOnlyList<ExecutionLedgerEntry> entries, bool legacy, bool allowUnsignedPrefix, CancellationToken ct)
     {
         var genesis = legacy
             ? _chainSigner!.LegacyGenesisSeed
             : await _chainSigner!.RunGenesisAsync(runId, ct).ConfigureAwait(false);
         var expectedPrev = genesis;
         var signed = entries.Any(e => e.EntryHmac is not null);
+        var seenSigned = false;
         foreach (var entry in entries)
         {
             if (entry.EntryHmac is null)
             {
+                if (allowUnsignedPrefix && !seenSigned && entry.PrevHash is null)
+                {
+                    continue;
+                }
+
                 // A ledger written before chaining (AB#754) has no signed line at all and is read
                 // as unchained. AB#888: in a signed ledger every line is signed, so an unsigned one,
                 // before or after the signed entries, was put there and fails the ledger; so does
@@ -382,6 +392,7 @@ public sealed class RunStore
             }
 
             expectedPrev = entry.EntryHmac;
+            seenSigned = true;
         }
 
         return LastEntryHmac(entries) ?? genesis;
@@ -1198,7 +1209,7 @@ public sealed class RunStore
         string head;
         try
         {
-            head = await VerifyChainAsync(runId, ledger, legacy: true, ct).ConfigureAwait(false);
+            head = await VerifyChainAsync(runId, ledger, legacy: true, allowUnsignedPrefix: false, ct).ConfigureAwait(false);
         }
         catch (LedgerChainVerificationException)
         {

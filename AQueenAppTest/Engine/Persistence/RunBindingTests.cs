@@ -540,6 +540,23 @@ public class RunBindingTests
         Assert.AreEqual(AcceptanceVerdict.ReviewQueue, index.Get(target.RunId).Acceptance.Verdict, "the re-derive puts the row in review");
     }
 
+    // The key-check-only reader tolerates an unsigned pre-AB#754 prefix; a trusted read does not.
+    [TestMethod]
+    public async Task LedgerWithAnUnsignedPrefix_FailsATrustedRead_ButPassesTheKeyCheck()
+    {
+        // Arrange
+        var store = SignedRunStores.Create(_runsRoot);
+        var runId = Ulid.New();
+        await LegacyChains.WriteLedgerAsync(store.RunDirectory(runId), SignedRunStores.LedgerSigner(), runId, unsignedPrefix: 2).ConfigureAwait(false);
+
+        // Act
+        var keyChecked = await store.ReadLedgerForKeyCheckAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+        // Assert
+        Assert.HasCount(4, keyChecked);
+        await Assert.ThrowsExactlyAsync<LedgerChainVerificationException>(() => store.ReadLedgerAsync(runId, CancellationToken.None)).ConfigureAwait(false);
+    }
+
     private static readonly DateTimeOffset BeforeRunBinding = new(2026, 10, 1, 0, 0, 0, TimeSpan.Zero);
 
     // The host-recorded run-bound cutover these tests' hosts first started at (after BeforeRunBinding,
