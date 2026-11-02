@@ -663,7 +663,20 @@ the failing tests pass"):
       framework interface or base type (NUnit `ITestAction` at assembly level, an xUnit
       `BeforeAfterTestAttribute` subclass); a hook in tokens the parser skipped; a same-count
       edit of a file that already had hooks (such files are frozen for the run);
-  - zero tests discovered at the end.
+  - zero tests discovered at the end;
+  - a test that fails its first run and passes later because of state that run left: a
+    marker in `%TEMP%` (caught by the fresh scratch `TEMP` and by the second red run, each on
+    its own), a marker in `GetFolderPath(LocalApplicationData)` (caught by the second red run
+    only), and a test whose result varies between identical runs (AB#892,
+    `FeatureProofStableRedTests` and its one-guard-off variants).
+- **Residual (AB#892).** The scratch environment redirects only environment variables. It does
+  not redirect `Environment.GetFolderPath(ApplicationData / LocalApplicationData /
+  UserProfile)` (the Windows known-folder API ignores them), `HKCU`, or a local service, so the
+  proof claims no profile isolation. The real guard is the stable-red check: a test that fails
+  its first run and passes its second is caught wherever it keeps its state. A test that keeps
+  such state and fails at least its first two red runs before passing is not caught by it;
+  the fresh scratch catches that only when the state is in `TEMP` or the CLI home. Isolating
+  the profile is ADR-0024 Phase 3 (a separate run user).
 - **No regression:** A01-A20 pass^k and the false-pass rate under `Live` with the flag
   on are not worse than under `Off`, and the fix-kind prompts match the golden copies.
 
@@ -864,6 +877,27 @@ change, when either of these happens:
    `FeatureFb2Tests` (scripted gateway, real dotnet): Accepted, its new `Total(subtotal, code)`
    tests proven red on the shim (AB#890: the changed member keeps its run-start body), and
    Rejected with the plain reason when the judge scores the prose criterion below the bar.
+
+   *As built (AB#892, 2026-11-02), same flag and kind:* a test that keeps state between
+   processes could fail its first proof run and pass its second, red then green with no
+   feature. The red half now runs first and **twice** per mapped test (two processes on the
+   same copy, same filter), and is red only when both runs are assertion-red by the AD-3
+   classifier; anything else after an assertion-red first run is `unstable` and leaves the
+   criterion unproven with "'<test>' didn't fail the same way twice before your change (it may
+   depend on leftover state): <both runs>". Green runs once, after both reds. Both red runs are
+   memoized (`red <test>`, `red#2 <test>`; `shim#2` on the shim) and recorded per test
+   (`red`, `redAgain`, `redAgainDetail`), so a resume replays them. Every proof test process
+   (red, green, coverage; all `--no-build`, which implies `--no-restore`) also gets a fresh,
+   empty scratch directory under a host-created root (`ProofScratch:Root`, default
+   `%LOCALAPPDATA%\AQueen\proof-scratch`; ADR-0024 Phase 3 re-roots it): `TEMP`, `TMP` and
+   `TMPDIR` point at its temp folder and `DOTNET_CLI_HOME` at its CLI home, through the launch's
+   `EnvironmentOverrides` (the AB#831 allowlist is unchanged), with `DOTNET_NOLOGO`,
+   `DOTNET_SKIP_FIRST_TIME_EXPERIENCE`, `DOTNET_GENERATE_ASPNET_CERTIFICATE=false` and
+   `DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK` set for the fresh CLI home. The profile variables
+   (`USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `HOME`) and NuGet's are not touched; the copy
+   builds that restore get no overrides. The directory is deleted when the process ends; a
+   locked file is retried briefly, then left and logged, never failing the verdict. Cost: one
+   extra red run per mapped test, on feature runs only.
 3. **Requirements, only after FB2 is Accepted on the bench.**
    - The async preview job and its signed record, and the user story with acceptance
      criteria.

@@ -75,6 +75,16 @@ public static partial class ServicesExtensions
                 $"{RunWorkspaceOptions.SectionName}:{nameof(RunWorkspaceOptions.AllowedWorkingRoots)}: every entry must be an absolute path to an existing directory.")
             .ValidateOnStart();
 
+        // AB#892: where the feature proof makes each test process's fresh scratch directory. Unset
+        // is the host-owned default under %LOCALAPPDATA%\AQueen; a relative root or a misspelled
+        // key crashes startup.
+        services.AddOptions<ProofScratchOptions>()
+            .Bind(configuration.GetSection(ProofScratchOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
+            .Validate(
+                options => ProofScratchOptions.Validate(options) is null,
+                $"{ProofScratchOptions.SectionName}:{nameof(ProofScratchOptions.Root)} must be an absolute path.")
+            .ValidateOnStart();
+
         // AB#838: how old a run still Pending at boot may be and still be re-enqueued. A
         // misspelled key would silently fall back to the default, so it crashes startup.
         // AB#882: so does a MaxResumes below 1; the validator names the bad setting.

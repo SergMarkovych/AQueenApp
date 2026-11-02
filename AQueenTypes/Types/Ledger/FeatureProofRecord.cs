@@ -47,6 +47,9 @@ public sealed record FeatureProofRecord
 // the test executed, run alone with coverage on the end state; CoveredLineSamples: a few of
 // them as path:line. CoverageDetail: why that does not hold (coverage unavailable, or the test
 // does not run the change), null when it does.
+// AB#892: the red half runs twice, two processes on the same copy, and Red is Assertion only when
+// both runs failed an assertion; RedAgain and RedAgainDetail are the second run (NotRun when the
+// first was not an assertion failure). An assertion failure followed by anything else is Unstable.
 public sealed record MappedTestProof(
     string TestId,
     string CriterionId,
@@ -57,7 +60,9 @@ public sealed record MappedTestProof(
     string GreenDetail,
     int CoveredChangedLines = 0,
     IReadOnlyList<string> CoveredLineSamples = null,
-    string CoverageDetail = null);
+    string CoverageDetail = null,
+    RedResult RedAgain = RedResult.NotRun,
+    string RedAgainDetail = null);
 
 // Reason: why the criterion is not proven, in plain words; null when it is.
 public sealed record CriterionProof(string CriterionId, bool Proven, string Reason);
@@ -73,6 +78,8 @@ public sealed record FrozenFilesProof(bool Unchanged, string Reason);
 // ErrorRed: it failed with a crash, a timeout or an exception that is not the framework's
 // assertion failure. NotRun: it did not run (not found, not tried). Unavailable: the red half
 // could not run at all (the new tests do not build on the code from before the change).
+// Unstable (AB#892): the first run failed an assertion and the second, on the same copy, did not
+// (the test may depend on state a run leaves behind, or be flaky).
 [JsonConverter(typeof(KebabCaseLowerEnumConverter<RedResult>))]
 public enum RedResult
 {
@@ -81,6 +88,7 @@ public enum RedResult
     ErrorRed,
     NotRun,
     Unavailable,
+    Unstable,
 }
 
 [JsonConverter(typeof(KebabCaseLowerEnumConverter<GreenResult>))]

@@ -37,9 +37,11 @@ internal static class SingleTestCoverage
     private static readonly StringComparison PathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     // changed: the executable lines of each changed production file, by working-tree path
-    // (LedgerDiffSnapshotter.PathKeyComparer).
+    // (LedgerDiffSnapshotter.PathKeyComparer). AB#892: each coverage process gets a fresh
+    // scratch directory (ProofScratch) as its TEMP and CLI home.
     public static async Task<CoverageOutcome> RunAsync(
         IProcessLauncher launcher,
+        ProofScratch scratch,
         string testCommand,
         string testId,
         string tree,
@@ -48,6 +50,7 @@ internal static class SingleTestCoverage
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(launcher);
+        ArgumentNullException.ThrowIfNull(scratch);
         ArgumentException.ThrowIfNullOrWhiteSpace(testCommand);
         ArgumentNullException.ThrowIfNull(changed);
         if (!TestMapping.IsFullName(testId))
@@ -85,7 +88,7 @@ internal static class SingleTestCoverage
             {
                 var runDir = Path.Combine(resultsDir, exact ? "exact" : "contains");
                 Directory.CreateDirectory(runDir);
-                var outcome = await RunOnceAsync(launcher, testCommand, testId, tree, realTree, runDir, exact, changed, timeout, ct).ConfigureAwait(false);
+                var outcome = await RunOnceAsync(launcher, scratch, testCommand, testId, tree, realTree, runDir, exact, changed, timeout, ct).ConfigureAwait(false);
                 if (outcome is not null)
                 {
                     return outcome;
@@ -110,6 +113,7 @@ internal static class SingleTestCoverage
     // One coverage run with the exact or the contains filter; null when the test did not report.
     private static async Task<CoverageOutcome> RunOnceAsync(
         IProcessLauncher launcher,
+        ProofScratch scratch,
         string testCommand,
         string testId,
         string tree,
@@ -120,11 +124,20 @@ internal static class SingleTestCoverage
         TimeSpan timeout,
         CancellationToken ct)
     {
+        if (!scratch.TryOpen(out var lease, out var scratchFailure))
+        {
+            return Unavailable(scratchFailure);
+        }
+
         var prefix = Guid.NewGuid().ToString("N");
         var command = SingleTestRun.Command(testCommand, testId, noBuild: true, exact)
             + $" --logger \"trx;LogFilePrefix={prefix}\" --results-directory \"{resultsDir}\" --collect \"{Collector}\""
             + $" -- {RunSettings}IncludeTestAssembly=true {RunSettings}Format=cobertura";
-        var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(command, tree, timeout), ct).ConfigureAwait(false);
+        ProcessOutcome outcome;
+        await using (lease.ConfigureAwait(false))
+        {
+            outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(command, tree, timeout) with { EnvironmentOverrides = lease.Overrides }, ct).ConfigureAwait(false);
+        }
         if (outcome.TimedOut)
         {
             return Unavailable($"the coverage run timed out after {timeout}");

@@ -19,10 +19,11 @@ public interface IFeatureProof
     IReadOnlyList<SuccessCriterion> ProvableCriteria(ExecutionContract contract);
 
     // Runs each mapped test alone on the run-start code plus the run's new test files (red; when
-    // they do not compile there, on the neutralised-behaviour shim, AB#890), on the end state
-    // (green) and on the end state with coverage (it must execute a changed line, AB#890), and
-    // says which criteria that proves. Never throws for what the run did; a run that cannot be
-    // proven is recorded as unproven with the reason.
+    // they do not compile there, on the neutralised-behaviour shim, AB#890), twice, each run in a
+    // fresh scratch environment and both required to fail an assertion (AB#892); then on the end
+    // state (green) and on the end state with coverage (it must execute a changed line, AB#890),
+    // and says which criteria that proves. Never throws for what the run did; a run that cannot
+    // be proven is recorded as unproven with the reason.
     Task<FeatureProofRecord> ProveAsync(FeatureProofRequest request, CancellationToken ct);
 }
 
@@ -46,7 +47,8 @@ public sealed record FeatureProofRequest(
 
 // AB#875: the red and green runs of one run, memoized per tree generation like the canary and
 // old-suite runs (TreeMemo): a test graded twice on one tree runs once. AB#890 adds the shim runs
-// (keyed "shim <test>") and the coverage runs (Coverage, keyed "coverage <test>").
+// (keyed "shim <test>") and the coverage runs (Coverage, keyed "coverage <test>"). AB#892: the
+// red half's second run is keyed "red#2 <test>" (or "shim#2 <test>").
 public sealed class FeatureProofMemo
 {
     internal FeatureProofMemo(TreeGeneration generation)
