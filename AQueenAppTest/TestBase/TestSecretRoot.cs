@@ -24,13 +24,22 @@ namespace AQueen.Tests.TestBase
         }
     }
 
+    // MSTest allows one [AssemblyCleanup] per assembly, so the AB#855 fixture check after the
+    // last test lives here too. When git is unavailable it stays silent: TrackedFixturesTests
+    // reports that run Inconclusive.
     [TestClass]
     public static class TestSecretRootCleanup
     {
         [AssemblyCleanup]
-        public static void DeleteTestSecretRoot()
+        public static void AfterAllTests()
         {
             try { System.IO.Directory.Delete(Path.GetDirectoryName(TestSecretRoot.Directory), recursive: true); } catch (IOException) { }
+
+            var fixtures = TrackedFixtures.Probe();
+            if (fixtures.IsDirty)
+            {
+                Assert.Fail(TrackedFixtures.DirtyMessage(fixtures.Changes));
+            }
         }
     }
 }
