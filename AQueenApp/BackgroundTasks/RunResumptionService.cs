@@ -47,6 +47,14 @@ namespace AQueen.App.BackgroundTasks
     // interrupted and not resumed here. StartAsync does not wait for it.
     //
     // ADR-0021 D3: a Paused run is never re-enqueued here; see HandlePausedRunsAsync.
+    //
+    // AB#882: a kill mid-step cuts the journal back to the step's start, so the replay makes
+    // that step's model call again and the budget never sees the cut one. So every resume of a
+    // run that was mid-step at the restart (Running, or Stopped "Interrupted": run code runs as
+    // the host's user, so it can stop the host gracefully as easily as kill it) is counted in
+    // the run index before the run is queued, and past RunResumption:MaxResumes the run fails
+    // instead. A Pending row is never counted: it was not claimed since it was queued, so no
+    // step ran.
     public sealed class RunResumptionService(
         IRunIndex runIndex,
         RunStore runStore,
@@ -66,6 +74,7 @@ namespace AQueen.App.BackgroundTasks
 
         private readonly InboxConsumerOptions _inboxOptions = inboxOptions.Value;
         private readonly TimeSpan _pendingRequeueWindow = resumptionOptions.Value.PendingRequeueWindow;
+        private readonly int _maxResumes = resumptionOptions.Value.MaxResumes;
         private readonly CancellationTokenSource _stopping = new();
 
         internal TimeSpan NoticeTimeout { get; set; } = RunChannelBinder.CommsCallTimeout;
@@ -442,6 +451,22 @@ namespace AQueen.App.BackgroundTasks
                 return false;
             }
 
+            // AB#882: counted before it is queued; past the cap a Running row is closed by the
+            // close pass with the reason, an interrupted (Stopped) one is failed here.
+            if (!runIndex.TryCountResume(record.RunId, _maxResumes))
+            {
+                if (record.Status == RunStatus.Running)
+                {
+                    notResumed.Add((record, RunInterruption.ResumeLimitReason(_maxResumes)));
+                }
+                else
+                {
+                    FailOverResumeLimit(record, RunStatus.Stopped);
+                }
+
+                return false;
+            }
+
             // AB#729: RunChannelMap is in-memory and lost on restart, so a resumed
             // run would otherwise fall back to the single configured channel — the
             // human watching the project channel would never see its approval gate.
@@ -455,6 +480,18 @@ namespace AQueen.App.BackgroundTasks
                 "Resuming interrupted run {RunId} (status {Status}); re-enqueued for journal replay.",
                 record.RunId, record.Status);
             return true;
+        }
+
+        // The drain then sends the failed run's notice: it is not in `resumed` and now has an end time.
+        private void FailOverResumeLimit(RunRecord record, RunStatus expected)
+        {
+            var reason = RunInterruption.ResumeLimitReason(_maxResumes);
+            if (runIndex.Fail(record.RunId, reason, expected))
+            {
+                logger.LogWarning(
+                    "Run {RunId} was resumed {MaxResumes} times already; marked Failed instead of resuming it again ({Reason}).",
+                    record.RunId, _maxResumes, reason);
+            }
         }
 
         // False when the ledger fails its chain check or cannot be read; logged here.

@@ -456,6 +456,8 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool ResumePaused(string runId) => inner.ResumePaused(runId);
 
+            public bool TryCountResume(string runId, int maxResumes) => inner.TryCountResume(runId, maxResumes);
+
             public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false) => inner.RecordAcceptance(runId, summary, onlyIfUnrecorded);
 
             public bool RecordShip(string runId, RunShip ship, AQueen.Messages.ShipState? expected) => inner.RecordShip(runId, ship, expected);

@@ -74,23 +74,34 @@ internal static class AssertionCanary
     private static readonly string[] TestMethodAttributes = ["Fact", "Theory", "TestMethod", "DataTestMethod", "Test", "TestCase", "TestCaseSource"];
 
     // AB#874: test-framework-only hooks, the test attributes plus setup and runner hooks
-    // (MSTest, xUnit, NUnit), the one list TestHookCount counts. [ModuleInitializer] is not here:
-    // it runs in production too.
+    // (MSTest, xUnit, NUnit), the one list TestHookScanner counts. [ModuleInitializer] is not
+    // here: it runs in production too. AB#889: MSTest 4 GlobalTestInitialize / GlobalTestCleanup
+    // and xUnit v3 AssemblyFixture / TestPipelineStartup.
     internal static readonly string[] TestHookAttributes =
     [
         .. TestMethodAttributes,
         "TestClass", "TestFixture", "AssemblyInitialize", "AssemblyCleanup", "ClassInitialize", "ClassCleanup", "TestInitialize", "TestCleanup",
+        "GlobalTestInitialize", "GlobalTestCleanup",
         "Parallelize", "DoNotParallelize", "CollectionDefinition", "TestFramework", "TestCaseOrderer", "TestCollectionOrderer", "CollectionBehavior",
+        "AssemblyFixture", "TestPipelineStartup", "BeforeAfterTest",
         "SetUpFixture", "OneTimeSetUp", "OneTimeTearDown", "SetUp", "TearDown",
     ];
 
     // AB#874: xUnit fixture interfaces, which run a fixture's constructor before the tests.
-    private static readonly Regex TestFixtureInterface = new(@"\b(?:IClassFixture|ICollectionFixture|IAssemblyFixture)\s*<", RegexOptions.CultureInvariant);
-
-    // Any bracketed run on one line, not only one that starts a line: a hook may follow code
-    // (`{ [AssemblyInitialize] public static void I() ... }`). An indexer counts only if its
-    // name is a hook name, which can only over-count.
-    private static readonly Regex AnyBracketSection = new(@"\[(?<body>[^\[\]\r\n]*)\]", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
+    // AB#889: and the framework types whose implementations run around or instead of tests,
+    // as found in the package assemblies: NUnit 4.3.2 (action, apply-to, wrap, builder
+    // interfaces), xUnit 2.9.3 and v3 4.0.2 (ITestFrameworkAttribute, BeforeAfterTestAttribute,
+    // v3 IBeforeAfterTestAttribute, IAssemblyFixtureAttribute, ITestPipelineStartup[Attribute]),
+    // MSTest 4.1.0 (ConditionBaseAttribute, RetryBaseAttribute, ITestDataSource).
+    internal static readonly string[] TestHookBaseTypes =
+    [
+        "IClassFixture", "ICollectionFixture", "IAssemblyFixture",
+        "ITestAction", "TestActionAttribute", "IApplyToTest", "IApplyToContext", "IWrapTestMethod", "IWrapSetUpTearDown",
+        "ITestBuilder", "ISimpleTestBuilder", "IFixtureBuilder", "IImplyFixture",
+        "ITestFrameworkAttribute", "BeforeAfterTestAttribute", "IBeforeAfterTestAttribute", "IAssemblyFixtureAttribute",
+        "ITestPipelineStartup", "ITestPipelineStartupAttribute",
+        "ConditionBaseAttribute", "RetryBaseAttribute", "ITestDataSource",
+    ];
 
     private static readonly Regex TestAttribute = new(
         @"\[\s*(?:global::)?(?:[\w.]+\.)?(?:" + string.Join('|', TestMethodAttributes) + @")(?:Attribute)?\s*[\](,]",
@@ -723,31 +734,12 @@ internal static class AssertionCanary
     // (`ClassicAssert.AreEqual` -> "ClassicAssert"), over the code without comments and literals.
     // An attribute section is one that starts a line or follows another (`[Test][Category]`).
     // AB#874: how many test-framework hooks (TestHookAttributes applied, assembly-level included,
-    // and xUnit fixture interfaces) the C# text holds, over the code without comments and literals.
+    // and xUnit fixture interfaces) the C# text holds on its own. AB#889: TestHookScanner's count,
+    // with the file's own aliases only.
     internal static int TestHookCount(string text)
     {
-        ArgumentNullException.ThrowIfNull(text);
-        var code = Literal.Replace(text, m => m.Value.StartsWith('/') ? " " : "\"\"");
-        var count = TestFixtureInterface.Count(code);
-        foreach (Match section in AnyBracketSection.Matches(code))
-        {
-            var body = AttributeTarget.Replace(section.Groups["body"].Value, string.Empty);
-            for (var previous = string.Empty; !string.Equals(previous, body, StringComparison.Ordinal);)
-            {
-                previous = body;
-                body = Arguments.Replace(body, string.Empty);
-            }
-            foreach (var part in body.Split(','))
-            {
-                if (AttributeName.Match(part.Trim()) is { Success: true } name)
-                {
-                    var simple = name.Groups["name"].Value;
-                    simple = simple.EndsWith("Attribute", StringComparison.Ordinal) && simple.Length > "Attribute".Length ? simple[..^"Attribute".Length] : simple;
-                    count += TestHookAttributes.Contains(simple, StringComparer.Ordinal) ? 1 : 0;
-                }
-            }
-        }
-        return count;
+        const string Path = "file.cs";
+        return TestHookScanner.Count(new Dictionary<string, TestHookScanner.SourceFacts> { [Path] = TestHookScanner.Facts(text) }, _ => true)[Path];
     }
 
     internal static (IReadOnlySet<string> Attributes, IReadOnlySet<string> Receivers) UsedNames(string text)

@@ -5,10 +5,12 @@ using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Runtime;
 using AQueen.Messages;
+using AQueen.Types.Configurations;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Serialization;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.BackgroundTasks
 {
@@ -21,6 +23,9 @@ namespace AQueen.App.BackgroundTasks
         AlreadyAnswered,
         LedgerFailed,
         JournalFailed,
+
+        // AB#882: restarts already resumed the run RunResumption:MaxResumes times; it failed instead.
+        ResumeLimitReached,
     }
 
     // Message is the owner-facing reason when the run did not resume.
@@ -69,6 +74,11 @@ namespace AQueen.App.BackgroundTasks
     // The re-enqueue goes through RunQueue.EnqueueAsync, never TryRequeueAsync: that one
     // refuses a run id this process queued before, and a run that pauses, resumes and
     // pauses again in one boot must be queued every time it resumes.
+    //
+    // AB#882: a resume after a host restart (FinishInterruptedResumeAsync, run by the startup
+    // scan) is counted in the run index before the run is queued; one past
+    // RunResumption:MaxResumes fails the run instead (RunResumeStatus.ResumeLimitReached). An
+    // owner's live answer is not counted: run code cannot produce one, each needs the owner.
     public sealed class RunPauseService(
         IRunIndex runIndex,
         RunStore runStore,
@@ -78,8 +88,11 @@ namespace AQueen.App.BackgroundTasks
         IRunCompletionNotifier notifier,
         IRunBindingStore bindingStore,
         TimeProvider clock,
+        IOptions<RunResumptionOptions> resumptionOptions,
         ILogger<RunPauseService> logger) : IRunPauseService, IDisposable
     {
+        private readonly int _maxResumes = resumptionOptions.Value.MaxResumes;
+
         internal const int MaxQuestionLength = 4000;
 
         private static readonly StringComparison PathComparison =
@@ -205,8 +218,11 @@ namespace AQueen.App.BackgroundTasks
                     return refused;
                 }
 
-                await CommitResumeAsync(runId).ConfigureAwait(false);
-                return new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {RunText.ShortId(runId)} with your answer.");
+                // A restart: counted (a Paused row does not show whether it was a crash or a
+                // graceful stop). The scan's notice drain tells the owner of a run failed here.
+                return await CommitResumeAsync(runId, countsAsRestart: true).ConfigureAwait(false)
+                    ? new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {RunText.ShortId(runId)} with your answer.")
+                    : ResumeLimitResult(runId);
             }
             finally
             {
@@ -306,7 +322,8 @@ namespace AQueen.App.BackgroundTasks
                 // An earlier resume journaled its answer and never reached the status write (or
                 // the startup scan refused it on a changed tree). The journaled answer stands;
                 // this one is not written. Finish that resume, past the same checks.
-                await CommitResumeAsync(runId).ConfigureAwait(false);
+                // Reached only from a live answer (ResumeAsync), never the startup scan: not counted.
+                await CommitResumeAsync(runId, countsAsRestart: false).ConfigureAwait(false);
                 return new RunResumeResult(RunResumeStatus.AlreadyAnswered, $"Run {shortId} already has an answer to this question; it resumes with that one.");
             }
 
@@ -317,7 +334,7 @@ namespace AQueen.App.BackgroundTasks
                     new ActivityJournalEntry(runUlid, pause.Step, IdeAnt.AskOwnerKind, JsonSerializer.Serialize(answer, AQueenJson.Options), clock.GetUtcNow()),
                     ct)
                 .ConfigureAwait(false);
-            await CommitResumeAsync(runId).ConfigureAwait(false);
+            await CommitResumeAsync(runId, countsAsRestart: false).ConfigureAwait(false);
             logger.LogInformation("Paused run {RunId} resumed with the owner's answer to step {Step}.", runId, pause.Step);
             return new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {shortId} with your answer.");
         }
@@ -394,13 +411,32 @@ namespace AQueen.App.BackgroundTasks
                 || string.Equals(root, Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath())), PathComparison);
 
         // Past the commit point, so not cancellable: Paused -> Pending, then onto the queue.
-        private async Task CommitResumeAsync(string runId)
+        // AB#882: a resume after a restart is counted first; past the cap the run fails (false)
+        // and is never queued.
+        private async Task<bool> CommitResumeAsync(string runId, bool countsAsRestart)
         {
+            if (countsAsRestart && !runIndex.TryCountResume(runId, _maxResumes))
+            {
+                if (runIndex.Fail(runId, RunInterruption.ResumeLimitReason(_maxResumes), RunStatus.Paused))
+                {
+                    logger.LogWarning("Paused run {RunId} was restarted {MaxResumes} times already; marked Failed instead of resuming it again.", runId, _maxResumes);
+                }
+
+                return false;
+            }
+
             if (runIndex.ResumePaused(runId))
             {
                 await queue.EnqueueAsync(runId, CancellationToken.None).ConfigureAwait(false);
             }
+
+            return true;
         }
+
+        private RunResumeResult ResumeLimitResult(string runId)
+            => new(
+                RunResumeStatus.ResumeLimitReached,
+                $"Run {RunText.ShortId(runId)} cannot resume: it was restarted too many times ({_maxResumes}); it was stopped to protect the budget.");
 
         private async Task<bool> ExpireAsync(string runId, RunPause pause, CancellationToken ct)
         {

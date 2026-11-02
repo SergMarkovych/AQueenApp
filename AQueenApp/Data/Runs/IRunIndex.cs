@@ -52,6 +52,11 @@ namespace AQueen.App.Data.Runs
         // unreachable), so the owner had no chance to answer it.
         public const string ClarifyUndeliverableReason = "clarify_undeliverable";
 
+        // AB#882: a run resumed more than RunResumption:MaxResumes times is failed instead of
+        // driven again, since each resume can replay a step's model call the budget never saw.
+        public static string ResumeLimitReason(int maxResumes)
+            => $"The run was restarted too many times ({maxResumes}); stopped to protect the budget.";
+
         // A run is live while it may still be driven: Pending, Running, or Stopped by a
         // host shutdown (RunResumptionService re-queues those). Every other status is final.
         public static bool IsLive(RunStatus status, string error)
@@ -148,6 +153,9 @@ namespace AQueen.App.Data.Runs
         // ADR-0025 Ship: the owner's Keep or Discard of the finished run; null until then.
         public RunShip Ship { get; set; }
 
+        // AB#882: how many resumes the run index has counted for the run (TryCountResume).
+        public int ResumeCount { get; set; }
+
         // The moment the run last asked for an executor: its creation, or its latest resume.
         public DateTimeOffset QueuedAt => ResumedAt is { } resumed && resumed > CreatedAt ? resumed : CreatedAt;
     }
@@ -220,6 +228,11 @@ namespace AQueen.App.Data.Runs
         // ADR-0021 D3: a Paused run whose answer is journaled goes back to Pending (the pause
         // is cleared, ResumedAt is stamped), ready to be enqueued for journal replay.
         bool ResumePaused(string runId);
+
+        // AB#882: counts one more resume of the run, in one conditioned update, unless it has
+        // already been resumed maxResumes times. False when the cap is reached (the count is
+        // left at the cap) or the run is unknown; the caller then fails the run, never queues it.
+        bool TryCountResume(string runId, int maxResumes);
 
         // AB#839: stores the run's acceptance summary whatever the run's status (a decision is
         // written while the run is Running); null clears it. False for an unknown run, and,
