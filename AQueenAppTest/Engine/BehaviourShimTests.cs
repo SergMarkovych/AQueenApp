@@ -356,18 +356,152 @@ namespace AQueen.Tests.Engine
             Refused(Shim(start, start.Replace("public Basket(int x) : base(x) { }", "public Basket(int x) : base(x) { }\n    public Basket(int x, int y) : base(x + y) { }", StringComparison.Ordinal)), "passes computed arguments to base(...)");
         }
 
+        // On a type the run added: old code cannot name it, so its operators cannot capture old calls.
         [TestMethod]
-        public void AFinalizer_OperatorsAndConversions_AreNeutralised()
+        public void AFinalizer_OperatorsAndConversionsOfANewType_AreNeutralised()
         {
-            var shimmed = Shim(Cart, With(Cart,
-                "    ~Cart() { _count = 0; }\n"
-                + "    public static Cart operator +(Cart a, Cart b) => a;\n"
-                + "    public static bool operator true(Cart c) => c._count > 0;\n    public static bool operator false(Cart c) => c._count == 0;\n"
-                + "    public static implicit operator int(Cart c) { return c._count; }\n"));
+            var shimmed = Shim(Cart, Cart + "\npublic class Bag\n{\n    private int _count;\n\n"
+                + "    ~Bag() { _count = 0; }\n"
+                + "    public static Bag operator +(Bag a, Bag b) => a;\n"
+                + "    public static bool operator true(Bag c) => c._count > 0;\n    public static bool operator false(Bag c) => c._count == 0;\n"
+                + "    public static implicit operator int(Bag c) { return c._count; }\n}\n");
 
-            StringAssert.Contains(shimmed.Text, "~Cart() { }");
-            StringAssert.Contains(shimmed.Text, "operator +(Cart a, Cart b) => default!;");
-            StringAssert.Contains(shimmed.Text, "public static implicit operator int(Cart c) { return default!; }");
+            StringAssert.Contains(shimmed.Text, "~Bag() { }");
+            StringAssert.Contains(shimmed.Text, "operator +(Bag a, Bag b) => default!;");
+            StringAssert.Contains(shimmed.Text, "public static implicit operator int(Bag c) { return default!; }");
+        }
+
+        // Round-2 critic: an added member that old code already dispatched or bound to through its
+        // base delegates to that base member in the shim, as the code from before the change did.
+        [TestMethod]
+        public void AnAddedOverride_DelegatesToTheBaseMember()
+        {
+            // Arrange
+            var start = Usings
+                + "public class Invoice\n{\n    public decimal[] Lines { get; init; } = [];\n\n    public virtual decimal Total()\n    {\n        decimal sum = 0;\n        foreach (var line in Lines) { sum += line; }\n        return sum;\n    }\n\n    public virtual int Limit { get; set; }\n\n    public virtual Task<int> LoadAsync() => Task.FromResult(1);\n}\n\n"
+                + "public class DiscountedInvoice : Invoice\n{\n    public string? Code { get; private set; }\n}\n";
+            var end = start.Replace("    public string? Code { get; private set; }\n",
+                "    public string? Code { get; private set; }\n\n"
+                + "    public override decimal Total() => Code is null ? base.Total() : base.Total() * 0.9m;\n\n"
+                + "    public void ApplyCode(string code) => Code = code;\n\n"
+                + "    public override string ToString() => \"invoice \" + Code;\n\n"
+                + "    public override bool Equals(object? obj) => obj is DiscountedInvoice d && d.Code == Code;\n\n"
+                + "    public override int GetHashCode() => Code?.GetHashCode() ?? 0;\n\n"
+                + "    public override int Limit { get; set; }\n\n"
+                + "    public override async Task<int> LoadAsync() { await Task.Yield(); return 2; }\n", StringComparison.Ordinal);
+
+            // Act
+            var shimmed = Shim(start, end);
+
+            // Assert
+            StringAssert.Contains(shimmed.Text, "public override decimal Total() => base.Total()!;");
+            StringAssert.Contains(shimmed.Text, "public void ApplyCode(string code) { }");
+            StringAssert.Contains(shimmed.Text, "public override string ToString() => base.ToString()!;");
+            StringAssert.Contains(shimmed.Text, "public override bool Equals(object? obj) => base.Equals(obj)!;");
+            StringAssert.Contains(shimmed.Text, "public override int GetHashCode() => base.GetHashCode()!;");
+            StringAssert.Contains(shimmed.Text, "public override int Limit { get => base.Limit!; set => base.Limit = value; }");
+            StringAssert.Contains(shimmed.Text, "public override Task<int> LoadAsync() => base.LoadAsync()!;");
+            CollectionAssert.Contains(shimmed.ChangedLines.ToArray(), LineOf(end, "Code is null ? base.Total()"), "an added override's lines are the change's");
+        }
+
+        [TestMethod]
+        public void AnAddedNewMember_DelegatesToTheMemberItHides()
+        {
+            var start = Usings + "public class Shelf\n{\n    public int Describe(int x) => x;\n\n    public string Name => \"shelf\";\n}\n\npublic class TallShelf : Shelf\n{\n}\n";
+            var end = start.Replace("public class TallShelf : Shelf\n{\n}", "public class TallShelf : Shelf\n{\n    public new int Describe(int x) => x * 2;\n\n    public new string Name => \"tall\";\n}", StringComparison.Ordinal);
+
+            var shimmed = Shim(start, end);
+
+            StringAssert.Contains(shimmed.Text, "public new int Describe(int x) => base.Describe(x)!;");
+            StringAssert.Contains(shimmed.Text, "public new string Name => base.Name!;");
+        }
+
+        [TestMethod]
+        [DataRow("    public new static int Count() => 1;\n", "hides an inherited member, and the shim cannot delegate a static member", DisplayName = "new static method")]
+        [DataRow("    public new int Id;\n", "hides an inherited member, and a type, field or field-like event cannot delegate", DisplayName = "new field")]
+        public void AnAddedNewMemberThatCannotDelegate_IsRefused(string member, string reason)
+        {
+            var start = Usings + "public class Shelf\n{\n    public int Id = 1;\n\n    public static int Count() => 0;\n}\n\npublic class TallShelf : Shelf\n{\n}\n";
+
+            Refused(Shim(start, start.Replace("public class TallShelf : Shelf\n{\n}", "public class TallShelf : Shelf\n{\n" + member + "}", StringComparison.Ordinal)), reason);
+        }
+
+        [TestMethod]
+        public void AnAddedOverrideOfAnAbstractMember_IsRefused()
+        {
+            var start = Usings + "public abstract class Shape\n{\n    public abstract double Area();\n}\n\npublic abstract class Flat : Shape\n{\n}\n";
+
+            var end = start.Replace("public abstract class Flat : Shape\n{\n}", "public abstract class Flat : Shape\n{\n    public override double Area() => 1;\n}", StringComparison.Ordinal);
+
+            Refused(Shim(start, end), "the base member is abstract");
+        }
+
+        [TestMethod]
+        public void AnAddedOverrideOfARecordsOwnToString_IsRefused()
+        {
+            var start = Usings + "public sealed record Point(int X, int Y);\n";
+
+            Refused(Shim(start, Usings + "public sealed record Point(int X, int Y)\n{\n    public override string ToString() => \"p\";\n}\n"), "the base of a record's own ToString");
+        }
+
+        // Round-2 critic, item 3: an added method that old call sites could now bind to.
+        [TestMethod]
+        [DataRow("    public void Add(long n) => _count += (int)n;\n", DisplayName = "same arity, another parameter type")]
+        [DataRow("    public void Add(int n, string note = \"\") => _count += n;\n", DisplayName = "an optional parameter makes it callable with one argument")]
+        [DataRow("    public void Add(params int[] ns) { }\n", DisplayName = "params")]
+        public void AnAddedOverloadOldCallsCouldBindTo_IsRefused(string member)
+        {
+            Refused(Shim(Cart, With(Cart, member)), "can be called with the same number of arguments as a 'Add' the code from before the change has");
+        }
+
+        [TestMethod]
+        public void AnAddedOverloadWithAnotherArity_IsNeutralised()
+        {
+            var shimmed = Shim(Cart, With(Cart, "    public void Add(int n, int times) => _count += n * times;\n"));
+
+            StringAssert.Contains(shimmed.Text, "public void Add(int n, int times) { }");
+        }
+
+        [TestMethod]
+        public void AnAddedMethodOnANewType_MayShareAnOldName()
+        {
+            var shimmed = Shim(Cart, Cart + "\npublic class Bag\n{\n    public void Add(int n) { }\n}\n");
+
+            Assert.IsNull(shimmed.Unsupported, shimmed.Unsupported);
+        }
+
+        [TestMethod]
+        public void AnAddedExtensionMethodWithAnOldName_IsRefused()
+        {
+            Refused(Shim(Cart, Cart + "\npublic static class CartExtensions\n{\n    public static void Add(this Cart cart, long n) { }\n}\n"), "can be called with the same number of arguments as a 'Add'");
+        }
+
+        // The clashing method is in a file the run did not touch.
+        [TestMethod]
+        public void AnOldNameInAnUnchangedFile_IsSeen()
+        {
+            var formatter = Usings + "public static class Formatter\n{\n    public static string Format(int x) => x.ToString();\n}\n";
+
+            var change = _shim.Neutralise([new ShimSource("src/Cart.cs", Cart, With(Cart, "    public string Format(int x) => \"\";\n"))], [formatter]);
+
+            StringAssert.Contains(change.Unsupported, "a 'Format' the code from before the change has");
+        }
+
+        [TestMethod]
+        public void AnAddedConversionOrOperatorOnAnOldType_IsRefused()
+        {
+            Refused(Shim(Cart, With(Cart, "    public static implicit operator int(Cart c) => c._count;\n")), "is on a type from before the change, so old expressions could now bind to it");
+            Refused(Shim(Cart, With(Cart, "    public static Cart operator +(Cart a, Cart b) => a;\n")), "is on a type from before the change");
+        }
+
+        [TestMethod]
+        public void AnAddedConstructorOldNewExpressionsCouldBindTo_IsRefused()
+        {
+            Refused(Shim(Cart, With(Cart, "    public Cart() { _count = 1; }\n")), "old 'new' expressions could now bind to it");
+
+            var shimmed = Shim(Cart, With(Cart, "    public Cart(int start) { _count = start; }\n"));
+
+            StringAssert.Contains(shimmed.Text, "public Cart(int start) { }", "another arity than the implicit Cart() cannot capture old calls");
         }
 
         [TestMethod]

@@ -472,4 +472,116 @@ namespace AQueen.Tests.Engine
 
         private static MappedTestProof Test(string criterion) => _proof.Tests.Single(t => t.CriterionId == criterion);
     }
+
+    // AB#890 round-2 critic: an added override takes over calls the run-start code dispatched to
+    // the base member, so its shim body delegates to base. Invoice.Total() is virtual and
+    // DiscountedInvoice had no override; the run adds one plus ApplyCode. NoCode_TotalIsSum
+    // passes on the shim (base.Total()), so it is NotRed and unproven, not proven by an emptied
+    // Total. The discount test is still red there (ApplyCode is new and emptied) and proven. An
+    // added Total(subtotal, code) overload of another arity (ADR FB2's shape) cannot capture old
+    // Total(subtotal) calls, so it is neutralised and its test proven. One real-dotnet run.
+    [TestClass]
+    public class FeatureProofShimDispatchTests
+    {
+        private const string Filter = "dotnet test --filter \"FullyQualifiedName~SampleProject.Tests.DispatchTests\"";
+
+        private const string Start =
+            "namespace SampleProject;\n\npublic static class Calculator\n{\n"
+            + "    public static int Add(int x, int y) => x + y;\n\n"
+            + "    public static decimal Total(decimal subtotal) => subtotal;\n}\n\n"
+            + "public class Invoice\n{\n"
+            + "    public decimal[] Lines { get; init; } = [];\n\n"
+            + "    public virtual decimal Total() => Lines.Sum();\n}\n\n"
+            + "public class DiscountedInvoice : Invoice\n{\n"
+            + "    public string? Code { get; private set; }\n}\n";
+
+        private static string _root;
+        private static AntRunResult _result;
+        private static FeatureProofRecord _proof;
+
+        [ClassInitialize]
+        public static async Task Run(TestContext context)
+        {
+            _root = Path.Combine(Path.GetTempPath(), $"aqueen-ab890-dispatch-{Guid.NewGuid():N}");
+            var workingDir = SampleProjectCopy.Create(_root);
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Calculator.cs"), Start).ConfigureAwait(false);
+            var contract = FeatureProofScenario.FeatureContract(workingDir, Filter, "c-nocode", "c-discount", "c-fb2");
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(Path.Combine(_root, "runs"));
+            var script = new[]
+            {
+                FeatureProofScenario.Tool("create_file", new JsonObject
+                {
+                    ["path"] = "tests/DispatchTests.cs",
+                    ["content"] = "namespace SampleProject.Tests;\n\npublic class DispatchTests\n{\n"
+                        + "    [Fact]\n    public void NoCode_TotalIsSum() => Assert.Equal(30m, new DiscountedInvoice { Lines = [10m, 20m] }.Total());\n\n"
+                        + "    [Fact]\n    public void Code_TakesTenPercentOff()\n    {\n        var invoice = new DiscountedInvoice { Lines = [10m, 20m] };\n        invoice.ApplyCode(\"SAVE10\");\n        Assert.Equal(27m, invoice.Total());\n    }\n\n"
+                        + "    [Fact]\n    public void Total_Save10_Is90() => Assert.Equal(90m, Calculator.Total(100m, \"SAVE10\"));\n}\n",
+                }),
+                FeatureProofScenario.Tool("replace_in_file", new JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = "    public string? Code { get; private set; }\n",
+                    ["newString"] = "    public string? Code { get; private set; }\n\n"
+                        + "    public override decimal Total() => Code is null ? base.Total() : base.Total() * 0.9m;\n\n"
+                        + "    public void ApplyCode(string code) => Code = code;\n",
+                }),
+                FeatureProofScenario.Tool("replace_in_file", new JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = "    public static decimal Total(decimal subtotal) => subtotal;\n",
+                    ["newString"] = "    public static decimal Total(decimal subtotal) => subtotal;\n\n"
+                        + "    public static decimal Total(decimal subtotal, string code) => code == \"SAVE10\" ? subtotal * 0.9m : subtotal;\n",
+                }),
+                FeatureProofScenario.MapTests(
+                    ("c-nocode", "SampleProject.Tests.DispatchTests.NoCode_TotalIsSum"),
+                    ("c-discount", "SampleProject.Tests.DispatchTests.Code_TakesTenPercentOff"),
+                    ("c-fb2", "SampleProject.Tests.DispatchTests.Total_Save10_Is90")),
+            };
+
+            _result = await FeatureProofScenario.Ant(runStore, new FeatureProofScenario.CountingLauncher(), script).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            _proof = await runStore.ReadFeatureProofAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        [ClassCleanup]
+        public static void Cleanup()
+        {
+            try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+
+        [TestMethod]
+        public void TheShimWasBuilt()
+        {
+            Assert.AreEqual(OutcomeResult.Success, _result.Result, FeatureProofScenario.Describe(_result));
+            Assert.IsNotNull(_proof, FeatureProofScenario.Describe(_result));
+            Assert.AreEqual(ShimStatus.Built, _proof.Shim, string.Join("; ", _proof.Tests.Select(t => t.RedDetail)));
+        }
+
+        // The critic's repro: NotRed after the base-delegate rewrite (unproven).
+        [TestMethod]
+        public void ATestOfWhatBaseDispatchAlreadyDid_IsNotRedOnTheShim_SoUnproven()
+        {
+            var test = Test("c-nocode");
+            Assert.AreEqual(ProofMethod.Shim, test.Method);
+            Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
+            Assert.AreEqual(RedResult.NotRed, test.Red, test.RedDetail);
+            Assert.AreEqual(CriterionStatus.Fail, Criterion("c-nocode").Status);
+            StringAssert.Contains(Criterion("c-nocode").Reason, "already passes on the shim of the change");
+        }
+
+        [TestMethod]
+        [DataRow("c-discount", DisplayName = "the new discount through the override")]
+        [DataRow("c-fb2", DisplayName = "a new overload of another arity (FB2)")]
+        public void ATestOfWhatTheChangeAdded_IsProven(string criterion)
+        {
+            var test = Test(criterion);
+            Assert.AreEqual(RedResult.Assertion, test.Red, test.RedDetail);
+            Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
+            Assert.IsTrue(test.CoveredChangedLines >= 1, test.CoverageDetail);
+            Assert.AreEqual(CriterionStatus.Pass, Criterion(criterion).Status, Criterion(criterion).Reason);
+        }
+
+        private static CriterionResult Criterion(string id) => _result.SuccessCriteria.Single(c => c.CriterionId == id);
+
+        private static MappedTestProof Test(string criterion) => _proof.Tests.Single(t => t.CriterionId == criterion);
+    }
 }

@@ -13,7 +13,9 @@ namespace AQueen.App.Engine.Runtime;
 internal interface IBehaviourShim
 {
     // Every production C# file the run created, changed or deleted, each once.
-    ShimmedChange Neutralise(IReadOnlyList<ShimSource> sources);
+    // unchangedTexts: every other run-start production C# file, read only to know what old call
+    // sites could bind to.
+    ShimmedChange Neutralise(IReadOnlyList<ShimSource> sources, IReadOnlyList<string> unchangedTexts = null);
 }
 
 // StartText: the file as the run-start manifest records it, null when the run created it.
@@ -29,7 +31,7 @@ internal sealed record ShimSource(string Path, string StartText, string EndText)
 // named.
 internal sealed record ShimmedFile(string Path, string Text, string Unsupported, IReadOnlyList<int> ChangedLines, IReadOnlyList<RestoredMember> Restored);
 
-internal sealed record RestoredMember(string Name, int StartLine, int EndLine);
+internal sealed record RestoredMember(string Name, int StartLine, int EndLine, bool Delegated = false);
 
 // Files: one per source with an EndText. Unsupported: the first reason any file cannot be shimmed.
 internal sealed record ShimmedChange(IReadOnlyList<ShimmedFile> Files)
@@ -52,7 +54,11 @@ internal sealed record ShimmedChange(IReadOnlyList<ShimmedFile> Files)
 // one does nothing, an iterator yields nothing, an async Task / Task<T> / ValueTask / ValueTask<T>
 // returns a completed task of default (the async modifier is dropped), out parameters are
 // assigned default, a constructor's body is emptied and its initializer kept only when it passes
-// the constructor's own parameters. Declarations without behaviour stay as written: new fields and
+// the constructor's own parameters. An ADDED member that takes over what the run-start code
+// dispatched or bound to does not get a neutral body: an override, or a member hiding an
+// inherited one with new, delegates to the base member (DelegateToBase); an added method,
+// constructor, operator or conversion that old call sites could now bind to is refused
+// (RunStartFacts.CapturesOldCalls). Declarations without behaviour stay as written: new fields and
 // auto-properties without initializers, new constants and enum members, new types, delegates,
 // using directives. What the shim cannot handle leaves the file unsupported: a changed type
 // declaration (kind, modifiers, attributes, base types, primary-constructor parameters,
@@ -94,10 +100,12 @@ internal sealed class BehaviourShim : IBehaviourShim
 
         public HashSet<string> RestoredKeys { get; } = new(StringComparer.Ordinal);
 
+        public HashSet<string> DelegatedKeys { get; } = new(StringComparer.Ordinal);
+
         public void Refuse(string why) => Unsupported ??= why;
     }
 
-    public ShimmedChange Neutralise(IReadOnlyList<ShimSource> sources)
+    public ShimmedChange Neutralise(IReadOnlyList<ShimSource> sources, IReadOnlyList<string> unchangedTexts = null)
     {
         ArgumentNullException.ThrowIfNull(sources);
         var files = sources.Select(s => new FileState(s)).ToList();
@@ -187,6 +195,9 @@ internal sealed class BehaviourShim : IBehaviourShim
             twins[entry] = candidates[0];
         }
 
+        var facts = new RunStartFacts([
+            .. files.SelectMany(f => f.Before),
+            .. (unchangedTexts ?? []).SelectMany(t => Index(Parse(t, null), null))]);
         foreach (var file in files.Where(f => f.End is not null))
         {
             foreach (var entry in file.After)
@@ -216,6 +227,19 @@ internal sealed class BehaviourShim : IBehaviourShim
                     edits = Restore(entry.Member, twin);
                     refusal = null;
                     file.RestoredKeys.Add(entry.Key);
+                }
+                else if (twin is null && (entry.Member.Modifiers.Any(SyntaxKind.OverrideKeyword) || entry.Member.Modifiers.Any(SyntaxKind.NewKeyword)))
+                {
+                    edits = DelegateToBase(entry, facts, out refusal);
+                    if (refusal is null && edits.Count > 0)
+                    {
+                        file.DelegatedKeys.Add(entry.Key);
+                    }
+                }
+                else if (twin is null && facts.CapturesOldCalls(entry) is { } capture)
+                {
+                    edits = null;
+                    refusal = capture;
                 }
                 else
                 {
@@ -252,9 +276,9 @@ internal sealed class BehaviourShim : IBehaviourShim
         }
 
         var restored = Index(shim, path)
-            .Where(e => file.RestoredKeys.Contains(e.Key))
+            .Where(e => file.RestoredKeys.Contains(e.Key) || file.DelegatedKeys.Contains(e.Key))
             .Select(e => e.Member.SyntaxTree.GetLineSpan(e.Member.Span) is var at
-                ? new RestoredMember(Describe(e.Member), at.StartLinePosition.Line + 1, at.EndLinePosition.Line + 1)
+                ? new RestoredMember(Describe(e.Member), at.StartLinePosition.Line + 1, at.EndLinePosition.Line + 1, file.DelegatedKeys.Contains(e.Key))
                 : null)
             .ToList();
         return new ShimmedFile(path, text, null, [.. file.Lines], restored);
@@ -285,6 +309,238 @@ internal sealed class BehaviourShim : IBehaviourShim
         EventDeclarationSyntax { AccessorList: { } accessors } => accessors.Span,
         _ => null,
     };
+
+    // Round-2 critic: an ADDED override, or an added member that hides an inherited one with new,
+    // takes over calls the run-start code dispatched or bound to the base member. Its shim body
+    // delegates to that base member with the same arguments, which is what the run-start code
+    // did: a method returns (or calls) base.M(args), async dropped; property and indexer
+    // accessors get and set base.P / base[args]; event accessors add to and remove from base.E.
+    // Refused when there is nothing to delegate to or the shape does not allow it: a static or
+    // field-like member, a type, a by-reference return, an override of a record's
+    // compiler-made members, a base member the run-start code declares abstract.
+    private static List<TextChange> DelegateToBase(Entry entry, RunStartFacts facts, out string refusal)
+    {
+        string problem = null;
+        var edits = DelegateEdits(entry, facts, why => problem = why);
+        refusal = problem;
+        return edits;
+    }
+
+    private static List<TextChange> DelegateEdits(Entry entry, RunStartFacts facts, Action<string> refused)
+    {
+        var member = entry.Member;
+        var name = Describe(member);
+        var verb = member.Modifiers.Any(SyntaxKind.OverrideKeyword) ? "overrides" : "hides";
+        List<TextChange> Refuse(string why)
+        {
+            refused($"{name} {verb} an inherited member, and {why}");
+            return null;
+        }
+
+        if (member.Modifiers.Any(SyntaxKind.StaticKeyword))
+        {
+            return Refuse("the shim cannot delegate a static member to its base");
+        }
+        if (member is BaseTypeDeclarationSyntax or BaseFieldDeclarationSyntax or DelegateDeclarationSyntax)
+        {
+            return Refuse("a type, field or field-like event cannot delegate to the member it replaces");
+        }
+        if (member.Parent is RecordDeclarationSyntax && member is MethodDeclarationSyntax { Identifier.ValueText: "ToString" or "Equals" or "GetHashCode" or "PrintMembers" })
+        {
+            return Refuse("the base of a record's own ToString, Equals, GetHashCode or PrintMembers is not what the record did before");
+        }
+        if (member.Modifiers.Any(SyntaxKind.OverrideKeyword) && facts.IsAbstractInBase(entry))
+        {
+            return Refuse("the base member is abstract, so the code from before the change had no behaviour to delegate to");
+        }
+
+        var region = BodyRegion(member);
+        if (region is null)
+        {
+            return [];
+        }
+
+        string Arguments(BaseParameterListSyntax parameters)
+            => string.Join(", ", parameters.Parameters.Select(p => string.Concat(p.Modifiers.Where(m => m.Kind() is SyntaxKind.RefKeyword or SyntaxKind.OutKeyword or SyntaxKind.InKeyword).Select(m => m.ValueText + " ")) + p.Identifier.ValueText));
+
+        switch (member)
+        {
+            case MethodDeclarationSyntax m:
+                if (m.ReturnType is RefTypeSyntax)
+                {
+                    return Refuse("it returns by reference");
+                }
+
+                var typeArguments = m.TypeParameterList is null ? string.Empty : "<" + string.Join(", ", m.TypeParameterList.Parameters.Select(p => p.Identifier.ValueText)) + ">";
+                var call = $"base.{m.Identifier.ValueText}{typeArguments}({Arguments(m.ParameterList)})";
+                var isVoid = m.ReturnType is PredefinedTypeSyntax p && p.Keyword.IsKind(SyntaxKind.VoidKeyword);
+                var edits = new List<TextChange> { new(region.Value, isVoid ? "{ " + call + "; }" : "=> " + call + "!;") };
+                var async = m.Modifiers.FirstOrDefault(k => k.IsKind(SyntaxKind.AsyncKeyword));
+                if (async.IsKind(SyntaxKind.AsyncKeyword))
+                {
+                    edits.Add(new TextChange(TextSpan.FromBounds(async.SpanStart, async.FullSpan.End), string.Empty));
+                }
+                return edits;
+            case PropertyDeclarationSyntax or IndexerDeclarationSyntax or EventDeclarationSyntax:
+                var property = (BasePropertyDeclarationSyntax)member;
+                if (property.Type is RefTypeSyntax)
+                {
+                    return Refuse("it returns by reference");
+                }
+
+                var target = member switch
+                {
+                    IndexerDeclarationSyntax i => $"base[{Arguments(i.ParameterList)}]",
+                    PropertyDeclarationSyntax pr => "base." + pr.Identifier.ValueText,
+                    EventDeclarationSyntax e => "base." + e.Identifier.ValueText,
+                    _ => null,
+                };
+                if (property.AccessorList is null)
+                {
+                    return [new TextChange(region.Value, "=> " + target + "!;")];
+                }
+
+                var accessors = property.AccessorList.Accessors.Select(a => string.Concat(a.Modifiers.Select(k => k.ValueText + " ")) + a.Keyword.ValueText + " => " + a.Kind() switch
+                {
+                    SyntaxKind.GetAccessorDeclaration => target + "!",
+                    SyntaxKind.AddAccessorDeclaration => target + " += value",
+                    SyntaxKind.RemoveAccessorDeclaration => target + " -= value",
+                    _ => target + " = value",
+                } + ";");
+                return [new TextChange(region.Value, "{ " + string.Join(" ", accessors) + " }")];
+            default:
+                return Refuse("the shim cannot delegate this kind of member to its base");
+        }
+    }
+
+    // What the run-start code declared, to know what its call sites could bind to.
+    private sealed class RunStartFacts
+    {
+        private readonly HashSet<string> _types = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<(int Min, int Max)>> _methods = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<(int Min, int Max)>> _constructors = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, HashSet<string>> _abstract = new(StringComparer.Ordinal);
+
+        public RunStartFacts(IReadOnlyList<Entry> runStart)
+        {
+            foreach (var entry in runStart)
+            {
+                switch (entry.Member)
+                {
+                    case BaseTypeDeclarationSyntax type:
+                        _types.Add(entry.Key);
+                        if (type is TypeDeclarationSyntax declared and not InterfaceDeclarationSyntax)
+                        {
+                            var ctors = runStart.Where(e => e.Member is ConstructorDeclarationSyntax c && !c.Modifiers.Any(SyntaxKind.StaticKeyword) && ContainerOf(e) == entry.Key)
+                                .Select(e => Arity(((ConstructorDeclarationSyntax)e.Member).ParameterList, extension: false))
+                                .ToList();
+                            if (declared.ParameterList is { } primary)
+                            {
+                                ctors.Add(Arity(primary, extension: false));
+                            }
+                            if ((ctors.Count == 0 && !declared.Modifiers.Any(SyntaxKind.StaticKeyword)) || declared is StructDeclarationSyntax || (declared is RecordDeclarationSyntax r && r.ClassOrStructKeyword.IsKind(SyntaxKind.StructKeyword)))
+                            {
+                                ctors.Add((0, 0));
+                            }
+                            _constructors[entry.Key] = ctors;
+                        }
+                        break;
+                    case MethodDeclarationSyntax m:
+                        Add(_methods, m.Identifier.ValueText, Arity(m.ParameterList, IsExtension(m)));
+                        if (m.Modifiers.Any(SyntaxKind.AbstractKeyword) || m.Parent is InterfaceDeclarationSyntax)
+                        {
+                            AbstractIn(entry);
+                        }
+                        break;
+                    case BasePropertyDeclarationSyntax p when p.Modifiers.Any(SyntaxKind.AbstractKeyword):
+                        AbstractIn(entry);
+                        break;
+                }
+            }
+        }
+
+        // Why an added member could capture calls the run-start code made, null when it cannot: a
+        // method on a type that existed at the start (or an extension method) callable with an
+        // argument count some run-start method of that name accepts; a constructor of such a type
+        // callable with an argument count one of its run-start constructors accepts; an operator
+        // or conversion on such a type. A member of a type the run added cannot be named by old code.
+        public string CapturesOldCalls(Entry entry)
+        {
+            var name = Describe(entry.Member);
+            var existed = _types.Contains(ContainerOf(entry));
+            switch (entry.Member)
+            {
+                case MethodDeclarationSyntax m when existed || IsExtension(m):
+                    var arity = Arity(m.ParameterList, IsExtension(m));
+                    return _methods.TryGetValue(m.Identifier.ValueText, out var old) && old.Any(o => Overlaps(o, arity))
+                        ? $"the new {name} can be called with the same number of arguments as a '{m.Identifier.ValueText}' the code from before the change has, so old calls could now bind to it"
+                        : null;
+                case ConstructorDeclarationSyntax c when existed && !c.Modifiers.Any(SyntaxKind.StaticKeyword):
+                    var ctor = Arity(c.ParameterList, extension: false);
+                    return _constructors.TryGetValue(ContainerOf(entry), out var ctors) && ctors.Any(o => Overlaps(o, ctor))
+                        ? $"the new {name} can be called with the same number of arguments as one from before the change, so old 'new' expressions could now bind to it"
+                        : null;
+                case OperatorDeclarationSyntax or ConversionOperatorDeclarationSyntax when existed:
+                    return $"the new {name} is on a type from before the change, so old expressions could now bind to it";
+                default:
+                    return null;
+            }
+        }
+
+        // The run-start base type of entry's type (by its first base type's simple name) declares
+        // entry's member abstract.
+        public bool IsAbstractInBase(Entry entry)
+            => entry.Member.Parent is TypeDeclarationSyntax { BaseList.Types: [var first, ..] }
+                && SimpleName(first.Type) is { } baseName
+                && _abstract.TryGetValue(baseName, out var members)
+                && members.Contains(entry.Loose[(entry.Loose.LastIndexOf('/') + 1)..]);
+
+        private void AbstractIn(Entry entry)
+        {
+            if (entry.Member.Parent is BaseTypeDeclarationSyntax type)
+            {
+                if (!_abstract.TryGetValue(type.Identifier.ValueText, out var members))
+                {
+                    _abstract[type.Identifier.ValueText] = members = new HashSet<string>(StringComparer.Ordinal);
+                }
+                members.Add(entry.Loose[(entry.Loose.LastIndexOf('/') + 1)..]);
+            }
+        }
+
+        private static void Add(Dictionary<string, List<(int Min, int Max)>> map, string key, (int Min, int Max) arity)
+        {
+            if (!map.TryGetValue(key, out var list))
+            {
+                map[key] = list = [];
+            }
+            list.Add(arity);
+        }
+
+        private static string ContainerOf(Entry entry) => entry.Key[..Math.Max(0, entry.Key.LastIndexOf('/'))];
+
+        private static bool IsExtension(MethodDeclarationSyntax m)
+            => m.ParameterList.Parameters.FirstOrDefault()?.Modifiers.Any(SyntaxKind.ThisKeyword) ?? false;
+
+        private static bool Overlaps((int Min, int Max) a, (int Min, int Max) b) => a.Min <= b.Max && b.Min <= a.Max;
+
+        // The argument counts a call can pass: the required parameters up to all of them (any
+        // number with params); an extension method's receiver is not an argument.
+        private static (int Min, int Max) Arity(BaseParameterListSyntax parameters, bool extension)
+        {
+            var all = parameters?.Parameters ?? default;
+            var min = all.Count(p => p.Default is null && !p.Modifiers.Any(SyntaxKind.ParamsKeyword));
+            var max = all.Any(p => p.Modifiers.Any(SyntaxKind.ParamsKeyword)) ? int.MaxValue : all.Count;
+            return extension ? (Math.Max(0, min - 1), max == int.MaxValue ? max : Math.Max(0, max - 1)) : (min, max);
+        }
+
+        private static string SimpleName(TypeSyntax type) => type switch
+        {
+            QualifiedNameSyntax q => q.Right.Identifier.ValueText,
+            AliasQualifiedNameSyntax a => a.Name.Identifier.ValueText,
+            SimpleNameSyntax s => s.Identifier.ValueText,
+            _ => null,
+        };
+    }
 
     // A changed member with its twin's run-start body in its end-state signature; a method's async
     // modifier follows the twin, as the body was written for it.

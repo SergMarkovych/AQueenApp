@@ -37,6 +37,8 @@ public sealed class FeatureProof : IFeatureProof
 
     internal const string ShimCouldNotRebuild = "the new tests need the new code, and the shim could not rebuild ";
 
+    internal const string ShimCouldNotDelegate = "the new tests need the new code, and the shim could not delegate ";
+
     internal const string DoesNotRunTheChange = "doesn't run your change";
 
     internal const string CoverageUnavailablePrefix = "coverage unavailable: ";
@@ -480,7 +482,10 @@ public sealed class FeatureProof : IFeatureProof
             var number = int.Parse(match.Groups["line"].Value, CultureInfo.InvariantCulture);
             if (change.Restored.TryGetValue(path, out var members) && members.FirstOrDefault(m => m.StartLine <= number && number <= m.EndLine) is { } member)
             {
-                return $"{ShimCouldNotRebuild}{member.Name.Trim('\'')}'s old behaviour in its new signature ({match.Groups["code"].Value}: {match.Groups["message"].Value})";
+                var error = $"{match.Groups["code"].Value}: {match.Groups["message"].Value}";
+                return member.Delegated
+                    ? $"{ShimCouldNotDelegate}{member.Name.Trim('\'')} to the member it replaces ({error})"
+                    : $"{ShimCouldNotRebuild}{member.Name.Trim('\'')}'s old behaviour in its new signature ({error})";
             }
         }
         return null;
@@ -713,6 +718,7 @@ public sealed class FeatureProof : IFeatureProof
         var roots = TestEditRules.RootsOf(request.Contract);
         var workingDir = request.Contract.Environment.WorkingDir;
         var sources = new List<ShimSource>();
+        var unchanged = new List<string>();
         string unsupported = null;
         var paths = plan.Manifest.Hashes.Keys
             .Concat(plan.Now.Hashes.Keys.Where(p => !plan.InManifest(p) && plan.InEndState(p)))
@@ -728,6 +734,15 @@ public sealed class FeatureProof : IFeatureProof
             var has = plan.Now.Hashes.TryGetValue(path, out var endHash);
             if (had && has && string.Equals(startHash, endHash, StringComparison.Ordinal))
             {
+                if (path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !TestEditRules.IsUnderRoots(roots, path) && !startHash.StartsWith("link:", StringComparison.Ordinal))
+                {
+                    var (text, failure) = await ReadVerifiedAsync(workingDir, path, endHash, ct).ConfigureAwait(false);
+                    if (text is null)
+                    {
+                        return (null, failure);
+                    }
+                    unchanged.Add(text);
+                }
                 continue;
             }
 
@@ -762,31 +777,18 @@ public sealed class FeatureProof : IFeatureProof
             string endText = null;
             if (has)
             {
-                if (!FileEditing.TryEnsureContained(workingDir, path, out var full, out _))
+                var (text, failure) = await ReadVerifiedAsync(workingDir, path, endHash, ct).ConfigureAwait(false);
+                if (text is null)
                 {
-                    return (null, $"'{path}' is outside the folder");
+                    return (null, failure);
                 }
-
-                byte[] end;
-                try
-                {
-                    end = await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    return (null, $"'{path}' could not be read: {ex.Message}");
-                }
-                if (!string.Equals(Convert.ToHexString(SHA256.HashData(end)), endHash, StringComparison.Ordinal))
-                {
-                    return (null, $"'{path}' changed while the change was being proven");
-                }
-                endText = Decode(end);
+                endText = text;
             }
 
             sources.Add(new ShimSource(path, startText, endText));
         }
 
-        var shimmed = _shim.Neutralise(sources);
+        var shimmed = _shim.Neutralise(sources, unchanged);
         var texts = new Dictionary<string, string>(LedgerDiffSnapshotter.PathKeyComparer);
         var lines = new Dictionary<string, IReadOnlySet<int>>(LedgerDiffSnapshotter.PathKeyComparer);
         var restored = new Dictionary<string, IReadOnlyList<RestoredMember>>(LedgerDiffSnapshotter.PathKeyComparer);
@@ -801,6 +803,29 @@ public sealed class FeatureProof : IFeatureProof
         }
 
         return (new ChangeSet(texts, lines, restored, unsupported ?? shimmed.Unsupported), null);
+    }
+
+    // The working-tree file's text when its bytes hash to hash; else null with why not.
+    private static async Task<(string Text, string Failure)> ReadVerifiedAsync(string workingDir, string path, string hash, CancellationToken ct)
+    {
+        if (!FileEditing.TryEnsureContained(workingDir, path, out var full, out _))
+        {
+            return (null, $"'{path}' is outside the folder");
+        }
+
+        byte[] bytes;
+        try
+        {
+            bytes = await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (null, $"'{path}' could not be read: {ex.Message}");
+        }
+
+        return string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), hash, StringComparison.Ordinal)
+            ? (Decode(bytes), null)
+            : (null, $"'{path}' changed while the change was being proven");
     }
 
     private static string Decode(byte[] bytes)
