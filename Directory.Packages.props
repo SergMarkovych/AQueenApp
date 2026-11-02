@@ -41,6 +41,12 @@
     <PackageVersion Include="MSTest.TestFramework" Version="4.1.0" />
   </ItemGroup>
 
+  <ItemGroup Label="Source analysis">
+    <!-- AB#889: the add-only test-hook check parses C# syntax. 5.0.0 is the version
+         Microsoft.EntityFrameworkCore.Design 10.0.14 already brings in. -->
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
+  </ItemGroup>
+
   <ItemGroup Label="Agent engine">
     <!-- Anthropic Claude SDK. Per the isolation discipline, SDK types are only
          referenced from the AQueen.App.Engine.ModelGateway namespace. -->

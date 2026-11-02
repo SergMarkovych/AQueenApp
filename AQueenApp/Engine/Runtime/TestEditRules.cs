@@ -73,6 +73,10 @@ internal static class TestEditRules
     // AB#874: a test-framework hook (AssertionCanary.TestHookAttributes) a write would add to a C#
     // file outside the test roots; null when it adds none. A test root shares its assembly with
     // production code in a single-project repo, so a hook there would run before the old tests.
+    // AB#889: the grading count over the tree as it would be after the write, so an alias or a
+    // derived hook type written anywhere (a test root included) counts where it is applied. A file
+    // is named only when this write raises its count above both run start and now. When the tree
+    // cannot be listed, the written file is counted alone; grading still fails closed.
     internal static string TestHookViolation(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath, string content)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -83,13 +87,52 @@ internal static class TestEditRules
         }
 
         var path = NormalizeRelative(contract.Environment.WorkingDir, relativePath);
-        if (path is null || !IsCSharp(path) || IsUnderRoots(roots, path))
+        if (path is null || !IsCSharp(path))
         {
             return null;
         }
-        var atStart = snapshot?.HookCountAtStart(path) ?? 0;
-        return AssertionCanary.TestHookCount(content) > atStart ? HookReason(path, roots) : null;
+
+        var (sources, failure) = CSharpSources(contract.Environment.WorkingDir);
+        if (failure is not null)
+        {
+            sources.Clear();
+        }
+        bool Outside(string p) => !IsUnderRoots(roots, p);
+        var now = TestHookScanner.Count(sources, Outside);
+        sources[path] = TestHookScanner.Facts(content);
+        var after = TestHookScanner.Count(sources, Outside);
+
+        var added = after
+            .Where(e => e.Value > (snapshot?.HookCountAtStart(e.Key) ?? 0) && e.Value > now.GetValueOrDefault(e.Key))
+            .Select(e => e.Key)
+            .Order(StringComparer.Ordinal)
+            .FirstOrDefault();
+        return added switch
+        {
+            null => null,
+            _ when string.Equals(added, path, StringComparison.OrdinalIgnoreCase) => HookReason(added, roots),
+            _ => $"with '{path}' written, " + HookReason(added, roots),
+        };
     }
+
+    // AB#889: only C# test projects are supported under add-only, so an F# or Visual Basic
+    // source a write would create or change is refused; null for any other path or contract.
+    internal static string NonCSharpSourceViolation(ExecutionContract contract, string relativePath)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        if (RootsOf(contract) is null || string.IsNullOrEmpty(relativePath))
+        {
+            return null;
+        }
+
+        var path = NormalizeRelative(contract.Environment.WorkingDir, relativePath);
+        return path is not null && IsNonCSharpSource(path) ? NonCSharpReason(path, "is written") : null;
+    }
+
+    internal static bool IsNonCSharpSource(string path)
+        => NonCSharpSourceExtensions.Any(ext => path.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
+
+    private static readonly string[] NonCSharpSourceExtensions = [".fs", ".fsi", ".vb"];
     // (c) Analyzer and style settings MSBuild and the compiler pick up without being asked,
     // beyond the build and test configuration ProtectedPaths and project files already cover.
     private static readonly string[] AnalyzerConfigFileNames = ["stylecop.json", "BannedSymbols.txt"];
@@ -151,9 +194,10 @@ internal static class TestEditRules
             .Any(root => path.StartsWith(root[..^"**".Length], StringComparison.OrdinalIgnoreCase));
     }
 
-    // What the run-start snapshot of an add-only contract holds.
+    // What the run-start snapshot of an add-only contract holds. AB#889: and every F# or Visual
+    // Basic source, so one created or changed fails grading.
     internal static bool InSnapshot(string roots, string relativePath)
-        => IsUnderRoots(roots, relativePath) || IsFrozenBuildConfig(relativePath);
+        => IsUnderRoots(roots, relativePath) || IsFrozenBuildConfig(relativePath) || IsNonCSharpSource(relativePath);
 
     // (a) Null while every snapshot file keeps its path, letter case and content, no new file
     // takes the name of one in another letter case, and no build configuration file was added;
@@ -173,6 +217,10 @@ internal static class TestEditRules
         var current = now.Hashes;
         foreach (var (path, hash) in before.OrderBy(e => e.Key, StringComparer.Ordinal))
         {
+            if (IsNonCSharpSource(path) && !(current.TryGetValue(path, out var sourceHash) && string.Equals(sourceHash, hash, StringComparison.Ordinal)))
+            {
+                return NonCSharpReason(path, current.ContainsKey(path) ? "was changed" : "was deleted or renamed");
+            }
             if (!current.TryGetValue(path, out var currentHash))
             {
                 var renamed = current.Keys.FirstOrDefault(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
@@ -189,6 +237,10 @@ internal static class TestEditRules
         var folded = new HashSet<string>(before.Keys, StringComparer.OrdinalIgnoreCase);
         foreach (var path in current.Keys.Where(p => !before.ContainsKey(p)).Order(StringComparer.Ordinal))
         {
+            if (IsNonCSharpSource(path))
+            {
+                return NonCSharpReason(path, "was added");
+            }
             if (folded.Contains(path))
             {
                 return $"'{path}' has the name of an existing test file in another letter case; {Rule(path)}";
@@ -221,32 +273,46 @@ internal static class TestEditRules
         return added is null ? null : HookReason(added, roots);
     }
 
-    // The test-hook count of every C# file outside the roots (no build output, no link).
+    // The test-hook count of every C# file outside the roots (no build output, no link). AB#889:
+    // aliases and derived hook types come from every C# file, the roots included.
     private static (Dictionary<string, int> Hooks, string Failure) HooksOutsideRoots(string workingDir, string roots)
     {
-        var hooks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var (sources, failure) = CSharpSources(workingDir);
+        return failure is not null
+            ? (new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), failure)
+            : (TestHookScanner.Count(sources, path => !IsUnderRoots(roots, path)), null);
+    }
+
+    // AB#889: the syntax facts of every C# file in the tree (no build output, no link), keyed by
+    // its '/'-separated relative path.
+    private static (Dictionary<string, TestHookScanner.SourceFacts> Sources, string Failure) CSharpSources(string workingDir)
+    {
+        var sources = new Dictionary<string, TestHookScanner.SourceFacts>(StringComparer.OrdinalIgnoreCase);
         if (!WorkingTree.TryEnumerate(Path.GetFullPath(workingDir), out var entries))
         {
-            return (hooks, "the working tree is too large");
+            return (sources, "the working tree is too large");
         }
         try
         {
-            foreach (var entry in entries.Where(e => e.LinkTarget is null && e.FullPath is not null && IsCSharp(e.RelativePath) && !IsUnderRoots(roots, e.RelativePath)))
+            foreach (var entry in entries.Where(e => e.LinkTarget is null && e.FullPath is not null && IsCSharp(e.RelativePath)))
             {
                 if (File.Exists(entry.FullPath))
                 {
-                    hooks[entry.RelativePath] = AssertionCanary.TestHookCount(File.ReadAllText(entry.FullPath));
+                    sources[entry.RelativePath] = TestHookScanner.Facts(File.ReadAllText(entry.FullPath));
                 }
             }
-            return (hooks, null);
+            return (sources, null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return (hooks, ex.Message);
+            return (sources, ex.Message);
         }
     }
 
     private static bool IsCSharp(string path) => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
+
+    private static string NonCSharpReason(string path, string what)
+        => $"F# or Visual Basic source '{path}' {what}; only C# test projects are supported for feature tasks";
 
     private static string HookReason(string path, string roots)
     {

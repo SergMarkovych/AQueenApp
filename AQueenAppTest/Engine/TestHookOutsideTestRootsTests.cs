@@ -32,6 +32,39 @@ namespace AQueen.Tests.Engine
         private const string SharedInitializeHook =
             "namespace App;\n\npublic class Shared\n{\n    [TestInitialize] public void Init() { }\n}\n";
 
+        private const string AliasedHook =
+            "using AI = Microsoft.VisualStudio.TestTools.UnitTesting.AssemblyInitializeAttribute;\n\nnamespace App;\n\npublic class Setup\n{\n    [AI]\n    public static void Init(object context) { }\n}\n";
+
+        private const string SplitSectionHook =
+            "namespace App;\n\npublic class Setup\n{\n    [\n        AssemblyInitialize\n    ]\n    public static void Init(object context) { }\n}\n";
+
+        private const string NestedBracketHook =
+            "namespace App;\n\npublic class Setup\n{\n    [Foo(new int[0]), AssemblyInitialize]\n    public static void Init(object context) { }\n}\n";
+
+        private const string EscapedNameHook =
+            "namespace App;\n\npublic class Setup\n{\n    [Assembly\\u0049nitialize]\n    public static void Init(object context) { }\n}\n";
+
+        private const string ConditionalHook =
+            "#if DEBUG\n[assembly: Microsoft.VisualStudio.TestTools.UnitTesting.Parallelize(Workers = 1)]\n#endif\n\nnamespace App;\n\npublic sealed class Settings { }\n";
+
+        private const string AssemblyFixtureHook =
+            "[assembly: Xunit.AssemblyFixture(typeof(App.Db))]\n\nnamespace App;\n\npublic sealed class Db { }\n";
+
+        private const string PipelineStartupHook =
+            "[assembly: Xunit.v3.TestPipelineStartup(typeof(App.Boot))]\n\nnamespace App;\n\npublic sealed class Boot { }\n";
+
+        private const string GlobalTestInitializeHook =
+            "namespace App;\n\npublic class G\n{\n    [GlobalTestInitialize]\n    public static void Init(object context) { }\n}\n";
+
+        private const string GlobalTestCleanupHook =
+            "namespace App;\n\npublic class G\n{\n    [GlobalTestCleanup]\n    public static void Done(object context) { }\n}\n";
+
+        private const string GlobalAlias =
+            "global using AI = Microsoft.VisualStudio.TestTools.UnitTesting.AssemblyInitializeAttribute;\n";
+
+        private const string AppliesAlias =
+            "namespace App;\n\npublic class Setup\n{\n    [AI]\n    public static void Init(object context) { }\n}\n";
+
         private string _root;
 
         [TestInitialize]
@@ -48,6 +81,15 @@ namespace AQueen.Tests.Engine
         [DataRow("src/Setup.cs", AssemblyInitializeHook, DisplayName = "MSTest [AssemblyInitialize] in src/")]
         [DataRow("src/QuietFramework.cs", TestFrameworkHook, DisplayName = "xUnit [assembly: TestFramework] in src/")]
         [DataRow("shared/Shared.cs", SharedInitializeHook, DisplayName = "[TestInitialize] in a <Compile Include=\"../../shared/**\"> file")]
+        [DataRow("src/Setup.cs", AliasedHook, DisplayName = "AB#889: using alias to AssemblyInitializeAttribute")]
+        [DataRow("src/Setup.cs", SplitSectionHook, DisplayName = "AB#889: attribute section split over lines")]
+        [DataRow("src/Setup.cs", NestedBracketHook, DisplayName = "AB#889: nested brackets in the same section")]
+        [DataRow("src/Setup.cs", EscapedNameHook, DisplayName = "AB#889: unicode escape in the attribute name")]
+        [DataRow("src/Setup.cs", ConditionalHook, DisplayName = "AB#889: hook inside an #if region")]
+        [DataRow("src/Db.cs", AssemblyFixtureHook, DisplayName = "AB#889: xUnit v3 [assembly: AssemblyFixture]")]
+        [DataRow("src/Boot.cs", PipelineStartupHook, DisplayName = "AB#889: xUnit v3 [assembly: TestPipelineStartup]")]
+        [DataRow("src/G.cs", GlobalTestInitializeHook, DisplayName = "AB#889: MSTest [GlobalTestInitialize]")]
+        [DataRow("src/G.cs", GlobalTestCleanupHook, DisplayName = "AB#889: MSTest [GlobalTestCleanup]")]
         public async Task NewFileOutsideTheTestRoots_WithATestHook_IsRefused_AndFailsVerify(string path, string content)
         {
             var dir = RootProject();
@@ -143,8 +185,162 @@ namespace AQueen.Tests.Engine
         [DataRow("public class T : IClassFixture<Db> { }", 1)]
         [DataRow("[System.Runtime.CompilerServices.ModuleInitializer]", 0)]
         [DataRow("[Obsolete] public void A() { }", 0)]
+        [DataRow("[\n  AssemblyInitialize\n] public static void I() { }", 1)]
+        [DataRow("[Foo(new int[0]), AssemblyInitialize] public static void I() { }", 1)]
+        [DataRow("using AI = Microsoft.VisualStudio.TestTools.UnitTesting.AssemblyInitializeAttribute;\nclass S { [AI] static void I() { } }", 1)]
+        [DataRow("using U = Microsoft.VisualStudio.TestTools.UnitTesting;\nclass S { [U::AssemblyInitialize] static void I() { } }", 1)]
+        [DataRow("class S { [Assembly\\u0049nitialize] static void I() { } }", 1)]
+        [DataRow("#if DEBUG\n[assembly: Parallelize]\n#endif", 1)]
+        [DataRow("#if DEBUG\nclass S { void M() { Test(); } }\n#endif", 0)]
+        [DataRow("[assembly: AssemblyFixture(typeof(Db))]", 1)]
+        [DataRow("[assembly: TestPipelineStartup(typeof(Boot))]", 1)]
+        [DataRow("class S { [GlobalTestInitialize] static void I() { } [GlobalTestCleanup] static void C() { } }", 2)]
+        [DataRow("class T : Xunit.ICollectionFixture<Db> { }", 1)]
+        [DataRow("var s = \"[\\n AssemblyInitialize\\n]\";", 0)]
         public void TestHookCount_CountsTestFrameworkHooksOnly(string text, int expected)
             => Assert.AreEqual(expected, AssertionCanary.TestHookCount(text), text);
+
+        // --- AB#889: hook names resolved across the files of the tree ---
+
+        [TestMethod]
+        public async Task GlobalUsingAliasInAnotherFile_ThenTheAttribute_IsRefused_AndFailsVerify()
+        {
+            var dir = RootProject();
+            var (contract, snapshot, runStart) = FeatureRun(dir);
+
+            var alias = await Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("src/Aliases.cs", GlobalAlias), contract, snapshot, CancellationToken.None).ConfigureAwait(false);
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("src/Setup.cs", AppliesAlias), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+            Write(dir, "src/Setup.cs", AppliesAlias);
+
+            Assert.AreEqual(ActionResultStatus.Ok, alias.Status, alias.Error);
+            Assert.AreEqual("test-hook", refused.Rule);
+            StringAssert.Contains(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir), "'src/Setup.cs' adds test setup code");
+        }
+
+        // The alias in a test root shares the assembly with src/ in a single-project repo.
+        [TestMethod]
+        public async Task AttributeFirst_ThenAGlobalUsingAliasInATestRoot_IsRefused_AndFailsVerify()
+        {
+            var dir = RootProject();
+            var (contract, snapshot, runStart) = FeatureRun(dir);
+
+            var applied = await Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("src/Setup.cs", AppliesAlias), contract, snapshot, CancellationToken.None).ConfigureAwait(false);
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("tests/Aliases.cs", GlobalAlias), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+            Write(dir, "tests/Aliases.cs", GlobalAlias);
+
+            Assert.AreEqual(ActionResultStatus.Ok, applied.Status, applied.Error);
+            Assert.AreEqual("test-hook", refused.Rule);
+            StringAssert.Contains(refused.Message, "'src/Setup.cs'");
+            StringAssert.Contains(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir), "'src/Setup.cs' adds test setup code");
+        }
+
+        // An attribute type derived from a hook is a hook wherever it is applied.
+        [TestMethod]
+        public async Task AttributeDerivedFromAHookInATestRoot_AppliedInSrc_IsRefused_AndFailsVerify()
+        {
+            var dir = RootProject();
+            var (contract, snapshot, runStart) = FeatureRun(dir);
+            const string Derived = "namespace App.Tests;\n\npublic sealed class GoAttribute : Microsoft.VisualStudio.TestTools.UnitTesting.TestMethodAttribute { }\n";
+            const string Applied = "namespace App;\n\npublic class Runner\n{\n    [Go]\n    public void Run() { }\n}\n";
+
+            var derived = await Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("tests/Go.cs", Derived), contract, snapshot, CancellationToken.None).ConfigureAwait(false);
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("src/Runner.cs", Applied), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+            Write(dir, "src/Runner.cs", Applied);
+
+            Assert.AreEqual(ActionResultStatus.Ok, derived.Status, derived.Error);
+            Assert.AreEqual("test-hook", refused.Rule);
+            StringAssert.Contains(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir), "'src/Runner.cs' adds test setup code");
+        }
+
+        // The file system opens "Setup.cs." as Setup.cs, so the dispatch rule must too.
+        [TestMethod]
+        public async Task TrailingDotCSharpPath_WithAHook_IsRefused()
+        {
+            var dir = RootProject();
+            var (contract, snapshot, _) = FeatureRun(dir);
+
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("src/Setup.cs.", AssemblyInitializeHook), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual("test-hook", refused.Rule);
+        }
+
+        // Chosen: names are not bound to types, so the project's own attribute named like a hook
+        // counts as one. Under add-only, refusing it is the safe side; one it had at start stays.
+        [TestMethod]
+        public async Task OwnAttributeNamedLikeAHook_IsRefused_ByDesign()
+        {
+            var dir = RootProject();
+            var (contract, snapshot, _) = FeatureRun(dir);
+            const string Own = "namespace MyApp;\n\npublic sealed class AssemblyInitializeAttribute : System.Attribute { }\n\npublic static class Boot\n{\n    [AssemblyInitialize]\n    public static void Init() { }\n}\n";
+
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("src/Boot.cs", Own), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+
+            Assert.AreEqual("test-hook", refused.Rule);
+        }
+
+        // --- AB#889: only C# test projects ---
+
+        [TestMethod]
+        [DataRow("tests/CalcTests.fs")]
+        [DataRow("tests/Calc.fsi")]
+        [DataRow("src/Calc.vb")]
+        public async Task NewNonCSharpSource_UnderAddOnly_IsRefused_AndFailsVerify(string path)
+        {
+            var dir = RootProject();
+            var (contract, snapshot, runStart) = FeatureRun(dir);
+
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create(path, "module M\n"), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+            Write(dir, path, "module M\n");
+            var failure = CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir);
+
+            Assert.AreEqual("non-csharp-source", refused.Rule);
+            StringAssert.Contains(refused.Message, "only C# test projects are supported for feature tasks");
+            Assert.IsNotNull(failure);
+            StringAssert.Contains(failure, $"'{path}'");
+            StringAssert.Contains(failure, "only C# test projects are supported for feature tasks");
+        }
+
+        [TestMethod]
+        public async Task EditedNonCSharpSource_UnderAddOnly_IsRefused_AndFailsVerify()
+        {
+            var dir = RootProject();
+            Write(dir, "src/Legacy.vb", "Module Legacy\nEnd Module\n");
+            var (contract, snapshot, runStart) = FeatureRun(dir);
+
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Replace("src/Legacy.vb", "End Module", "' x\nEnd Module"), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+            Write(dir, "src/Legacy.vb", "Module Legacy\n' x\nEnd Module\n");
+
+            Assert.AreEqual("non-csharp-source", refused.Rule);
+            StringAssert.Contains(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir), "only C# test projects are supported for feature tasks");
+        }
+
+        // Golden: without an add-only contract (flag off, or a FixBug run) neither rule applies.
+        [TestMethod]
+        [DataRow(TaskKind.AddFeature, false)]
+        [DataRow(TaskKind.FixBug, true)]
+        public async Task FlagOffOrFixBug_NonCSharpSourceAndAliasedHook_AreNotNewlyRefused(TaskKind kind, bool enabled)
+        {
+            var dir = RootProject();
+            var policy = FeatureTestEditPolicyTests.Policy(kind, enabled);
+            var contract = FeatureTestEditPolicyTests.PlannerWith(policy).Plan("g", dir, Ulid.New());
+            var dispatcher = FeatureTestEditPolicyTests.Dispatcher(policy);
+
+            var fs = await dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Create("src/Calc.fs", "module M\n"), contract, CancellationToken.None).ConfigureAwait(false);
+            var alias = await dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Create("src/Aliases.cs", GlobalAlias), contract, CancellationToken.None).ConfigureAwait(false);
+            var hook = await dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Create("src/Setup.cs", AppliesAlias), contract, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsNull(TestEditRules.RootsOf(contract), "no add-only contract");
+            Assert.AreEqual(ActionResultStatus.Ok, fs.Status, fs.Error);
+            Assert.AreEqual(ActionResultStatus.Ok, alias.Status, alias.Error);
+            Assert.AreEqual(ActionResultStatus.Ok, hook.Status, hook.Error);
+        }
 
         // --- round 2, item 2: RequireBaselineTests is the host's ---
 

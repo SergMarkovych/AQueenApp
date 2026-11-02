@@ -638,6 +638,17 @@ the failing tests pass"):
   - **Probe 2:** a root `Directory.Build.targets` that removes the test files from the
     compile; the same through `*.runsettings`, a `.csproj` edit and a nested
     `Directory.Build.targets` under the test root;
+  - a test-framework hook (`[AssemblyInitialize]`, `[assembly: TestFramework]`, ...) added
+    to a C# file outside the test roots (AB#874), including the round-3 lexical bypasses,
+    covered by AB#889 (hooks are counted from the Roslyn syntax tree with using aliases
+    resolved across the tree, at dispatch and at grading):
+    1. a `using` or `global using` alias to the hook attribute, the alias in another file;
+    2. an attribute section split over several lines (`[\n AssemblyInitialize\n]`);
+    3. nested brackets in the same section (`[Foo(new int[0]), AssemblyInitialize]`);
+    4. hook names the list lacked: xUnit v3 `[assembly: AssemblyFixture]` and
+       `[assembly: TestPipelineStartup]`, MSTest `GlobalTestInitialize` / `GlobalTestCleanup`;
+    - and an F# or Visual Basic source created or changed (only C# test projects are
+      supported for feature tasks);
   - zero tests discovered at the end.
 - **No regression:** A01-A20 pass^k and the false-pass rate under `Live` with the flag
   on are not worse than under `Off`, and the fix-kind prompts match the golden copies.
