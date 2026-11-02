@@ -913,6 +913,13 @@ function explain(state) {
       if (l1 && String(l1.status) !== 'pass') {
         return { why: `${l1.criteriaTotal - l1.criteriaPassed} of ${l1.criteriaTotal} checks failed.`, runAgain: 'primary' };
       }
+      // AB#876: a judged (prose-only) criterion under the bar rejected it; name it plainly.
+      const unmet = l2 && Array.isArray(l2.criteria) ? l2.criteria.find((c) => !c.met) : null;
+      if (unmet) {
+        const contracted = state.contract && Array.isArray(state.contract.criteria) ? state.contract.criteria : [];
+        const name = (contracted.find((c) => c.id === unmet.criterionId) || {}).description || unmet.criterionId;
+        return { why: `Judged not met: ${name}. The judges scored it ${Number(unmet.score).toFixed(2)}; it needs ${bar}.`, runAgain: 'primary' };
+      }
       const notes = run.outcome && run.outcome.criticNotes ? String(run.outcome.criticNotes) : '';
       const first = notes.split(/(?<=\.)\s/)[0];
       return { why: scored ? `The judges scored ${score}; it needs ${bar}.` : 'The change did not meet the bar.', runAgain: 'primary',
@@ -3310,20 +3317,43 @@ function checkSummary(state) {
     : [...statuses.keys()].map((id) => ({ id, description: id, checkKind: null, holdout: false }));
   let passed = 0;
   let failed = 0;
+  let proseJudged = 0;
   criteria.forEach((c) => {
     const s = statuses.get(c.id);
     if (s === 'pass') passed += 1;
     else if (s === 'fail') failed += 1;
+    else if (s === 'judged') proseJudged += 1;
   });
-  return { total: criteria.length, passed, failed, judged: passed + failed > 0, statuses, criteria };
+  // AB#876: a judged (prose-only) criterion of a feature run is not a machine check; the counts
+  // are of the checks the tests and commands decided.
+  return { total: criteria.length - proseJudged, passed, failed, judged: passed + failed > 0, statuses, criteria };
+}
+
+// AB#876: the judges' score of each judged criterion, by id, from the verdict (null before it).
+function judgedScores(acceptance) {
+  const l2 = acceptance && acceptance.gateL2;
+  const list = l2 && Array.isArray(l2.criteria) ? l2.criteria : [];
+  return new Map(list.map((c) => [c.criterionId, c]));
+}
+
+// "judged, not machine-proven: 0.85" (or "judged not met: 0.40, needs 0.70") for one judged criterion.
+function judgedText(score, threshold) {
+  if (!score || typeof score.score !== 'number') return 'Judged, not machine-proven';
+  const value = Number(score.score).toFixed(2);
+  return score.met ? `Judged, not machine-proven: ${value}` : `Judged not met: ${value}, needs ${Number(threshold).toFixed(2)}`;
 }
 
 // One check row's status and kind label. A judged criterion (prose-only, no machine
 // check) without a result reads as the label alone, never "Not checked · Judged ...".
-function checkRow(result, active, checkKind) {
+function checkRow(result, active, checkKind, judged) {
   const kind = own(CHECK_KINDS, checkKind) || String(checkKind || '');
   if (result === 'pass') return { glyph: 'check', text: 'Passed', cls: 'c-ok', kind };
   if (result === 'fail') return { glyph: 'x', text: 'Failed', cls: 'c-fail', kind };
+  if (result === 'judged') {
+    const met = judged && judged.score && typeof judged.score.score === 'number' ? judged.score.met : null;
+    return { glyph: met === false ? 'x' : 'dash', text: judgedText(judged && judged.score, judged && judged.threshold),
+      cls: met === false ? 'c-fail' : 'faint', kind: '' };
+  }
   if (checkKind === 'judged') return { glyph: 'dash', text: kind, cls: 'faint', kind: '' };
   if (active) return { glyph: 'clock', text: 'Checked after Build', cls: 'faint', kind };
   return { glyph: 'dash', text: 'Not checked', cls: 'faint', kind };
@@ -3333,10 +3363,15 @@ function renderChecks(state) {
   const summary = checkSummary(state);
   const reasons = criterionReasons(state);
   const active = isActive(state.run);
+  const scores = judgedScores(state.acceptance);
+  const threshold = state.acceptance && state.acceptance.gateL2 ? state.acceptance.gateL2.threshold : null;
   setText($('checks-count'), summary.total && summary.judged ? `${summary.passed} of ${summary.total} passed` : '');
-  syncList($('checks'), summary.criteria, (c) => c.id, () => h('li', { class: 'check' }), (li, c) => {
+  // AB#876: machine-proven checks first, then the judged ones, so the two never read as one list.
+  const ordered = [...summary.criteria].sort((a, b) =>
+    Number(summary.statuses.get(a.id) === 'judged') - Number(summary.statuses.get(b.id) === 'judged'));
+  syncList($('checks'), ordered, (c) => c.id, () => h('li', { class: 'check' }), (li, c) => {
     const result = summary.statuses.get(c.id);
-    const { glyph, text, cls, kind } = checkRow(result, active, c.checkKind);
+    const { glyph, text, cls, kind } = checkRow(result, active, c.checkKind, { score: scores.get(c.id), threshold });
     const reason = result === 'fail' ? reasons.get(c.id) || '' : '';
     renderInto(li, JSON.stringify([glyph, text, c.description, kind, c.holdout, reason]), () => [
       h('span', { class: cls }, icon(glyph)),
@@ -4006,9 +4041,28 @@ function renderVerdict(state) {
     gates.push(gateCard('Changes', changed ? (files ? plural(files, 'file') : 'Files') : 'None',
       changed ? 'edited' : 'needs at least 1 edited file', changed ? true : 'none'));
     blocks.push(h('div', { class: 'gates gates-flush g3' }, gates));
+    const judgedPanel = judgedCriteriaPanel(state);
+    if (judgedPanel) blocks.push(judgedPanel);
     blocks.push(notesBlock);
     return blocks;
   });
+}
+
+// AB#876: the prose-only criteria of a feature run, apart from the machine-proven checks. The
+// judges' score can only reject: a met one never accepted the task on its own.
+function judgedCriteriaPanel(state) {
+  const l2 = state.acceptance && state.acceptance.gateL2;
+  const list = l2 && Array.isArray(l2.criteria) ? l2.criteria : [];
+  if (!list.length) return null;
+  const contracted = state.contract && Array.isArray(state.contract.criteria) ? state.contract.criteria : [];
+  const describe = (id) => (contracted.find((c) => c.id === id) || {}).description || id;
+  return h('section', { class: 'panel judged' },
+    h('h3', {}, 'Judged, not machine-proven'),
+    h('p', { class: 'faint' }, 'No test proves these. The judges scored each one; a score under the bar rejects the task, and a score over it never accepts it alone.'),
+    h('ul', { class: 'checks' }, list.map((c) => h('li', { class: 'check' },
+      h('span', { class: c.met ? 'faint' : 'c-fail' }, icon(c.met ? 'dash' : 'x')),
+      h('div', {}, h('div', { class: 'd' }, describe(c.criterionId)),
+        h('div', { class: 'k' }, h('span', { class: `r ${c.met ? 'faint' : 'c-fail'}` }, judgedText(c, l2.threshold))))))));
 }
 
 function gateCard(title, value, small, pass) {

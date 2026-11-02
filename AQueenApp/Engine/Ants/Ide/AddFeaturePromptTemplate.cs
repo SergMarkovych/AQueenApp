@@ -17,7 +17,9 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
     // AB#875: the structured mapping the proof checks test by test.
     private const string MapTestsRule =
         "- Before you finish, call map_tests to say which of your new tests prove each criterion, by full name "
-        + "(Namespace.Class.Method). Each must fail an assertion on the code as it was before your change and pass after it.\n";
+        + "(Namespace.Class.Method). Each must fail an assertion on the code as it was before your change and pass after it.\n"
+        + "- A criterion no test command checks (prose only) is judged by the reviewer after the run: build it too, "
+        + "but do not map tests to it.\n";
 
     private const string FrozenTestsRules =
         "- The tests are fixed for this task. Do not add, edit or delete tests; build the change in the source files.\n";
@@ -97,7 +99,13 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
             sb.Append("Criteria:\n");
             foreach (var criterion in visibleCriteria)
             {
-                sb.Append("- ").Append(criterion.Id).Append(": ").Append(criterion.Description).Append('\n');
+                sb.Append("- ").Append(criterion.Id).Append(": ").Append(criterion.Description);
+                if (testsCanBeAdded && criterion.ProseOnly)
+                {
+                    // AB#876: on a run that adds tests, a prose-only criterion is judged, not tested.
+                    sb.Append(" (judged by the reviewer after the run)");
+                }
+                sb.Append('\n');
             }
         }
 

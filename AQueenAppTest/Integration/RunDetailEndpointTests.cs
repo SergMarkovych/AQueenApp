@@ -266,6 +266,55 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
+        public async Task GetAcceptance_JudgedCriteria_ListsEachScore_AndWhetherItMetTheBar()
+        {
+            // Arrange — AB#876: the judges' score per prose-only criterion, on the sealed record.
+            var runId = RegisterRun();
+            var store = _factory.Services.GetRequiredService<RunStore>();
+            _runDirectories.Add(store.RunDirectory(Ulid.Parse(runId)));
+            var json = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "RunDetail", "acceptance.json"));
+            var fixture = JsonSerializer.Deserialize<AQueen.Types.Acceptance.AcceptanceDecision>(json, AQueen.Types.Serialization.AQueenJson.Options);
+            var decision = fixture with
+            {
+                Verdict = AQueen.Types.Acceptance.AcceptanceVerdict.Rejected,
+                NextAction = AQueen.Types.Acceptance.NextAction.ReturnToProducer,
+                GateL2 = fixture.GateL2 with
+                {
+                    Status = AQueen.Types.Acceptance.GateL2Status.Fail,
+                    Criteria = [new("importer-readable", 0.4), new("docs-clear", 0.95)],
+                },
+            };
+            await store.WriteAcceptanceAsync(decision, Ulid.Parse(runId), CancellationToken.None);
+
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/acceptance", UriKind.Relative));
+            var text = await response.Content.ReadAsStringAsync();
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, text);
+            using var body = JsonDocument.Parse(text);
+            var criteria = body.RootElement.GetProperty("gateL2").GetProperty("criteria").EnumerateArray().ToList();
+            Assert.AreEqual("rejected", body.RootElement.GetProperty("verdict").GetString());
+            CollectionAssert.AreEqual(new[] { "importer-readable", "docs-clear" }, criteria.Select(c => c.GetProperty("criterionId").GetString()).ToArray());
+            CollectionAssert.AreEqual(new[] { false, true }, criteria.Select(c => c.GetProperty("met").GetBoolean()).ToArray());
+            Assert.AreEqual(0.4, criteria[0].GetProperty("score").GetDouble());
+        }
+
+        [TestMethod]
+        public void ProductionCritic_ResolvesWithTheRunStore()
+        {
+            // Arrange / Act — AB#876: DI picks the Critic constructor that journals the judge.
+            using var scope = _factory.Services.CreateScope();
+            var critic = scope.ServiceProvider.GetRequiredService<AQueen.App.Engine.Repair.Critic>();
+
+            // Assert — no model is called: the journal seam is read off the built instance.
+            var runStore = typeof(AQueen.App.Engine.Repair.Critic)
+                .GetField("_runStore", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                ?.GetValue(critic);
+            Assert.AreSame(_factory.Services.GetRequiredService<RunStore>(), runStore);
+        }
+
+        [TestMethod]
         public async Task RunHelperGetAcceptance_NoDecisionYet_ReturnsNull()
         {
             // Arrange

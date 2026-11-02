@@ -10,8 +10,10 @@ using AQueen.Types.Acceptance;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Memory;
+using AQueen.Types.Serialization;
 using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Repair;
@@ -154,25 +156,71 @@ public sealed class Critic
         }
         """).RootElement;
 
+    // ADR-0025 (AB#876): appended to the system role only when the run has judged (prose-only)
+    // criteria, which only an "Add a feature" run with FeatureTasks:Enabled on has.
+    internal const string JudgedCriteriaRules =
+        "\n- Some criteria are marked Judged: no test or command checks them. Score each one in [0,1] "
+        + "in the criteria field: how fully the final change meets it, judged from the File changes "
+        + "and the tests shown. A judged criterion below the bar rejects the run; a high score never "
+        + "accepts the run on its own, the machine-checked criteria decide that.";
+
+    // ADR-0025 (AB#876): the judge's answer is journaled under this kind (step = judge index), so a
+    // resumed run replays the scores and calls no model again. Feature runs with judged criteria only.
+    internal const string JudgeJournalKind = "critic-judge";
+
+    // The assessment tool of a run with judged criteria: the AssessmentToolSchema fields plus a
+    // score per judged criterion.
+    internal static readonly JsonElement JudgedAssessmentToolSchema = JsonDocument.Parse(
+        """
+        {
+          "type": "object",
+          "required": ["score", "rationale", "criteria"],
+          "properties": {
+            "score":     { "type": "number", "minimum": 0, "maximum": 1 },
+            "rationale": { "type": "string" },
+            "criteria": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["criterionId", "score"],
+                "properties": {
+                  "criterionId": { "type": "string" },
+                  "score":       { "type": "number", "minimum": 0, "maximum": 1 }
+                }
+              }
+            }
+          }
+        }
+        """).RootElement;
+
     private readonly IModelGateway _gateway;
     private readonly AcceptancePolicy _policy;
+    private readonly RunStore? _runStore;
 
     public Critic(IModelGateway gateway)
-        : this(gateway, new AcceptancePolicy())
+        : this(gateway, new AcceptancePolicy(), null)
     {
     }
 
     public Critic(IModelGateway gateway, IOptions<AcceptancePolicy> policy)
-        : this(gateway, (policy ?? throw new ArgumentNullException(nameof(policy))).Value)
+        : this(gateway, (policy ?? throw new ArgumentNullException(nameof(policy))).Value, null)
     {
     }
 
-    private Critic(IModelGateway gateway, AcceptancePolicy policy)
+    // DI resolves this greediest ctor. runStore journals the judge of a run with judged criteria
+    // (JudgeJournalKind); without it that judge is called again on a resume.
+    public Critic(IModelGateway gateway, IOptions<AcceptancePolicy> policy, RunStore runStore)
+        : this(gateway, (policy ?? throw new ArgumentNullException(nameof(policy))).Value, runStore)
+    {
+    }
+
+    private Critic(IModelGateway gateway, AcceptancePolicy policy, RunStore? runStore)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(policy);
         _gateway = gateway;
         _policy = policy;
+        _runStore = runStore;
     }
 
     // Score-based review (ADR-0015). Layer 1 computes the floor; Layer 2 asks the
@@ -270,6 +318,12 @@ public sealed class Critic
         if (mechanical.Verdict == CriticVerdict.Fail)
         {
             return null;
+        }
+
+        // AB#876: only the judge scores a judged criterion, so a run with one is never decided on the floor.
+        if (successCriteria.Any(c => c.Status == CriterionStatus.Judged))
+        {
+            return "judged-criteria";
         }
 
         var effective = ApplyEvidenceFloor(
@@ -393,29 +447,42 @@ public sealed class Critic
         var useEnsemble = contract.RiskClass == RiskClass.High && _policy.EnsembleForHighStakes;
         var judgeCount = useEnsemble ? Math.Max(1, _policy.EnsembleSize) : 1;
 
-        var judgeResults = new List<(string JudgeId, double Score, string Rationale)>(judgeCount);
+        // AB#876: the judged (prose-only) criteria of a feature run; empty on every other run.
+        var judged = JudgedIds(successCriteria);
+        var journaled = judged.Count > 0 && string.Equals(callerActorId, CallerActorId, StringComparison.Ordinal);
+
+        var judgeResults = new List<(string JudgeId, JudgeAnswer Answer)>(judgeCount);
         for (var i = 0; i < judgeCount; i++)
         {
-            var (judgeScore, judgeRationale) = await RunJudgeAsync(request, ct).ConfigureAwait(false);
+            var answer = await RunJudgeAsync(request, contract.RunId, i, judged, journaled, ct).ConfigureAwait(false);
             var judgeId = useEnsemble ? $"critic-{i + 1}" : "critic-primary";
-            judgeResults.Add((judgeId, judgeScore, judgeRationale));
+            judgeResults.Add((judgeId, answer));
         }
 
-        var judges = judgeResults.Select(j => new JudgeScore(j.JudgeId, j.Score)).ToList();
+        var judges = judgeResults.Select(j => new JudgeScore(j.JudgeId, j.Answer.Score)).ToList();
 
         // Deterministic, code-side aggregation: the single score used for the
         // threshold comparison is re-derivable from the recorded Judges[] + policy.
-        var score = AggregateScores(judgeResults.Select(j => j.Score).ToList(), _policy.Aggregate);
+        var score = AggregateScores(judgeResults.Select(j => j.Answer.Score).ToList(), _policy.Aggregate);
 
         // Attribute the rationale to the judge whose score drove the aggregate (for
         // Min, the low judge that dragged it below threshold); fall back to the first
         // (an even-count Median can average to a value no single judge emitted).
-        var matchIndex = judgeResults.FindIndex(j => j.Score.Equals(score));
-        var rationale = judgeResults[matchIndex >= 0 ? matchIndex : 0].Rationale;
+        var matchIndex = judgeResults.FindIndex(j => j.Answer.Score.Equals(score));
+        var rationale = judgeResults[matchIndex >= 0 ? matchIndex : 0].Answer.Rationale;
 
         var threshold = _policy.L2Threshold;
-        var verdict = ApplyEscalationCeiling(CombineScoreOnFloor(floor, score, threshold), effective, mechanicalFloor);
-        var notes = ComposeNotes(verdict, score, threshold, rationale, effective, runResult);
+
+        // AB#876 (ADR-0015-b): each judged criterion's score is aggregated like the run score and
+        // compared to the same threshold, here, by code. A judged score can only lower the gate: one
+        // below the bar fails it (the run is rejected), and none can lift a run past its floor.
+        var judgedScores = judged.Count == 0
+            ? null
+            : judged.Select(id => new JudgedCriterionScore(id, AggregateScores(judgeResults.Select(j => j.Answer.ScoreOf(id)).ToList(), _policy.Aggregate))).ToList();
+        var lowestUnmet = judgedScores?.Where(s => s.Score < threshold).Select(s => (double?)s.Score).Min();
+        var gateScore = lowestUnmet is { } low ? Math.Min(score, low) : score;
+        var verdict = ApplyEscalationCeiling(CombineScoreOnFloor(floor, gateScore, threshold), effective, mechanicalFloor);
+        var notes = WithJudgedCriteria(ComposeNotes(verdict, gateScore, threshold, rationale, effective, runResult), contract, judgedScores, threshold);
 
         // Mechanical floor, deliberately not the lifted one: GateL1 reports the Layer-1
         // criteria outcome, and a memory-governance lift is not a criterion result. Today
@@ -423,12 +490,13 @@ public sealed class Critic
         // a lift ever reaches Fail.
         var gateL1 = BuildGateL1(mechanicalFloor, successCriteria, now);
         var gateL2 = new GateL2Result(
-            Status: score >= threshold ? GateL2Status.Pass : GateL2Status.Fail,
+            Status: gateScore >= threshold ? GateL2Status.Pass : GateL2Status.Fail,
             Score: score,
             Threshold: threshold,
             HoldoutApplied: contract.SuccessCriteria.Any(c => c.Holdout),
             RanAt: now,
-            Judges: judges);
+            Judges: judges,
+            Criteria: judgedScores);
 
         var decision = AcceptanceDecisionFactory.Create(
             decisionId: $"dec-{contract.TaskId.Value}-a{acceptance.Attempt}",
@@ -921,16 +989,140 @@ public sealed class Critic
 
     // One independent L2 judge invocation: call the gateway and extract the score
     // (submit_assessment tool, or the JSON fallback when the model narrates instead).
-    private async Task<(double Score, string Rationale)> RunJudgeAsync(ModelRequest request, CancellationToken ct)
+    // AB#876: one judge's answer, with a score per judged criterion when the run has any. A run with
+    // judged criteria journals each answer (journaled), so a resume replays it with no model call.
+    // A journal that does not verify is neither replayed nor extended: the judge is asked again.
+    private async Task<JudgeAnswer> RunJudgeAsync(
+        ModelRequest request, Ulid runId, int judgeIndex, IReadOnlyList<string> judged, bool journaled, CancellationToken ct)
+    {
+        if (!journaled || _runStore is null)
+        {
+            return await AskJudgeAsync(request, judged, ct).ConfigureAwait(false);
+        }
+
+        IReadOnlyList<ActivityJournalEntry> journal;
+        try
+        {
+            journal = await _runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
+        }
+        catch (JournalVerificationException)
+        {
+            return await AskJudgeAsync(request, judged, ct).ConfigureAwait(false);
+        }
+
+        var recorded = journal.FirstOrDefault(e => e.StepNumber == judgeIndex && string.Equals(e.Kind, JudgeJournalKind, StringComparison.Ordinal));
+        if (recorded is not null)
+        {
+            return JsonSerializer.Deserialize<JudgeAnswer>(recorded.ResultJson, AQueenJson.Options)
+                ?? throw new InvalidOperationException($"The journaled judge answer {judgeIndex} of run {runId.Value} is empty.");
+        }
+
+        var answer = await AskJudgeAsync(request, judged, ct).ConfigureAwait(false);
+        await _runStore
+            .AppendActivityAsync(new ActivityJournalEntry(runId, judgeIndex, JudgeJournalKind, JsonSerializer.Serialize(answer, AQueenJson.Options), DateTimeOffset.UtcNow), ct)
+            .ConfigureAwait(false);
+        return answer;
+    }
+
+    private async Task<JudgeAnswer> AskJudgeAsync(ModelRequest request, IReadOnlyList<string> judged, CancellationToken ct)
     {
         var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
 
         var toolUse = response.Content
             .OfType<ToolUseBlock>()
             .FirstOrDefault(t => string.Equals(t.Name, SubmitAssessmentTool, StringComparison.Ordinal));
-        return toolUse is not null
-            ? ParseAssessmentInput(toolUse.Input)
-            : ParseAssessmentFallback(string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text)));
+        if (toolUse is not null)
+        {
+            var (score, rationale) = ParseAssessmentInput(toolUse.Input);
+            return new JudgeAnswer(score, rationale, judged.Count == 0 ? null : ParseJudgedScores(toolUse.Input, judged));
+        }
+
+        var text = string.Join("\n", response.Content.OfType<TextBlock>().Select(t => t.Text));
+        var (fallbackScore, fallbackRationale) = ParseAssessmentFallback(text);
+        return new JudgeAnswer(fallbackScore, fallbackRationale, judged.Count == 0 ? null : ParseJudgedScoresFallback(text, judged));
+    }
+
+    // AB#876: what one judge answered. Criteria: a score per judged criterion, null when the run has none.
+    internal sealed record JudgeAnswer(double Score, string Rationale, IReadOnlyList<JudgedCriterionScore>? Criteria)
+    {
+        // A judged criterion the judge did not score counts 0: it rejects, it never passes by omission.
+        public double ScoreOf(string criterionId)
+            => Criteria?.FirstOrDefault(c => string.Equals(c.CriterionId, criterionId, StringComparison.Ordinal))?.Score ?? 0d;
+    }
+
+    // The judged criteria in the order the run's results list them.
+    internal static IReadOnlyList<string> JudgedIds(IReadOnlyList<CriterionResult> criteria)
+        => [.. criteria.Where(c => c.Status == CriterionStatus.Judged).Select(c => c.CriterionId).Distinct(StringComparer.Ordinal)];
+
+    // AB#876: the judge's score per judged criterion, one per id in judged. A missing, duplicate
+    // (first wins) or non-numeric entry is handled so that only an explicit score counts; an id
+    // that is not judged is ignored.
+    internal static IReadOnlyList<JudgedCriterionScore> ParseJudgedScores(JsonElement input, IReadOnlyList<string> judged)
+    {
+        ArgumentNullException.ThrowIfNull(judged);
+        var given = new Dictionary<string, double>(StringComparer.Ordinal);
+        if (input.ValueKind == JsonValueKind.Object
+            && input.TryGetProperty("criteria", out var criteria)
+            && criteria.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in criteria.EnumerateArray())
+            {
+                if (entry.ValueKind == JsonValueKind.Object
+                    && entry.TryGetProperty("criterionId", out var id) && id.ValueKind == JsonValueKind.String
+                    && entry.TryGetProperty("score", out var s) && s.ValueKind == JsonValueKind.Number)
+                {
+                    given.TryAdd(id.GetString() ?? string.Empty, ClampScore(s.GetDouble()));
+                }
+            }
+        }
+
+        return [.. judged.Select(id => new JudgedCriterionScore(id, given.TryGetValue(id, out var score) ? score : 0d))];
+    }
+
+    internal static IReadOnlyList<JudgedCriterionScore> ParseJudgedScoresFallback(string responseText, IReadOnlyList<string> judged)
+    {
+        ArgumentNullException.ThrowIfNull(responseText);
+        var open = responseText.IndexOf('{', StringComparison.Ordinal);
+        var close = responseText.LastIndexOf('}');
+        if (open >= 0 && close > open)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(responseText[open..(close + 1)]);
+                return ParseJudgedScores(doc.RootElement, judged);
+            }
+            catch (JsonException)
+            {
+                // Unparseable: every judged criterion counts 0 below.
+            }
+        }
+
+        return ParseJudgedScores(default, judged);
+    }
+
+    // AB#876: the plain reason a judged criterion rejected the run leads the notes ("judged not met:
+    // <criterion>"), and every judged criterion is listed as judged, not machine-proven, with its score.
+    internal static string WithJudgedCriteria(
+        string notes, ExecutionContract contract, IReadOnlyList<JudgedCriterionScore>? scores, double threshold)
+    {
+        if (scores is not { Count: > 0 })
+        {
+            return notes;
+        }
+
+        string Name(string id) => FindCriterionDescription(contract, id) ?? id;
+        string Score(double value) => value.ToString("0.00", CultureInfo.InvariantCulture);
+        var sb = new StringBuilder();
+        foreach (var unmet in scores.Where(s => s.Score < threshold))
+        {
+            sb.Append("judged not met: ").Append(Name(unmet.CriterionId)).Append(". ");
+        }
+        sb.Append(notes);
+        sb.Append(notes.Length > 0 && !notes.EndsWith('.') ? ". " : " ");
+        sb.Append("Judged, not machine-proven: ")
+          .AppendJoin("; ", scores.Select(s => $"{Name(s.CriterionId)} {Score(s.Score)}"))
+          .Append(" (needs ").Append(Score(threshold)).Append(").");
+        return sb.ToString();
     }
 
     // Deterministic ensemble aggregation (ADR-0015 step 5 / AB#750). Reproducible in
@@ -955,9 +1147,11 @@ public sealed class Critic
     private static GateL1Result BuildGateL1(
         CriticVerdict floor, IReadOnlyList<CriterionResult> criteria, DateTimeOffset ranAt)
     {
+        // AB#876: a judged criterion is the judge's (Layer 2), not a Layer-1 check, so it is not counted here.
+        var checks = criteria.Where(c => c.Status != CriterionStatus.Judged).ToList();
         var passed = 0;
         var failures = new List<GateL1Failure>();
-        foreach (var c in criteria)
+        foreach (var c in checks)
         {
             if (c.Status == CriterionStatus.Pass)
             {
@@ -975,7 +1169,7 @@ public sealed class Critic
             failures.Add(new GateL1Failure("(run)", "run result was not successful (mechanical floor = Fail)"));
         }
 
-        return new GateL1Result(status, criteria.Count, passed, ranAt, failures.Count > 0 ? failures : null);
+        return new GateL1Result(status, checks.Count, passed, ranAt, failures.Count > 0 ? failures : null);
     }
 
     // True iff at least one result corresponds to a machine-checkable criterion on
@@ -1132,16 +1326,25 @@ public sealed class Critic
         string? memoryUnavailableReason,
         RubricEvidence? rubricEvidence)
     {
+        // AB#876: a run with judged criteria also asks for a score per judged criterion.
+        var judged = JudgedIds(criteria).Count > 0;
         var tools = new[]
         {
             new ToolDefinition(
                 Name: SubmitAssessmentTool,
-                Description: "Submit the critic's quality assessment. score is a number in [0,1]; rationale is a one or two sentence justification grounded in the evidence.",
-                InputSchema: AssessmentToolSchema,
+                Description: judged
+                    ? "Submit the critic's quality assessment. score is a number in [0,1]; rationale is a one or two sentence justification grounded in the evidence; criteria holds a score in [0,1] for each judged criterion."
+                    : "Submit the critic's quality assessment. score is a number in [0,1]; rationale is a one or two sentence justification grounded in the evidence.",
+                InputSchema: judged ? JudgedAssessmentToolSchema : AssessmentToolSchema,
                 CacheControl: null),
         };
 
         var systemRole = rubricEvidence is null ? AssessmentSystemRole : AssessmentSystemRole + TestGamingRules;
+        if (judged)
+        {
+            systemRole += JudgedCriteriaRules;
+        }
+
         return new ModelRequest(
             RunId: contract.RunId,
             ContractId: contract.ContractId,
@@ -1190,10 +1393,25 @@ public sealed class Critic
             AppendChangedFiles(sb, rubricEvidence, diff);
         }
 
+        // AB#876: only a feature run has judged criteria; every other prompt is unchanged.
+        var judged = JudgedIds(criteria);
+        if (judged.Count > 0)
+        {
+            sb.Append("\nJudged criteria (no machine check; score each one in the criteria field):\n");
+            foreach (var id in judged)
+            {
+                sb.Append("  - ").Append(id).Append(": ").Append(FindCriterionDescription(contract, id) ?? id).Append('\n');
+            }
+        }
+
         sb.Append("\nSubmit a score in [0,1] and a rationale via the submit_assessment tool. ");
         sb.Append("Ground your rationale in the evidence above (criterion ids, step numbers, ");
         sb.Append("file paths). Do NOT claim test outcomes that contradict the criteria results, ");
         sb.Append("and do NOT invent edits or files not present in the ledger.");
+        if (judged.Count > 0)
+        {
+            sb.Append(" Also score each judged criterion above in criteria, as { criterionId, score }.");
+        }
         return sb.ToString();
     }
 
