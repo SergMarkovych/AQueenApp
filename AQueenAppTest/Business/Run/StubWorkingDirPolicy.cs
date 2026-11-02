@@ -34,5 +34,7 @@ namespace AQueen.Tests.Business.Run
         public string ResolveRealPath(string workingDir) => Unconfigured.ResolveRealPath(workingDir);
 
         public RunsRootOverlap EvaluateRunsRootOverlap(string workingDir) => runsRootOverlap;
+
+        public string RunsRoot => TestRunsRoot.Full;
     }
 }

@@ -230,7 +230,7 @@ namespace AQueen.Tests.Business.Run
             Assert.IsFalse(result.IsSuccess);
             Assert.AreEqual(RunErrorCodes.WorkingDirHoldsRunRecords, result.Error.Code);
             Assert.AreEqual(
-                "This folder contains AQueen's own run records, so a run can't work in it. Choose a different folder.",
+                $"This folder contains AQueen's own run records ({_runsRoot}), so a run can't work in it. Choose a different folder, or set Runs:Root outside it.",
                 result.Error.Message);
             Assert.AreEqual(0, index.GetAll().Count, "a refused run must not be registered");
         }

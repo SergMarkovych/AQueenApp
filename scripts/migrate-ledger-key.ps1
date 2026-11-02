@@ -22,8 +22,9 @@
 
 .PARAMETER RunsRoot
     The host's runs root. Default: the one the host resolves (Runs:Root when configured, else
-    runs under the AQueenApp project folder, which run-local.ps1 starts the host from), because
-    the verb runs from that folder. The verb prints the root it uses first.
+    runs under the AQueenApp project folder, which run-local.ps1 starts the host from as
+    Development), because the verb runs from that folder the same way. A relative -RunsRoot is taken
+    from your current location. The verb prints the root it uses first.
 
 .PARAMETER AllowNoLedger
     Migrate even when no chained ledger exists to verify against (a host that never wrote one).
@@ -60,22 +61,26 @@ if ($LASTEXITCODE -ne 0) {
     throw "AQueen build failed (exit $LASTEXITCODE)."
 }
 
-# AB#820: --runs-root only when given. Otherwise the verb resolves the host's runs root itself,
-# from the host's folder (the run-local.ps1 working directory), exactly as the host does.
+# AB#820: --runs-root only when given, made absolute against the caller's location (the verb runs
+# from the project folder below). Otherwise the verb resolves the host's runs root itself, from
+# the host's folder and environment (run-local.ps1 starts the host there as Development).
 $verbArgs = @('ledger-key', $(if ($Init) { 'init' } else { 'migrate' }))
 if (-not [string]::IsNullOrWhiteSpace($RunsRoot)) {
-    $verbArgs += @('--runs-root', $RunsRoot)
+    $verbArgs += @('--runs-root', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunsRoot))
 }
 if ($AllowNoLedger -and -not $Init) {
     $verbArgs += '--allow-no-ledger'
 }
 
+$previousEnvironment = $env:ASPNETCORE_ENVIRONMENT
 Push-Location $aqueenProjectDir
 try {
+    $env:ASPNETCORE_ENVIRONMENT = 'Development'
     & dotnet run --project $aqueenProject -c Debug --no-build --no-launch-profile -- @verbArgs
     $exit = $LASTEXITCODE
 }
 finally {
+    $env:ASPNETCORE_ENVIRONMENT = $previousEnvironment
     Pop-Location
 }
 if ($exit -ne 0) {

@@ -30,6 +30,9 @@ namespace AQueen.App.Business.Run
         // Unresolvable when its path cannot be resolved. Independent of the allowed roots, so
         // it holds with the guard off.
         RunsRootOverlap EvaluateRunsRootOverlap(string workingDir);
+
+        // AB#820: the runs root as configured (RunsRootPath.Full), for the refusal message.
+        string RunsRoot { get; }
     }
 
     public static class WorkingDirPolicyExtensions
@@ -47,9 +50,10 @@ namespace AQueen.App.Business.Run
             ArgumentNullException.ThrowIfNull(policy);
             return policy.EvaluateRunsRootOverlap(workingDir) switch
             {
-                RunsRootOverlap.Overlaps => new WorkingDirRefusal(RunErrorCodes.WorkingDirHoldsRunRecords, WorkingDirPolicy.RunsRootOverlapMessage),
+                RunsRootOverlap.Overlaps => new WorkingDirRefusal(
+                    RunErrorCodes.WorkingDirHoldsRunRecords, WorkingDirPolicy.RunsRootOverlapMessage(policy.RunsRoot)),
                 RunsRootOverlap.Unresolvable => new WorkingDirRefusal(
-                    RunErrorCodes.WorkingDirUnresolvable, $"The run's folder {workingDir} could not be resolved, so the run can't continue."),
+                    RunErrorCodes.WorkingDirUnresolvable, WorkingDirPolicy.UnresolvableMessage(workingDir)),
                 _ => null,
             };
         }

@@ -17,8 +17,13 @@ namespace AQueen.App.Business.Run
     // folder holding a linked runs root are both caught.
     public sealed class WorkingDirPolicy(IOptions<RunWorkspaceOptions> options, RunsRootPath runsRoot) : IWorkingDirPolicy
     {
-        public const string RunsRootOverlapMessage =
-            "This folder contains AQueen's own run records, so a run can't work in it. Choose a different folder.";
+        public static string RunsRootOverlapMessage(string runsRoot)
+            => $"This folder contains AQueen's own run records ({runsRoot}), so a run can't work in it. Choose a different folder, or set {RunsRootOptions.SectionName}:{nameof(RunsRootOptions.Root)} outside it.";
+
+        public static string UnresolvableMessage(string workingDir)
+            => string.IsNullOrWhiteSpace(workingDir)
+                ? "The run has no folder recorded, so it can't continue."
+                : $"The run's folder {workingDir} could not be resolved, so the run can't continue.";
 
         private const int MaxLinkHops = 40;
 
@@ -88,6 +93,8 @@ namespace AQueen.App.Business.Run
 
             return WorkingDirVerdict.OutsideRoots;
         }
+
+        public string RunsRoot => runsRoot.Full;
 
         public string ResolveRealPath(string workingDir) => RealPathOf(workingDir);
 

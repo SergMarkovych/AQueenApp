@@ -100,6 +100,8 @@ namespace AQueen.Tests.Business.Project
             }
 
             public RunsRootOverlap EvaluateRunsRootOverlap(string workingDir) => StubWorkingDirPolicy.Unconfigured.EvaluateRunsRootOverlap(workingDir);
+
+            public string RunsRoot => StubWorkingDirPolicy.Unconfigured.RunsRoot;
         }
     }
 }

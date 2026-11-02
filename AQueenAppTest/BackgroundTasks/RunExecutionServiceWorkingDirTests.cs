@@ -134,7 +134,9 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(0, dispatcher.Calls, "a run in a folder holding its own records must never be dispatched");
             var record = index.Get(runId);
             Assert.AreEqual(RunStatus.Failed, record.Status);
-            Assert.AreEqual(WorkingDirPolicy.RunsRootOverlapMessage, record.Error);
+            Assert.AreEqual(
+                $"This folder contains AQueen's own run records ({runsRoot.Full}), so a run can't work in it. Choose a different folder, or set Runs:Root outside it.",
+                record.Error);
             Assert.AreEqual(1, notifier.Completed.Count, "the owner must be told the run failed");
         }
 
@@ -158,7 +160,7 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(0, dispatcher.Calls, "an unresolvable folder must never be dispatched");
             var record = index.Get(runId);
             Assert.AreEqual(RunStatus.Failed, record.Status);
-            Assert.AreEqual("The run's folder  could not be resolved, so the run can't continue.", record.Error);
+            Assert.AreEqual("The run has no folder recorded, so it can't continue.", record.Error);
             Assert.AreEqual(1, notifier.Completed.Count, "the owner must be told the run failed");
         }
 
