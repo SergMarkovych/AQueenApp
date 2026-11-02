@@ -455,6 +455,11 @@ namespace AQueen.App.Business.Run
             {
                 return Result<IReadOnlyList<ShipLedgerEntry>>.Ok(await runStore.ReadShipEventsAsync(runUlid, ct).ConfigureAwait(false));
             }
+            catch (LedgerChainVerificationException ex) when (ex.LegacyUnbound)
+            {
+                logger.LogWarning(ex, "Ship ledger of run {RunId} rests on a legacy-unbound ledger.", record.RunId);
+                return Result<IReadOnlyList<ShipLedgerEntry>>.Fail(RunErrorCodes.ShipRecordsUnverified, LegacyUnboundRefusal(record));
+            }
             catch (LedgerChainVerificationException ex)
             {
                 logger.LogWarning(ex, "Ship ledger of run {RunId} does not verify.", record.RunId);
@@ -927,12 +932,28 @@ namespace AQueen.App.Business.Run
             {
                 return Result<IReadOnlyList<RunShipFile>>.Ok(await RunShipFiles.ReadAsync(runStore, runUlid, record.WorkingDir, ct).ConfigureAwait(false));
             }
+            catch (LedgerChainVerificationException ex) when (ex.LegacyUnbound)
+            {
+                logger.LogWarning(ex, "Ledger of run {RunId} is legacy-unbound; its files are not shipped.", record.RunId);
+                return Result<IReadOnlyList<RunShipFile>>.Fail(RunErrorCodes.ShipRecordsUnverified, LegacyUnboundRefusal(record));
+            }
             catch (LedgerChainVerificationException ex)
             {
                 logger.LogWarning(ex, "Ledger of run {RunId} does not verify; its files are not shipped.", record.RunId);
                 return Result<IReadOnlyList<RunShipFile>>.Fail(RunErrorCodes.ShipRecordsUnverified,
                     "This task's records do not verify, so AQueen cannot tell which files are its own. Nothing was changed.");
             }
+        }
+
+        // AB#888: a run recorded before run binding has a ledger nothing ties to it, so its files and
+        // ship records cannot be told apart from another run's; the owner settles it by hand.
+        internal static string LegacyUnboundRefusal(RunRecord record)
+        {
+            var where = record.Ship?.Branch is { Length: > 0 } branch
+                ? $"on branch {branch} in {record.WorkingDir}"
+                : $"in the folder {record.WorkingDir}";
+            return "This task was recorded before AB#888, so its ship records cannot be verified and AQueen will not keep or discard it. "
+                + $"Keep or discard its changes by hand {where}. Nothing was changed.";
         }
 
         private Result<RunShipMessage> Refusal(RunRecord record)

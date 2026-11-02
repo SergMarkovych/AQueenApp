@@ -309,22 +309,25 @@ public sealed class LightLaneAuditQueue(
     }
 
     // AB#847: the run row set to what GET /api/runs/{id}/acceptance serves; an acceptance.json
-    // that no longer parses (or is gone) reads as awaiting review, never as accepted.
+    // that no longer parses (or is gone) reads as awaiting review, never as accepted. AB#888:
+    // not written when the row already holds it (every start re-derives a legacy run).
     private async Task<AQueen.App.Business.Run.ServedAcceptance?> RecordServedAsync(Ulid runId, CancellationToken ct)
     {
         AQueen.App.Business.Run.ServedAcceptance? served;
         try
         {
-            served = await AQueen.App.Business.Run.ServedAcceptance
-                .ReadAsync(runStore, runId, acceptance.Recorded(runId), acceptance.RunCreatedAt(runId), ct).ConfigureAwait(false);
+            served = await AQueen.App.Business.Run.ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), ct).ConfigureAwait(false);
         }
         catch (JsonException)
         {
             served = null;
         }
-        acceptance.Record(
-            runId,
-            served?.Summary ?? new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, EvidencePresent: false));
+        var summary = served?.Summary ?? new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, EvidencePresent: false);
+        if (!summary.Equals(acceptance.Recorded(runId)))
+        {
+            acceptance.Record(runId, summary);
+        }
+
         return served;
     }
 }

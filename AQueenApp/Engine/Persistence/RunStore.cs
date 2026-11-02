@@ -315,8 +315,8 @@ public sealed class RunStore
     // format 2 links it to RunGenesisAsync(runId), a keyed value no other run shares. A chain
     // whose first signed entry links to the legacy seed is format 1, any other chain is format 2
     // and verifies only against this run's genesis. A reader that accepts format 1 has to ask
-    // for it (ReadLegacyUnboundAcceptanceAsync, ReadLedgerForKeyCheckAsync); nothing falls back
-    // to it.
+    // for it (ReadLegacyUnboundAcceptanceAsync, whose result is row-gated, and
+    // ReadLedgerForKeyCheckAsync); nothing falls back to it.
     private bool IsLegacyChain(IReadOnlyList<ExecutionLedgerEntry> entries)
         => entries.FirstOrDefault(e => e.EntryHmac is not null) is { } first
             && string.Equals(first.PrevHash, _chainSigner!.LegacyGenesisSeed, StringComparison.Ordinal);
@@ -1172,17 +1172,11 @@ public sealed class RunStore
 
     // AB#888: the sealed acceptance.json of a run signed before AB#888, verified against a
     // ledger in the legacy format (or none). A legacy chain does not bind the decision to this
-    // run, so the result is not this run's verdict: ServedAcceptance serves the run row's
-    // verdict beside it, never the file's. Null unless runCreatedAt, the run row's CreatedAt
-    // (from the run index, never from a file), is before LedgerChainFormats.RunBoundSince: a
-    // run created since is always run-bound, and a legacy chain in it was put there.
-    public async Task<AcceptanceDecision?> ReadLegacyUnboundAcceptanceAsync(Ulid runId, DateTimeOffset? runCreatedAt, CancellationToken ct)
+    // run, so the result is never this run's verdict: ServedAcceptance serves the run row's
+    // verdict for it (or review without a row), never the file's. That row gate is the whole
+    // protection, so no date gate is needed: a copied legacy file cannot gain any trust.
+    public async Task<AcceptanceDecision?> ReadLegacyUnboundAcceptanceAsync(Ulid runId, CancellationToken ct)
     {
-        if (!LedgerChainFormats.AllowsLegacy(runCreatedAt))
-        {
-            return null;
-        }
-
         var decision = await ReadSealedAcceptanceAsync(runId, ct).ConfigureAwait(false);
         if (decision is null)
         {

@@ -15,8 +15,4 @@ public interface IRunAcceptanceRecorder
 
     // AB#847: the summary the run row holds now; null when none is recorded.
     RunAcceptanceSummary? Recorded(Ulid runId);
-
-    // AB#888: the run row's CreatedAt, which decides whether a legacy ledger chain may be read
-    // for the run (LedgerChainFormats); null when there is no row.
-    DateTimeOffset? RunCreatedAt(Ulid runId);
 }

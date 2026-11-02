@@ -33,12 +33,9 @@ namespace AQueen.App.Business.Run
 
         // Null until the Critic decides, and never written for an APrime run. recorded is the
         // run row's summary (IRunIndex, which run code cannot write); null when none is recorded.
-        // AB#888: runCreatedAt is the run row's CreatedAt (null when unknown), which decides
-        // whether a legacy chain may be read at all (LedgerChainFormats).
-        public static async Task<ServedAcceptance> ReadAsync(
-            RunStore runStore, Ulid runId, RunAcceptanceSummary recorded, DateTimeOffset? runCreatedAt, CancellationToken ct)
+        public static async Task<ServedAcceptance> ReadAsync(RunStore runStore, Ulid runId, RunAcceptanceSummary recorded, CancellationToken ct)
         {
-            var fromFiles = await ReadFilesAsync(runStore, runId, runCreatedAt, ct).ConfigureAwait(false);
+            var fromFiles = await ReadFilesAsync(runStore, runId, ct).ConfigureAwait(false);
             return fromFiles is { LegacyUnbound: true } ? fromFiles.FromRow(recorded) : Floored(fromFiles, recorded);
         }
 
@@ -95,12 +92,12 @@ namespace AQueen.App.Business.Run
                     ? this with { ReviewReason = RunAcceptanceReasons.Unverified }
                     : this;
 
-        private static async Task<ServedAcceptance> ReadFilesAsync(RunStore runStore, Ulid runId, DateTimeOffset? runCreatedAt, CancellationToken ct)
+        private static async Task<ServedAcceptance> ReadFilesAsync(RunStore runStore, Ulid runId, CancellationToken ct)
         {
             var verified = await runStore.ReadVerifiedAcceptanceAsync(runId, ct).ConfigureAwait(false);
             if (verified is null)
             {
-                var legacy = await runStore.ReadLegacyUnboundAcceptanceAsync(runId, runCreatedAt, ct).ConfigureAwait(false);
+                var legacy = await runStore.ReadLegacyUnboundAcceptanceAsync(runId, ct).ConfigureAwait(false);
                 if (legacy is not null)
                 {
                     return new ServedAcceptance(legacy, null, LegacyUnbound: true);

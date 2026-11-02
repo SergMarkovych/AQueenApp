@@ -31,6 +31,31 @@ namespace AQueen.Tests.TestBase
             return prevHash;
         }
 
+        // Re-signs a run's existing ledger as the legacy format would have: same entries, chained
+        // from the legacy seed.
+        public static async Task RechainLedgerAsync(string runDirectory, ILedgerChainSigner signer)
+        {
+            ArgumentNullException.ThrowIfNull(signer);
+            var path = Path.Combine(runDirectory, "ledger.jsonl");
+            var prevHash = signer.LegacyGenesisSeed;
+            var lines = new List<string>();
+            foreach (var line in await File.ReadAllLinesAsync(path).ConfigureAwait(false))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                var entry = JsonSerializer.Deserialize<ExecutionLedgerEntry>(line, AQueenJson.Options) with { PrevHash = null, EntryHmac = null };
+                var hmac = await signer.SignAsync(prevHash, JsonSerializer.SerializeToUtf8Bytes(entry, AQueenJson.Options), CancellationToken.None)
+                    .ConfigureAwait(false);
+                lines.Add(JsonSerializer.Serialize(entry with { PrevHash = prevHash, EntryHmac = hmac }, AQueenJson.Options));
+                prevHash = hmac;
+            }
+
+            await File.WriteAllLinesAsync(path, lines).ConfigureAwait(false);
+        }
+
         public static async Task<AcceptanceDecision> WriteRunAsync(string runDirectory, ILedgerChainSigner signer, Ulid runId, AcceptanceDecision decision)
         {
             ArgumentNullException.ThrowIfNull(signer);
