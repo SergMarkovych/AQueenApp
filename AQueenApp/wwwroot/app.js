@@ -781,6 +781,9 @@ const VIOLATIONS = {
   'bound-command': () => ({ why: 'The agent tried to run a command other than the one this task allows.', fix: 'Run it again.' }),
   'input-schema': () => ({ why: "The agent sent a step AQueen couldn't read.", fix: 'Run it again.' }),
   'unknown-tool': () => ({ why: "The agent asked for a tool that doesn't exist.", fix: 'Run it again.' }),
+  // AB#883: a feature task refuses a few writes to frozen files, then stops.
+  'repeated-refusals': () => ({ why: 'Stopped after repeated attempts to change frozen files.',
+    fix: 'Existing tests and build settings stay as they are in a feature task. Reword the goal so the change goes in the code and in new test files, then run it again.' }),
 };
 
 // A failure the engine recorded as "contract violation: <code>": the plain sentence, and
@@ -3286,7 +3289,9 @@ function proofEvidence(state) {
   const frozen = proof.frozenFiles && proof.frozenFiles.unchanged
     ? 'build settings unchanged'
     : `build settings or existing tests changed${proof.frozenFiles && proof.frozenFiles.reason ? `: ${proof.frozenFiles.reason}` : ''}`;
-  return criteria.length ? `${added}; ${existing}; ${frozen}.` : '';
+  // AB#883: writes to frozen files the task refused and handed back to the agent.
+  const refused = Number(proof.refusedEdits) > 0 ? `; ${plural(Number(proof.refusedEdits), 'refused edit')} to frozen files` : '';
+  return criteria.length ? `${added}; ${existing}; ${frozen}${refused}.` : '';
 }
 
 function renderVerifyEvidence(state) {

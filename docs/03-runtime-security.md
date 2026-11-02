@@ -292,6 +292,8 @@ When the dispatcher throws `ContractViolationException`:
 
 Contract violations never escalate to a human silently — the entire failure surface is in the ledger and outcome, both visible.
 
+Exception (AB#883, ADR-0025 D2): on an "Add a feature" run with `FeatureTasks:Enabled` on, the four feature-test rules (`frozen-test`, `frozen-build-config`, `test-hook`, `non-csharp-source`) do not end the run. The refused write is journaled as an error action result, handed back to the agent, and recorded with `verificationResult.details = "refused: <rule>"`. The fourth such refusal ends the run as above, with rule `repeated-refusals`.
+
 ## 11. v1 worked example — one Gateway call
 
 The IDE Ant on step 2 of the fixture run wants Claude to decide what to do next, given the current observation and tool surface. The Ant builds a `ModelRequest`:
