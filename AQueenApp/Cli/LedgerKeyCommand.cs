@@ -1,3 +1,4 @@
+using AQueen.App.Business.Run;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 
@@ -16,18 +17,20 @@ public static class LedgerKeyCommand
     private const string Usage =
         "Usage: AQueenApp ledger-key migrate [--runs-root <dir>] [--allow-no-ledger]\n"
         + "       AQueenApp ledger-key init [--runs-root <dir>]\n"
-        + "--runs-root defaults to ./runs, the host's run root when it runs from the AQueenApp project directory.";
+        + "--runs-root defaults to the host's runs root: Runs:Root when configured, else ./runs.";
 
     public static bool IsInvocation(string[] args)
         => args is { Length: > 0 } && string.Equals(args[0], Verb, StringComparison.Ordinal);
 
+    // AB#820: defaultRunsRoot is the host's one runs root (RunsRootPath), used when --runs-root is absent.
     public static async Task<int> RunAsync(
-        string[] args, IHostSecretStore store, IUserEnvironmentVariables userEnvironment, TextWriter output, CancellationToken ct)
+        string[] args, RunsRootPath defaultRunsRoot, IHostSecretStore store, IUserEnvironmentVariables userEnvironment, TextWriter output, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(defaultRunsRoot);
         ArgumentNullException.ThrowIfNull(output);
 
-        if (!TryParse(args, out var action, out var runsRoot, out var allowNoLedger, out var error))
+        if (!TryParse(args, defaultRunsRoot, out var action, out var runsRoot, out var allowNoLedger, out var error))
         {
             await output.WriteLineAsync(error.AsMemory(), ct).ConfigureAwait(false);
             await output.WriteLineAsync(Usage.AsMemory(), ct).ConfigureAwait(false);
@@ -43,10 +46,11 @@ public static class LedgerKeyCommand
         return result.Outcome == LedgerKeyMigrationOutcome.Aborted ? 1 : 0;
     }
 
-    private static bool TryParse(string[] args, out string action, out string runsRoot, out bool allowNoLedger, out string error)
+    private static bool TryParse(
+        string[] args, RunsRootPath defaultRunsRoot, out string action, out string runsRoot, out bool allowNoLedger, out string error)
     {
         action = args.Length > 1 ? args[1] : null;
-        runsRoot = Path.GetFullPath("runs");
+        runsRoot = defaultRunsRoot.Real;
         allowNoLedger = false;
         error = null;
 

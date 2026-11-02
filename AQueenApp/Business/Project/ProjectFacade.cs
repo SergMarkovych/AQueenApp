@@ -276,6 +276,13 @@ namespace AQueen.App.Business.Project
                 return Result<ProjectDraft>.Fail(RunErrorCodes.WorkingDirNotFound, $"workingDir does not exist: {workingDir}");
             }
 
+            // AB#820: a project's runs would work where their own records live.
+            if (workingDirPolicy.OverlapsRunsRoot(workingDir))
+            {
+                logger.LogWarning("Project rejected: workingDir {WorkingDir} overlaps the runs root.", LogText.Escape(workingDir));
+                return Result<ProjectDraft>.Fail(RunErrorCodes.WorkingDirHoldsRunRecords, WorkingDirPolicy.RunsRootOverlapMessage);
+            }
+
             var absoluteDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
             return Result<ProjectDraft>.Ok(
                 new ProjectDraft(name, absoluteDir, key, channelId, request.DefaultRunMode ?? RunMode.Governed, request.DefaultRiskHint, request.PauseTtlDays));

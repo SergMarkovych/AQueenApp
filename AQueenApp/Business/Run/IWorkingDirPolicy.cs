@@ -23,6 +23,12 @@ namespace AQueen.App.Business.Run
         // path string cannot reveal (a loopback UNC share, an 8.3 short name); projects
         // refuse network paths (WorkingDirPolicy.IsNetworkPath) for that reason.
         string ResolveRealPath(string workingDir);
+
+        // AB#820: true when the directory's real path is the runs root (RunsRootPath), sits
+        // inside it, or contains it: a run there could edit its own ledger, journal, outcome
+        // and audit files. Independent of the allowed roots, so it holds with the guard off.
+        // A path that cannot be resolved counts as overlapping (fail closed).
+        bool OverlapsRunsRoot(string workingDir);
     }
 
     public static class WorkingDirPolicyExtensions

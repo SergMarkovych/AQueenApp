@@ -2,6 +2,7 @@ using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
 using AQueen.Messages;
+using AQueen.Tests.Business.Run;
 using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
@@ -112,6 +113,31 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsFalse(laterToken.IsCancellationRequested, "a Cancel racing the refusal must not leave a stale tombstone");
         }
 
+        // AB#820: a resumed run never passes RunFacade again, so the drive refuses a persisted
+        // WorkingDir that holds the runs root, guard off included.
+        [TestMethod]
+        public async Task ResumedRunInFolderHoldingRunsRoot_EndsFailed_AndIsNeverDispatched_GuardOff()
+        {
+            // Retrieve — the runs root sits inside the run's folder; no allowed roots configured.
+            var runsRoot = RunsRootPath.Resolve(new RunsRootOptions { Root = Path.Combine(_outsideDir, "runs") });
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var runId = index.Register("goal", _outsideDir).RunId;
+            index.MarkRunning(runId);
+            var dispatcher = new CountingDispatcher();
+            var notifier = new RecordingNotifier();
+            var service = Build(index, dispatcher, notifier, new RunCancellationRegistry(index), runsRoot);
+
+            // Capture
+            await service.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, dispatcher.Calls, "a run in a folder holding its own records must never be dispatched");
+            var record = index.Get(runId);
+            Assert.AreEqual(RunStatus.Failed, record.Status);
+            Assert.AreEqual(WorkingDirPolicy.RunsRootOverlapMessage, record.Error);
+            Assert.AreEqual(1, notifier.Completed.Count, "the owner must be told the run failed");
+        }
+
         [TestMethod]
         public async Task RunInsideAllowedRoot_IsDispatched()
         {
@@ -131,6 +157,11 @@ namespace AQueen.Tests.BackgroundTasks
         private static RunExecutionService Build(
             IRunIndex index, IRunModeDispatcher dispatcher, IRunCompletionNotifier notifier,
             IRunCancellationRegistry cancellation, params string[] roots)
+            => Build(index, dispatcher, notifier, cancellation, StubWorkingDirPolicy.TestRunsRoot, roots);
+
+        private static RunExecutionService Build(
+            IRunIndex index, IRunModeDispatcher dispatcher, IRunCompletionNotifier notifier,
+            IRunCancellationRegistry cancellation, RunsRootPath runsRoot, params string[] roots)
         {
             var services = new ServiceCollection();
             services.AddScoped(_ => notifier);
@@ -142,7 +173,7 @@ namespace AQueen.Tests.BackgroundTasks
                 index,
                 cancellation,
                 dispatcher,
-                new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] })),
+                new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] }), runsRoot),
                 NullLogger<RunExecutionService>.Instance);
         }
 

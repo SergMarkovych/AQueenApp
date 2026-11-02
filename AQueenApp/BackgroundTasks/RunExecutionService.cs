@@ -94,16 +94,19 @@ namespace AQueen.App.BackgroundTasks
             // before a cancellation token is registered. Failed is persisted BEFORE
             // Unregister (the AB#810 order), so a cancel-while-queued tombstone is dropped
             // and a late Cancel sees the terminal status. A missing dir is left to the
-            // dispatch, as before.
-            if (workingDirPolicy.Evaluate(record.WorkingDir) == WorkingDirVerdict.OutsideRoots)
+            // dispatch, as before. AB#820: a dir that overlaps the runs root is refused the
+            // same way, guard on or off.
+            var refusal = workingDirPolicy.Evaluate(record.WorkingDir) == WorkingDirVerdict.OutsideRoots
+                ? workingDirPolicy.OutsideRootsMessage(record.WorkingDir)
+                : workingDirPolicy.OverlapsRunsRoot(record.WorkingDir) ? WorkingDirPolicy.RunsRootOverlapMessage : null;
+            if (refusal is not null)
             {
-                var reason = workingDirPolicy.OutsideRootsMessage(record.WorkingDir);
-                logger.LogWarning("Run {RunId} not driven: {Reason}", runId, LogText.Escape(reason));
-                var failed = runIndex.Fail(runId, reason);
+                logger.LogWarning("Run {RunId} not driven: {Reason}", runId, LogText.Escape(refusal));
+                var failed = runIndex.Fail(runId, refusal);
                 cancellation.Unregister(runId);
                 if (failed)
                 {
-                    await NotifyOwnerOfFailureAsync(runId, reason, stoppingToken).ConfigureAwait(false);
+                    await NotifyOwnerOfFailureAsync(runId, refusal, stoppingToken).ConfigureAwait(false);
                 }
                 else
                 {

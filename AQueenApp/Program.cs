@@ -21,7 +21,7 @@ namespace AQueenApp
             if (LedgerKeyCommand.IsInvocation(args))
             {
                 Environment.ExitCode = LedgerKeyCommand.RunAsync(
-                    args, new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory), new UserEnvironmentVariables(), Console.Out, CancellationToken.None)
+                    args, LedgerKeyRunsRoot(), new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory), new UserEnvironmentVariables(), Console.Out, CancellationToken.None)
                     .GetAwaiter().GetResult();
                 return;
             }
@@ -54,6 +54,11 @@ namespace AQueenApp
                         "{Switch} is ON (bench only): the Light lane runs WITHOUT run-code isolation (AB#845) and every governed run is stamped non-isolated. Light lane enabled: {LightLaneEnabled}.",
                         BenchNonIsolatedSwitch.Argument, laneOptions.LightLaneEnabled);
                 }
+
+                // AB#820: resolving the runs root here fixes it for the host's lifetime and names it.
+                logger.LogInformation(
+                    "Run records: {RunsRoot}; no run may work in this folder, inside it, or in a folder holding it.",
+                    scope.ServiceProvider.GetRequiredService<RunsRootPath>().Real);
 
                 // AB#809: the run working-dir allowlist. Off is a back-compat default, so
                 // say so loudly; on, flag an inbox default that /goal runs would be denied.
@@ -131,6 +136,26 @@ namespace AQueenApp
             }
 
             host.Run();
+        }
+
+        // AB#820: the ledger-key verbs run before any host is built, so they read Runs:Root from the
+        // same sources Startup does (appsettings.json, the environment's file, environment
+        // variables, current directory as the content root), optional here so the verbs still run
+        // from any folder. Resolved by RunsRootPath like the host's.
+        private static RunsRootPath LedgerKeyRunsRoot()
+        {
+            var environment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
+                ?? Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT")
+                ?? Environments.Production;
+            var configuration = new ConfigurationBuilder()
+                .SetBasePath(Directory.GetCurrentDirectory())
+                .AddJsonFile("appsettings.json", optional: true)
+                .AddJsonFile($"appsettings.{environment}.json", optional: true)
+                .AddEnvironmentVariables()
+                .Build();
+            var options = configuration.GetSection(RunsRootOptions.SectionName)
+                .Get<RunsRootOptions>(binder => binder.ErrorOnUnknownConfiguration = true) ?? new RunsRootOptions();
+            return RunsRootPath.Resolve(options);
         }
 
         // AB#809: a configured inbox run dir the guard would refuse is only a warning —

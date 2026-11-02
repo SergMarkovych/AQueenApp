@@ -10,8 +10,15 @@ namespace AQueen.App.Business.Run
     // (every symlink/junction in the chain chased to its final target); a junction
     // under a root that points outside every root is rejected. Any resolution failure
     // rejects (fail closed).
-    public sealed class WorkingDirPolicy(IOptions<RunWorkspaceOptions> options) : IWorkingDirPolicy
+    //
+    // AB#820: independently of the roots, a directory that overlaps the runs root (is it,
+    // contains it, or sits inside it) is refused by every start / drive / project check, on
+    // real paths so a junction to the records is caught.
+    public sealed class WorkingDirPolicy(IOptions<RunWorkspaceOptions> options, RunsRootPath runsRoot) : IWorkingDirPolicy
     {
+        public const string RunsRootOverlapMessage =
+            "This folder contains AQueen's own run records, so a run can't work in it. Choose a different folder.";
+
         private const int MaxLinkHops = 40;
 
         // Matches the platform default. A case-sensitive directory on Windows
@@ -82,6 +89,12 @@ namespace AQueen.App.Business.Run
         }
 
         public string ResolveRealPath(string workingDir) => RealPathOf(workingDir);
+
+        public bool OverlapsRunsRoot(string workingDir)
+        {
+            var realPath = RealPathOf(workingDir);
+            return realPath is null || IsSameOrUnder(realPath, runsRoot.Real) || IsSameOrUnder(runsRoot.Real, realPath);
+        }
 
         // ResolveRealPath without the instance: AB#818 resolves reference-test sources,
         // holdout roots and mirror targets with the same rules.

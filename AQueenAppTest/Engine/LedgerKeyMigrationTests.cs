@@ -1,9 +1,11 @@
 using System.Runtime.Versioning;
+using AQueen.App.Business.Run;
 using AQueen.App.Cli;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 using AQueen.Tests.Mocks;
 using AQueen.Tests.TestBase;
+using AQueen.Types.Configurations;
 using AQueen.Types.Ids;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -474,7 +476,7 @@ namespace AQueen.Tests.Engine
 
             // Retrieve
             var exit = await LedgerKeyCommand.RunAsync(
-                ["ledger-key", "migrate", "--runs-root", Path.Combine(_root, "runs"), "--allow-no-ledger"], store, user, output, CancellationToken.None).ConfigureAwait(false);
+                ["ledger-key", "migrate", "--runs-root", Path.Combine(_root, "runs"), "--allow-no-ledger"], DefaultRunsRoot(), store, user, output, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.AreEqual(0, exit, output.ToString());
@@ -492,11 +494,29 @@ namespace AQueen.Tests.Engine
 
             // Retrieve
             var exit = await LedgerKeyCommand.RunAsync(
-                ["ledger-key", "migrate", "--runs-root", Path.Combine(_root, "runs")], store, user, output, CancellationToken.None).ConfigureAwait(false);
+                ["ledger-key", "migrate", "--runs-root", Path.Combine(_root, "runs")], DefaultRunsRoot(), store, user, output, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.AreEqual(1, exit);
             Assert.IsTrue(user.Has(HmacLedgerChainSigner.KeyName));
+        }
+
+        // AB#820: without --runs-root the verb works on the host's runs root, not its own "runs".
+        [TestMethod]
+        public async Task Migrate_WithoutRunsRoot_UsesTheHostRunsRoot()
+        {
+            // Setup
+            var store = new DpapiHostSecretStore(Path.Combine(_root, "secrets"));
+            var user = new InMemoryUserEnvironmentVariables().With(HmacLedgerChainSigner.KeyName, Key);
+            using var output = new StringWriter();
+
+            // Retrieve
+            var exit = await LedgerKeyCommand.RunAsync(
+                ["ledger-key", "migrate"], DefaultRunsRoot(), store, user, output, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — nothing to verify under the host root, so it aborts naming that root.
+            Assert.AreEqual(1, exit);
+            StringAssert.Contains(output.ToString(), DefaultRunsRoot().Real);
         }
 
         [TestMethod]
@@ -512,7 +532,7 @@ namespace AQueen.Tests.Engine
             using var output = new StringWriter();
 
             // Retrieve
-            var exit = await LedgerKeyCommand.RunAsync(commandLine.Split(' '), store, user, output, CancellationToken.None).ConfigureAwait(false);
+            var exit = await LedgerKeyCommand.RunAsync(commandLine.Split(' '), DefaultRunsRoot(), store, user, output, CancellationToken.None).ConfigureAwait(false);
 
             // Assert
             Assert.AreEqual(2, exit);
@@ -520,5 +540,8 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(store.Contains(HmacLedgerChainSigner.KeyName));
             StringAssert.Contains(output.ToString(), "Usage");
         }
+
+        private RunsRootPath DefaultRunsRoot()
+            => RunsRootPath.Resolve(new RunsRootOptions { Root = Path.Combine(_root, "host-runs") });
     }
 }
