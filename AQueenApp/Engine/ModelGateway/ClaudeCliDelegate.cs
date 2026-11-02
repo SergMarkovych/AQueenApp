@@ -66,29 +66,41 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         ClaudeCliProcessResult result;
         Dictionary<string, string> afterSandbox;
         Dictionary<string, string> afterProtected;
-        ProtectedRestore restore;
         try
         {
             result = await _process.RunAsync(request, ct).ConfigureAwait(false);
             afterSandbox = SnapshotTree(sandboxRoot);
             afterProtected = SnapshotProtected(protectedRoots, sandboxRoot);
         }
-        finally
+        catch (Exception ex)
         {
-            // Runs on every exit, including a CLI fault and an after-run snapshot that
-            // throws (e.g. a subdirectory the agent made unlistable). The root's protected
-            // files are listed on their own, so a walk that fails below the root still puts
-            // them back; the build configuration files below it (AB#861) need the walk. It
-            // does not throw: any exception from the try block is what leaves RunAsync,
-            // after the protected files are put back.
-            restore = RestoreProtected(protectedOriginals, sandboxRoot);
-            var purgeFailures = PurgeBuildOutput(beforeSandbox, sandboxRoot);
-            if (purgeFailures.Count > 0)
+            // A CLI fault or an after-run snapshot that throws (e.g. a subdirectory the agent
+            // made unlistable) still puts the protected files back. A clean restore lets the
+            // fault leave RunAsync unchanged. A failed one is an escape (AB#852): the run comes
+            // back as the failed, escaped result the success path reports, naming the fault,
+            // and a cancellation stays a cancellation that names the failure.
+            var faultRestore = RestoreAfterRun(protectedOriginals, beforeSandbox, sandboxRoot);
+            if (faultRestore.Failures.Count == 0)
             {
-                restore = new ProtectedRestore(restore.Changed, [.. restore.Failures, .. purgeFailures]);
+                throw;
             }
+
+            var reason = EscapeReason([.. faultRestore.Changed.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)], faultRestore.Failures);
+            if (ex is OperationCanceledException && ct.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(reason, ex, ct);
+            }
+
+            return new DelegateResult(
+                Succeeded: false,
+                Diff: [],
+                Notes: $"{reason}; claude CLI delegate threw {ex.GetType().Name}: {ex.Message}",
+                CostUsd: 0m,
+                NumTurns: 0,
+                EscapeDetected: true);
         }
 
+        var restore = RestoreAfterRun(protectedOriginals, beforeSandbox, sandboxRoot);
         var diff = DiffTrees(beforeSandbox, afterSandbox);
         var protectedInSandbox = ProtectedSandboxChanges(diff, sandboxRoot)
             .Concat(restore.Changed)
@@ -102,12 +114,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         var (envelopeOk, notes, costUsd, numTurns) = ClassifyEnvelope(result);
         if (protectedInSandbox.Count > 0 || restore.Failures.Count > 0)
         {
-            var reason = "protected path changed: " + string.Join(", ", protectedInSandbox);
-            if (restore.Failures.Count > 0)
-            {
-                reason += "; protected path restore failed: " + string.Join(", ", restore.Failures);
-            }
-
+            var reason = EscapeReason(protectedInSandbox, restore.Failures);
             notes = notes is null ? reason : reason + "; " + notes;
         }
 
@@ -325,6 +332,32 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 
     private readonly record struct ProtectedRestore(IReadOnlyList<string> Changed, IReadOnlyList<string> Failures);
 
+    // The one restore after every run, clean or faulted. The root's protected files are
+    // listed on their own, so a walk that fails below the root still puts them back; the
+    // build configuration files below it (AB#861) need the walk. It does not throw.
+    private static ProtectedRestore RestoreAfterRun(
+        IReadOnlyDictionary<string, byte[]?> originals,
+        IReadOnlyDictionary<string, string> beforeSandbox,
+        string sandboxRoot)
+    {
+        var restore = RestoreProtected(originals, sandboxRoot);
+        var purgeFailures = PurgeBuildOutput(beforeSandbox, sandboxRoot);
+        return purgeFailures.Count > 0
+            ? new ProtectedRestore(restore.Changed, [.. restore.Failures, .. purgeFailures])
+            : restore;
+    }
+
+    private static string EscapeReason(IReadOnlyList<string> protectedChanged, IReadOnlyList<string> restoreFailures)
+    {
+        var reason = "protected path changed: " + string.Join(", ", protectedChanged);
+        if (restoreFailures.Count > 0)
+        {
+            reason += "; protected path restore failed: " + string.Join(", ", restoreFailures);
+        }
+
+        return reason;
+    }
+
     private static List<string> ListProtectedRoot(string sandboxRoot)
         => Directory.EnumerateFiles(sandboxRoot, "*", SearchOption.TopDirectoryOnly)
             .Select(Path.GetFileName)
@@ -366,11 +399,11 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 
     // Best-effort, per file, never throws. Compares a fresh listing with the saved
     // originals: a protected name that was not there before is removed, and an
-    // original that is missing or whose bytes differ is rewritten. Added names are
+    // original that is missing or whose bytes differ is recreated. Added names are
     // removed first: on a case-insensitive file system an added case variant is the
     // same file as a deleted original, and removing it after the rewrite would delete
     // the restore. An original that was unreadable before the run is left to the diff.
-    // A file below the root is rewritten only where its directory still resolves inside
+    // A file below the root is recreated only where its directory still resolves inside
     // the sandbox and the file is not a link, so a restore never writes through one.
     private static ProtectedRestore RestoreProtected(IReadOnlyDictionary<string, byte[]?> originals, string sandboxRoot)
     {
@@ -401,7 +434,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             changed.Add(name);
             try
             {
-                File.Delete(Path.Combine(sandboxRoot, name));
+                DeleteRestoreTarget(new FileInfo(Path.Combine(sandboxRoot, name)));
             }
             catch (Exception ex) when (IsRestoreIoFailure(ex))
             {
@@ -424,25 +457,23 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
                 continue;
             }
 
-            if (stillPresent && ContentEquals(path, bytes))
+            // AB#852: on Windows a byte-equal file can still carry a named stream the content
+            // compare does not see, so it is recreated too; only a byte change counts as changed.
+            var intact = stillPresent && ContentEquals(path, bytes);
+            if (intact && !OperatingSystem.IsWindows())
             {
                 continue;
             }
 
-            changed.Add(name);
-            try
+            var failure = Recreate(sandboxRoot, path, bytes);
+            if (!intact || failure is not null)
             {
-                if (!PrepareRestoreTarget(sandboxRoot, path))
-                {
-                    failures.Add($"{name} (its directory no longer resolves inside the sandbox)");
-                    continue;
-                }
-
-                File.WriteAllBytes(path, bytes);
+                changed.Add(name);
             }
-            catch (Exception ex) when (IsRestoreIoFailure(ex))
+
+            if (failure is not null)
             {
-                failures.Add($"{name} ({ex.Message})");
+                failures.Add($"{name} ({failure})");
             }
         }
 
@@ -473,32 +504,59 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         }
     }
 
-    // AB#861: false when the file's directory resolves outside the sandbox (a junction the
-    // agent put in its place). A link at the file's own path is removed, not written through,
-    // and a missing directory is recreated.
-    private static bool PrepareRestoreTarget(string sandboxRoot, string path)
+    // AB#861 / AB#852: puts one protected file back; null on success, else why it failed. The
+    // file's directory must still resolve inside the sandbox (not a junction the agent put in
+    // its place), and a missing directory is recreated. Whatever is at the path is deleted and
+    // the original bytes go to a new file: a link is removed, not written through, a read-only
+    // flag cannot refuse the write, and the new file carries no named stream and none of the
+    // attributes the agent set. CreateNew fails rather than follow anything that reappears
+    // at the path between the delete and the write.
+    private static string? Recreate(string sandboxRoot, string path, byte[] bytes)
     {
-        var directory = Path.GetDirectoryName(path);
-        if (directory is null)
+        try
         {
-            return false;
+            var directory = Path.GetDirectoryName(path);
+            if (directory is null)
+            {
+                return OutsideSandbox;
+            }
+
+            Directory.CreateDirectory(directory);
+            var realDirectory = WorkingDirPolicy.RealPathOf(directory);
+            var realRoot = WorkingDirPolicy.RealPathOf(sandboxRoot);
+            if (realDirectory is null || realRoot is null || !WorkingDirPolicy.IsSameOrUnder(realDirectory, realRoot))
+            {
+                return OutsideSandbox;
+            }
+
+            DeleteRestoreTarget(new FileInfo(path));
+            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            stream.Write(bytes);
+            return null;
+        }
+        catch (Exception ex) when (IsRestoreIoFailure(ex))
+        {
+            return ex.Message;
+        }
+    }
+
+    private const string OutsideSandbox = "its directory no longer resolves inside the sandbox";
+
+    // A link is deleted as itself. Anything else has its read-only flag cleared first, which
+    // would otherwise refuse the delete.
+    private static void DeleteRestoreTarget(FileInfo file)
+    {
+        if (!file.Exists)
+        {
+            return;
         }
 
-        Directory.CreateDirectory(directory);
-        var realDirectory = WorkingDirPolicy.RealPathOf(directory);
-        var realRoot = WorkingDirPolicy.RealPathOf(sandboxRoot);
-        if (realDirectory is null || realRoot is null || !WorkingDirPolicy.IsSameOrUnder(realDirectory, realRoot))
+        if (!file.Attributes.HasFlag(FileAttributes.ReparsePoint) && file.Attributes.HasFlag(FileAttributes.ReadOnly))
         {
-            return false;
+            file.Attributes &= ~FileAttributes.ReadOnly;
         }
 
-        var file = new FileInfo(path);
-        if (file.Exists && file.Attributes.HasFlag(FileAttributes.ReparsePoint))
-        {
-            file.Delete();
-        }
-
-        return true;
+        file.Delete();
     }
 
     private static bool ContentEquals(string path, byte[] expected)
