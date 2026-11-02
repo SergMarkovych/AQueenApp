@@ -676,8 +676,13 @@ public sealed class Planner
     // holds production code too, so its root is its top-level tests folder (the folder the layout
     // rule above treats as tests), and nothing when it has none. "" when there is no test root,
     // null when the layout cannot be read; either way the run gets no add-only allowance.
-    internal static string TestRootsGlob(string workingDir)
+    internal static string TestRootsGlob(string workingDir) => TestRootsGlob(workingDir, out _);
+
+    // AB#884: the same discovery, with why the layout could not be read when the glob is null, so
+    // the run start can refuse an "Add a feature" task in plain words.
+    internal static string TestRootsGlob(string workingDir, out string unreadableReason)
     {
+        unreadableReason = null;
         try
         {
             var roots = new SortedSet<string>(StringComparer.Ordinal);
@@ -698,14 +703,21 @@ public sealed class Planner
                 }
             }
 
-            return roots.Any(r => r[..^"/**".Length].Contains(',', StringComparison.Ordinal)) ? null : string.Join(',', roots);
+            if (roots.Any(r => r[..^"/**".Length].Contains(',', StringComparison.Ordinal)))
+            {
+                unreadableReason = "a test project's folder name contains a comma";
+                return null;
+            }
+            return string.Join(',', roots);
         }
         catch (IOException)
         {
+            unreadableReason = "a project file or folder could not be read";
             return null;
         }
         catch (UnauthorizedAccessException)
         {
+            unreadableReason = "access to part of the folder was denied";
             return null;
         }
     }

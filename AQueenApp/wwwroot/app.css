@@ -267,6 +267,7 @@ main:focus { outline: none; }
 .pick { display: grid; gap: var(--sp-2); grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); border: 0; padding: 0; margin: 0; }
 .pick legend { font-weight: var(--fw-bold); margin-bottom: var(--sp-2); padding: 0; }
 .pick-opt { position: relative; display: grid; gap: 2px; padding: var(--sp-3) var(--sp-3) var(--sp-3) 40px; border: 1px solid var(--border); border-radius: var(--r-md); cursor: pointer; background: var(--surface); }
+.pick > .field-error { grid-column: 1 / -1; }
 .pick-opt:hover { border-color: var(--border-strong); }
 .pick-opt input { position: absolute; left: 14px; top: 15px; width: 16px; height: 16px; accent-color: var(--primary); margin: 0; }
 .pick-opt .n { font-weight: var(--fw-bold); }

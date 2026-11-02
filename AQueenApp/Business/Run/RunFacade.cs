@@ -3,6 +3,7 @@ using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Project;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
+using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
@@ -164,6 +165,15 @@ namespace AQueen.App.Business.Run
             if (requestedMode is { } runMode && !Enum.IsDefined(runMode))
             {
                 return Result<RunAcceptedMessage>.Fail(RunErrorCodes.UnknownRunMode, $"runMode is not a known mode: {runMode}");
+            }
+
+            // ADR-0025 D2 (AB#884): a new feature is proven only by new tests in a test root; in a
+            // folder without one (the planner's own discovery) the run could never pass, so it is
+            // refused before anything is registered. Follow-ups that inherited the kind included.
+            if (kind == TaskKind.AddFeature && FeatureTasksEnabled && NoTestProjectRefusal(workingDir) is { } noTests)
+            {
+                logger.LogInformation("Run start rejected: no test project found for an \"add a feature\" task in {WorkingDir}.", LogText.Escape(workingDir));
+                return Result<RunAcceptedMessage>.Fail(RunErrorCodes.NoTestProject, noTests);
             }
 
             DomainContext domain = null;
@@ -329,6 +339,21 @@ namespace AQueen.App.Business.Run
                 Status = holder.Status,
                 Replayed = true,
             });
+        }
+
+        // The plain refusal for an "Add a feature" start in workingDir, or null when the planner's
+        // test-root discovery finds at least one test root there.
+        private static string NoTestProjectRefusal(string workingDir)
+        {
+            var roots = Planner.TestRootsGlob(workingDir, out var unreadableReason);
+            if (!string.IsNullOrEmpty(roots))
+            {
+                return null;
+            }
+
+            return roots is null
+                ? $"could not find a test project: {unreadableReason}"
+                : "This folder has no test project, so a new feature can't be proven. Add a test project, or choose Fix a bug.";
         }
 
         private static bool IsSameRequest(RunRecord holder, RunRequestDto request)
