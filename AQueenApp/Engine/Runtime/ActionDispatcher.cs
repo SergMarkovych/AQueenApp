@@ -145,9 +145,14 @@ public sealed class ActionDispatcher : IActionDispatcher
 
     // AB#874: under an add-only contract a write may not add a test-framework hook to a C# file
     // outside the test roots: in a single-project repo it would run before the old tests.
+    // AB#889: and may not create or change an F# or Visual Basic source.
     private async Task EnforceNoTestHookAsync(AgentAction action, ExecutionContract contract, TestEditSnapshot testEdits, string path, CancellationToken ct)
     {
-        if (TestEditRules.RootsOf(contract) is null || !path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+        if (TestEditRules.NonCSharpSourceViolation(contract, path) is { } nonCSharp)
+        {
+            throw new ContractViolationException("non-csharp-source", nonCSharp + ".");
+        }
+        if (TestEditRules.RootsOf(contract) is null || !TestEditRules.IsCSharpWrite(contract, path))
         {
             return;
         }
