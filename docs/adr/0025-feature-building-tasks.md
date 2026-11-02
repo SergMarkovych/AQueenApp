@@ -367,6 +367,22 @@ build-level red (rejected by Probe 1).
   after repeated attempts to change frozen files"). The count is `refusedEdits` on the
   `feature.proof` event and on Verify's evidence line; it never fails the proof. Every
   other rule, and these rules on "Fix a bug" or flag-off runs, still stop the run.
+
+  *As built (AB#894, 2026-11-02), "Add a feature" with the flag on only:* a C# file outside the
+  test roots that the syntax scanner counts test hooks in at run start is no longer frozen
+  outright, because the count has false positives (a repo's own attribute named like a hook,
+  `.Test` inside an inactive `#if`, error-recovered tokens). A write to it that leaves its count
+  at or below run start is dispatched; one that raises it is still refused (`test-hook`, "holds
+  test setup code and is frozen"). The edit is then a pending fact, read from the tree (the
+  file's run-start hash), not kept in memory, so a resume or a write that bypassed the tools
+  finds it the same way. The in-loop `edit-test` failure trigger leaves it to grading. At
+  grading the existing-tests criterion asks the run's assembly check (D8, AB#891) on the
+  old-suite run of the test command, which the tests-pass grading of that command shares: the
+  edit stands only when that check read the build and found no test hook changed since run
+  start, including no framework hook the edited file held at run start (changed or removed)
+  and no assembly-level hook attribute gone. Otherwise, and when the check could not run (no
+  run-start facts, a build that fails, an old-suite run that did not complete, no assembly
+  check at all), the criterion fails with the frozen reason and why the check did not vouch.
 - **Build and test configuration is frozen anywhere in the tree:** `*.props`,
   `*.targets`, `*.csproj`, `*.sln`, `*.slnx`, `*.runsettings`, `global.json`,
   `nuget.config`, `Directory.Packages.props`. That covers changes, deletions and new
@@ -662,7 +678,8 @@ the failing tests pass"):
     - round 2, also covered by AB#889: an alias chain of any length; a hook through a
       framework interface or base type (NUnit `ITestAction` at assembly level, an xUnit
       `BeforeAfterTestAttribute` subclass); a hook in tokens the parser skipped; a same-count
-      edit of a file that already had hooks (such files are frozen for the run);
+      edit of a file that already had hooks (such files were frozen for the run; since AB#894
+      the edit is dispatched and the assembly check below decides it at grading, see D2);
     - AB#891, the definitive check on the BUILT test assemblies (the syntax scanner stays the
       fast dispatch guard): at grading, the canary's build of the end state and the old-suite
       copy's build are read as metadata with their portable PDBs (no assembly is loaded) and
@@ -678,8 +695,11 @@ the failing tests pass"):
       type and member its build uses resolves as at run start (namespace-prefix shadowing and
       global-namespace helpers are refused, naming the binding that changed); a custom `Assert`
       that passes is now trusted. A missing PDB, an unreadable assembly or a build that fails
-      fails closed. The hooked-file freeze stays as it was (relaxing it needs the dispatcher and
-      the existing-files check to know the assembly check is on);
+      fails closed. AB#894 makes this check the authority for edits to files the syntax
+      scanner counted hooks in at run start (D2): such an edit stands only when the old-suite
+      copy's check finds no hook changed, the file held no framework hook at run start and no
+      assembly-level hook attribute is gone; a check that could not run refuses it
+      (`HookedFileEditTests`);
     - AB#891 round 1: a `#line` (other than `default` / `hidden`), `#line (...) - (...)` span or
       `#pragma checksum` directive the run adds to any C# file, test roots included, is refused
       at dispatch (recoverable, rule `source-map`) and fails grading against the step-0
@@ -702,6 +722,16 @@ the failing tests pass"):
   the backstop: a test written as the tests are must still fail on the copy, and the no-op
   reporter case is caught that way (AssemblyHookCheckTests). State that only makes a failing
   assertion pass for some inputs, and so still fails the canary's `1 == 2`, is not caught.
+- **Residual (AB#894).** The relaxed hooked-file freeze (D2) trusts what the assembly check
+  sees. An assembly-level attribute carries no source document, so one the edited file held is
+  tied to the edit only by being gone: an edit that keeps it and changes only code the
+  attribute names by `typeof` (an xUnit `AssemblyFixture` type in the same file, say) is not
+  refused, the same as such a type in a file with no hooks today. A custom `Assert` or trusted
+  attribute in the edited file is judged by the canary's binding check (AB#891), not here. A
+  NEW file holding a false positive (the repo's own `[AssemblyInitialize]`-named attribute) is
+  still refused at dispatch. While an edited hooked file is pending, every grading of the
+  existing-tests criterion (each `run_tests` step) runs the old-suite copy build if the
+  tests-pass grading did not already.
 - **Residual (AB#892).** The scratch covers only state reached through the `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_CLI_HOME` variables. Any absolute path the run can write that is shared
   between its processes defeats it: the proof copies themselves are made under the host's real

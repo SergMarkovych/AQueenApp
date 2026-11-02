@@ -56,8 +56,16 @@ public sealed class AssemblyHookReading
     // Null when no definition or assembly-level attribute outside the test roots hooks into a test
     // framework unless it was there at run start; otherwise a plain reason naming the first one.
     // Facts that could not be read, now or at run start, fail closed.
-    public string Violation()
+    public string Violation() => Violation([]);
+
+    // AB#894: hookedEdits: the C# files outside the test roots that had test hooks by syntax at run
+    // start and were changed or removed (TestEditSnapshot.HookedEdits), which this reading vouches
+    // for. Beyond Violation(): such an edit is refused when the file held a framework hook at run
+    // start, or when an assembly-level hook attribute that was there at run start is gone (it has
+    // no source file to tie it to the edit).
+    public string Violation(IReadOnlyCollection<string> hookedEdits)
     {
+        ArgumentNullException.ThrowIfNull(hookedEdits);
         if (Gate.RunStart.Failure is { } atStart)
         {
             return CannotRuleOut + "the test assemblies from the start of the task could not be read (" + atStart + ")";
@@ -65,6 +73,17 @@ public sealed class AssemblyHookReading
         if (Now.Failure is { } failure)
         {
             return CannotRuleOut + failure;
+        }
+
+        var edited = hookedEdits.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var held = Gate.RunStart.Definitions
+            .Where(d => d.Document is not null && edited.Contains(d.Document))
+            .OrderBy(d => d.Document, StringComparer.Ordinal)
+            .ThenBy(d => d.FullName, StringComparer.Ordinal)
+            .FirstOrDefault();
+        if (held is not null)
+        {
+            return $"'{held.Document}' holds test setup code ({held.FullName}, which hooks into the test framework ({held.Via})) and is frozen during a feature task; add new test files under {Folders(Gate.TestRoots)} instead";
         }
 
         var definitions = Gate.RunStart.Definitions.Select(d => d.Identity).ToHashSet(StringComparer.Ordinal);
@@ -86,9 +105,23 @@ public sealed class AssemblyHookReading
             .Where(a => !attributes.Contains(a.Identity))
             .OrderBy(a => a.Identity, StringComparer.Ordinal)
             .FirstOrDefault();
-        return attribute is null
+        if (attribute is not null)
+        {
+            return $"the assembly-level attribute {attribute.Attribute} in {attribute.Assembly} hooks into the test framework ({attribute.Via}) and was not there at the start of the task; test setup code belongs in test files under {Folders(Gate.TestRoots)}";
+        }
+        if (edited.Count == 0)
+        {
+            return null;
+        }
+
+        var now = Now.AssemblyAttributes.Select(a => a.Identity).ToHashSet(StringComparer.Ordinal);
+        var gone = Gate.RunStart.AssemblyAttributes
+            .Where(a => !now.Contains(a.Identity))
+            .OrderBy(a => a.Identity, StringComparer.Ordinal)
+            .FirstOrDefault();
+        return gone is null
             ? null
-            : $"the assembly-level attribute {attribute.Attribute} in {attribute.Assembly} hooks into the test framework ({attribute.Via}) and was not there at the start of the task; test setup code belongs in test files under {Folders(Gate.TestRoots)}";
+            : $"the assembly-level attribute {gone.Attribute} in {gone.Assembly} hooks into the test framework ({gone.Via}) and is gone since the start of the task, while '{hookedEdits.Order(StringComparer.Ordinal).First()}', which had test setup code then, was changed; files with test setup code outside the test folders are frozen during a feature task";
     }
 
     // (c) Null when every test assembly the --no-build run of the copy names in its output

@@ -1812,7 +1812,7 @@ public sealed class IdeAnt : IExecutionAnt
                 : criterion.Check switch
                 {
                     ExitCodeCheck exitCode => criterionCommands.FailureOf(exitCode),
-                    ExistingFilesUnchangedCheck existing => CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir),
+                    ExistingFilesUnchangedCheck existing => await CriteriaEvaluator.ExistingFilesFailureAsync(existing, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false),
                     _ => null,
                 };
             results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail, reason));
@@ -1837,8 +1837,9 @@ public sealed class IdeAnt : IExecutionAnt
             {
                 return true;
             }
+            // AB#894: an edit to a file with test hooks at run start is left to grading.
             if (condition.Trigger is ExistingFilesUnchangedCheck existing
-                && CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir) is not null)
+                && CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir, out _) is not null)
             {
                 return true;
             }
