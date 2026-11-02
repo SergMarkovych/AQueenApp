@@ -676,16 +676,21 @@ public sealed class Planner
     // holds production code too, so its root is its top-level tests folder (the folder the layout
     // rule above treats as tests), and nothing when it has none. "" when there is no test root,
     // null when the layout cannot be read; either way the run gets no add-only allowance.
-    internal static string TestRootsGlob(string workingDir) => TestRootsGlob(workingDir, out _);
+    internal static string TestRootsGlob(string workingDir) => DiscoverTestRoots(workingDir).Glob;
 
-    // AB#884: the same discovery, with why the layout could not be read when the glob is null, so
-    // the run start can refuse an "Add a feature" task in plain words.
-    internal static string TestRootsGlob(string workingDir, out string unreadableReason)
+    // AB#884: the result of the test-root discovery. Glob as TestRootsGlob; UnreadableReason says
+    // why when Glob is null; RootTestProjectWithoutTestsFolder when a test project at the
+    // working-dir root has no tests folder, so it gave no root.
+    internal sealed record TestRootDiscovery(string Glob, string UnreadableReason, bool RootTestProjectWithoutTestsFolder);
+
+    // AB#884: the one test-root discovery, with enough detail for the run start to refuse an
+    // "Add a feature" task in plain words.
+    internal static TestRootDiscovery DiscoverTestRoots(string workingDir)
     {
-        unreadableReason = null;
         try
         {
             var roots = new SortedSet<string>(StringComparer.Ordinal);
+            var rootProjectWithoutTestsFolder = false;
             foreach (var project in DiscoverProjects(workingDir).Where(IsTestProject))
             {
                 if (project.RelativeDir is not ("." or ""))
@@ -701,24 +706,25 @@ public sealed class Planner
                 {
                     roots.Add(testsDir + "/**");
                 }
+                else
+                {
+                    rootProjectWithoutTestsFolder = true;
+                }
             }
 
             if (roots.Any(r => r[..^"/**".Length].Contains(',', StringComparison.Ordinal)))
             {
-                unreadableReason = "a test project's folder name contains a comma";
-                return null;
+                return new TestRootDiscovery(null, "a test project's folder name contains a comma", rootProjectWithoutTestsFolder);
             }
-            return string.Join(',', roots);
+            return new TestRootDiscovery(string.Join(',', roots), null, rootProjectWithoutTestsFolder);
         }
         catch (IOException)
         {
-            unreadableReason = "a project file or folder could not be read";
-            return null;
+            return new TestRootDiscovery(null, "a project file or folder could not be read", false);
         }
         catch (UnauthorizedAccessException)
         {
-            unreadableReason = "access to part of the folder was denied";
-            return null;
+            return new TestRootDiscovery(null, "access to part of the folder was denied", false);
         }
     }
 

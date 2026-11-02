@@ -345,14 +345,19 @@ namespace AQueen.App.Business.Run
         // test-root discovery finds at least one test root there.
         private static string NoTestProjectRefusal(string workingDir)
         {
-            var roots = Planner.TestRootsGlob(workingDir, out var unreadableReason);
-            if (!string.IsNullOrEmpty(roots))
+            var discovery = Planner.DiscoverTestRoots(workingDir);
+            if (!string.IsNullOrEmpty(discovery.Glob))
             {
                 return null;
             }
 
-            return roots is null
-                ? $"could not find a test project: {unreadableReason}"
+            if (discovery.Glob is null)
+            {
+                return $"could not find a test project: {discovery.UnreadableReason}";
+            }
+
+            return discovery.RootTestProjectWithoutTestsFolder
+                ? "This folder's test project has no tests/ folder for new test files, so a new feature can't be proven. Add a tests/ folder or a separate test project, or choose Fix a bug."
                 : "This folder has no test project, so a new feature can't be proven. Add a test project, or choose Fix a bug.";
         }
 

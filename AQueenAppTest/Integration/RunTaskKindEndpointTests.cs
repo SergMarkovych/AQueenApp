@@ -185,6 +185,29 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual(0, RunsIn(_root));
         }
 
+        // A root project that references a test framework but has no tests/ folder gives no test
+        // root: the refusal says what is missing there rather than "no test project".
+        [TestMethod]
+        public async Task PostRun_AddFeatureWithARootTestProjectWithoutATestsFolder_Returns400_SayingWhatIsMissing()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            Write(_root, "App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>");
+            Write(_root, "CalcTests.cs", "class CalcTests { }");
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("add a discount code", TaskKindNames.AddFeature));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.NoTestProject, error.Code);
+            Assert.AreEqual(
+                "This folder's test project has no tests/ folder for new test files, so a new feature can't be proven. Add a tests/ folder or a separate test project, or choose Fix a bug.",
+                error.Message);
+            Assert.AreEqual(0, RunsIn(_root));
+        }
+
         [TestMethod]
         public async Task PostRun_AddFeatureInAFolderWithATestProject_IsAccepted()
         {
