@@ -1,3 +1,4 @@
+using AQueen.App.BackgroundTasks;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Repair;
 using AQueen.Types.Configurations;
@@ -76,11 +77,10 @@ public static partial class ServicesExtensions
 
         // AB#838: how old a run still Pending at boot may be and still be re-enqueued. A
         // misspelled key would silently fall back to the default, so it crashes startup.
+        // AB#882: so does a MaxResumes below 1; the validator names the bad setting.
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<RunResumptionOptions>, RunResumptionOptionsValidator>());
         services.AddOptions<RunResumptionOptions>()
             .Bind(configuration.GetSection(RunResumptionOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
-            .Validate(
-                options => RunResumptionOptions.Validate(options) is null,
-                $"{RunResumptionOptions.SectionName}:{nameof(RunResumptionOptions.PendingRequeueWindow)} must be between 0 and {RunResumptionOptions.MaxPendingRequeueWindow.TotalDays} days.")
             .ValidateOnStart();
 
         // AB#818: what an aqueen-fixture.json may copy and run. Same fail-loud shape

@@ -81,6 +81,12 @@ namespace AQueen.Tests.Data.Runs
             Assert.IsNull(resumedRecord.Pause);
             index.MarkRunning(running.RunId);
 
+            // AB#882: the resume count goes up to the cap and stops there.
+            Assert.IsTrue(index.TryCountResume(running.RunId, 1));
+            Assert.IsFalse(index.TryCountResume(running.RunId, 1));
+            Assert.AreEqual(1, index.Get(running.RunId).ResumeCount);
+            Assert.IsFalse(index.TryCountResume("nonexistent", 1));
+
             // AB#839: the acceptance summary is written before the run completes and survives it.
             var accepted = new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.Passed, true);
             Assert.IsTrue(index.RecordAcceptance(completed.RunId, accepted));
