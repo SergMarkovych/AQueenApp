@@ -12,9 +12,14 @@ public interface IAssemblyHookCheck
     // holds: a copy that cannot be made or does not build gives facts with a Failure.
     Task<AssemblyHookFacts> CaptureRunStartAsync(string testCommand, string workingDir, string testRoots, TimeSpan timeout, CancellationToken ct);
 
-    // The facts of a host copy that was already built (the canary's, the old-suite run's). tree:
-    // the copy's working dir. ignoredDir: a host-owned source folder whose definitions are not the
-    // tree's (the canary's own tests), null for none.
+    // Builds a host copy (the canary's, the old-suite run's) with `dotnet build` for the test
+    // command and reads it, before any test of it runs; the caller then runs the command with
+    // --no-build. tree: the copy's working dir. ignoredDir: a host-owned source folder whose
+    // definitions are not the tree's (the canary's own tests), null for none. A command that
+    // cannot be built on its own, or a build that fails, gives facts with a Failure.
+    Task<AssemblyHookFacts> BuildAndReadAsync(string testCommand, string tree, string testRoots, string ignoredDir, TimeSpan timeout, CancellationToken ct);
+
+    // The facts of a copy's build output as it is now.
     AssemblyHookFacts Read(string tree, string testRoots, string ignoredDir);
 }
 
@@ -27,7 +32,8 @@ public sealed record AssemblyHookFacts(
     string Failure,
     IReadOnlyList<HookDefinition> Definitions,
     IReadOnlyList<HookAttribute> AssemblyAttributes,
-    IReadOnlyList<TypeBinding> Bindings)
+    IReadOnlyList<TypeBinding> Bindings,
+    IReadOnlyList<string> Assemblies = null)
 {
     public static AssemblyHookFacts Unavailable(string failure) => new(failure, [], [], []);
 }

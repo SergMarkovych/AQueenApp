@@ -216,8 +216,16 @@ internal sealed class CriterionCommands
             return new CriterionRun(-1, false, "the tree without the run's new test files could not be copied: " + failure);
         }
 
-        var run = await RunAsync(launcher, AssertionCanary.WithoutBuildSwitches(command), copy.Tree, timeout, ct).ConfigureAwait(false);
-        return hooks is null ? run : run with { HookViolation = hooks.Read(copy.Tree, null).Violation() };
+        if (hooks is null)
+        {
+            return await RunAsync(launcher, AssertionCanary.WithoutBuildSwitches(command), copy.Tree, timeout, ct).ConfigureAwait(false);
+        }
+
+        // AB#891: build and read the copy before any of its code runs, then run it unbuilt, and
+        // check that the assemblies it ran are the ones read.
+        var reading = await hooks.BuildAndReadAsync(command, copy.Tree, null, timeout, ct).ConfigureAwait(false);
+        var (run, outcome) = await RunCapturingAsync(launcher, AssertionCanary.WithoutBuildSwitches(command) + " --no-build", copy.Tree, timeout, ct).ConfigureAwait(false);
+        return run with { HookViolation = reading.Violation() ?? reading.Ran(outcome?.Stdout) };
     }
 
     public async Task<bool> PassesAsync(ExitCodeCheck check, CancellationToken ct)
@@ -286,14 +294,15 @@ internal sealed class CriterionCommands
         // Per tree generation (AB#881): an edit after this grading makes the next one run again.
         var oldRun = await _oldSuiteRuns.GetOrRunAsync(command, t => _oldSuite(check.Command.Trim(), t), ct).ConfigureAwait(false);
 
-        if (BaselineShortfall(oldRun, check.Expected, listing, _suite.StartRunFor(command)) is { } oldShortfall)
+        // AB#891: that build holds no test setup code outside the test roots it did not have at
+        // run start (first: a copy that could not be read also runs no test).
+        if (oldRun.HookViolation is { } hook)
         {
-            return Fail(command, "with the test files this run added taken out, the old tests do not hold: " + oldShortfall);
+            return Fail(command, hook);
         }
 
-        // AB#891: and that build holds no test setup code outside the test roots it did not have
-        // at run start.
-        return oldRun.HookViolation is not { } hook || Fail(command, hook);
+        return BaselineShortfall(oldRun, check.Expected, listing, _suite.StartRunFor(command)) is not { } oldShortfall
+            || Fail(command, "with the test files this run added taken out, the old tests do not hold: " + oldShortfall);
     }
 
     // AB#868: the assertion canary of this check's command in the current tree generation, null

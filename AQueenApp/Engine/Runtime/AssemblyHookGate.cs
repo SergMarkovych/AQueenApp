@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace AQueen.App.Engine.Runtime;
 
 // AB#891: one add-only run's assembly check: its journaled run-start facts and test roots. The
@@ -21,7 +23,12 @@ public sealed class AssemblyHookGate
 
     public string TestRoots { get; }
 
-    public AssemblyHookReading Read(string tree, string ignoredDir) => new(this, Check.Read(tree, TestRoots, ignoredDir));
+    public AssemblyHookReading Read(string tree, string ignoredDir) => new(this, Check.Read(tree, TestRoots, ignoredDir), tree);
+
+    // Builds the copy for testCommand and reads it before any of its tests run; the caller runs
+    // the command with --no-build afterwards and passes its output to AssemblyHookReading.Ran.
+    public async Task<AssemblyHookReading> BuildAndReadAsync(string testCommand, string tree, string ignoredDir, TimeSpan timeout, CancellationToken ct)
+        => new(this, await Check.BuildAndReadAsync(testCommand, tree, TestRoots, ignoredDir, timeout, ct).ConfigureAwait(false), tree);
 }
 
 // One read of a built copy, judged against run start.
@@ -29,10 +36,17 @@ public sealed class AssemblyHookReading
 {
     private const string CannotRuleOut = "test setup code outside the test folders cannot be ruled out: ";
 
-    internal AssemblyHookReading(AssemblyHookGate gate, AssemblyHookFacts now)
+    // "Test run for <path>.dll (<framework>)": the line `dotnet test` writes for each test assembly
+    // it runs, before any of its tests.
+    private static readonly Regex TestRunFor = new(@"^\s*Test run for (?<path>.+?\.dll) \(", RegexOptions.CultureInvariant | RegexOptions.Multiline | RegexOptions.ExplicitCapture, TimeSpan.FromSeconds(1));
+
+    private readonly string _tree;
+
+    internal AssemblyHookReading(AssemblyHookGate gate, AssemblyHookFacts now, string tree = null)
     {
         Gate = gate;
         Now = now;
+        _tree = tree;
     }
 
     public AssemblyHookGate Gate { get; }
@@ -75,6 +89,36 @@ public sealed class AssemblyHookReading
         return attribute is null
             ? null
             : $"the assembly-level attribute {attribute.Attribute} in {attribute.Assembly} hooks into the test framework ({attribute.Via}) and was not there at the start of the task; test setup code belongs in test files under {Folders(Gate.TestRoots)}";
+    }
+
+    // (c) Null when every test assembly the --no-build run of the copy names in its output
+    // ("Test run for ...") is one this reading read; otherwise why not. An output naming none fails
+    // too: what ran cannot be told. Only meaningful when the facts were read (else Violation fails).
+    public string Ran(string output)
+    {
+        if (Now.Failure is not null)
+        {
+            return null;
+        }
+
+        var ran = TestRunFor.Matches(output ?? string.Empty).Select(m => m.Groups["path"].Value.Trim()).ToList();
+        if (ran.Count == 0)
+        {
+            return CannotRuleOut + "the test run's output names no test assembly it ran, so it cannot be told that the assemblies read are the ones tested";
+        }
+
+        var read = new HashSet<string>(Now.Assemblies ?? [], StringComparer.OrdinalIgnoreCase);
+        foreach (var path in ran)
+        {
+            var relative = _tree is not null && Path.IsPathFullyQualified(path)
+                ? Path.GetRelativePath(_tree, Path.GetFullPath(path)).Replace('\\', '/')
+                : path.Replace('\\', '/');
+            if (!read.Contains(relative))
+            {
+                return CannotRuleOut + $"the test run ran '{relative}', which is not among the assemblies built from the tree that were read";
+            }
+        }
+        return null;
     }
 
     // Null when the type is bound exactly as it was at run start (every type and member it, and

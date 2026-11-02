@@ -97,6 +97,7 @@ internal sealed class AssemblyHookReader : IDisposable
             return AssemblyHookFacts.Unavailable("no built test assembly was found (the build wrote no .deps.json)");
         }
 
+        var paths = new List<string>();
         foreach (var depsFile in deps)
         {
             foreach (var path in ProjectAssemblies(depsFile))
@@ -106,6 +107,7 @@ internal sealed class AssemblyHookReader : IDisposable
                     return AssemblyHookFacts.Unavailable($"'{Relative(depsFile)}' lists '{Relative(path)}' as built from the tree, but it is not in the build output");
                 }
 
+                paths.Add(Relative(path));
                 var module = Open(path);
                 _treeBuilt.Add(module.Name);
                 if (!built.Any(b => string.Equals(b.Name, module.Name, StringComparison.OrdinalIgnoreCase) && b.Mvid == module.Mvid))
@@ -113,6 +115,12 @@ internal sealed class AssemblyHookReader : IDisposable
                     built.Add(module);
                 }
             }
+        }
+
+        // (b) a build that lists no assembly as built from the tree cannot be read: fail closed.
+        if (built.Count == 0)
+        {
+            return AssemblyHookFacts.Unavailable("no assembly built from the tree is listed in the build output");
         }
 
         var definitions = new Dictionary<string, HookDefinition>(StringComparer.Ordinal);
@@ -127,7 +135,8 @@ internal sealed class AssemblyHookReader : IDisposable
             null,
             [.. definitions.Values.OrderBy(d => d.Identity, StringComparer.Ordinal)],
             [.. attributes.Values.OrderBy(a => a.Identity, StringComparer.Ordinal)],
-            [.. bindings.OrderBy(b => b.Key.Item1, StringComparer.Ordinal).ThenBy(b => b.Key.Item2, StringComparer.Ordinal).Select(b => new TypeBinding(b.Key.Item1, b.Key.Item2, [.. b.Value]))]);
+            [.. bindings.OrderBy(b => b.Key.Item1, StringComparer.Ordinal).ThenBy(b => b.Key.Item2, StringComparer.Ordinal).Select(b => new TypeBinding(b.Key.Item1, b.Key.Item2, [.. b.Value]))],
+            [.. paths.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)]);
     }
 
     private void Analyze(Module module, Dictionary<string, HookDefinition> definitions, Dictionary<string, HookAttribute> attributes, Dictionary<(string, string), SortedSet<string>> bindings)

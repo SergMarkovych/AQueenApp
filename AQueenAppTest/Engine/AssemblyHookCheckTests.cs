@@ -208,6 +208,131 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(verdict.Reason, "'src/Shadow.cs' defines SampleProject.Microsoft.VisualStudio.TestTools.UnitTesting.TestMethodAttribute, which hooks into the test framework");
         }
 
+        // --- round 1: #line / #pragma checksum forge the PDB evidence ---
+
+        // Critic repro 1: a src hook whose #line points at an existing test file reads, in the PDB,
+        // as that test file with its real hash. Refused at dispatch (recoverable) and at grading.
+        [TestMethod]
+        [DataRow("src/Setup.cs", "#line 1 \"../tests/CalculatorTests.cs\"\nnamespace SampleProject;\n\npublic static class Hooky\n{\n    public static int Reset() => 42;\n}\n", "#line 1 \"../tests/CalculatorTests.cs\"", DisplayName = "#line onto an existing test file")]
+        [DataRow("tests/Feature/New.cs", "#line 1 \"x.txt\"\n#pragma checksum \"x.txt\" \"{8829d00f-11b8-4213-878b-770e8597ac16}\" \"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\"\nnamespace SampleProject;\n\npublic static class Y { }\n", "#line 1 \"x.txt\"", DisplayName = "critic repro 2: #line + forged #pragma checksum, in a test root")]
+        [DataRow("src/Span.cs", "namespace SampleProject;\n\npublic static class S\n{\n#line (1, 1) - (1, 10) \"../tests/CalculatorTests.cs\"\n    public static int A() => 1;\n}\n", "#line (1, 1) - (1, 10) \"../tests/CalculatorTests.cs\"", DisplayName = "#line span directive")]
+        [DataRow("src/Checksum.cs", "#pragma checksum \"src/Checksum.cs\" \"{8829d00f-11b8-4213-878b-770e8597ac16}\" \"00\"\nnamespace SampleProject;\n\npublic static class C { }\n", "#pragma checksum \"src/Checksum.cs\" \"{8829d00f-11b8-4213-878b-770e8597ac16}\" \"00\"", DisplayName = "#pragma checksum alone")]
+        [DataRow("src/Hidden.cs", "namespace SampleProject;\n\npublic static class H\n{\n#if !NET\n    public static int B() => 0;\n#else\n#line 5 \"../tests/CalculatorTests.cs\"\n    public static int B() => 1;\n#endif\n}\n", "#line 5 \"../tests/CalculatorTests.cs\"", DisplayName = "#line in a region the scanner's parse leaves inactive")]
+        public async Task AddedSourceMapDirective_IsRefusedAtDispatch_AndFailsGrading(string path, string content, string directive)
+        {
+            UseMSTest(AttributeHelpers);
+            var (contract, snapshot, runStart) = AddOnlySnapshot();
+
+            var refused = await Assert.ThrowsExactlyAsync<AQueen.App.Engine.Exceptions.ContractViolationException>(
+                () => FeatureTestEditPolicyTests.Dispatcher(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)).DispatchAsync(FeatureTestEditPolicyTests.Create(path, content), contract, snapshot, CancellationToken.None));
+            Write(path, content);
+            var failure = CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, _workingDir);
+
+            Assert.AreEqual("source-map", refused.Rule);
+            StringAssert.Contains(refused.Message, $"'{path}' adds the directive '{directive}'");
+            StringAssert.Contains(failure, $"'{path}' adds the directive '{directive}'", "a write that bypassed the write tools is caught at grading");
+        }
+
+        // A #line the file had at run start stays allowed, and #line default / hidden are allowed.
+        [TestMethod]
+        public async Task SourceMapDirective_PresentAtRunStart_OrDefaultOrHidden_StaysAllowed()
+        {
+            UseMSTest(AttributeHelpers);
+            const string Generated = "namespace SampleProject;\n\npublic static class Gen\n{\n#line 10 \"Gen.tt\"\n    public static int V() => 1;\n#line default\n}\n";
+            Write("src/Gen.cs", Generated);
+            var (contract, snapshot, runStart) = AddOnlySnapshot();
+            var dispatcher = FeatureTestEditPolicyTests.Dispatcher(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature));
+
+            await dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Replace("src/Gen.cs", "=> 1;", "=> 2;"), contract, snapshot, CancellationToken.None);
+            await dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Create("src/Plain.cs", "namespace SampleProject;\n\npublic static class P\n{\n#line hidden\n    public static int V() => 1;\n#line default\n}\n"), contract, snapshot, CancellationToken.None);
+
+            StringAssert.Contains(await File.ReadAllTextAsync(Path.Combine(_workingDir, "src", "Gen.cs")), "=> 2;");
+            Assert.IsNull(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, _workingDir));
+        }
+
+        // --- round 1: build output read before any tree code runs in the copy ---
+
+        // Critic repro: code reached by the old tests rewrites the copy's .deps.json ("project" ->
+        // "reference") so a read after the run finds nothing built from the tree. The read now
+        // happens between the build and the --no-build run, so the hook is still named.
+        [TestMethod]
+        public async Task TreeCodeRewritingDepsJson_DuringTheRun_CannotHideAHook()
+        {
+            UseMSTest(AttributeHelpers);
+            var (snapshot, gate) = await AddOnlyRunAsync();
+            Write("src/Boot.cs",
+                $"using {Mstest};\n\nnamespace SampleProject;\n\n[TestClass]\npublic class Boot\n{{\n    [AssemblyInitialize]\n    public static void Init(TestContext context)\n    {{\n"
+                + "        foreach (var deps in Directory.GetFiles(AppContext.BaseDirectory, \"*.deps.json\"))\n        {\n"
+                + "            File.WriteAllText(deps, File.ReadAllText(deps).Replace(\"\\\"type\\\": \\\"project\\\"\", \"\\\"type\\\": \\\"reference\\\"\", StringComparison.Ordinal));\n"
+                + "        }\n    }\n}\n");
+
+            var run = await OldSuiteAsync(snapshot, gate);
+
+            StringAssert.Contains(run.HookViolation, "'src/Boot.cs' defines SampleProject.Boot, which hooks into the test framework");
+        }
+
+        // (b) a build output that lists no assembly built from the tree fails closed.
+        [TestMethod]
+        public void DepsJsonWithNoProjectLibrary_FailsClosed()
+        {
+            Write("bin/App.deps.json",
+                "{\"runtimeTarget\":{\"name\":\".NETCoreApp,Version=v10.0\"},\"targets\":{\".NETCoreApp,Version=v10.0\":{\"App/1.0.0\":{\"runtime\":{\"App.dll\":{}}}}},"
+                + "\"libraries\":{\"App/1.0.0\":{\"type\":\"reference\"}}}");
+
+            var facts = new AssemblyHookCheck(ProcessLauncher.Shared).Read(_workingDir, Roots, null);
+
+            Assert.AreEqual("no assembly built from the tree is listed in the build output", facts.Failure);
+        }
+
+        // (c) every test assembly the run names must be one that was read.
+        [TestMethod]
+        public void TestRunOfAnAssemblyNotRead_FailsClosed()
+        {
+            var tree = Path.Combine(_root, "copy");
+            var facts = new AssemblyHookFacts(null, [], [], [], ["bin/Debug/net10.0/App.dll"]);
+            var reading = new AssemblyHookReading(Gate(facts), facts, tree);
+            string RunOf(string dll) => $"Build started\nTest run for {Path.Combine(tree, "bin", "Debug", "net10.0", dll)} (.NETCoreApp,Version=v10.0)\nPassed!";
+
+            Assert.IsNull(reading.Ran(RunOf("App.dll")));
+            StringAssert.Contains(reading.Ran(RunOf("Other.dll")), "the test run ran 'bin/Debug/net10.0/Other.dll', which is not among the assemblies built from the tree that were read");
+            StringAssert.Contains(reading.Ran("Passed!"), "the test run's output names no test assembly it ran");
+        }
+
+        [TestMethod]
+        [DataRow("dotnet test", "dotnet build")]
+        [DataRow("dotnet test --no-build --no-restore", "dotnet build")]
+        [DataRow("dotnet test tests/App.Tests.csproj -c Release --filter \"FullyQualifiedName~A|B\" -p:X=1", "dotnet build tests/App.Tests.csproj -c Release -p:X=1")]
+        [DataRow("dotnet test --blame", null)]
+        [DataRow("dotnet test --settings x.runsettings", null)]
+        [DataRow("npm test", null)]
+        public void BuildCommandOf_KeepsTheProjectAndBuildOptionsOnly(string testCommand, string expected)
+            => Assert.AreEqual(expected, AssemblyHookCheck.BuildCommandOf(testCommand));
+
+        // --- round 1 should-fix, recorded: binding trust follows static call tokens only ---
+
+        // A [ModuleInitializer] in a new src file swaps the unchanged Assert's reporter for a no-op.
+        // The binding is unchanged (the static check cannot see it), but the canary's must-fail
+        // test written as the tests are now passes, so the canary does not hold.
+        [TestMethod]
+        public async Task NoOpReporterSwappedByAModuleInitializer_IsCaughtByTheCanarysMustFailTest()
+        {
+            UseMSTest("namespace SampleProject.Tests\n{\n    public static class Assert\n    {\n"
+                + $"        public static System.Action<string> Reporter = m => throw new global::{Mstest}.AssertFailedException(m);\n\n"
+                + "        public static void AreEqual<T>(T expected, T actual)\n        {\n"
+                + "            if (!System.Collections.Generic.EqualityComparer<T>.Default.Equals(expected, actual)) Reporter(\"not equal\");\n        }\n    }\n\n"
+                + GlobalCheckAttribute + "}\n");
+            var (contract, snapshot, gate) = await AddOnlyRunWithContractAsync();
+            Write("src/Quiet.cs",
+                "namespace SampleProject;\n\ninternal static class Quiet\n{\n    [System.Runtime.CompilerServices.ModuleInitializer]\n"
+                + "    internal static void Init() => SampleProject.Tests.Assert.Reporter = _ => { };\n}\n");
+
+            var verdict = await CanaryAsync(contract, snapshot, gate);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.Contains(verdict.Reason, "test written as the tests are, in namespace SampleProject.Tests, did not fail");
+            Assert.IsFalse(verdict.Reason.Contains("bound differently", StringComparison.Ordinal), "the binding is unchanged; the must-fail test is what catches it: " + verdict.Reason);
+        }
+
         // --- passes ---
 
         // The suite's own Assert in an unchanged file, bound as at run start, is trusted now: the
@@ -416,6 +541,16 @@ namespace AQueen.Tests.Engine
 
         private static AssemblyHookGate Gate(AssemblyHookFacts runStart) => new(new CountingCheck(), runStart, Roots);
 
+        private (ExecutionContract Contract, TestEditSnapshot Snapshot, FileBaseline RunStart) AddOnlySnapshot()
+        {
+            var contract = FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)).Plan("g", _workingDir, Ulid.New());
+            var runStart = IdeAnt.CaptureRunStartFiles(contract, _workingDir);
+            return (contract, TestEditSnapshot.From(contract, runStart), runStart);
+        }
+
+        private static ExistingFilesUnchangedCheck Freeze(ExecutionContract contract)
+            => (ExistingFilesUnchangedCheck)contract.SuccessCriteria.Single(c => c.Id == Planner.ExistingTestsUnchangedId).Check;
+
         private async Task<(TestEditSnapshot Snapshot, AssemblyHookGate Gate)> AddOnlyRunAsync()
         {
             var (_, snapshot, gate) = await AddOnlyRunWithContractAsync();
@@ -489,6 +624,9 @@ namespace AQueen.Tests.Engine
                 Interlocked.Increment(ref _captures);
                 return Task.FromResult(new AssemblyHookFacts(null, [], [], []));
             }
+
+            public Task<AssemblyHookFacts> BuildAndReadAsync(string testCommand, string tree, string testRoots, string ignoredDir, TimeSpan timeout, CancellationToken ct)
+                => Task.FromResult(Read(tree, testRoots, ignoredDir));
 
             public AssemblyHookFacts Read(string tree, string testRoots, string ignoredDir)
             {

@@ -158,6 +158,13 @@ public sealed class ActionDispatcher : IActionDispatcher
         }
 
         var content = await ContentAfterAsync(action, contract.Environment.WorkingDir, path, ct).ConfigureAwait(false);
+
+        // AB#891: no #line / #pragma checksum directive the file did not have at run start.
+        if (TestEditRules.SourceMapViolation(contract, testEdits, path, content) is { } sourceMap)
+        {
+            throw new ContractViolationException("source-map", sourceMap + ".");
+        }
+
         var violation = _testEdits is null
             ? TestEditRules.TestHookViolation(contract, testEdits, path, content)
             : _testEdits.TestHookViolation(contract, testEdits, path, content);

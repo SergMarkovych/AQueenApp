@@ -680,7 +680,22 @@ the failing tests pass"):
       that passes is now trusted. A missing PDB, an unreadable assembly or a build that fails
       fails closed. The hooked-file freeze stays as it was (relaxing it needs the dispatcher and
       the existing-files check to know the assembly check is on);
+    - AB#891 round 1: a `#line` (other than `default` / `hidden`), `#line (...) - (...)` span or
+      `#pragma checksum` directive the run adds to any C# file, test roots included, is refused
+      at dispatch (recoverable, rule `source-map`) and fails grading against the step-0
+      snapshot, so the PDB's documents and hashes cannot be forged; one a file had at run start
+      stays allowed. Each copy is built with `dotnet build`, read, and only then run with
+      `--no-build`, so no code from the tree has run in it when its output is read (code that
+      rewrites `*.deps.json` during the run cannot hide anything); a build listing no assembly
+      built from the tree, or a run naming a test assembly that was not read, fails closed;
   - zero tests discovered at the end.
+- **Residual (AB#891).** Binding trust follows the static call tokens of a trusted type's IL
+  (and the tree code they reach). Virtual or interface dispatch, and static state that code in
+  a new file sets (a `[ModuleInitializer]` that swaps a trusted Assert's reporter for a no-op,
+  say), do not change those tokens and are not seen by it. The canary's must-fail tests are
+  the backstop: a test written as the tests are must still fail on the copy, and the no-op
+  reporter case is caught that way (AssemblyHookCheckTests). State that only makes a failing
+  assertion pass for some inputs, and so still fails the canary's `1 == 2`, is not caught.
 - **No regression:** A01-A20 pass^k and the false-pass rate under `Live` with the flag
   on are not worse than under `Off`, and the fix-kind prompts match the golden copies.
 

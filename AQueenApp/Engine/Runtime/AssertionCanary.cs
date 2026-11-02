@@ -353,10 +353,25 @@ internal static class AssertionCanary
             return NotHeld($"the assertion canary timed out after {timeout}", notes);
         }
 
+        // AB#891: an add-only run builds the copy (the end state plus the canary's own tests, whose
+        // folder is left out of the reading) and reads it against its run-start build before any
+        // code of it runs; the canary then runs unbuilt.
+        AssemblyHookReading hooks = null;
+        if (trust.Hooks is { } gate)
+        {
+            hooks = await gate.BuildAndReadAsync(command, tree, Path.Combine(realBase, "canary"), left, ct).ConfigureAwait(false);
+            left = timeout - clock.Elapsed;
+            if (left <= TimeSpan.Zero)
+            {
+                return NotHeld($"the assertion canary timed out after {timeout}", notes);
+            }
+        }
+
         var resultsDir = Path.Combine(realBase, "results");
         Directory.CreateDirectory(resultsDir);
         var trxPrefix = Guid.NewGuid().ToString("N");
-        var bounded = $"{CanaryCommand(command, tests.Select(t => t.FullyQualifiedName))} --logger \"trx;LogFilePrefix={trxPrefix}\" --results-directory \"{resultsDir}\"";
+        var noBuild = hooks is null ? string.Empty : " --no-build";
+        var bounded = $"{CanaryCommand(command, tests.Select(t => t.FullyQualifiedName))}{noBuild} --logger \"trx;LogFilePrefix={trxPrefix}\" --results-directory \"{resultsDir}\"";
         var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(bounded, tree, left), ct).ConfigureAwait(false);
         if (outcome.TimedOut)
         {
@@ -364,11 +379,8 @@ internal static class AssertionCanary
         }
 
         var results = ReadResults(Directory.GetFiles(resultsDir, trxPrefix + "*.trx"));
-
-        // AB#891: an add-only run also reads the copy's build (the end state plus the canary's own
-        // tests, whose folder is left out) against its run-start build.
-        var hooks = trust.Hooks?.Read(tree, Path.Combine(realBase, "canary"));
-        return Grade(tests, results, outcome.ExitCode, notes, sources, repoAssemblies, fileTrust, hooks);
+        var hookViolation = hooks is null ? null : hooks.Violation() ?? hooks.Ran(outcome.Stdout);
+        return Grade(tests, results, outcome.ExitCode, notes, sources, repoAssemblies, fileTrust, hooks, hookViolation);
     }
 
     // The command with its own filter and no-build / no-restore switches dropped (the copy has
@@ -389,7 +401,7 @@ internal static class AssertionCanary
 
     // Every canary test must have run and failed, and every probed name must resolve to the
     // framework's assembly. results: each TRX result's names, outcome and error message.
-    private static CanaryVerdict Grade(IReadOnlyList<CanaryTest> tests, IReadOnlyList<TrxResult> results, int exitCode, IReadOnlyList<string> notes, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust, AssemblyHookReading hooks)
+    private static CanaryVerdict Grade(IReadOnlyList<CanaryTest> tests, IReadOnlyList<TrxResult> results, int exitCode, IReadOnlyList<string> notes, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust, AssemblyHookReading hooks, string hookViolation)
     {
         TrxResult ResultOf(CanaryTest test) => results.FirstOrDefault(r => r.Names.Any(n => n.Contains(test.Token, StringComparison.Ordinal)));
 
@@ -435,7 +447,6 @@ internal static class AssertionCanary
         }
 
         // AB#891: test setup code outside the test roots, read from the copy's build.
-        var hookViolation = hooks?.Violation();
         if (problems.Count == 0 && ownTypes.Count == 0 && hookViolation is null)
         {
             return new CanaryVerdict(CanaryOutcome.Held, null, notes);

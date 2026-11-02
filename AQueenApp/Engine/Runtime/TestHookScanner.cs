@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -30,6 +31,10 @@ internal static class TestHookScanner
 
     private static readonly CSharpParseOptions ParseOptions = new(LanguageVersion.Preview, DocumentationMode.None);
 
+    private static readonly Regex InactiveSourceMap = new(@"^\s*#\s*(?:line\b(?!\s*(?:default|hidden)\b)|pragma\s+checksum\b)", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
+    private static readonly Regex Whitespace = new(@"\s+", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
     private static readonly SyntaxKind[] UsePrefixes =
         [SyntaxKind.OpenBracketToken, SyntaxKind.CommaToken, SyntaxKind.ColonToken, SyntaxKind.DotToken, SyntaxKind.ColonColonToken];
 
@@ -49,7 +54,8 @@ internal static class TestHookScanner
         IReadOnlyList<DerivedType> DerivedTypes,
         IReadOnlyList<NameRef> AttributeUses,
         IReadOnlyList<NameRef> BaseTypeUses,
-        IReadOnlyList<NameRef> InactiveUses);
+        IReadOnlyList<NameRef> InactiveUses,
+        IReadOnlyList<string> SourceMaps);
 
     // Called before a pass over a tree, never during one: one pass sees at most
     // WorkingTree.MaxEntries files, so a pass never loses the memo it is filling.
@@ -172,8 +178,33 @@ internal static class TestHookScanner
             derived,
             [.. root.DescendantNodes().OfType<AttributeSyntax>().Select(a => RefOf(a.Name)).OfType<NameRef>()],
             [.. root.DescendantNodes().OfType<BaseTypeSyntax>().Select(b => RefOf(b.Type)).OfType<NameRef>()],
-            inactive);
+            inactive,
+            SourceMaps(root, texts));
     }
+
+    // AB#891: the directives that change which file, line or checksum the compiler records for the
+    // code after them (#line other than default / hidden, #line spans, #pragma checksum), each as
+    // written with its whitespace collapsed: active ones from the syntax tree, and any in a region
+    // this parse leaves inactive (its symbols are not the build's), read from the line.
+    private static List<string> SourceMaps(CompilationUnitSyntax root, IEnumerable<string> inactiveTexts)
+    {
+        var maps = new List<string>();
+        foreach (var directive in root.DescendantTrivia().Select(t => t.GetStructure()).OfType<DirectiveTriviaSyntax>())
+        {
+            if (directive is LineDirectiveTriviaSyntax line && !line.Line.IsKind(SyntaxKind.DefaultKeyword) && !line.Line.IsKind(SyntaxKind.HiddenKeyword)
+                || directive is LineSpanDirectiveTriviaSyntax or PragmaChecksumDirectiveTriviaSyntax)
+            {
+                maps.Add(Collapse(directive.ToString()));
+            }
+        }
+        foreach (var text in inactiveTexts)
+        {
+            maps.AddRange(text.Split('\n').Where(l => InactiveSourceMap.IsMatch(l)).Select(Collapse));
+        }
+        return maps;
+    }
+
+    private static string Collapse(string text) => Whitespace.Replace(text.Trim(), " ");
 
     private static void Declarations(CompilationUnitSyntax root, List<AliasDecl> globalAliases, List<AliasDecl> localAliases, List<DerivedType> derived)
     {
