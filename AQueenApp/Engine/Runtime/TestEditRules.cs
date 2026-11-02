@@ -52,11 +52,13 @@ internal static class TestEditRules
 
     // The step-0 snapshot of an add-only contract: content hashes of the files under the roots
     // and of the build configuration (a, c), plus the test-hook count of each C# file outside the
-    // roots that has any (AB#874).
+    // roots that has any (AB#874). AB#889: and the content hash of each such file, which is
+    // frozen for the run (a same-count edit could rewrite or swap a hook).
     internal static FileBaseline CaptureRunStart(string workingDir, string roots)
     {
-        var files = FileBaseline.Capture(workingDir, path => InSnapshot(roots, path));
         var (hooks, failure) = HooksOutsideRoots(workingDir, roots);
+        var hooked = new HashSet<string>(hooks.Where(h => h.Value > 0).Select(h => h.Key), StringComparer.OrdinalIgnoreCase);
+        var files = FileBaseline.Capture(workingDir, path => InSnapshot(roots, path) || hooked.Contains(path));
         if (files.IsOverEntryLimit || failure is not null)
         {
             return files.IsOverEntryLimit ? files : FileBaseline.FromHashes(new Dictionary<string, string>(files.Hashes) { [HookKeyPrefix] = "unreadable" });
@@ -76,7 +78,8 @@ internal static class TestEditRules
     // AB#889: the grading count over the tree as it would be after the write, so an alias or a
     // derived hook type written anywhere (a test root included) counts where it is applied. A file
     // is named only when this write raises its count above both run start and now. When the tree
-    // cannot be listed, the written file is counted alone; grading still fails closed.
+    // cannot be listed, the written file is counted alone; grading still fails closed. A file
+    // with hooks at run start is frozen.
     internal static string TestHookViolation(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath, string content)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -91,8 +94,12 @@ internal static class TestEditRules
         {
             return null;
         }
+        if ((snapshot?.HookCountAtStart(path) ?? 0) > 0)
+        {
+            return FrozenHookReason(path, roots);
+        }
 
-        var (sources, failure) = CSharpSources(contract.Environment.WorkingDir);
+        var (sources, failure) = CSharpSources(contract.Environment.WorkingDir, trustStamps: true);
         if (failure is not null)
         {
             sources.Clear();
@@ -113,6 +120,16 @@ internal static class TestEditRules
             _ when string.Equals(added, path, StringComparison.OrdinalIgnoreCase) => HookReason(added, roots),
             _ => $"with '{path}' written, " + HookReason(added, roots),
         };
+    }
+
+    // AB#889: whether a write to relativePath under an add-only contract writes a C# file, by the
+    // normalized path ("Setup.cs." is Setup.cs on disk), so other writes skip the hook rule.
+    internal static bool IsCSharpWrite(ExecutionContract contract, string relativePath)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        return !string.IsNullOrEmpty(relativePath)
+            && NormalizeRelative(contract.Environment.WorkingDir, relativePath) is { } path
+            && IsCSharp(path);
     }
 
     // AB#889: only C# test projects are supported under add-only, so an F# or Visual Basic
@@ -207,7 +224,8 @@ internal static class TestEditRules
     internal static string ExistingFilesChange(FileBaseline runStart, string workingDir, string roots)
     {
         ArgumentNullException.ThrowIfNull(runStart);
-        var now = FileBaseline.Capture(workingDir, path => InSnapshot(roots, path));
+        var hooked = new HashSet<string>(HookCounts(runStart.Hashes).Where(h => h.Value > 0).Select(h => h.Key), StringComparer.OrdinalIgnoreCase);
+        var now = FileBaseline.Capture(workingDir, path => InSnapshot(roots, path) || hooked.Contains(path));
         if (runStart.IsOverEntryLimit || now.IsOverEntryLimit)
         {
             return "the working folder has too many files to compare with how it was at the start, so the existing tests cannot be shown unchanged";
@@ -217,9 +235,14 @@ internal static class TestEditRules
         var current = now.Hashes;
         foreach (var (path, hash) in before.OrderBy(e => e.Key, StringComparer.Ordinal))
         {
-            if (IsNonCSharpSource(path) && !(current.TryGetValue(path, out var sourceHash) && string.Equals(sourceHash, hash, StringComparison.Ordinal)))
+            var unchanged = current.TryGetValue(path, out var sourceHash) && string.Equals(sourceHash, hash, StringComparison.Ordinal);
+            if (IsNonCSharpSource(path) && !unchanged)
             {
                 return NonCSharpReason(path, current.ContainsKey(path) ? "was changed" : "was deleted or renamed");
+            }
+            if (hooked.Contains(path) && !IsUnderRoots(roots, path) && !unchanged)
+            {
+                return FrozenHookReason(path, roots);
             }
             if (!current.TryGetValue(path, out var currentHash))
             {
@@ -277,16 +300,17 @@ internal static class TestEditRules
     // aliases and derived hook types come from every C# file, the roots included.
     private static (Dictionary<string, int> Hooks, string Failure) HooksOutsideRoots(string workingDir, string roots)
     {
-        var (sources, failure) = CSharpSources(workingDir);
+        var (sources, failure) = CSharpSources(workingDir, trustStamps: false);
         return failure is not null
             ? (new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), failure)
             : (TestHookScanner.Count(sources, path => !IsUnderRoots(roots, path)), null);
     }
 
     // AB#889: the syntax facts of every C# file in the tree (no build output, no link), keyed by
-    // its '/'-separated relative path.
-    private static (Dictionary<string, TestHookScanner.SourceFacts> Sources, string Failure) CSharpSources(string workingDir)
+    // its '/'-separated relative path. trustStamps: dispatch only (TestHookScanner.FactsOfFile).
+    private static (Dictionary<string, TestHookScanner.SourceFacts> Sources, string Failure) CSharpSources(string workingDir, bool trustStamps)
     {
+        TestHookScanner.TrimMemos();
         var sources = new Dictionary<string, TestHookScanner.SourceFacts>(StringComparer.OrdinalIgnoreCase);
         if (!WorkingTree.TryEnumerate(Path.GetFullPath(workingDir), out var entries))
         {
@@ -298,7 +322,7 @@ internal static class TestEditRules
             {
                 if (File.Exists(entry.FullPath))
                 {
-                    sources[entry.RelativePath] = TestHookScanner.Facts(File.ReadAllText(entry.FullPath));
+                    sources[entry.RelativePath] = TestHookScanner.FactsOfFile(entry.FullPath, trustStamps);
                 }
             }
             return (sources, null);
@@ -311,14 +335,17 @@ internal static class TestEditRules
 
     private static bool IsCSharp(string path) => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
 
+    private static string FrozenHookReason(string path, string roots)
+        => $"'{path}' holds test setup code and is frozen during a feature task; add new test files under {Folders(roots)} instead";
+
     private static string NonCSharpReason(string path, string what)
         => $"F# or Visual Basic source '{path}' {what}; only C# test projects are supported for feature tasks";
 
     private static string HookReason(string path, string roots)
-    {
-        var folders = string.Join(" or ", roots.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(r => r.EndsWith("**", StringComparison.Ordinal) ? r[..^"**".Length] : r));
-        return $"'{path}' adds test setup code (a test attribute, test initializer, fixture or test framework setting) outside the test folders; test setup code belongs in test files under {folders}";
-    }
+        => $"'{path}' adds test setup code (a test attribute, test initializer, fixture or test framework setting) outside the test folders; test setup code belongs in test files under {Folders(roots)}";
+
+    private static string Folders(string roots)
+        => string.Join(" or ", roots.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(r => r.EndsWith("**", StringComparison.Ordinal) ? r[..^"**".Length] : r));
 
     private static string Describe(string path) => IsFrozenBuildConfig(path) ? "build configuration file" : "existing test file";
 

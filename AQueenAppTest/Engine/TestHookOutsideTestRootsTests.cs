@@ -59,6 +59,28 @@ namespace AQueen.Tests.Engine
         private const string GlobalTestCleanupHook =
             "namespace App;\n\npublic class G\n{\n    [GlobalTestCleanup]\n    public static void Done(object context) { }\n}\n";
 
+        private const string AliasChainInitialize =
+            "using A1 = Microsoft.VisualStudio.TestTools.UnitTesting.AssemblyInitializeAttribute;\n\n"
+            + "namespace N1 { using A2 = A1; namespace N2 { using A3 = A2; namespace N3 { using A4 = A3; namespace N4 { using A5 = A4;\n"
+            + "public class Setup { [A5] public static void Init(object context) { } }\n} } } }\n";
+
+        private const string AliasChainTestClass =
+            "using A1 = Microsoft.VisualStudio.TestTools.UnitTesting.TestClassAttribute;\n\n"
+            + "namespace N1 { using A2 = A1; namespace N2 { using A3 = A2; namespace N3 { using A4 = A3; namespace N4 { using A5 = A4;\n"
+            + "[A5] public class Setup { }\n} } } }\n";
+
+        private const string TestActionHook =
+            "[assembly: App.Reset]\n\nnamespace App;\n\npublic sealed class Reset : System.Attribute, NUnit.Framework.ITestAction\n{\n"
+            + "    public NUnit.Framework.ActionTargets Targets => NUnit.Framework.ActionTargets.Test;\n"
+            + "    public void BeforeTest(NUnit.Framework.Interfaces.ITest test) { }\n"
+            + "    public void AfterTest(NUnit.Framework.Interfaces.ITest test) { }\n}\n";
+
+        private const string BeforeAfterHook =
+            "[assembly: App.Quiet]\n\nnamespace App;\n\npublic sealed class QuietAttribute : Xunit.v3.BeforeAfterTestAttribute { }\n";
+
+        private const string SkippedTokensHook =
+            "namespace App; ; [assembly: Parallelize(Workers = 1)]\n";
+
         private const string GlobalAlias =
             "global using AI = Microsoft.VisualStudio.TestTools.UnitTesting.AssemblyInitializeAttribute;\n";
 
@@ -90,6 +112,11 @@ namespace AQueen.Tests.Engine
         [DataRow("src/Boot.cs", PipelineStartupHook, DisplayName = "AB#889: xUnit v3 [assembly: TestPipelineStartup]")]
         [DataRow("src/G.cs", GlobalTestInitializeHook, DisplayName = "AB#889: MSTest [GlobalTestInitialize]")]
         [DataRow("src/G.cs", GlobalTestCleanupHook, DisplayName = "AB#889: MSTest [GlobalTestCleanup]")]
+        [DataRow("src/Setup.cs", AliasChainInitialize, DisplayName = "AB#889 r2: 5-link alias chain to AssemblyInitializeAttribute")]
+        [DataRow("src/Setup.cs", AliasChainTestClass, DisplayName = "AB#889 r2: 5-link alias chain to TestClassAttribute")]
+        [DataRow("src/Reset.cs", TestActionHook, DisplayName = "AB#889 r2: NUnit ITestAction attribute at assembly level")]
+        [DataRow("src/Quiet.cs", BeforeAfterHook, DisplayName = "AB#889 r2: xUnit BeforeAfterTestAttribute subclass at assembly level")]
+        [DataRow("src/Settings.cs", SkippedTokensHook, DisplayName = "AB#889 r2: hook in tokens the parser skipped")]
         public async Task NewFileOutsideTheTestRoots_WithATestHook_IsRefused_AndFailsVerify(string path, string content)
         {
             var dir = RootProject();
@@ -135,17 +162,35 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir));
         }
 
-        // A src file that already had hooks at run start may be edited as long as it gains none.
+        // AB#889 r2: a src file that had hooks at run start is frozen: a same-count edit could
+        // rewrite a hook's body or swap [TestInitialize] for [AssemblyInitialize].
         [TestMethod]
-        public async Task ExistingSrcFileWithHooksAtStart_EditedWithoutANewOne_Passes()
+        [DataRow("var x = 1;", "var x = 2;", DisplayName = "body edit")]
+        [DataRow("[TestInitialize]", "[AssemblyInitialize]", DisplayName = "hook swapped at the same count")]
+        public async Task ExistingSrcFileWithHooksAtStart_Edited_IsRefused_AndFailsVerify(string oldString, string newString)
         {
             var dir = RootProject();
-            Write(dir, "src/Legacy.cs", "[TestClass]\npublic class Legacy\n{\n    [TestMethod] public void Works() { var x = 1; }\n}\n");
+            const string Legacy = "[TestClass]\npublic class Legacy\n{\n    [TestInitialize] public void Init() { var x = 1; }\n}\n";
+            Write(dir, "src/Legacy.cs", Legacy);
             var (contract, snapshot, runStart) = FeatureRun(dir);
 
-            var result = await Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Replace("src/Legacy.cs", "var x = 1;", "var x = 2;"), contract, snapshot, CancellationToken.None).ConfigureAwait(false);
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Replace("src/Legacy.cs", oldString, newString), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+            Write(dir, "src/Legacy.cs", Legacy.Replace(oldString, newString, StringComparison.Ordinal));
 
-            Assert.AreEqual(ActionResultStatus.Ok, result.Status, result.Error);
+            Assert.AreEqual("test-hook", refused.Rule);
+            StringAssert.Contains(refused.Message, "'src/Legacy.cs' holds test setup code and is frozen during a feature task");
+            StringAssert.Contains(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir), "'src/Legacy.cs' holds test setup code and is frozen during a feature task");
+        }
+
+        // An untouched src file with hooks at run start does not fail grading.
+        [TestMethod]
+        public void ExistingSrcFileWithHooksAtStart_Untouched_Passes()
+        {
+            var dir = RootProject();
+            Write(dir, "src/Legacy.cs", "[TestClass]\npublic class Legacy\n{\n    [TestMethod] public void Works() { }\n}\n");
+            var (contract, _, runStart) = FeatureRun(dir);
+
             Assert.IsNull(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir));
         }
 
@@ -197,6 +242,13 @@ namespace AQueen.Tests.Engine
         [DataRow("class S { [GlobalTestInitialize] static void I() { } [GlobalTestCleanup] static void C() { } }", 2)]
         [DataRow("class T : Xunit.ICollectionFixture<Db> { }", 1)]
         [DataRow("var s = \"[\\n AssemblyInitialize\\n]\";", 0)]
+        [DataRow(AliasChainInitialize, 1)]
+        [DataRow(AliasChainTestClass, 1)]
+        [DataRow(TestActionHook, 2)]
+        [DataRow(BeforeAfterHook, 2)]
+        [DataRow("namespace App; ; [assembly: Parallelize]", 1)]
+        [DataRow("class W : NUnit.Framework.Interfaces.IWrapTestMethod { }", 1)]
+        [DataRow("class C : Microsoft.VisualStudio.TestTools.UnitTesting.ConditionBaseAttribute { }", 1)]
         public void TestHookCount_CountsTestFrameworkHooksOnly(string text, int expected)
             => Assert.AreEqual(expected, AssertionCanary.TestHookCount(text), text);
 
@@ -266,6 +318,55 @@ namespace AQueen.Tests.Engine
                 () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("src/Setup.cs.", AssemblyInitializeHook), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
 
             Assert.AreEqual("test-hook", refused.Rule);
+        }
+
+        // A hook type declared in a test root and applied at assembly level in src/.
+        [TestMethod]
+        public async Task TestActionDeclaredInATestRoot_AppliedInSrc_IsRefused_AndFailsVerify()
+        {
+            var dir = RootProject();
+            var (contract, snapshot, runStart) = FeatureRun(dir);
+            const string Declared = "namespace App.Tests;\n\npublic sealed class ResetAttribute : System.Attribute, NUnit.Framework.ITestAction\n{\n"
+                + "    public NUnit.Framework.ActionTargets Targets => NUnit.Framework.ActionTargets.Test;\n"
+                + "    public void BeforeTest(NUnit.Framework.Interfaces.ITest test) { }\n"
+                + "    public void AfterTest(NUnit.Framework.Interfaces.ITest test) { }\n}\n";
+            const string Applied = "[assembly: App.Tests.Reset]\n\nnamespace App;\n\npublic static class Wiring { }\n";
+
+            var declared = await Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("tests/Reset.cs", Declared), contract, snapshot, CancellationToken.None).ConfigureAwait(false);
+            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
+                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Create("src/Wiring.cs", Applied), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
+            Write(dir, "src/Wiring.cs", Applied);
+
+            Assert.AreEqual(ActionResultStatus.Ok, declared.Status, declared.Error);
+            Assert.AreEqual("test-hook", refused.Rule);
+            StringAssert.Contains(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir), "'src/Wiring.cs' adds test setup code");
+        }
+
+        // AB#889 r2: dispatch must not re-read every unchanged C# file on each write. 5,000
+        // files, 10 writes: the files are read once, then known by path, size and write time.
+        [TestMethod]
+        public async Task TenWrites_InATreeOf5000CSharpFiles_DoNotRereadTheTree()
+        {
+            var dir = RootProject();
+            for (var i = 0; i < 5000; i++)
+            {
+                Write(dir, $"src/Gen/F{i:D4}.cs", $"namespace App.Gen;\n\npublic static class F{i:D4}\n{{\n    public static int Value => {i};\n}}\n");
+            }
+            var (contract, snapshot, _) = FeatureRun(dir);
+            var dispatcher = Dispatcher();
+            await dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Create("src/Warm.cs", "namespace App;\n\npublic static class Warm { }\n"), contract, snapshot, CancellationToken.None).ConfigureAwait(false);
+
+            var readsBefore = TestHookScanner.FileReads;
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            for (var i = 0; i < 10; i++)
+            {
+                var result = await dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Create($"src/New{i}.cs", $"namespace App;\n\npublic static class New{i} {{ }}\n"), contract, snapshot, CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(ActionResultStatus.Ok, result.Status, result.Error);
+            }
+            stopwatch.Stop();
+
+            Assert.IsLessThan(100L, TestHookScanner.FileReads - readsBefore, "each write reads only the files that changed");
+            Assert.IsLessThan(30_000L, stopwatch.ElapsedMilliseconds, "10 writes over 5,000 files");
         }
 
         // Chosen: names are not bound to types, so the project's own attribute named like a hook

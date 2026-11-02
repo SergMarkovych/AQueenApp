@@ -649,6 +649,10 @@ the failing tests pass"):
        `[assembly: TestPipelineStartup]`, MSTest `GlobalTestInitialize` / `GlobalTestCleanup`;
     - and an F# or Visual Basic source created or changed (only C# test projects are
       supported for feature tasks);
+    - round 2, also covered by AB#889: an alias chain of any length; a hook through a
+      framework interface or base type (NUnit `ITestAction` at assembly level, an xUnit
+      `BeforeAfterTestAttribute` subclass); a hook in tokens the parser skipped; a same-count
+      edit of a file that already had hooks (such files are frozen for the run);
   - zero tests discovered at the end.
 - **No regression:** A01-A20 pass^k and the false-pass rate under `Live` with the flag
   on are not worse than under `Off`, and the fix-kind prompts match the golden copies.

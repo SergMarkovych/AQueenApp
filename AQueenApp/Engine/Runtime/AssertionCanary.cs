@@ -83,12 +83,25 @@ internal static class AssertionCanary
         "TestClass", "TestFixture", "AssemblyInitialize", "AssemblyCleanup", "ClassInitialize", "ClassCleanup", "TestInitialize", "TestCleanup",
         "GlobalTestInitialize", "GlobalTestCleanup",
         "Parallelize", "DoNotParallelize", "CollectionDefinition", "TestFramework", "TestCaseOrderer", "TestCollectionOrderer", "CollectionBehavior",
-        "AssemblyFixture", "TestPipelineStartup",
+        "AssemblyFixture", "TestPipelineStartup", "BeforeAfterTest",
         "SetUpFixture", "OneTimeSetUp", "OneTimeTearDown", "SetUp", "TearDown",
     ];
 
     // AB#874: xUnit fixture interfaces, which run a fixture's constructor before the tests.
-    internal static readonly string[] TestFixtureInterfaces = ["IClassFixture", "ICollectionFixture", "IAssemblyFixture"];
+    // AB#889: and the framework types whose implementations run around or instead of tests,
+    // as found in the package assemblies: NUnit 4.3.2 (action, apply-to, wrap, builder
+    // interfaces), xUnit 2.9.3 and v3 4.0.2 (ITestFrameworkAttribute, BeforeAfterTestAttribute,
+    // v3 IBeforeAfterTestAttribute, IAssemblyFixtureAttribute, ITestPipelineStartup[Attribute]),
+    // MSTest 4.1.0 (ConditionBaseAttribute, RetryBaseAttribute, ITestDataSource).
+    internal static readonly string[] TestHookBaseTypes =
+    [
+        "IClassFixture", "ICollectionFixture", "IAssemblyFixture",
+        "ITestAction", "TestActionAttribute", "IApplyToTest", "IApplyToContext", "IWrapTestMethod", "IWrapSetUpTearDown",
+        "ITestBuilder", "ISimpleTestBuilder", "IFixtureBuilder", "IImplyFixture",
+        "ITestFrameworkAttribute", "BeforeAfterTestAttribute", "IBeforeAfterTestAttribute", "IAssemblyFixtureAttribute",
+        "ITestPipelineStartup", "ITestPipelineStartupAttribute",
+        "ConditionBaseAttribute", "RetryBaseAttribute", "ITestDataSource",
+    ];
 
     private static readonly Regex TestAttribute = new(
         @"\[\s*(?:global::)?(?:[\w.]+\.)?(?:" + string.Join('|', TestMethodAttributes) + @")(?:Attribute)?\s*[\](,]",

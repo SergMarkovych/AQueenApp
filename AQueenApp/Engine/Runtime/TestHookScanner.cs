@@ -8,20 +8,25 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace AQueen.App.Engine.Runtime;
 
 // AB#889: counts the test-framework hooks (AssertionCanary.TestHookAttributes applied, and the
-// xUnit fixture interfaces implemented) in C# source from its syntax tree, so line breaks,
-// nested brackets, escapes and comments do not hide one. Names are not bound to types: an
-// attribute counts when its name, after the using aliases of the compile scope (a file's own
-// and every global one) and the types derived from a hook, is a hook name. The project's own
-// type named like a hook therefore counts too, the safe side under add-only. Code in an #if
-// region the parse leaves inactive counts by its names following '[', ',', ':', '.' or '::'.
-// One counter for dispatch and grading; a file's facts are memoized by content hash.
+// AssertionCanary.TestHookBaseTypes implemented or derived from) in C# source from its syntax
+// tree, so line breaks, nested brackets, escapes and comments do not hide one. Names are not
+// bound to types: a use counts when its name, after the using aliases of the compile scope (a
+// file's own and every global one, chains followed to the end) and the types derived from a
+// hook, is a hook name. The project's own type named like a hook therefore counts too, the
+// safe side under add-only. Code in an #if region the parse leaves inactive, and tokens the
+// parser skipped, count by their names following '[', ',', ':', '.' or '::'.
+// One counter for dispatch and grading. A file's facts are memoized by content hash, and for
+// dispatch also by path, size and write time; the memos are trimmed only between passes.
 internal static class TestHookScanner
 {
-    private const int MemoLimit = 50_000;
-    private const int AliasDepth = 4;
     private const string AttributeSuffix = "Attribute";
 
+    // Every C# file read from disk (a diagnostic for the dispatch cost).
+    internal static long FileReads;
+
     private static readonly ConcurrentDictionary<string, SourceFacts> Memo = new(StringComparer.Ordinal);
+
+    private static readonly ConcurrentDictionary<string, FileStamp> Files = new(StringComparer.Ordinal);
 
     private static readonly CSharpParseOptions ParseOptions = new(LanguageVersion.Preview, DocumentationMode.None);
 
@@ -36,6 +41,8 @@ internal static class TestHookScanner
 
     internal readonly record struct DerivedType(string Name, NameRef Base);
 
+    private sealed record FileStamp(long Length, DateTime WrittenUtc, SourceFacts Facts);
+
     internal sealed record SourceFacts(
         IReadOnlyList<AliasDecl> GlobalAliases,
         IReadOnlyList<AliasDecl> LocalAliases,
@@ -44,19 +51,43 @@ internal static class TestHookScanner
         IReadOnlyList<NameRef> BaseTypeUses,
         IReadOnlyList<NameRef> InactiveUses);
 
+    // Called before a pass over a tree, never during one: one pass sees at most
+    // WorkingTree.MaxEntries files, so a pass never loses the memo it is filling.
+    internal static void TrimMemos()
+    {
+        if (Memo.Count > WorkingTree.MaxEntries)
+        {
+            Memo.Clear();
+        }
+        if (Files.Count > WorkingTree.MaxEntries)
+        {
+            Files.Clear();
+        }
+    }
+
     internal static SourceFacts Facts(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
-        if (Memo.TryGetValue(key, out var facts))
+        return Memo.TryGetValue(key, out var facts) ? facts : Memo.GetOrAdd(key, Scan(text));
+    }
+
+    // The facts of the file at fullPath. trustStamp (dispatch only): a file with the size and
+    // write time it had when last read is not read again. Grading passes false and reads every
+    // file, as test code can write a file and set its write time back.
+    internal static SourceFacts FactsOfFile(string fullPath, bool trustStamp)
+    {
+        var info = new FileInfo(fullPath);
+        var (length, written) = (info.Length, info.LastWriteTimeUtc);
+        if (trustStamp && Files.TryGetValue(fullPath, out var stamp) && stamp.Length == length && stamp.WrittenUtc == written)
         {
-            return facts;
+            return stamp.Facts;
         }
-        if (Memo.Count >= MemoLimit)
-        {
-            Memo.Clear();
-        }
-        return Memo.GetOrAdd(key, Scan(text));
+
+        Interlocked.Increment(ref FileReads);
+        var facts = Facts(File.ReadAllText(fullPath));
+        Files[fullPath] = new FileStamp(length, written, facts);
+        return facts;
     }
 
     // The hook count of each source counted selects; aliases and derived hook types come from
@@ -68,7 +99,7 @@ internal static class TestHookScanner
         var global = Lookup(sources.Values.SelectMany(f => f.GlobalAliases));
         var locals = sources.ToDictionary(e => e.Key, e => Lookup(e.Value.LocalAliases), StringComparer.OrdinalIgnoreCase);
         var attributes = new HashSet<string>(AssertionCanary.TestHookAttributes, StringComparer.Ordinal);
-        var types = new HashSet<string>(AssertionCanary.TestFixtureInterfaces, StringComparer.Ordinal);
+        var types = new HashSet<string>(AssertionCanary.TestHookBaseTypes, StringComparer.Ordinal);
 
         for (var changed = true; changed;)
         {
@@ -94,10 +125,11 @@ internal static class TestHookScanner
         foreach (var (path, facts) in sources.Where(e => counted(e.Key)))
         {
             var local = locals[path];
+            bool IsHook(string name) => types.Contains(name) || attributes.Contains(Strip(name));
             counts[path] =
-                facts.AttributeUses.Count(u => Resolve(u, local, global, asAttribute: true).Any(n => attributes.Contains(Strip(n))))
+                facts.AttributeUses.Count(u => Resolve(u, local, global, asAttribute: true).Any(IsHook))
                 + facts.BaseTypeUses.Count(u => Resolve(u, local, global, asAttribute: false).Any(n => types.Contains(n) || (n.EndsWith(AttributeSuffix, StringComparison.Ordinal) && attributes.Contains(Strip(n)))))
-                + facts.InactiveUses.Count(u => Resolve(u, local, global, asAttribute: true).Any(n => types.Contains(n) || attributes.Contains(Strip(n))));
+                + facts.InactiveUses.Count(u => Resolve(u, local, global, asAttribute: true).Any(IsHook));
         }
         return counts;
     }
@@ -110,13 +142,21 @@ internal static class TestHookScanner
         var derived = new List<DerivedType>();
         Declarations(root, globalAliases, localAliases, derived);
 
+        // Disabled text one region at a time; skipped tokens come one per trivia, so they are
+        // joined to keep a name next to the '[' or ':' before it.
         var inactive = new List<NameRef>();
-        foreach (var trivia in root.DescendantTrivia().Where(t => t.IsKind(SyntaxKind.DisabledTextTrivia)))
+        var trivia = root.DescendantTrivia().ToList();
+        var texts = trivia.Where(t => t.IsKind(SyntaxKind.DisabledTextTrivia)).Select(t => t.ToFullString()).ToList();
+        var skipped = string.Join('\n', trivia.Where(t => t.IsKind(SyntaxKind.SkippedTokensTrivia)).Select(t => t.ToFullString()));
+        if (skipped.Length > 0)
         {
-            var disabled = trivia.ToFullString();
-            Declarations(SyntaxFactory.ParseCompilationUnit(disabled, options: ParseOptions), globalAliases, localAliases, derived);
+            texts.Add(skipped);
+        }
+        foreach (var inactiveText in texts)
+        {
+            Declarations(SyntaxFactory.ParseCompilationUnit(inactiveText, options: ParseOptions), globalAliases, localAliases, derived);
             var previous = SyntaxKind.None;
-            foreach (var token in SyntaxFactory.ParseTokens(disabled, options: ParseOptions))
+            foreach (var token in SyntaxFactory.ParseTokens(inactiveText, options: ParseOptions))
             {
                 if (token.IsKind(SyntaxKind.IdentifierToken) && UsePrefixes.Contains(previous))
                 {
@@ -181,7 +221,8 @@ internal static class TestHookScanner
     }
 
     // The names a use may stand for: itself, and for an attribute its "Attribute" form, then
-    // what an alias of that name targets, a few levels deep. Wider than the compiler, never
+    // what an alias of that name targets, followed until no new name appears (a set bounded by
+    // the aliases in scope, so a chain of any length ends). Wider than the compiler, never
     // narrower.
     private static HashSet<string> Resolve(NameRef use, Dictionary<string, List<string>> local, Dictionary<string, List<string>> global, bool asAttribute)
     {
@@ -196,7 +237,7 @@ internal static class TestHookScanner
         }
 
         var frontier = names.ToList();
-        for (var depth = 0; depth < AliasDepth && frontier.Count > 0; depth++)
+        while (frontier.Count > 0)
         {
             var next = new List<string>();
             foreach (var name in frontier)

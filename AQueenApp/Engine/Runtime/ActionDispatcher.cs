@@ -152,8 +152,7 @@ public sealed class ActionDispatcher : IActionDispatcher
         {
             throw new ContractViolationException("non-csharp-source", nonCSharp + ".");
         }
-        // The rule tells C# from the normalized path ("Setup.cs." is Setup.cs on disk).
-        if (TestEditRules.RootsOf(contract) is null)
+        if (TestEditRules.RootsOf(contract) is null || !TestEditRules.IsCSharpWrite(contract, path))
         {
             return;
         }
