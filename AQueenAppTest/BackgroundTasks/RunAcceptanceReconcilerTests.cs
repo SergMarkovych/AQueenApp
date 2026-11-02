@@ -1,4 +1,5 @@
 using AQueen.App.BackgroundTasks;
+using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
@@ -17,6 +18,7 @@ namespace AQueen.Tests.BackgroundTasks
     // that has a decision on disk but none on its row (runs from before AB#839, and a host
     // killed between writing a decision and recording it), with the verdict
     // GET /api/runs/{id}/acceptance serves. It never overwrites a recorded summary.
+    // AB#854: failed governed runs are filled too, but a failed run is never recorded accepted.
     [TestClass]
     public class RunAcceptanceReconcilerTests
     {
@@ -103,9 +105,8 @@ namespace AQueen.Tests.BackgroundTasks
             // Arrange
             var baseline = SucceededRun(RunMode.APrime);
             await SealAsync(baseline, GovernanceLane.Full, evidencePresent: true).ConfigureAwait(false);
-            var failed = _index.Register("failed", "wd").RunId;
-            _index.Fail(failed, "boom");
-            await SealAsync(failed, GovernanceLane.Full, evidencePresent: true).ConfigureAwait(false);
+            var failedBaseline = FailedRun(RunMode.APrime);
+            await SealAsync(failedBaseline, GovernanceLane.Full, evidencePresent: true).ConfigureAwait(false);
             var recorded = SucceededRun(RunMode.Governed);
             await SealAsync(recorded, GovernanceLane.Full, evidencePresent: true).ConfigureAwait(false);
             var kept = new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true);
@@ -118,9 +119,87 @@ namespace AQueen.Tests.BackgroundTasks
             // Assert
             Assert.AreEqual(0, filled);
             Assert.IsNull(_index.Get(baseline).Acceptance, "a baseline run is never judged");
-            Assert.IsNull(_index.Get(failed).Acceptance, "only succeeded runs are filled");
+            Assert.IsNull(_index.Get(failedBaseline).Acceptance, "a failed baseline run is never judged either");
             Assert.AreEqual(kept, _index.Get(recorded).Acceptance, "a recorded summary is never overwritten");
             Assert.IsNull(_index.Get(undecided).Acceptance, "no decision on disk, nothing to record");
+        }
+
+        [TestMethod]
+        public async Task Reconcile_SucceededRunWithAnAcceptedDecision_RecordsAccepted()
+        {
+            // Arrange
+            var runId = SucceededRun(RunMode.Governed);
+            var decision = await SealAsync(runId, GovernanceLane.Full, evidencePresent: true).ConfigureAwait(false);
+
+            // Act
+            var filled = await _reconciler.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, filled);
+            Assert.AreEqual(RunAcceptanceSummary.From(decision), _index.Get(runId).Acceptance);
+            Assert.AreEqual(AcceptanceVerdict.Accepted, _index.Get(runId).Acceptance.Verdict);
+        }
+
+        // AB#854: a legacy failed run with a decision on disk gets the verdict it serves.
+        [TestMethod]
+        public async Task Reconcile_FailedRunWithARejectedDecision_RecordsTheServedVerdict()
+        {
+            // Arrange
+            var runId = FailedRun(RunMode.Governed);
+            var decision = await SealAsync(runId, GovernanceLane.Full, evidencePresent: false).ConfigureAwait(false);
+
+            // Act
+            var filled = await _reconciler.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, filled);
+            Assert.AreEqual(RunAcceptanceSummary.From(decision), _index.Get(runId).Acceptance);
+            Assert.AreEqual(AcceptanceVerdict.Rejected, _index.Get(runId).Acceptance.Verdict);
+        }
+
+        // AB#854 under AB#880: the row is a floor, and a failed row cannot vouch for an accepted
+        // decision on disk, so the reconcile records it for review, and the run then serves review.
+        [TestMethod]
+        public async Task Reconcile_FailedRunWithAnAcceptedDecisionOnDisk_RecordsReviewQueue_NeverAccepted()
+        {
+            // Arrange
+            var runId = FailedRun(RunMode.Governed);
+            var decision = await SealAsync(runId, GovernanceLane.Full, evidencePresent: true).ConfigureAwait(false);
+            Assert.AreEqual(AcceptanceVerdict.Accepted, decision.Verdict, "precondition: the sealed decision on disk says accepted");
+
+            // Act
+            var filled = await _reconciler.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, filled);
+            Assert.AreEqual(
+                new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.Unverified, true),
+                _index.Get(runId).Acceptance);
+            var served = await ServedAcceptance.ReadAsync(
+                _store, Ulid.Parse(runId), _index.Get(runId).Acceptance, legacyGate: null, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, served.Decision.Verdict, "the recorded row floors what the run serves");
+        }
+
+        [TestMethod]
+        public async Task Reconcile_SecondPass_ChangesNothing()
+        {
+            // Arrange
+            var succeeded = SucceededRun(RunMode.Governed);
+            await SealAsync(succeeded, GovernanceLane.Full, evidencePresent: true).ConfigureAwait(false);
+            var failed = FailedRun(RunMode.Governed);
+            await SealAsync(failed, GovernanceLane.Full, evidencePresent: true).ConfigureAwait(false);
+            var first = await _reconciler.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+            var succeededAfterFirst = _index.Get(succeeded).Acceptance;
+            var failedAfterFirst = _index.Get(failed).Acceptance;
+
+            // Act
+            var second = await _reconciler.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(2, first, "precondition");
+            Assert.AreEqual(0, second);
+            Assert.AreEqual(succeededAfterFirst, _index.Get(succeeded).Acceptance);
+            Assert.AreEqual(failedAfterFirst, _index.Get(failed).Acceptance);
         }
 
         [TestMethod]
@@ -147,6 +226,14 @@ namespace AQueen.Tests.BackgroundTasks
             var runId = _index.Register("goal", "wd", mode: mode).RunId;
             _index.MarkRunning(runId);
             _index.Complete(runId, Outcome(Ulid.Parse(runId), GovernanceLane.Full));
+            return runId;
+        }
+
+        private string FailedRun(RunMode mode)
+        {
+            var runId = _index.Register("goal", "wd", mode: mode).RunId;
+            _index.MarkRunning(runId);
+            _index.Fail(runId, "boom");
             return runId;
         }
 

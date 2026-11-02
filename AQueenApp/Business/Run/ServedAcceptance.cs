@@ -1,4 +1,5 @@
 using AQueen.App.Engine.Persistence;
+using AQueen.Messages;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
@@ -94,11 +95,13 @@ namespace AQueen.App.Business.Run
         // AB#880: what the startup reconcile records on a row with no summary. Such a row cannot
         // vouch that an accepted lane skip was never due for its audit (a host killed mid-audit),
         // so one without a verified audit record is recorded for review, never as accepted.
-        internal ServedAcceptance ForUnrecordedRow()
+        // AB#854: nor can a row whose run did not succeed vouch for any accepted decision on disk,
+        // so a failed run is recorded for review too, never as accepted.
+        internal ServedAcceptance ForUnrecordedRow(RunStatus runStatus)
             => ReviewReason is null
-                && HonouredAudit is null
-                && Sealed.Verdict == AcceptanceVerdict.Accepted
-                && AcceptanceDecisionFactory.IsSkippedByLane(Sealed.GateL2)
+                && Decision.Verdict == AcceptanceVerdict.Accepted
+                && (runStatus != RunStatus.Succeeded
+                    || (HonouredAudit is null && AcceptanceDecisionFactory.IsSkippedByLane(Sealed.GateL2)))
                     ? this with { ReviewReason = RunAcceptanceReasons.Unverified }
                     : this;
 
