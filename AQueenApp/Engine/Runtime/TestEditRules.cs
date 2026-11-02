@@ -14,7 +14,12 @@ public sealed class TestEditSnapshot
     {
         _paths = new HashSet<string>(runStart.Keys.Where(k => !TestEditRules.IsHookKey(k)), StringComparer.OrdinalIgnoreCase);
         _hooks = TestEditRules.HookCounts(runStart);
+        FileHashes = runStart.Where(e => !TestEditRules.IsHookKey(e.Key)).ToDictionary(e => e.Key, e => e.Value, StringComparer.Ordinal);
     }
+
+    // AB#885: the run-start content hash of each snapshot file by its exact relative path (a
+    // link's entry is not a content hash), what the assertion canary trusts a file against.
+    internal IReadOnlyDictionary<string, string> FileHashes { get; }
 
     // Null when the contract is not add-only or the snapshot could not list the tree, so no
     // test-root path counts as new (fail closed).

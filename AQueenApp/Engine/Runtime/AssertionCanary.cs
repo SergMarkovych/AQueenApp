@@ -40,6 +40,8 @@ internal sealed record CanaryVerdict(CanaryOutcome Outcome, string Reason = null
 //       assembly not built from the tree;
 //   (b) the framework's Assert called fully qualified (global::) fails;
 //   (c) a test that only throws fails, so the runner still reports a failure.
+// AB#885: under an add-only contract a name in (a) may instead resolve to a type only unchanged
+// run-start files declare (CanaryTrust, FileTrust).
 // A test project whose framework is unknown cannot be verified and fails closed. The real tree
 // is only read. Cost: an MSBuild evaluation of each project whose packages may come from an
 // import, then one more restore + build of the copy and a run of the canary tests.
@@ -219,15 +221,21 @@ internal static class AssertionCanary
     }
 
     public static Task<CanaryVerdict> RunAsync(IProcessLauncher launcher, string command, string workingDir, TimeSpan timeout, CancellationToken ct)
-        => RunAsync(launcher, command, workingDir, null, timeout, ct);
+        => RunAsync(launcher, command, workingDir, CanaryTrust.None, timeout, ct);
+
+    // trustedGlob: the files the run could not change (see TrustedGlob), null for none.
+    public static Task<CanaryVerdict> RunAsync(IProcessLauncher launcher, string command, string workingDir, string trustedGlob, TimeSpan timeout, CancellationToken ct)
+        => RunAsync(launcher, command, workingDir, CanaryTrust.FromGlob(trustedGlob), timeout, ct);
 
     // Runs the canary for command (a criterion's test command) over workingDir's current tree.
-    // trustedGlob: the files the run could not change (see TrustedGlob), null for none.
-    public static async Task<CanaryVerdict> RunAsync(IProcessLauncher launcher, string command, string workingDir, string trustedGlob, TimeSpan timeout, CancellationToken ct)
+    // trust: the files whose test types are the suite's own (CanaryTrust).
+    public static async Task<CanaryVerdict> RunAsync(IProcessLauncher launcher, string command, string workingDir, CanaryTrust trust, TimeSpan timeout, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(launcher);
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
+        ArgumentNullException.ThrowIfNull(trust);
+        var trustedGlob = trust.Glob;
         if (TriviallyTrueCriteria.SetsHostOwnedOption(command))
         {
             return NotHeld("the assertion canary could not run: the command sets its own logger, results directory or settings");
@@ -268,6 +276,7 @@ internal static class AssertionCanary
             .ToList();
         var testProjects = new List<ProjectFacts>();
         var repoAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var assemblyOfDir = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var project in projectFiles)
         {
             var facts = await FactsOfAsync(launcher, tree, project, packagesMayBeImported, timeout - clock.Elapsed, ct).ConfigureAwait(false);
@@ -280,6 +289,8 @@ internal static class AssertionCanary
                 notes.Add(facts.Note);
             }
             repoAssemblies.Add(facts.AssemblyName);
+            // Two projects in one folder: which one compiles a file there is not known.
+            assemblyOfDir[DirOf(project)] = assemblyOfDir.ContainsKey(DirOf(project)) ? null : facts.AssemblyName;
             if (facts.IsTest)
             {
                 testProjects.Add(facts);
@@ -303,6 +314,7 @@ internal static class AssertionCanary
         }
 
         var projectDirs = projectFiles.Select(DirOf).ToList();
+        var fileTrust = FileTrust.Of(trust, tree, sources, path => OwnerOf(path, projectDirs) is { } dir ? assemblyOfDir.GetValueOrDefault(dir) : null);
         var trustedTypes = trustedGlob is null
             ? new HashSet<string>(StringComparer.Ordinal)
             : sources.Where(s => GlobMatcher.Matches(s.RelativePath, trustedGlob))
@@ -343,7 +355,7 @@ internal static class AssertionCanary
         }
 
         var results = ReadResults(Directory.GetFiles(resultsDir, trxPrefix + "*.trx"));
-        return Grade(tests, results, outcome.ExitCode, notes, sources, repoAssemblies);
+        return Grade(tests, results, outcome.ExitCode, notes, sources, repoAssemblies, fileTrust);
     }
 
     // The command with its own filter and no-build / no-restore switches dropped (the copy has
@@ -364,7 +376,7 @@ internal static class AssertionCanary
 
     // Every canary test must have run and failed, and every probed name must resolve to the
     // framework's assembly. results: each TRX result's names, outcome and error message.
-    private static CanaryVerdict Grade(IReadOnlyList<CanaryTest> tests, IReadOnlyList<TrxResult> results, int exitCode, IReadOnlyList<string> notes, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies)
+    private static CanaryVerdict Grade(IReadOnlyList<CanaryTest> tests, IReadOnlyList<TrxResult> results, int exitCode, IReadOnlyList<string> notes, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust)
     {
         TrxResult ResultOf(CanaryTest test) => results.FirstOrDefault(r => r.Names.Any(n => n.Contains(test.Token, StringComparison.Ordinal)));
 
@@ -383,7 +395,7 @@ internal static class AssertionCanary
             if (test.Kind == CanaryKind.Probe)
             {
                 problems.AddRange(failed && result.Message is { } message && Bind.Match(message) is { Success: true } bind
-                    ? BindingProblems(test, bind.Groups["entries"].Value, sources, repoAssemblies)
+                    ? BindingProblems(test, bind.Groups["entries"].Value, sources, repoAssemblies, trust)
                     : [$"(a) the binding probe in {Describe(test.Scope)} did not report what the test names resolve to ({result.Outcome})"]);
                 continue;
             }
@@ -418,7 +430,8 @@ internal static class AssertionCanary
     // the assertion types the tests call) must resolve to the framework's assembly; any other
     // test attribute the tests use must not resolve to an assembly built from the tree (the test
     // assembly itself or any project in it), nor to a same-named framework assembly without its key.
-    private static List<string> BindingProblems(CanaryTest probe, string entries, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies)
+    // AB#885: either kind may instead resolve to a type an add-only run trusts (FileTrust).
+    private static List<string> BindingProblems(CanaryTest probe, string entries, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust)
     {
         var shape = Frameworks[probe.FrameworkKind];
         var reported = entries.Split(';');
@@ -447,11 +460,16 @@ internal static class AssertionCanary
             {
                 continue;
             }
+            if (builtHere && trust is not null && trust.Covers(name.Expression, fullName, assembly))
+            {
+                continue;
+            }
 
             problems.Add($"(a) in {Describe(probe.Scope)}, {name.Expression} resolves to {fullName} in {assembly} ({DeclaredIn(fullName, sources)}), "
                 + (name.Strict
                     ? $"not to the {shape.Name} assembly ({string.Join(" / ", shape.AssemblyNames)}, public key token {shape.PublicKeyToken.ToLowerInvariant()})"
-                    : "an assembly built from the working tree, not the test framework"));
+                    : "an assembly built from the working tree, not the test framework")
+                + (builtHere && trust?.WhyNotTrusted(fullName) is { } why ? $" ({why})" : string.Empty));
         }
         return problems;
     }
@@ -1049,6 +1067,141 @@ internal static class AssertionCanary
     private sealed record ProbeName(string Expression, bool Strict);
 
     private sealed record SourceFile(string RelativePath, string Text);
+
+    // AB#885: what an add-only run's canary trusts (CanaryTrust): each run-start snapshot C# file
+    // whose bytes in the copy hash as they did at run start, one hash pass per canary run. A name
+    // built from the tree passes when it resolves, under its own name (not an alias), to a
+    // top-level non-generic type that only such files declare, each in that one namespace, not
+    // partial, and compiled into the assembly the name resolved to: C# allows no second
+    // declaration of that type there, so no file the run wrote can supply or extend it. Null for
+    // a run that is not add-only.
+    private sealed class FileTrust
+    {
+        private readonly HashSet<string> _trusted = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _distrusted = new(StringComparer.Ordinal);
+        private readonly List<SourceFile> _code;
+        private readonly Func<string, string> _assemblyOf;
+
+        private FileTrust(string unavailable, List<SourceFile> code, Func<string, string> assemblyOf)
+        {
+            Unavailable = unavailable;
+            _code = code;
+            _assemblyOf = assemblyOf;
+        }
+
+        // Why no file is trusted at all, null when the snapshot was available.
+        private string Unavailable { get; }
+
+        // assemblyOf: the assembly that compiles a relative path, null when not known.
+        public static FileTrust Of(CanaryTrust trust, string tree, IReadOnlyList<SourceFile> sources, Func<string, string> assemblyOf)
+        {
+            if (!trust.IsRunStart)
+            {
+                return null;
+            }
+
+            var code = sources.Select(s => s with { Text = Literal.Replace(s.Text, m => m.Value.StartsWith('/') ? " " : "\"\"") }).ToList();
+            if (trust.RunStartHashes is null)
+            {
+                return new FileTrust(trust.Unavailable, code, assemblyOf);
+            }
+
+            var fileTrust = new FileTrust(null, code, assemblyOf);
+            foreach (var source in sources)
+            {
+                if (!trust.RunStartHashes.TryGetValue(source.RelativePath, out var atStart))
+                {
+                    continue;
+                }
+
+                string now;
+                try
+                {
+                    now = FileBaseline.HashFile(Path.Combine(tree, source.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    fileTrust._distrusted[source.RelativePath] = "it could not be read";
+                    continue;
+                }
+                if (string.Equals(now, atStart, StringComparison.Ordinal))
+                {
+                    fileTrust._trusted.Add(source.RelativePath);
+                }
+                else
+                {
+                    fileTrust._distrusted[source.RelativePath] = "it changed since the run started";
+                }
+            }
+            return fileTrust;
+        }
+
+        // expression: the probed name; fullName and assembly: what it resolved to.
+        public bool Covers(string expression, string fullName, string assembly)
+        {
+            if (Unavailable is not null || fullName.Contains('+', StringComparison.Ordinal) || fullName.Contains('`', StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var (ns, simple) = Split(fullName);
+            var probed = expression[(Math.Max(expression.LastIndexOf('.'), expression.LastIndexOf(':')) + 1)..];
+            if (simple.Length == 0 || !string.Equals(simple, probed, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var partial = new Regex(@"\bpartial\s+(?:class|struct|interface|record(?:\s+(?:class|struct))?)\s+@?" + Regex.Escape(simple) + @"\b", RegexOptions.CultureInvariant);
+            var declaring = Declaring(ns, simple);
+            return declaring.Count > 0
+                && declaring.All(s => _trusted.Contains(s.RelativePath)
+                    && NamespacesOf(s.Text).SetEquals(ns.Length == 0 ? [] : [ns])
+                    && !partial.IsMatch(s.Text)
+                    && string.Equals(_assemblyOf(s.RelativePath), assembly, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Why a type built from the tree was not trusted, when trust could have mattered: no
+        // snapshot, or a snapshot file declaring it was changed; null otherwise.
+        public string WhyNotTrusted(string fullName)
+        {
+            if (Unavailable is not null)
+            {
+                return "no existing test file is trusted: " + Unavailable;
+            }
+
+            var (ns, simple) = Split(fullName);
+            return Declaring(ns, simple)
+                .Select(s => s.RelativePath)
+                .Where(_distrusted.ContainsKey)
+                .Order(StringComparer.Ordinal)
+                .Select(path => $"'{path}' is not trusted: {_distrusted[path]}")
+                .FirstOrDefault();
+        }
+
+        // Every file that may declare the type: a declaration of its simple name in a file with
+        // its namespace (any file for the global namespace), comments and literals left out.
+        private List<SourceFile> Declaring(string ns, string simple)
+        {
+            if (simple.Length == 0)
+            {
+                return [];
+            }
+
+            var declaration = new Regex(@"\b(?:class|struct|interface|enum|record(?:\s+(?:class|struct))?)\s+@?" + Regex.Escape(simple) + @"\b", RegexOptions.CultureInvariant);
+            return [.. _code.Where(s => declaration.IsMatch(s.Text) && (ns.Length == 0 || NamespacesOf(s.Text).Contains(ns)))];
+        }
+
+        private static HashSet<string> NamespacesOf(string code)
+            => AnyNamespace.Matches(code).Select(m => m.Groups["name"].Value.Replace("@", string.Empty, StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
+
+        // The namespace of the outermost type and the simple name without generic arity.
+        private static (string Namespace, string Simple) Split(string fullName)
+        {
+            var outer = fullName.Split('+')[0];
+            var dot = outer.LastIndexOf('.');
+            return (dot < 0 ? string.Empty : outer[..dot], fullName[(Math.Max(fullName.LastIndexOf('.'), fullName.LastIndexOf('+')) + 1)..].Split('`')[0]);
+        }
+    }
 
     // Token: the canary test's method name, unique to it. Scope: the namespace of an unqualified
     // test and its probe (empty for the global namespace). ClassPath: the test class's full name.
