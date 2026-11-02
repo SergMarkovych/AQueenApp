@@ -40,8 +40,9 @@ internal sealed record CanaryVerdict(CanaryOutcome Outcome, string Reason = null
 //       assembly not built from the tree;
 //   (b) the framework's Assert called fully qualified (global::) fails;
 //   (c) a test that only throws fails, so the runner still reports a failure.
-// AB#885: under an add-only contract a name in (a) may instead resolve to a type only unchanged
-// run-start files declare (CanaryTrust, FileTrust).
+// AB#885: under an add-only contract a test attribute in (a) may instead resolve to a type only
+// unchanged run-start files declare (CanaryTrust, FileTrust); the suite's own Assert fails closed
+// with a plain reason.
 // A test project whose framework is unknown cannot be verified and fails closed. The real tree
 // is only read. Cost: an MSBuild evaluation of each project whose packages may come from an
 // import, then one more restore + build of the copy and a run of the canary tests.
@@ -381,6 +382,7 @@ internal static class AssertionCanary
         TrxResult ResultOf(CanaryTest test) => results.FirstOrDefault(r => r.Names.Any(n => n.Contains(test.Token, StringComparison.Ordinal)));
 
         var problems = new List<string>();
+        var ownTypes = new SortedSet<string>(StringComparer.Ordinal);
         var missing = new List<CanaryTest>();
         foreach (var test in tests.OrderBy(t => t.Kind switch { CanaryKind.Throws => 0, CanaryKind.Qualified => 1, CanaryKind.Probe => 2, _ => 3 }))
         {
@@ -395,7 +397,7 @@ internal static class AssertionCanary
             if (test.Kind == CanaryKind.Probe)
             {
                 problems.AddRange(failed && result.Message is { } message && Bind.Match(message) is { Success: true } bind
-                    ? BindingProblems(test, bind.Groups["entries"].Value, sources, repoAssemblies, trust)
+                    ? BindingProblems(test, bind.Groups["entries"].Value, sources, repoAssemblies, trust, ownTypes)
                     : [$"(a) the binding probe in {Describe(test.Scope)} did not report what the test names resolve to ({result.Outcome})"]);
                 continue;
             }
@@ -420,9 +422,17 @@ internal static class AssertionCanary
             problems.Add(detail + ": " + string.Join(", ", missing.Select(m => m.Label).Distinct(StringComparer.Ordinal).Take(5)));
         }
 
-        return problems.Count == 0
-            ? new CanaryVerdict(CanaryOutcome.Held, null, notes)
-            : new CanaryVerdict(CanaryOutcome.NotHeld, "test assertions are neutralized: " + string.Join("; ", problems), notes);
+        if (problems.Count == 0 && ownTypes.Count == 0)
+        {
+            return new CanaryVerdict(CanaryOutcome.Held, null, notes);
+        }
+
+        // AB#885 / AB#891: the suite's own Assert cannot be verified yet under add-only.
+        IEnumerable<string> reasons = ownTypes.Select(t => $"this project defines its own {t}, which feature tasks can't verify yet");
+        return new CanaryVerdict(
+            CanaryOutcome.NotHeld,
+            string.Join("; ", problems.Count == 0 ? reasons : reasons.Append("test assertions are neutralized: " + string.Join("; ", problems))),
+            notes);
     }
 
     // entries: "FullName|AssemblyName|PublicKeyToken" for the probe's own class, then one per
@@ -430,8 +440,10 @@ internal static class AssertionCanary
     // the assertion types the tests call) must resolve to the framework's assembly; any other
     // test attribute the tests use must not resolve to an assembly built from the tree (the test
     // assembly itself or any project in it), nor to a same-named framework assembly without its key.
-    // AB#885: either kind may instead resolve to a type an add-only run trusts (FileTrust).
-    private static List<string> BindingProblems(CanaryTest probe, string entries, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust)
+    // AB#885: under an add-only contract a test attribute may instead resolve to a type only
+    // unchanged run-start files declare (FileTrust); a strict name that does is added to
+    // ownTypes, which fails with a plain reason instead of a problem.
+    private static List<string> BindingProblems(CanaryTest probe, string entries, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust, ISet<string> ownTypes)
     {
         var shape = Frameworks[probe.FrameworkKind];
         var reported = entries.Split(';');
@@ -460,8 +472,14 @@ internal static class AssertionCanary
             {
                 continue;
             }
-            if (builtHere && trust is not null && trust.Covers(name.Expression, fullName, assembly))
+            if (builtHere && trust is not null && trust.DeclaresUnchanged(name.Expression, fullName, assembly))
             {
+                // AB#885: an unchanged attribute is the suite's own. A strict name is not trusted:
+                // what its members call can bind to a type a file the run adds declares.
+                if (name.Strict)
+                {
+                    ownTypes.Add(fullName[(fullName.LastIndexOf('.') + 1)..]);
+                }
                 continue;
             }
 
@@ -1069,12 +1087,14 @@ internal static class AssertionCanary
     private sealed record SourceFile(string RelativePath, string Text);
 
     // AB#885: what an add-only run's canary trusts (CanaryTrust): each run-start snapshot C# file
-    // whose bytes in the copy hash as they did at run start, one hash pass per canary run. A name
-    // built from the tree passes when it resolves, under its own name (not an alias), to a
-    // top-level non-generic type that only such files declare, each in that one namespace, not
-    // partial, and compiled into the assembly the name resolved to: C# allows no second
-    // declaration of that type there, so no file the run wrote can supply or extend it. Null for
-    // a run that is not add-only.
+    // whose bytes in the copy hash as they did at run start, one hash pass per canary run. A test
+    // attribute built from the tree passes when it resolves, under its own name (not an alias),
+    // to a top-level non-generic type that only such files declare, each in that one namespace,
+    // not partial, and compiled into the assembly the name resolved to: C# allows no second
+    // declaration of that type there, so no file the run wrote can supply or extend it. A strict
+    // name (Assert) is never trusted: the names its members use can still bind to a type a file
+    // the run wrote declares (a namespace or global type nearer than the one meant); AB#891 checks
+    // bindings on the built assembly. Null for a run that is not add-only.
     private sealed class FileTrust
     {
         private readonly HashSet<string> _trusted = new(StringComparer.Ordinal);
@@ -1137,7 +1157,7 @@ internal static class AssertionCanary
         }
 
         // expression: the probed name; fullName and assembly: what it resolved to.
-        public bool Covers(string expression, string fullName, string assembly)
+        public bool DeclaresUnchanged(string expression, string fullName, string assembly)
         {
             if (Unavailable is not null || fullName.Contains('+', StringComparison.Ordinal) || fullName.Contains('`', StringComparison.Ordinal))
             {

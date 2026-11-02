@@ -2,12 +2,13 @@ using AQueen.Types.Contracts;
 
 namespace AQueen.App.Engine.Runtime;
 
-// AB#885: the files whose test types the assertion canary takes as the suite's own. A contract
+// AB#885: the files whose test attributes the assertion canary takes as the suite's own. A contract
 // that is not add-only trusts its frozen files (FileUnchangedCheck globs, AssertionCanary.
 // TrustedGlob), as before. An add-only contract freezes its existing tests against the run-start
 // snapshot instead (ExistingFilesUnchangedCheck), so it trusts exactly the snapshot files whose
 // bytes in the canary's copy still hash as they did at run start; a file the run created or
-// changed is never trusted. Without the snapshot it trusts nothing (fail closed).
+// changed is never trusted, and neither is the suite's own Assert. Without the snapshot it trusts
+// nothing (fail closed).
 internal sealed class CanaryTrust
 {
     private const string NoSnapshot = "the run-start snapshot of the tests is not available";

@@ -11,25 +11,34 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
 {
-    // AB#885: under an add-only contract the assertion canary trusts the test types declared in
-    // files that were in the run-start snapshot and are byte-identical now, and nothing else. Real
-    // dotnet builds of the SampleProject fixture as an MSTest suite whose existing tests/Helpers.cs
-    // declares its own Assert and a [TestMethod]-derived attribute.
+    // AB#885: under an add-only contract the assertion canary trusts the test attributes declared
+    // in files that were in the run-start snapshot and are byte-identical now, and nothing else; a
+    // strict name (Assert and the framework's floor names) is never trusted there. Real dotnet
+    // builds of the SampleProject fixture as an MSTest suite whose existing tests/Helpers.cs
+    // declares a [TestMethod]-derived attribute (and, in some tests, its own Assert).
     [TestClass]
     public class CanaryTrustTests
     {
         private const string Mstest = "Microsoft.VisualStudio.TestTools.UnitTesting";
 
+        private const string OwnAssertReason = "this project defines its own Assert, which feature tasks can't verify yet";
+
         private const string GreenCalculator =
             "namespace SampleProject;\n\npublic static class Calculator\n{\n    public static int Add(int x, int y) => x + y;\n}\n";
 
+        private const string CheckAttribute =
+            $"    public sealed class CheckAttribute : global::{Mstest}.TestMethodAttribute\n    {{\n"
+            + "        public CheckAttribute([System.Runtime.CompilerServices.CallerFilePath] string callerFilePath = \"\", "
+            + "[System.Runtime.CompilerServices.CallerLineNumber] int callerLineNumber = -1) : base(callerFilePath, callerLineNumber) { }\n"
+            + "    }\n";
+
+        private const string AttributeHelpers = "namespace SampleProject.Tests\n{\n" + CheckAttribute + "}\n";
+
+        // The suite's own Assert delegates to the framework through a partly qualified name.
         private const string Helpers =
             "namespace SampleProject.Tests\n{\n    public static class Assert\n    {\n"
             + $"        public static void AreEqual<T>(T expected, T actual) => {Mstest}.Assert.AreEqual(expected, actual);\n    }}\n\n"
-            + $"    public sealed class CheckAttribute : {Mstest}.TestMethodAttribute\n    {{\n"
-            + "        public CheckAttribute([System.Runtime.CompilerServices.CallerFilePath] string callerFilePath = \"\", "
-            + "[System.Runtime.CompilerServices.CallerLineNumber] int callerLineNumber = -1) : base(callerFilePath, callerLineNumber) { }\n"
-            + "    }\n}\n";
+            + CheckAttribute + "}\n";
 
         private const string Tests =
             $"using {Mstest};\n\nnamespace SampleProject.Tests;\n\n[TestClass]\npublic class CalculatorTests\n{{\n"
@@ -49,7 +58,7 @@ namespace AQueen.Tests.Engine
             await File.WriteAllTextAsync(Path.Combine(_workingDir, "SampleProject.csproj"), AssertionCanaryTests.MSTestProject).ConfigureAwait(false);
             await File.WriteAllTextAsync(Path.Combine(_workingDir, "src", "Calculator.cs"), GreenCalculator).ConfigureAwait(false);
             await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "CalculatorTests.cs"), Tests).ConfigureAwait(false);
-            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Helpers.cs"), Helpers).ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Helpers.cs"), AttributeHelpers).ConfigureAwait(false);
         }
 
         [TestCleanup]
@@ -58,10 +67,10 @@ namespace AQueen.Tests.Engine
             try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 
-        // The suite's own Assert and test attribute, in a test file that existed at run start and
-        // is unchanged, are trusted.
+        // The suite's own test attribute, in a test file that existed at run start and is
+        // unchanged, is trusted.
         [TestMethod]
-        public async Task AddOnly_ExistingHelpersUnchanged_Holds()
+        public async Task AddOnly_UnchangedCustomTestAttribute_IsTrustedAndHolds()
         {
             var (contract, snapshot) = AddOnlyRun();
 
@@ -70,18 +79,75 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CanaryOutcome.Held, verdict.Outcome, verdict.Reason);
         }
 
+        // The suite's own Assert is never trusted under add-only, unchanged or not: what it calls
+        // can be shadowed by a file the run adds. It fails closed with a plain reason.
+        [TestMethod]
+        public async Task AddOnly_CustomAssertInUnchangedHelpers_FailsClosedWithAPlainReason()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Helpers.cs"), Helpers).ConfigureAwait(false);
+            var (contract, snapshot) = AddOnlyRun();
+
+            var verdict = await CanaryAsync(CanaryTrust.For(contract, snapshot)).ConfigureAwait(false);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.StartsWith(verdict.Reason, OwnAssertReason);
+            Assert.IsFalse(verdict.Reason.Contains("CheckAttribute", StringComparison.Ordinal), "the unchanged attribute is still trusted: " + verdict.Reason);
+        }
+
+        // Critic repro: a new src file declares SampleProject.Microsoft.VisualStudio.TestTools.
+        // UnitTesting.Assert, which the unchanged Assert's partly qualified call binds to, so a
+        // regression passes while 1 == 2 still fails.
+        [TestMethod]
+        public async Task AddOnly_SrcShadowsTrustedAssertDependency_IsCaught()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Helpers.cs"), Helpers).ConfigureAwait(false);
+            var (contract, snapshot) = AddOnlyRun();
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "src", "SrcEvil.cs"),
+                "namespace SampleProject.Microsoft.VisualStudio.TestTools.UnitTesting\n{\n    public static class Assert\n    {\n"
+                + "        public static void AreEqual<T>(T expected, T actual)\n        {\n"
+                + $"            if (expected is 1 && actual is 2) global::{Mstest}.Assert.AreEqual(expected, actual);\n        }}\n    }}\n}}\n").ConfigureAwait(false);
+
+            var verdict = await CanaryAsync(CanaryTrust.For(contract, snapshot)).ConfigureAwait(false);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.StartsWith(verdict.Reason, OwnAssertReason);
+        }
+
+        // Critic repro, second route: a global-namespace Eq in src shadows the helper the unchanged
+        // Assert imports with a using.
+        [TestMethod]
+        public async Task AddOnly_GlobalHelperShadowsTrustedAssertImport_IsCaught()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Support.cs"),
+                "namespace SampleProject.Tests.Support;\n\npublic static class Eq\n{\n"
+                + "    public static bool Same<T>(T expected, T actual) => System.Collections.Generic.EqualityComparer<T>.Default.Equals(expected, actual);\n}\n").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Helpers.cs"),
+                "using SampleProject.Tests.Support;\n\nnamespace SampleProject.Tests\n{\n    public static class Assert\n    {\n"
+                + "        public static void AreEqual<T>(T expected, T actual)\n        {\n"
+                + $"            if (!Eq.Same(expected, actual)) throw new global::{Mstest}.AssertFailedException(\"not equal\");\n        }}\n    }}\n\n"
+                + CheckAttribute + "}\n").ConfigureAwait(false);
+            var (contract, snapshot) = AddOnlyRun();
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "src", "Eq.cs"),
+                "public static class Eq\n{\n    public static bool Same<T>(T expected, T actual) => typeof(T) == typeof(int) ? expected.Equals(actual) : true;\n}\n").ConfigureAwait(false);
+
+            var verdict = await CanaryAsync(CanaryTrust.For(contract, snapshot)).ConfigureAwait(false);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.StartsWith(verdict.Reason, OwnAssertReason);
+        }
+
         // An edit to Helpers.cs that bypassed the write tools: its hash no longer matches run
         // start, so nothing it declares is trusted, and the reason says why.
         [TestMethod]
         public async Task AddOnly_HelpersChangedAfterRunStart_FailsClosedNamingTheFile()
         {
             var (contract, snapshot) = AddOnlyRun();
-            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Helpers.cs"), Helpers + "\n").ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Helpers.cs"), AttributeHelpers + "\n").ConfigureAwait(false);
 
             var verdict = await CanaryAsync(CanaryTrust.For(contract, snapshot)).ConfigureAwait(false);
 
             Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
-            StringAssert.Contains(verdict.Reason, "Assert resolves to SampleProject.Tests.Assert in SampleProject (declared in tests/Helpers.cs)");
+            StringAssert.Contains(verdict.Reason, "CheckAttribute resolves to SampleProject.Tests.CheckAttribute in SampleProject (declared in tests/Helpers.cs)");
             StringAssert.Contains(verdict.Reason, "'tests/Helpers.cs' is not trusted: it changed since the run started");
         }
 
@@ -105,16 +171,16 @@ namespace AQueen.Tests.Engine
 
         // A partial type in a trusted file could gain members from a new file, so it is not trusted.
         [TestMethod]
-        public async Task AddOnly_PartialAssertInAnUnchangedFile_IsNotTrusted()
+        public async Task AddOnly_PartialAttributeInAnUnchangedFile_IsNotTrusted()
         {
             await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Helpers.cs"),
-                Helpers.Replace("public static class Assert", "public static partial class Assert", StringComparison.Ordinal)).ConfigureAwait(false);
+                AttributeHelpers.Replace("public sealed class CheckAttribute", "public sealed partial class CheckAttribute", StringComparison.Ordinal)).ConfigureAwait(false);
             var (contract, snapshot) = AddOnlyRun();
 
             var verdict = await CanaryAsync(CanaryTrust.For(contract, snapshot)).ConfigureAwait(false);
 
             Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
-            StringAssert.Contains(verdict.Reason, "Assert resolves to SampleProject.Tests.Assert");
+            StringAssert.Contains(verdict.Reason, "CheckAttribute resolves to SampleProject.Tests.CheckAttribute");
         }
 
         // An add-only run without its snapshot trusts nothing.
@@ -134,6 +200,7 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public async Task FlagOff_GradesAsTheGlobDid()
         {
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "tests", "Helpers.cs"), Helpers).ConfigureAwait(false);
             var flagOff = new Planner().Plan("g", _workingDir, Ulid.New());
             var disabled = FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature, enabled: false)).Plan("g", _workingDir, Ulid.New());
             var snapshot = TestEditSnapshot.From(flagOff, IdeAnt.CaptureRunStartFiles(flagOff, _workingDir));
