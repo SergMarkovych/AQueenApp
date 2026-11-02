@@ -1,5 +1,6 @@
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Data.Runs;
+using AQueen.App.Engine.ModelGateway;
 using AQueen.Messages;
 using AQueen.Types;
 using AQueen.Types.Contracts;
@@ -132,6 +133,85 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(RunInterruption.StoppedReason, notifier.Completed[0].Status);
         }
 
+        // AB#852: a cancelled delegate that could not restore the protected files leaves a
+        // tampered sandbox. A host shutdown fails the run instead of leaving it Interrupted for
+        // a resume, and the shutdown still propagates.
+        [TestMethod]
+        public async Task HostShutdown_DelegateRestoreFailed_FailsRun_NotResumable()
+        {
+            // Retrieve
+            var notifier = new RecordingNotifier();
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            using var host = new CancellationTokenSource();
+            var dispatcher = new FaultingDispatcher(host.Cancel, RestoreFailed);
+            var service = Build(notifier, index, new RunCancellationRegistry(index), dispatcher);
+            var runId = index.Register("g", Path.GetTempPath()).RunId;
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<DelegateRestoreFailedCanceledException>(
+                () => service.ExecuteRunAsync(runId, host.Token)).ConfigureAwait(false);
+
+            // Assert
+            var record = index.Get(runId);
+            Assert.AreEqual(RunStatus.Failed, record.Status);
+            Assert.AreEqual(RunInterruption.DelegateRestoreFailedReason, record.Error);
+            Assert.IsFalse(RunInterruption.IsLive(record.Status, record.Error), "the run must not be resumable.");
+            Assert.AreEqual(1, notifier.Completed.Count);
+            Assert.AreEqual("Failed", notifier.Completed[0].Status);
+        }
+
+        // AB#852: the same on an owner stop, and when a layer above the delegate wrapped it.
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task OwnerStop_DelegateRestoreFailed_FailsRun_AndDrainContinues(bool wrapped)
+        {
+            // Retrieve
+            var notifier = new RecordingNotifier();
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var registry = new RunCancellationRegistry(index);
+            string runId = null;
+            var dispatcher = new FaultingDispatcher(
+                () => registry.Cancel(runId),
+                ct => wrapped ? new InvalidOperationException("ant failed", RestoreFailed(ct)) : RestoreFailed(ct));
+            var service = Build(notifier, index, registry, dispatcher);
+            runId = index.Register("g", Path.GetTempPath()).RunId;
+
+            // Capture — an owner stop does not end the drain loop.
+            await service.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var record = index.Get(runId);
+            Assert.AreEqual(RunStatus.Failed, record.Status);
+            Assert.AreEqual(RunInterruption.DelegateRestoreFailedReason, record.Error);
+        }
+
+        // AB#852: a plain cancellation on host shutdown is unchanged: Interrupted, resumable.
+        [TestMethod]
+        public async Task HostShutdown_PlainCancellation_StaysInterrupted()
+        {
+            // Retrieve
+            var notifier = new RecordingNotifier();
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            using var host = new CancellationTokenSource();
+            var dispatcher = new FaultingDispatcher(host.Cancel, ct => new OperationCanceledException(ct));
+            var service = Build(notifier, index, new RunCancellationRegistry(index), dispatcher);
+            var runId = index.Register("g", Path.GetTempPath()).RunId;
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+                () => service.ExecuteRunAsync(runId, host.Token)).ConfigureAwait(false);
+
+            // Assert
+            var record = index.Get(runId);
+            Assert.AreEqual(RunStatus.Stopped, record.Status);
+            Assert.AreEqual(RunInterruption.InterruptedReason, record.Error);
+            Assert.AreEqual(0, notifier.Completed.Count);
+        }
+
+        private static DelegateRestoreFailedCanceledException RestoreFailed(CancellationToken ct)
+            => new("protected path restore failed: aqueen-fixture.json (denied)", ["aqueen-fixture.json (denied)"], new OperationCanceledException(ct), ct);
+
         private static RunExecutionService Build(IRunCompletionNotifier notifier, IRunIndex index)
             => Build(notifier, index, new RunCancellationRegistry(index), new ThrowingDispatcher());
 
@@ -160,6 +240,18 @@ namespace AQueen.Tests.BackgroundTasks
                 AQueen.Types.Enums.RunMode mode, AQueen.Types.Ids.Ulid runId, string goal, string workingDir,
                 DomainContext domain, IServiceProvider scope, CancellationToken ct)
                 => throw new NotSupportedException("Dispatch must not run on the cancellation path.");
+        }
+
+        // Cancels (host or run) mid-dispatch, then throws what a cancelled delegate would.
+        private sealed class FaultingDispatcher(Action cancel, Func<CancellationToken, Exception> fault) : IRunModeDispatcher
+        {
+            public Task<Outcome> DispatchAsync(
+                AQueen.Types.Enums.RunMode mode, AQueen.Types.Ids.Ulid runId, string goal, string workingDir,
+                DomainContext domain, IServiceProvider scope, CancellationToken ct)
+            {
+                cancel();
+                throw fault(ct);
+            }
         }
 
         // Counts dispatches; a pre-cancelled run must never reach it.

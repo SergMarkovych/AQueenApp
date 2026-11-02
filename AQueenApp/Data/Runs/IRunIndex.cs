@@ -35,6 +35,10 @@ namespace AQueen.App.Data.Runs
         // replayed and the run is not resumed.
         public const string JournalFailedReason = "Journal failed verification (not resumable)";
 
+        // AB#852: the run was cancelled while its claude CLI delegate ran, and the delegate
+        // could not put the sandbox's protected files back, so the sandbox is not resumed.
+        public const string DelegateRestoreFailedReason = "Delegate restore failed on cancellation (not resumable)";
+
         // AB#828: a governed run with a Success outcome.json but an empty ledger. A real
         // run can end with no ledger entries, but never successfully, so it is not trusted.
         // AB#832: also any run whose outcome.json.sig is missing or does not verify.
