@@ -15,7 +15,7 @@ namespace AQueen.App.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.3");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.14");
 
             modelBuilder.Entity("AQueen.App.Data.Projects.ProjectEntity", b =>
                 {
@@ -190,6 +190,9 @@ namespace AQueen.App.Migrations
                     b.Property<string>("ProjectId")
                         .HasMaxLength(26)
                         .HasColumnType("TEXT");
+
+                    b.Property<int>("ResumeCount")
+                        .HasColumnType("INTEGER");
 
                     b.Property<DateTimeOffset?>("ResumedAt")
                         .HasColumnType("TEXT");
