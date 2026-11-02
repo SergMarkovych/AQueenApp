@@ -4112,6 +4112,7 @@ function openTaskDialog(prefill, followUp = false) {
   setStartStatus('');
   showError($('start-error'), '');
   showError($('working-dir-error'), '');
+  showError($('task-kind-error'), '');
   setAttr($('working-dir'), 'aria-invalid', null);
   setText($('task-dialog-title'), taskFollows ? 'Follow up' : run ? 'Run again' : 'New task');
   const supported = app.projectsSupported === true;
@@ -4302,6 +4303,7 @@ async function onStart(event) {
   showError($('start-error'), '');
   setStartStatus('');
   showError($('working-dir-error'), '');
+  showError($('task-kind-error'), '');
   setAttr($('working-dir'), 'aria-invalid', null);
   if (supported && !projectValue) {
     showError($('start-error'), 'Choose a project, or Another folder.');
@@ -4369,6 +4371,11 @@ async function onStart(event) {
     } else if (err.code === 'ERRRUN009') {
       startDraft = null;
       showError($('start-error'), 'This start can\u2019t be repeated any more. Press Start task to start it as a new task.');
+    } else if (err.code === 'ERRRUN028' && !$('task-kind').hidden) {
+      // AB#884: "Add a feature" in a folder without a test project; the reason goes by the kind choice.
+      startDraft.unconfirmed = false;
+      showError($('task-kind-error'), capitalize(err.message));
+      if (!$('task-kind-error').querySelector('svg')) $('task-kind-error').prepend(icon('alert'));
     } else {
       startDraft.unconfirmed = false;
       const friendly = friendlyApiError(err);
@@ -4646,14 +4653,20 @@ document.querySelectorAll('[data-icon-before]').forEach((node) => node.prepend(i
 
 $('start-form').addEventListener('submit', onStart);
 $('project-form').addEventListener('submit', onSaveProject);
-$('task-project').addEventListener('change', () => { showError($('start-error'), ''); syncTaskDialog(); });
+$('task-project').addEventListener('change', () => {
+  showError($('start-error'), '');
+  showError($('task-kind-error'), '');
+  syncTaskDialog();
+});
 // A field's error clears as soon as the owner edits that field. An edited request is no
 // longer a retry of the unconfirmed one (it gets its own key), so "Retry start" goes too.
+// The no-test-project reason clears on a change of kind or folder, either of which can fix it.
 $('start-form').addEventListener('input', (event) => {
   if (event.target === $('working-dir')) {
     showError($('working-dir-error'), '');
     setAttr($('working-dir'), 'aria-invalid', null);
   }
+  if (event.target === $('working-dir') || event.target.name === 'kind') showError($('task-kind-error'), '');
   showError($('start-error'), '');
   if (startDraft && startDraft.unconfirmed && !startBusy) {
     startDraft.unconfirmed = false;

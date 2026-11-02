@@ -89,8 +89,12 @@ namespace AQueen.App.Business.Run
         // ADR-0025: kind "add-feature" while FeatureTasks:Enabled is off (400).
         public const string FeatureTasksOff = "ERRRUN027";
 
+        // ADR-0025 D2 (AB#884): kind "add-feature" in a folder with no discoverable test project,
+        // or one whose projects cannot be read, so the feature could never be proven (400).
+        public const string NoTestProject = "ERRRUN028";
+
         // AB#875: the run's ledger does not verify, so its feature proof is not served (409).
-        public const string ProofUnverified = "ERRRUN028";
+        public const string ProofUnverified = "ERRRUN029";
 
         public static bool IsShipRefusal(string code) => code is ShipRunActive or ShipNothingChanged or ShipNotGitRepo
             or ShipDetachedHead or ShipGitBusy or ShipNoCommit or ShipConfirmRequired or ShipFilesEdited or ShipFolderBusy

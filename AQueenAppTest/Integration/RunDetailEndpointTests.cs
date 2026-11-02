@@ -438,7 +438,7 @@ namespace AQueen.Tests.Integration
         }
 
         [TestMethod]
-        public async Task GetProof_LedgerThatDoesNotVerify_Returns409WithErrrun028()
+        public async Task GetProof_LedgerThatDoesNotVerify_Returns409WithErrrun029()
         {
             // Arrange
             var runId = RegisterRun();
@@ -453,7 +453,7 @@ namespace AQueen.Tests.Integration
 
             // Assert
             Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode);
-            Assert.AreEqual("ERRRUN028", body.RootElement.GetProperty("code").GetString());
+            Assert.AreEqual("ERRRUN029", body.RootElement.GetProperty("code").GetString());
         }
 
         private async Task AppendProofAsync(string runId)

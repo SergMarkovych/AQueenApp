@@ -146,6 +146,24 @@ namespace AQueen.Tests.Integration
             StringAssert.Contains(script, "own(TASK_KINDS, run.kind) ? ['Kind of task', own(TASK_KINDS, run.kind)] : null,");
         }
 
+        // AB#884: a start refused for having no test project shows the server's reason by the kind
+        // choice, and editing the kind or the folder clears it.
+        [TestMethod]
+        public async Task TaskDialog_ShowsTheNoTestProjectReason_ByTheKindChoice()
+        {
+            // Act
+            var body = await _client.GetStringAsync(new Uri("/", UriKind.Relative));
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            var kindChoice = body.IndexOf("<fieldset id=\"task-kind\"", StringComparison.Ordinal);
+            var kindError = body.IndexOf("<p id=\"task-kind-error\" class=\"field-error\" hidden></p>", StringComparison.Ordinal);
+            Assert.IsTrue(kindChoice >= 0 && kindError > kindChoice && kindError < body.IndexOf("</fieldset>", kindChoice, StringComparison.Ordinal), "the reason sits inside the kind choice");
+            StringAssert.Contains(script, "} else if (err.code === 'ERRRUN028' && !$('task-kind').hidden) {");
+            StringAssert.Contains(script, "showError($('task-kind-error'), capitalize(err.message));");
+            StringAssert.Contains(script, "if (event.target === $('working-dir') || event.target.name === 'kind') showError($('task-kind-error'), '');");
+        }
+
         [TestMethod]
         [DataRow("judged: 'Judged by the reviewer'")]
         [DataRow("if (checkKind === 'judged') return { glyph: 'dash', text: kind, cls: 'faint', kind: '' };")]
