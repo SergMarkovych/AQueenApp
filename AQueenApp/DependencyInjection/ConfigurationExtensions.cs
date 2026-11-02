@@ -22,9 +22,11 @@ public static partial class ServicesExtensions
         // Success, the spec 08 §7 hole terminal re-verify no longer has; a typo would be
         // dropped by the binder. Both crash startup.
         ValidateEscalationWalledConditions(configuration);
-        // AB#823: DelegateModel goes to the CLI as the value of --model; one the CLI would read
-        // as another option, or one carrying whitespace, crashes startup. Blank is unset.
-        ValidateEscalationDelegateModel(configuration);
+        // AB#823: ClaudeCliDelegateSettings:Model and EscalationSettings:DelegateModel go to the
+        // CLI as the value of --model; one the CLI would read as another option, or one carrying
+        // whitespace, crashes startup. Blank is unset for both (the subscription default, or the
+        // delegate's own model).
+        ValidateDelegateModels(configuration);
         services.Configure<EscalationSettings>(configuration.GetSection("EscalationSettings"));
         services.Configure<ModelGatewayOptions>(configuration.GetSection("ModelGateway"));
 
@@ -175,9 +177,19 @@ public static partial class ServicesExtensions
         StopCondition.CostBudgetExceeded,
     ];
 
-    internal static void ValidateEscalationDelegateModel(IConfiguration configuration)
+    internal static void ValidateDelegateModels(IConfiguration configuration)
     {
-        var raw = configuration.GetSection("EscalationSettings")[nameof(EscalationSettings.DelegateModel)];
+        ThrowIfMalformedModelArgument(
+            configuration, "ClaudeCliDelegateSettings", nameof(ClaudeCliDelegateSettings.Model),
+            "Leave it empty to use the subscription's default model.");
+        ThrowIfMalformedModelArgument(
+            configuration, "EscalationSettings", nameof(EscalationSettings.DelegateModel),
+            "Leave it empty to use ClaudeCliDelegateSettings:Model.");
+    }
+
+    private static void ThrowIfMalformedModelArgument(IConfiguration configuration, string sectionName, string key, string whenEmpty)
+    {
+        var raw = configuration.GetSection(sectionName)[key];
         if (string.IsNullOrWhiteSpace(raw))
         {
             return;
@@ -189,8 +201,8 @@ public static partial class ServicesExtensions
         }
 
         throw new InvalidOperationException(
-            $"Invalid EscalationSettings:{nameof(EscalationSettings.DelegateModel)} '{raw}': it is passed to the claude CLI as the value of --model, "
-            + "so it must not start with '-' or contain whitespace or control characters. Leave it empty to use ClaudeCliDelegateSettings:Model.");
+            $"Invalid {sectionName}:{key} '{raw}': it is passed to the claude CLI as the value of --model, "
+            + $"so it must not start with '-' or contain whitespace or control characters. {whenEmpty}");
     }
 
     internal static void ValidateEscalationWalledConditions(IConfiguration configuration)
