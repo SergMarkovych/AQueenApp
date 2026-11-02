@@ -1,6 +1,7 @@
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Project;
 using AQueen.App.Business.Run;
+using AQueen.App.Data.Host;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Ants.Ide;
@@ -40,6 +41,11 @@ public static partial class ServicesExtensions
         // ADR-0021 D2: receipts for processed inbound Comms messages, so a replay after a
         // restart is skipped. Same shape and lifetime as the run index.
         services.AddSingleton<IInboxReceiptStore, EfInboxReceiptStore>();
+
+        // AB#888: write-once host facts, and the gate that admits a legacy ledger chain only for
+        // a run row created before the recorded run-bound cutover. Same shape as the run index.
+        services.AddSingleton<IHostMetadataStore, EfHostMetadataStore>();
+        services.AddSingleton<ILegacyLedgerGate, RunIndexLegacyLedgerGate>();
         services.AddSingleton<RunQueue>();
 
         // AB#555: the run-mode execution seam. Singleton — it is stateless and

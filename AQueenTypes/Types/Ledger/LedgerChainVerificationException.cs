@@ -7,6 +7,10 @@ namespace AQueen.Types.Ledger;
 // tolerated on read) nor a legacy null-chain entry (that is read as unchained).
 public sealed class LedgerChainVerificationException : Exception
 {
+    // AB#888: the chain is in the run-independent format written before AB#888, which a trusted
+    // read refuses: nothing in it shows it was written for this run.
+    public bool LegacyUnbound { get; init; }
+
     public LedgerChainVerificationException(string message)
         : base(message)
     {

@@ -295,14 +295,18 @@ namespace AQueen.App.BackgroundTasks
                 return refused;
             }
 
-            if (!await LedgerVerifiesAsync(runId, runUlid, ct).ConfigureAwait(false))
+            if (await LedgerDistrustReasonAsync(runId, runUlid, ct).ConfigureAwait(false) is { } distrust)
             {
-                if (runIndex.Fail(runId, RunInterruption.LedgerFailedReason, RunStatus.Paused))
+                if (runIndex.Fail(runId, distrust, RunStatus.Paused))
                 {
-                    await notifier.NotifyCompletedAsync(runId, nameof(RunStatus.Failed), RunInterruption.LedgerFailedReason, ct).ConfigureAwait(false);
+                    await notifier.NotifyCompletedAsync(runId, nameof(RunStatus.Failed), distrust, ct).ConfigureAwait(false);
                 }
 
-                return new RunResumeResult(RunResumeStatus.LedgerFailed, $"Run {shortId} cannot resume: its ledger failed verification.");
+                return new RunResumeResult(
+                    RunResumeStatus.LedgerFailed,
+                    string.Equals(distrust, RunInterruption.LedgerLegacyUnboundReason, StringComparison.Ordinal)
+                        ? $"Run {shortId} cannot resume: its ledger was signed before run binding (legacy-unbound), so it is not trusted."
+                        : $"Run {shortId} cannot resume: its ledger failed verification.");
             }
 
             // AB#849: the answer is written into a journal only when that journal verifies.
@@ -465,22 +469,28 @@ namespace AQueen.App.BackgroundTasks
             return true;
         }
 
-        private async Task<bool> LedgerVerifiesAsync(string runId, Ulid runUlid, CancellationToken ct)
+        // Null when the ledger verifies; otherwise the reason the run fails with, logged here.
+        private async Task<string> LedgerDistrustReasonAsync(string runId, Ulid runUlid, CancellationToken ct)
         {
             try
             {
                 await runStore.ReadLedgerAsync(runUlid, ct).ConfigureAwait(false);
-                return true;
+                return null;
+            }
+            catch (LedgerChainVerificationException ex) when (ex.LegacyUnbound)
+            {
+                logger.LogError(ex, "Ledger of paused run {RunId} is signed in the legacy format, not bound to the run; refusing to resume it.", runId);
+                return RunInterruption.LedgerLegacyUnboundReason;
             }
             catch (LedgerChainVerificationException ex)
             {
                 logger.LogError(ex, "Ledger chain verification failed for paused run {RunId}; refusing to resume it.", runId);
-                return false;
+                return RunInterruption.LedgerFailedReason;
             }
             catch (Exception ex) when (RunResumptionService.IsLedgerUnverifiable(ex))
             {
                 logger.LogError(ex, "Ledger of paused run {RunId} could not be read or verified; refusing to resume it.", runId);
-                return false;
+                return RunInterruption.LedgerFailedReason;
             }
         }
 

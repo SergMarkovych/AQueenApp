@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using AQueen.App.Engine.ModelGateway;
+using AQueen.Types.Ids;
 
 namespace AQueen.App.Engine.Persistence;
 
@@ -26,7 +27,20 @@ public sealed class HmacLedgerChainSigner : ILedgerChainSigner
         _secrets = secrets;
     }
 
-    public string GenesisSeed => "aqueen-ledger-genesis-v1";
+    // AB#888: the format-1 anchor, the same for every run. Read-only: nothing is chained onto it now.
+    public string LegacyGenesisSeed => "aqueen-ledger-genesis-v1";
+
+    private const string RunGenesisDomain = "aqueen-ledger-genesis-v2";
+
+    // AB#888: HMAC(key, "aqueen-ledger-genesis-v2\n" || runId) as lowercase hex. The domain label
+    // keeps it from ever equalling an entry link (prevHash || JSON), an outcome signature, a
+    // journal mac or the light-lane sample MAC.
+    public async Task<string> RunGenesisAsync(Ulid runId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(runId.Value);
+        var key = await GetKeyAsync(ct).ConfigureAwait(false);
+        return Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(RunGenesisDomain + "\n" + runId.Value)));
+    }
 
     public async Task<string> SignAsync(string prevHash, ReadOnlyMemory<byte> canonicalPayload, CancellationToken ct)
     {

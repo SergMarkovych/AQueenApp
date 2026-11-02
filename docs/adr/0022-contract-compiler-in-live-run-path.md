@@ -51,9 +51,13 @@ sealed-ready contract, a `clarify` with at most 3 questions, or a machine-readab
   (`RunInputAwaiter.cs:65-68`). IdeAnt journals the answer as a replayable activity
   (`Engine/Ants/Ide/IdeAnt.cs:774`).
 - **The ledger is hash-chained from its first entry, whatever the step number.** The
-  genesis seed is used when the file has no previous entry
-  (`Engine/Persistence/RunStore.cs:90-94`). An invalid contract currently leaves no run
-  tree at all (`Queen.cs:94-104`).
+  genesis is used when the file has no previous entry
+  (`Engine/Persistence/RunStore.cs:145-149`). AB#888: it is the run's own
+  `HMAC(key, "aqueen-ledger-genesis-v2\n" || runId)`, so a chain verifies only in the run it
+  was written for. Chains written before AB#888 start at the legacy v1 seed, which is the
+  same for every run; they are readable, and are only ever row-gated: the run serves the
+  verdict its run row records, never one from its files. An invalid contract currently
+  leaves no run tree at all (`Queen.cs:94-104`).
 - **`risk_class` exists (AB#559) but is not enforced at runtime.** The enum is
   Low/Medium/High/Blocked (`AQueenTypes/Types/Enums/Enums.cs:57-63`). `Blocked` fails
   validation (`ContractValidator.cs:83-86`). `High` switches on the critic ensemble
