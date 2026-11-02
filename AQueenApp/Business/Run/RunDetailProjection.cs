@@ -72,6 +72,9 @@ namespace AQueen.App.Business.Run
                     Judges = (l2.Judges ?? [])
                         .Select(j => new RunJudgeScoreMessage { JudgeId = j.JudgeId, Score = j.Score })
                         .ToList(),
+                    Criteria = l2.Criteria?
+                        .Select(c => new RunJudgedCriterionMessage { CriterionId = c.CriterionId, Score = c.Score, Met = c.Score >= l2.Threshold })
+                        .ToList(),
                 }
                 : null,
         };

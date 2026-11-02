@@ -92,6 +92,10 @@ namespace AQueen.Messages
         public bool HoldoutApplied { get; set; }
 
         public IReadOnlyList<RunJudgeScoreMessage> Judges { get; set; }
+
+        // ADR-0025 (AB#876): the judges' score per prose-only criterion of a feature run, judged
+        // and not machine-proven. Null (omitted) when the run had none.
+        public IReadOnlyList<RunJudgedCriterionMessage> Criteria { get; set; }
     }
 
     public class RunJudgeScoreMessage
@@ -99,6 +103,17 @@ namespace AQueen.Messages
         public string JudgeId { get; set; }
 
         public double Score { get; set; }
+    }
+
+    public class RunJudgedCriterionMessage
+    {
+        public string CriterionId { get; set; }
+
+        public double Score { get; set; }
+
+        // Score >= the gate's threshold, as the Critic compared it. A judged criterion that is not
+        // met rejected the run; one that is met never accepted it on its own.
+        public bool Met { get; set; }
     }
 
     // GET /api/runs/{runId}/agents body: model-call activity per actor (from
