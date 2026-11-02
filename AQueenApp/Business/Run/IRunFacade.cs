@@ -51,6 +51,11 @@ namespace AQueen.App.Business.Run
 
         Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default);
 
+        // ADR-0025 D1 (AB#875): a feature run's latest proof, read only from the verified ledger.
+        // NotFound for an unknown run, NotAvailable while it has none (every other run), and
+        // ProofUnverified when the ledger does not verify.
+        Task<Result<FeatureProofRecord>> GetFeatureProofAsync(string runId, CancellationToken ct = default);
+
         // AB#814: the pipeline stage the run is in (progress.json). NotFound for an
         // unknown run; NotAvailable until the run records its first stage.
         Task<Result<RunProgressMessage>> GetProgressAsync(string runId, CancellationToken ct = default);

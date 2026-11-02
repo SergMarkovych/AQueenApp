@@ -197,7 +197,12 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<IKnownTestsLister>(),
             sp.GetRequiredService<IRunStartBaseline>(),
             sp.GetRequiredService<IAntPromptTemplateResolver>(),
-            sp.GetRequiredService<ITestEditPolicy>()));
+            sp.GetRequiredService<ITestEditPolicy>(),
+            sp.GetRequiredService<IFeatureProof>()));
+
+        // ADR-0025 D1 (AB#875): the per-test red-then-green proof of a feature run. Singleton: its
+        // dependencies are singletons and its per-run state travels in each request.
+        services.AddSingleton<IFeatureProof, FeatureProof>();
 
         // ADR-0025 D3: the IDE Ant's prompt template per task kind. Singleton: stateless over the
         // FeatureTasks options and the singleton task-kind source (AddRunInfrastructure).

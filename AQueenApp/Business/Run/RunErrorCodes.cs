@@ -93,6 +93,9 @@ namespace AQueen.App.Business.Run
         // or one whose projects cannot be read, so the feature could never be proven (400).
         public const string NoTestProject = "ERRRUN028";
 
+        // AB#875: the run's ledger does not verify, so its feature proof is not served (409).
+        public const string ProofUnverified = "ERRRUN029";
+
         public static bool IsShipRefusal(string code) => code is ShipRunActive or ShipNothingChanged or ShipNotGitRepo
             or ShipDetachedHead or ShipGitBusy or ShipNoCommit or ShipConfirmRequired or ShipFilesEdited or ShipFolderBusy
             or ShipGitFailed or ShipRecordsUnverified or ShipBranchMoved or ShipInProgress or ShipDiscardUnfinished;

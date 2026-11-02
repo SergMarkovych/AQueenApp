@@ -403,6 +403,81 @@ namespace AQueen.Tests.Integration
             CriticNotes: "ok",
             FailureHandling: null);
 
+        // AB#875: a feature run's proof, read from the verified ledger.
+        [TestMethod]
+        public async Task GetProof_ProvenFeatureRun_Returns200WithTheRecord()
+        {
+            // Arrange
+            var runId = RegisterRun();
+            await AppendProofAsync(runId);
+
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/proof", UriKind.Relative));
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            var test = body.RootElement.GetProperty("tests")[0];
+            Assert.AreEqual("assertion", test.GetProperty("red").GetString());
+            Assert.AreEqual("old-code", test.GetProperty("method").GetString());
+            Assert.AreEqual("passed", test.GetProperty("green").GetString());
+            Assert.IsTrue(body.RootElement.GetProperty("criteria")[0].GetProperty("proven").GetBoolean());
+        }
+
+        [TestMethod]
+        public async Task GetProof_RunWithoutAProof_Returns204()
+        {
+            // Arrange
+            var runId = RegisterRun();
+
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/proof", UriKind.Relative));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.NoContent, response.StatusCode);
+        }
+
+        [TestMethod]
+        public async Task GetProof_LedgerThatDoesNotVerify_Returns409WithErrrun029()
+        {
+            // Arrange
+            var runId = RegisterRun();
+            await AppendProofAsync(runId);
+            var ledger = Path.Combine(_factory.Services.GetRequiredService<RunStore>().RunDirectory(Ulid.Parse(runId)), "ledger.jsonl");
+            var text = await File.ReadAllTextAsync(ledger);
+            await File.WriteAllTextAsync(ledger, text.Replace("feature proven", "feature PROVEN", StringComparison.Ordinal));
+
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{runId}/proof", UriKind.Relative));
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode);
+            Assert.AreEqual("ERRRUN029", body.RootElement.GetProperty("code").GetString());
+        }
+
+        private async Task AppendProofAsync(string runId)
+        {
+            var store = _factory.Services.GetRequiredService<RunStore>();
+            _runDirectories.Add(store.RunDirectory(Ulid.Parse(runId)));
+            var workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-proof-wd-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(workingDir);
+            _runDirectories.Add(workingDir);
+            var contract = new AQueen.App.Engine.Deliberation.Planner().Plan("add a feature", workingDir, Ulid.Parse(runId));
+            var record = new FeatureProofRecord
+            {
+                JournalKind = "feature-proof dotnet test",
+                Step = 3,
+                MappingDeclared = true,
+                Tests = [new MappedTestProof("P.Tests.T.M", "c1", RedResult.Assertion, "Assert.Equal() Failure", ProofMethod.OldCode, GreenResult.Passed, null)],
+                Criteria = [new CriterionProof("c1", true, null)],
+                OldSuite = new OldSuiteProof(true, 3, 3, null),
+                FrozenFiles = new FrozenFilesProof(true, null),
+            };
+            Assert.IsTrue(await store.AppendFeatureProofAsync(contract, record, CancellationToken.None));
+            Assert.IsFalse(await store.AppendFeatureProofAsync(contract, record, CancellationToken.None), "the same (kind, step) is not appended twice");
+        }
+
         [TestMethod]
         public void ProductionRunStore_SignsTheLedgerAndTheJournal()
         {

@@ -889,6 +889,14 @@ function explain(state) {
   const scored = Boolean(l2) && typeof l2.score === 'number';
   const score = scored ? l2.score.toFixed(2) : '';
   const bar = l2 ? Number(l2.threshold).toFixed(2) : '';
+  // AB#875: a feature run that built and passed but did not prove its change per test.
+  const unproven = (key === 'failed' || key === 'rejected') && isFeatureRun(run) ? unprovenReason(state.proof) : null;
+  if (unproven) {
+    const judged = scored ? ` The judges scored ${score} (needs ${bar}).` : '';
+    return { why: `${sentence(capitalize(`built, tests pass, red half unavailable: ${unproven}`))}${judged}`, runAgain: 'primary',
+      box: { cls: '', icon: 'info', title: 'Not accepted: the new tests do not show the change yet.',
+        fix: 'Check the changes. You can still keep them by hand.' } };
+  }
   switch (key) {
     case 'accepted':
       return { why: scored ? `${checksPassedText(l1 ? l1.criteriaTotal : 0)} and the judges scored ${score} (needs ${bar}).` : `${checksPassedText(l1 ? l1.criteriaTotal : 0)}.`, runAgain: 'secondary' };
@@ -2440,6 +2448,9 @@ function newDetailState(runId) {
     contractTries: 0,
     acceptanceTries: 0,
     diffTries: 0,
+    proof: null,
+    proofError: '',
+    proofTries: 0,
     terminalSeen: false,
     finalRefreshDone: false,
     done: false,
@@ -2510,6 +2521,8 @@ async function pollDetailOnce(state, gen) {
   }
   if (late.acceptance) wants.acceptance = getOnce(runPath(id, '/acceptance'));
   if (late.diff) wants.diff = getOnce(runPath(id, '/diff'));
+  // AB#875: a feature run's per-test proof, written when it is graded; only feature runs ask.
+  if (isFeatureRun(state.run) && (coreWanted || proofPending(state))) wants.proof = getOnce(runPath(id, '/proof'));
 
   const keys = Object.keys(wants);
   const settled = await Promise.allSettled(keys.map((k) => wants[k]));
@@ -2528,12 +2541,16 @@ async function pollDetailOnce(state, gen) {
       }
       // 204 for progress/agents/ledger keeps the last known value: the engine's
       // atomic swap can make a document briefly unreadable; it never disappears.
+    } else if (key === 'proof' && result.reason && result.reason.status === 409) {
+      state.proofError = result.reason.message; // the records do not verify: say so, show no proof
+      state.proofTries = LATE_ARTIFACT_ATTEMPTS;
     } else if (key === 'contract' && result.reason && result.reason.status === 404) {
       if (terminal) state.contractTries += 1; // not sealed yet: keep asking while live
     } else if (!failure) {
       failure = { key, error: result.reason };
     }
   });
+  if (terminal && wants.proof && !state.proof) state.proofTries += 1;
   if (!firstLook && terminal) {
     if (late.acceptance && !state.acceptance) state.acceptanceTries += 1;
     if (late.diff && !state.diff) state.diffTries += 1;
@@ -2587,7 +2604,7 @@ async function pollDetailOnce(state, gen) {
   if (state.run && !isActive(state.run) && state.finalRefreshDone) {
     const pending = lateArtifactsPending(state);
     const contractPending = !state.contract && state.contractTries < LATE_ARTIFACT_ATTEMPTS;
-    if (!pending.acceptance && !pending.diff && !contractPending) {
+    if (!pending.acceptance && !pending.diff && !contractPending && !proofPending(state)) {
       state.done = true;
       renderDetail(state); // settle "checking…" texts into their final empty states
       return;
@@ -3232,6 +3249,52 @@ function criterionReasons(state) {
   return reasons;
 }
 
+// ---- overview: Verify evidence (AB#875, "Add a feature" runs only) ----
+
+function isFeatureRun(run) {
+  return Boolean(run) && run.kind === 'add-feature';
+}
+
+function proofPending(state) {
+  return isFeatureRun(state.run) && !state.proof && !state.proofError && state.proofTries < LATE_ARTIFACT_ATTEMPTS;
+}
+
+// The first unproven criterion's reason, null when every criterion is proven or no proof exists.
+function unprovenReason(proof) {
+  const criteria = proof && Array.isArray(proof.criteria) ? proof.criteria : [];
+  const first = criteria.find((c) => !c.proven);
+  return first ? String(first.reason || 'not proven') : null;
+}
+
+// The plain evidence line Verify shows for a feature run: the new tests, the old suite and the
+// frozen build settings, or why the new tests do not prove the change.
+function proofEvidence(state) {
+  if (!isFeatureRun(state.run)) return '';
+  if (state.proofError) return state.proofError;
+  const proof = state.proof;
+  if (!proof) return '';
+  const criteria = Array.isArray(proof.criteria) ? proof.criteria : [];
+  const tests = new Set((Array.isArray(proof.tests) ? proof.tests : []).map((t) => t.testId));
+  const unproven = unprovenReason(proof);
+  const added = unproven
+    ? `Tests added: ${tests.size}, but they do not prove the change yet: ${unproven}`
+    : `Tests added: ${tests.size} (each failed before your change and passes now)`;
+  const old = proof.oldSuite;
+  const existing = old && old.held
+    ? `existing tests: ${old.passed} ran and passed`
+    : `existing tests: ${old && old.reason ? old.reason : 'not shown to still pass'}`;
+  const frozen = proof.frozenFiles && proof.frozenFiles.unchanged
+    ? 'build settings unchanged'
+    : `build settings or existing tests changed${proof.frozenFiles && proof.frozenFiles.reason ? `: ${proof.frozenFiles.reason}` : ''}`;
+  return criteria.length ? `${added}; ${existing}; ${frozen}.` : '';
+}
+
+function renderVerifyEvidence(state) {
+  const text = proofEvidence(state);
+  setText($('verify-evidence'), text);
+  setHidden($('verify-evidence'), !text);
+}
+
 // The contract names the checks; a task recorded without its contract still has the
 // results (outcome.successCriteria, else the last verified step), so those stand in.
 function checkSummary(state) {
@@ -3284,6 +3347,7 @@ function renderChecks(state) {
   }
   setText($('checks-empty'), empty);
   setHidden($('checks-empty'), !empty);
+  renderVerifyEvidence(state);
 }
 
 function renderAbout(state) {
