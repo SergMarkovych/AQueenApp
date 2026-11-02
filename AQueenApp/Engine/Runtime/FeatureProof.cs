@@ -28,8 +28,9 @@ namespace AQueen.App.Engine.Runtime;
 // Compile-red, error-red and not-run never count (AD-3).
 // AB#892: a test that keeps state between processes (a marker in a temp or profile folder, the
 // registry, a local service) could fail its first run and pass its later ones, red then green
-// with no feature. So the red half runs first and twice per test, two processes on the same copy
-// with the same filter, and is red only when both fail an assertion; green runs once, after both.
+// with no feature. So the red half runs first, k times per test (k is 2 or 3, picked at random per
+// proof so a test cannot count to it), each a process on the same copy
+// with the same filter, and is red only when every run fails an assertion; green runs once, after.
 // Every test process also gets a fresh scratch directory as its TEMP and CLI home (ProofScratch).
 public sealed class FeatureProof : IFeatureProof
 {
@@ -58,38 +59,41 @@ public sealed class FeatureProof : IFeatureProof
     // AB#892: "<test> didn't fail the same way twice before your change ...".
     internal const string NotStableRed = "didn't fail the same way twice before your change (it may depend on leftover state)";
 
-    // AB#892: the red half's runs per test; red only when every one failed an assertion.
-    internal const int StableRedRuns = 2;
+    // AB#892: the red half's runs per test, chosen per proof from MinRedRuns..MaxRedRuns by an
+    // unpredictable source (RandomRedRuns), so a test cannot count its runs to a known number;
+    // red only when every one failed an assertion.
+    internal const int MinRedRuns = 2;
+
+    internal const int MaxRedRuns = 3;
 
     private readonly ITestEditPolicy _policy;
     private readonly RunStore _runStore;
     private readonly IProcessLauncher _launcher;
     private readonly IBehaviourShim _shim;
     private readonly ProofScratch _scratch;
-    private readonly int _redRuns;
+    private readonly Func<int> _redRuns;
 
     // Without DI (tests): the scratch root is ProofScratchOptions.DefaultRoot.
     public FeatureProof(ITestEditPolicy policy, RunStore runStore, IProcessLauncher launcher)
-        : this(policy, runStore, launcher, new BehaviourShim(), new ProofScratch(ProofScratchOptions.DefaultRoot, null), StableRedRuns)
+        : this(policy, runStore, launcher, new BehaviourShim(), new ProofScratch(ProofScratchOptions.DefaultRoot, null), RandomRedRuns)
     {
     }
 
     public FeatureProof(ITestEditPolicy policy, RunStore runStore, IProcessLauncher launcher, IOptions<ProofScratchOptions> scratch, ILogger<FeatureProof> logger)
-        : this(policy, runStore, launcher, new BehaviourShim(), new ProofScratch((scratch?.Value ?? new ProofScratchOptions()).RootOrDefault, logger), StableRedRuns)
+        : this(policy, runStore, launcher, new BehaviourShim(), new ProofScratch((scratch?.Value ?? new ProofScratchOptions()).RootOrDefault, logger), RandomRedRuns)
     {
     }
 
-    // redRuns below StableRedRuns, or ProofScratch.None, only in tests that show what each guard
-    // catches without the other.
-    internal FeatureProof(ITestEditPolicy policy, RunStore runStore, IProcessLauncher launcher, IBehaviourShim shim, ProofScratch scratch, int redRuns)
+    // redRuns: the red runs per test for each proof. A fixed count, below MinRedRuns, or
+    // ProofScratch.None only in tests (a deterministic count, or one guard without the other).
+    internal FeatureProof(ITestEditPolicy policy, RunStore runStore, IProcessLauncher launcher, IBehaviourShim shim, ProofScratch scratch, Func<int> redRuns)
     {
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(runStore);
         ArgumentNullException.ThrowIfNull(launcher);
         ArgumentNullException.ThrowIfNull(shim);
         ArgumentNullException.ThrowIfNull(scratch);
-        ArgumentOutOfRangeException.ThrowIfLessThan(redRuns, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(redRuns, StableRedRuns);
+        ArgumentNullException.ThrowIfNull(redRuns);
         _policy = policy;
         _runStore = runStore;
         _launcher = launcher;
@@ -97,6 +101,9 @@ public sealed class FeatureProof : IFeatureProof
         _scratch = scratch;
         _redRuns = redRuns;
     }
+
+    // MinRedRuns or MaxRedRuns, from the OS's cryptographic RNG.
+    internal static int RandomRedRuns() => RandomNumberGenerator.GetInt32(MinRedRuns, MaxRedRuns + 1);
 
     public bool AppliesTo(ExecutionContract contract)
     {
@@ -186,17 +193,21 @@ public sealed class FeatureProof : IFeatureProof
 
         // Red and green run the same way: each on a fresh host copy laid out alike, built once,
         // then each test alone without a rebuild, so a test cannot tell the two apart by where
-        // or how it runs. AB#892: red first and twice per test (StableRedRuns), then green once,
-        // so a test whose first run leaves state that makes later runs pass is not red. A test
+        // or how it runs. AB#892: red first, k times per test (k is 2 or 3, picked once per proof
+        // and recorded as RedRuns, so a resume replays the record with it), then green once, so
+        // a test whose first runs leave state that makes later runs pass is not red. A test
         // that passes at the end is run again there with coverage, on the same copy.
+        var redRuns = _redRuns();
+        ArgumentOutOfRangeException.ThrowIfLessThan(redRuns, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(redRuns, MaxRedRuns);
         var proof = new ProofRun(this, request);
         var method = ProofMethod.OldCode;
         var shim = ShimStatus.NotNeeded;
-        var reds = await RunHalfAsync(Red, request, candidates, proof.RunStartCopyAsync, null, _redRuns, ct).ConfigureAwait(false);
+        var reds = await RunHalfAsync(Red, request, candidates, proof.RunStartCopyAsync, null, redRuns, ct).ConfigureAwait(false);
         if (reds.Values.Any(r => r.Outcome is null && string.Equals(r.Unavailable, NeedsNewCode, StringComparison.Ordinal)))
         {
             method = ProofMethod.Shim;
-            reds = await RunHalfAsync(ShimHalf, request, candidates, proof.ShimCopyAsync, null, _redRuns, ct, proof.ExplainShimBuild).ConfigureAwait(false);
+            reds = await RunHalfAsync(ShimHalf, request, candidates, proof.ShimCopyAsync, null, redRuns, ct, proof.ExplainShimBuild).ConfigureAwait(false);
             shim = request.Memo.Builds[ShimHalf + BuildSuffix] is { Length: > 0 } ? ShimStatus.DidNotBuild
                 : reds.Values.Any(r => r.Outcome is null) ? ShimStatus.Unavailable
                 : ShimStatus.Built;
@@ -217,11 +228,21 @@ public sealed class FeatureProof : IFeatureProof
 
             var red = reds[test];
             var (redResult, redDetail) = RedOf(red.Outcome, red.Unavailable, method);
-            var (againResult, againDetail) = red.Again is null ? (RedResult.NotRun, (string)null) : RedOf(red.Again, null, method);
-            if (redResult == RedResult.Assertion && _redRuns > 1 && againResult != RedResult.Assertion)
+            var (againResult, againDetail) = (RedResult.NotRun, (string)null);
+            if (redResult == RedResult.Assertion && redRuns > 1)
             {
-                redDetail = $"the first run failed an assertion ({red.Outcome.Detail}); the second {SecondRun(red.Again)}";
-                redResult = RedResult.Unstable;
+                // The deciding later run (RedAgain): the first that was not assertion-red, or a run
+                // that is missing (fails closed), else the last.
+                var failedAt = red.Later.FindIndex(o => o is not { Status: SingleTestStatus.AssertionFailed });
+                var decidingRun = failedAt >= 0 ? failedAt + 2 : red.Later.Count < redRuns - 1 ? red.Later.Count + 2 : redRuns;
+                var decider = decidingRun - 2 < red.Later.Count ? red.Later[decidingRun - 2] : null;
+                (againResult, againDetail) = decider is null ? (RedResult.NotRun, "did not run") : RedOf(decider, null, method);
+                if (decider is not { Status: SingleTestStatus.AssertionFailed })
+                {
+                    var firstRuns = decidingRun == 2 ? "the first run" : $"the first {(decidingRun - 1).ToString(CultureInfo.InvariantCulture)} runs";
+                    redDetail = $"{firstRuns} failed an assertion ({red.Outcome.Detail}); run {decidingRun.ToString(CultureInfo.InvariantCulture)} of {redRuns.ToString(CultureInfo.InvariantCulture)} {SecondRun(decider)}";
+                    redResult = RedResult.Unstable;
+                }
             }
 
             verdicts[test] = new TestVerdict(redResult, redDetail, againResult, againDetail, method, greenResult, greenDetail, coverage);
@@ -240,11 +261,12 @@ public sealed class FeatureProof : IFeatureProof
             Criteria = criteria,
             Shim = shim,
             ShimBuildFailures = shim == ShimStatus.DidNotBuild ? 1 : 0,
+            RedRuns = redRuns,
         };
     }
 
     // One test's halves while the proof runs; Coverage is null when coverage was not tried.
-    // RedAgain: the red half's second run (AB#892).
+    // RedAgain: the red half's deciding later run (AB#892).
     private sealed record TestVerdict(RedResult Red, string RedDetail, RedResult RedAgain, string RedAgainDetail, ProofMethod Method, GreenResult Green, string GreenDetail, CoverageOutcome Coverage);
 
     // One red run as the record shows it; outcome null: the half could not run, for unavailable.
@@ -259,7 +281,7 @@ public sealed class FeatureProof : IFeatureProof
             _ => (RedResult.NotRun, outcome.Detail),
         };
 
-    // What the red half's second run did, after a first run that failed an assertion.
+    // What the red half's deciding later run did, after runs that failed an assertion.
     private static string SecondRun(SingleTestOutcome again)
         => again?.Status switch
         {
@@ -375,14 +397,14 @@ public sealed class FeatureProof : IFeatureProof
         => run == 1 ? half + " " + test : half + "#" + run.ToString(CultureInfo.InvariantCulture) + " " + test;
 
     // One half's result for a test. Outcome: its first run, null when the half could not run, with
-    // Unavailable saying why. Again: its second run (AB#892), null when there was none.
-    private sealed record HalfOutcome(SingleTestOutcome Outcome, SingleTestOutcome Again, string Unavailable);
+    // Unavailable saying why. Later: its runs 2..n in order (AB#892), empty when there were none.
+    private sealed record HalfOutcome(SingleTestOutcome Outcome, List<SingleTestOutcome> Later, string Unavailable);
 
     // Each test of tests run alone on one copy prepare makes: the copy is built and its tests
-    // listed once, then each test runs without a rebuild. runs 2 (the red half, AB#892): a test
-    // whose first run failed an assertion runs again at once, in a new process on the same copy.
-    // afterPass (when given) runs on the same copy for each test that passed. Memoized per tree
-    // generation.
+    // listed once, then each test runs without a rebuild. runs above 1 (the red half, AB#892):
+    // while a test's runs so far all failed an assertion it runs again at once, in a new process
+    // on the same copy, up to runs in all. afterPass (when given) runs on the same copy for each
+    // test that passed. Memoized per tree generation, each run under its own key.
     private async Task<Dictionary<string, HalfOutcome>> RunHalfAsync(
         string half,
         FeatureProofRequest request,
@@ -396,8 +418,24 @@ public sealed class FeatureProof : IFeatureProof
         var command = request.Contract.Environment.TestCommand;
         var buildKey = half + BuildSuffix;
         var memo = request.Memo.Runs;
-        bool AgainPending(string test)
-            => runs > 1 && memo[RunKey(half, test, 1)] is { Status: SingleTestStatus.AssertionFailed } && memo[RunKey(half, test, 2)] is null;
+        // The next run a test still needs (2..runs), or 0: its runs so far all failed an assertion
+        // and one is missing.
+        int NextRun(string test)
+        {
+            for (var run = 2; run <= runs; run++)
+            {
+                if (memo[RunKey(half, test, run - 1)] is not { Status: SingleTestStatus.AssertionFailed })
+                {
+                    return 0;
+                }
+                if (memo[RunKey(half, test, run)] is null)
+                {
+                    return run;
+                }
+            }
+            return 0;
+        }
+        bool AgainPending(string test) => NextRun(test) > 0;
         bool AfterPassPending(string test)
             => afterPass is not null && memo[RunKey(half, test, 1)] is { Status: SingleTestStatus.Passed } && request.Memo.Coverage[CoverageKey(test)] is null;
         var pending = tests.Where(t => memo[RunKey(half, t, 1)] is null || AgainPending(t) || AfterPassPending(t)).ToList();
@@ -415,9 +453,9 @@ public sealed class FeatureProof : IFeatureProof
                         Task<SingleTestOutcome> RunOnce(CancellationToken t)
                             => SingleTestRun.RunAsync(_launcher, _scratch, command, test, copy.Tree, noBuild: true, request.RunTimeout, t);
                         await memo.GetOrRunAsync(RunKey(half, test, 1), RunOnce, ct).ConfigureAwait(false);
-                        if (AgainPending(test))
+                        for (var run = NextRun(test); run > 0; run = NextRun(test))
                         {
-                            await memo.GetOrRunAsync(RunKey(half, test, 2), RunOnce, ct).ConfigureAwait(false);
+                            await memo.GetOrRunAsync(RunKey(half, test, run), RunOnce, ct).ConfigureAwait(false);
                         }
                         if (AfterPassPending(test))
                         {
@@ -430,7 +468,10 @@ public sealed class FeatureProof : IFeatureProof
 
         return tests.ToDictionary(
             t => t,
-            t => new HalfOutcome(memo[RunKey(half, t, 1)], runs > 1 ? memo[RunKey(half, t, 2)] : null, unavailable is { Length: > 0 } ? unavailable : "the copy could not be prepared"),
+            t => new HalfOutcome(
+                memo[RunKey(half, t, 1)],
+                [.. Enumerable.Range(2, Math.Max(0, runs - 1)).Select(run => memo[RunKey(half, t, run)]).TakeWhile(o => o is not null)],
+                unavailable is { Length: > 0 } ? unavailable : "the copy could not be prepared"),
             StringComparer.Ordinal);
     }
 

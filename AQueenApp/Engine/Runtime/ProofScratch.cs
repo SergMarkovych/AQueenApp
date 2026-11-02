@@ -11,7 +11,7 @@ namespace AQueen.App.Engine.Runtime;
 // (USERPROFILE, APPDATA, LOCALAPPDATA, HOME) is not redirected: NuGet reads its config, feed
 // credentials and global packages folder from there, and these runs pass --no-build, which
 // implies --no-restore. Known folders read through Environment.GetFolderPath and the registry
-// are not redirected either; running the red half twice (FeatureProof) is the guard for those.
+// are not redirected either; running the red half 2 or 3 times (FeatureProof) is the guard there.
 // The directory is deleted when its process is done; a file still locked is retried briefly,
 // then left and logged. Cleanup never changes or fails a verdict.
 internal sealed class ProofScratch

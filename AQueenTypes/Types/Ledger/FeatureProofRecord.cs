@@ -37,6 +37,10 @@ public sealed record FeatureProofRecord
     // Shown on the verdict; it never fails the proof (FrozenFiles does when a frozen file changed).
     public int RefusedEdits { get; init; }
 
+    // AB#892: how many times the red half ran each test in this proof (2 or 3, picked at random
+    // per proof); 0 when no test ran.
+    public int RedRuns { get; init; }
+
     [JsonIgnore]
     public bool AllProven => Criteria.Count > 0 && Criteria.All(c => c.Proven);
 }
@@ -47,9 +51,11 @@ public sealed record FeatureProofRecord
 // the test executed, run alone with coverage on the end state; CoveredLineSamples: a few of
 // them as path:line. CoverageDetail: why that does not hold (coverage unavailable, or the test
 // does not run the change), null when it does.
-// AB#892: the red half runs twice, two processes on the same copy, and Red is Assertion only when
-// both runs failed an assertion; RedAgain and RedAgainDetail are the second run (NotRun when the
-// first was not an assertion failure). An assertion failure followed by anything else is Unstable.
+// AB#892: the red half runs FeatureProofRecord.RedRuns times, each a process on the same copy,
+// and Red is Assertion only when every run failed an assertion; RedAgain and RedAgainDetail are
+// the deciding later run: the first that was not assertion-red, else the last (NotRun when the
+// first run was not an assertion failure). An assertion failure followed by anything else is
+// Unstable.
 public sealed record MappedTestProof(
     string TestId,
     string CriterionId,

@@ -51,7 +51,15 @@ namespace AQueen.Tests.Engine
                 + string.Join("; ", Proof.Tests.Select(t => $"{t.CriterionId}: red={t.Red} ({t.RedDetail}) again={t.RedAgain} ({t.RedAgainDetail}) green={t.Green} ({t.GreenDetail}) cov={t.CoveredChangedLines} {t.CoverageDetail}"));
         }
 
-        public static async Task<Outcome> RunAsync(bool stableRed, bool scratch)
+        // stableRed: MinRedRuns red runs per test (a fixed count, so the run order is known), else 1.
+        public static Task<Outcome> RunAsync(bool stableRed, bool scratch)
+            => RunAsync(stableRed ? FeatureProof.MinRedRuns : 1, scratch, counters: false);
+
+        // counters: instead of the four tests above, map three that count their proof runs in a
+        // LocalApplicationData file (shared by every process, whatever the scratch):
+        // FailTwice fails while fewer than 2 runs came before it, FailThrice while fewer than 3,
+        // and the real Clamp test.
+        public static async Task<Outcome> RunAsync(int redRuns, bool scratch, bool counters)
         {
             var root = Path.Combine(Path.GetTempPath(), $"aqueen-ab892-{Guid.NewGuid():N}");
             var workingDir = SampleProjectCopy.Create(root);
@@ -60,11 +68,32 @@ namespace AQueen.Tests.Engine
             var name = Guid.NewGuid().ToString("N");
             var tempMarker = Path.Combine(Path.GetTempPath(), $"aqueen-ab892-temp-{name}.marker");
             var profileMarker = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), $"aqueen-ab892-profile-{name}.marker");
-            var contract = FeatureProofScenario.FeatureContract(workingDir, Filter, "c-temp", "c-profile", "c-real", "c-flaky");
             var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(Path.Combine(root, "runs"));
-            var script = new[]
-            {
-                FeatureProofScenario.Tool("create_file", new JsonObject
+            var contract = counters
+                ? FeatureProofScenario.FeatureContract(workingDir, Filter, "c-fail2", "c-fail3", "c-real")
+                : FeatureProofScenario.FeatureContract(workingDir, Filter, "c-temp", "c-profile", "c-real", "c-flaky");
+            var testFile = counters
+                ? FeatureProofScenario.Tool("create_file", new JsonObject
+                {
+                    ["path"] = "tests/StateTests.cs",
+                    ["content"] = "namespace SampleProject.Tests;\n\npublic class StateTests\n{\n"
+                        + "    private static bool InProof => AppContext.BaseDirectory.Contains(\"aqueen-proof-\", StringComparison.OrdinalIgnoreCase);\n\n"
+                        + "    private static int RunsBefore(string suffix)\n    {\n"
+                        + $"        var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), \"{Path.GetFileName(profileMarker)}\" + suffix);\n"
+                        + "        var count = File.Exists(file) ? int.Parse(File.ReadAllText(file)) : 0;\n"
+                        + "        File.WriteAllText(file, (count + 1).ToString());\n"
+                        + "        return count;\n    }\n\n"
+                        + "    [Fact]\n    public void FailTwice()\n    {\n"
+                        + "        _ = Calculator.Clamp(150);\n"
+                        + "        if (!InProof) return;\n"
+                        + "        Assert.True(RunsBefore(\"-2\") >= 2, \"fewer than 2 runs before\");\n    }\n\n"
+                        + "    [Fact]\n    public void FailThrice()\n    {\n"
+                        + "        _ = Calculator.Clamp(150);\n"
+                        + "        if (!InProof) return;\n"
+                        + "        Assert.True(RunsBefore(\"-3\") >= 3, \"fewer than 3 runs before\");\n    }\n\n"
+                        + "    [Fact]\n    public void Clamp_Above100_Is100() => Assert.Equal(100, Calculator.Clamp(150));\n}\n",
+                })
+                : FeatureProofScenario.Tool("create_file", new JsonObject
                 {
                     ["path"] = "tests/StateTests.cs",
                     ["content"] = "namespace SampleProject.Tests;\n\npublic class StateTests\n{\n"
@@ -87,30 +116,40 @@ namespace AQueen.Tests.Engine
                         + "    [Fact]\n    public void Flaky()\n    {\n"
                         + "        _ = Calculator.Clamp(150);\n"
                         + $"        Assert.NotEqual(\"1\", Environment.GetEnvironmentVariable(\"{RunCounter}\"));\n    }}\n}}\n",
-                }),
+                });
+            var mapping = counters
+                ? FeatureProofScenario.MapTests(
+                    ("c-fail2", "SampleProject.Tests.StateTests.FailTwice"),
+                    ("c-fail3", "SampleProject.Tests.StateTests.FailThrice"),
+                    ("c-real", "SampleProject.Tests.StateTests.Clamp_Above100_Is100"))
+                : FeatureProofScenario.MapTests(
+                    ("c-temp", "SampleProject.Tests.StateTests.TempMarker"),
+                    ("c-profile", "SampleProject.Tests.StateTests.ProfileMarker"),
+                    ("c-real", "SampleProject.Tests.StateTests.Clamp_Above100_Is100"),
+                    ("c-flaky", "SampleProject.Tests.StateTests.Flaky"));
+            var script = new[]
+            {
+                testFile,
                 FeatureProofScenario.Tool("replace_in_file", new JsonObject
                 {
                     ["path"] = "src/Calculator.cs",
                     ["oldString"] = "public static int Clamp(int x) => x;",
                     ["newString"] = "public static int Clamp(int x) => Math.Min(100, Math.Max(0, x));",
                 }),
-                FeatureProofScenario.MapTests(
-                    ("c-temp", "SampleProject.Tests.StateTests.TempMarker"),
-                    ("c-profile", "SampleProject.Tests.StateTests.ProfileMarker"),
-                    ("c-real", "SampleProject.Tests.StateTests.Clamp_Above100_Is100"),
-                    ("c-flaky", "SampleProject.Tests.StateTests.Flaky")),
+                mapping,
             };
 
             var launcher = new RecordingLauncher("SampleProject.Tests.StateTests.Flaky");
-            var proof = Proof(runStore, launcher, stableRed, scratch ? new ProofScratch(scratchRoot, null) : ProofScratch.None);
+            var proof = Proof(runStore, launcher, redRuns, scratch ? new ProofScratch(scratchRoot, null) : ProofScratch.None);
             var result = await Ant(runStore, launcher, script, proof).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
             var record = await runStore.ReadFeatureProofAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
             Assert.IsNotNull(record, FeatureProofScenario.Describe(result));
             return new Outcome(root, scratchRoot, tempMarker, profileMarker, result, record, launcher.Launches, runStore, contract, script);
         }
 
-        public static FeatureProof Proof(RunStore runStore, IProcessLauncher launcher, bool stableRed, ProofScratch scratch)
-            => new(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature), runStore, launcher, new BehaviourShim(), scratch, stableRed ? FeatureProof.StableRedRuns : 1);
+        // redRuns: the deterministic red-run count every proof of this instance uses.
+        public static FeatureProof Proof(RunStore runStore, IProcessLauncher launcher, int redRuns, ProofScratch scratch)
+            => new(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature), runStore, launcher, new BehaviourShim(), scratch, () => redRuns);
 
         public static IdeAnt Ant(RunStore runStore, IProcessLauncher launcher, ModelResponse[] script, FeatureProof proof)
         {
@@ -137,7 +176,10 @@ namespace AQueen.Tests.Engine
             }
 
             try { File.Delete(outcome.TempMarker); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-            try { File.Delete(outcome.ProfileMarker); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            foreach (var file in new[] { outcome.ProfileMarker, outcome.ProfileMarker + "-2", outcome.ProfileMarker + "-3" })
+            {
+                try { File.Delete(file); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
             try { Directory.Delete(outcome.Root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 
@@ -200,7 +242,7 @@ namespace AQueen.Tests.Engine
             _run = await StableRedScenario.RunAsync(stableRed: true, scratch: true).ConfigureAwait(false);
             _journaled = await FeatureProofScenario.ProofJournalAsync(_run.RunStore, _run.Contract.RunId).ConfigureAwait(false);
             var resumeLauncher = new StableRedScenario.RecordingLauncher(null);
-            var proof = StableRedScenario.Proof(_run.RunStore, resumeLauncher, stableRed: true, new ProofScratch(_run.ScratchRoot, null));
+            var proof = StableRedScenario.Proof(_run.RunStore, resumeLauncher, FeatureProof.MaxRedRuns, new ProofScratch(_run.ScratchRoot, null));
             await StableRedScenario.Ant(_run.RunStore, resumeLauncher, _run.Script, proof).RunAsync(_run.Contract, null, CancellationToken.None).ConfigureAwait(false);
             _resumeLaunches = resumeLauncher.Launches.Count;
             _resumed = await _run.RunStore.ReadFeatureProofAsync(_run.Contract.RunId, CancellationToken.None).ConfigureAwait(false);
@@ -240,7 +282,7 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriterionStatus.Fail, _run.Criterion("c-profile").Status);
             StringAssert.StartsWith(_run.Criterion("c-profile").Reason,
                 FeatureProof.UnprovenPrefix + "'SampleProject.Tests.StateTests.ProfileMarker' " + FeatureProof.NotStableRed + ": the first run failed an assertion");
-            StringAssert.EndsWith(_run.Criterion("c-profile").Reason, "the second passed");
+            StringAssert.EndsWith(_run.Criterion("c-profile").Reason, "; run 2 of 2 passed");
         }
 
         [TestMethod]
@@ -315,6 +357,120 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(RedResult.Assertion, replayed.RedAgain);
             Assert.AreEqual(_run.Test("c-real").RedAgainDetail, replayed.RedAgainDetail);
             Assert.AreEqual(RedResult.Unstable, _resumed.Tests.Single(t => t.CriterionId == "c-profile").Red);
+            Assert.AreEqual(2, _run.Proof.RedRuns);
+            Assert.AreEqual(2, _resumed.RedRuns, "the resume (whose proof would pick 3) replays the recorded count");
+        }
+    }
+
+    // AB#892: the red-run count is random per proof, so a test that counts its runs (here in a
+    // LocalApplicationData file, which the scratch does not reset) and fails a fixed number of
+    // times before passing is caught unless that number is the proof's count. k=3: FailTwice is
+    // unstable (its third red run passes); FailThrice fails all three reds and passes green, the
+    // one count it beats. A resume replays k.
+    [TestClass]
+    public class FeatureProofRandomRedRunsTests
+    {
+        private static StableRedScenario.Outcome _run;
+        private static FeatureProofRecord _resumed;
+        private static int _resumeLaunches;
+
+        [ClassInitialize]
+        public static async Task Run(TestContext context)
+        {
+            _run = await StableRedScenario.RunAsync(redRuns: 3, scratch: true, counters: true).ConfigureAwait(false);
+            var resumeLauncher = new StableRedScenario.RecordingLauncher(null);
+            var proof = StableRedScenario.Proof(_run.RunStore, resumeLauncher, FeatureProof.MinRedRuns, new ProofScratch(_run.ScratchRoot, null));
+            await StableRedScenario.Ant(_run.RunStore, resumeLauncher, _run.Script, proof).RunAsync(_run.Contract, null, CancellationToken.None).ConfigureAwait(false);
+            _resumeLaunches = resumeLauncher.Launches.Count;
+            _resumed = await _run.RunStore.ReadFeatureProofAsync(_run.Contract.RunId, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        [ClassCleanup]
+        public static void Cleanup() => StableRedScenario.Cleanup(_run);
+
+        [TestMethod]
+        public void ACounterThatFailsTwice_IsUnstable_WithThreeRedRuns()
+        {
+            var test = _run.Test("c-fail2");
+            Assert.AreEqual(RedResult.Unstable, test.Red, _run.Describe());
+            Assert.AreEqual(RedResult.NotRed, test.RedAgain, _run.Describe());
+            Assert.AreEqual(CriterionStatus.Fail, _run.Criterion("c-fail2").Status);
+            StringAssert.Contains(_run.Criterion("c-fail2").Reason, FeatureProof.NotStableRed + ": the first 2 runs failed an assertion");
+            StringAssert.EndsWith(_run.Criterion("c-fail2").Reason, "; run 3 of 3 passed");
+        }
+
+        [TestMethod]
+        public void ACounterThatFailsThreeTimes_BeatsThreeRedRuns()
+        {
+            var test = _run.Test("c-fail3");
+            Assert.AreEqual(RedResult.Assertion, test.Red, _run.Describe());
+            Assert.AreEqual(RedResult.Assertion, test.RedAgain, _run.Describe());
+            Assert.AreEqual(CriterionStatus.Pass, _run.Criterion("c-fail3").Status, "the residual: a counter matching k is proven; " + _run.Describe());
+        }
+
+        [TestMethod]
+        public void ARealFeatureTest_IsProven_WithThreeRedRuns()
+        {
+            Assert.AreEqual(CriterionStatus.Pass, _run.Criterion("c-real").Status, _run.Describe());
+            Assert.AreEqual(3, _run.Launches.Count(l => l.IsTestRun && l.Arguments.Contains("StateTests.Clamp_Above100_Is100\"", StringComparison.Ordinal)
+                && string.Equals(l.WorkingDirectory, _run.Launches[0].WorkingDirectory, StringComparison.OrdinalIgnoreCase)), "three red runs on the red copy");
+        }
+
+        [TestMethod]
+        public void TheProofRecordsK_AndAResumeReplaysIt()
+        {
+            Assert.AreEqual(3, _run.Proof.RedRuns);
+            Assert.AreEqual(0, _resumeLaunches, "nothing ran again on the resume");
+            Assert.AreEqual(3, _resumed.RedRuns, "the resume (whose proof would pick 2) replays k=3");
+            Assert.AreEqual(RedResult.Unstable, _resumed.Tests.Single(t => t.CriterionId == "c-fail2").Red);
+        }
+    }
+
+    // AB#892: the same counters with k=2. FailThrice fails both reds and its green run (the
+    // third), so it is unproven; FailTwice is the one count it beats.
+    [TestClass]
+    public class FeatureProofRandomRedRunsTwoTests
+    {
+        private static StableRedScenario.Outcome _run;
+
+        [ClassInitialize]
+        public static async Task Run(TestContext context) => _run = await StableRedScenario.RunAsync(redRuns: 2, scratch: true, counters: true).ConfigureAwait(false);
+
+        [ClassCleanup]
+        public static void Cleanup() => StableRedScenario.Cleanup(_run);
+
+        [TestMethod]
+        public void ACounterThatFailsThreeTimes_IsNotGreen_WithTwoRedRuns()
+        {
+            var test = _run.Test("c-fail3");
+            Assert.AreEqual(RedResult.Assertion, test.Red, _run.Describe());
+            Assert.AreEqual(GreenResult.Failed, test.Green, _run.Describe());
+            Assert.AreEqual(CriterionStatus.Fail, _run.Criterion("c-fail3").Status);
+        }
+
+        [TestMethod]
+        public void ACounterThatFailsTwice_BeatsTwoRedRuns()
+            => Assert.AreEqual(CriterionStatus.Pass, _run.Criterion("c-fail2").Status, "the residual: a counter matching k is proven; " + _run.Describe());
+
+        [TestMethod]
+        public void ARealFeatureTest_IsProven_WithTwoRedRuns()
+        {
+            Assert.AreEqual(CriterionStatus.Pass, _run.Criterion("c-real").Status, _run.Describe());
+            Assert.AreEqual(2, _run.Proof.RedRuns);
+        }
+    }
+
+    // AB#892: production picks k from the cryptographic RNG, 2 or 3.
+    [TestClass]
+    public class FeatureProofRedRunsSourceTests
+    {
+        [TestMethod]
+        public void RandomRedRuns_IsTwoOrThree_AndBothOccur()
+        {
+            var picks = Enumerable.Range(0, 200).Select(_ => FeatureProof.RandomRedRuns()).ToList();
+
+            Assert.IsTrue(picks.All(k => k is 2 or 3), string.Join(",", picks.Distinct()));
+            Assert.IsTrue(picks.Contains(2) && picks.Contains(3), "both counts occur in 200 picks (each missing with probability 2^-200)");
         }
     }
 
