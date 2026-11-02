@@ -59,7 +59,8 @@ public sealed class LightLaneAuditQueue(
     RunStore runStore,
     IRunAcceptanceRecorder acceptance,
     ILowRiskCorroboration corroboration,
-    ILogger<LightLaneAuditQueue> logger) : ILightLaneAuditQueue
+    ILogger<LightLaneAuditQueue> logger,
+    ILegacyLedgerGate legacyGate = null) : ILightLaneAuditQueue
 {
     internal const int Capacity = 256;
 
@@ -316,7 +317,7 @@ public sealed class LightLaneAuditQueue(
         AQueen.App.Business.Run.ServedAcceptance? served;
         try
         {
-            served = await AQueen.App.Business.Run.ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), ct).ConfigureAwait(false);
+            served = await AQueen.App.Business.Run.ServedAcceptance.ReadAsync(runStore, runId, acceptance.Recorded(runId), legacyGate, ct).ConfigureAwait(false);
         }
         catch (JsonException)
         {

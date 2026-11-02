@@ -1,6 +1,7 @@
 using AQueen.App.Business.Run;
 using AQueen.App.Cli;
 using AQueen.App.Data;
+using AQueen.App.Data.Host;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Repair;
 using AQueen.Types.Configurations;
@@ -120,6 +121,13 @@ namespace AQueenApp
                 {
                     context.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL;");
                 }
+
+                // AB#888: record the run-bound ledger cutover on this build's first start, before any
+                // run is created or served. Write-once: a later start reads the recorded value.
+                var cutover = LedgerRunBoundCutover.EnsureRecorded(
+                    scope.ServiceProvider.GetRequiredService<IHostMetadataStore>(), scope.ServiceProvider.GetRequiredService<TimeProvider>());
+                host.Services.GetRequiredService<ILogger<Program>>()
+                    .LogInformation("Run-bound ledger cutover: {Cutover:O}; only runs created before it may be read in the legacy chain format.", cutover);
             }
 
             host.Run();

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Business.Run;
+using AQueen.App.Data.Host;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Persistence;
@@ -93,7 +94,7 @@ public class RunBindingTests
         Copy(store, source, target, "acceptance.json", "ledger.jsonl", RunStore.AcceptanceAuditFileName);
 
         // Act
-        var served = await ServedAcceptance.ReadAsync(store, target, null, CancellationToken.None).ConfigureAwait(false);
+        var served = await ServedAcceptance.ReadAsync(store, target, null, legacyGate: null, CancellationToken.None).ConfigureAwait(false);
 
         // Assert
         Assert.IsNotNull(served, "precondition: the copied decision is still served, as unverified");
@@ -205,7 +206,7 @@ public class RunBindingTests
         Assert.IsNull(await store.ReadVerifiedAcceptanceAsync(runId, CancellationToken.None).ConfigureAwait(false), "precondition: not run-bound");
 
         // Act
-        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, CancellationToken.None)
+        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, Gate(index), CancellationToken.None)
             .ConfigureAwait(false);
 
         // Assert
@@ -226,7 +227,7 @@ public class RunBindingTests
         index.RecordAcceptance(record.RunId, new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AuditFinding, true));
 
         // Act
-        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, CancellationToken.None)
+        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, Gate(index), CancellationToken.None)
             .ConfigureAwait(false);
 
         // Assert
@@ -246,7 +247,7 @@ public class RunBindingTests
         await LegacyChains.WriteRunAsync(store.RunDirectory(runId), SignedRunStores.LedgerSigner(), runId, Decision(GovernanceLane.Full)).ConfigureAwait(false);
 
         // Act
-        var served = await ServedAcceptance.ReadAsync(store, runId, recorded: null, CancellationToken.None).ConfigureAwait(false);
+        var served = await ServedAcceptance.ReadAsync(store, runId, recorded: null, Gate(index), CancellationToken.None).ConfigureAwait(false);
 
         // Assert
         Assert.AreEqual(AcceptanceVerdict.ReviewQueue, served.Decision.Verdict);
@@ -265,7 +266,7 @@ public class RunBindingTests
         index.Complete(record.RunId, LedgerEntries.Outcome(runId, OutcomeResult.Success));
         await LegacyChains.WriteRunAsync(store.RunDirectory(runId), SignedRunStores.LedgerSigner(), runId, Decision(GovernanceLane.Full)).ConfigureAwait(false);
         var reconciler = new RunAcceptanceReconciler(
-            index, store, NullLogger<RunAcceptanceReconciler>.Instance);
+            index, store, NullLogger<RunAcceptanceReconciler>.Instance, Gate(index));
 
         // Act
         await reconciler.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
@@ -283,7 +284,8 @@ public class RunBindingTests
     {
         // Arrange
         var store = SignedRunStores.Create(_runsRoot);
-        var index = new InMemoryRunIndex(new FixedClock(new DateTimeOffset(2026, 10, 31, 12, 0, 0, TimeSpan.Zero)));
+        var createdAt = new DateTimeOffset(2026, 10, 31, 12, 0, 0, TimeSpan.Zero);
+        var index = new InMemoryRunIndex(new FixedClock(createdAt));
         var record = index.Register("goal", "wd");
         var runId = Ulid.Parse(record.RunId);
         var sealedDecision = await LegacyChains.WriteRunAsync(store.RunDirectory(runId), SignedRunStores.LedgerSigner(), runId, Decision(GovernanceLane.Full))
@@ -291,7 +293,7 @@ public class RunBindingTests
         index.RecordAcceptance(record.RunId, RunAcceptanceSummary.From(sealedDecision));
 
         // Act
-        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, CancellationToken.None)
+        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, Gate(index, createdAt.AddDays(1)), CancellationToken.None)
             .ConfigureAwait(false);
 
         // Assert
@@ -313,7 +315,7 @@ public class RunBindingTests
         Copy(store, source, Ulid.Parse(target.RunId), "acceptance.json", "ledger.jsonl");
 
         // Act
-        var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(target.RunId), index.Get(target.RunId).Acceptance, CancellationToken.None)
+        var served = await ServedAcceptance.ReadAsync(store, Ulid.Parse(target.RunId), index.Get(target.RunId).Acceptance, Gate(index), CancellationToken.None)
             .ConfigureAwait(false);
 
         // Assert
@@ -404,7 +406,7 @@ public class RunBindingTests
             .ConfigureAwait(false);
         index.RecordAcceptance(record.RunId, RunAcceptanceSummary.From(sealedDecision));
         var acceptance = new CountingAcceptanceRecorder(new RunIndexAcceptanceRecorder(index));
-        var audits = LightLanes.Queue(store, sampleRate: 1, acceptance);
+        var audits = LightLanes.Queue(store, sampleRate: 1, acceptance, legacyGate: Gate(index));
 
         // Act
         await audits.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
@@ -445,7 +447,7 @@ public class RunBindingTests
         index.RecordAcceptance(record.RunId, RunAcceptanceSummary.From(sealedDecision));
 
         // Act
-        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, CancellationToken.None).ConfigureAwait(false);
+        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, Gate(index), CancellationToken.None).ConfigureAwait(false);
 
         // Assert
         Assert.AreEqual(AcceptanceVerdict.ReviewQueue, served.Decision.Verdict);
@@ -471,7 +473,7 @@ public class RunBindingTests
         index.RecordAcceptance(record.RunId, RunAcceptanceSummary.From(sealedDecision));
 
         // Act
-        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, CancellationToken.None).ConfigureAwait(false);
+        var served = await ServedAcceptance.ReadAsync(store, runId, index.Get(record.RunId).Acceptance, Gate(index), CancellationToken.None).ConfigureAwait(false);
 
         // Assert
         Assert.AreEqual(AcceptanceVerdict.Accepted, served.Decision.Verdict);
@@ -508,7 +510,44 @@ public class RunBindingTests
         Assert.IsNotNull(withoutPlant, "the decision was sealed onto the last signed entry, not onto the planted line");
     }
 
+    // AB#888: the run row is set to Accepted before the post-hoc Light-lane audit. A pre-AB#888
+    // Full-lane run's ledger and decision copied into a run created since the cutover must not
+    // take the legacy path: it is unverified, served for review, and re-derived into review.
+    [TestMethod]
+    public async Task V2Run_WithACopiedLegacyFullLaneRun_IsServedReviewQueue_AndRederivedIntoReview()
+    {
+        // Arrange
+        var store = SignedRunStores.Create(_runsRoot);
+        var index = new InMemoryRunIndex(TimeProvider.System);
+        var source = Ulid.New();
+        await LegacyChains.WriteRunAsync(store.RunDirectory(source), SignedRunStores.LedgerSigner(), source, Decision(GovernanceLane.Full)).ConfigureAwait(false);
+        var target = index.Register("goal", "wd");
+        var targetId = Ulid.Parse(target.RunId);
+        await store.AppendLedgerEntryAsync(LedgerEntries.For(targetId, 1), CancellationToken.None).ConfigureAwait(false);
+        var own = await store.WriteAcceptanceAsync(Decision(GovernanceLane.Light), targetId, CancellationToken.None).ConfigureAwait(false);
+        index.RecordAcceptance(target.RunId, RunAcceptanceSummary.From(own));
+        Copy(store, source, targetId, "acceptance.json", "ledger.jsonl");
+        var audits = LightLanes.Queue(store, sampleRate: 1, new RunIndexAcceptanceRecorder(index), legacyGate: Gate(index));
+
+        // Act
+        var served = await ServedAcceptance.ReadAsync(store, targetId, index.Get(target.RunId).Acceptance, Gate(index), CancellationToken.None).ConfigureAwait(false);
+        await audits.RederiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+        // Assert
+        Assert.IsFalse(served.LegacyUnbound, "a run created since the cutover never takes the legacy path");
+        Assert.AreEqual(AcceptanceVerdict.ReviewQueue, served.Decision.Verdict);
+        Assert.AreEqual(RunAcceptanceReasons.Unverified, served.Summary.Reason);
+        Assert.AreEqual(AcceptanceVerdict.ReviewQueue, index.Get(target.RunId).Acceptance.Verdict, "the re-derive puts the row in review");
+    }
+
     private static readonly DateTimeOffset BeforeRunBinding = new(2026, 10, 1, 0, 0, 0, TimeSpan.Zero);
+
+    // The host-recorded run-bound cutover these tests' hosts first started at (after BeforeRunBinding,
+    // before now).
+    private static readonly DateTimeOffset Cutover = new(2026, 10, 15, 0, 0, 0, TimeSpan.Zero);
+
+    private static RunIndexLegacyLedgerGate Gate(InMemoryRunIndex index, DateTimeOffset? cutover = null)
+        => new(index, new InMemoryHostMetadataStore(), new FixedClock(cutover ?? Cutover));
 
     private static RunResumptionService Resumption(
         InMemoryRunIndex index, RunStore runStore, RunQueue queue)

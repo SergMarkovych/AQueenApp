@@ -22,10 +22,11 @@ namespace AQueen.Tests.TestBase
             double sampleRate = 0.2,
             IRunAcceptanceRecorder acceptance = null,
             ILowRiskCorroboration corroboration = null,
-            ILogger<LightLaneAuditQueue> logger = null)
+            ILogger<LightLaneAuditQueue> logger = null,
+            ILegacyLedgerGate legacyGate = null)
             => new(
                 Options.Create(new AcceptancePolicy { SampleRate = sampleRate }), Signer(), runStore, acceptance ?? new RecordingAcceptanceRecorder(),
-                corroboration ?? new NoLowRiskCorroboration(), logger ?? NullLogger<LightLaneAuditQueue>.Instance);
+                corroboration ?? new NoLowRiskCorroboration(), logger ?? NullLogger<LightLaneAuditQueue>.Instance, legacyGate);
 
         public static ILedgerChainSigner Signer(string key = "light-lane-test-key")
             => new HmacLedgerChainSigner(new FixedSecretProvider(HmacLedgerChainSigner.KeyName, key));

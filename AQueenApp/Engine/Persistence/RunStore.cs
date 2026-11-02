@@ -1178,7 +1178,10 @@ public sealed class RunStore
     // ledger in the legacy format (or none). A legacy chain does not bind the decision to this
     // run, so the result is never this run's verdict: ServedAcceptance serves the run row's
     // verdict for it (or review without a row, or for an unaudited lane skip), never the file's.
-    public async Task<AcceptanceDecision?> ReadLegacyUnboundAcceptanceAsync(Ulid runId, CancellationToken ct)
+    // Null unless legacyGate allows the run (its row was created before the host-recorded
+    // run-bound cutover): a run created since never takes the legacy path, and a legacy chain in
+    // it was put there.
+    public async Task<AcceptanceDecision?> ReadLegacyUnboundAcceptanceAsync(Ulid runId, ILegacyLedgerGate legacyGate, CancellationToken ct)
     {
         var decision = await ReadSealedAcceptanceAsync(runId, ct).ConfigureAwait(false);
         if (decision is null)
@@ -1202,7 +1205,9 @@ public sealed class RunStore
             return null;
         }
 
-        return await SealVerifiesAsync(head, decision, ct).ConfigureAwait(false) ? decision : null;
+        return await SealVerifiesAsync(head, decision, ct).ConfigureAwait(false) && legacyGate?.AllowsLegacy(runId) == true
+            ? decision
+            : null;
     }
 
     // acceptance.json with a seal, or null when there is no signer, no file, no seal or no parse.

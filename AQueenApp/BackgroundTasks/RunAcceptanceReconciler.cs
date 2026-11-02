@@ -21,7 +21,8 @@ namespace AQueen.App.BackgroundTasks
     public sealed class RunAcceptanceReconciler(
         IRunIndex runIndex,
         RunStore runStore,
-        ILogger<RunAcceptanceReconciler> logger) : BackgroundService
+        ILogger<RunAcceptanceReconciler> logger,
+        ILegacyLedgerGate legacyLedgerGate = null) : BackgroundService
     {
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "The reconcile is best-effort: a failed scan must not stop the host; rows without a summary are read per run.")]
@@ -61,7 +62,7 @@ namespace AQueen.App.BackgroundTasks
                         continue;
                     }
 
-                    var served = (await ServedAcceptance.ReadAsync(runStore, runId, record.Acceptance, ct).ConfigureAwait(false))?.ForUnrecordedRow();
+                    var served = (await ServedAcceptance.ReadAsync(runStore, runId, record.Acceptance, legacyLedgerGate, ct).ConfigureAwait(false))?.ForUnrecordedRow();
                     if (served is not null && runIndex.RecordAcceptance(record.RunId, served.Summary, onlyIfUnrecorded: true))
                     {
                         filled++;
