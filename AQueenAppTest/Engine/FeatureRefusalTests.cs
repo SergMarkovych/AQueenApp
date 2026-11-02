@@ -141,6 +141,27 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(3, FeatureRefusals.MaxRefusals);
         }
 
+        // The likeliest pattern: the agent retries the same refused write. The refusal cap, not the
+        // stall detector, ends it, so the run fails with the plain reason.
+        [TestMethod]
+        public async Task RetryingOneRefusedWrite_StopsAtTheCap_NotAsAStall()
+        {
+            // Arrange
+            var retry = Create(ExistingTest, "class Other { }");
+            var script = new[] { retry, retry, retry, retry, AddNewTest(), MapNewTest() };
+
+            // Act
+            var run = await RunAsync(script, expectProof: false).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(OutcomeResult.Failure, run.Result.Result);
+            Assert.AreEqual(StopCondition.ContractViolated, run.Result.FailureHandling.StopCondition);
+            Assert.AreEqual(4, run.Steps.Count);
+            Assert.IsTrue(run.Steps.Take(3).All(s => s.VerificationResult.Details == "refused: frozen-test"));
+            Assert.AreEqual("contract violation: " + FeatureRefusals.CapRule, run.Result.FailureHandling.VerificationFailure.Details);
+            StringAssert.StartsWith(run.Steps[3].ActualResult.Error, "stopped after repeated attempts to change frozen files (frozen-test): ");
+        }
+
         [TestMethod]
         public async Task ABoundViolation_OnAnAddOnlyRun_StillStopsTheRun()
         {

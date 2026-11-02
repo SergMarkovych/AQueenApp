@@ -1300,36 +1300,41 @@ public sealed class IdeAnt : IExecutionAnt
             // steps means the run is looping uselessly — safe-pause as Stuck. A
             // changed signature resets the streak. Placed after the success check
             // so a converging run is never mislabelled stuck.
-            var actionSignature = ComputeActionSignature(action);
-            if (lastActionSignature is not null && string.Equals(actionSignature, lastActionSignature, StringComparison.Ordinal))
+            // AB#883: a refused write (FeatureRefusals) is governed by the refusal cap alone, so it
+            // stays out of both stall counters: neither counted nor resetting a streak.
+            if (refusedRule is null)
             {
-                consecutiveRepeatedActions++;
-            }
-            else
-            {
-                consecutiveRepeatedActions = 1;
-            }
-            lastActionSignature = actionSignature;
-            if (consecutiveRepeatedActions >= MaxConsecutiveRepeatedActions)
-            {
-                observation = BuildObservation(
-                    lastTestExitCode,
-                    $"stall detected: action '{action.Kind}' repeated {consecutiveRepeatedActions} consecutive steps",
-                    currentStep: step);
-                return await StopAsync(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
-            }
-
-            if (actionResult.Status == ActionResultStatus.Error)
-            {
-                var failureCount = failedActionCounts.GetValueOrDefault(actionSignature) + 1;
-                failedActionCounts[actionSignature] = failureCount;
-                if (failureCount >= MaxRepeatedFailedActions)
+                var actionSignature = ComputeActionSignature(action);
+                if (lastActionSignature is not null && string.Equals(actionSignature, lastActionSignature, StringComparison.Ordinal))
+                {
+                    consecutiveRepeatedActions++;
+                }
+                else
+                {
+                    consecutiveRepeatedActions = 1;
+                }
+                lastActionSignature = actionSignature;
+                if (consecutiveRepeatedActions >= MaxConsecutiveRepeatedActions)
                 {
                     observation = BuildObservation(
                         lastTestExitCode,
-                        $"stall detected: action '{action.Kind}' failed {failureCount} times with identical input",
+                        $"stall detected: action '{action.Kind}' repeated {consecutiveRepeatedActions} consecutive steps",
                         currentStep: step);
                     return await StopAsync(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
+                }
+
+                if (actionResult.Status == ActionResultStatus.Error)
+                {
+                    var failureCount = failedActionCounts.GetValueOrDefault(actionSignature) + 1;
+                    failedActionCounts[actionSignature] = failureCount;
+                    if (failureCount >= MaxRepeatedFailedActions)
+                    {
+                        observation = BuildObservation(
+                            lastTestExitCode,
+                            $"stall detected: action '{action.Kind}' failed {failureCount} times with identical input",
+                            currentStep: step);
+                        return await StopAsync(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
+                    }
                 }
             }
 
