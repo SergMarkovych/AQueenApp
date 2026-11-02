@@ -7,18 +7,14 @@ namespace AQueenApp
 {
     public class Startup
     {
-        public Startup(IWebHostEnvironment env)
+        // AB#825: the host's configuration (appsettings, the environment's JSON, env vars,
+        // user secrets, command line and any test host's overrides), never a second builder.
+        public Startup(IConfiguration configuration)
         {
-            var builder = new ConfigurationBuilder()
-                .SetBasePath(env.ContentRootPath)
-                .AddJsonFile("appsettings.json", optional: false, reloadOnChange: true)
-                .AddJsonFile($"appsettings.{env.EnvironmentName}.json", optional: true)
-                .AddEnvironmentVariables();
-
-            Configuration = builder.Build();
+            Configuration = configuration;
         }
 
-        public IConfigurationRoot Configuration { get; }
+        public IConfiguration Configuration { get; }
 
         public void ConfigureServices(IServiceCollection services)
         {
