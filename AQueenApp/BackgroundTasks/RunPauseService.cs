@@ -218,7 +218,8 @@ namespace AQueen.App.BackgroundTasks
                     return refused;
                 }
 
-                // A restart: counted. The scan's notice drain tells the owner of a run failed here.
+                // A restart: counted (a Paused row does not show whether it was a crash or a
+                // graceful stop). The scan's notice drain tells the owner of a run failed here.
                 return await CommitResumeAsync(runId, countsAsRestart: true).ConfigureAwait(false)
                     ? new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {RunText.ShortId(runId)} with your answer.")
                     : ResumeLimitResult(runId);

@@ -48,10 +48,13 @@ namespace AQueen.App.BackgroundTasks
     //
     // ADR-0021 D3: a Paused run is never re-enqueued here; see HandlePausedRunsAsync.
     //
-    // AB#882: every resume this restart makes is counted in the run index before the run is
-    // queued (a Pending run only when it was resumed from a pause: a fresh one never ran). A kill mid-step cuts the
-    // journal back to the step's start, so the replay makes that step's model call again and
-    // the budget never sees the cut one; past RunResumption:MaxResumes the run fails instead.
+    // AB#882: a kill mid-step cuts the journal back to the step's start, so the replay makes
+    // that step's model call again and the budget never sees the cut one. So every resume of a
+    // run that was mid-step at the restart (Running, or Stopped "Interrupted": run code runs as
+    // the host's user, so it can stop the host gracefully as easily as kill it) is counted in
+    // the run index before the run is queued, and past RunResumption:MaxResumes the run fails
+    // instead. A Pending row is never counted: it was not claimed since it was queued, so no
+    // step ran.
     public sealed class RunResumptionService(
         IRunIndex runIndex,
         RunStore runStore,
@@ -277,12 +280,6 @@ namespace AQueen.App.BackgroundTasks
                 {
                     if (now - record.QueuedAt <= _pendingRequeueWindow || await HasJournaledAnswerAsync(record, ct).ConfigureAwait(false))
                     {
-                        if (record.ResumedAt is not null && !runIndex.TryCountResume(record.RunId, _maxResumes))
-                        {
-                            FailOverResumeLimit(record, RunStatus.Pending);
-                            continue;
-                        }
-
                         await RequeuePendingRunAsync(record, awaitingNotice.GetValueOrDefault(record.RunId), ct).ConfigureAwait(false);
                         resumed.Add(record.RunId);
                         requeued++;

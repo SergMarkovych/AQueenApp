@@ -88,7 +88,8 @@ namespace AQueen.Tests.BackgroundTasks
         [TestMethod]
         public async Task Startup_AnInterruptedRunRestartedMoreThanTheDefaultCap_FailsWithTheReason()
         {
-            // Arrange — a run the host stopped as Interrupted on every shutdown.
+            // Arrange — a run the host stopped as Interrupted on every graceful shutdown. Counted:
+            // run code runs as the host's user, so it can stop the host as easily as kill it.
             var runId = await SeedRunningAsync().ConfigureAwait(false);
             Assert.IsTrue(_index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStatus.Running));
 
@@ -134,7 +135,7 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
-        public async Task Startup_RequeuingAPendingRunResumedFromAPause_CountsOneResume()
+        public async Task Startup_RequeuingAPendingRunResumedFromAPause_CountsNoResume()
         {
             // Arrange — the owner's answer moved it to Pending; the host died before it was claimed.
             var runId = await SeedPausedAsync(answered: true).ConfigureAwait(false);
@@ -146,7 +147,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             // Assert
             CollectionAssert.AreEqual(new[] { runId }, await DrainAsync(queue).ConfigureAwait(false));
-            Assert.AreEqual(1, _index.Get(runId).ResumeCount);
+            Assert.AreEqual(0, _index.Get(runId).ResumeCount, "no step ran since it was queued");
         }
 
         [TestMethod]
@@ -164,23 +165,27 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(0, _index.Get(runId).ResumeCount);
         }
 
+        // A Pending row was never claimed since the owner's answer: no step ran, so a restart
+        // cannot have cut a model call, and re-queuing it is not counted however often it happens.
         [TestMethod]
-        public async Task Startup_APendingRunResumedFromAPausePastTheCap_FailsWithTheReason_AndIsNotQueued()
+        public async Task Startup_APendingRunResumedFromAPause_RequeuedPastTheCap_IsNeverFailed()
         {
             // Arrange
             var runId = await SeedPausedAsync(answered: true).ConfigureAwait(false);
             Assert.IsTrue(_index.ResumePaused(runId));
-            Assert.IsTrue(_index.TryCountResume(runId, 1));
-            var queue = new RunQueue();
 
-            // Act
-            await Build(queue, MaxResumes(1)).StartAsync(CancellationToken.None).ConfigureAwait(false);
+            // Act — one more boot than the default cap.
+            for (var boot = 1; boot <= DefaultMaxResumes + 1; boot++)
+            {
+                var queue = new RunQueue();
+                await Build(queue).StartAsync(CancellationToken.None).ConfigureAwait(false);
+                CollectionAssert.AreEqual(new[] { runId }, await DrainAsync(queue).ConfigureAwait(false), $"boot {boot} re-queues it");
+            }
 
             // Assert
-            Assert.AreEqual(0, (await DrainAsync(queue).ConfigureAwait(false)).Count);
             var record = _index.Get(runId);
-            Assert.AreEqual(RunStatus.Failed, record.Status);
-            Assert.AreEqual(RunInterruption.ResumeLimitReason(1), record.Error);
+            Assert.AreEqual(RunStatus.Pending, record.Status);
+            Assert.AreEqual(0, record.ResumeCount);
         }
 
         [TestMethod]
