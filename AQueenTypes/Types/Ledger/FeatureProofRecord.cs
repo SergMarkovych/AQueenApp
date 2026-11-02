@@ -27,6 +27,12 @@ public sealed record FeatureProofRecord
 
     public FrozenFilesProof FrozenFiles { get; init; }
 
+    // AB#890: how the shim went when the new tests did not compile on the run-start code.
+    // ShimBuildFailures counts the shims that did not build (the bench reports the rate).
+    public ShimStatus Shim { get; init; }
+
+    public int ShimBuildFailures { get; init; }
+
     // AB#883 (ADR-0025 D2): writes to frozen files the run refused and handed back to the agent.
     // Shown on the verdict; it never fails the proof (FrozenFiles does when a frozen file changed).
     public int RefusedEdits { get; init; }
@@ -37,6 +43,10 @@ public sealed record FeatureProofRecord
 
 // One mapped test. RedDetail: the assertion message, the exception, or why the red half did not
 // run. Method: how the red half ran. GreenDetail: why the end-state run did not pass, null when it did.
+// AB#890: CoveredChangedLines: the executable lines inside members the run added or changed that
+// the test executed, run alone with coverage on the end state; CoveredLineSamples: a few of
+// them as path:line. CoverageDetail: why that does not hold (coverage unavailable, or the test
+// does not run the change), null when it does.
 public sealed record MappedTestProof(
     string TestId,
     string CriterionId,
@@ -44,7 +54,10 @@ public sealed record MappedTestProof(
     string RedDetail,
     ProofMethod Method,
     GreenResult Green,
-    string GreenDetail);
+    string GreenDetail,
+    int CoveredChangedLines = 0,
+    IReadOnlyList<string> CoveredLineSamples = null,
+    string CoverageDetail = null);
 
 // Reason: why the criterion is not proven, in plain words; null when it is.
 public sealed record CriterionProof(string CriterionId, bool Proven, string Reason);
@@ -78,11 +91,24 @@ public enum GreenResult
     NotRun,
 }
 
-// OldCode: the run-start tree plus only the run's new test files. Shim is reserved for the
-// neutralised-behaviour shim (AB#890).
+// OldCode: the run-start tree plus only the run's new test files. Shim: the end state with the
+// body of every production member the run added or changed neutralised (AB#890), used when the
+// new tests do not compile on the run-start tree.
 [JsonConverter(typeof(KebabCaseLowerEnumConverter<ProofMethod>))]
 public enum ProofMethod
 {
     OldCode,
     Shim,
+}
+
+// AB#890. NotNeeded: the new tests compiled on the run-start code (or no red half ran). Built:
+// the shim built and its tests ran. Unavailable: the shim could not be made (a change it cannot
+// neutralise, a file it cannot read back). DidNotBuild: it was made and did not build.
+[JsonConverter(typeof(KebabCaseLowerEnumConverter<ShimStatus>))]
+public enum ShimStatus
+{
+    NotNeeded,
+    Built,
+    Unavailable,
+    DidNotBuild,
 }

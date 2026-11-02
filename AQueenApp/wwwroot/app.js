@@ -896,7 +896,9 @@ function explain(state) {
   const unproven = (key === 'failed' || key === 'rejected') && isFeatureRun(run) ? unprovenReason(state.proof) : null;
   if (unproven) {
     const judged = scored ? ` The judges scored ${score} (needs ${bar}).` : '';
-    return { why: `${sentence(capitalize(`built, tests pass, red half unavailable: ${unproven}`))}${judged}`, runAgain: 'primary',
+    // AB#890: a coverage reason ("coverage: ...", "coverage unavailable: ...") is not about the red half.
+    const verdict = unproven.startsWith('coverage') ? `built, tests pass, ${unproven}` : `built, tests pass, red half unavailable: ${unproven}`;
+    return { why: `${sentence(capitalize(verdict))}${judged}`, runAgain: 'primary',
       box: { cls: '', icon: 'info', title: 'Not accepted: the new tests do not show the change yet.',
         fix: 'Check the changes. You can still keep them by hand.' } };
   }
@@ -3288,7 +3290,7 @@ function proofEvidence(state) {
   const unproven = unprovenReason(proof);
   const added = unproven
     ? `Tests added: ${tests.size}, but they do not prove the change yet: ${unproven}`
-    : `Tests added: ${tests.size} (each failed before your change and passes now)`;
+    : `Tests added: ${tests.size} (each failed before your change and passes now, covering your change)`;
   const old = proof.oldSuite;
   const existing = old && old.held
     ? `existing tests: ${old.passed} ran and passed`

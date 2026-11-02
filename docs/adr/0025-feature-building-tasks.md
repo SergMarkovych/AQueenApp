@@ -816,6 +816,33 @@ change, when either of these happens:
    from the verified ledger, and shown as Verify's evidence line. The shim and per-test
    coverage are AB#890; `Judged` prose criteria are AB#876.
 
+   *As built (AB#890, 2026-11-02), same flag and kind:* when the new tests do not compile on
+   the run-start copy, the red half runs on the shim (method `shim`): the end-state file set
+   with each changed production C# file rewritten by `IBehaviourShim` (Roslyn syntax, no model)
+   against its manifest-verified run-start content, so the shim is the run-start behaviour plus
+   the new API surface. A CHANGED member (matched by key, else by name across a signature change
+   or a move between files, one-to-one or refused) keeps its end-state signature and gets its
+   run-start body back; if that body does not compile there the shim does not build and the
+   reason names the member. An ADDED member gets a neutral body (`default!`, nothing for `void`,
+   `yield break` for iterators, a completed task for async `Task`/`Task<T>`/`ValueTask`/
+   `ValueTask<T>` with `async` dropped, out parameters assigned); an added constructor body is
+   emptied and its initializer kept only when it passes just its own parameters. Changed lines
+   for coverage are every executable line of an added member and the line-diffed executable
+   lines of a changed one. New constants, enum members, fields and auto-properties
+   without initializers, types and usings stay. The shim is unavailable, with the reason, for a
+   changed type declaration (record/struct shape, base types, attributes, constraints), changed
+   member constraints, an added or changed field/property/event initializer, a changed constant
+   or enum value, attributes on an added or changed member, a static constructor, a partial or
+   twice-declared member, top-level statements, assembly attributes, by-reference returns, async
+   iterators, a computing constructor initializer, `#if` regions, or a created, changed or
+   deleted non-C# production file. Per-test coverage runs each passing test alone on the green
+   copy with `--collect "XPlat Code Coverage"` (coverlet.collector, test assembly included,
+   Cobertura); no report (the repo does not reference the collector; its files are never
+   edited) is "coverage unavailable: <reason>", and no executed changed line is "coverage: <test>
+   doesn't run your change" (the filter is the exact test name first). The `feature.proof` event
+   carries per test `coveredChangedLines`, `coveredLineSamples` and `coverageDetail`, and
+   `shim` (`not-needed`/`built`/`unavailable`/`did-not-build`) with `shimBuildFailures`.
+
    *As built (AB#876, 2026-11-02), "Add a feature" with the flag on only:* a prose-only
    criterion gets `CriterionStatus.Judged`, never graded in the loop. The loop converges when
    every criterion is `Pass` or `Judged` and at least one is `Pass` (plus the mapping); a run
@@ -834,9 +861,9 @@ change, when either of these happens:
    feature criterion (a test command other than the old-suite check) has nothing the tests prove
    about the goal, so each judged criterion fails with "a feature needs at least one requirement
    the tests can prove" and the run is never accepted. FB2 runs end to end in
-   `FeatureFb2Tests` (scripted gateway, real dotnet); it is Accepted once the shim (AB#890) proves
-   the new `Total(subtotal, code)` tests red, and Rejected with the plain reason when the judge
-   scores the prose criterion below the bar.
+   `FeatureFb2Tests` (scripted gateway, real dotnet): Accepted, its new `Total(subtotal, code)`
+   tests proven red on the shim (AB#890: the changed member keeps its run-start body), and
+   Rejected with the plain reason when the judge scores the prose criterion below the bar.
 3. **Requirements, only after FB2 is Accepted on the bench.**
    - The async preview job and its signed record, and the user story with acceptance
      criteria.

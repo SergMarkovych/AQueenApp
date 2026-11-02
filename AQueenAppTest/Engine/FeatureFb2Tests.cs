@@ -151,31 +151,9 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriterionStatus.Judged, prose.Status, FeatureProofScenario.Describe(_result));
         }
 
-        // Until the neutralised-behaviour shim (AB#890) is on main, tests of Total's new signature
-        // do not compile on the run-start code, so the red half is unavailable and the run is not
-        // accepted whatever the judge says. AB#890 removes FeatureProof.ShimNotBuilt, so this test
-        // stops compiling when it lands: delete it then, and drop the [Ignore] below.
+        // FB2's acceptance: Total(subtotal, code) is a new signature, so its tests do not compile on the
+        // run-start code; the red half runs on the shim (AB#890), which keeps the run-start body.
         [TestMethod]
-        public async Task UntilTheShim_TheNewSignatureLeavesTheRedHalfUnavailable_SoItIsNotAccepted()
-        {
-            // Act
-            var review = await ReviewAsync(JudgedCriteriaCriticTests.Judge(0.95, ("c-readable", 0.9))).ConfigureAwait(false);
-
-            // Assert
-            foreach (var id in new[] { "c-discount", "c-unknown" })
-            {
-                var criterion = _result.SuccessCriteria.Single(c => c.CriterionId == id);
-                Assert.AreEqual(CriterionStatus.Fail, criterion.Status, FeatureProofScenario.Describe(_result));
-                Assert.AreEqual(FeatureProof.UnprovenPrefix + FeatureProof.ShimNotBuilt, criterion.Reason);
-            }
-            Assert.IsTrue(_proof.Tests.All(t => t.Red == RedResult.Unavailable));
-            Assert.AreEqual(AcceptanceVerdict.Rejected, review.Decision.Verdict);
-            Assert.AreEqual(GateStatus.Fail, review.Decision.GateL1.Status);
-        }
-
-        // FB2's acceptance. Flips on when AB#890 (the shim) is merged into this branch.
-        [TestMethod]
-        [Ignore("AB#876: flips to Accepted once AB#890 (neutralised-behaviour shim) is on main; see UntilTheShim_...")]
         public async Task JudgedAboveTheBar_FB2IsAccepted_ProvenRedThenGreen()
         {
             // Act
@@ -185,6 +163,7 @@ namespace AQueen.Tests.Engine
             // Assert
             Assert.AreEqual(OutcomeResult.Success, _finalResult, FeatureProofScenario.Describe(_result));
             Assert.IsTrue(_proof.Tests.All(t => t.Red == RedResult.Assertion && t.Green == GreenResult.Passed), FeatureProofScenario.Describe(_result));
+            Assert.IsTrue(_proof.Tests.All(t => t.Method == ProofMethod.Shim), "the new signature does not compile on the run-start code");
             Assert.AreEqual(AcceptanceVerdict.Accepted, sealedDecision.Verdict, review.Notes);
             Assert.AreEqual(0.9, sealedDecision.GateL2.Criteria.Single().Score);
             var verified = await _runStore.ReadVerifiedAcceptanceAsync(_contract.RunId, CancellationToken.None).ConfigureAwait(false);
