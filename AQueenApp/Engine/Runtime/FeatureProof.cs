@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
@@ -9,33 +10,54 @@ using AQueen.Types.Ledger;
 
 namespace AQueen.App.Engine.Runtime;
 
-// ADR-0025 D1 items 1 and 3 (AB#875). For each criterion that needs proof (ProvableCriteria), every
-// test the agent mapped to it must be a new test (not among the run-start test ids), fail an
+// ADR-0025 D1 items 1-3 (AB#875, AB#890). For each criterion that needs proof (ProvableCriteria),
+// every test the agent mapped to it must be a new test (not among the run-start test ids), fail an
 // assertion in every case when run alone on the run-start code plus only the run's new test
-// files (red), and pass in every case when run alone on the end state (green). A mapped name is
-// a test method; its data rows are all held to that. Both halves run on fresh host copies built
-// the same way (RunHalfAsync). The red copy matches the journaled run-start manifest exactly or
-// is unavailable (RunStartCopyAsync). New tests that do not build there (a test of an API that
-// does not exist yet) leave the red half unavailable until the neutralised shim (AB#890).
+// files (red), pass in every case when run alone on the end state (green), and, run alone on the
+// end state with coverage, execute at least one executable line inside a production member the
+// run added or changed. A mapped name is a test method; its data rows are all held to that. The
+// halves run on fresh host copies built the same way (RunHalfAsync). The red copy matches the
+// journaled run-start manifest exactly or is unavailable (RunStartCopyAsync). Cheapest first:
+// only when the new tests do not compile there (a test of an API that does not exist yet) does
+// the red half run on the shim (ShimCopyAsync): the end state with the body of every production
+// member the run added or changed neutralised (IBehaviourShim). A shim that cannot be made or
+// does not build leaves the red half unavailable, with the reason; never proven by fallback.
 // Compile-red, error-red and not-run never count (AD-3).
 public sealed class FeatureProof : IFeatureProof
 {
     public const string UnprovenPrefix = "built, tests pass, red half unavailable: ";
 
-    internal const string ShimNotBuilt = "new tests need the new code (shim not built yet, AB#890)";
+    // The red copy did not compile: the new tests call code the run added, so the shim runs.
+    internal const string NeedsNewCode = "new tests need the new code";
+
+    internal const string ShimUnavailablePrefix = "the new tests need the new code, and the shim cannot take its behaviour out: ";
+
+    internal const string ShimNotBuiltPrefix = "the new tests need the new code, and its shim did not build: ";
+
+    internal const string DoesNotRunTheChange = "doesn't run your change";
+
+    internal const string CoverageUnavailablePrefix = "coverage unavailable: ";
 
     private readonly ITestEditPolicy _policy;
     private readonly RunStore _runStore;
     private readonly IProcessLauncher _launcher;
+    private readonly IBehaviourShim _shim;
 
     public FeatureProof(ITestEditPolicy policy, RunStore runStore, IProcessLauncher launcher)
+        : this(policy, runStore, launcher, new BehaviourShim())
+    {
+    }
+
+    internal FeatureProof(ITestEditPolicy policy, RunStore runStore, IProcessLauncher launcher, IBehaviourShim shim)
     {
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(runStore);
         ArgumentNullException.ThrowIfNull(launcher);
+        ArgumentNullException.ThrowIfNull(shim);
         _policy = policy;
         _runStore = runStore;
         _launcher = launcher;
+        _shim = shim;
     }
 
     public bool AppliesTo(ExecutionContract contract)
@@ -102,7 +124,7 @@ public sealed class FeatureProof : IFeatureProof
             return record with { MappingProblems = problems, Criteria = [.. provable.Select(c => Unproven(c.Id, why))] };
         }
 
-        var verdicts = new Dictionary<string, (RedResult Red, string RedDetail, GreenResult Green, string GreenDetail)>(StringComparer.Ordinal);
+        var verdicts = new Dictionary<string, TestVerdict>(StringComparer.Ordinal);
         var candidates = new List<string>();
         foreach (var test in distinct)
         {
@@ -113,14 +135,16 @@ public sealed class FeatureProof : IFeatureProof
             }
             else
             {
-                verdicts[test] = (RedResult.NotRun, refusal, GreenResult.NotRun, refusal);
+                verdicts[test] = new TestVerdict(RedResult.NotRun, refusal, ProofMethod.OldCode, GreenResult.NotRun, refusal, null);
             }
         }
 
         // Green and red run the same way: each on a fresh host copy laid out alike, built once,
         // then each test alone without a rebuild, so a test cannot tell the two apart by where
         // or how it runs. Green first: a test that does not pass at the end needs no red half.
-        var greens = await RunHalfAsync(Green, request, candidates, EndStateCopyAsync, ct).ConfigureAwait(false);
+        // A test that passes is run again there with coverage, on the same copy.
+        var proof = new ProofRun(this, request);
+        var greens = await RunHalfAsync(Green, request, candidates, proof.EndStateCopyAsync, proof.CoverAsync, ct).ConfigureAwait(false);
         var needRed = new List<string>();
         foreach (var test in candidates)
         {
@@ -132,14 +156,26 @@ public sealed class FeatureProof : IFeatureProof
                 SingleTestStatus.NotRun => (GreenResult.NotRun, green.Detail),
                 _ => (GreenResult.Failed, green.Detail),
             };
-            verdicts[test] = (RedResult.NotRun, "not tried: it does not pass at the end", greenResult, greenDetail);
+            var coverage = greenResult == GreenResult.Passed ? request.Memo.Coverage[CoverageKey(test)] : null;
+            verdicts[test] = new TestVerdict(RedResult.NotRun, "not tried: it does not pass at the end", ProofMethod.OldCode, greenResult, greenDetail, coverage);
             if (greenResult == GreenResult.Passed)
             {
                 needRed.Add(test);
             }
         }
 
-        var reds = await RunHalfAsync(Red, request, needRed, RunStartCopyAsync, ct).ConfigureAwait(false);
+        var method = ProofMethod.OldCode;
+        var shim = ShimStatus.NotNeeded;
+        var reds = await RunHalfAsync(Red, request, needRed, proof.RunStartCopyAsync, null, ct).ConfigureAwait(false);
+        if (reds.Values.Any(r => r.Outcome is null && string.Equals(r.Unavailable, NeedsNewCode, StringComparison.Ordinal)))
+        {
+            method = ProofMethod.Shim;
+            reds = await RunHalfAsync(ShimHalf, request, needRed, proof.ShimCopyAsync, null, ct).ConfigureAwait(false);
+            shim = request.Memo.Builds[ShimHalf + BuildSuffix] is { Length: > 0 } ? ShimStatus.DidNotBuild
+                : reds.Values.Any(r => r.Outcome is null) ? ShimStatus.Unavailable
+                : ShimStatus.Built;
+        }
+
         foreach (var test in needRed)
         {
             var (red, unavailable) = reds[test];
@@ -147,22 +183,47 @@ public sealed class FeatureProof : IFeatureProof
             {
                 null => (RedResult.Unavailable, unavailable),
                 SingleTestStatus.AssertionFailed => (RedResult.Assertion, red.Detail),
-                SingleTestStatus.Passed => (RedResult.NotRed, "passed on the code from before the change"),
+                SingleTestStatus.Passed => (RedResult.NotRed, method == ProofMethod.Shim ? "passed on the shim of the change" : "passed on the code from before the change"),
                 SingleTestStatus.PartlyFailed => (RedResult.NotRed, red.Detail),
                 SingleTestStatus.ErrorFailed => (RedResult.ErrorRed, red.Detail),
                 _ => (RedResult.NotRun, red.Detail),
             };
-            var v = verdicts[test];
-            verdicts[test] = (redResult, redDetail, v.Green, v.GreenDetail);
+            verdicts[test] = verdicts[test] with { Red = redResult, RedDetail = redDetail, Method = method };
         }
 
         var tests = mapped.Select(m =>
         {
             var v = verdicts[m.Test];
-            return new MappedTestProof(m.Test, m.Criterion, v.Red, v.RedDetail, ProofMethod.OldCode, v.Green, v.GreenDetail);
+            var (covered, samples, coverageDetail) = CoverageOf(v);
+            return new MappedTestProof(m.Test, m.Criterion, v.Red, v.RedDetail, v.Method, v.Green, v.GreenDetail, covered, samples, coverageDetail);
         }).ToList();
         var criteria = provable.Select(c => Verdict(c.Id, tests.Where(t => string.Equals(t.CriterionId, c.Id, StringComparison.Ordinal)).ToList())).ToList();
-        return record with { Tests = tests, Criteria = criteria };
+        return record with
+        {
+            Tests = tests,
+            Criteria = criteria,
+            Shim = shim,
+            ShimBuildFailures = shim == ShimStatus.DidNotBuild ? 1 : 0,
+        };
+    }
+
+    // One test's halves while the proof runs; Coverage is null when coverage was not tried.
+    private sealed record TestVerdict(RedResult Red, string RedDetail, ProofMethod Method, GreenResult Green, string GreenDetail, CoverageOutcome Coverage);
+
+    private static (int Covered, IReadOnlyList<string> Samples, string Detail) CoverageOf(TestVerdict v)
+    {
+        if (v.Green != GreenResult.Passed)
+        {
+            return (0, [], "not tried: it does not pass at the end");
+        }
+
+        return v.Coverage switch
+        {
+            null => (0, [], CoverageUnavailablePrefix + "the coverage run did not happen"),
+            { Unavailable: { } why } => (0, [], CoverageUnavailablePrefix + why),
+            { Covered: 0 } => (0, [], DoesNotRunTheChange + ": it executed no line of code inside a member the change added or changed (declarations and constants do not count)"),
+            var c => (c.Covered, c.Samples, null),
+        };
     }
 
     private static CriterionProof Verdict(string criterionId, IReadOnlyList<MappedTestProof> tests)
@@ -172,7 +233,7 @@ public sealed class FeatureProof : IFeatureProof
             return Unproven(criterionId, "no new test was mapped to this criterion");
         }
 
-        var weak = tests.FirstOrDefault(t => t.Red != RedResult.Assertion || t.Green != GreenResult.Passed);
+        var weak = tests.FirstOrDefault(t => t.Red != RedResult.Assertion || t.Green != GreenResult.Passed || t.CoveredChangedLines == 0 || t.CoverageDetail is not null);
         return weak is null ? new CriterionProof(criterionId, true, null) : Unproven(criterionId, WhyNot(weak));
     }
 
@@ -185,14 +246,18 @@ public sealed class FeatureProof : IFeatureProof
                 : $"'{test.TestId}' did not pass when run on its own at the end ({test.GreenDetail})";
         }
 
+        var where = test.Method == ProofMethod.Shim ? "the shim of the change (the code at the end with what the change added or changed emptied)" : "the code from before the change";
         return test.Red switch
         {
+            RedResult.Assertion => test.CoverageDetail is { } coverage && coverage.StartsWith(CoverageUnavailablePrefix, StringComparison.Ordinal)
+                ? $"{coverage} ('{test.TestId}')"
+                : $"'{test.TestId}' {test.CoverageDetail}",
             RedResult.NotRed when test.RedDetail?.Contains("cases failed", StringComparison.Ordinal) == true
-                => $"'{test.TestId}' did not fail on the code from before the change in every case ({test.RedDetail}), so not all of it shows the change",
-            RedResult.NotRed => $"'{test.TestId}' already passes on the code from before the change, so it does not show the change",
-            RedResult.ErrorRed => $"'{test.TestId}' did not fail an assertion on the code from before the change; it failed with an error (error-red: {test.RedDetail})",
+                => $"'{test.TestId}' did not fail on {where} in every case ({test.RedDetail}), so not all of it shows the change",
+            RedResult.NotRed => $"'{test.TestId}' already passes on {where}, so it does not show the change",
+            RedResult.ErrorRed => $"'{test.TestId}' did not fail an assertion on {where}; it failed with an error (error-red: {test.RedDetail})",
             RedResult.Unavailable => test.RedDetail,
-            _ => $"'{test.TestId}' did not run on the code from before the change ({test.RedDetail})",
+            _ => $"'{test.TestId}' did not run on {where} ({test.RedDetail})",
         };
     }
 
@@ -232,27 +297,37 @@ public sealed class FeatureProof : IFeatureProof
 
     private const string Red = "red";
 
-    // Both copies are made under one prefix and laid out alike (HostTreeCopy), so a test cannot
-    // tell the green copy from the red one by its path.
+    private const string ShimHalf = "shim";
+
+    private const string BuildSuffix = "-copy build";
+
+    // All copies are made under one prefix and laid out alike (HostTreeCopy), so a test cannot
+    // tell the green copy from the red one or the shim by its path.
     private const string CopyPrefix = "aqueen-proof-";
 
+    private static string CoverageKey(string test) => "coverage " + test;
+
     // Each test of tests run alone on one copy prepare makes: the copy is built and its tests
-    // listed once, then each test runs without a rebuild. Memoized per tree generation. Outcome:
-    // null when the half could not run, with Unavailable saying why.
+    // listed once, then each test runs without a rebuild; afterPass (when given) runs on the same
+    // copy for each test that passed. Memoized per tree generation. Outcome: null when the half
+    // could not run, with Unavailable saying why.
     private async Task<Dictionary<string, (SingleTestOutcome Outcome, string Unavailable)>> RunHalfAsync(
         string half,
         FeatureProofRequest request,
         IReadOnlyList<string> tests,
-        Func<FeatureProofRequest, CancellationToken, Task<(HostTreeCopy Copy, string Failure)>> prepare,
+        Func<CancellationToken, Task<(HostTreeCopy Copy, string Failure)>> prepare,
+        Func<string, HostTreeCopy, CancellationToken, Task<CoverageOutcome>> afterPass,
         CancellationToken ct)
     {
         var command = request.Contract.Environment.TestCommand;
-        var buildKey = half + "-copy build";
-        var pending = tests.Where(t => request.Memo.Runs[half + " " + t] is null).ToList();
+        var buildKey = half + BuildSuffix;
+        bool AfterPassPending(string test)
+            => afterPass is not null && request.Memo.Runs[half + " " + test] is { Status: SingleTestStatus.Passed } && request.Memo.Coverage[CoverageKey(test)] is null;
+        var pending = tests.Where(t => request.Memo.Runs[half + " " + t] is null || AfterPassPending(t)).ToList();
         var unavailable = request.Memo.Builds[buildKey];
         if (pending.Count > 0 && unavailable is not { Length: > 0 })
         {
-            var (copy, failure) = await prepare(request, ct).ConfigureAwait(false);
+            var (copy, failure) = await prepare(ct).ConfigureAwait(false);
             using (copy)
             {
                 unavailable = failure ?? await request.Memo.Builds.GetOrRunAsync(buildKey, t => BuildAsync(half, command, copy.Tree, request.RunTimeout, t), ct).ConfigureAwait(false);
@@ -262,6 +337,10 @@ public sealed class FeatureProof : IFeatureProof
                     {
                         await request.Memo.Runs.GetOrRunAsync(half + " " + test,
                             t => SingleTestRun.RunAsync(_launcher, command, test, copy.Tree, noBuild: true, request.RunTimeout, t), ct).ConfigureAwait(false);
+                        if (AfterPassPending(test))
+                        {
+                            await request.Memo.Coverage.GetOrRunAsync(CoverageKey(test), t => afterPass(test, copy, t), ct).ConfigureAwait(false);
+                        }
                     }
                 }
             }
@@ -274,15 +353,21 @@ public sealed class FeatureProof : IFeatureProof
     }
 
     // "" when the copy builds and lists its tests; otherwise why the half is unavailable. On the
-    // red copy a compile error is the new tests calling code the run added (the usual case).
+    // red copy a compile error is the new tests calling code the run added (the usual case): the
+    // shim runs then (NeedsNewCode).
     private async Task<string> BuildAsync(string half, string testCommand, string tree, TimeSpan timeout, CancellationToken ct)
     {
-        var what = string.Equals(half, Red, StringComparison.Ordinal) ? "the code from before the change with the new tests" : "a fresh copy of the code at the end";
+        var what = half switch
+        {
+            Red => "the code from before the change with the new tests",
+            ShimHalf => "the shim of the change",
+            _ => "a fresh copy of the code at the end",
+        };
         var listing = AssertionCanary.WithoutBuildSwitches(TriviallyTrueCriteria.WithoutFilter(testCommand)).Trim() + " --list-tests";
         var outcome = await _launcher.RunAsync(ProcessLaunch.ForCommand(listing, tree, timeout), ct).ConfigureAwait(false);
         if (outcome.TimedOut)
         {
-            return $"{what} did not build within {timeout}";
+            return half == ShimHalf ? ShimNotBuiltPrefix + $"it did not build within {timeout}" : $"{what} did not build within {timeout}";
         }
         if (outcome.ExitCode == 0)
         {
@@ -290,15 +375,34 @@ public sealed class FeatureProof : IFeatureProof
         }
 
         var output = (outcome.Stdout ?? string.Empty) + "\n" + (outcome.Stderr ?? string.Empty);
-        return string.Equals(half, Red, StringComparison.Ordinal) && output.Contains("error CS", StringComparison.Ordinal)
-            ? ShimNotBuilt
-            : $"{what} did not build (exit {outcome.ExitCode.ToString(CultureInfo.InvariantCulture)})";
+        var exit = outcome.ExitCode.ToString(CultureInfo.InvariantCulture);
+        return half switch
+        {
+            Red when output.Contains("error CS", StringComparison.Ordinal) => NeedsNewCode,
+            ShimHalf => ShimNotBuiltPrefix + (FirstCompileError(output) ?? $"exit {exit}"),
+            _ => $"{what} did not build (exit {exit})",
+        };
     }
 
-    // The files both copies are built from, so they differ only in what the run changed through
+    // "error CSnnnn: message" from the first compile error line, without its path and project.
+    private static string FirstCompileError(string output)
+    {
+        var line = output.Split('\n').FirstOrDefault(l => l.Contains("error CS", StringComparison.Ordinal));
+        if (line is null)
+        {
+            return null;
+        }
+
+        var error = line[line.IndexOf("error CS", StringComparison.Ordinal)..].Trim();
+        var project = error.LastIndexOf(" [", StringComparison.Ordinal);
+        error = project > 0 ? error[..project] : error;
+        return error.Length <= 300 ? error : error[..300] + "...";
+    }
+
+    // The files every copy is built from, so they differ only in what the run changed through
     // its own records: the run-start manifest (RunStartFiles), the files the run created through
     // the compensation log, and the run's new test files. Anything else the end state holds was
-    // made outside the records (by test code run_tests ran, say); it goes into neither copy.
+    // made outside the records (by test code run_tests ran, say); it goes into no copy.
     // Stray names those files, which leave the red half unavailable: a test could depend on them.
     private sealed record FilePlan(
         FileBaseline Manifest,
@@ -311,11 +415,52 @@ public sealed class FeatureProof : IFeatureProof
     {
         public bool InManifest(string path) => ManifestPaths.Contains(path);
 
-        // In the green copy: what the run-start tree held, the run's logged creations, its new tests.
+        // In the green copy and the shim: what the run-start tree held, the run's logged
+        // creations, its new tests.
         public bool InEndState(string path) => InManifest(path) || Created.Contains(path) || IsNewTest(path);
 
         // In the red copy: what the run-start tree held and the run's new tests.
         public bool InRunStart(string path) => InManifest(path) || IsNewTest(path);
+    }
+
+    // What the run changed in its production files, read once per proof (ChangeAsync). Texts:
+    // the shim of each changed production C# file, by path. Lines: the executable lines inside
+    // members the run added or changed, by path. Unsupported: why the shim cannot be made, null
+    // when it can.
+    private sealed record ChangeSet(
+        IReadOnlyDictionary<string, string> Texts,
+        IReadOnlyDictionary<string, IReadOnlySet<int>> Lines,
+        string Unsupported);
+
+    // One proof's copies and its reading of the change, each made at most once.
+    // Not thread-safe: the halves run one after another.
+    private sealed class ProofRun(FeatureProof owner, FeatureProofRequest request)
+    {
+        private (FilePlan Plan, string Failure)? _plan;
+        private (ChangeSet Change, string Failure)? _change;
+
+        private async Task<(FilePlan Plan, string Failure)> PlanAsync(CancellationToken ct)
+            => _plan ??= await owner.PlanAsync(request, ct).ConfigureAwait(false);
+
+        private async Task<(ChangeSet Change, string Failure)> ChangeAsync(CancellationToken ct)
+            => _change ??= await owner.ChangeAsync(request, await PlanAsync(ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+
+        public async Task<(HostTreeCopy Copy, string Failure)> EndStateCopyAsync(CancellationToken ct)
+            => EndStateCopy(request, await PlanAsync(ct).ConfigureAwait(false));
+
+        public async Task<(HostTreeCopy Copy, string Failure)> RunStartCopyAsync(CancellationToken ct)
+            => await owner.RunStartCopyAsync(request, await PlanAsync(ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+
+        public async Task<(HostTreeCopy Copy, string Failure)> ShimCopyAsync(CancellationToken ct)
+            => await owner.ShimCopyAsync(request, await PlanAsync(ct).ConfigureAwait(false), await ChangeAsync(ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+
+        public async Task<CoverageOutcome> CoverAsync(string test, HostTreeCopy copy, CancellationToken ct)
+        {
+            var (change, failure) = await ChangeAsync(ct).ConfigureAwait(false);
+            return change is null
+                ? new CoverageOutcome(0, [], failure)
+                : await SingleTestCoverage.RunAsync(owner._launcher, request.Contract.Environment.TestCommand, test, copy.Tree, change.Lines, request.RunTimeout, ct).ConfigureAwait(false);
+        }
     }
 
     private async Task<(FilePlan Plan, string Failure)> PlanAsync(FeatureProofRequest request, CancellationToken ct)
@@ -362,9 +507,9 @@ public sealed class FeatureProof : IFeatureProof
 
     // The green copy: the end state, limited to the files the plan holds (the same rule as the
     // red copy, so a file made outside the records is in neither).
-    private async Task<(HostTreeCopy Copy, string Failure)> EndStateCopyAsync(FeatureProofRequest request, CancellationToken ct)
+    private static (HostTreeCopy Copy, string Failure) EndStateCopy(FeatureProofRequest request, (FilePlan Plan, string Failure) planned)
     {
-        var (plan, failure) = await PlanAsync(request, ct).ConfigureAwait(false);
+        var (plan, failure) = planned;
         if (plan is null)
         {
             return (null, failure);
@@ -374,22 +519,28 @@ public sealed class FeatureProof : IFeatureProof
         return copy is null ? (null, "a fresh copy of the code at the end could not be made: " + copyFailure) : (copy, null);
     }
 
+    private static string StrayFailure(FilePlan plan)
+        => $"'{plan.Stray[0]}' was made outside the task's records (by test code, say), and a test could depend on it, so the code from before and after the change cannot be compared";
+
+    private static string NotUndoable(string path)
+        => $"'{path}' changed in a way the task's records cannot undo (it is not as it was at the start), so the code from before the change cannot be rebuilt";
+
     // The red copy: every file exactly as the run-start manifest records it, plus only the run's
     // new test files. A file the end state still holds unchanged is copied; one the run changed is
     // put back from its first before-image in the compensation log, and only when that image
     // hashes to the manifest's entry. A file changed outside the log, one the log cannot put
     // back, or any file made outside the records (Stray) leaves the red half unavailable: the two
     // halves would not compare the same files, so nothing is proven.
-    private async Task<(HostTreeCopy Copy, string Failure)> RunStartCopyAsync(FeatureProofRequest request, CancellationToken ct)
+    private async Task<(HostTreeCopy Copy, string Failure)> RunStartCopyAsync(FeatureProofRequest request, (FilePlan Plan, string Failure) planned, CancellationToken ct)
     {
-        var (plan, planFailure) = await PlanAsync(request, ct).ConfigureAwait(false);
+        var (plan, planFailure) = planned;
         if (plan is null)
         {
             return (null, planFailure);
         }
         if (plan.Stray.Count > 0)
         {
-            return (null, $"'{plan.Stray[0]}' was made outside the task's records (by test code, say), and a test could depend on it, so the code from before and after the change cannot be compared");
+            return (null, StrayFailure(plan));
         }
 
         var restore = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -400,10 +551,10 @@ public sealed class FeatureProof : IFeatureProof
                 continue;
             }
 
-            var before = BeforeImage(plan.FirstLogged, path);
-            if (before is null || !string.Equals(Convert.ToHexString(SHA256.HashData(before)), hash, StringComparison.Ordinal))
+            var before = VerifiedBeforeImage(plan, path, hash);
+            if (before is null)
             {
-                return (null, $"'{path}' changed in a way the task's records cannot undo (it is not as it was at the start), so the code from before the change cannot be rebuilt");
+                return (null, NotUndoable(path));
             }
 
             restore[path] = before;
@@ -415,14 +566,63 @@ public sealed class FeatureProof : IFeatureProof
             return (null, "the code from before the change could not be copied: " + failure);
         }
 
+        var written = await WriteIntoAsync(copy, restore.Select(e => (e.Key, e.Value)), ct).ConfigureAwait(false);
+        return written is null ? (copy, null) : (null, "the code from before the change could not be put back" + written);
+    }
+
+    // The shim: the end-state copy (the green copy's files) with each changed production C# file
+    // replaced by its shim (ChangeSet.Texts). Unavailable when files were made outside the
+    // records (as the red copy), when the change cannot be read back, or when the shim cannot
+    // neutralise it (ChangeSet.Unsupported).
+    private async Task<(HostTreeCopy Copy, string Failure)> ShimCopyAsync(
+        FeatureProofRequest request,
+        (FilePlan Plan, string Failure) planned,
+        (ChangeSet Change, string Failure) read,
+        CancellationToken ct)
+    {
+        var (plan, planFailure) = planned;
+        if (plan is null)
+        {
+            return (null, planFailure);
+        }
+        if (plan.Stray.Count > 0)
+        {
+            return (null, StrayFailure(plan));
+        }
+
+        var (change, failure) = read;
+        if (change is null)
+        {
+            return (null, failure);
+        }
+        if (change.Unsupported is not null)
+        {
+            return (null, ShimUnavailablePrefix + change.Unsupported);
+        }
+
+        var copy = HostTreeCopy.Create(request.Contract.Environment.WorkingDir, CopyPrefix, path => !plan.InEndState(path), out var copyFailure);
+        if (copy is null)
+        {
+            return (null, "the shim of the change could not be copied: " + copyFailure);
+        }
+
+        var files = change.Texts.Select(e => (e.Key, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(e.Value)));
+        var written = await WriteIntoAsync(copy, files, ct).ConfigureAwait(false);
+        return written is null ? (copy, null) : (null, "the shim of the change could not be written" + written);
+    }
+
+    // Writes each file into the copy; null when all were written, else why not (the copy is
+    // disposed then).
+    private static async Task<string> WriteIntoAsync(HostTreeCopy copy, IEnumerable<(string Path, byte[] Bytes)> files, CancellationToken ct)
+    {
         try
         {
-            foreach (var (path, bytes) in restore)
+            foreach (var (path, bytes) in files)
             {
                 if (!FileEditing.TryEnsureContained(copy.Tree, path, out var target, out _))
                 {
                     copy.Dispose();
-                    return (null, $"the code from before the change could not be put back ('{path}' is outside the folder)");
+                    return $" ('{path}' is outside the folder)";
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(target));
@@ -432,28 +632,139 @@ public sealed class FeatureProof : IFeatureProof
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             copy.Dispose();
-            return (null, "the code from before the change could not be put back: " + ex.Message);
+            return ": " + ex.Message;
         }
 
-        return (copy, null);
+        return null;
     }
 
-    // The first before-image the compensation log holds for path, null when it has none, the
-    // file did not exist then, or the image is unreadable.
-    private static byte[] BeforeImage(Dictionary<string, CompensationEntry> first, string path)
+    // Every production file the run created, changed or deleted (not the new test files), each
+    // C# one compared with its run-start content (the manifest-verified first before-image) by
+    // the shim. A file whose run-start content cannot be read back fails the whole reading, as
+    // the red copy does. A changed non-C# production file, a changed existing test file or a link
+    // makes the shim unsupported; a deleted C# file takes its members out of both the end state
+    // and the shim, so it needs nothing.
+    private async Task<(ChangeSet Change, string Failure)> ChangeAsync(FeatureProofRequest request, (FilePlan Plan, string Failure) planned, CancellationToken ct)
     {
-        if (!first.TryGetValue(path, out var logged) || !logged.ExistedBefore)
+        var (plan, planFailure) = planned;
+        if (plan is null)
+        {
+            return (null, planFailure);
+        }
+
+        var roots = TestEditRules.RootsOf(request.Contract);
+        var workingDir = request.Contract.Environment.WorkingDir;
+        var texts = new Dictionary<string, string>(LedgerDiffSnapshotter.PathKeyComparer);
+        var lines = new Dictionary<string, IReadOnlySet<int>>(LedgerDiffSnapshotter.PathKeyComparer);
+        string unsupported = null;
+        var paths = plan.Manifest.Hashes.Keys
+            .Concat(plan.Now.Hashes.Keys.Where(p => !plan.InManifest(p) && plan.InEndState(p)))
+            .Order(StringComparer.Ordinal);
+        foreach (var path in paths)
+        {
+            if (plan.IsNewTest(path))
+            {
+                continue;
+            }
+
+            var had = plan.Manifest.Hashes.TryGetValue(path, out var startHash);
+            var has = plan.Now.Hashes.TryGetValue(path, out var endHash);
+            if (had && has && string.Equals(startHash, endHash, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var what = !had ? "created" : has ? "changed" : "deleted";
+            if (TestEditRules.IsUnderRoots(roots, path))
+            {
+                unsupported ??= $"the run {what} the existing test file '{path}'";
+                continue;
+            }
+            if (!path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+            {
+                unsupported ??= $"'{path}' is not C# and the run {what} it, so its new behaviour cannot be taken out";
+                continue;
+            }
+            if (!has)
+            {
+                continue;
+            }
+            if (endHash.StartsWith("link:", StringComparison.Ordinal) || (startHash?.StartsWith("link:", StringComparison.Ordinal) ?? false))
+            {
+                unsupported ??= $"'{path}' is a link";
+                continue;
+            }
+
+            string startText = null;
+            if (had)
+            {
+                var before = VerifiedBeforeImage(plan, path, startHash);
+                if (before is null)
+                {
+                    return (null, NotUndoable(path));
+                }
+                startText = Decode(before);
+            }
+
+            if (!FileEditing.TryEnsureContained(workingDir, path, out var full, out _))
+            {
+                return (null, $"'{path}' is outside the folder");
+            }
+
+            byte[] end;
+            try
+            {
+                end = await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return (null, $"'{path}' could not be read: {ex.Message}");
+            }
+            if (!string.Equals(Convert.ToHexString(SHA256.HashData(end)), endHash, StringComparison.Ordinal))
+            {
+                return (null, $"'{path}' changed while the change was being proven");
+            }
+
+            var shimmed = _shim.Neutralise(path, startText, Decode(end));
+            lines[path] = shimmed.ChangedLines.ToHashSet();
+            if (shimmed.Unsupported is not null)
+            {
+                unsupported ??= shimmed.Unsupported;
+            }
+            else
+            {
+                texts[path] = shimmed.Text;
+            }
+        }
+
+        return (new ChangeSet(texts, lines, unsupported), null);
+    }
+
+    private static string Decode(byte[] bytes)
+    {
+        using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
+
+    // The first before-image the compensation log holds for path when it hashes to the manifest's
+    // entry; null otherwise (no image, the file did not exist then, unreadable, or different).
+    private static byte[] VerifiedBeforeImage(FilePlan plan, string path, string hash)
+    {
+        if (!plan.FirstLogged.TryGetValue(path, out var logged) || !logged.ExistedBefore)
         {
             return null;
         }
 
+        byte[] before;
         try
         {
-            return logged.PriorContentBase64 is null ? [] : Convert.FromBase64String(logged.PriorContentBase64);
+            before = logged.PriorContentBase64 is null ? [] : Convert.FromBase64String(logged.PriorContentBase64);
         }
         catch (FormatException)
         {
             return null;
         }
+
+        return string.Equals(Convert.ToHexString(SHA256.HashData(before)), hash, StringComparison.Ordinal) ? before : null;
     }
 }

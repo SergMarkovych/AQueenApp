@@ -520,7 +520,7 @@ namespace AQueen.Tests.Engine
             _root = Path.Combine(Path.GetTempPath(), $"aqueen-ab875-scenario-{Guid.NewGuid():N}");
             var workingDir = SampleProjectCopy.Create(_root);
             await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Calculator.cs"), FeatureProofScenario.StartCalculator).ConfigureAwait(false);
-            _contract = FeatureProofScenario.FeatureContract(workingDir, Filter, "c-real", "c-tautology", "c-error", "c-missing", "c-path");
+            _contract = FeatureProofScenario.FeatureContract(workingDir, Filter, "c-real", "c-tautology", "c-error", "c-missing", "c-path", "c-reflect");
             var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(Path.Combine(_root, "runs"));
             var script = new[]
             {
@@ -531,7 +531,8 @@ namespace AQueen.Tests.Engine
                         + "    [Fact]\n    public void Clamp_Above100_Is100() => Assert.Equal(100, Calculator.Clamp(150));\n\n"
                         + "    [Fact]\n    public void Tautology() => Assert.True(true);\n\n"
                         + "    [Fact]\n    public void Parse_Five_IsFive() => Assert.Equal(5, Calculator.Parse(\"5\"));\n\n"
-                        + "    [Fact]\n    public void SensesItsPath() => Assert.DoesNotContain(\"aqueen-proof-\", AppContext.BaseDirectory);\n}\n",
+                        + "    [Fact]\n    public void SensesItsPath() => Assert.DoesNotContain(\"aqueen-proof-\", AppContext.BaseDirectory);\n\n"
+                        + "    [Fact]\n    public void HalfExists() => Assert.NotNull(typeof(Calculator).GetMethod(\"Half\"));\n}\n",
                 }),
                 FeatureProofScenario.Tool("replace_in_file", new JsonObject
                 {
@@ -543,14 +544,15 @@ namespace AQueen.Tests.Engine
                 {
                     ["path"] = "src/Calculator.cs",
                     ["oldString"] = "public static int Parse(string s) => throw new NotSupportedException();",
-                    ["newString"] = "public static int Parse(string s) => int.Parse(s, System.Globalization.CultureInfo.InvariantCulture);",
+                    ["newString"] = "public static int Parse(string s) => int.Parse(s, System.Globalization.CultureInfo.InvariantCulture);\n\n    public static int Half(int x) => x / 2;",
                 }),
                 FeatureProofScenario.MapTests(
                     ("c-real", "SampleProject.Tests.FeatureTests.Clamp_Above100_Is100"),
                     ("c-tautology", "SampleProject.Tests.FeatureTests.Tautology"),
                     ("c-error", "SampleProject.Tests.FeatureTests.Parse_Five_IsFive"),
                     ("c-missing", "SampleProject.Tests.FeatureTests.DoesNotExist"),
-                    ("c-path", "SampleProject.Tests.FeatureTests.SensesItsPath")),
+                    ("c-path", "SampleProject.Tests.FeatureTests.SensesItsPath"),
+                    ("c-reflect", "SampleProject.Tests.FeatureTests.HalfExists")),
             };
 
             _result = await FeatureProofScenario.Ant(runStore, new FeatureProofScenario.CountingLauncher(), script).RunAsync(_contract, null, CancellationToken.None).ConfigureAwait(false);
@@ -585,7 +587,40 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(test.RedDetail, "Assert.Equal() Failure");
             Assert.AreEqual(GreenResult.Passed, test.Green);
             Assert.AreEqual(ProofMethod.OldCode, test.Method);
-            Assert.AreEqual(CriterionStatus.Pass, Criterion("c-real").Status);
+            Assert.AreEqual(CriterionStatus.Pass, Criterion("c-real").Status, Criterion("c-real").Reason);
+        }
+
+        // AB#890: the proven test executed the changed Clamp line, run alone with coverage.
+        [TestMethod]
+        public void ARealFeatureTest_CoversTheChangedLine()
+        {
+            var test = Test("c-real");
+            Assert.IsNull(test.CoverageDetail, test.CoverageDetail);
+            Assert.AreEqual(1, test.CoveredChangedLines);
+            CollectionAssert.AreEqual(new[] { "src/Calculator.cs:" + ClampLine() }, test.CoveredLineSamples.ToArray());
+            Assert.AreEqual(ShimStatus.NotNeeded, _proofOnLedger.Shim, "the new tests compiled on the code from before the change");
+            Assert.AreEqual(0, _proofOnLedger.ShimBuildFailures);
+        }
+
+        // AB#890 (ADR-0025 D1 item 2): a test that is red on the old code (the method is missing)
+        // and green at the end, but executes no changed line (it only reflects over the type), does
+        // not prove the change.
+        [TestMethod]
+        public void ATestThatDoesNotRunTheChange_IsUnproven_ByCoverage()
+        {
+            var test = Test("c-reflect");
+            Assert.AreEqual(RedResult.Assertion, test.Red, test.RedDetail);
+            Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
+            Assert.AreEqual(0, test.CoveredChangedLines);
+            StringAssert.StartsWith(test.CoverageDetail, "doesn't run your change");
+            Assert.AreEqual(CriterionStatus.Fail, Criterion("c-reflect").Status);
+            StringAssert.StartsWith(Criterion("c-reflect").Reason, "built, tests pass, red half unavailable: 'SampleProject.Tests.FeatureTests.HalfExists' doesn't run your change");
+        }
+
+        private static int ClampLine()
+        {
+            var lines = File.ReadAllLines(Path.Combine(_contract.Environment.WorkingDir, "src", "Calculator.cs"));
+            return Array.FindIndex(lines, l => l.Contains("Math.Min(100", StringComparison.Ordinal)) + 1;
         }
 
         [TestMethod]
@@ -632,7 +667,7 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(1, _proofEventsAfterFirst);
             Assert.IsNotNull(_proofOnLedger);
             Assert.IsTrue(_proofOnLedger.MappingDeclared);
-            Assert.AreEqual(5, _proofOnLedger.Tests.Count);
+            Assert.AreEqual(6, _proofOnLedger.Tests.Count);
             Assert.IsTrue(_proofOnLedger.OldSuite.Held, _proofOnLedger.OldSuite.Reason);
             Assert.AreEqual(3, _proofOnLedger.OldSuite.Passed, "the three CalculatorTests ran without the new file and passed");
             Assert.IsTrue(_proofOnLedger.FrozenFiles.Unchanged, _proofOnLedger.FrozenFiles.Reason);
@@ -654,9 +689,9 @@ namespace AQueen.Tests.Engine
         private static MappedTestProof Test(string criterion) => _proofOnLedger.Tests.Single(t => t.CriterionId == criterion);
     }
 
-    // AB#875: a test of an API the run adds does not compile on the run-start code, so the red
-    // half is unavailable until the shim (AB#890); and a run that never maps its tests is
-    // unproven. Real dotnet on the SampleProject fixture.
+    // AB#875: a test of an API the run adds does not compile on the run-start code, so its red
+    // half runs on the shim (AB#890); and a run that never maps its tests is unproven. Real
+    // dotnet on the SampleProject fixture.
     [TestClass]
     public class FeatureProofUnavailableTests
     {
@@ -679,17 +714,19 @@ namespace AQueen.Tests.Engine
             try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 
+        // AB#890: what AB#875 left unavailable ("shim not built yet") is now proven on the shim.
         [TestMethod]
-        public async Task NewTestsThatNeedTheNewCode_LeaveTheRedHalfUnavailable_WithTheShimReason()
+        public async Task NewTestsThatNeedTheNewCode_AreProvenOnTheShim()
         {
             var (result, proof) = await RunAsync(withMapping: true).ConfigureAwait(false);
 
             var test = proof.Tests.Single();
-            Assert.AreEqual(RedResult.Unavailable, test.Red, test.RedDetail);
+            Assert.AreEqual(ProofMethod.Shim, test.Method);
+            Assert.AreEqual(RedResult.Assertion, test.Red, test.RedDetail);
             Assert.AreEqual(GreenResult.Passed, test.Green);
+            Assert.IsTrue(test.CoveredChangedLines >= 1, test.CoverageDetail);
             var criterion = result.SuccessCriteria.Single(c => c.CriterionId == "c-twice");
-            Assert.AreEqual(CriterionStatus.Fail, criterion.Status);
-            Assert.AreEqual("built, tests pass, red half unavailable: new tests need the new code (shim not built yet, AB#890)", criterion.Reason);
+            Assert.AreEqual(CriterionStatus.Pass, criterion.Status, criterion.Reason);
         }
 
         [TestMethod]

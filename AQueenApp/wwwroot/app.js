@@ -3278,7 +3278,7 @@ function proofEvidence(state) {
   const unproven = unprovenReason(proof);
   const added = unproven
     ? `Tests added: ${tests.size}, but they do not prove the change yet: ${unproven}`
-    : `Tests added: ${tests.size} (each failed before your change and passes now)`;
+    : `Tests added: ${tests.size} (each failed before your change and passes now, covering your change)`;
   const old = proof.oldSuite;
   const existing = old && old.held
     ? `existing tests: ${old.passed} ran and passed`

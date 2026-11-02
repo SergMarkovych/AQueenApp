@@ -18,9 +18,11 @@ public interface IFeatureProof
     // check itself stands for the goal, so a feature always needs one test that shows it.
     IReadOnlyList<SuccessCriterion> ProvableCriteria(ExecutionContract contract);
 
-    // Runs each mapped test alone on the run-start code plus the run's new test files (red), and
-    // on the end state (green), and says which criteria that proves. Never throws for what the
-    // run did; a run that cannot be proven is recorded as unproven with the reason.
+    // Runs each mapped test alone on the run-start code plus the run's new test files (red; when
+    // they do not compile there, on the neutralised-behaviour shim, AB#890), on the end state
+    // (green) and on the end state with coverage (it must execute a changed line, AB#890), and
+    // says which criteria that proves. Never throws for what the run did; a run that cannot be
+    // proven is recorded as unproven with the reason.
     Task<FeatureProofRecord> ProveAsync(FeatureProofRequest request, CancellationToken ct);
 }
 
@@ -43,7 +45,8 @@ public sealed record FeatureProofRequest(
     IReadOnlyDictionary<string, string> RunStartFiles);
 
 // AB#875: the red and green runs of one run, memoized per tree generation like the canary and
-// old-suite runs (TreeMemo): a test graded twice on one tree runs once.
+// old-suite runs (TreeMemo): a test graded twice on one tree runs once. AB#890 adds the shim runs
+// (keyed "shim <test>") and the coverage runs (Coverage, keyed "coverage <test>").
 public sealed class FeatureProofMemo
 {
     internal FeatureProofMemo(TreeGeneration generation)
@@ -51,10 +54,13 @@ public sealed class FeatureProofMemo
         ArgumentNullException.ThrowIfNull(generation);
         Runs = new TreeMemo<SingleTestOutcome>(generation);
         Builds = new TreeMemo<string>(generation);
+        Coverage = new TreeMemo<CoverageOutcome>(generation);
     }
 
     internal TreeMemo<SingleTestOutcome> Runs { get; }
 
-    // Why the run-start code with the new tests did not build ("" when it built).
+    // Why each copy (green, red, shim) did not build ("" when it built).
     internal TreeMemo<string> Builds { get; }
+
+    internal TreeMemo<CoverageOutcome> Coverage { get; }
 }

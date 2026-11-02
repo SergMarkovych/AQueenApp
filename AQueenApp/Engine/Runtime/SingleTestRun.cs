@@ -196,6 +196,50 @@ internal static class SingleTestRun
                 $"{asserted.Count.ToString(CultureInfo.InvariantCulture)} of its {results.Count.ToString(CultureInfo.InvariantCulture)} cases failed an assertion: {FirstLine(asserted[0].Message)}");
     }
 
+    // AB#890: the names of the results in the run's TRX files that are not testId's own (a
+    // neighbour the FullyQualifiedName~ filter also matched), and whether testId reported at all.
+    // Null when a file cannot be read.
+    internal static IReadOnlyList<string> OtherResults(IReadOnlyCollection<string> trxPaths, string testId, out bool reported)
+    {
+        ArgumentNullException.ThrowIfNull(trxPaths);
+        reported = false;
+        var others = new List<string>();
+        XNamespace ns = TrxNamespace;
+        foreach (var path in trxPaths)
+        {
+            XDocument trx;
+            try
+            {
+                using var reader = XmlReader.Create(path, ReaderSettings);
+                trx = XDocument.Load(reader);
+            }
+            catch (Exception ex) when (ex is XmlException or IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+
+            var names = trx.Descendants(ns + "UnitTest")
+                .Where(t => t.Attribute("id") is not null)
+                .GroupBy(t => (string)t.Attribute("id"), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => QualifiedName(g.First(), ns), StringComparer.OrdinalIgnoreCase);
+            foreach (var result in trx.Descendants(ns + "UnitTestResult"))
+            {
+                var qualified = (string)result.Attribute("testId") is { } id && names.TryGetValue(id, out var name) ? name : null;
+                var testName = (string)result.Attribute("testName");
+                if (SameTest(testId, qualified) || SameTest(testId, testName))
+                {
+                    reported = true;
+                }
+                else
+                {
+                    others.Add(qualified ?? testName ?? "an unnamed test");
+                }
+            }
+        }
+
+        return others;
+    }
+
     // AD-3, on positive evidence only. A Failed result is the framework's assertion failure when:
     //   - MSTest: the top stack frame is in the framework's Assert classes (they throw
     //     AssertFailedException), and the message is not "Test method ... threw exception:";

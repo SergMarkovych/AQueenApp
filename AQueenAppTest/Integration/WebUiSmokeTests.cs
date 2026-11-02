@@ -273,7 +273,7 @@ namespace AQueen.Tests.Integration
 
             // Assert
             StringAssert.Contains(script, "if (isFeatureRun(state.run) && (coreWanted || proofPending(state))) wants.proof = getOnce(runPath(id, '/proof'));");
-            StringAssert.Contains(script, "(each failed before your change and passes now)");
+            StringAssert.Contains(script, "(each failed before your change and passes now, covering your change)");
             StringAssert.Contains(script, "built, tests pass, red half unavailable: ");
             StringAssert.Contains(html, "id=\"verify-evidence\"");
         }
