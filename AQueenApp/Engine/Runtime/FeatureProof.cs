@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
 using AQueen.App.Engine.Persistence;
@@ -10,13 +11,13 @@ namespace AQueen.App.Engine.Runtime;
 
 // ADR-0025 D1 items 1 and 3 (AB#875). For each criterion that needs proof (ProvableCriteria), every
 // test the agent mapped to it must be a new test (not among the run-start test ids), fail an
-// assertion when run alone on the run-start code plus only the run's new test files, and pass
-// when run alone on the end state. The red half runs on a host copy (HostTreeCopy) of the end
-// state with every file the run wrote put back to its first before-image from the compensation
-// log (the log rollback replays), the run's new test files kept, and the files it created
-// elsewhere left out. New tests that do not build there (a test of an API that does not exist
-// yet) leave the red half unavailable until the neutralised shim (AB#890). Compile-red,
-// error-red and not-run never count (AD-3).
+// assertion in every case when run alone on the run-start code plus only the run's new test
+// files (red), and pass in every case when run alone on the end state (green). A mapped name is
+// a test method; its data rows are all held to that. Both halves run on fresh host copies built
+// the same way (RunHalfAsync). The red copy matches the journaled run-start manifest exactly or
+// is unavailable (RunStartCopyAsync). New tests that do not build there (a test of an API that
+// does not exist yet) leave the red half unavailable until the neutralised shim (AB#890).
+// Compile-red, error-red and not-run never count (AD-3).
 public sealed class FeatureProof : IFeatureProof
 {
     public const string UnprovenPrefix = "built, tests pass, red half unavailable: ";
@@ -102,38 +103,57 @@ public sealed class FeatureProof : IFeatureProof
         }
 
         var verdicts = new Dictionary<string, (RedResult Red, string RedDetail, GreenResult Green, string GreenDetail)>(StringComparer.Ordinal);
-        var needRed = new List<string>();
+        var candidates = new List<string>();
         foreach (var test in distinct)
         {
             var refusal = NotANewTest(test, request.RunStart);
-            if (refusal is not null)
+            if (refusal is null)
+            {
+                candidates.Add(test);
+            }
+            else
             {
                 verdicts[test] = (RedResult.NotRun, refusal, GreenResult.NotRun, refusal);
-                continue;
             }
+        }
 
-            var green = await request.Memo.Runs.GetOrRunAsync("green " + test,
-                t => SingleTestRun.RunAsync(_launcher, contract.Environment.TestCommand, test, contract.Environment.WorkingDir, noBuild: false, request.RunTimeout, t), ct).ConfigureAwait(false);
-            var (greenResult, greenDetail) = green.Status switch
+        // Green and red run the same way: each on a fresh host copy laid out alike, built once,
+        // then each test alone without a rebuild, so a test cannot tell the two apart by where
+        // or how it runs. Green first: a test that does not pass at the end needs no red half.
+        var greens = await RunHalfAsync(Green, request, candidates, EndStateCopy, ct).ConfigureAwait(false);
+        var needRed = new List<string>();
+        foreach (var test in candidates)
+        {
+            var (green, unavailable) = greens[test];
+            var (greenResult, greenDetail) = green?.Status switch
             {
+                null => (GreenResult.NotRun, unavailable),
                 SingleTestStatus.Passed => (GreenResult.Passed, (string)null),
                 SingleTestStatus.NotRun => (GreenResult.NotRun, green.Detail),
                 _ => (GreenResult.Failed, green.Detail),
             };
-            verdicts[test] = (RedResult.NotRun, greenResult == GreenResult.Passed ? null : "not tried: it does not pass at the end", greenResult, greenDetail);
+            verdicts[test] = (RedResult.NotRun, "not tried: it does not pass at the end", greenResult, greenDetail);
             if (greenResult == GreenResult.Passed)
             {
                 needRed.Add(test);
             }
         }
 
-        if (needRed.Count > 0)
+        var reds = await RunHalfAsync(Red, request, needRed, RunStartCopyAsync, ct).ConfigureAwait(false);
+        foreach (var test in needRed)
         {
-            foreach (var (test, red) in await RedAsync(request, needRed, ct).ConfigureAwait(false))
+            var (red, unavailable) = reds[test];
+            var (redResult, redDetail) = red?.Status switch
             {
-                var v = verdicts[test];
-                verdicts[test] = (red.Red, red.Detail, v.Green, v.GreenDetail);
-            }
+                null => (RedResult.Unavailable, unavailable),
+                SingleTestStatus.AssertionFailed => (RedResult.Assertion, red.Detail),
+                SingleTestStatus.Passed => (RedResult.NotRed, "passed on the code from before the change"),
+                SingleTestStatus.PartlyFailed => (RedResult.NotRed, red.Detail),
+                SingleTestStatus.ErrorFailed => (RedResult.ErrorRed, red.Detail),
+                _ => (RedResult.NotRun, red.Detail),
+            };
+            var v = verdicts[test];
+            verdicts[test] = (redResult, redDetail, v.Green, v.GreenDetail);
         }
 
         var tests = mapped.Select(m =>
@@ -167,6 +187,8 @@ public sealed class FeatureProof : IFeatureProof
 
         return test.Red switch
         {
+            RedResult.NotRed when test.RedDetail?.Contains("cases failed", StringComparison.Ordinal) == true
+                => $"'{test.TestId}' did not fail on the code from before the change in every case ({test.RedDetail}), so not all of it shows the change",
             RedResult.NotRed => $"'{test.TestId}' already passes on the code from before the change, so it does not show the change",
             RedResult.ErrorRed => $"'{test.TestId}' did not fail an assertion on the code from before the change; it failed with an error (error-red: {test.RedDetail})",
             RedResult.Unavailable => test.RedDetail,
@@ -206,58 +228,61 @@ public sealed class FeatureProof : IFeatureProof
             : new FrozenFilesProof(result.Status == CriterionStatus.Pass, result.Reason);
     }
 
-    // The red half of each test, on one copy of the run-start code plus the run's new test files.
-    private async Task<List<(string Test, (RedResult Red, string Detail) Result)>> RedAsync(FeatureProofRequest request, IReadOnlyList<string> tests, CancellationToken ct)
+    private const string Green = "green";
+
+    private const string Red = "red";
+
+    // Both copies are made under one prefix and laid out alike (HostTreeCopy), so a test cannot
+    // tell the green copy from the red one by its path.
+    private const string CopyPrefix = "aqueen-proof-";
+
+    // Each test of tests run alone on one copy prepare makes: the copy is built and its tests
+    // listed once, then each test runs without a rebuild. Memoized per tree generation. Outcome:
+    // null when the half could not run, with Unavailable saying why.
+    private async Task<Dictionary<string, (SingleTestOutcome Outcome, string Unavailable)>> RunHalfAsync(
+        string half,
+        FeatureProofRequest request,
+        IReadOnlyList<string> tests,
+        Func<FeatureProofRequest, CancellationToken, Task<(HostTreeCopy Copy, string Failure)>> prepare,
+        CancellationToken ct)
     {
-        var contract = request.Contract;
-        var command = contract.Environment.TestCommand;
-        var results = new List<(string, (RedResult, string))>();
-        var pending = tests.Where(t => request.Memo.Runs["red " + t] is null).ToList();
-        var buildFailure = request.Memo.Builds[RedCopyKey];
-        if (pending.Count > 0 && buildFailure is not { Length: > 0 })
+        var command = request.Contract.Environment.TestCommand;
+        var buildKey = half + "-copy build";
+        var pending = tests.Where(t => request.Memo.Runs[half + " " + t] is null).ToList();
+        var unavailable = request.Memo.Builds[buildKey];
+        if (pending.Count > 0 && unavailable is not { Length: > 0 })
         {
-            var (copy, failure) = await RunStartCopyAsync(request, ct).ConfigureAwait(false);
+            var (copy, failure) = await prepare(request, ct).ConfigureAwait(false);
             using (copy)
             {
-                buildFailure = failure ?? await request.Memo.Builds.GetOrRunAsync(RedCopyKey, t => BuildAsync(command, copy.Tree, request.RunTimeout, t), ct).ConfigureAwait(false);
-                if (buildFailure.Length == 0)
+                unavailable = failure ?? await request.Memo.Builds.GetOrRunAsync(buildKey, t => BuildAsync(half, command, copy.Tree, request.RunTimeout, t), ct).ConfigureAwait(false);
+                if (unavailable.Length == 0)
                 {
                     foreach (var test in pending)
                     {
-                        await request.Memo.Runs.GetOrRunAsync("red " + test,
+                        await request.Memo.Runs.GetOrRunAsync(half + " " + test,
                             t => SingleTestRun.RunAsync(_launcher, command, test, copy.Tree, noBuild: true, request.RunTimeout, t), ct).ConfigureAwait(false);
                     }
                 }
             }
         }
 
-        foreach (var test in tests)
-        {
-            var red = request.Memo.Runs["red " + test];
-            results.Add((test, red is null
-                ? (RedResult.Unavailable, buildFailure ?? "the code from before the change could not be prepared")
-                : red.Status switch
-                {
-                    SingleTestStatus.AssertionFailed => (RedResult.Assertion, red.Detail),
-                    SingleTestStatus.Passed => (RedResult.NotRed, "passed on the code from before the change"),
-                    SingleTestStatus.ErrorFailed => (RedResult.ErrorRed, red.Detail),
-                    _ => (RedResult.NotRun, red.Detail),
-                }));
-        }
-        return results;
+        return tests.ToDictionary(
+            t => t,
+            t => (request.Memo.Runs[half + " " + t], unavailable is { Length: > 0 } ? unavailable : "the copy could not be prepared"),
+            StringComparer.Ordinal);
     }
 
-    private const string RedCopyKey = "red-copy build";
-
-    // "" when the copy builds and lists its tests; otherwise why the red half is unavailable.
-    // A compile error there is the new tests calling code the run added (the usual case).
-    private async Task<string> BuildAsync(string testCommand, string tree, TimeSpan timeout, CancellationToken ct)
+    // "" when the copy builds and lists its tests; otherwise why the half is unavailable. On the
+    // red copy a compile error is the new tests calling code the run added (the usual case).
+    private async Task<string> BuildAsync(string half, string testCommand, string tree, TimeSpan timeout, CancellationToken ct)
     {
+        var what = string.Equals(half, Red, StringComparison.Ordinal) ? "the code from before the change with the new tests" : "a fresh copy of the code at the end";
         var listing = AssertionCanary.WithoutBuildSwitches(TriviallyTrueCriteria.WithoutFilter(testCommand)).Trim() + " --list-tests";
         var outcome = await _launcher.RunAsync(ProcessLaunch.ForCommand(listing, tree, timeout), ct).ConfigureAwait(false);
         if (outcome.TimedOut)
         {
-            return $"the code from before the change with the new tests did not build within {timeout}";
+            return $"{what} did not build within {timeout}";
         }
         if (outcome.ExitCode == 0)
         {
@@ -265,13 +290,25 @@ public sealed class FeatureProof : IFeatureProof
         }
 
         var output = (outcome.Stdout ?? string.Empty) + "\n" + (outcome.Stderr ?? string.Empty);
-        return output.Contains("error CS", StringComparison.Ordinal)
+        return string.Equals(half, Red, StringComparison.Ordinal) && output.Contains("error CS", StringComparison.Ordinal)
             ? ShimNotBuilt
-            : $"the code from before the change with the new tests did not build (exit {outcome.ExitCode.ToString(CultureInfo.InvariantCulture)})";
+            : $"{what} did not build (exit {outcome.ExitCode.ToString(CultureInfo.InvariantCulture)})";
     }
 
-    // A host copy of the end state with the run's writes put back to their first before-image
-    // (created files left out), except the run's new test files, which stay as they are now.
+    // The green copy: the end state as it is (build output aside).
+    private static Task<(HostTreeCopy Copy, string Failure)> EndStateCopy(FeatureProofRequest request, CancellationToken ct)
+    {
+        var copy = HostTreeCopy.Create(request.Contract.Environment.WorkingDir, CopyPrefix, null, out var failure);
+        return Task.FromResult(copy is null ? ((HostTreeCopy)null, "a fresh copy of the code at the end could not be made: " + failure) : (copy, (string)null));
+    }
+
+    // The red copy: every file exactly as the run-start manifest (RunStartFiles) records it, plus
+    // only the run's new test files. A file the end state still holds unchanged is copied; one
+    // the run changed is put back from its first before-image in the compensation log, and only
+    // when that before-image hashes to the manifest's entry. A file changed outside the log (by
+    // test code run_tests ran, say), or one the log cannot put back, leaves the red half
+    // unavailable: the run-start code cannot be rebuilt, so nothing is proven on it. Files the
+    // manifest does not hold (created by the run) are left out unless they are new test files.
     private async Task<(HostTreeCopy Copy, string Failure)> RunStartCopyAsync(FeatureProofRequest request, CancellationToken ct)
     {
         var contract = request.Contract;
@@ -280,6 +317,17 @@ public sealed class FeatureProof : IFeatureProof
         if (roots is null || request.Snapshot is null)
         {
             return (null, "the run-start snapshot of the tests is not available, so the new test files cannot be told apart");
+        }
+        if (request.RunStartFiles is null)
+        {
+            return (null, "the task did not record its files at the start, so the code from before the change cannot be rebuilt");
+        }
+
+        var manifest = FileBaseline.FromHashes(request.RunStartFiles);
+        var now = FileBaseline.Capture(workingDir, _ => true);
+        if (manifest.IsOverEntryLimit || now.IsOverEntryLimit)
+        {
+            return (null, "the folder has too many files to rebuild the code from before the change");
         }
 
         var log = await _runStore.ReadCompensationLogAsync(contract.RunId, ct).ConfigureAwait(false);
@@ -293,9 +341,26 @@ public sealed class FeatureProof : IFeatureProof
             }
         }
 
+        var restore = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (var (path, hash) in manifest.Hashes.OrderBy(e => e.Key, StringComparer.Ordinal))
+        {
+            if (now.Hashes.TryGetValue(path, out var current) && string.Equals(current, hash, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var before = BeforeImage(first, path);
+            if (before is null || !string.Equals(Convert.ToHexString(SHA256.HashData(before)), hash, StringComparison.Ordinal))
+            {
+                return (null, $"'{path}' changed in a way the task's records cannot undo (it is not as it was at the start), so the code from before the change cannot be rebuilt");
+            }
+
+            restore[path] = before;
+        }
+
+        var inManifest = new HashSet<string>(manifest.Hashes.Keys, LedgerDiffSnapshotter.PathKeyComparer);
         bool IsNewTest(string path) => TestEditRules.IsUnderRoots(roots, path) && !request.Snapshot.Contains(path);
-        var created = first.Where(e => !e.Value.ExistedBefore && !IsNewTest(e.Key)).Select(e => e.Key).ToHashSet(LedgerDiffSnapshotter.PathKeyComparer);
-        var copy = HostTreeCopy.Create(workingDir, "aqueen-red-", created.Contains, out var failure);
+        var copy = HostTreeCopy.Create(workingDir, CopyPrefix, path => !inManifest.Contains(path) && !IsNewTest(path), out var failure);
         if (copy is null)
         {
             return (null, "the code from before the change could not be copied: " + failure);
@@ -303,25 +368,43 @@ public sealed class FeatureProof : IFeatureProof
 
         try
         {
-            foreach (var (key, entry) in first.Where(e => e.Value.ExistedBefore && !IsNewTest(e.Key)))
+            foreach (var (path, bytes) in restore)
             {
-                if (!FileEditing.TryEnsureContained(copy.Tree, key, out var target, out _))
+                if (!FileEditing.TryEnsureContained(copy.Tree, path, out var target, out _))
                 {
                     copy.Dispose();
-                    return (null, $"the code from before the change could not be put back ('{key}' is outside the folder)");
+                    return (null, $"the code from before the change could not be put back ('{path}' is outside the folder)");
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(target));
-                var bytes = entry.PriorContentBase64 is null ? [] : Convert.FromBase64String(entry.PriorContentBase64);
                 await File.WriteAllBytesAsync(target, bytes, ct).ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             copy.Dispose();
             return (null, "the code from before the change could not be put back: " + ex.Message);
         }
 
         return (copy, null);
+    }
+
+    // The first before-image the compensation log holds for path, null when it has none, the
+    // file did not exist then, or the image is unreadable.
+    private static byte[] BeforeImage(Dictionary<string, CompensationEntry> first, string path)
+    {
+        if (!first.TryGetValue(path, out var logged) || !logged.ExistedBefore)
+        {
+            return null;
+        }
+
+        try
+        {
+            return logged.PriorContentBase64 is null ? [] : Convert.FromBase64String(logged.PriorContentBase64);
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
     }
 }

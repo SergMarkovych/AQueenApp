@@ -7,13 +7,16 @@ using AQueen.App.Engine.Deliberation;
 
 namespace AQueen.App.Engine.Runtime;
 
-// AB#875 (ADR-0025 AD-3): what one test did when it ran alone. AssertionFailed: the framework
-// reported an assertion failure for it. ErrorFailed: it failed with anything else (an exception,
-// a crash, a timeout). NotRun: no result for it (not found, skipped, the run wrote no results).
+// AB#875 (ADR-0025 AD-3): what one test did when it ran alone, over all its cases (a theory, data
+// rows). AssertionFailed: every case failed with the framework's assertion failure. PartlyFailed:
+// some cases failed that way and the rest passed. ErrorFailed: some case failed with anything
+// else (an exception, a crash, a timeout, a failure without positive evidence). NotRun: no result
+// for it, or a case was skipped.
 internal enum SingleTestStatus
 {
     Passed,
     AssertionFailed,
+    PartlyFailed,
     ErrorFailed,
     NotRun,
 }
@@ -21,10 +24,11 @@ internal enum SingleTestStatus
 // Detail: the first line of the failure message, or why it did not run; null for a pass.
 internal sealed record SingleTestOutcome(SingleTestStatus Status, string Detail);
 
-// AB#875: runs one test alone (--filter FullyQualifiedName=<id>) through the launcher with the
-// host's TRX logger writing outside the tree, and reads that test's own results. A test with
-// several results (a theory, data rows) is read as a whole: any non-assertion failure is an
-// error, else any assertion failure is an assertion failure, else all passed is a pass.
+// AB#875: runs one test (a method, all its cases) through the launcher with the host's TRX logger
+// writing outside the tree, and reads that test's own results. The filter is
+// FullyQualifiedName~<id>, because NUnit puts a data row's arguments in its name; results whose
+// name is not exactly the id (plus arguments) are dropped, so a neighbour that the filter also
+// matches (Rows / RowsMore) is not read.
 internal static class SingleTestRun
 {
     private const string TrxNamespace = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
@@ -37,24 +41,17 @@ internal static class SingleTestRun
         XmlResolver = null,
     };
 
-    // The framework's own assertion exceptions (AD-3): xUnit Xunit.Sdk.*Exception, NUnit
-    // AssertionException (and its Assert.Multiple wrapper), MSTest AssertFailedException.
-    private static readonly Regex AssertionType = new(
-        @"^(?:Xunit\.Sdk\.\w*Exception|NUnit\.Framework\.(?:AssertionException|MultipleAssertException)|Microsoft\.VisualStudio\.TestTools\.UnitTesting\.AssertFailedException)$",
-        RegexOptions.CultureInvariant,
-        TimeSpan.FromSeconds(1));
-
-    // How xUnit and NUnit report any other exception ("System.InvalidOperationException : boom"),
-    // a dotted type name or a global-namespace *Exception, then " : ".
-    private static readonly Regex TypedException = new(
-        @"^(?<type>[A-Za-z_][\w`]*(?:[.+][A-Za-z_][\w`]*)+|[A-Za-z_]\w*Exception)\s:\s",
-        RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture,
-        TimeSpan.FromSeconds(1));
-
     // How MSTest reports any exception but its own assertion failure ("Test method X threw
     // exception:" and the exception on the next line).
     private static readonly Regex MSTestThrew = new(
         @"^Test method \S+ threw exception:",
+        RegexOptions.CultureInvariant,
+        TimeSpan.FromSeconds(1));
+
+    // MSTest's assertion failure: AssertFailedException thrown by the framework's own Assert
+    // classes, which MSTest leaves on top of the reported stack.
+    private static readonly Regex MSTestAssertFrame = new(
+        @"^at Microsoft\.VisualStudio\.TestTools\.UnitTesting\.(?:Assert|CollectionAssert|StringAssert)\.",
         RegexOptions.CultureInvariant,
         TimeSpan.FromSeconds(1));
 
@@ -96,8 +93,7 @@ internal static class SingleTestRun
             }
 
             var prefix = Guid.NewGuid().ToString("N");
-            var command = AssertionCanary.CanaryCommand(testCommand, [testId])
-                + (noBuild ? " --no-build" : string.Empty)
+            var command = Command(testCommand, testId, noBuild)
                 + $" --logger \"trx;LogFilePrefix={prefix}\" --results-directory \"{resultsDir}\"";
             var outcome = await launcher.RunAsync(ProcessLaunch.ForCommand(command, workingDir, timeout), ct).ConfigureAwait(false);
             if (outcome.TimedOut)
@@ -120,11 +116,20 @@ internal static class SingleTestRun
         }
     }
 
+    // The test command filtered to testId (FullyQualifiedName~, see the class comment), without
+    // its own filter and build switches.
+    internal static string Command(string testCommand, string testId, bool noBuild)
+        => AssertionCanary.WithoutBuildSwitches(TriviallyTrueCriteria.WithoutFilter(testCommand)).Trim()
+            + $" --filter \"FullyQualifiedName~{testId}\""
+            + (noBuild ? " --no-build" : string.Empty);
+
     // testId's results across the run's TRX files. exitCode is only named in a reason.
     internal static SingleTestOutcome Read(IReadOnlyCollection<string> trxPaths, string testId, int exitCode)
     {
         ArgumentNullException.ThrowIfNull(trxPaths);
-        var results = new List<(string Outcome, string Message)>();
+        ArgumentException.ThrowIfNullOrWhiteSpace(testId);
+        var className = ClassOf(testId);
+        var results = new List<(string Outcome, string Message, bool Assertion)>();
         var aborted = false;
         foreach (var path in trxPaths)
         {
@@ -148,13 +153,16 @@ internal static class SingleTestRun
             foreach (var result in trx.Descendants(ns + "UnitTestResult"))
             {
                 var qualified = (string)result.Attribute("testId") is { } id && names.TryGetValue(id, out var name) ? name : null;
-                if (!Names(testId, qualified, (string)result.Attribute("testName")))
+                if (!SameTest(testId, qualified) && !SameTest(testId, (string)result.Attribute("testName")))
                 {
                     continue;
                 }
 
-                var message = result.Element(ns + "Output")?.Element(ns + "ErrorInfo")?.Element(ns + "Message")?.Value;
-                results.Add(((string)result.Attribute("outcome") ?? string.Empty, message));
+                var outcome = (string)result.Attribute("outcome") ?? string.Empty;
+                var info = result.Element(ns + "Output")?.Element(ns + "ErrorInfo");
+                var message = info?.Element(ns + "Message")?.Value;
+                var stack = info?.Element(ns + "StackTrace")?.Value;
+                results.Add((outcome, message, IsAssertionFailure(outcome, message, stack, className)));
             }
         }
 
@@ -166,46 +174,68 @@ internal static class SingleTestRun
             return new SingleTestOutcome(aborted ? SingleTestStatus.ErrorFailed : SingleTestStatus.NotRun, why);
         }
 
+        var passed = results.Count(r => string.Equals(r.Outcome, "Passed", StringComparison.Ordinal));
+        var asserted = results.Where(r => r.Assertion).ToList();
         var failed = results.Where(r => r.Outcome is "Failed" or "Error" or "Timeout" or "Aborted").ToList();
-        if (failed.FirstOrDefault(r => !IsAssertionFailure(r.Outcome, r.Message)) is { Outcome: not null } error)
+        if (failed.FirstOrDefault(r => !r.Assertion) is { Outcome: not null } error)
         {
             return new SingleTestOutcome(SingleTestStatus.ErrorFailed, FirstLine(error.Message) ?? $"it ended {error.Outcome} without a message");
         }
-        if (failed.Count > 0)
+        if (passed + asserted.Count < results.Count)
         {
-            return new SingleTestOutcome(SingleTestStatus.AssertionFailed, FirstLine(failed[0].Message));
+            return new SingleTestOutcome(SingleTestStatus.NotRun, "a case of it was skipped (" + results.First(r => !r.Assertion && !string.Equals(r.Outcome, "Passed", StringComparison.Ordinal)).Outcome + ")");
+        }
+        if (asserted.Count == results.Count)
+        {
+            return new SingleTestOutcome(SingleTestStatus.AssertionFailed, FirstLine(asserted[0].Message));
         }
 
-        return results.All(r => string.Equals(r.Outcome, "Passed", StringComparison.Ordinal))
+        return asserted.Count == 0
             ? new SingleTestOutcome(SingleTestStatus.Passed, null)
-            : new SingleTestOutcome(SingleTestStatus.NotRun, "it was skipped (" + results.First(r => !string.Equals(r.Outcome, "Passed", StringComparison.Ordinal)).Outcome + ")");
+            : new SingleTestOutcome(SingleTestStatus.PartlyFailed,
+                $"{asserted.Count.ToString(CultureInfo.InvariantCulture)} of its {results.Count.ToString(CultureInfo.InvariantCulture)} cases failed an assertion: {FirstLine(asserted[0].Message)}");
     }
 
-    // AD-3: a Failed result whose message is the framework's assertion failure. xUnit and NUnit
-    // prefix any other exception with its type and " : ", MSTest with "Test method ... threw
-    // exception:"; an assertion failure carries the assertion's own message. No message, an
-    // Error / Timeout / Aborted outcome, or another type is not an assertion failure.
-    internal static bool IsAssertionFailure(string outcome, string message)
+    // AD-3, on positive evidence only. A Failed result is the framework's assertion failure when:
+    //   - MSTest: the top stack frame is in the framework's Assert classes (they throw
+    //     AssertFailedException), and the message is not "Test method ... threw exception:";
+    //   - xUnit and NUnit: both drop their own frames from the reported stack, and both render
+    //     every exception but their assertion exceptions (Xunit.Sdk.*, NUnit AssertionException)
+    //     as "<type> : <message>". So the message's first line has no " : " and the top frame is
+    //     the test's own class (the assertion was thrown from the test, not from the code under
+    //     test or a helper elsewhere).
+    // No message, no stack, any other outcome or shape is not an assertion failure (fails closed).
+    internal static bool IsAssertionFailure(string outcome, string message, string stackTrace, string testClass)
     {
-        if (!string.Equals(outcome, "Failed", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(message))
+        if (!string.Equals(outcome, "Failed", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(message) || string.IsNullOrWhiteSpace(testClass))
         {
             return false;
         }
 
         var first = FirstLine(message);
-        if (MSTestThrew.IsMatch(first))
+        var top = FirstLine(stackTrace);
+        if (top is null || MSTestThrew.IsMatch(first))
         {
             return false;
         }
+        if (MSTestAssertFrame.IsMatch(top))
+        {
+            return true;
+        }
 
-        return TypedException.Match(first) is not { Success: true } typed || AssertionType.IsMatch(typed.Groups["type"].Value);
+        return !first.Contains(" : ", StringComparison.Ordinal)
+            && (top.StartsWith("at " + testClass + ".", StringComparison.Ordinal) || top.StartsWith("at " + testClass + "+", StringComparison.Ordinal));
     }
 
-    // The result belongs to testId when its Class.Method, or its test name, is the id (a
-    // parameterized case's name carries its arguments after the method name).
-    private static bool Names(string testId, string qualified, string testName)
-        => SameTest(testId, qualified) || SameTest(testId, testName);
+    // The class part of a test's full name (Namespace.Class).
+    internal static string ClassOf(string testId)
+    {
+        var dot = testId.LastIndexOf('.');
+        return dot <= 0 ? null : testId[..dot];
+    }
 
+    // The result belongs to testId when its Class.Method, or its test name, is the id (a data
+    // row's name carries its arguments after the method name).
     private static bool SameTest(string testId, string name)
     {
         if (string.IsNullOrEmpty(name))
@@ -225,14 +255,14 @@ internal static class SingleTestRun
                 ? className + "." + methodName
                 : (string)unitTest.Attribute("name");
 
-    private static string FirstLine(string message)
+    private static string FirstLine(string text)
     {
-        if (string.IsNullOrWhiteSpace(message))
+        if (string.IsNullOrWhiteSpace(text))
         {
             return null;
         }
 
-        var line = message.TrimStart().Split('\n')[0].TrimEnd('\r', ' ');
+        var line = text.Split('\n').Select(l => l.Trim()).First(l => l.Length > 0);
         return line.Length <= MaxDetailLength ? line : line[..MaxDetailLength] + "...";
     }
 }

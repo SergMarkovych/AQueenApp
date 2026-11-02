@@ -28,7 +28,9 @@ public interface IFeatureProof
 // run-start capture (IRunStartBaseline); its test ids say which tests are new. Snapshot: the
 // run-start snapshot of the test roots (which files the run added). Criteria: the run's graded
 // criteria. OldSuite: the AB#874 old-suite result of that grading. RunTimeout: the cap on each
-// test run. Memo: the run's memo of test runs per tree generation.
+// test run. Memo: the run's memo of test runs per tree generation. RunStartFiles: the journaled
+// run-start hash of every file in the working tree (FileBaseline), null when the run has none;
+// the red copy is rebuilt to match it exactly or not at all.
 public sealed record FeatureProofRequest(
     ExecutionContract Contract,
     TestMapping Mapping,
@@ -37,7 +39,8 @@ public sealed record FeatureProofRequest(
     IReadOnlyList<CriterionResult> Criteria,
     OldSuiteProof OldSuite,
     TimeSpan RunTimeout,
-    FeatureProofMemo Memo);
+    FeatureProofMemo Memo,
+    IReadOnlyDictionary<string, string> RunStartFiles);
 
 // AB#875: the red and green runs of one run, memoized per tree generation like the canary and
 // old-suite runs (TreeMemo): a test graded twice on one tree runs once.

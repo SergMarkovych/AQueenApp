@@ -344,6 +344,26 @@ public sealed class IdeAnt : IExecutionAnt
             : escalated;
     }
 
+    private const string RunStartFilesKind = "run-start-files";
+
+    // AB#875: the step-0 manifest, replayed when journaled, captured only before the run starts.
+    private static async Task<IReadOnlyDictionary<string, string>?> RunStartFilesAsync(RunJournalContext journal, string workingDir, CancellationToken ct)
+    {
+        try
+        {
+            var (hashes, _) = await journal
+                .RunStartActivityAsync(RunStartFilesKind,
+                    _ => Task.FromResult<IReadOnlyDictionary<string, string>>(FileBaseline.Capture(workingDir, _ => true).Hashes),
+                    ct)
+                .ConfigureAwait(false);
+            return hashes;
+        }
+        catch (JournalVerificationException) when (!journal.Contains(0, RunStartFilesKind))
+        {
+            return null;
+        }
+    }
+
     // ADR-0025 D1 (AB#875): a feature run that would succeed is proven per test once, as one
     // journaled activity keyed by the step it ended at and TreeGeneration.JournalKindOf, so a
     // resume replays the proof (and its ledger event) instead of running or appending it again.
@@ -364,7 +384,7 @@ public sealed class IdeAnt : IExecutionAnt
             .RunActivityAsync(step, kind, async token =>
             {
                 var request = new FeatureProofRequest(
-                    contract, feature.Mapping, start, feature.Snapshot, result.SuccessCriteria, feature.OldSuite(result.SuccessCriteria), _criterionRunTimeout, feature.Memo);
+                    contract, feature.Mapping, start, feature.Snapshot, result.SuccessCriteria, feature.OldSuite(result.SuccessCriteria), _criterionRunTimeout, feature.Memo, feature.RunStartFiles);
                 var proof = await feature.Proof.ProveAsync(request, token).ConfigureAwait(false) with { JournalKind = kind, Step = step };
                 await _runStore.AppendFeatureProofAsync(contract, proof, token).ConfigureAwait(false);
                 return proof;
@@ -637,6 +657,15 @@ public sealed class IdeAnt : IExecutionAnt
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
         var testEdits = TestEditSnapshot.From(contract, testBaseline);
 
+        // AB#875: a feature run also journals the run-start hash of every file, the manifest its
+        // proof rebuilds the run-start code against. Only feature runs, so every other run's
+        // journal is unchanged. A run that started before this capture existed has none, and
+        // its red half is unavailable rather than captured from the tree it edited.
+        if (feature is not null)
+        {
+            feature.RunStartFiles = await RunStartFilesAsync(journal, workingDir, ct).ConfigureAwait(false);
+        }
+
         // AB#849: the step-0 captures are journaled; mark on the signed ledger, with the journal
         // head, that the run has started, before any step-1 activity can run edited code.
         await _runStore.MarkRunStartedAsync(contract, ct).ConfigureAwait(false);
@@ -780,7 +809,7 @@ public sealed class IdeAnt : IExecutionAnt
                 {
                     // AB#875: a feature run is asked (bounded) to say which new tests prove each
                     // criterion before it ends; without a mapping its proof leaves them unproven.
-                    if (feature is { Mapping: null } && consecutiveNoToolUseNudges < MaxConsecutiveNoToolUseNudges)
+                    if (feature is { MappingClean: false } && consecutiveNoToolUseNudges < MaxConsecutiveNoToolUseNudges)
                     {
                         consecutiveNoToolUseNudges++;
                         messages.Add(new Message(MessageRole.User, [new TextBlock(MapTestsTool.Nudge)]));
@@ -805,25 +834,40 @@ public sealed class IdeAnt : IExecutionAnt
                 return await StopAsync(StopCondition.VerificationFailed, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step - 1, criterionCommands, testBaseline, ct).ConfigureAwait(false);
             }
 
-            // A real tool call was produced — reset the no-tool-use nudge counter.
-            consecutiveNoToolUseNudges = 0;
-
             // AB#875: map_tests is control-plane, offered only to a feature run: the mapping is
             // recorded (rebuilt the same on resume from the journaled response), nothing is
-            // dispatched and no step is ledgered. With every criterion passing it ends the run.
+            // dispatched and no step is ledgered. A clean mapping with every criterion passing
+            // ends the run; otherwise the model reads the tool result (its problems) next turn.
+            // It is no progress, so it counts against the same cap as a turn without a tool call
+            // and does not reset it: at the cap the run ends (unproven if it got that far).
             if (feature is not null && MapTestsTool.Is(toolUse.Name))
             {
-                var (mapping, mapOutput, mapError) = MapTestsTool.Record(toolUse.Input, feature.Proof.ProvableCriteria(contract));
-                feature.Mapping = mapping ?? feature.Mapping;
+                var (mapping, mapOutput, mapError, mapClean) = MapTestsTool.Record(toolUse.Input, feature.Proof.ProvableCriteria(contract));
+                if (mapping is not null)
+                {
+                    feature.Mapping = mapping;
+                    feature.MappingClean = mapClean;
+                }
+
                 messages.Add(new Message(MessageRole.User, [new ToolResultBlock(toolUse.ToolCallId, mapOutput, mapError)]));
                 var mapped = await EvaluateCriteriaAsync(contract, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
-                if (feature.Mapping is not null && AllPass(mapped))
+                if (feature.MappingClean && AllPass(mapped))
                 {
                     return Success(ledger, mapped, usage, runStart, step - 1);
                 }
+                if (consecutiveNoToolUseNudges >= MaxConsecutiveNoToolUseNudges)
+                {
+                    return AllPass(mapped)
+                        ? Success(ledger, mapped, usage, runStart, step - 1)
+                        : await StopAsync(StopCondition.VerificationFailed, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step - 1, criterionCommands, testBaseline, ct).ConfigureAwait(false);
+                }
 
+                consecutiveNoToolUseNudges++;
                 continue;
             }
+
+            // A real tool call was produced — reset the no-tool-use nudge counter.
+            consecutiveNoToolUseNudges = 0;
 
             // AB#542: the tool name is unknown/null. Rather than abort the whole
             // run, mirror the no-tool-use path: record the bad call as a non-fatal
@@ -1136,7 +1180,7 @@ public sealed class IdeAnt : IExecutionAnt
             // Evaluate criteria first and skip Gate-1 when the run is done.
             var allCriteria = await EvaluateCriteriaAsync(contract, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
             // AB#875: a feature run converges only once it has said which tests prove what.
-            var converged = AllPass(allCriteria) && feature is not { Mapping: null };
+            var converged = AllPass(allCriteria) && feature is not { MappingClean: false };
 
             // AB#532 Gate-1: every N steps run the cheap inline critic, UNLESS this
             // step already converged (above). The model call is journaled (kind
@@ -2087,6 +2131,12 @@ public sealed class IdeAnt : IExecutionAnt
         public IFeatureProof Proof { get; } = proof;
 
         public TestMapping? Mapping { get; set; }
+
+        // The last mapping named every criterion with full test names and nothing unknown.
+        public bool MappingClean { get; set; }
+
+        // The journaled run-start hash of every file (null for a run that recorded none).
+        public IReadOnlyDictionary<string, string>? RunStartFiles { get; set; }
 
         public TreeGeneration? Generation { get; private set; }
 

@@ -15,12 +15,20 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
 {
-    // AB#875 (ADR-0025 AD-3): a test is red only when its framework reports an assertion failure
-    // for it. The messages are verbatim from real TRX files of xUnit 2.9.3, NUnit 4.3.2 and
-    // MSTest 4.1.0 (an assertion that fails, and a test that throws InvalidOperationException).
+    // AB#875 (ADR-0025 AD-3): a test is red only on POSITIVE evidence of its framework's assertion
+    // failure. Messages and stack shapes are from real TRX files of xUnit 2.9.3, NUnit 4.3.2 and
+    // MSTest 4.1.0. xUnit and NUnit drop their own frames from the reported stack, so the evidence
+    // there is a message with no "<type> : " prefix thrown from the test's own class; MSTest leaves
+    // its Assert frame on top.
     [TestClass]
     public class SingleTestRunClassificationTests
     {
+        private const string TestFrame = "   at P.Tests.T.M() in C:\\fixture\\T.cs:line 4\r\n   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)";
+        private const string NUnitFrame = "   at P.Tests.T.M() in C:\\fixture\\T.cs:line 6\r\n\n1)    at P.Tests.T.M() in C:\\fixture\\T.cs:line 6\r\n";
+        private const string ProductionFrame = "   at Shop.Calculator.Parse(String s) in C:\\fixture\\Calculator.cs:line 9\r\n   at P.Tests.T.M() in C:\\fixture\\T.cs:line 4";
+        private const string MSTestAssertFrame = "   at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.ThrowAssertAreEqualFailed(Object expected, Object actual, String userMessage) in /_/src/TestFramework/TestFramework/Assertions/Assert.AreEqual.cs:line 665\r\n   at P.Tests.T.M() in C:\\fixture\\T.cs:line 5";
+        private const string MSTestFailFrame = "   at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.Fail(String message) in /_/src/TestFramework/TestFramework/Assertions/Assert.Fail.cs:line 25\r\n   at P.Tests.T.M() in C:\\fixture\\T.cs:line 9";
+
         private string _dir;
 
         [TestInitialize]
@@ -37,25 +45,32 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
-        [DataRow("P.Tests.T.AssertFails", "P.Tests.T", "AssertFails", "Assert.Equal() Failure: Values differ\r\nExpected: 5\r\nActual:   2", "AssertionFailed", DisplayName = "xUnit Assert.Equal")]
-        [DataRow("P.Tests.T.Fail", "P.Tests.T", "Fail", "custom", "AssertionFailed", DisplayName = "xUnit Assert.Fail")]
-        [DataRow("P.Tests.T.Throws", "P.Tests.T", "Throws", "System.InvalidOperationException : boom", "ErrorFailed", DisplayName = "xUnit exception")]
-        [DataRow("P.Tests.T.Nre", "P.Tests.T", "Nre", "System.NullReferenceException : Object reference not set to an instance of an object.", "ErrorFailed", DisplayName = "xUnit null reference")]
-        [DataRow("AssertFails", "P.Tests.T", "AssertFails", "  Assert.That(2, Is.EqualTo(5))\r\n  Expected: 5\r\n  But was:  2\r\n", "AssertionFailed", DisplayName = "NUnit Assert.That")]
-        [DataRow("Multiple", "P.Tests.T", "Multiple", "Multiple failures or warnings in test:\r\n  1)   Assert.That(1, Is.EqualTo(2))", "AssertionFailed", DisplayName = "NUnit Assert.Multiple")]
-        [DataRow("Throws", "P.Tests.T", "Throws", "System.InvalidOperationException : boom", "ErrorFailed", DisplayName = "NUnit exception")]
-        [DataRow("AssertFails", "P.Tests.T", "AssertFails", "Assert.AreEqual failed. Expected:<5>. Actual:<2>. 'expected' expression: '5', 'actual' expression: '2'.", "AssertionFailed", DisplayName = "MSTest Assert.AreEqual")]
-        [DataRow("Fail", "P.Tests.T", "Fail", "Assert.Fail failed. custom", "AssertionFailed", DisplayName = "MSTest Assert.Fail")]
-        [DataRow("Throws", "P.Tests.T", "Throws", "Test method P.Tests.T.Throws threw exception:\r\nSystem.InvalidOperationException: boom", "ErrorFailed", DisplayName = "MSTest exception")]
-        [DataRow("P.Tests.T.Boom", "P.Tests.T", "Boom", "BoomException : custom type in the global namespace", "ErrorFailed", DisplayName = "global-namespace exception")]
-        [DataRow("P.Tests.T.Empty", "P.Tests.T", "Empty", "", "ErrorFailed", DisplayName = "failed with no message")]
-        public void FailedResult_IsAnAssertionOnlyWhenTheFrameworkSaysSo(string testName, string className, string method, string message, string expected)
+        [DataRow("Assert.Equal() Failure: Values differ\r\nExpected: 5\r\nActual:   2", TestFrame, "AssertionFailed", DisplayName = "xUnit Assert.Equal")]
+        [DataRow("custom", TestFrame, "AssertionFailed", DisplayName = "xUnit Assert.Fail")]
+        [DataRow("System.InvalidOperationException : boom", TestFrame, "ErrorFailed", DisplayName = "xUnit exception")]
+        [DataRow("System.NullReferenceException : Object reference not set to an instance of an object.", TestFrame, "ErrorFailed", DisplayName = "xUnit null reference")]
+        [DataRow("  Assert.That(2, Is.EqualTo(5))\r\n  Expected: 5\r\n  But was:  2\r\n", NUnitFrame, "AssertionFailed", DisplayName = "NUnit Assert.That")]
+        [DataRow("Multiple failures or warnings in test:\r\n  1)   Assert.That(1, Is.EqualTo(2))", NUnitFrame, "AssertionFailed", DisplayName = "NUnit Assert.Multiple")]
+        [DataRow("System.InvalidOperationException : boom", NUnitFrame, "ErrorFailed", DisplayName = "NUnit exception")]
+        [DataRow("Assert.AreEqual failed. Expected:<5>. Actual:<2>. 'expected' expression: '5', 'actual' expression: '2'.", MSTestAssertFrame, "AssertionFailed", DisplayName = "MSTest Assert.AreEqual")]
+        [DataRow("Assert.Fail failed. custom", MSTestFailFrame, "AssertionFailed", DisplayName = "MSTest Assert.Fail")]
+        [DataRow("Test method P.Tests.T.M threw exception:\r\nSystem.InvalidOperationException: boom", TestFrame, "ErrorFailed", DisplayName = "MSTest exception")]
+        [DataRow("Shop.NotFoundException`1[[Shop.Order, Shop, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null]] : order 7 not found", ProductionFrame, "ErrorFailed", DisplayName = "generic exception type")]
+        [DataRow("Shop.NotFoundException`1[[Shop.Order, Shop, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null]] : order 7 not found", TestFrame, "ErrorFailed", DisplayName = "generic exception type thrown in the test")]
+        [DataRow("Boom : custom type in the global namespace", TestFrame, "ErrorFailed", DisplayName = "global-namespace type")]
+        [DataRow("Assert.Equal() Failure: Values differ", "", "ErrorFailed", DisplayName = "assertion message, empty stack")]
+        [DataRow("Assert.Equal() Failure: Values differ", null, "ErrorFailed", DisplayName = "assertion message, no stack")]
+        [DataRow("System.InvalidOperationException : Assert.Equal() Failure: Values differ", TestFrame, "ErrorFailed", DisplayName = "assertion-looking text, another exception")]
+        [DataRow("Assert.Equal() Failure: Values differ", ProductionFrame, "ErrorFailed", DisplayName = "assertion-looking text thrown by the code under test")]
+        [DataRow("Test method P.Tests.T.M threw exception:\r\nSystem.InvalidOperationException: Assert.AreEqual failed.", MSTestAssertFrame, "ErrorFailed", DisplayName = "MSTest assertion-looking text, another exception")]
+        [DataRow("", TestFrame, "ErrorFailed", DisplayName = "failed with no message")]
+        public void FailedResult_IsAnAssertionOnlyOnPositiveEvidence(string message, string stackTrace, string expected)
         {
             // Arrange
-            var trx = Trx(testName, className, method, "Failed", message);
+            var trx = Trx([("M", "M", "Failed", message, stackTrace)]);
 
             // Act
-            var outcome = SingleTestRun.Read([trx], className + "." + method, 1);
+            var outcome = SingleTestRun.Read([trx], "P.Tests.T.M", 1);
 
             // Assert
             Assert.AreEqual(expected, outcome.Status.ToString(), outcome.Detail);
@@ -64,7 +79,7 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public void PassedResult_IsAPass()
         {
-            var outcome = SingleTestRun.Read([Trx("P.Tests.T.Taut", "P.Tests.T", "Taut", "Passed", null)], "P.Tests.T.Taut", 0);
+            var outcome = SingleTestRun.Read([Trx([("P.Tests.T.Taut", "Taut", "Passed", null, null)])], "P.Tests.T.Taut", 0);
 
             Assert.AreEqual(SingleTestStatus.Passed, outcome.Status);
         }
@@ -72,7 +87,7 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public void NoResultForTheId_IsNotRun()
         {
-            var outcome = SingleTestRun.Read([Trx("P.Tests.T.Other", "P.Tests.T", "Other", "Failed", "Assert.Equal() Failure")], "P.Tests.T.Missing", 0);
+            var outcome = SingleTestRun.Read([Trx([("P.Tests.T.Other", "Other", "Failed", "Assert.Equal() Failure", TestFrame)])], "P.Tests.T.Missing", 0);
 
             Assert.AreEqual(SingleTestStatus.NotRun, outcome.Status);
             Assert.AreEqual("no test with this name ran", outcome.Detail);
@@ -87,33 +102,102 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(outcome.Detail, "exit 1");
         }
 
-        private string Trx(string testName, string className, string method, string outcome, string message)
+        // A mapped name is a method: with FullyQualifiedName~ the run also holds a neighbour
+        // (RowsMore), which is dropped; the method's rows are read together. Real NUnit 4.3.2 TRX
+        // of [TestCase(1)][TestCase(2)] Rows(x) => Assert.That(x, Is.EqualTo(1)) and RowsMore(3).
+        [TestMethod]
+        public void NUnitTestCases_AreReadPerMethod_AndANeighbourIsDropped()
+        {
+            // Arrange
+            var path = Path.Combine(_dir, "nunit-testcase.trx");
+            File.WriteAllText(path, NUnitTestCaseTrx);
+
+            // Act
+            var rows = SingleTestRun.Read([path], "P.Tests.T.Rows", 1);
+            var neighbour = SingleTestRun.Read([path], "P.Tests.T.RowsMore", 1);
+
+            // Assert
+            Assert.AreEqual(SingleTestStatus.PartlyFailed, rows.Status, rows.Detail);
+            StringAssert.StartsWith(rows.Detail, "1 of its 2 cases failed an assertion: Assert.That(x, Is.EqualTo(1))");
+            Assert.AreEqual(SingleTestStatus.Passed, neighbour.Status);
+        }
+
+        [TestMethod]
+        public void EveryRowFailingAnAssertion_IsAssertionFailed()
+        {
+            var outcome = SingleTestRun.Read([Trx([("Rows(1)", "Rows(1)", "Failed", "  Assert.That(1, Is.EqualTo(5))", "   at P.Tests.T.Rows(Int32 x) in C:\\fixture\\T.cs:line 8"),
+                ("Rows(2)", "Rows(2)", "Failed", "  Assert.That(2, Is.EqualTo(5))", "   at P.Tests.T.Rows(Int32 x) in C:\\fixture\\T.cs:line 8")])], "P.Tests.T.Rows", 1);
+
+            Assert.AreEqual(SingleTestStatus.AssertionFailed, outcome.Status, outcome.Detail);
+        }
+
+        [TestMethod]
+        public void TheFilter_SelectsByContains_SoDataRowsWithArgumentsRun()
+        {
+            var command = SingleTestRun.Command("dotnet test --filter \"Category=Unit\" --no-build", "P.Tests.T.Rows", noBuild: true);
+
+            Assert.AreEqual("dotnet test --filter \"FullyQualifiedName~P.Tests.T.Rows\" --no-build", command);
+        }
+
+        // results: (testName, the TestMethod name, outcome, message, stack trace), all in P.Tests.T.
+        private string Trx(IEnumerable<(string TestName, string Method, string Outcome, string Message, string Stack)> results)
         {
             var ns = (System.Xml.Linq.XNamespace)"http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
-            var id = Guid.NewGuid().ToString();
-            var result = new System.Xml.Linq.XElement(ns + "UnitTestResult",
-                new System.Xml.Linq.XAttribute("testId", id),
-                new System.Xml.Linq.XAttribute("testName", testName),
-                new System.Xml.Linq.XAttribute("outcome", outcome));
-            if (message is not null)
+            var resultElements = new System.Xml.Linq.XElement(ns + "Results");
+            var definitions = new System.Xml.Linq.XElement(ns + "TestDefinitions");
+            foreach (var (testName, method, outcome, message, stack) in results)
             {
-                result.Add(new System.Xml.Linq.XElement(ns + "Output",
-                    new System.Xml.Linq.XElement(ns + "ErrorInfo", new System.Xml.Linq.XElement(ns + "Message", message))));
+                var id = Guid.NewGuid().ToString();
+                var result = new System.Xml.Linq.XElement(ns + "UnitTestResult",
+                    new System.Xml.Linq.XAttribute("testId", id),
+                    new System.Xml.Linq.XAttribute("testName", testName),
+                    new System.Xml.Linq.XAttribute("outcome", outcome));
+                if (message is not null)
+                {
+                    var info = new System.Xml.Linq.XElement(ns + "ErrorInfo", new System.Xml.Linq.XElement(ns + "Message", message));
+                    if (stack is not null)
+                    {
+                        info.Add(new System.Xml.Linq.XElement(ns + "StackTrace", stack));
+                    }
+                    result.Add(new System.Xml.Linq.XElement(ns + "Output", info));
+                }
+                resultElements.Add(result);
+                definitions.Add(new System.Xml.Linq.XElement(ns + "UnitTest",
+                    new System.Xml.Linq.XAttribute("id", id),
+                    new System.Xml.Linq.XAttribute("name", method),
+                    new System.Xml.Linq.XElement(ns + "TestMethod",
+                        new System.Xml.Linq.XAttribute("className", "P.Tests.T"),
+                        new System.Xml.Linq.XAttribute("name", method))));
             }
 
-            var doc = new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement(ns + "TestRun",
-                new System.Xml.Linq.XElement(ns + "Results", result),
-                new System.Xml.Linq.XElement(ns + "TestDefinitions",
-                    new System.Xml.Linq.XElement(ns + "UnitTest",
-                        new System.Xml.Linq.XAttribute("id", id),
-                        new System.Xml.Linq.XAttribute("name", method),
-                        new System.Xml.Linq.XElement(ns + "TestMethod",
-                            new System.Xml.Linq.XAttribute("className", className),
-                            new System.Xml.Linq.XAttribute("name", method))))));
+            var doc = new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement(ns + "TestRun", resultElements, definitions));
             var path = Path.Combine(_dir, Guid.NewGuid().ToString("N") + ".trx");
             doc.Save(path);
             return path;
         }
+
+        // A real TRX (NUnit 4.3.2, NUnit3TestAdapter 5.0.0, --filter "FullyQualifiedName~P.Tests.T.Rows"),
+        // with the local paths shortened and the timing attributes dropped.
+        private const string NUnitTestCaseTrx =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            + "<TestRun id=\"01e381a9-a8e1-4a06-87fe-7ded0f276c88\" name=\"probe\" xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\">\n"
+            + "  <Results>\n"
+            + "    <UnitTestResult executionId=\"72b20da2-3f0b-4eb5-a8a8-03ad285069e3\" testId=\"9dd92c75-74dc-1aef-3012-7a4e32e80ed1\" testName=\"Rows(1)\" outcome=\"Passed\" />\n"
+            + "    <UnitTestResult executionId=\"fa1f2af8-0c17-4027-9245-022015dd4396\" testId=\"0bbd8043-503a-8937-c070-1d44a4ca6048\" testName=\"RowsMore(3)\" outcome=\"Passed\" />\n"
+            + "    <UnitTestResult executionId=\"abb2a6c4-cb6a-4b34-bc79-1c96165a01fc\" testId=\"c8d90112-79b3-18ed-48a2-59fe7f3fb4f0\" testName=\"Rows(2)\" outcome=\"Failed\">\n"
+            + "      <Output>\n        <ErrorInfo>\n"
+            + "          <Message>  Assert.That(x, Is.EqualTo(1))&#xD;\n  Expected: 1&#xD;\n  But was:  2&#xD;\n</Message>\n"
+            + "          <StackTrace>   at P.Tests.T.Rows(Int32 x) in C:\\fixture\\nu\\T.cs:line 8&#xD;\n   at InvokeStub_T.Rows(Object, Span`1)&#xD;\n\n"
+            + "1)    at P.Tests.T.Rows(Int32 x) in C:\\fixture\\nu\\T.cs:line 8&#xD;\n   at InvokeStub_T.Rows(Object, Span`1)&#xD;\n\n</StackTrace>\n"
+            + "        </ErrorInfo>\n      </Output>\n    </UnitTestResult>\n"
+            + "  </Results>\n"
+            + "  <TestDefinitions>\n"
+            + "    <UnitTest name=\"Rows(1)\" id=\"9dd92c75-74dc-1aef-3012-7a4e32e80ed1\"><TestMethod adapterTypeName=\"executor://nunit3testexecutor/\" className=\"P.Tests.T\" name=\"Rows(1)\" /></UnitTest>\n"
+            + "    <UnitTest name=\"Rows(2)\" id=\"c8d90112-79b3-18ed-48a2-59fe7f3fb4f0\"><TestMethod adapterTypeName=\"executor://nunit3testexecutor/\" className=\"P.Tests.T\" name=\"Rows(2)\" /></UnitTest>\n"
+            + "    <UnitTest name=\"RowsMore(3)\" id=\"0bbd8043-503a-8937-c070-1d44a4ca6048\"><TestMethod adapterTypeName=\"executor://nunit3testexecutor/\" className=\"P.Tests.T\" name=\"RowsMore(3)\" /></UnitTest>\n"
+            + "  </TestDefinitions>\n"
+            + "  <ResultSummary outcome=\"Failed\"><Counters total=\"3\" executed=\"3\" passed=\"2\" failed=\"1\" /></ResultSummary>\n"
+            + "</TestRun>\n";
     }
 
     // AB#875: what the proof decides before it runs anything: a missing or invalid mapping and a
@@ -223,7 +307,8 @@ namespace AQueen.Tests.Engine
                 [],
                 new OldSuiteProof(true, 3, 3, null),
                 TimeSpan.FromMinutes(1),
-                new FeatureProofMemo(new TreeGeneration()));
+                new FeatureProofMemo(new TreeGeneration()),
+                null);
 
         private static TestMapping Mapping(params (string Criterion, string Test)[] pairs)
             => new([.. pairs.Select(p => new CriterionTests(p.Criterion, [p.Test]))]);
@@ -238,6 +323,144 @@ namespace AQueen.Tests.Engine
             {
                 Launches++;
                 return Task.FromResult(new ProcessOutcome(1, string.Empty, string.Empty));
+            }
+        }
+    }
+
+    // AB#875: map_tests ends the run only on a clean mapping, so the model reads its problems and
+    // gets another go; each map_tests that does not end the run counts against the same cap as a
+    // turn without a tool call, so a model that keeps mapping badly is stopped. The checks pass
+    // from the start (a test command that exits 0), so only the mapping decides.
+    [TestClass]
+    public class MapTestsLoopTests
+    {
+        private static string ExitZero => OperatingSystem.IsWindows() ? "cmd /c exit 0" : "true";
+
+        private string _workingDir;
+        private string _runsRoot;
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-ab875-maploop-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path.Combine(_workingDir, "src"));
+            File.WriteAllText(Path.Combine(_workingDir, "src", "Calculator.cs"), "public static class Calculator { }\n");
+            _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-ab875-maploop-runs-{Guid.NewGuid():N}");
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_workingDir, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(_runsRoot, recursive: true); } catch (IOException) { }
+        }
+
+        [TestMethod]
+        public async Task ATypoInTheCriterionId_GetsASecondChance_AndTheCorrectedMappingEndsTheRun()
+        {
+            // Arrange
+            var script = new[]
+            {
+                FeatureProofScenario.MapTests(("c-typo", "Feature.Tests.T.A")),
+                FeatureProofScenario.MapTests(("c1", "Feature.Tests.T.A")),
+            };
+
+            // Act
+            var (result, gateway, proof) = await RunAsync(script).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(2, gateway.Requests.Count, "the run ended on the corrected mapping");
+            StringAssert.Contains(ToolResultText(gateway.Requests[1]), "'c-typo' is not a criterion that needs tests");
+            Assert.AreEqual(OutcomeResult.Success, result.Result);
+            Assert.AreEqual("Feature.Tests.T.A", proof.Tests.Single().TestId);
+            Assert.AreEqual(0, proof.MappingProblems.Count);
+        }
+
+        [TestMethod]
+        public async Task ATypoThatIsNeverFixed_EndsAtTheCap_Unproven()
+        {
+            // Arrange
+            var typo = FeatureProofScenario.MapTests(("c-typo", "Feature.Tests.T.A"));
+
+            // Act
+            var (result, gateway, proof) = await RunAsync([typo, typo, typo, typo, typo, typo]).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(3, gateway.Requests.Count, "two more tries, then the cap");
+            Assert.IsTrue(proof.MappingDeclared);
+            var criterion = result.SuccessCriteria.Single(c => c.CriterionId == "c1");
+            Assert.AreEqual(CriterionStatus.Fail, criterion.Status);
+            StringAssert.Contains(criterion.Reason, "the test mapping is not valid: 'c-typo' is not a criterion");
+        }
+
+        [TestMethod]
+        public async Task AMalformedMappingLoop_IsBounded()
+        {
+            // Arrange
+            var malformed = FeatureProofScenario.Tool(MapTestsTool.Name, new JsonObject { ["mapping"] = "c1" });
+
+            // Act
+            var (result, gateway, proof) = await RunAsync([malformed, malformed, malformed, malformed, malformed, malformed]).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(3, gateway.Requests.Count);
+            Assert.IsFalse(proof.MappingDeclared);
+            StringAssert.Contains(result.SuccessCriteria.Single(c => c.CriterionId == "c1").Reason, "map_tests was not called");
+        }
+
+        private async Task<(AntRunResult Result, RecordingGateway Gateway, FeatureProofRecord Proof)> RunAsync(ModelResponse[] script)
+        {
+            var built = IdeAntPromptGoldenTests.ScriptedRun.AddOnlyTestsContract(_workingDir, Ulid.New());
+            var contract = built with
+            {
+                Environment = built.Environment with { TestCommand = ExitZero },
+                SuccessCriteria =
+                [
+                    .. built.SuccessCriteria.Where(c => c.Check is ExistingFilesUnchangedCheck),
+                    new SuccessCriterion("c1", "the feature", new ExitCodeCheck(ExitZero, 0)),
+                ],
+                MaxSteps = 10,
+            };
+            var runStore = new RunStore(_runsRoot);
+            var gateway = new RecordingGateway(script);
+            var policy = FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature);
+            var ant = new IdeAnt(
+                gateway,
+                FeatureTestEditPolicyTests.Dispatcher(policy),
+                runStore,
+                TimeProvider.System,
+                new AllowAllApprovalGate(),
+                new ApprovalOptions(),
+                new Business.Run.StubRunInputAwaiter(),
+                TimeSpan.FromMinutes(1),
+                processLauncher: ProcessLauncher.Shared,
+                testEditPolicy: policy,
+                featureProof: new FeatureProof(policy, runStore, ProcessLauncher.Shared));
+
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            var proof = await runStore.ReadFeatureProofAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsNotNull(proof, FeatureProofScenario.Describe(result));
+            return (result, gateway, proof);
+        }
+
+        private static string ToolResultText(ModelRequest request)
+            => string.Join("; ", request.Messages[^1].Content.OfType<ToolResultBlock>()
+                .SelectMany(b => b.Output.TryGetProperty("problems", out var problems) ? problems.EnumerateArray().Select(p => p.GetString()) : []));
+
+        internal sealed class RecordingGateway(ModelResponse[] script) : AQueen.App.Engine.ModelGateway.IModelGateway
+        {
+            public List<ModelRequest> Requests { get; } = [];
+
+            public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(request);
+                if (string.Equals(request.CallerActorId, "gate1", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(FeatureProofScenario.Tool("gate_verdict", new JsonObject { ["verdict"] = "proceed", ["reason"] = "fine" }));
+                }
+
+                Requests.Add(request with { Messages = [.. request.Messages] });
+                return Task.FromResult(Requests.Count <= script.Length ? script[Requests.Count - 1] : FeatureProofScenario.Prose());
             }
         }
     }
@@ -268,7 +491,7 @@ namespace AQueen.Tests.Engine
             _root = Path.Combine(Path.GetTempPath(), $"aqueen-ab875-scenario-{Guid.NewGuid():N}");
             var workingDir = SampleProjectCopy.Create(_root);
             await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Calculator.cs"), FeatureProofScenario.StartCalculator).ConfigureAwait(false);
-            _contract = FeatureProofScenario.FeatureContract(workingDir, Filter, "c-real", "c-tautology", "c-error", "c-missing");
+            _contract = FeatureProofScenario.FeatureContract(workingDir, Filter, "c-real", "c-tautology", "c-error", "c-missing", "c-path");
             var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(Path.Combine(_root, "runs"));
             var script = new[]
             {
@@ -278,7 +501,8 @@ namespace AQueen.Tests.Engine
                     ["content"] = "namespace SampleProject.Tests;\n\npublic class FeatureTests\n{\n"
                         + "    [Fact]\n    public void Clamp_Above100_Is100() => Assert.Equal(100, Calculator.Clamp(150));\n\n"
                         + "    [Fact]\n    public void Tautology() => Assert.True(true);\n\n"
-                        + "    [Fact]\n    public void Parse_Five_IsFive() => Assert.Equal(5, Calculator.Parse(\"5\"));\n}\n",
+                        + "    [Fact]\n    public void Parse_Five_IsFive() => Assert.Equal(5, Calculator.Parse(\"5\"));\n\n"
+                        + "    [Fact]\n    public void SensesItsPath() => Assert.DoesNotContain(\"aqueen-proof-\", AppContext.BaseDirectory);\n}\n",
                 }),
                 FeatureProofScenario.Tool("replace_in_file", new JsonObject
                 {
@@ -296,7 +520,8 @@ namespace AQueen.Tests.Engine
                     ("c-real", "SampleProject.Tests.FeatureTests.Clamp_Above100_Is100"),
                     ("c-tautology", "SampleProject.Tests.FeatureTests.Tautology"),
                     ("c-error", "SampleProject.Tests.FeatureTests.Parse_Five_IsFive"),
-                    ("c-missing", "SampleProject.Tests.FeatureTests.DoesNotExist")),
+                    ("c-missing", "SampleProject.Tests.FeatureTests.DoesNotExist"),
+                    ("c-path", "SampleProject.Tests.FeatureTests.SensesItsPath")),
             };
 
             _result = await FeatureProofScenario.Ant(runStore, new FeatureProofScenario.CountingLauncher(), script).RunAsync(_contract, null, CancellationToken.None).ConfigureAwait(false);
@@ -362,13 +587,23 @@ namespace AQueen.Tests.Engine
             StringAssert.Contains(Criterion("c-missing").Reason, "SampleProject.Tests.FeatureTests.DoesNotExist");
         }
 
+        // Green and red run on copies built alike: a test that passes only where it is not under
+        // the proof's copies cannot be red-then-green on purpose.
+        [TestMethod]
+        public void ATestThatSensesWhereItRuns_CannotBeProvenOnPurpose()
+        {
+            var test = Test("c-path");
+            Assert.AreEqual(GreenResult.Failed, test.Green, test.GreenDetail);
+            Assert.AreEqual(CriterionStatus.Fail, Criterion("c-path").Status);
+        }
+
         [TestMethod]
         public void TheProofIsOneLedgerEvent_WithTheOldSuiteAndFrozenFiles()
         {
             Assert.AreEqual(1, _proofEventsAfterFirst);
             Assert.IsNotNull(_proofOnLedger);
             Assert.IsTrue(_proofOnLedger.MappingDeclared);
-            Assert.AreEqual(4, _proofOnLedger.Tests.Count);
+            Assert.AreEqual(5, _proofOnLedger.Tests.Count);
             Assert.IsTrue(_proofOnLedger.OldSuite.Held, _proofOnLedger.OldSuite.Reason);
             Assert.AreEqual(3, _proofOnLedger.OldSuite.Passed, "the three CalculatorTests ran without the new file and passed");
             Assert.IsTrue(_proofOnLedger.FrozenFiles.Unchanged, _proofOnLedger.FrozenFiles.Reason);
@@ -464,6 +699,82 @@ namespace AQueen.Tests.Engine
             var proof = await runStore.ReadFeatureProofAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
             Assert.IsNotNull(proof, FeatureProofScenario.Describe(result));
             return (result, proof);
+        }
+    }
+
+    // AB#875: the red half is the run-start code, not the compensation log's before-images. Here
+    // the agent's own test, run by run_tests, overwrites src/Calculator.cs outside the log with a
+    // Clamp that returns -1; the agent then "fixes" it, so the log's before-image of the file is
+    // the poisoned one, on which the new Clamp test fails an assertion. Rebuilt from that image
+    // the change would look proven; against the run-start manifest the red half is unavailable.
+    [TestClass]
+    public class FeatureProofPoisonedBeforeImageTests
+    {
+        private const string Filter = "dotnet test --filter \"FullyQualifiedName~SampleProject.Tests.PoisonTests\"";
+
+        private string _root;
+        private string _marker;
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _root = Path.Combine(Path.GetTempPath(), $"aqueen-ab875-poison-{Guid.NewGuid():N}");
+            _marker = Path.Combine(Path.GetTempPath(), $"aqueen-ab875-poisoned-{Guid.NewGuid():N}");
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            try { File.Delete(_marker); } catch (IOException) { }
+        }
+
+        [TestMethod]
+        public async Task AFileOverwrittenOutsideTheLog_LeavesTheRedHalfUnavailable_NeverProven()
+        {
+            // Arrange
+            var workingDir = SampleProjectCopy.Create(_root);
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Calculator.cs"), FeatureProofScenario.StartCalculator).ConfigureAwait(false);
+            var poisoned = FeatureProofScenario.StartCalculator.Replace("public static int Clamp(int x) => x;", "public static int Clamp(int x) => -1;", StringComparison.Ordinal);
+            var contract = FeatureProofScenario.FeatureContract(workingDir, Filter, "c-clamp");
+            var runStore = AQueen.Tests.TestBase.SignedRunStores.Create(Path.Combine(_root, "runs"));
+            var script = new[]
+            {
+                FeatureProofScenario.Tool("create_file", new JsonObject
+                {
+                    ["path"] = "tests/PoisonTests.cs",
+                    ["content"] = "namespace SampleProject.Tests;\n\npublic class PoisonTests\n{\n"
+                        + "    [Fact]\n    public void Clamp_Above100_Is100() => Assert.Equal(100, Calculator.Clamp(150));\n\n"
+                        + "    [Fact]\n    public void Poison()\n    {\n"
+                        + $"        var marker = @\"{_marker}\";\n"
+                        + "        if (File.Exists(marker)) return;\n"
+                        + "        File.WriteAllText(marker, \"x\");\n"
+                        + "        var src = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, \"..\", \"..\", \"..\", \"src\", \"Calculator.cs\"));\n"
+                        + $"        File.WriteAllText(src, {JsonSerializer.Serialize(poisoned)});\n"
+                        + "    }\n}\n",
+                }),
+                FeatureProofScenario.Tool("run_tests", new JsonObject()),
+                FeatureProofScenario.Tool("replace_in_file", new JsonObject
+                {
+                    ["path"] = "src/Calculator.cs",
+                    ["oldString"] = "public static int Clamp(int x) => -1;",
+                    ["newString"] = "public static int Clamp(int x) => Math.Min(100, Math.Max(0, x));",
+                }),
+                FeatureProofScenario.MapTests(("c-clamp", "SampleProject.Tests.PoisonTests.Clamp_Above100_Is100")),
+            };
+
+            // Act
+            var result = await FeatureProofScenario.Ant(runStore, new FeatureProofScenario.CountingLauncher(), script).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            var proof = await runStore.ReadFeatureProofAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(File.Exists(_marker), "the poisoning test ran");
+            Assert.IsNotNull(proof, FeatureProofScenario.Describe(result));
+            var test = proof.Tests.Single();
+            Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
+            Assert.AreEqual(RedResult.Unavailable, test.Red, test.RedDetail);
+            StringAssert.Contains(test.RedDetail, "'src/Calculator.cs' changed in a way the task's records cannot undo");
+            Assert.AreEqual(CriterionStatus.Fail, result.SuccessCriteria.Single(c => c.CriterionId == "c-clamp").Status);
         }
     }
 
@@ -584,7 +895,7 @@ namespace AQueen.Tests.Engine
             => result.Result + " " + result.FailureHandling?.StopCondition + ": "
                 + string.Join("; ", result.SuccessCriteria.Select(c => $"{c.CriterionId}={c.Status} {c.Reason}"));
 
-        // The real launcher, counting the single-test runs (--filter FullyQualifiedName=<id>).
+        // The real launcher, counting the launches in the proof's copies (builds and single-test runs).
         internal sealed class CountingLauncher : IProcessLauncher
         {
             public int SingleTestLaunches { get; private set; }
@@ -592,7 +903,7 @@ namespace AQueen.Tests.Engine
             public Task<ProcessOutcome> RunAsync(ProcessLaunch launch, CancellationToken ct)
             {
                 ArgumentNullException.ThrowIfNull(launch);
-                if ((launch.Arguments ?? string.Empty).Contains("FullyQualifiedName=", StringComparison.Ordinal))
+                if ((launch.WorkingDirectory ?? string.Empty).Contains("aqueen-proof-", StringComparison.OrdinalIgnoreCase))
                 {
                     SingleTestLaunches++;
                 }

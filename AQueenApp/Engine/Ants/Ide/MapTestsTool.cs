@@ -16,13 +16,14 @@ internal static class MapTestsTool
     public const string Name = "map_tests";
 
     public const string Nudge =
-        "Every check passes, but you have not said which new tests prove each criterion. Call map_tests "
+        "Every check passes, but you have not yet said, without problems, which new tests prove each criterion. Call map_tests "
         + "with each criterion id and the full names (Namespace.Class.Method) of the new tests that prove it, "
         + "then reply with a short summary and NO tool call.";
 
     private const string Description =
         "Say which of your NEW tests prove each criterion. Input: { criteria: [ { criterionId, tests: "
-        + "[\"Namespace.Class.Method\", ...] } ] }. Name each test by its full name. Map every criterion listed "
+        + "[\"Namespace.Class.Method\", ...] } ] }. Name each test method by its full name, without arguments; "
+        + "every data row of a mapped method counts. Map every criterion listed "
         + "for this task. Each mapped test must fail an assertion on the code as it was before your change and "
         + "pass after it; tests that were already there do not count. Call it again to replace the mapping.";
 
@@ -51,16 +52,17 @@ internal static class MapTestsTool
 
     public static bool Is(string toolName) => string.Equals(toolName, Name, StringComparison.Ordinal);
 
-    // The mapping to record (null when the input has the wrong shape) and the tool result to send
-    // back. Problems the host can see without running anything are named in the result so the
-    // agent can fix them; the proof re-checks everything when the run ends.
-    public static (TestMapping Mapping, JsonElement Output, bool IsError) Record(JsonElement input, IReadOnlyList<SuccessCriterion> provable)
+    // The mapping to record (null when the input has the wrong shape), the tool result to send
+    // back, and whether the mapping is clean. Problems the host can see without running anything
+    // are named in the result so the agent can fix them; the proof re-checks everything when the
+    // run ends. Only a clean mapping may end the run.
+    public static (TestMapping Mapping, JsonElement Output, bool IsError, bool Clean) Record(JsonElement input, IReadOnlyList<SuccessCriterion> provable)
     {
         ArgumentNullException.ThrowIfNull(provable);
         var mapping = TestMapping.Parse(input, out var failure);
         if (mapping is null)
         {
-            return (null, Output(new JsonObject { ["error"] = failure }), true);
+            return (null, Output(new JsonObject { ["error"] = failure }), true, false);
         }
 
         var known = provable.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
@@ -78,7 +80,8 @@ internal static class MapTestsTool
             problems.Add($"'{test}' is not a test's full name (Namespace.Class.Method)");
         }
 
-        return (mapping, Output(new JsonObject { ["recorded"] = true, ["problems"] = problems }), false);
+        var clean = problems.Count == 0;
+        return (mapping, Output(new JsonObject { ["recorded"] = true, ["problems"] = problems }), false, clean);
     }
 
     private static JsonElement Output(JsonObject value) => JsonSerializer.SerializeToElement(value);

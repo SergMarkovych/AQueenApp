@@ -99,6 +99,8 @@ namespace AQueen.Tests.Integration
             ["GET", "/api/runs/by-key/0d2b1c9e-7a52-4c1f-9a0e-3f6f8f1f2a10"],
             ["GET", $"/api/projects/{UnknownRunId}/working-tree"],
             ["GET", "/api/system/limits"],
+            // AB#875: a feature run's proof.
+            ["GET", $"/api/runs/{UnknownRunId}/proof"],
         ];
 
         [TestMethod]
