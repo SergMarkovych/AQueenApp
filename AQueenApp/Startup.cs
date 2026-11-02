@@ -84,9 +84,14 @@ namespace AQueenApp
             // registered first because the static files short-circuit.
             // AB#862: "/" and "/index.html" are the page with the API token written in
             // (loopback requests only), so they come before the plain static files.
+            // AB#865: app.js / app.css are no-cache, so every load revalidates its ETag: a reload
+            // after an update gets the new file, an unchanged one is a 304.
             app.UseSecurityHeaders();
             app.UseApiTokenIndexPage();
-            app.UseStaticFiles();
+            app.UseStaticFiles(new StaticFileOptions
+            {
+                OnPrepareResponse = ctx => ctx.Context.Response.Headers.CacheControl = "no-cache",
+            });
 
             // AB#805/#806: refuse cross-site state-changing /api requests (Sec-Fetch-Site)
             // before they reach routing / controllers. Header-less clients pass.
