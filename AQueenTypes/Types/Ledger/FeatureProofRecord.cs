@@ -33,6 +33,10 @@ public sealed record FeatureProofRecord
 
     public int ShimBuildFailures { get; init; }
 
+    // AB#883 (ADR-0025 D2): writes to frozen files the run refused and handed back to the agent.
+    // Shown on the verdict; it never fails the proof (FrozenFiles does when a frozen file changed).
+    public int RefusedEdits { get; init; }
+
     [JsonIgnore]
     public bool AllProven => Criteria.Count > 0 && Criteria.All(c => c.Proven);
 }

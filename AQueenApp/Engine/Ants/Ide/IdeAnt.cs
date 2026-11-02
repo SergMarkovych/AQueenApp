@@ -385,7 +385,7 @@ public sealed class IdeAnt : IExecutionAnt
             {
                 var request = new FeatureProofRequest(
                     contract, feature.Mapping, start, feature.Snapshot, result.SuccessCriteria, feature.OldSuite(result.SuccessCriteria), _criterionRunTimeout, feature.Memo, feature.RunStartFiles);
-                var proof = await feature.Proof.ProveAsync(request, token).ConfigureAwait(false) with { JournalKind = kind, Step = step };
+                var proof = await feature.Proof.ProveAsync(request, token).ConfigureAwait(false) with { JournalKind = kind, Step = step, RefusedEdits = feature.RefusedEdits };
                 await _runStore.AppendFeatureProofAsync(contract, proof, token).ConfigureAwait(false);
                 return proof;
             }, ct)
@@ -730,6 +730,10 @@ public sealed class IdeAnt : IExecutionAnt
         // never builds a streak. Only Error results count, so legitimate re-reads
         // and re-runs never trip it. Rebuilt on resume the same way as the streak.
         var failedActionCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        // AB#883: writes refused and handed back to the agent (FeatureRefusals). Counted from the
+        // journaled action results, so a resume rebuilds it.
+        var refusedEdits = 0;
 
         for (var step = 1; step <= contract.MaxSteps; step++)
         {
@@ -1089,22 +1093,35 @@ public sealed class IdeAnt : IExecutionAnt
             bool actionReplayed;
             try
             {
+                var refusalsLeft = refusedEdits < FeatureRefusals.MaxRefusals;
                 (actionResult, actionReplayed) = await journal
                     .RunActivityAsync(step, "action",
-                        token => _dispatcher.DispatchAsync(action, contract, testEdits, token), ct)
+                        token => FeatureRefusals.DispatchAsync(_dispatcher, _testEditPolicy, action, contract, testEdits, refusalsLeft, token), ct)
                     .ConfigureAwait(false);
             }
             catch (ContractViolationException cve)
             {
+                // AB#883: a refusal past the cap stops the run with its own plain reason.
+                var capped = FeatureRefusals.IsCapped(cve, refusedEdits, _testEditPolicy, contract);
                 var violationEntry = BuildLedgerEntry(
                     contract, step, observation, interpretationText, action,
-                    new ActionResult(ActionResultStatus.Error, EmptyJson(), cve.Message, 0),
-                    new Verification(VerificationStatus.Fail, "contract violation: " + cve.Rule, []),
+                    new ActionResult(ActionResultStatus.Error, EmptyJson(), capped ? $"{FeatureRefusals.CapReason} ({cve.Rule}): {cve.Message}" : cve.Message, 0),
+                    new Verification(VerificationStatus.Fail, "contract violation: " + (capped ? FeatureRefusals.CapRule : cve.Rule), []),
                     response.Usage, stepStart);
                 ledger.Add(violationEntry);
                 await _runStore.AppendLedgerEntryAsync(violationEntry, ct).ConfigureAwait(false);
 
                 return await StopAsync(StopCondition.ContractViolated, OutcomeResult.Failure, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
+            }
+
+            var refusedRule = FeatureRefusals.RuleOf(actionResult);
+            if (refusedRule is not null)
+            {
+                refusedEdits++;
+                if (feature is not null)
+                {
+                    feature.RefusedEdits = refusedEdits;
+                }
             }
 
             // AB#843: a side-effecting action may have changed the tree, so earlier criterion
@@ -1157,6 +1174,10 @@ public sealed class IdeAnt : IExecutionAnt
                     VerificationStatus.Pass,
                     "read-only action; no post-state to verify",
                     []);
+            }
+            else if (refusedRule is not null)
+            {
+                verification = new Verification(VerificationStatus.Fail, "refused: " + refusedRule, []);
             }
             else
             {
@@ -1279,36 +1300,41 @@ public sealed class IdeAnt : IExecutionAnt
             // steps means the run is looping uselessly — safe-pause as Stuck. A
             // changed signature resets the streak. Placed after the success check
             // so a converging run is never mislabelled stuck.
-            var actionSignature = ComputeActionSignature(action);
-            if (lastActionSignature is not null && string.Equals(actionSignature, lastActionSignature, StringComparison.Ordinal))
+            // AB#883: a refused write (FeatureRefusals) is governed by the refusal cap alone, so it
+            // stays out of both stall counters: neither counted nor resetting a streak.
+            if (refusedRule is null)
             {
-                consecutiveRepeatedActions++;
-            }
-            else
-            {
-                consecutiveRepeatedActions = 1;
-            }
-            lastActionSignature = actionSignature;
-            if (consecutiveRepeatedActions >= MaxConsecutiveRepeatedActions)
-            {
-                observation = BuildObservation(
-                    lastTestExitCode,
-                    $"stall detected: action '{action.Kind}' repeated {consecutiveRepeatedActions} consecutive steps",
-                    currentStep: step);
-                return await StopAsync(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
-            }
-
-            if (actionResult.Status == ActionResultStatus.Error)
-            {
-                var failureCount = failedActionCounts.GetValueOrDefault(actionSignature) + 1;
-                failedActionCounts[actionSignature] = failureCount;
-                if (failureCount >= MaxRepeatedFailedActions)
+                var actionSignature = ComputeActionSignature(action);
+                if (lastActionSignature is not null && string.Equals(actionSignature, lastActionSignature, StringComparison.Ordinal))
+                {
+                    consecutiveRepeatedActions++;
+                }
+                else
+                {
+                    consecutiveRepeatedActions = 1;
+                }
+                lastActionSignature = actionSignature;
+                if (consecutiveRepeatedActions >= MaxConsecutiveRepeatedActions)
                 {
                     observation = BuildObservation(
                         lastTestExitCode,
-                        $"stall detected: action '{action.Kind}' failed {failureCount} times with identical input",
+                        $"stall detected: action '{action.Kind}' repeated {consecutiveRepeatedActions} consecutive steps",
                         currentStep: step);
                     return await StopAsync(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
+                }
+
+                if (actionResult.Status == ActionResultStatus.Error)
+                {
+                    var failureCount = failedActionCounts.GetValueOrDefault(actionSignature) + 1;
+                    failedActionCounts[actionSignature] = failureCount;
+                    if (failureCount >= MaxRepeatedFailedActions)
+                    {
+                        observation = BuildObservation(
+                            lastTestExitCode,
+                            $"stall detected: action '{action.Kind}' failed {failureCount} times with identical input",
+                            currentStep: step);
+                        return await StopAsync(StopCondition.Stuck, OutcomeResult.Stopped, contract, ledger, observation, usage, runStart, step, criterionCommands, testBaseline, ct).ConfigureAwait(false);
+                    }
                 }
             }
 
@@ -2131,6 +2157,9 @@ public sealed class IdeAnt : IExecutionAnt
         public IFeatureProof Proof { get; } = proof;
 
         public TestMapping? Mapping { get; set; }
+
+        // AB#883: the writes the loop refused and handed back to the agent.
+        public int RefusedEdits { get; set; }
 
         // The last mapping named every criterion with full test names and nothing unknown.
         public bool MappingClean { get; set; }
