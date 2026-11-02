@@ -21,7 +21,7 @@ namespace AQueenApp
             if (LedgerKeyCommand.IsInvocation(args))
             {
                 Environment.ExitCode = LedgerKeyCommand.RunAsync(
-                    args, LedgerKeyRunsRoot(), new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory), new UserEnvironmentVariables(), Console.Out, CancellationToken.None)
+                    args, LedgerKeyCommand.HostRunsRoot(), new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory), new UserEnvironmentVariables(), Console.Out, CancellationToken.None)
                     .GetAwaiter().GetResult();
                 return;
             }
@@ -136,26 +136,6 @@ namespace AQueenApp
             }
 
             host.Run();
-        }
-
-        // AB#820: the ledger-key verbs run before any host is built, so they read Runs:Root from the
-        // same sources Startup does (appsettings.json, the environment's file, environment
-        // variables, current directory as the content root), optional here so the verbs still run
-        // from any folder. Resolved by RunsRootPath like the host's.
-        private static RunsRootPath LedgerKeyRunsRoot()
-        {
-            var environment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
-                ?? Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT")
-                ?? Environments.Production;
-            var configuration = new ConfigurationBuilder()
-                .SetBasePath(Directory.GetCurrentDirectory())
-                .AddJsonFile("appsettings.json", optional: true)
-                .AddJsonFile($"appsettings.{environment}.json", optional: true)
-                .AddEnvironmentVariables()
-                .Build();
-            var options = configuration.GetSection(RunsRootOptions.SectionName)
-                .Get<RunsRootOptions>(binder => binder.ErrorOnUnknownConfiguration = true) ?? new RunsRootOptions();
-            return RunsRootPath.Resolve(options);
         }
 
         // AB#809: a configured inbox run dir the guard would refuse is only a warning —

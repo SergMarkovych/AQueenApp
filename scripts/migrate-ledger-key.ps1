@@ -21,7 +21,9 @@
     identity) closes that.
 
 .PARAMETER RunsRoot
-    The host's run root. Default: <repo>/AQueenApp/runs, which run-local.ps1 uses.
+    The host's runs root. Default: the one the host resolves (Runs:Root when configured, else
+    runs under the AQueenApp project folder, which run-local.ps1 starts the host from), because
+    the verb runs from that folder. The verb prints the root it uses first.
 
 .PARAMETER AllowNoLedger
     Migrate even when no chained ledger exists to verify against (a host that never wrote one).
@@ -49,10 +51,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$aqueenProject = Join-Path $repoRoot 'AQueenApp/AQueenApp.csproj'
-if ([string]::IsNullOrWhiteSpace($RunsRoot)) {
-    $RunsRoot = Join-Path $repoRoot 'AQueenApp/runs'
-}
+$aqueenProjectDir = Join-Path $repoRoot 'AQueenApp'
+$aqueenProject = Join-Path $aqueenProjectDir 'AQueenApp.csproj'
 
 # NuGetAudit off: the private feed's vulnerability endpoint fails here (NU1900 as error).
 & dotnet build $aqueenProject -c Debug --nologo -v minimal -p:NuGetAudit=false
@@ -60,13 +60,24 @@ if ($LASTEXITCODE -ne 0) {
     throw "AQueen build failed (exit $LASTEXITCODE)."
 }
 
-$verbArgs = if ($Init) { @('ledger-key', 'init', '--runs-root', $RunsRoot) } else { @('ledger-key', 'migrate', '--runs-root', $RunsRoot) }
+# AB#820: --runs-root only when given. Otherwise the verb resolves the host's runs root itself,
+# from the host's folder (the run-local.ps1 working directory), exactly as the host does.
+$verbArgs = @('ledger-key', $(if ($Init) { 'init' } else { 'migrate' }))
+if (-not [string]::IsNullOrWhiteSpace($RunsRoot)) {
+    $verbArgs += @('--runs-root', $RunsRoot)
+}
 if ($AllowNoLedger -and -not $Init) {
     $verbArgs += '--allow-no-ledger'
 }
 
-& dotnet run --project $aqueenProject -c Debug --no-build --no-launch-profile -- @verbArgs
-$exit = $LASTEXITCODE
+Push-Location $aqueenProjectDir
+try {
+    & dotnet run --project $aqueenProject -c Debug --no-build --no-launch-profile -- @verbArgs
+    $exit = $LASTEXITCODE
+}
+finally {
+    Pop-Location
+}
 if ($exit -ne 0) {
     throw "ledger-key $($verbArgs[1]) did not complete (exit $exit); see the message above."
 }

@@ -24,11 +24,12 @@ namespace AQueen.App.Business.Run
         // refuse network paths (WorkingDirPolicy.IsNetworkPath) for that reason.
         string ResolveRealPath(string workingDir);
 
-        // AB#820: true when the directory's real path is the runs root (RunsRootPath), sits
-        // inside it, or contains it: a run there could edit its own ledger, journal, outcome
-        // and audit files. Independent of the allowed roots, so it holds with the guard off.
-        // A path that cannot be resolved counts as overlapping (fail closed).
-        bool OverlapsRunsRoot(string workingDir);
+        // AB#820: Overlaps when the directory (its full path or its real path) is the runs root
+        // (RunsRootPath: its configured path or its real path), sits inside it, or contains
+        // it: a run there could edit its own ledger, journal, outcome and audit files.
+        // Unresolvable when its path cannot be resolved. Independent of the allowed roots, so
+        // it holds with the guard off.
+        RunsRootOverlap EvaluateRunsRootOverlap(string workingDir);
     }
 
     public static class WorkingDirPolicyExtensions
@@ -37,6 +38,20 @@ namespace AQueen.App.Business.Run
         {
             ArgumentNullException.ThrowIfNull(policy);
             return $"workingDir is outside the allowed roots: {workingDir} (allowed: {string.Join("; ", policy.AllowedRoots)})";
+        }
+
+        // AB#820: null when the folder is clear of the runs root; otherwise the code and the
+        // reason, one each for an overlap and for a folder that cannot be resolved.
+        public static WorkingDirRefusal RunsRootRefusal(this IWorkingDirPolicy policy, string workingDir)
+        {
+            ArgumentNullException.ThrowIfNull(policy);
+            return policy.EvaluateRunsRootOverlap(workingDir) switch
+            {
+                RunsRootOverlap.Overlaps => new WorkingDirRefusal(RunErrorCodes.WorkingDirHoldsRunRecords, WorkingDirPolicy.RunsRootOverlapMessage),
+                RunsRootOverlap.Unresolvable => new WorkingDirRefusal(
+                    RunErrorCodes.WorkingDirUnresolvable, $"The run's folder {workingDir} could not be resolved, so the run can't continue."),
+                _ => null,
+            };
         }
     }
 }

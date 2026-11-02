@@ -12,8 +12,9 @@ namespace AQueen.App.Business.Run
     // rejects (fail closed).
     //
     // AB#820: independently of the roots, a directory that overlaps the runs root (is it,
-    // contains it, or sits inside it) is refused by every start / drive / project check, on
-    // real paths so a junction to the records is caught.
+    // contains it, or sits inside it) is refused by every start / drive / project check. Both
+    // sides are compared by full path and by real path, so a junction to the records and a
+    // folder holding a linked runs root are both caught.
     public sealed class WorkingDirPolicy(IOptions<RunWorkspaceOptions> options, RunsRootPath runsRoot) : IWorkingDirPolicy
     {
         public const string RunsRootOverlapMessage =
@@ -90,32 +91,47 @@ namespace AQueen.App.Business.Run
 
         public string ResolveRealPath(string workingDir) => RealPathOf(workingDir);
 
-        public bool OverlapsRunsRoot(string workingDir)
+        public RunsRootOverlap EvaluateRunsRootOverlap(string workingDir)
         {
-            var realPath = RealPathOf(workingDir);
-            return realPath is null || IsSameOrUnder(realPath, runsRoot.Real) || IsSameOrUnder(runsRoot.Real, realPath);
+            var fullPath = FullPathOf(workingDir);
+            var realPath = fullPath is null ? null : ResolveLinks(fullPath);
+            if (realPath is null)
+            {
+                return RunsRootOverlap.Unresolvable;
+            }
+
+            string[] dirs = [fullPath, realPath];
+            string[] roots = [runsRoot.Full, runsRoot.Real];
+            return dirs.Any(dir => roots.Any(root => IsSameOrUnder(dir, root) || IsSameOrUnder(root, dir)))
+                ? RunsRootOverlap.Overlaps
+                : RunsRootOverlap.Clear;
         }
 
         // ResolveRealPath without the instance: AB#818 resolves reference-test sources,
         // holdout roots and mirror targets with the same rules.
         internal static string RealPathOf(string path)
         {
+            var fullPath = FullPathOf(path);
+            return fullPath is null ? null : ResolveLinks(fullPath);
+        }
+
+        // The path RealPathOf starts from: absolute, device prefix removed, trailing separator
+        // trimmed, no link followed. Null for a blank or malformed path.
+        internal static string FullPathOf(string path)
+        {
             if (string.IsNullOrWhiteSpace(path))
             {
                 return null;
             }
 
-            string fullPath;
             try
             {
-                fullPath = Normalize(StripDevicePrefix(Path.GetFullPath(path)));
+                return Normalize(StripDevicePrefix(Path.GetFullPath(path)));
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
                 return null;
             }
-
-            return ResolveLinks(fullPath);
         }
 
         // AB#821: true for a path that is not on a local drive once the device prefix is

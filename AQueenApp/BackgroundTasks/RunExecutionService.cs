@@ -98,7 +98,7 @@ namespace AQueen.App.BackgroundTasks
             // same way, guard on or off.
             var refusal = workingDirPolicy.Evaluate(record.WorkingDir) == WorkingDirVerdict.OutsideRoots
                 ? workingDirPolicy.OutsideRootsMessage(record.WorkingDir)
-                : workingDirPolicy.OverlapsRunsRoot(record.WorkingDir) ? WorkingDirPolicy.RunsRootOverlapMessage : null;
+                : workingDirPolicy.RunsRootRefusal(record.WorkingDir)?.Message;
             if (refusal is not null)
             {
                 logger.LogWarning("Run {RunId} not driven: {Reason}", runId, LogText.Escape(refusal));

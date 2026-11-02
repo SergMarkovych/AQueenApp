@@ -100,6 +100,11 @@ namespace AQueen.App.Business.Run
         // edit its own records (400; also refused for a project's folder and before a resumed drive).
         public const string WorkingDirHoldsRunRecords = "ERRRUN030";
 
+        // AB#820: workingDir's path cannot be resolved (a link loop, an unreadable parent, a blank
+        // persisted dir), so no overlap with the runs root can be ruled out (400; also at a
+        // project's folder and before a resumed drive).
+        public const string WorkingDirUnresolvable = "ERRRUN032";
+
         public static bool IsShipRefusal(string code) => code is ShipRunActive or ShipNothingChanged or ShipNotGitRepo
             or ShipDetachedHead or ShipGitBusy or ShipNoCommit or ShipConfirmRequired or ShipFilesEdited or ShipFolderBusy
             or ShipGitFailed or ShipRecordsUnverified or ShipBranchMoved or ShipInProgress or ShipDiscardUnfinished;

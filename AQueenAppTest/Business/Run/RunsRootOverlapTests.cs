@@ -59,33 +59,33 @@ namespace AQueen.Tests.Business.Run
         [DataRow("runs root", DisplayName = "the runs root itself")]
         [DataRow("repo", DisplayName = "the folder holding the runs root")]
         [DataRow("run folder", DisplayName = "a folder inside runs/<id>")]
-        public void OverlapsRunsRoot_FolderOverlappingTheRecords_True(string which)
+        public void EvaluateRunsRootOverlap_FolderOverlappingTheRecords_Overlaps(string which)
         {
             // Setup
             var policy = Policy();
 
             // Retrieve
-            var overlaps = policy.OverlapsRunsRoot(Folder(which));
+            var overlap = policy.EvaluateRunsRootOverlap(Folder(which));
 
             // Assert
-            Assert.IsTrue(overlaps);
+            Assert.AreEqual(RunsRootOverlap.Overlaps, overlap);
         }
 
         [TestMethod]
-        public void OverlapsRunsRoot_RunsRootWithTrailingSeparator_True()
+        public void EvaluateRunsRootOverlap_RunsRootWithTrailingSeparator_Overlaps()
         {
             // Setup
             var policy = Policy();
 
             // Retrieve
-            var overlaps = policy.OverlapsRunsRoot(_runsRoot + Path.DirectorySeparatorChar);
+            var overlap = policy.EvaluateRunsRootOverlap(_runsRoot + Path.DirectorySeparatorChar);
 
             // Assert
-            Assert.IsTrue(overlaps);
+            Assert.AreEqual(RunsRootOverlap.Overlaps, overlap);
         }
 
         [TestMethod]
-        public void OverlapsRunsRoot_JunctionToTheRunsRoot_True()
+        public void EvaluateRunsRootOverlap_JunctionToTheRunsRoot_Overlaps()
         {
             // Setup
             var link = Path.Combine(_unrelated, "records-link");
@@ -93,14 +93,14 @@ namespace AQueen.Tests.Business.Run
             var policy = Policy();
 
             // Retrieve
-            var overlaps = policy.OverlapsRunsRoot(link);
+            var overlap = policy.EvaluateRunsRootOverlap(link);
 
             // Assert
-            Assert.IsTrue(overlaps);
+            Assert.AreEqual(RunsRootOverlap.Overlaps, overlap);
         }
 
         [TestMethod]
-        public void OverlapsRunsRoot_RunsRootReachedThroughAJunction_TrueForTheTarget()
+        public void EvaluateRunsRootOverlap_RunsRootReachedThroughAJunction_OverlapsForTheTarget()
         {
             // Setup — the configured root is a link; the real folder behind it is still refused.
             var link = Path.Combine(_unrelated, "runs-link");
@@ -108,25 +108,109 @@ namespace AQueen.Tests.Business.Run
             var policy = Policy(link);
 
             // Retrieve
-            var overlaps = policy.OverlapsRunsRoot(_repo);
+            var overlap = policy.EvaluateRunsRootOverlap(_repo);
 
             // Assert
-            Assert.IsTrue(overlaps);
+            Assert.AreEqual(RunsRootOverlap.Overlaps, overlap);
+        }
+
+        // Runs:Root = <unrelated>\runs-link, a junction to the records elsewhere: the folder
+        // holding the link reaches the records through it, so it is refused too.
+        [TestMethod]
+        public void EvaluateRunsRootOverlap_FolderHoldingALinkedRunsRoot_Overlaps()
+        {
+            // Setup
+            var link = Path.Combine(_unrelated, "runs-link");
+            CreateDirectoryLinkOrInconclusive(link, _runsRoot);
+            var policy = Policy(link);
+
+            // Retrieve
+            var overlap = policy.EvaluateRunsRootOverlap(_unrelated);
+
+            // Assert
+            Assert.AreEqual(RunsRootOverlap.Overlaps, overlap);
         }
 
         [TestMethod]
         [DataRow("unrelated", DisplayName = "an unrelated folder")]
         [DataRow("sibling", DisplayName = "a sibling sharing the name prefix (runs-old)")]
-        public void OverlapsRunsRoot_FolderNotOverlapping_False(string which)
+        public void EvaluateRunsRootOverlap_FolderNotOverlapping_Clear(string which)
         {
             // Setup
             var policy = Policy();
 
             // Retrieve
-            var overlaps = policy.OverlapsRunsRoot(Folder(which));
+            var overlap = policy.EvaluateRunsRootOverlap(Folder(which));
 
             // Assert
-            Assert.IsFalse(overlaps);
+            Assert.AreEqual(RunsRootOverlap.Clear, overlap);
+        }
+
+        [TestMethod]
+        [DataRow("", DisplayName = "a blank folder")]
+        [DataRow("   ", DisplayName = "a whitespace folder")]
+        public void EvaluateRunsRootOverlap_BlankFolder_Unresolvable(string workingDir)
+        {
+            // Setup
+            var policy = Policy();
+
+            // Retrieve
+            var overlap = policy.EvaluateRunsRootOverlap(workingDir);
+
+            // Assert
+            Assert.AreEqual(RunsRootOverlap.Unresolvable, overlap);
+        }
+
+        [TestMethod]
+        public void EvaluateRunsRootOverlap_LinkLoop_Unresolvable()
+        {
+            // Setup — two links pointing at each other never reach a real folder.
+            var first = Path.Combine(_unrelated, "loop-a");
+            var second = Path.Combine(_unrelated, "loop-b");
+            CreateDirectoryLinkOrInconclusive(first, second);
+            CreateDirectoryLinkOrInconclusive(second, first);
+            var policy = Policy();
+
+            // Retrieve
+            var overlap = policy.EvaluateRunsRootOverlap(first);
+
+            // Assert
+            Assert.AreEqual(RunsRootOverlap.Unresolvable, overlap);
+        }
+
+        [TestMethod]
+        public async Task StartRunAsync_FolderHoldingALinkedRunsRoot_Refused()
+        {
+            // Setup
+            var link = Path.Combine(_unrelated, "runs-link");
+            CreateDirectoryLinkOrInconclusive(link, _runsRoot);
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var facade = RunFacadeWith(index, Policy(link));
+
+            // Retrieve
+            var result = await facade.StartRunAsync(new RunRequestDto { Goal = Goal, WorkingDir = _unrelated }).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.WorkingDirHoldsRunRecords, result.Error.Code);
+            Assert.AreEqual(0, index.GetAll().Count, "a refused run must not be registered");
+        }
+
+        [TestMethod]
+        public async Task StartRunAsync_UnresolvableFolder_RefusedWithItsOwnReason()
+        {
+            // Setup
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var facade = RunFacadeWith(index, new StubWorkingDirPolicy(WorkingDirVerdict.Allowed, RunsRootOverlap.Unresolvable));
+
+            // Retrieve
+            var result = await facade.StartRunAsync(new RunRequestDto { Goal = Goal, WorkingDir = _unrelated }).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(result.IsSuccess);
+            Assert.AreEqual(RunErrorCodes.WorkingDirUnresolvable, result.Error.Code);
+            Assert.AreEqual($"The run's folder {_unrelated} could not be resolved, so the run can't continue.", result.Error.Message);
+            Assert.AreEqual(0, index.GetAll().Count, "a refused run must not be registered");
         }
 
         [TestMethod]

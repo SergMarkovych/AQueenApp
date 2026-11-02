@@ -162,10 +162,10 @@ namespace AQueen.App.Business.Run
             }
 
             // AB#820: never where the run's own records live, guard on or off.
-            if (workingDirPolicy.OverlapsRunsRoot(workingDir))
+            if (workingDirPolicy.RunsRootRefusal(workingDir) is { } runsRootRefusal)
             {
-                logger.LogWarning("Run start rejected: workingDir {WorkingDir} overlaps the runs root.", LogText.Escape(workingDir));
-                return Result<RunAcceptedMessage>.Fail(RunErrorCodes.WorkingDirHoldsRunRecords, WorkingDirPolicy.RunsRootOverlapMessage);
+                logger.LogWarning("Run start rejected: workingDir {WorkingDir}: {Reason}", LogText.Escape(workingDir), LogText.Escape(runsRootRefusal.Message));
+                return Result<RunAcceptedMessage>.Fail(runsRootRefusal.Code, runsRootRefusal.Message);
             }
 
             // AB#808: the enum converter also binds integers, so an out-of-range number

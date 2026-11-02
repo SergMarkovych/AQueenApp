@@ -514,9 +514,51 @@ namespace AQueen.Tests.Engine
             var exit = await LedgerKeyCommand.RunAsync(
                 ["ledger-key", "migrate"], DefaultRunsRoot(), store, user, output, CancellationToken.None).ConfigureAwait(false);
 
-            // Assert — nothing to verify under the host root, so it aborts naming that root.
+            // Assert — it names the root first, then aborts: nothing to verify under it.
             Assert.AreEqual(1, exit);
-            StringAssert.Contains(output.ToString(), DefaultRunsRoot().Real);
+            StringAssert.StartsWith(output.ToString(), $"Runs root: {DefaultRunsRoot().Real}{Environment.NewLine}");
+        }
+
+        [TestMethod]
+        public async Task Migrate_WithRunsRoot_PrintsThatRootFirst()
+        {
+            // Setup
+            var store = new DpapiHostSecretStore(Path.Combine(_root, "secrets"));
+            var user = new InMemoryUserEnvironmentVariables().With(HmacLedgerChainSigner.KeyName, Key);
+            var explicitRoot = Path.Combine(_root, "runs");
+            using var output = new StringWriter();
+
+            // Retrieve
+            await LedgerKeyCommand.RunAsync(
+                ["ledger-key", "migrate", "--runs-root", explicitRoot], DefaultRunsRoot(), store, user, output, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            StringAssert.StartsWith(output.ToString(), $"Runs root: {explicitRoot}{Environment.NewLine}");
+        }
+
+        // AB#820: the verb reads Runs:Root from the host's appsettings in its folder; unset, it
+        // is "runs" under the current directory, like the host.
+        [TestMethod]
+        [DataRow(true, DisplayName = "Runs:Root configured")]
+        [DataRow(false, DisplayName = "Runs:Root unset")]
+        public void HostRunsRoot_ReadsTheHostsSetting(bool configured)
+        {
+            // Setup
+            var contentRoot = Directory.CreateDirectory(Path.Combine(_root, "host")).FullName;
+            var configuredRoot = Path.Combine(_root, "configured-runs");
+            if (configured)
+            {
+                File.WriteAllText(
+                    Path.Combine(contentRoot, "appsettings.json"),
+                    System.Text.Json.JsonSerializer.Serialize(new { Runs = new { Root = configuredRoot } }));
+            }
+
+            // Retrieve
+            var root = LedgerKeyCommand.HostRunsRoot(contentRoot, "AB820-test");
+
+            // Assert
+            var expected = configured ? configuredRoot : Path.Combine(Environment.CurrentDirectory, "runs");
+            Assert.AreEqual(WorkingDirPolicy.RealPathOf(expected), root.Real);
         }
 
         [TestMethod]

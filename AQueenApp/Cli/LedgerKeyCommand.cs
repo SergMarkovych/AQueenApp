@@ -1,6 +1,7 @@
 using AQueen.App.Business.Run;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
+using AQueen.Types.Configurations;
 
 namespace AQueen.App.Cli;
 
@@ -17,7 +18,7 @@ public static class LedgerKeyCommand
     private const string Usage =
         "Usage: AQueenApp ledger-key migrate [--runs-root <dir>] [--allow-no-ledger]\n"
         + "       AQueenApp ledger-key init [--runs-root <dir>]\n"
-        + "--runs-root defaults to the host's runs root: Runs:Root when configured, else ./runs.";
+        + "--runs-root defaults to the host's runs root: Runs:Root when configured, else ./runs (run it from the folder the host starts in).";
 
     public static bool IsInvocation(string[] args)
         => args is { Length: > 0 } && string.Equals(args[0], Verb, StringComparison.Ordinal);
@@ -37,6 +38,9 @@ public static class LedgerKeyCommand
             return 2;
         }
 
+        // The owner sees which runs root is verified before anything is read or changed.
+        await output.WriteLineAsync($"Runs root: {runsRoot}".AsMemory(), ct).ConfigureAwait(false);
+
         var migration = new LedgerKeyMigration(store, userEnvironment);
         var result = string.Equals(action, "init", StringComparison.Ordinal)
             ? await migration.InitializeAsync(runsRoot, ct).ConfigureAwait(false)
@@ -44,6 +48,31 @@ public static class LedgerKeyCommand
 
         await output.WriteLineAsync($"{result.Outcome}: {result.Message}".AsMemory(), ct).ConfigureAwait(false);
         return result.Outcome == LedgerKeyMigrationOutcome.Aborted ? 1 : 0;
+    }
+
+    // AB#820: the verbs run before any host is built, so the host's runs root is read here from
+    // the sources the host reads Runs:Root from (appsettings.json, the environment's file,
+    // environment variables; the current directory is the content root), optional so the verbs
+    // still run from any folder, and resolved by RunsRootPath like the host's. The one place
+    // this reading lives.
+    public static RunsRootPath HostRunsRoot()
+        => HostRunsRoot(
+            Directory.GetCurrentDirectory(),
+            Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
+                ?? Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT")
+                ?? Environments.Production);
+
+    internal static RunsRootPath HostRunsRoot(string contentRoot, string environmentName)
+    {
+        var configuration = new ConfigurationBuilder()
+            .SetBasePath(contentRoot)
+            .AddJsonFile("appsettings.json", optional: true)
+            .AddJsonFile($"appsettings.{environmentName}.json", optional: true)
+            .AddEnvironmentVariables()
+            .Build();
+        var options = configuration.GetSection(RunsRootOptions.SectionName)
+            .Get<RunsRootOptions>(binder => binder.ErrorOnUnknownConfiguration = true) ?? new RunsRootOptions();
+        return RunsRootPath.Resolve(options);
     }
 
     private static bool TryParse(

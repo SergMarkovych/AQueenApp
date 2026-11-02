@@ -138,6 +138,30 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(1, notifier.Completed.Count, "the owner must be told the run failed");
         }
 
+        // AB#820: a persisted WorkingDir that cannot be resolved is refused with its own
+        // reason, not as one that holds the run records.
+        [TestMethod]
+        public async Task ResumedRunWithUnresolvableFolder_EndsFailedWithItsOwnReason_GuardOff()
+        {
+            // Retrieve — a blank persisted folder; no allowed roots configured.
+            var index = new InMemoryRunIndex(TimeProvider.System);
+            var runId = index.Register("goal", "").RunId;
+            index.MarkRunning(runId);
+            var dispatcher = new CountingDispatcher();
+            var notifier = new RecordingNotifier();
+            var service = Build(index, dispatcher, notifier, new RunCancellationRegistry(index));
+
+            // Capture
+            await service.ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(0, dispatcher.Calls, "an unresolvable folder must never be dispatched");
+            var record = index.Get(runId);
+            Assert.AreEqual(RunStatus.Failed, record.Status);
+            Assert.AreEqual("The run's folder  could not be resolved, so the run can't continue.", record.Error);
+            Assert.AreEqual(1, notifier.Completed.Count, "the owner must be told the run failed");
+        }
+
         [TestMethod]
         public async Task RunInsideAllowedRoot_IsDispatched()
         {

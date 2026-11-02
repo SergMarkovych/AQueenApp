@@ -277,10 +277,10 @@ namespace AQueen.App.Business.Project
             }
 
             // AB#820: a project's runs would work where their own records live.
-            if (workingDirPolicy.OverlapsRunsRoot(workingDir))
+            if (workingDirPolicy.RunsRootRefusal(workingDir) is { } runsRootRefusal)
             {
-                logger.LogWarning("Project rejected: workingDir {WorkingDir} overlaps the runs root.", LogText.Escape(workingDir));
-                return Result<ProjectDraft>.Fail(RunErrorCodes.WorkingDirHoldsRunRecords, WorkingDirPolicy.RunsRootOverlapMessage);
+                logger.LogWarning("Project rejected: workingDir {WorkingDir}: {Reason}", LogText.Escape(workingDir), LogText.Escape(runsRootRefusal.Message));
+                return Result<ProjectDraft>.Fail(runsRootRefusal.Code, runsRootRefusal.Message);
             }
 
             var absoluteDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
