@@ -64,7 +64,7 @@ namespace AQueen.App.BackgroundTasks
                         continue;
                     }
 
-                    var served = (await ServedAcceptance.ReadAsync(runStore, runId, record.Acceptance, legacyLedgerGate, ct).ConfigureAwait(false))?.ForUnrecordedRow(record.Status);
+                    var served = (await ServedAcceptance.ReadAsync(runStore, runId, record.Acceptance, legacyLedgerGate, ct).ConfigureAwait(false))?.ForRunStatus(record.Status).ForUnrecordedRow();
                     if (served is not null && runIndex.RecordAcceptance(record.RunId, served.Summary, onlyIfUnrecorded: true))
                     {
                         filled++;

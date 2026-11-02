@@ -180,6 +180,25 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(AcceptanceVerdict.ReviewQueue, served.Decision.Verdict, "the recorded row floors what the run serves");
         }
 
+        // AB#854: a failed run's review decision (rejected on its last attempt) is recorded as it reads.
+        [TestMethod]
+        public async Task Reconcile_FailedRunWithAReviewQueueDecision_RecordsItUnchanged()
+        {
+            // Arrange
+            var runId = FailedRun(RunMode.Governed);
+            var decision = await SealAsync(runId, GovernanceLane.Full, evidencePresent: true, checksPass: false, attempt: 4).ConfigureAwait(false);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, decision.Verdict, "precondition");
+
+            // Act
+            var filled = await _reconciler.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, filled);
+            Assert.AreEqual(
+                new RunAcceptanceSummary(AcceptanceVerdict.ReviewQueue, RunAcceptanceReasons.AttemptsExhausted, true),
+                _index.Get(runId).Acceptance);
+        }
+
         [TestMethod]
         public async Task Reconcile_SecondPass_ChangesNothing()
         {
@@ -237,17 +256,17 @@ namespace AQueen.Tests.BackgroundTasks
             return runId;
         }
 
-        private async Task<AcceptanceDecision> SealAsync(string runId, GovernanceLane lane, bool evidencePresent)
+        private async Task<AcceptanceDecision> SealAsync(string runId, GovernanceLane lane, bool evidencePresent, bool checksPass = true, int attempt = 1)
         {
             var now = DateTimeOffset.UtcNow;
             var ulid = Ulid.Parse(runId);
             var decision = AcceptanceDecisionFactory.Create(
                 "dec-task-a1", "task", "sha256:c", "sha256:e",
-                new GateL1Result(GateStatus.Pass, CriteriaTotal: 1, CriteriaPassed: 1, now),
+                new GateL1Result(checksPass ? GateStatus.Pass : GateStatus.Fail, CriteriaTotal: 1, CriteriaPassed: checksPass ? 1 : 0, now),
                 lane == GovernanceLane.Light
                     ? AcceptanceDecisionFactory.SkippedByLane(0.8, holdoutApplied: false, now)
                     : new GateL2Result(GateL2Status.Pass, 0.9, 0.8, false, now),
-                evidencePresent, requiresVerification: true, attempt: 1, maxAttempts: 4,
+                evidencePresent, requiresVerification: true, attempt: attempt, maxAttempts: 4,
                 policyVersion: "acc-policy-1.0", createdAt: now);
             var sealedDecision = await _store.WriteAcceptanceAsync(decision, ulid, CancellationToken.None).ConfigureAwait(false);
             await _store.WriteOutcomeAsync(Outcome(ulid, lane), CancellationToken.None).ConfigureAwait(false);

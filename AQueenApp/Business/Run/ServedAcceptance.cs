@@ -92,16 +92,32 @@ namespace AQueen.App.Business.Run
             return fromFiles with { ReviewReason = reason };
         }
 
+        // AB#854: a run that ended without succeeding (Failed or Stopped) cannot vouch for an
+        // accepted decision, on disk or on its row, so it is served for review, never as accepted.
+        // A run still in flight is not clamped: the Queen records its verdict before the run
+        // completes. ForRunStatus applies this to what GET /api/runs/{id}/acceptance serves, and
+        // its summary overload to the run list's verdict and its verdict filter.
+        internal ServedAcceptance ForRunStatus(RunStatus runStatus)
+            => ReviewReason is null && ClampsToReview(Decision.Verdict, runStatus)
+                ? this with { ReviewReason = RunAcceptanceReasons.Unverified }
+                : this;
+
+        internal static RunAcceptanceSummary ForRunStatus(RunAcceptanceSummary summary, RunStatus runStatus)
+            => summary is not null && ClampsToReview(summary.Verdict, runStatus)
+                ? summary with { Verdict = AcceptanceVerdict.ReviewQueue, Reason = RunAcceptanceReasons.Unverified }
+                : summary;
+
+        private static bool ClampsToReview(AcceptanceVerdict verdict, RunStatus runStatus)
+            => verdict == AcceptanceVerdict.Accepted && runStatus is (RunStatus.Failed or RunStatus.Stopped);
+
         // AB#880: what the startup reconcile records on a row with no summary. Such a row cannot
         // vouch that an accepted lane skip was never due for its audit (a host killed mid-audit),
         // so one without a verified audit record is recorded for review, never as accepted.
-        // AB#854: nor can a row whose run did not succeed vouch for any accepted decision on disk,
-        // so a failed run is recorded for review too, never as accepted.
-        internal ServedAcceptance ForUnrecordedRow(RunStatus runStatus)
+        internal ServedAcceptance ForUnrecordedRow()
             => ReviewReason is null
-                && Decision.Verdict == AcceptanceVerdict.Accepted
-                && (runStatus != RunStatus.Succeeded
-                    || (HonouredAudit is null && AcceptanceDecisionFactory.IsSkippedByLane(Sealed.GateL2)))
+                && HonouredAudit is null
+                && Sealed.Verdict == AcceptanceVerdict.Accepted
+                && AcceptanceDecisionFactory.IsSkippedByLane(Sealed.GateL2)
                     ? this with { ReviewReason = RunAcceptanceReasons.Unverified }
                     : this;
 
