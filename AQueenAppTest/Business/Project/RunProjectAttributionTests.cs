@@ -98,6 +98,10 @@ namespace AQueen.Tests.Business.Project
                 ResolveCalls++;
                 return StubWorkingDirPolicy.Unconfigured.ResolveRealPath(workingDir);
             }
+
+            public RunsRootOverlap EvaluateRunsRootOverlap(string workingDir) => StubWorkingDirPolicy.Unconfigured.EvaluateRunsRootOverlap(workingDir);
+
+            public string RunsRoot => StubWorkingDirPolicy.Unconfigured.RunsRoot;
         }
     }
 }

@@ -276,6 +276,13 @@ namespace AQueen.App.Business.Project
                 return Result<ProjectDraft>.Fail(RunErrorCodes.WorkingDirNotFound, $"workingDir does not exist: {workingDir}");
             }
 
+            // AB#820: a project's runs would work where their own records live.
+            if (workingDirPolicy.RunsRootRefusal(workingDir) is { } runsRootRefusal)
+            {
+                logger.LogWarning("Project rejected: workingDir {WorkingDir}: {Reason}", LogText.Escape(workingDir), LogText.Escape(runsRootRefusal.Message));
+                return Result<ProjectDraft>.Fail(runsRootRefusal.Code, runsRootRefusal.Message);
+            }
+
             var absoluteDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir));
             return Result<ProjectDraft>.Ok(
                 new ProjectDraft(name, absoluteDir, key, channelId, request.DefaultRunMode ?? RunMode.Governed, request.DefaultRiskHint, request.PauseTtlDays));

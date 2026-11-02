@@ -180,7 +180,7 @@ namespace AQueen.Tests.Business.Run
         public void Evaluate_NoRootsConfigured_MissingDir_IsNotFound()
         {
             // Retrieve
-            var policy = new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions()));
+            var policy = new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions()), StubWorkingDirPolicy.TestRunsRoot);
 
             // Capture
             var verdict = policy.Evaluate(Path.Combine(_outside, "not-created"));
@@ -193,7 +193,7 @@ namespace AQueen.Tests.Business.Run
         public void IsAllowed_NoRootsConfigured_AllowsAnyDirectory()
         {
             // Retrieve
-            var policy = new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions()));
+            var policy = new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions()), StubWorkingDirPolicy.TestRunsRoot);
 
             // Capture
             var enforced = policy.IsEnforced;
@@ -205,7 +205,7 @@ namespace AQueen.Tests.Business.Run
         }
 
         private static WorkingDirPolicy PolicyFor(params string[] roots)
-            => new(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] }));
+            => new(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] }), StubWorkingDirPolicy.TestRunsRoot);
 
         // Symbolic links need Developer Mode/admin on Windows; a directory junction does
         // not, so fall back to `mklink /J`. Inconclusive (never a silent pass) when

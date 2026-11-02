@@ -161,6 +161,13 @@ namespace AQueen.App.Business.Run
                     RunErrorCodes.WorkingDirNotFound, $"workingDir does not exist: {workingDir}");
             }
 
+            // AB#820: never where the run's own records live, guard on or off.
+            if (workingDirPolicy.RunsRootRefusal(workingDir) is { } runsRootRefusal)
+            {
+                logger.LogWarning("Run start rejected: workingDir {WorkingDir}: {Reason}", LogText.Escape(workingDir), LogText.Escape(runsRootRefusal.Message));
+                return Result<RunAcceptedMessage>.Fail(runsRootRefusal.Code, runsRootRefusal.Message);
+            }
+
             // AB#808: the enum converter also binds integers, so an out-of-range number
             // would register a run that only fails later at dispatch. Reject it up front.
             if (requestedMode is { } runMode && !Enum.IsDefined(runMode))
