@@ -25,6 +25,7 @@ namespace AQueen.Tests.Engine
     [TestClass]
     public class IdeAntAskOwnerTests
     {
+        private string _sampleRoot;
         private string _fixtureDir;
         private string _calculatorPath;
         private string _originalCalculator;
@@ -33,7 +34,8 @@ namespace AQueen.Tests.Engine
         [TestInitialize]
         public void Setup()
         {
-            _fixtureDir = LocateFixture();
+            _sampleRoot = Path.Combine(Path.GetTempPath(), $"aqueen-sample-{Guid.NewGuid():N}");
+            _fixtureDir = SampleProjectCopy.Create(_sampleRoot);
             _calculatorPath = Path.Combine(_fixtureDir, "src", "Calculator.cs");
             _originalCalculator = File.ReadAllText(_calculatorPath);
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
@@ -42,7 +44,7 @@ namespace AQueen.Tests.Engine
         [TestCleanup]
         public void Cleanup()
         {
-            File.WriteAllText(_calculatorPath, _originalCalculator);
+            try { Directory.Delete(_sampleRoot, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             try { Directory.Delete(_runsRoot, recursive: true); } catch (IOException) { }
         }
 
