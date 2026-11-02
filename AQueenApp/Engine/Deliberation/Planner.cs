@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AQueen.App.Business.Run;
@@ -727,6 +728,35 @@ public sealed class Planner
             return new TestRootDiscovery(null, "access to part of the folder was denied", false);
         }
     }
+
+    // AB#829: whether workingDir holds a .sln, .slnx or .csproj of its own; build output and tool
+    // or cache folders (BuildArtifactDirs) are not walked. Null when the folder cannot be read.
+    internal static bool? HasDotNetProject(string workingDir)
+    {
+        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.None };
+        try
+        {
+            var projectFiles = new FileSystemEnumerable<string>(workingDir, (ref FileSystemEntry entry) => entry.ToFullPath(), options)
+            {
+                ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory && IsDotNetProjectFile(entry.FileName),
+                ShouldRecursePredicate = (ref FileSystemEntry entry) => !BuildArtifactDirs.Names.Contains(entry.FileName.ToString()),
+            };
+            return projectFiles.Any();
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsDotNetProjectFile(ReadOnlySpan<char> fileName)
+        => fileName.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith(".sln", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase);
 
     private sealed record DiscoveredProject(string CsprojPath, string RelativeDir, bool IsBuildOutput, bool IsTestByLayout);
 

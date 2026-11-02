@@ -989,6 +989,8 @@ function friendlyApiError(err) {
     return { field: 'folder', text: /required/i.test(message) ? 'Choose a folder.' : "This folder doesn't exist." };
   }
   if (code === 'ERRRUN004') return { field: 'folder', text: outsideRootsText(message) };
+  // AB#829: not a .NET project; the server's reason names what the folder holds instead.
+  if (code === 'ERRRUN031') return { field: 'folder', text: message };
   const busy = /has (\d+) pending or running task\(s\); its folder cannot change/.exec(message);
   if (busy) {
     const n = Number(busy[1]);

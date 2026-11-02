@@ -91,10 +91,15 @@ namespace AQueen.App.Business.Run
 
         // ADR-0025 D2 (AB#884): kind "add-feature" in a folder with no discoverable test project,
         // or one whose projects cannot be read, so the feature could never be proven (400).
+        // AB#829: also "fix-bug" in a folder with no test project, whose tests could never run (400).
         public const string NoTestProject = "ERRRUN028";
 
         // AB#875: the run's ledger does not verify, so its feature proof is not served (409).
         public const string ProofUnverified = "ERRRUN029";
+
+        // AB#829: the folder holds no .sln, .slnx or .csproj; only .NET projects can be built and
+        // tested, so any task there could never pass (400).
+        public const string NotDotNetProject = "ERRRUN031";
 
         public static bool IsShipRefusal(string code) => code is ShipRunActive or ShipNothingChanged or ShipNotGitRepo
             or ShipDetachedHead or ShipGitBusy or ShipNoCommit or ShipConfirmRequired or ShipFilesEdited or ShipFolderBusy
