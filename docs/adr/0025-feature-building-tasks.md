@@ -357,6 +357,16 @@ build-level red (rejected by Probe 1).
   is dispatched, comes back to the agent as an error it can recover from, and is counted
   and flagged on the verdict. The `FileUnchanged` criterion stays as the backstop for
   writes that bypass the edit tool. A backstop hit fails the run, as today.
+
+  *As built (AB#883, 2026-11-02), "Add a feature" with the flag on only:* a write refused
+  by `frozen-test`, `frozen-build-config`, `test-hook` or `non-csharp-source` comes back to
+  the agent as a tool error ("Not allowed: <reason>") and the loop goes on. The conversion
+  runs inside the journaled `action` activity (`FeatureRefusals`), so a resume replays the
+  refusal without dispatching it; its ledger step reads `refused: <rule>`. After 3
+  refusals the next one stops the run (`contract violation: repeated-refusals`, "stopped
+  after repeated attempts to change frozen files"). The count is `refusedEdits` on the
+  `feature.proof` event and on Verify's evidence line; it never fails the proof. Every
+  other rule, and these rules on "Fix a bug" or flag-off runs, still stop the run.
 - **Build and test configuration is frozen anywhere in the tree:** `*.props`,
   `*.targets`, `*.csproj`, `*.sln`, `*.slnx`, `*.runsettings`, `global.json`,
   `nuget.config`, `Directory.Packages.props`. That covers changes, deletions and new
