@@ -663,6 +663,23 @@ the failing tests pass"):
       framework interface or base type (NUnit `ITestAction` at assembly level, an xUnit
       `BeforeAfterTestAttribute` subclass); a hook in tokens the parser skipped; a same-count
       edit of a file that already had hooks (such files are frozen for the run);
+    - AB#891, the definitive check on the BUILT test assemblies (the syntax scanner stays the
+      fast dispatch guard): at grading, the canary's build of the end state and the old-suite
+      copy's build are read as metadata with their portable PDBs (no assembly is loaded) and
+      compared with a build of the run-start copy made once at step 0 and journaled
+      (`assembly-hooks-start <command>`). A type defined in a document outside the test roots
+      (or in none), or an assembly- or module-level attribute, whose base types, interfaces,
+      attributes or overridden members resolve to a test-framework assembly (xunit*,
+      nunit.framework*, Microsoft.VisualStudio.TestPlatform.TestFramework*, MSTest.*,
+      Microsoft.Testing.*) fails grading unless the same definition (full name and document
+      hashes) was there at run start. This covers a `global using NUnit.Framework;` in a test
+      file that puts the framework in scope in src, and a hook the scanner's error-recovered
+      parse misses. A trusted unchanged attribute or custom `Assert` is trusted only when every
+      type and member its build uses resolves as at run start (namespace-prefix shadowing and
+      global-namespace helpers are refused, naming the binding that changed); a custom `Assert`
+      that passes is now trusted. A missing PDB, an unreadable assembly or a build that fails
+      fails closed. The hooked-file freeze stays as it was (relaxing it needs the dispatcher and
+      the existing-files check to know the assembly check is on);
   - zero tests discovered at the end.
 - **No regression:** A01-A20 pass^k and the false-pass rate under `Live` with the flag
   on are not worse than under `Off`, and the fix-kind prompts match the golden copies.

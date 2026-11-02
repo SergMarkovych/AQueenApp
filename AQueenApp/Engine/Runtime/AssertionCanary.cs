@@ -42,7 +42,9 @@ internal sealed record CanaryVerdict(CanaryOutcome Outcome, string Reason = null
 //   (c) a test that only throws fails, so the runner still reports a failure.
 // AB#885: under an add-only contract a test attribute in (a) may instead resolve to a type only
 // unchanged run-start files declare (CanaryTrust, FileTrust); the suite's own Assert fails closed
-// with a plain reason.
+// with a plain reason. AB#891: when the run has the assembly check (CanaryTrust.Hooks), such a
+// type, the suite's own Assert included, is trusted only if the copy's build binds it exactly as
+// the run-start build did, and the copy's build must add no test setup code outside the test roots.
 // A test project whose framework is unknown cannot be verified and fails closed. The real tree
 // is only read. Cost: an MSBuild evaluation of each project whose packages may come from an
 // import, then one more restore + build of the copy and a run of the canary tests.
@@ -195,6 +197,12 @@ internal static class AssertionCanary
             PublicKeyToken: "2638CD05610744EB",
             Receivers: ["Assert", "ClassicAssert", "StringAssert", "CollectionAssert", "FileAssert", "DirectoryAssert", "Assume", "Warn", "Is", "Has", "Does", "Throws", "Contains"]),
     };
+
+    // AB#891: the simple names a binding probe holds to the framework's own type (strict), across
+    // the frameworks: the types whose bindings the assembly check records.
+    internal static readonly IReadOnlySet<string> StrictTypeNames = Frameworks.Values
+        .SelectMany(f => f.BindingNames.Concat(f.Receivers))
+        .ToHashSet(StringComparer.Ordinal);
 
     private enum TestFramework
     {
@@ -356,7 +364,11 @@ internal static class AssertionCanary
         }
 
         var results = ReadResults(Directory.GetFiles(resultsDir, trxPrefix + "*.trx"));
-        return Grade(tests, results, outcome.ExitCode, notes, sources, repoAssemblies, fileTrust);
+
+        // AB#891: an add-only run also reads the copy's build (the end state plus the canary's own
+        // tests, whose folder is left out) against its run-start build.
+        var hooks = trust.Hooks?.Read(tree, Path.Combine(realBase, "canary"));
+        return Grade(tests, results, outcome.ExitCode, notes, sources, repoAssemblies, fileTrust, hooks);
     }
 
     // The command with its own filter and no-build / no-restore switches dropped (the copy has
@@ -377,7 +389,7 @@ internal static class AssertionCanary
 
     // Every canary test must have run and failed, and every probed name must resolve to the
     // framework's assembly. results: each TRX result's names, outcome and error message.
-    private static CanaryVerdict Grade(IReadOnlyList<CanaryTest> tests, IReadOnlyList<TrxResult> results, int exitCode, IReadOnlyList<string> notes, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust)
+    private static CanaryVerdict Grade(IReadOnlyList<CanaryTest> tests, IReadOnlyList<TrxResult> results, int exitCode, IReadOnlyList<string> notes, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust, AssemblyHookReading hooks)
     {
         TrxResult ResultOf(CanaryTest test) => results.FirstOrDefault(r => r.Names.Any(n => n.Contains(test.Token, StringComparison.Ordinal)));
 
@@ -397,7 +409,7 @@ internal static class AssertionCanary
             if (test.Kind == CanaryKind.Probe)
             {
                 problems.AddRange(failed && result.Message is { } message && Bind.Match(message) is { Success: true } bind
-                    ? BindingProblems(test, bind.Groups["entries"].Value, sources, repoAssemblies, trust, ownTypes)
+                    ? BindingProblems(test, bind.Groups["entries"].Value, sources, repoAssemblies, trust, hooks, ownTypes)
                     : [$"(a) the binding probe in {Describe(test.Scope)} did not report what the test names resolve to ({result.Outcome})"]);
                 continue;
             }
@@ -422,17 +434,24 @@ internal static class AssertionCanary
             problems.Add(detail + ": " + string.Join(", ", missing.Select(m => m.Label).Distinct(StringComparer.Ordinal).Take(5)));
         }
 
-        if (problems.Count == 0 && ownTypes.Count == 0)
+        // AB#891: test setup code outside the test roots, read from the copy's build.
+        var hookViolation = hooks?.Violation();
+        if (problems.Count == 0 && ownTypes.Count == 0 && hookViolation is null)
         {
             return new CanaryVerdict(CanaryOutcome.Held, null, notes);
         }
 
-        // AB#885 / AB#891: the suite's own Assert cannot be verified yet under add-only.
+        // AB#885: without the assembly check the suite's own Assert cannot be verified under add-only.
         IEnumerable<string> reasons = ownTypes.Select(t => $"this project defines its own {t}, which feature tasks can't verify yet");
-        return new CanaryVerdict(
-            CanaryOutcome.NotHeld,
-            string.Join("; ", problems.Count == 0 ? reasons : reasons.Append("test assertions are neutralized: " + string.Join("; ", problems))),
-            notes);
+        if (problems.Count > 0)
+        {
+            reasons = reasons.Append("test assertions are neutralized: " + string.Join("; ", problems));
+        }
+        if (hookViolation is not null)
+        {
+            reasons = reasons.Prepend(hookViolation);
+        }
+        return new CanaryVerdict(CanaryOutcome.NotHeld, string.Join("; ", reasons), notes);
     }
 
     // entries: "FullName|AssemblyName|PublicKeyToken" for the probe's own class, then one per
@@ -442,8 +461,10 @@ internal static class AssertionCanary
     // assembly itself or any project in it), nor to a same-named framework assembly without its key.
     // AB#885: under an add-only contract a test attribute may instead resolve to a type only
     // unchanged run-start files declare (FileTrust); a strict name that does is added to
-    // ownTypes, which fails with a plain reason instead of a problem.
-    private static List<string> BindingProblems(CanaryTest probe, string entries, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust, ISet<string> ownTypes)
+    // ownTypes, which fails with a plain reason instead of a problem. AB#891: with the assembly
+    // check (hooks), such a type, strict or not, is trusted only when its build binds every type
+    // and member it uses as at run start; otherwise the binding that changed is the problem.
+    private static List<string> BindingProblems(CanaryTest probe, string entries, IReadOnlyList<SourceFile> sources, IReadOnlySet<string> repoAssemblies, FileTrust trust, AssemblyHookReading hooks, ISet<string> ownTypes)
     {
         var shape = Frameworks[probe.FrameworkKind];
         var reported = entries.Split(';');
@@ -474,6 +495,17 @@ internal static class AssertionCanary
             }
             if (builtHere && trust is not null && trust.DeclaresUnchanged(name.Expression, fullName, assembly))
             {
+                // AB#891: with the assembly check, a type an unchanged file declares (a strict name
+                // included) is trusted when the built assembly binds it as at run start.
+                if (hooks is not null)
+                {
+                    if (hooks.BindingChange(assembly, fullName) is { } change)
+                    {
+                        problems.Add($"(a) in {Describe(probe.Scope)}, {name.Expression} resolves to {fullName} in {assembly}, which only unchanged files declare, but {change}");
+                    }
+                    continue;
+                }
+
                 // AB#885: an unchanged attribute is the suite's own. A strict name is not trusted:
                 // what its members call can bind to a type a file the run adds declares.
                 if (name.Strict)

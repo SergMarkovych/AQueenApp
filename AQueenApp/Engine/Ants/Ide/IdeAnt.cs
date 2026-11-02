@@ -95,6 +95,10 @@ public sealed class IdeAnt : IExecutionAnt
     // sealed with.
     internal const string TaskKindSealKind = "task-kind-seal";
 
+    // AB#891: the journal kind (at step 0) of an add-only run's run-start assembly facts, suffixed with
+    // the test command (TreeGeneration.JournalKindOf at the first generation).
+    internal const string AssemblyHooksStartKind = "assembly-hooks-start ";
+
     private const string Gate1ActorId = "gate1";
     private const string Gate1Tool = "gate_verdict";
 
@@ -146,6 +150,9 @@ public sealed class IdeAnt : IExecutionAnt
     // as for every run before it). Asked once per run whether it applies.
     private readonly IFeatureProof? _featureProof;
 
+    // AB#891: the assembly check of an add-only run (null: none, as for every run before it).
+    private readonly IAssemblyHookCheck? _assemblyHooks;
+
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
     // (the pure-spine path stays byte-identical — the delegate is never called).
@@ -184,10 +191,11 @@ public sealed class IdeAnt : IExecutionAnt
         IRunStartBaseline? runStartBaseline = null,
         IAntPromptTemplateResolver? promptTemplates = null,
         ITestEditPolicy? testEditPolicy = null,
-        IFeatureProof? featureProof = null)
+        IFeatureProof? featureProof = null,
+        IAssemblyHookCheck? assemblyHookCheck = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
             inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
-            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline, promptTemplates, testEditPolicy, featureProof)
+            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline, promptTemplates, testEditPolicy, featureProof, assemblyHookCheck)
     {
     }
 
@@ -247,7 +255,8 @@ public sealed class IdeAnt : IExecutionAnt
         IRunStartBaseline? runStartBaseline = null,
         IAntPromptTemplateResolver? promptTemplates = null,
         ITestEditPolicy? testEditPolicy = null,
-        IFeatureProof? featureProof = null)
+        IFeatureProof? featureProof = null,
+        IAssemblyHookCheck? assemblyHookCheck = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -274,6 +283,7 @@ public sealed class IdeAnt : IExecutionAnt
         _prompts = promptTemplates ?? FixBugPrompts.Instance;
         _testEditPolicy = testEditPolicy;
         _featureProof = featureProof;
+        _assemblyHooks = assemblyHookCheck;
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -361,6 +371,33 @@ public sealed class IdeAnt : IExecutionAnt
         catch (JournalVerificationException) when (!journal.Contains(0, RunStartFilesKind))
         {
             return null;
+        }
+    }
+
+    // AB#891: an add-only run's assembly check, with the run-start facts journaled at step 0 (a
+    // build of a copy of the run-start tree) and replayed afterwards; null for any other run or
+    // without the check. A run that started before this capture existed has none, and fails
+    // closed at grading.
+    private async Task<AssemblyHookGate?> AssemblyHookGateAsync(RunJournalContext journal, ExecutionContract contract, CancellationToken ct)
+    {
+        var roots = TestEditRules.RootsOf(contract);
+        if (_assemblyHooks is null || roots is null)
+        {
+            return null;
+        }
+
+        var command = contract.Environment.TestCommand;
+        var kind = new TreeGeneration().JournalKindOf(AssemblyHooksStartKind, command, 0);
+        try
+        {
+            var (facts, _) = await journal
+                .RunStartActivityAsync(kind, t => _assemblyHooks.CaptureRunStartAsync(command, contract.Environment.WorkingDir, roots, _criterionRunTimeout, t), ct)
+                .ConfigureAwait(false);
+            return new AssemblyHookGate(_assemblyHooks, facts, roots);
+        }
+        catch (JournalVerificationException) when (!journal.Contains(0, kind))
+        {
+            return new AssemblyHookGate(_assemblyHooks, AssemblyHookFacts.Unavailable("the run did not record them when it started"), roots);
         }
     }
 
@@ -482,7 +519,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline));
+        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(journal, contract, ct).ConfigureAwait(false));
         var criteria = await EvaluateCriteriaAsync(contract, liveCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
         feature?.TrackAfterLoop(liveCommands);
 
@@ -572,7 +609,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline));
+        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(escalationJournal, contract, ct).ConfigureAwait(false));
         var criteria = await EvaluateCriteriaAsync(contract, liveCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
         feature?.TrackAfterLoop(liveCommands);
 
@@ -666,6 +703,9 @@ public sealed class IdeAnt : IExecutionAnt
             feature.RunStartFiles = await RunStartFilesAsync(journal, workingDir, ct).ConfigureAwait(false);
         }
 
+        // AB#891: an add-only run's run-start assembly facts, journaled before the run starts.
+        var hooks = await AssemblyHookGateAsync(journal, contract, ct).ConfigureAwait(false);
+
         // AB#849: the step-0 captures are journaled; mark on the signed ledger, with the journal
         // head, that the run has started, before any step-1 activity can run edited code.
         await _runStore.MarkRunStartedAsync(contract, ct).ConfigureAwait(false);
@@ -690,7 +730,7 @@ public sealed class IdeAnt : IExecutionAnt
 
         // AB#881: the tree generation lastTestExitCode was recorded at.
         var lastTestExitCodeGeneration = treeGeneration.Value;
-        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits);
+        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks);
         feature?.Track(criterionCommands);
 
         var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
@@ -1128,7 +1168,7 @@ public sealed class IdeAnt : IExecutionAnt
             // command runs no longer describe it.
             if (!IsReadOnlyAction(action.Kind))
             {
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks);
                 feature?.Track(criterionCommands);
             }
 
@@ -1160,7 +1200,7 @@ public sealed class IdeAnt : IExecutionAnt
                     .ConfigureAwait(false);
                 lastTestExitCode = verifyResult.ExitCode;
                 lastTestExitCodeGeneration = treeGeneration.Value;
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks);
                 feature?.Track(criterionCommands);
                 var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
@@ -1684,7 +1724,8 @@ public sealed class IdeAnt : IExecutionAnt
         Func<TimeSpan> runTimeout,
         TestSuiteBaseline suite,
         TreeGeneration generation,
-        TestEditSnapshot testEdits)
+        TestEditSnapshot testEdits,
+        AssemblyHookGate? hooks)
     {
         var workingDir = contract.Environment.WorkingDir;
         var madeAt = generation.Value;
@@ -1695,7 +1736,7 @@ public sealed class IdeAnt : IExecutionAnt
             {
                 var (run, _) = await journal
                     .RunActivityAsync(step, generation.JournalKindOf(OldSuiteRunKind, command, madeAt),
-                        t => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, runTimeout(), t), token)
+                        t => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, hooks, runTimeout(), t), token)
                     .ConfigureAwait(false);
                 return run;
             };
@@ -1710,7 +1751,7 @@ public sealed class IdeAnt : IExecutionAnt
         {
             var (canary, _) = await journal
                 .RunActivityAsync(step, generation.JournalKindOf(AssertionCanaryKind, command, madeAt),
-                    t => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits), runTimeout(), t), token)
+                    t => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits).WithHooks(hooks), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
         }, generation, testExitCode.Generation, oldSuite);
@@ -1730,16 +1771,16 @@ public sealed class IdeAnt : IExecutionAnt
             ct);
 
     // Terminal re-verify and escalation run after the loop, bounded by the cap alone.
-    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite, TestEditSnapshot testEdits)
+    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite, TestEditSnapshot testEdits, AssemblyHookGate? hooks)
     {
         var workingDir = contract.Environment.WorkingDir;
         var testRoots = TestEditRules.RootsOf(contract);
         return CriterionCommands.For(contract, testExitCode,
             (command, token) => CriterionCommands.RunAsync(_launcher, command, workingDir, _criterionRunTimeout, token), suite,
-            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits), _criterionRunTimeout, token),
+            (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits).WithHooks(hooks), _criterionRunTimeout, token),
             oldSuite: testRoots is null
                 ? null
-                : (command, token) => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, _criterionRunTimeout, token));
+                : (command, token) => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, hooks, _criterionRunTimeout, token));
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
