@@ -244,6 +244,32 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         }
 
+        // AB#875: only a feature run asks for its proof, through api() (getOnce), and Verify shows
+        // its plain evidence line under the checks.
+        [TestMethod]
+        public async Task GetAppJs_FeatureRunShowsItsProofEvidence_ThroughApi()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+            var html = await _client.GetStringAsync(new Uri("/", UriKind.Relative));
+
+            // Assert
+            StringAssert.Contains(script, "if (isFeatureRun(state.run) && (coreWanted || proofPending(state))) wants.proof = getOnce(runPath(id, '/proof'));");
+            StringAssert.Contains(script, "(each failed before your change and passes now)");
+            StringAssert.Contains(script, "built, tests pass, red half unavailable: ");
+            StringAssert.Contains(html, "id=\"verify-evidence\"");
+        }
+
+        [TestMethod]
+        public async Task GetProof_UnknownRun_Returns404()
+        {
+            // Act
+            var response = await _client.GetAsync(new Uri($"/api/runs/{UnknownRunId}/proof", UriKind.Relative));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        }
+
         [TestMethod]
         public async Task PostAnswer_UnknownRun_Returns404()
         {

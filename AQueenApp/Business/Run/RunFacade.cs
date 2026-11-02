@@ -490,6 +490,28 @@ namespace AQueen.App.Business.Run
             return Result<IReadOnlyList<ExecutionLedgerEntry>>.Ok(entries);
         }
 
+        public async Task<Result<FeatureProofRecord>> GetFeatureProofAsync(string runId, CancellationToken ct = default)
+        {
+            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
+            {
+                return Result<FeatureProofRecord>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
+            }
+
+            try
+            {
+                var proof = await runStore.ReadFeatureProofAsync(runUlid, ct).ConfigureAwait(false);
+                return proof is null
+                    ? Result<FeatureProofRecord>.Fail(RunErrorCodes.NotAvailable, $"run {runId} has no feature proof.")
+                    : Result<FeatureProofRecord>.Ok(proof);
+            }
+            catch (LedgerChainVerificationException ex)
+            {
+                logger.LogWarning(ex, "Ledger of run {RunId} does not verify; its feature proof is not served.", runId);
+                return Result<FeatureProofRecord>.Fail(RunErrorCodes.ProofUnverified,
+                    "This task's records do not verify, so its test proof is not shown.");
+            }
+        }
+
         public async Task<Result<RunContractMessage>> GetContractAsync(string runId, CancellationToken ct = default)
         {
             if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)

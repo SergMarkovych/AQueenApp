@@ -200,7 +200,7 @@ namespace AQueen.Tests.Engine
                 new SuccessCriterion("hidden-guard", "holdout guard text", new ExitCodeCheck(FailingCommand, 0), Holdout: true),
             ];
 
-            public static IdeAnt Ant(IModelGateway gateway, RunStore runStore, CapturingDelegate escalation, IAntPromptTemplateResolver prompts = null)
+            public static IdeAnt Ant(IModelGateway gateway, RunStore runStore, CapturingDelegate escalation, IAntPromptTemplateResolver prompts = null, IFeatureProof featureProof = null)
                 => new(
                     gateway,
                     Dispatcher(),
@@ -212,7 +212,8 @@ namespace AQueen.Tests.Engine
                     TimeSpan.FromSeconds(30),
                     escalation,
                     new EscalationSettings { Enabled = true },
-                    promptTemplates: prompts);
+                    promptTemplates: prompts,
+                    featureProof: featureProof);
 
             public static IAntPromptTemplateResolver Prompts(TaskKind storedKind, bool featureTasksEnabled)
                 => new AntPromptTemplateResolver(

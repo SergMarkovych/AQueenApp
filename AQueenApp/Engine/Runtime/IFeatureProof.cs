@@ -1,0 +1,57 @@
+using AQueen.Types.Contracts;
+using AQueen.Types.Ledger;
+
+namespace AQueen.App.Engine.Runtime;
+
+// ADR-0025 D1 (AB#875): the per-test red-then-green proof of an "Add a feature" run. The one
+// place that decides whether a run is proven this way; IdeAnt asks it once per run and calls it
+// when the run would succeed. No model is called anywhere in it. Singleton: stateless over its
+// dependencies; per-run state (the memo of test runs) travels in the request.
+public interface IFeatureProof
+{
+    // True for an "Add a feature" run while FeatureTasks:Enabled is on whose contract lets it add
+    // tests (ITestEditPolicy.AllowsNewTests). False for every other run: they get no proof step.
+    bool AppliesTo(ExecutionContract contract);
+
+    // The criteria the agent must map new tests to: the producer-visible machine criteria that
+    // run a test command, other than the old-suite check; when there is none, the old-suite
+    // check itself stands for the goal, so a feature always needs one test that shows it.
+    IReadOnlyList<SuccessCriterion> ProvableCriteria(ExecutionContract contract);
+
+    // Runs each mapped test alone on the run-start code plus the run's new test files (red), and
+    // on the end state (green), and says which criteria that proves. Never throws for what the
+    // run did; a run that cannot be proven is recorded as unproven with the reason.
+    Task<FeatureProofRecord> ProveAsync(FeatureProofRequest request, CancellationToken ct);
+}
+
+// Mapping: the agent's last map_tests, null when it never called it. RunStart: the run's one
+// run-start capture (IRunStartBaseline); its test ids say which tests are new. Snapshot: the
+// run-start snapshot of the test roots (which files the run added). Criteria: the run's graded
+// criteria. OldSuite: the AB#874 old-suite result of that grading. RunTimeout: the cap on each
+// test run. Memo: the run's memo of test runs per tree generation.
+public sealed record FeatureProofRequest(
+    ExecutionContract Contract,
+    TestMapping Mapping,
+    RunStartBaseline RunStart,
+    TestEditSnapshot Snapshot,
+    IReadOnlyList<CriterionResult> Criteria,
+    OldSuiteProof OldSuite,
+    TimeSpan RunTimeout,
+    FeatureProofMemo Memo);
+
+// AB#875: the red and green runs of one run, memoized per tree generation like the canary and
+// old-suite runs (TreeMemo): a test graded twice on one tree runs once.
+public sealed class FeatureProofMemo
+{
+    internal FeatureProofMemo(TreeGeneration generation)
+    {
+        ArgumentNullException.ThrowIfNull(generation);
+        Runs = new TreeMemo<SingleTestOutcome>(generation);
+        Builds = new TreeMemo<string>(generation);
+    }
+
+    internal TreeMemo<SingleTestOutcome> Runs { get; }
+
+    // Why the run-start code with the new tests did not build ("" when it built).
+    internal TreeMemo<string> Builds { get; }
+}

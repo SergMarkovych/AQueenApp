@@ -14,6 +14,11 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
         "- Add new tests that prove each criterion. Put them in new test files (create_file). "
         + "Do not edit or delete existing tests.\n";
 
+    // AB#875: the structured mapping the proof checks test by test.
+    private const string MapTestsRule =
+        "- Before you finish, call map_tests to say which of your new tests prove each criterion, by full name "
+        + "(Namespace.Class.Method). Each must fail an assertion on the code as it was before your change and pass after it.\n";
+
     private const string FrozenTestsRules =
         "- The tests are fixed for this task. Do not add, edit or delete tests; build the change in the source files.\n";
 
@@ -45,6 +50,7 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
             + (testsCanBeAdded ? NewTestsRules : FrozenTestsRules)
             + "- Keep the change small and within the goal. Do NOT modify unrelated methods or files.\n"
             + "- Make each change with a tool call — do not describe it in prose.\n"
+            + (testsCanBeAdded ? MapTestsRule : string.Empty)
             + "- When every criterion is met and the tests pass, reply with a short summary of what you built"
             + (testsCanBeAdded ? " and which tests prove each criterion" : string.Empty)
             + ", and NO tool call.\n"

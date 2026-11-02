@@ -777,6 +777,19 @@ change, when either of these happens:
    project files. The assertion canary (AB#868, `c925d70`): `tests-pass` fails when the
    tests' `Assert` or test attributes do not resolve to the framework's own assembly. The
    rest of this phase, and the flag itself, are not built.
+
+   *As built (AB#875 part 1, 2026-11-01), "Add a feature" with the flag on only:* the agent
+   maps tests to criteria with a `map_tests` tool (offered only on those runs; the last call
+   counts, and the run converges only once it has mapped). `IFeatureProof` runs each mapped
+   test alone (`--filter FullyQualifiedName=<id>`, TRX) on the end state (green) and on a host
+   copy of the run-start code plus only the run's new test files (red, method `old-code`). Red
+   is an assertion failure only (AD-3); error-red, not-run and a red copy that does not build
+   ("new tests need the new code (shim not built yet, AB#890)") leave the criterion unproven,
+   which fails it with "built, tests pass, red half unavailable: <reason>". The proof is one
+   `feature.proof` control-plane ledger event per grading, journaled under
+   `TreeGeneration.JournalKindOf("feature-proof ", ...)`, served by `GET /api/runs/{id}/proof`
+   from the verified ledger, and shown as Verify's evidence line. The shim and per-test
+   coverage are AB#890; `Judged` prose criteria are AB#876.
 3. **Requirements, only after FB2 is Accepted on the bench.**
    - The async preview job and its signed record, and the user story with acceptance
      criteria.

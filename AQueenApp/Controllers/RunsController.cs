@@ -146,6 +146,16 @@ namespace AQueen.App.Controllers
             return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
         }
 
+        // GET /api/runs/{runId}/proof — a feature run's per-test proof (AB#875), from the verified
+        // ledger. 200, 204 none (every run but a proven feature run), 404 unknown run, 409 the
+        // ledger does not verify.
+        [HttpGet("{runId}/proof")]
+        public async Task<IActionResult> GetFeatureProof(string runId, CancellationToken ct)
+        {
+            var result = await runFacade.GetFeatureProofAsync(runId, ct).ConfigureAwait(false);
+            return result.IsSuccess ? Ok(result.Value) : ToErrorResult(result.Error);
+        }
+
         // GET /api/runs/{runId}/diff — the run's file changes.
         // 200, 204 not captured yet, 404 unknown run.
         [HttpGet("{runId}/diff")]
@@ -227,6 +237,7 @@ namespace AQueen.App.Controllers
             RunErrorCodes.Conflict => Conflict(error),
             RunErrorCodes.OwnerChannelOnly => StatusCode(StatusCodes.Status403Forbidden, error),
             RunErrorCodes.NotAvailable => NoContent(),
+            RunErrorCodes.ProofUnverified => Conflict(error),
             { } code when RunErrorCodes.IsShipRefusal(code) => Conflict(error),
             _ => BadRequest(error),
         };

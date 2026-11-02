@@ -425,6 +425,60 @@ public sealed class RunStore
             ct).ConfigureAwait(false);
     }
 
+    // ADR-0025 D1 (AB#875): appends the proof of a feature run as one control-plane event
+    // (ControlPlaneLedger.FeatureProof). Called from inside the journaled proof activity, so a
+    // resume replays the journal instead of calling it; a proof already on the verified ledger
+    // under the same (journal kind, step) is not appended again (a kill between this append and
+    // the journal line). Returns false then.
+    public async Task<bool> AppendFeatureProofAsync(ExecutionContract contract, FeatureProofRecord record, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        ArgumentNullException.ThrowIfNull(record);
+        ArgumentException.ThrowIfNullOrEmpty(record.JournalKind);
+        var ledger = await ReadLedgerAsync(contract.RunId, ct).ConfigureAwait(false);
+        if (FeatureProofsOf(ledger).Any(p => p.Step == record.Step && string.Equals(p.JournalKind, record.JournalKind, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        var payload = JsonSerializer.SerializeToElement(record, AQueenJson.Options);
+        var now = DateTimeOffset.UtcNow;
+        await AppendLedgerEntryAsync(
+            new ExecutionLedgerEntry(
+                EntryId: Ulid.New(),
+                RunId: contract.RunId,
+                TaskId: contract.TaskId,
+                ContractId: contract.ContractId,
+                StepNumber: ControlPlaneLedger.StepNumber,
+                ActorId: ControlPlaneLedger.RunActorId,
+                ObservedState: new Observation(ControlPlaneLedger.FeatureProof, payload),
+                Interpretation: new Interpretation(record.AllProven ? "feature proven" : "feature not proven", []),
+                ChosenAction: new AgentAction(ActionKind.RunTests, payload),
+                RejectedActions: [],
+                ExpectedResult: new Expectation(ControlPlaneLedger.FeatureProof, payload),
+                ActualResult: new ActionResult(ActionResultStatus.Ok, payload, null, 0),
+                VerificationResult: new Verification(record.AllProven ? VerificationStatus.Pass : VerificationStatus.Fail, "feature proof", []),
+                Confidence: 1m,
+                Usage: new ModelUsage(0, 0, 0, 0, new Money("USD", "0.000000")),
+                StartedAt: now,
+                FinishedAt: now),
+            ct).ConfigureAwait(false);
+        return true;
+    }
+
+    // AB#875: the run's latest feature proof, read only from the verified ledger (a ledger that
+    // does not verify throws LedgerChainVerificationException); null when it has none.
+    public async Task<FeatureProofRecord?> ReadFeatureProofAsync(Ulid runId, CancellationToken ct)
+        => FeatureProofsOf(await ReadLedgerAsync(runId, ct).ConfigureAwait(false)).LastOrDefault();
+
+    private static IEnumerable<FeatureProofRecord> FeatureProofsOf(IEnumerable<ExecutionLedgerEntry> ledger)
+        => ledger
+            .Where(e => ControlPlaneLedger.IsControlPlane(e)
+                && string.Equals(e.ActorId, ControlPlaneLedger.RunActorId, StringComparison.Ordinal)
+                && string.Equals(e.ObservedState?.SchemaRef, ControlPlaneLedger.FeatureProof, StringComparison.Ordinal))
+            .Select(e => e.ObservedState.Payload.Deserialize<FeatureProofRecord>(AQueenJson.Options))
+            .OfType<FeatureProofRecord>();
+
     private static bool IsRunStartedMarker(ExecutionLedgerEntry entry)
         => entry.EntryHmac is not null
             && string.Equals(entry.ActorId, ControlPlaneLedger.RunActorId, StringComparison.Ordinal)

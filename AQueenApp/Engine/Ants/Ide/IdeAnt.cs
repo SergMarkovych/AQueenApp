@@ -87,6 +87,10 @@ public sealed class IdeAnt : IExecutionAnt
     // an add-only run added), suffixed with the command.
     private const string OldSuiteRunKind = "old-suite-run ";
 
+    // AB#875: the journal kind of a feature run's proof (FeatureProof), suffixed with the test
+    // command and, after a later tree generation, the generation (TreeGeneration.JournalKindOf).
+    internal const string FeatureProofKind = "feature-proof ";
+
     // ADR-0025 D2: the journal kind (at step 0) of the task kind and prompt template the run is
     // sealed with.
     internal const string TaskKindSealKind = "task-kind-seal";
@@ -138,6 +142,10 @@ public sealed class IdeAnt : IExecutionAnt
     // ADR-0025 AD-1: whether the contract lets the run add tests (null: the contract alone says).
     private readonly ITestEditPolicy? _testEditPolicy;
 
+    // ADR-0025 D1 (AB#875): the per-test red-then-green proof of a feature run (null: no proof,
+    // as for every run before it). Asked once per run whether it applies.
+    private readonly IFeatureProof? _featureProof;
+
     // AB#546 last-resort escalation. Optional: when _delegate is null or
     // _escalation.Enabled is false, RunAsync is a pure pass-through of RunCoreAsync
     // (the pure-spine path stays byte-identical — the delegate is never called).
@@ -175,10 +183,11 @@ public sealed class IdeAnt : IExecutionAnt
         IKnownTestsLister? knownTestsLister = null,
         IRunStartBaseline? runStartBaseline = null,
         IAntPromptTemplateResolver? promptTemplates = null,
-        ITestEditPolicy? testEditPolicy = null)
+        ITestEditPolicy? testEditPolicy = null,
+        IFeatureProof? featureProof = null)
         : this(gateway, dispatcher, runStore, TimeProvider.System, approvalGate, approvalOptions?.Value,
             inputAwaiter, AnswerTimeoutFrom(inboxOptions?.Value), escalationDelegate, escalationOptions?.Value, compensator,
-            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline, promptTemplates, testEditPolicy)
+            phaseRecorder, budgetOptions?.Value.CriterionRunTimeout, processLauncher, knownTestsLister, runStartBaseline, promptTemplates, testEditPolicy, featureProof)
     {
     }
 
@@ -237,7 +246,8 @@ public sealed class IdeAnt : IExecutionAnt
         IKnownTestsLister? knownTestsLister = null,
         IRunStartBaseline? runStartBaseline = null,
         IAntPromptTemplateResolver? promptTemplates = null,
-        ITestEditPolicy? testEditPolicy = null)
+        ITestEditPolicy? testEditPolicy = null,
+        IFeatureProof? featureProof = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -263,6 +273,7 @@ public sealed class IdeAnt : IExecutionAnt
             runStore, _launcher, knownTestsLister ?? new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, _launcher), _criterionRunTimeout);
         _prompts = promptTemplates ?? FixBugPrompts.Instance;
         _testEditPolicy = testEditPolicy;
+        _featureProof = featureProof;
     }
 
     private static readonly TimeSpan DefaultAnswerTimeout = TimeSpan.FromSeconds(new InboxConsumerOptions().AnswerTimeoutSeconds);
@@ -289,13 +300,20 @@ public sealed class IdeAnt : IExecutionAnt
         ArgumentNullException.ThrowIfNull(contract);
 
         var prompts = await SealedPromptsAsync(contract, ct).ConfigureAwait(false);
-        var coreResult = await RunCoreAsync(contract, recall, prompts, inlineCritic: lane != GovernanceLane.Light, ct).ConfigureAwait(false);
+
+        // ADR-0025 D1 (AB#875): null for every run but a feature run the proof applies to.
+        var feature = _featureProof is not null && _featureProof.AppliesTo(contract) ? new FeatureRun(_featureProof, contract) : null;
+        var coreResult = await RunCoreAsync(contract, recall, prompts, inlineCritic: lane != GovernanceLane.Light, feature, ct).ConfigureAwait(false);
 
         // ADR-0021 D3: a pause is not an end, so nothing that finalizes a run (terminal
         // re-verify, escalation) runs on it, whatever the escalation config lists.
-        if (coreResult.Result == OutcomeResult.Success || coreResult.Pause is not null)
+        if (coreResult.Pause is not null)
         {
             return coreResult;
+        }
+        if (coreResult.Result == OutcomeResult.Success)
+        {
+            return await ProvenAsync(contract, coreResult, feature, ct).ConfigureAwait(false);
         }
 
         // AB#725 Part B: terminal ground-truth re-verification. The in-loop spine
@@ -308,10 +326,10 @@ public sealed class IdeAnt : IExecutionAnt
         // Cheaper than escalation, so it runs first; a real pass short-circuits.
         if (IsTerminalReverifyEligible(coreResult))
         {
-            var reverified = await TryTerminalReverifyAsync(contract, coreResult, ct).ConfigureAwait(false);
+            var reverified = await TryTerminalReverifyAsync(contract, coreResult, feature, ct).ConfigureAwait(false);
             if (reverified.Result == OutcomeResult.Success)
             {
-                return reverified;
+                return await ProvenAsync(contract, reverified, feature, ct).ConfigureAwait(false);
             }
         }
 
@@ -320,7 +338,40 @@ public sealed class IdeAnt : IExecutionAnt
             return coreResult;
         }
 
-        return await TryEscalateAsync(contract, coreResult, prompts, ct).ConfigureAwait(false);
+        var escalated = await TryEscalateAsync(contract, coreResult, prompts, feature, ct).ConfigureAwait(false);
+        return escalated.Result == OutcomeResult.Success
+            ? await ProvenAsync(contract, escalated, feature, ct).ConfigureAwait(false)
+            : escalated;
+    }
+
+    // ADR-0025 D1 (AB#875): a feature run that would succeed is proven per test once, as one
+    // journaled activity keyed by the step it ended at and TreeGeneration.JournalKindOf, so a
+    // resume replays the proof (and its ledger event) instead of running or appending it again.
+    // A criterion left unproven fails with its reason; the Ant still reports Success (built,
+    // tests pass), and the Queen's criteria reconciliation keeps the run from being accepted.
+    private async Task<AntRunResult> ProvenAsync(ExecutionContract contract, AntRunResult result, FeatureRun? feature, CancellationToken ct)
+    {
+        if (feature is null || feature.Generation is null)
+        {
+            return result;
+        }
+
+        var journal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
+        var start = await RunStartAsync(contract, ct).ConfigureAwait(false);
+        var kind = feature.Generation.JournalKindOf(FeatureProofKind, contract.Environment.TestCommand, feature.MadeAt);
+        var step = result.TotalSteps;
+        var (record, _) = await journal
+            .RunActivityAsync(step, kind, async token =>
+            {
+                var request = new FeatureProofRequest(
+                    contract, feature.Mapping, start, feature.Snapshot, result.SuccessCriteria, feature.OldSuite(result.SuccessCriteria), _criterionRunTimeout, feature.Memo);
+                var proof = await feature.Proof.ProveAsync(request, token).ConfigureAwait(false) with { JournalKind = kind, Step = step };
+                await _runStore.AppendFeatureProofAsync(contract, proof, token).ConfigureAwait(false);
+                return proof;
+            }, ct)
+            .ConfigureAwait(false);
+
+        return result with { SuccessCriteria = FeatureProof.Apply(result.SuccessCriteria, record) };
     }
 
     // ADR-0025 D2: the task kind is chosen once, on the run's first pass, and journaled at step 0
@@ -388,6 +439,7 @@ public sealed class IdeAnt : IExecutionAnt
     private async Task<AntRunResult> TryTerminalReverifyAsync(
         ExecutionContract contract,
         AntRunResult walledResult,
+        FeatureRun? feature,
         CancellationToken ct)
     {
         if (contract.SuccessCriteria.Count == 0
@@ -410,7 +462,9 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline)), testBaseline, workingDir, ct).ConfigureAwait(false);
+        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline));
+        var criteria = await EvaluateCriteriaAsync(contract, liveCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
+        feature?.TrackAfterLoop(liveCommands);
 
         if (!AllPass(criteria))
         {
@@ -456,6 +510,7 @@ public sealed class IdeAnt : IExecutionAnt
         ExecutionContract contract,
         AntRunResult walledResult,
         IAntPromptTemplate prompts,
+        FeatureRun? feature,
         CancellationToken ct)
     {
         var workingDir = contract.Environment.WorkingDir;
@@ -497,7 +552,9 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var criteria = await EvaluateCriteriaAsync(contract, LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline)), testBaseline, workingDir, ct).ConfigureAwait(false);
+        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline));
+        var criteria = await EvaluateCriteriaAsync(contract, liveCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
+        feature?.TrackAfterLoop(liveCommands);
 
         if (!AllPass(criteria))
         {
@@ -528,11 +585,11 @@ public sealed class IdeAnt : IExecutionAnt
     // Every exit of the step loop (each Stop and Success) returns through here, so the
     // shadow-mode progress measurement and the claim-then-stall signal land on all of
     // them without threading the trackers into each result builder.
-    private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, RecallContext? recall, IAntPromptTemplate prompts, bool inlineCritic, CancellationToken ct)
+    private async Task<AntRunResult> RunCoreAsync(ExecutionContract contract, RecallContext? recall, IAntPromptTemplate prompts, bool inlineCritic, FeatureRun? feature, CancellationToken ct)
     {
         var progress = new ProgressTracker();
         var claim = new CompletionClaimTracker();
-        var result = await RunStepsAsync(contract, recall, prompts, progress, claim, inlineCritic, ct).ConfigureAwait(false);
+        var result = await RunStepsAsync(contract, recall, prompts, progress, claim, inlineCritic, feature, ct).ConfigureAwait(false);
         return result with
         {
             MaxNonAdvancingStreak = progress.MeasuredMaxStreak,
@@ -540,13 +597,17 @@ public sealed class IdeAnt : IExecutionAnt
         };
     }
 
-    private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, IAntPromptTemplate prompts, ProgressTracker progress, CompletionClaimTracker claim, bool inlineCritic, CancellationToken ct)
+    private async Task<AntRunResult> RunStepsAsync(ExecutionContract contract, RecallContext? recall, IAntPromptTemplate prompts, ProgressTracker progress, CompletionClaimTracker claim, bool inlineCritic, FeatureRun? feature, CancellationToken ct)
     {
         var workingDir = contract.Environment.WorkingDir;
         var runStart = _clock.GetUtcNow();
         var ledger = new List<ExecutionLedgerEntry>();
         var messages = new List<Message>();
         var tools = ToToolDefinitions(contract);
+        if (feature is not null)
+        {
+            tools = [.. tools, MapTestsTool.Definition];
+        }
 
         var usage = new UsageAccumulator();
 
@@ -596,10 +657,12 @@ public sealed class IdeAnt : IExecutionAnt
 
         int? lastTestExitCode = start.ExitCode;
         var treeGeneration = new TreeGeneration();
+        feature?.Begin(treeGeneration, testEdits);
 
         // AB#881: the tree generation lastTestExitCode was recorded at.
         var lastTestExitCodeGeneration = treeGeneration.Value;
         var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits);
+        feature?.Track(criterionCommands);
 
         var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
         messages.Add(new Message(MessageRole.User,
@@ -715,6 +778,15 @@ public sealed class IdeAnt : IExecutionAnt
                 var criteria = await EvaluateCriteriaAsync(contract, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 if (AllPass(criteria))
                 {
+                    // AB#875: a feature run is asked (bounded) to say which new tests prove each
+                    // criterion before it ends; without a mapping its proof leaves them unproven.
+                    if (feature is { Mapping: null } && consecutiveNoToolUseNudges < MaxConsecutiveNoToolUseNudges)
+                    {
+                        consecutiveNoToolUseNudges++;
+                        messages.Add(new Message(MessageRole.User, [new TextBlock(MapTestsTool.Nudge)]));
+                        continue;
+                    }
+
                     return Success(ledger, criteria, usage, runStart, step - 1);
                 }
 
@@ -735,6 +807,23 @@ public sealed class IdeAnt : IExecutionAnt
 
             // A real tool call was produced — reset the no-tool-use nudge counter.
             consecutiveNoToolUseNudges = 0;
+
+            // AB#875: map_tests is control-plane, offered only to a feature run: the mapping is
+            // recorded (rebuilt the same on resume from the journaled response), nothing is
+            // dispatched and no step is ledgered. With every criterion passing it ends the run.
+            if (feature is not null && MapTestsTool.Is(toolUse.Name))
+            {
+                var (mapping, mapOutput, mapError) = MapTestsTool.Record(toolUse.Input, feature.Proof.ProvableCriteria(contract));
+                feature.Mapping = mapping ?? feature.Mapping;
+                messages.Add(new Message(MessageRole.User, [new ToolResultBlock(toolUse.ToolCallId, mapOutput, mapError)]));
+                var mapped = await EvaluateCriteriaAsync(contract, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
+                if (feature.Mapping is not null && AllPass(mapped))
+                {
+                    return Success(ledger, mapped, usage, runStart, step - 1);
+                }
+
+                continue;
+            }
 
             // AB#542: the tool name is unknown/null. Rather than abort the whole
             // run, mirror the no-tool-use path: record the bad call as a non-fatal
@@ -979,6 +1068,7 @@ public sealed class IdeAnt : IExecutionAnt
             if (!IsReadOnlyAction(action.Kind))
             {
                 criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits);
+                feature?.Track(criterionCommands);
             }
 
             // Verify: VerificationRules that apply to this action kind.
@@ -1010,6 +1100,7 @@ public sealed class IdeAnt : IExecutionAnt
                 lastTestExitCode = verifyResult.ExitCode;
                 lastTestExitCodeGeneration = treeGeneration.Value;
                 criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits);
+                feature?.Track(criterionCommands);
                 var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
                     rulePass ? VerificationStatus.Pass : VerificationStatus.Fail,
@@ -1044,7 +1135,8 @@ public sealed class IdeAnt : IExecutionAnt
             // pure waste (its nudge is discarded by the immediate Success return).
             // Evaluate criteria first and skip Gate-1 when the run is done.
             var allCriteria = await EvaluateCriteriaAsync(contract, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
-            var converged = AllPass(allCriteria);
+            // AB#875: a feature run converges only once it has said which tests prove what.
+            var converged = AllPass(allCriteria) && feature is not { Mapping: null };
 
             // AB#532 Gate-1: every N steps run the cheap inline critic, UNLESS this
             // step already converged (above). The model call is journaled (kind
@@ -1982,6 +2074,67 @@ public sealed class IdeAnt : IExecutionAnt
 
     // ADR-0025 D2: the run's sealed task kind and the template it was first given.
     private sealed record TaskKindSeal(TaskKind Kind, string Template);
+
+    // AB#875: one feature run's proof state, rebuilt the same on resume (the mapping comes from
+    // journaled model responses, the generation advances at the same actions). Mapping: the last
+    // map_tests. Generation / MadeAt: the tree generation and the one the latest criterion
+    // commands were made at (the proof's journal kind). Commands: the latest grader, whose
+    // old-suite run the proof records.
+    private sealed class FeatureRun(IFeatureProof proof, ExecutionContract contract)
+    {
+        private readonly SuccessCriterion _oldSuite = contract.SuccessCriteria.FirstOrDefault(c => c.Check is ExitCodeCheck { RequireBaselineTests: true });
+
+        public IFeatureProof Proof { get; } = proof;
+
+        public TestMapping? Mapping { get; set; }
+
+        public TreeGeneration? Generation { get; private set; }
+
+        public int MadeAt { get; private set; }
+
+        public TestEditSnapshot? Snapshot { get; private set; }
+
+        public FeatureProofMemo? Memo { get; private set; }
+
+        private CriterionCommands? Commands { get; set; }
+
+        public void Begin(TreeGeneration generation, TestEditSnapshot? snapshot)
+        {
+            Generation = generation;
+            Snapshot = snapshot;
+            Memo = new FeatureProofMemo(generation);
+        }
+
+        public void Track(CriterionCommands commands)
+        {
+            Commands = commands;
+            MadeAt = Generation?.Value ?? 0;
+        }
+
+        // Terminal re-verify and escalation ran the test command (which can write the tree) and
+        // graded with their own commands, so the proof after them is keyed on a later generation.
+        public void TrackAfterLoop(CriterionCommands commands)
+        {
+            Generation?.Advance();
+            Commands = commands;
+        }
+
+        public OldSuiteProof OldSuite(IReadOnlyList<CriterionResult> criteria)
+        {
+            if (_oldSuite is null)
+            {
+                return new OldSuiteProof(false, 0, 0, "the task has no check of the tests that were there at the start");
+            }
+
+            var result = criteria.FirstOrDefault(c => string.Equals(c.CriterionId, _oldSuite.Id, StringComparison.Ordinal));
+            var run = Commands?.OldSuiteOf((ExitCodeCheck)_oldSuite.Check);
+            return new OldSuiteProof(
+                result?.Status == CriterionStatus.Pass && run is not null,
+                run?.TestsRan ?? 0,
+                run?.PassedTests?.Count ?? 0,
+                run is null ? result?.Reason ?? "the tests that were there at the start were not run without the new test files" : result?.Reason);
+        }
+    }
 
     // Durable-Functions-style replay cursor for one run. Holds the journal loaded
     // at run start keyed by (stepNumber, kind); RunActivityAsync replays a present

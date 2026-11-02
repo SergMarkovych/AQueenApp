@@ -1530,6 +1530,9 @@ namespace AQueen.Tests.BackgroundTasks
             public Task<Result<RunAgentsMessage>> GetAgentsAsync(string runId, CancellationToken ct = default)
                 => throw new NotSupportedException("The consumer never reads run detail.");
 
+            public Task<Result<AQueen.Types.Ledger.FeatureProofRecord>> GetFeatureProofAsync(string runId, CancellationToken ct = default)
+                => throw new NotSupportedException("Unused here.");
+
             public Task<Result<RunDiffMessage>> GetDiffAsync(string runId, CancellationToken ct = default)
                 => throw new NotSupportedException("The consumer never reads run detail.");
 

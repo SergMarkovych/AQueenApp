@@ -24,6 +24,10 @@ public static class ControlPlaneLedger
 
     public const string RunStarted = "run.started";
 
+    // ADR-0025 D1 (AB#875): the proof of an "Add a feature" run (FeatureProofRecord), one per
+    // grading, written by RunActorId.
+    public const string FeatureProof = "feature.proof";
+
     private const string ActorPrefix = "control-plane/";
 
     public static bool IsControlPlane(ExecutionLedgerEntry entry)

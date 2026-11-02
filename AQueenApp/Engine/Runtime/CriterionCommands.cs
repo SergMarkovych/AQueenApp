@@ -280,6 +280,16 @@ internal sealed class CriterionCommands
             : _canaries[check.Command];
     }
 
+    // AB#875: the AB#874 old-suite run of this check's command in the current tree generation,
+    // null when it did not run (no add-only contract, or the check failed before it).
+    public CriterionRun OldSuiteOf(ExitCodeCheck check)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+        return string.IsNullOrWhiteSpace(check.Command) || _oldSuite is null
+            ? null
+            : _oldSuiteRuns[check.Command];
+    }
+
     // Why the last grading of this check's command in the current tree generation failed, null
     // when it passed, was never graded, or failed before any reason was recorded (a check
     // without RequireBaselineTests).
