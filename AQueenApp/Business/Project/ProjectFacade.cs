@@ -6,8 +6,10 @@ using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Types.Configurations;
 using AQueen.Types.Enums;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Business.Project
 {
@@ -16,6 +18,8 @@ namespace AQueen.App.Business.Project
         IRunIndex runIndex,
         IWorkingDirPolicy workingDirPolicy,
         IUncommittedChangesProbe changesProbe,
+        IProjectLifecycleGate lifecycleGate,
+        IOptions<ProjectsOptions> projectsOptions,
         ILogger<ProjectFacade> logger) : IProjectFacade
     {
         private const int MaxNameLength = 100;
@@ -23,12 +27,14 @@ namespace AQueen.App.Business.Project
         private const int MaxWorkingDirLength = 1000;
         private const string InvalidNameCharactersMessage = "name must not contain control, invisible formatting or invalid characters.";
 
+        // AB#826: the store bounds the listing. It keeps non-archived projects first, then newer
+        // ones — the order attribution prefers — so a project the cap leaves out never takes a
+        // folder's runs from a listed one, and the listed task stats match those over every project.
         public Task<Result<IReadOnlyList<ProjectMessage>>> GetProjectsAsync(bool includeArchived)
         {
-            var projects = projectStore.GetAll();
+            var projects = projectStore.List(includeArchived, projectsOptions.Value.MaxListed);
             var stats = TaskStats(projects);
             IReadOnlyList<ProjectMessage> messages = projects
-                .Where(p => includeArchived || !p.Archived)
                 .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(p => p.Name, StringComparer.Ordinal)
                 .Select(p => ToMessage(p, stats))
@@ -112,32 +118,38 @@ namespace AQueen.App.Business.Project
             return Task.FromResult(Result<ProjectMessage>.Ok(ToMessage(write.Project, TaskStats(projects))));
         }
 
-        public Task<Result> ArchiveProjectAsync(string projectId)
+        public async Task<Result> ArchiveProjectAsync(string projectId)
         {
             var project = projectStore.Get(projectId);
             if (project is null)
             {
-                return Task.FromResult(Result.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}"));
+                return Result.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}");
             }
 
-            // Any active run blocks the archive; the runs it owns only by folder are
-            // pinned to it, so a project created later for the same folder does not take
-            // over its history.
-            var (active, pinRunIds) = FolderHistory(project);
-            if (active > 0)
+            // AB#826: the check and the write hold the project's lifecycle gate, which a run
+            // start for it holds from its archived check to its registration.
+            var hold = await lifecycleGate.AcquireAsync(project.ProjectId, CancellationToken.None).ConfigureAwait(false);
+            await using (hold.ConfigureAwait(false))
             {
-                return Task.FromResult(Result.Fail(
-                    ProjectErrorCodes.Conflict,
-                    $"project {projectId} has {active} pending or running task(s); stop them before archiving."));
-            }
+                // Any active run blocks the archive; the runs it owns only by folder are
+                // pinned to it, so a project created later for the same folder does not take
+                // over its history.
+                var (active, pinRunIds) = FolderHistory(project);
+                if (active > 0)
+                {
+                    return Result.Fail(
+                        ProjectErrorCodes.Conflict,
+                        $"project {projectId} has {active} pending or running task(s); stop them before archiving.");
+                }
 
-            if (!projectStore.Archive(projectId, pinRunIds))
-            {
-                return Task.FromResult(Result.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}"));
+                if (!projectStore.Archive(projectId, pinRunIds))
+                {
+                    return Result.Fail(ProjectErrorCodes.NotFound, $"project not found: {projectId}");
+                }
             }
 
             logger.LogInformation("Project {ProjectId} archived.", projectId);
-            return Task.FromResult(Result.Ok());
+            return Result.Ok();
         }
 
         // The project's runs: how many are Pending / Running, and the finished ones it

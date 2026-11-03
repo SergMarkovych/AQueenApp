@@ -40,6 +40,28 @@ namespace AQueen.App.Data.Projects
                 .ToList();
         }
 
+        // SQLite cannot translate ORDER BY on DateTimeOffset; the ULID id sorts by creation
+        // time, so the order and the cap are both applied in the query.
+        public IReadOnlyList<ProjectRecord> List(bool includeArchived, int limit)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+
+            using var context = _contextFactory.CreateDbContext();
+            var projects = context.Projects.AsNoTracking();
+            if (!includeArchived)
+            {
+                projects = projects.Where(x => !x.Archived);
+            }
+
+            return projects
+                .OrderBy(x => x.Archived)
+                .ThenByDescending(x => x.Id)
+                .Take(limit)
+                .ToList()
+                .Select(ToRecord)
+                .ToList();
+        }
+
         public ProjectWriteResult Create(ProjectDraft draft)
         {
             ArgumentNullException.ThrowIfNull(draft);

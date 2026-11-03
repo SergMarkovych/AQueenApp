@@ -37,6 +37,21 @@ namespace AQueen.App.Data.Projects
             }
         }
 
+        public IReadOnlyList<ProjectRecord> List(bool includeArchived, int limit)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+
+            lock (_gate)
+            {
+                return [.. _projects.Values
+                    .Where(p => includeArchived || !p.Archived)
+                    .OrderBy(p => p.Archived)
+                    .ThenByDescending(p => p.CreatedAt)
+                    .ThenByDescending(p => p.ProjectId, StringComparer.Ordinal)
+                    .Take(limit)];
+            }
+        }
+
         public ProjectWriteResult Create(ProjectDraft draft)
         {
             ArgumentNullException.ThrowIfNull(draft);
