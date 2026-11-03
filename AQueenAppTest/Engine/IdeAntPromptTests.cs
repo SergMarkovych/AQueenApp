@@ -109,10 +109,11 @@ namespace AQueen.Tests.Engine
             });
 
             // The IdeAnt invokes RunTests as its initial observation step. That's a
-            // real subprocess (`dotnet test`) — point at the SampleProject fixture so
-            // the observe phase has something to run, but the test isn't asserting
+            // real subprocess (`dotnet test`) — point at a copy of the SampleProject fixture
+            // so the observe phase has something to run, but the test isn't asserting
             // on the run outcome, only on what the prompt looked like.
-            var fixtureDir = LocateFixture();
+            var sampleRoot = Path.Combine(Path.GetTempPath(), $"aqueen-sample-{Guid.NewGuid():N}");
+            var fixtureDir = SampleProjectCopy.Create(sampleRoot);
             var runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
             var runStore = new RunStore(runsRoot);
             var dispatcher = new ActionDispatcher(
@@ -124,6 +125,7 @@ namespace AQueen.Tests.Engine
             ]);
             var ant = new IdeAnt(gateway, dispatcher, runStore);
             var contract = ContractFactory.IdeContract(fixtureDir);
+            var editableGlob = Planner.ComputeEditableGlob(fixtureDir);
 
             try
             {
@@ -132,6 +134,7 @@ namespace AQueen.Tests.Engine
             finally
             {
                 try { Directory.Delete(runsRoot, recursive: true); } catch (IOException) { }
+                try { Directory.Delete(sampleRoot, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
 
             Assert.IsNotNull(captured, "Gateway was not called — the loop never reached the LLM step.");
@@ -140,7 +143,7 @@ namespace AQueen.Tests.Engine
 
             var contextPart = captured.SystemPrompt[1].Text;
             StringAssert.Contains(contextPart, "Allowed tools and their bounds");
-            StringAssert.Contains(contextPart, "path must match glob: " + Planner.ComputeEditableGlob(fixtureDir));
+            StringAssert.Contains(contextPart, "path must match glob: " + editableGlob);
             StringAssert.Contains(contextPart, "tests/**");
             StringAssert.Contains(contextPart, contract.Goal);
         }
@@ -270,20 +273,6 @@ namespace AQueen.Tests.Engine
                 first.IndexOf("subject=\"first\"", StringComparison.Ordinal)
                     < first.IndexOf("subject=\"second\"", StringComparison.Ordinal),
                 "Claims must render in list order.");
-        }
-
-        private static string LocateFixture()
-        {
-            var dir = new DirectoryInfo(AppContext.BaseDirectory);
-            while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AQueenApp.slnx")))
-            {
-                dir = dir.Parent;
-            }
-            if (dir is null)
-            {
-                throw new InvalidOperationException("Could not locate repo root from test base directory.");
-            }
-            return Path.Combine(dir.FullName, "tests", "Fixtures", "SampleProject");
         }
     }
 }

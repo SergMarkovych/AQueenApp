@@ -6,6 +6,7 @@ using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
@@ -30,8 +31,8 @@ namespace AQueen.Tests.Business.Run
         [TestInitialize]
         public void Setup()
         {
-            _dirA = Directory.CreateTempSubdirectory("aqueen-runprj-a-").FullName;
-            _dirB = Directory.CreateTempSubdirectory("aqueen-runprj-b-").FullName;
+            _dirA = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-runprj-a-").FullName);
+            _dirB = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-runprj-b-").FullName);
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runprj-runs-{Guid.NewGuid():N}");
             _index = new InMemoryRunIndex(TimeProvider.System);
             _store = new InMemoryProjectStore(TimeProvider.System, _index);

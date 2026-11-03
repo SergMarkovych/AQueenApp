@@ -6,6 +6,7 @@ using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Enums;
@@ -33,7 +34,7 @@ namespace AQueen.Tests.Business.Run
         public void Setup()
         {
             _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-wd-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(_workingDir);
+            DotNetFolders.Seed(Directory.CreateDirectory(_workingDir).FullName);
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
 
             _queue = new RunQueue();
@@ -181,7 +182,7 @@ namespace AQueen.Tests.Business.Run
         private RunFacade FacadeWithRoots(params string[] roots)
             => new(
                 _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter,
-                new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] })),
+                new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] }), StubWorkingDirPolicy.TestRunsRoot),
                 new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(_runsRoot)),
                 AQueen.Tests.TestBase.PauseServices.For(_index, new RunStore(_runsRoot), _queue), NullLogger<RunFacade>.Instance);
 

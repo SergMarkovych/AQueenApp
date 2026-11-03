@@ -1,4 +1,5 @@
 using AQueen.App.BackgroundTasks;
+using AQueen.App.Business.Run;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Baseline;
 using AQueen.App.Engine.Ants.Ide;
@@ -45,15 +46,20 @@ public static partial class ServicesExtensions
         // AB#849: and so is every journal.jsonl line, chained and verified on read.
         services.AddSingleton<IJournalSigner, HmacJournalSigner>();
 
+        // AB#820: the one runs root, resolved once to its real path. Every writer of run records
+        // below gets it, and the working-dir policy refuses a run folder that overlaps it. A
+        // plain value, so registered as itself.
+        services.AddSingleton(sp => RunsRootPath.Resolve(sp.GetRequiredService<IOptions<RunsRootOptions>>().Value));
+
         // AB#754: RunStore is chained in production (signer injected); AB#753: the
         // content-addressed blob store shares the same runs/ tree.
         services.AddSingleton(sp => new RunStore(
-            "runs",
+            sp.GetRequiredService<RunsRootPath>().Real,
             sp.GetRequiredService<ILedgerChainSigner>(),
             sp.GetRequiredService<IOutcomeSigner>(),
             sp.GetRequiredService<IJournalSigner>()));
-        services.AddSingleton<IContentStore>(_ => new FileContentStore("runs"));
-        services.AddSingleton<IModelCallAuditor>(_ => new JsonlAuditor("runs"));
+        services.AddSingleton<IContentStore>(sp => new FileContentStore(sp.GetRequiredService<RunsRootPath>().Real));
+        services.AddSingleton<IModelCallAuditor>(sp => new JsonlAuditor(sp.GetRequiredService<RunsRootPath>().Real));
         services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();
 
         // AB#812: per-run stage progress (progress.json). Scoped like Queen and
@@ -88,7 +94,7 @@ public static partial class ServicesExtensions
             StringComparison.OrdinalIgnoreCase);
         if (captureBodies)
         {
-            services.AddSingleton<IModelBodyCapturer>(_ => new JsonlModelBodyCapturer("runs"));
+            services.AddSingleton<IModelBodyCapturer>(sp => new JsonlModelBodyCapturer(sp.GetRequiredService<RunsRootPath>().Real));
         }
         else
         {
@@ -151,7 +157,8 @@ public static partial class ServicesExtensions
         // perform a bounded sub-task inside a run's sandbox dir, contained by cwd +
         // no --add-dir, with a protected-path escape backstop. Distinct from the
         // claude-cli MODEL provider above (ADR-0013), which walls the CLI at one turn.
-        // Runner-only here: not yet wired into the IdeAnt loop (AB#546) or metrics (AB#547).
+        // IdeAnt calls it as the last-resort escalation (AB#546, below); each run it makes is
+        // written to the model-call audit (AB#823).
         services.AddScoped<IClaudeCliProcess, ClaudeCliProcess>();
         services.AddScoped<IClaudeCliDelegate, ClaudeCliDelegate>();
 

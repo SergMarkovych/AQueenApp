@@ -86,7 +86,7 @@ namespace AQueen.App.Business.SystemModel
             var chain = EffectiveChain();
             var primary = Describe(chain[0]);
             var fallback = chain.Count > 1 ? Describe(chain[1]) : null;
-            var delegateModel = claudeCliDelegate.Value.Model;
+            var delegateModel = ClaudeCliDelegate.EffectiveModel(claudeCliDelegate.Value, escalation.Value);
 
             return Result<SystemModelMessage>.Ok(new SystemModelMessage
             {

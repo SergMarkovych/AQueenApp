@@ -36,9 +36,14 @@ public sealed class AssemblyHookReading
 {
     private const string CannotRuleOut = "test setup code outside the test folders cannot be ruled out: ";
 
-    // "Test run for <path>.dll (<framework>)": the line `dotnet test` writes for each test assembly
-    // it runs, before any of its tests.
-    private static readonly Regex TestRunFor = new(@"^\s*Test run for (?<path>.+?\.dll) \(", RegexOptions.CultureInvariant | RegexOptions.Multiline | RegexOptions.ExplicitCapture, TimeSpan.FromSeconds(1));
+    // The lines `dotnet test` writes naming each test assembly it runs: "Test run for <path>.dll
+    // (<framework>)" before its tests in the default mode; in the testing-platform mode a global.json
+    // `test.runner` selects (AB#895), "Running tests from <path>.dll (<framework>|<arch>)" and a
+    // result line starting with the full path, which an app that exits early writes alone.
+    private static readonly Regex TestRunFor = new(
+        @"^\s*(?:Test run for |Running tests from )(?<path>.+?\.dll) \(|^\s*(?<path>(?:[A-Za-z]:[\\/]|[\\/]).+?\.dll) \([^()\r\n]*\) \S",
+        RegexOptions.CultureInvariant | RegexOptions.Multiline | RegexOptions.ExplicitCapture,
+        TimeSpan.FromSeconds(1));
 
     private readonly string _tree;
 
@@ -139,7 +144,7 @@ public sealed class AssemblyHookReading
     }
 
     // (c) Null when every test assembly the --no-build run of the copy names in its output
-    // ("Test run for ...") is one this reading read; otherwise why not. An output naming none fails
+    // (TestRunFor) is one this reading read; otherwise why not. An output naming none fails
     // too: what ran cannot be told. Only meaningful when the facts were read (else Violation fails).
     public string Ran(string output)
     {

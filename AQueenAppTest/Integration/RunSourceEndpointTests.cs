@@ -36,7 +36,7 @@ namespace AQueen.Tests.Integration
         public void Setup()
         {
             _dbPath = Path.Combine(Path.GetTempPath(), $"aqueen-source-{Guid.NewGuid():N}.db");
-            _workingDir = Directory.CreateTempSubdirectory("aqueen-source-wd-").FullName;
+            _workingDir = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-source-wd-").FullName);
 
             _factory = new WebApplicationFactory<AQueenApp.Program>()
                 .WithWebHostBuilder(b =>

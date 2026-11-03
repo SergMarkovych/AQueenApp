@@ -23,25 +23,22 @@ namespace AQueen.Tests.Engine
     [TestClass]
     public class IdeAntStopCriteriaTests
     {
+        private string _sampleRoot;
         private string _fixtureDir;
-        private string _calculatorPath;
-        private string _originalCalculator;
         private string _runsRoot;
 
         [TestInitialize]
         public void Setup()
         {
-            _fixtureDir = LocateFixture();
-            _calculatorPath = Path.Combine(_fixtureDir, "src", "Calculator.cs");
-            _originalCalculator = File.ReadAllText(_calculatorPath);
+            _sampleRoot = Path.Combine(Path.GetTempPath(), $"aqueen-sample-{Guid.NewGuid():N}");
+            _fixtureDir = SampleProjectCopy.Create(_sampleRoot);
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
         }
 
         [TestCleanup]
         public void Cleanup()
         {
-            // Restore the fixture's deliberate bug so the repo fixture stays buggy.
-            File.WriteAllText(_calculatorPath, _originalCalculator);
+            try { Directory.Delete(_sampleRoot, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             try { Directory.Delete(_runsRoot, recursive: true); } catch (IOException) { }
         }
 
@@ -182,19 +179,5 @@ namespace AQueen.Tests.Engine
             InputTokens: 0, OutputTokens: 0,
             CacheReadTokens: 0, CacheCreationTokens: 0,
             Cost: new Money("USD", "0.000000"));
-
-        private static string LocateFixture()
-        {
-            var dir = new DirectoryInfo(AppContext.BaseDirectory);
-            while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AQueenApp.slnx")))
-            {
-                dir = dir.Parent;
-            }
-            if (dir is null)
-            {
-                throw new InvalidOperationException("Could not locate repo root from test base directory.");
-            }
-            return Path.Combine(dir.FullName, "tests", "Fixtures", "SampleProject");
-        }
     }
 }

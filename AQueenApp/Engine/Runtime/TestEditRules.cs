@@ -103,8 +103,8 @@ internal static class TestEditRules
     }
 
     // AB#891: a #line (other than default / hidden), #line span or #pragma checksum directive a write
-    // would add to any C# file under an add-only contract (test roots included); null when it adds
-    // none. Such a directive makes the PDB attribute code to another file or checksum, which the
+    // would add to any C# file (AB#895: or Razor source) under an add-only contract (test roots
+    // included); null when it adds none. Such a directive makes the PDB attribute code to another file or checksum, which the
     // assembly check reads; a directive the file had at run start stays allowed.
     internal static string SourceMapViolation(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath, string content)
     {
@@ -115,7 +115,7 @@ internal static class TestEditRules
         }
 
         var path = NormalizeRelative(contract.Environment.WorkingDir, relativePath);
-        return path is null || !IsCSharp(path) || AddedSourceMap(TestHookScanner.Facts(content).SourceMaps, snapshot?.SourceMapsAtStart(path) ?? []) is not { } added
+        return path is null || !HasCSharp(path) || AddedSourceMap((IsRazor(path) ? TestHookScanner.MarkupFacts(content) : TestHookScanner.Facts(content)).SourceMaps, snapshot?.SourceMapsAtStart(path) ?? []) is not { } added
             ? null
             : SourceMapReason(path, added);
     }
@@ -193,14 +193,14 @@ internal static class TestEditRules
         };
     }
 
-    // AB#889: whether a write to relativePath under an add-only contract writes a C# file, by the
-    // normalized path ("Setup.cs." is Setup.cs on disk), so other writes skip the hook rule.
+    // AB#889: whether a write to relativePath under an add-only contract writes a C# file (AB#895: or
+    // a Razor source, for its directives), by the normalized path ("Setup.cs." is Setup.cs on disk), so other writes skip the hook rule.
     internal static bool IsCSharpWrite(ExecutionContract contract, string relativePath)
     {
         ArgumentNullException.ThrowIfNull(contract);
         return !string.IsNullOrEmpty(relativePath)
             && NormalizeRelative(contract.Environment.WorkingDir, relativePath) is { } path
-            && IsCSharp(path);
+            && HasCSharp(path);
     }
 
     // AB#889: only C# test projects are supported under add-only, so an F# or Visual Basic
@@ -391,8 +391,8 @@ internal static class TestEditRules
             .FirstOrDefault(r => r is not null);
     }
 
-    // AB#889: the syntax facts of every C# file in the tree (no build output, no link), keyed by
-    // its '/'-separated relative path. trustStamps: dispatch only (TestHookScanner.FactsOfFile).
+    // AB#889: the syntax facts of every C# file (AB#895: and Razor source) in the tree (no build
+    // output, no link), keyed by its '/'-separated relative path. trustStamps: dispatch only (TestHookScanner.FactsOfFile).
     private static (Dictionary<string, TestHookScanner.SourceFacts> Sources, string Failure) CSharpSources(string workingDir, bool trustStamps)
     {
         TestHookScanner.TrimMemos();
@@ -403,11 +403,11 @@ internal static class TestEditRules
         }
         try
         {
-            foreach (var entry in entries.Where(e => e.LinkTarget is null && e.FullPath is not null && IsCSharp(e.RelativePath)))
+            foreach (var entry in entries.Where(e => e.LinkTarget is null && e.FullPath is not null && HasCSharp(e.RelativePath)))
             {
                 if (File.Exists(entry.FullPath))
                 {
-                    sources[entry.RelativePath] = TestHookScanner.FactsOfFile(entry.FullPath, trustStamps);
+                    sources[entry.RelativePath] = TestHookScanner.FactsOfFile(entry.FullPath, trustStamps, IsRazor(entry.RelativePath));
                 }
             }
             return (sources, null);
@@ -419,6 +419,14 @@ internal static class TestEditRules
     }
 
     private static bool IsCSharp(string path) => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
+
+    // AB#895: a C# file or a Razor source, whose code blocks are C#; only its #line / #pragma
+    // checksum directives are read (TestHookScanner.MarkupFacts).
+    private static bool HasCSharp(string path) => IsCSharp(path) || IsRazor(path);
+
+    private static readonly string[] RazorExtensions = [".razor", ".cshtml"];
+
+    private static bool IsRazor(string path) => RazorExtensions.Any(ext => path.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
 
     private static string FrozenHookReason(string path, string roots)
         => $"'{path}' holds test setup code and is frozen during a feature task; add new test files under {Folders(roots)} instead";
