@@ -95,7 +95,19 @@ The Decision above lets the exit code feed the floor. That is exploitable: the a
 2. Takes the expected test ids on the host: it rebuilds the run-start tree in a host-owned temp dir from the step-0 manifest of every file's hash and the compensation log (the same rebuild as the feature proof's red copy, `RunStartTree`), mirrors the hidden suite into its `tests/`, and lists it with `<command> --list-tests` through the process launcher (host secrets scrubbed). The agent's tree contributes nothing to that set. No manifest (a run journaled before this), a file the run changed outside the compensation log, a listing that fails (e.g. the hidden suite does not compile against the run-start code), or zero tests fails the check.
 3. Runs the command in the agent's tree (hidden suite mirrored in) with the host's TRX logger. It passes only when the run exited 0, the TRX is readable and complete, and every host-listed test ran and passed in it (extra tests the agent added may run too); then the AB#868 canary must hold. A timeout, an unreadable TRX, or a non-zero `expected` fail. Reasons give counts, not the hidden tests' names.
 
-What this does not close: the agent's tree still builds and runs the hidden tests, so code there can still affect how they behave (a shadowed assertion is the AB#868 canary's job). A hidden suite that targets an API the run is expected to add cannot be listed on the run-start code, so such a fixture fails closed until the expected ids can be taken another way. Changes made outside the compensation log (by test code, or an escalation delegate that bypasses it) to files the run-start tree held fail the check rather than being graded.
+What this closes: compiling the hidden suite out through the project files (a `.csproj` or `.csproj.user`); shrinking which tests are listed (a custom discoverer, or a `Directory.Build.targets` written by test code inside the working dir), because the expected set is listed on the host's run-start copy and each id must then run and pass in the agent's run; and a run with zero tests.
+
+It does not make the hidden suite impossible to skip. The agent's tree still builds and runs the hidden tests, so code there can still decide how they run. Open residuals, all open on the exit-code grading before this change too:
+
+- AB#899: test-framework hook code in the agent's build. For example, a `TestFramework` discoverer that swaps each test for one that reports Passed without running its body. Proposed fix: extend the AB#891 assembly check to reference runs.
+- AB#900: build files above the working dir (ancestor `Directory.Build.*`, `nuget.config`, `global.json`). `HostTreeCopy` copies them as they are at grading time, nothing journals them at run start, and agent code can write them during `run_tests`.
+- AB#901: the TRX results dir can be reached through the inherited TEMP, and `ReadTrx` merges every `prefix*.trx` it finds without checking how many there should be. A planted TRX can therefore report the hidden tests as passed.
+
+Known limits:
+
+- A shadowed assertion stays the AB#868 canary's job.
+- A hidden suite that targets an API the run is expected to add cannot be listed on the run-start code. Such a fixture fails closed until the expected ids can be taken another way.
+- A file the run-start tree held that was changed outside the compensation log (by test code, or by an escalation delegate that bypasses the log) fails the check rather than being graded.
 
 ## Risks
 
