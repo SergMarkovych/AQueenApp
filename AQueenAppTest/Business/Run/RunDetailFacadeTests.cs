@@ -487,7 +487,7 @@ namespace AQueen.Tests.Business.Run
             var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
             await SealLightDecisionAsync(store, runId, GovernanceLane.Full).ConfigureAwait(false);
             _index.MarkRunning(runId);
-            _index.Fail(runId, "boom");
+            _index.Fail(runId, "boom", RunStopReason.Error);
 
             // Act
             var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
@@ -509,7 +509,7 @@ namespace AQueen.Tests.Business.Run
             await SealLightDecisionAsync(store, runId, GovernanceLane.Full).ConfigureAwait(false);
             _index.RecordAcceptance(runId, new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.Passed, true));
             _index.MarkRunning(runId);
-            _index.MarkStopped(runId, "stopped by owner");
+            _index.MarkStopped(runId, "stopped by owner", RunStopReason.Owner);
 
             // Act
             var acceptance = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
@@ -1284,7 +1284,7 @@ namespace AQueen.Tests.Business.Run
             // Arrange
             var runId = await StartedRunIdAsync().ConfigureAwait(false);
             var before = DateTimeOffset.UtcNow;
-            _index.MarkStopped(runId, RunInterruption.StoppedReason);
+            _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner);
 
             // Act
             var result = await _facade.GetRunAsync(runId).ConfigureAwait(false);

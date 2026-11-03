@@ -334,7 +334,7 @@ namespace AQueen.Tests.Integration
             // Arrange
             var index = _factory.Services.GetRequiredService<IRunIndex>();
             var runId = index.Register("detail goal", "wd").RunId;
-            index.Fail(runId, "boom");
+            index.Fail(runId, "boom", RunStopReason.Error);
 
             // Act
             var response = await _client.GetAsync(new Uri($"/api/runs/{runId}", UriKind.Relative));

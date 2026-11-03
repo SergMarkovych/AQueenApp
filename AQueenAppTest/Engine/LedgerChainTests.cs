@@ -449,7 +449,7 @@ namespace AQueen.Tests.EnginePersistence
                 return true;
             }
 
-            public bool Fail(string runId, string error, RunStatus? expected = null)
+            public bool Fail(string runId, string error, RunStopReason stopReason, RunStatus? expected = null)
             {
                 var record = Get(runId);
                 if (record is null || (expected is { } status && record.Status != status))
@@ -459,10 +459,11 @@ namespace AQueen.Tests.EnginePersistence
 
                 record.Status = RunStatus.Failed;
                 record.Error = error;
+                record.StopReason = stopReason;
                 return true;
             }
 
-            public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
+            public bool MarkStopped(string runId, string reason, RunStopReason stopReason, RunStatus? expected = null) => throw new NotSupportedException();
 
             public bool MarkPaused(string runId, RunPause pause) => throw new NotSupportedException();
 

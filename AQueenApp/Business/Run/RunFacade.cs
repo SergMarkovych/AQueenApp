@@ -465,7 +465,7 @@ namespace AQueen.App.Business.Run
 
             if (record.Status == RunStatus.Pending)
             {
-                if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Pending))
+                if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner, RunStatus.Pending))
                 {
                     return StoppedWithoutExecutor(runId, "while queued");
                 }
@@ -475,7 +475,7 @@ namespace AQueen.App.Business.Run
 
             if (record is not null && record.Status == RunStatus.Stopped && RunInterruption.IsLive(record.Status, record.Error))
             {
-                if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Stopped))
+                if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner, RunStatus.Stopped))
                 {
                     return StoppedWithoutExecutor(runId, "while waiting to resume");
                 }
@@ -492,7 +492,7 @@ namespace AQueen.App.Business.Run
                     return Accepted(runId, RunStatus.Running);
                 }
 
-                if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Running))
+                if (runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner, RunStatus.Running))
                 {
                     return StoppedWithoutExecutor(runId, "with no executor");
                 }
@@ -723,6 +723,7 @@ namespace AQueen.App.Business.Run
                 CompletedAt = record.CompletedAt,
                 Outcome = record.Outcome,
                 Error = record.Error,
+                StopReason = record.StopReason,
                 PendingQuestion = pendingQuestion,
                 PauseExpiresAt = record.Pause?.ExpiresAt,
                 ProjectId = projectId,

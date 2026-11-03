@@ -202,7 +202,7 @@ namespace AQueen.App.BackgroundTasks
         {
             if (record.Pause is not { } pause || pause.IsExpired(now) || !Ulid.TryParse(record.RunId, out var runUlid))
             {
-                if (runIndex.MarkStopped(record.RunId, RunInterruption.PauseExpiredReason, RunStatus.Paused))
+                if (runIndex.MarkStopped(record.RunId, RunInterruption.PauseExpiredReason, RunStopReason.NoAnswer, RunStatus.Paused))
                 {
                     logger.LogInformation("Run {RunId}'s pause expired while the host was down; stopped.", record.RunId);
                 }
@@ -218,7 +218,7 @@ namespace AQueen.App.BackgroundTasks
                 var reason = await runStore.HasLegacyUnboundLedgerAsync(runUlid, ct).ConfigureAwait(false)
                     ? RunInterruption.LedgerLegacyUnboundReason
                     : RunInterruption.JournalFailedReason;
-                runIndex.Fail(record.RunId, reason, RunStatus.Paused);
+                runIndex.Fail(record.RunId, reason, RunStopReason.HostRestart, RunStatus.Paused);
                 return;
             }
 
@@ -228,7 +228,7 @@ namespace AQueen.App.BackgroundTasks
             // is not continued; the run fails and the drain sends its notice.
             if (answered && await LedgerDistrustReasonAsync(record.RunId, runUlid, ct).ConfigureAwait(false) is { } distrust)
             {
-                runIndex.Fail(record.RunId, distrust, RunStatus.Paused);
+                runIndex.Fail(record.RunId, distrust, RunStopReason.HostRestart, RunStatus.Paused);
                 return;
             }
 
@@ -288,7 +288,7 @@ namespace AQueen.App.BackgroundTasks
                         resumed.Add(record.RunId);
                         requeued++;
                     }
-                    else if (runIndex.Fail(record.RunId, RunInterruption.StalePendingReason, RunStatus.Pending))
+                    else if (runIndex.Fail(record.RunId, RunInterruption.StalePendingReason, RunStopReason.HostRestart, RunStatus.Pending))
                     {
                         logger.LogWarning(
                             "Run {RunId} was still Pending from {QueuedAt}, older than the {Window} re-enqueue window; marked Failed ({Reason}).",
@@ -490,7 +490,7 @@ namespace AQueen.App.BackgroundTasks
         private void FailOverResumeLimit(RunRecord record, RunStatus expected)
         {
             var reason = RunInterruption.ResumeLimitReason(_maxResumes);
-            if (runIndex.Fail(record.RunId, reason, expected))
+            if (runIndex.Fail(record.RunId, reason, RunStopReason.HostRestart, expected))
             {
                 logger.LogWarning(
                     "Run {RunId} was resumed {MaxResumes} times already; marked Failed instead of resuming it again ({Reason}).",
@@ -598,7 +598,7 @@ namespace AQueen.App.BackgroundTasks
         {
             try
             {
-                runIndex.Fail(runId, reason, RunStatus.Running);
+                runIndex.Fail(runId, reason, RunStopReason.HostRestart, RunStatus.Running);
             }
             catch (Exception ex)
             {
@@ -637,7 +637,7 @@ namespace AQueen.App.BackgroundTasks
                 }
             }
 
-            if (!runIndex.Fail(runId, reason, RunStatus.Running))
+            if (!runIndex.Fail(runId, reason, RunStopReason.HostRestart, RunStatus.Running))
             {
                 return;
             }

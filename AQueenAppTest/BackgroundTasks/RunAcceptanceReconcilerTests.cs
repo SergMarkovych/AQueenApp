@@ -252,7 +252,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             var runId = _index.Register("goal", "wd", mode: mode).RunId;
             _index.MarkRunning(runId);
-            _index.Fail(runId, "boom");
+            _index.Fail(runId, "boom", RunStopReason.Error);
             return runId;
         }
 

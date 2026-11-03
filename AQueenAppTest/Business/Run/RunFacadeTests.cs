@@ -373,7 +373,7 @@ namespace AQueen.Tests.Business.Run
             // Arrange — stopped by a host restart; the startup scan re-queues such a run.
             var runId = await StartedRunIdAsync().ConfigureAwait(false);
             _index.MarkRunning(runId);
-            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
 
             // Act
             var result = await _facade.CancelAsync(runId).ConfigureAwait(false);
@@ -391,9 +391,9 @@ namespace AQueen.Tests.Business.Run
             // Arrange
             var interrupted = await StartedRunIdAsync().ConfigureAwait(false);
             _index.MarkRunning(interrupted);
-            _index.MarkStopped(interrupted, RunInterruption.InterruptedReason);
+            _index.MarkStopped(interrupted, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
             var ownerStopped = await StartedRunIdAsync().ConfigureAwait(false);
-            _index.MarkStopped(ownerStopped, RunInterruption.StoppedReason);
+            _index.MarkStopped(ownerStopped, RunInterruption.StoppedReason, RunStopReason.Owner);
 
             // Act
             var active = await _facade.GetRunsAsync(activeOnly: true).ConfigureAwait(false);

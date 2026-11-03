@@ -26,7 +26,7 @@ namespace AQueen.Tests.Data.Runs
                 var stop = Task.Run(() =>
                 {
                     start.Wait();
-                    return index.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Pending);
+                    return index.MarkStopped(runId, RunInterruption.StoppedReason, AQueen.Types.Enums.RunStopReason.Owner, RunStatus.Pending);
                 });
                 var claim = Task.Run(() =>
                 {
@@ -56,13 +56,13 @@ namespace AQueen.Tests.Data.Runs
             // Arrange
             var index = new InMemoryRunIndex(TimeProvider.System);
             var interrupted = index.Register("interrupted", "wd").RunId;
-            index.MarkStopped(interrupted, RunInterruption.InterruptedReason);
+            index.MarkStopped(interrupted, RunInterruption.InterruptedReason, AQueen.Types.Enums.RunStopReason.HostRestart);
             var ownerStopped = index.Register("owner", "wd").RunId;
-            index.MarkStopped(ownerStopped, RunInterruption.StoppedReason);
+            index.MarkStopped(ownerStopped, RunInterruption.StoppedReason, AQueen.Types.Enums.RunStopReason.Owner);
 
             // Act
-            var stoppedInterrupted = index.MarkStopped(interrupted, RunInterruption.StoppedReason, RunStatus.Stopped);
-            var stoppedFinal = index.MarkStopped(ownerStopped, "other", RunStatus.Stopped);
+            var stoppedInterrupted = index.MarkStopped(interrupted, RunInterruption.StoppedReason, AQueen.Types.Enums.RunStopReason.Owner, RunStatus.Stopped);
+            var stoppedFinal = index.MarkStopped(ownerStopped, "other", AQueen.Types.Enums.RunStopReason.Owner, RunStatus.Stopped);
 
             // Assert
             Assert.IsTrue(stoppedInterrupted);
@@ -77,7 +77,7 @@ namespace AQueen.Tests.Data.Runs
             var index = new InMemoryRunIndex(TimeProvider.System);
             var runId = index.Register("g", "wd").RunId;
             index.MarkRunning(runId);
-            index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            index.MarkStopped(runId, RunInterruption.InterruptedReason, AQueen.Types.Enums.RunStopReason.HostRestart);
 
             // Act
             var claimed = index.MarkRunning(runId);

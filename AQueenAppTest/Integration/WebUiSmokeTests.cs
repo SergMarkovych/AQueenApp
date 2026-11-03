@@ -155,6 +155,23 @@ namespace AQueen.Tests.Integration
             StringAssert.Contains(script, "defaultRiskHint: own(RISK_HINTS, riskHint) ? riskHint : null");
         }
 
+        // AB#824: a finished task's outcome names the stop reason the server recorded, and a task
+        // recorded before it (no stopReason) keeps the labels derived from its error.
+        [TestMethod]
+        public async Task GetAppJs_OutcomeNamesTheRecordedStopReason_FallingBackWithoutOne()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            StringAssert.Contains(script, "owner: 'Stopped by you',");
+            StringAssert.Contains(script, "budget_cost: 'cost budget reached',");
+            StringAssert.Contains(script, "host_restart: 'host restarted',");
+            StringAssert.Contains(script, "return reason === 'owner' ? text : `${run.status === 'failed' ? 'Failed' : 'Stopped'}: ${text}`;");
+            StringAssert.Contains(script, "return stopReasonLabel(run) || (stoppedByOwner(run) ? 'by you' : stopReasonText(run));");
+            StringAssert.Contains(script, "if (key === 'failed') return stopReasonLabel(run) || failureLabel(run);");
+        }
+
         // AB#868: a failed check shows the reason its result carries, under the check.
         [TestMethod]
         public async Task GetAppJs_ChecksCardShowsAFailedChecksReason()

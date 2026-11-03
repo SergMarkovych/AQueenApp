@@ -313,7 +313,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool Complete(string runId, Outcome outcome) => true;
 
-            public bool Fail(string runId, string error, RunStatus? expected = null)
+            public bool Fail(string runId, string error, AQueen.Types.Enums.RunStopReason stopReason, RunStatus? expected = null)
             {
                 FailedWith = error;
                 return true;
@@ -321,7 +321,7 @@ namespace AQueen.Tests.BackgroundTasks
 
             public string StoppedWith { get; private set; }
 
-            public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
+            public bool MarkStopped(string runId, string reason, AQueen.Types.Enums.RunStopReason stopReason, RunStatus? expected = null)
             {
                 StoppedWith = reason;
                 return true;

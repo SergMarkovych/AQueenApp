@@ -305,7 +305,7 @@ namespace AQueen.Tests.BackgroundTasks
             var first = StartProcessWithFailingBinding(RecordingCommsClient.Poll("c1", goal));
             await first.DrainAsync().ConfigureAwait(false);
             var runId = first.Index.GetAll().Single().RunId;
-            first.Index.MarkStopped(runId, RunInterruption.StoppedReason);
+            first.Index.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner);
 
             // Act
             var second = StartProcess(RecordingCommsClient.Poll("c1", goal));

@@ -153,7 +153,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Arrange — stopped by a host shutdown, re-queued by the startup scan.
             var runId = await StartRunAsync().ConfigureAwait(false);
             _index.MarkRunning(runId);
-            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
             var dispatcher = new ScriptedDispatcher(_ => Task.FromResult(SucceededOutcome()));
             var service = Executor(_index, dispatcher);
 
@@ -199,7 +199,7 @@ namespace AQueen.Tests.BackgroundTasks
             var runId = await StartRunAsync().ConfigureAwait(false);
             var dispatcher = new ScriptedDispatcher(_ =>
             {
-                _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Running);
+                _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner, RunStatus.Running);
                 throw new InvalidOperationException("boom");
             });
             var service = Executor(_index, dispatcher);
@@ -219,7 +219,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Arrange
             var runId = await StartRunAsync().ConfigureAwait(false);
             _index.MarkRunning(runId);
-            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
             var dispatcher = new ScriptedDispatcher(_ => Task.FromResult(SucceededOutcome() with { Result = OutcomeResult.Stopped }));
             var service = Executor(_index, dispatcher);
 
@@ -239,7 +239,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Arrange
             var runId = await StartRunAsync().ConfigureAwait(false);
             _index.MarkRunning(runId);
-            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
             var dispatcher = new ScriptedDispatcher(_ => Task.FromResult(SucceededOutcome()));
             var service = Executor(_index, dispatcher);
 
@@ -262,7 +262,7 @@ namespace AQueen.Tests.BackgroundTasks
             // (Stopped/"Interrupted") and its compare-and-swap.
             var runId = await StartRunAsync().ConfigureAwait(false);
             _index.MarkRunning(runId);
-            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
             var facadeIndex = new InterleavingIndex(_index);
             var executorToken = CancellationToken.None;
             facadeIndex.BeforeMarkStopped = () =>
@@ -443,13 +443,13 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool Complete(string runId, Outcome outcome) => inner.Complete(runId, outcome);
 
-            public bool Fail(string runId, string error, RunStatus? expected = null) => inner.Fail(runId, error, expected);
+            public bool Fail(string runId, string error, RunStopReason stopReason, RunStatus? expected = null) => inner.Fail(runId, error, stopReason, expected);
 
-            public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
+            public bool MarkStopped(string runId, string reason, RunStopReason stopReason, RunStatus? expected = null)
             {
                 Fire(BeforeMarkStopped);
                 BeforeMarkStopped = null;
-                return inner.MarkStopped(runId, reason, expected);
+                return inner.MarkStopped(runId, reason, stopReason, expected);
             }
 
             public bool MarkPaused(string runId, RunPause pause) => inner.MarkPaused(runId, pause);

@@ -110,7 +110,7 @@ namespace AQueen.Tests.BackgroundTasks
             // its own completion notify found nothing registered and reported nothing.
             var fixture = new Fixture();
             var runId = fixture.Index.Register("make the build green", "D:/Git/Repo").RunId;
-            fixture.Index.Fail(runId, "build exploded");
+            fixture.Index.Fail(runId, "build exploded", AQueen.Types.Enums.RunStopReason.Error);
             var controller = fixture.BuildController(runId);
 
             // Capture

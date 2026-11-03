@@ -104,5 +104,9 @@ namespace AQueen.App.Data.Runs
         // pause is not counted). Kept here, not in the run's folder, because run code can
         // write that folder; 0 on rows created before the column existed.
         public int ResumeCount { get; set; }
+
+        // AB#824: why the run stopped or failed, persisted as the enum string. Null on runs that
+        // have not ended and on rows created before the column existed (unknown).
+        public RunStopReason? StopReason { get; set; }
     }
 }

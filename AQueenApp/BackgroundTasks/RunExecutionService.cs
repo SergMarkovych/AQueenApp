@@ -6,6 +6,7 @@ using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -103,7 +104,7 @@ namespace AQueen.App.BackgroundTasks
             if (refusal is not null)
             {
                 logger.LogWarning("Run {RunId} not driven: {Reason}", runId, LogText.Escape(refusal));
-                var failed = runIndex.Fail(runId, refusal);
+                var failed = runIndex.Fail(runId, refusal, RunStopReason.WorkingDirRefused);
                 cancellation.Unregister(runId);
                 if (failed)
                 {
@@ -174,7 +175,7 @@ namespace AQueen.App.BackgroundTasks
                 // still propagates; an owner stop keeps the drain loop going.
                 logger.LogError(ex, "Run {RunId} failed: its delegate was cancelled and could not restore protected files: {Failures}",
                     runId, LogText.Escape(string.Join("; ", restoreFailed.RestoreFailures)));
-                if (runIndex.Fail(runId, RunInterruption.DelegateRestoreFailedReason))
+                if (runIndex.Fail(runId, RunInterruption.DelegateRestoreFailedReason, RunStopReason.DelegateRestoreFailed))
                 {
                     await CleanupCancelledRunAsync(runId, RunStatus.Failed.ToString(), RunInterruption.DelegateRestoreFailedReason).ConfigureAwait(false);
                 }
@@ -206,7 +207,7 @@ namespace AQueen.App.BackgroundTasks
                 // AB#866: a question that never reached the owner gets its own reason.
                 var reason = timedOut.Undelivered ? RunInterruption.ClarifyUndeliverableReason : RunInterruption.ClarifyTimedOutReason;
                 logger.LogInformation("Run {RunId} stopped ({Reason}) on clarify round {Round}.", runId, reason, timedOut.Round);
-                if (runIndex.MarkStopped(runId, reason))
+                if (runIndex.MarkStopped(runId, reason, RunStopReason.NoAnswer))
                 {
                     await CleanupCancelledRunAsync(runId, RunStatus.Stopped.ToString(), $"{reason}: {timedOut.Message}").ConfigureAwait(false);
                 }
@@ -219,7 +220,7 @@ namespace AQueen.App.BackgroundTasks
             {
                 // AB#849: an untrusted journal fails the run with the scan's reason; nothing replayed.
                 logger.LogError(ex, "Run {RunId} stopped: its journal failed verification.", runId);
-                if (runIndex.Fail(runId, RunInterruption.JournalFailedReason))
+                if (runIndex.Fail(runId, RunInterruption.JournalFailedReason, RunStopReason.Error))
                 {
                     await NotifyOwnerOfFailureAsync(runId, RunInterruption.JournalFailedReason, stoppingToken).ConfigureAwait(false);
                 }
@@ -236,7 +237,7 @@ namespace AQueen.App.BackgroundTasks
                 // owner a result. Report Failed + the exception message (no-op for
                 // non-inbox runs) — or, when the run was already final (stopped meanwhile),
                 // that final state instead.
-                if (runIndex.Fail(runId, ex.Message))
+                if (runIndex.Fail(runId, ex.Message, RunStopReason.Error))
                 {
                     await NotifyOwnerOfFailureAsync(runId, ex.Message, stoppingToken).ConfigureAwait(false);
                 }
@@ -264,7 +265,7 @@ namespace AQueen.App.BackgroundTasks
         {
             if (stoppingToken.IsCancellationRequested)
             {
-                if (runIndex.MarkStopped(runId, RunInterruption.InterruptedReason))
+                if (runIndex.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart))
                 {
                     logger.LogInformation("Run {RunId} interrupted by host shutdown; its topic stays open for the resume.", runId);
                 }
@@ -276,7 +277,7 @@ namespace AQueen.App.BackgroundTasks
                 return true;
             }
 
-            runIndex.MarkStopped(runId, RunInterruption.StoppedReason);
+            runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner);
             await CleanupCancelledRunAsync(runId, RunInterruption.StoppedReason).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} stopped by owner control; continuing drain loop.", runId);
             return false;

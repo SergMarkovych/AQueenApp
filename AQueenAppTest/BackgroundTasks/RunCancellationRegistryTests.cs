@@ -185,11 +185,11 @@ namespace AQueen.Tests.BackgroundTasks
                     {
                         if (stop)
                         {
-                            _index.MarkStopped(id, RunInterruption.StoppedReason);
+                            _index.MarkStopped(id, RunInterruption.StoppedReason, AQueen.Types.Enums.RunStopReason.Owner);
                         }
                         else
                         {
-                            _index.Fail(id, "boom");
+                            _index.Fail(id, "boom", AQueen.Types.Enums.RunStopReason.Error);
                         }
 
                         registry.Unregister(id);
@@ -263,7 +263,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Retrieve — a run interrupted by host shutdown, re-queued by the resumption scan.
             var registry = new RunCancellationRegistry(_index);
             var runId = QueuedRunId();
-            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason, AQueen.Types.Enums.RunStopReason.HostRestart);
 
             // Capture — the owner stops it before the resumed drive registers.
             registry.Cancel(runId);
@@ -402,9 +402,9 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool Complete(string runId, Outcome outcome) => throw new NotSupportedException();
 
-            public bool Fail(string runId, string error, RunStatus? expected = null) => throw new NotSupportedException();
+            public bool Fail(string runId, string error, AQueen.Types.Enums.RunStopReason stopReason, RunStatus? expected = null) => throw new NotSupportedException();
 
-            public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => throw new NotSupportedException();
+            public bool MarkStopped(string runId, string reason, AQueen.Types.Enums.RunStopReason stopReason, RunStatus? expected = null) => throw new NotSupportedException();
 
             public bool MarkPaused(string runId, RunPause pause) => throw new NotSupportedException();
 

@@ -269,7 +269,7 @@ namespace AQueen.Tests.Business.Run
             var projects = new ProjectFacade(_store, _index, StubWorkingDirPolicy.Unconfigured, new UncommittedChangesProbe(NullLogger<UncommittedChangesProbe>.Instance), NullLogger<ProjectFacade>.Instance);
             var alpha = (await projects.CreateProjectAsync(new ProjectRequestDto { Name = "Alpha", WorkingDir = _dirA }).ConfigureAwait(false)).Value;
             var run = _index.Register("g", _dirA);
-            _index.Fail(run.RunId, "boom");
+            _index.Fail(run.RunId, "boom", RunStopReason.Error);
             await projects.ArchiveProjectAsync(alpha.ProjectId).ConfigureAwait(false);
             var bravo = (await projects.CreateProjectAsync(new ProjectRequestDto { Name = "Bravo", WorkingDir = _dirA }).ConfigureAwait(false)).Value;
 
@@ -332,7 +332,7 @@ namespace AQueen.Tests.Business.Run
             // Arrange
             var run = _index.Register("g", _dirA);
             WriteProgress(run.RunId, RunPhase.Failed);
-            _index.Fail(run.RunId, "boom");
+            _index.Fail(run.RunId, "boom", RunStopReason.Error);
 
             // Act
             var result = await _facade.GetRunAsync(run.RunId).ConfigureAwait(false);
@@ -349,7 +349,7 @@ namespace AQueen.Tests.Business.Run
             AddProject("Bravo", _dirB);
             var alphaPending = _index.Register("alpha pending", _dirB, projectId: alpha.ProjectId).RunId;
             var alphaDone = _index.Register("alpha done", _dirA).RunId;
-            _index.Fail(alphaDone, "boom");
+            _index.Fail(alphaDone, "boom", RunStopReason.Error);
             var bravoPending = _index.Register("bravo pending", _dirB).RunId;
             var loosePending = _index.Register("no project", Path.GetTempPath()).RunId;
 

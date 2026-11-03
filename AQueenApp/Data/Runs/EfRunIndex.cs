@@ -111,6 +111,7 @@ namespace AQueen.App.Data.Runs
                 .ExecuteUpdate(s => s
                     .SetProperty(x => x.Status, RunStatus.Running)
                     .SetProperty(x => x.Error, (string)null)
+                    .SetProperty(x => x.StopReason, (RunStopReason?)null)
                     .SetProperty(x => x.CompletedAt, (DateTimeOffset?)null)) == 1;
         }
 
@@ -126,6 +127,7 @@ namespace AQueen.App.Data.Runs
                 _ => RunStatus.Failed,
             };
             var outcomeJson = JsonSerializer.Serialize(outcome, AQueenJson.Options);
+            var stopReason = RunIndexTransitions.StopReasonOf(outcome);
             var completedAt = _clock.GetUtcNow();
 
             using var context = _contextFactory.CreateDbContext();
@@ -133,17 +135,18 @@ namespace AQueen.App.Data.Runs
                 .ExecuteUpdate(s => s
                     .SetProperty(x => x.Status, status)
                     .SetProperty(x => x.OutcomeJson, outcomeJson)
+                    .SetProperty(x => x.StopReason, stopReason)
                     .SetProperty(x => x.CompletedAt, completedAt)) == 1;
         }
 
-        public bool Fail(string runId, string error, RunStatus? expected = null)
-            => Finish(runId, RunStatus.Failed, error, expected);
+        public bool Fail(string runId, string error, RunStopReason stopReason, RunStatus? expected = null)
+            => Finish(runId, RunStatus.Failed, error, stopReason, expected);
 
-        public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
-            => Finish(runId, RunStatus.Stopped, reason, expected);
+        public bool MarkStopped(string runId, string reason, RunStopReason stopReason, RunStatus? expected = null)
+            => Finish(runId, RunStatus.Stopped, reason, stopReason, expected);
 
         // A Paused run that ends keeps no pause: the columns describe an open question only.
-        private bool Finish(string runId, RunStatus status, string error, RunStatus? expected)
+        private bool Finish(string runId, RunStatus status, string error, RunStopReason stopReason, RunStatus? expected)
         {
             var completedAt = _clock.GetUtcNow();
 
@@ -152,6 +155,7 @@ namespace AQueen.App.Data.Runs
                 .ExecuteUpdate(s => s
                     .SetProperty(x => x.Status, status)
                     .SetProperty(x => x.Error, error)
+                    .SetProperty(x => x.StopReason, (RunStopReason?)stopReason)
                     .SetProperty(x => x.CompletedAt, completedAt)
                     .SetProperty(x => x.PausedStep, (int?)null)
                     .SetProperty(x => x.PausedQuestion, (string)null)
@@ -169,6 +173,7 @@ namespace AQueen.App.Data.Runs
                 .ExecuteUpdate(s => s
                     .SetProperty(x => x.Status, RunStatus.Paused)
                     .SetProperty(x => x.Error, (string)null)
+                    .SetProperty(x => x.StopReason, (RunStopReason?)null)
                     .SetProperty(x => x.CompletedAt, (DateTimeOffset?)null)
                     .SetProperty(x => x.PausedStep, pause.Step)
                     .SetProperty(x => x.PausedQuestion, pause.Question)
@@ -274,6 +279,7 @@ namespace AQueen.App.Data.Runs
                 Status = entity.Status,
                 Outcome = outcome,
                 Error = entity.Error,
+                StopReason = entity.StopReason,
                 CompletedAt = entity.CompletedAt,
                 Domain = domain,
                 Mode = entity.Mode ?? RunMode.Governed,

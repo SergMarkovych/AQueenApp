@@ -62,6 +62,9 @@ namespace AQueen.App.Data
                 entity.Property(x => x.ShipBranch).HasMaxLength(255);
                 entity.Property(x => x.ShipBaseBranch).HasMaxLength(255);
                 entity.Property(x => x.ShipCommit).HasMaxLength(64);
+
+                // AB#824: the longest member name (DelegateRestoreFailed) is 21 characters.
+                entity.Property(x => x.StopReason).HasConversion<string>().HasMaxLength(30);
             });
 
             // AB#821: no unique index on Name or NormalizedWorkingDir — both are unique

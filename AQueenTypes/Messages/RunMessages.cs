@@ -70,6 +70,12 @@ namespace AQueen.Messages
         // Set when the background execution itself threw before producing an Outcome.
         public string Error { get; set; }
 
+        // AB#824: why the run stopped or failed (owner, a budget, timeout, host_restart, ...).
+        // Null, and omitted from the wire, while the run has not ended, on an engine stop the
+        // outcome's stop condition describes, and on runs recorded before the reason was stored.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public RunStopReason? StopReason { get; set; }
+
         // AB#805: the question a Running run is parked on, awaiting the owner's
         // free-text answer (POST /api/runs/{runId}/answer). A Running run with a
         // PendingQuestion is "awaiting input" — deliberately not a RunStatus value,
