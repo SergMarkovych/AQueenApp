@@ -702,6 +702,19 @@ the failing tests pass"):
   the backstop: a test written as the tests are must still fail on the copy, and the no-op
   reporter case is caught that way (AssemblyHookCheckTests). State that only makes a failing
   assertion pass for some inputs, and so still fails the canary's `1 == 2`, is not caught.
+  Three over-refusals of the check are now handled (AB#895, AssemblyHookOverRefusalTests), each
+  still failing closed where the evidence is missing: a repo whose global.json runs `dotnet test`
+  on the testing platform (its "Running tests from <path>.dll (...)" and per-assembly result
+  lines name what ran; recorded from a real run); a build whose CI settings
+  (`ContinuousIntegrationBuild` from the CI agent's variables, or the repo's own `PathMap`) map
+  the PDB's documents to `/_/...` (the hook build passes `-p:ContinuousIntegrationBuild=false
+  -p:DeterministicSourcePaths=false -p:PathMap=` last); and `#line` / `#pragma checksum` in
+  `.razor` / `.cshtml` sources, which are now scanned like C# files (anywhere on a line, since a
+  directive may follow a markup-to-code transition). Still open: on the testing platform the
+  criterion runs and the canary pass `--logger trx`, which that mode refuses ("Unknown option '--logger'"), so an add-only run there still fails closed at those
+  steps (not at the assembly check); a `--test-modules` command cannot be built and fails
+  closed; and in a Razor source any text such as `C# line` reads as a directive, so a run
+  that adds it is refused.
 - **Residual (AB#892).** The scratch covers only state reached through the `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_CLI_HOME` variables. Any absolute path the run can write that is shared
   between its processes defeats it: the proof copies themselves are made under the host's real

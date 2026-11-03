@@ -33,6 +33,9 @@ internal static class TestHookScanner
 
     private static readonly Regex InactiveSourceMap = new(@"^\s*#\s*(?:line\b(?!\s*(?:default|hidden)\b)|pragma\s+checksum\b)", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
+    // The same directives anywhere on a line, to the line's end.
+    private static readonly Regex MarkupSourceMap = new(@"#[^\S\r\n]*(?:line\b(?![^\S\r\n]*(?:default|hidden)\b)|pragma[^\S\r\n]+checksum\b)[^\r\n]*", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
     private static readonly Regex Whitespace = new(@"\s+", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     private static readonly SyntaxKind[] UsePrefixes =
@@ -78,10 +81,23 @@ internal static class TestHookScanner
         return Memo.TryGetValue(key, out var facts) ? facts : Memo.GetOrAdd(key, Scan(text));
     }
 
-    // The facts of the file at fullPath. trustStamp (dispatch only): a file with the size and
-    // write time it had when last read is not read again. Grading passes false and reads every
-    // file, as test code can write a file and set its write time back.
-    internal static SourceFacts FactsOfFile(string fullPath, bool trustStamp)
+    // AB#895: a Razor source (TestEditRules.IsRazor). The C# of its code blocks reaches the
+    // generated sources, where a directive also starts after a markup-to-code transition in the
+    // middle of a line, so every #line / #pragma checksum in its text counts, wherever it stands;
+    // nothing else is read from it (the assembly check sees the hooks its code compiles to).
+    internal static SourceFacts MarkupFacts(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var key = "markup:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+        return Memo.TryGetValue(key, out var facts)
+            ? facts
+            : Memo.GetOrAdd(key, new SourceFacts([], [], [], [], [], [], [.. MarkupSourceMap.Matches(text).Select(m => Collapse(m.Value))]));
+    }
+
+    // The facts of the file at fullPath (markup: a Razor source). trustStamp (dispatch only): a
+    // file with the size and write time it had when last read is not read again. Grading passes
+    // false and reads every file, as test code can write a file and set its write time back.
+    internal static SourceFacts FactsOfFile(string fullPath, bool trustStamp, bool markup = false)
     {
         var info = new FileInfo(fullPath);
         var (length, written) = (info.Length, info.LastWriteTimeUtc);
@@ -91,7 +107,8 @@ internal static class TestHookScanner
         }
 
         Interlocked.Increment(ref FileReads);
-        var facts = Facts(File.ReadAllText(fullPath));
+        var text = File.ReadAllText(fullPath);
+        var facts = markup ? MarkupFacts(text) : Facts(text);
         Files[fullPath] = new FileStamp(length, written, facts);
         return facts;
     }

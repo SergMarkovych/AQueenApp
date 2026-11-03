@@ -12,6 +12,11 @@ public sealed class AssemblyHookCheck : IAssemblyHookCheck
 {
     private const string CopyPrefix = "aqueen-hooks-start-";
 
+    // AB#895: the PDB's documents must be the tree's real paths. A CI build (ContinuousIntegrationBuild,
+    // which packages turn on from the CI agent's variables) maps them to /_/..., as does a repo's
+    // own PathMap; as the last global properties these win over the project and the command.
+    private const string RealSourcePaths = "-p:ContinuousIntegrationBuild=false -p:DeterministicSourcePaths=false -p:PathMap=";
+
     // Options `dotnet test` and `dotnet build` share, with a value.
     private static readonly HashSet<string> BuildOptionsWithValue = new(StringComparer.Ordinal)
     {
@@ -22,6 +27,10 @@ public sealed class AssemblyHookCheck : IAssemblyHookCheck
     private static readonly HashSet<string> TestOptionsWithValue = new(StringComparer.Ordinal) { "--filter", "--logger", "-l" };
 
     private static readonly HashSet<string> DroppedFlags = new(StringComparer.Ordinal) { "--no-build", "--list-tests", "--nologo" };
+
+    // The testing-platform mode's way of naming the project or solution, a positional argument
+    // to `dotnet build`.
+    private static readonly HashSet<string> ProjectOptions = new(StringComparer.Ordinal) { "--project", "--solution" };
 
     private readonly IProcessLauncher _launcher;
 
@@ -55,7 +64,7 @@ public sealed class AssemblyHookCheck : IAssemblyHookCheck
             return AssemblyHookFacts.Unavailable("no run time left to build the code");
         }
 
-        var outcome = await _launcher.RunAsync(ProcessLaunch.ForCommand(build, tree, timeout), ct).ConfigureAwait(false);
+        var outcome = await _launcher.RunAsync(ProcessLaunch.ForCommand(build + " " + RealSourcePaths, tree, timeout), ct).ConfigureAwait(false);
         if (outcome.TimedOut)
         {
             return AssemblyHookFacts.Unavailable($"the code did not build within {timeout}");
@@ -76,8 +85,9 @@ public sealed class AssemblyHookCheck : IAssemblyHookCheck
         return reader.Read();
     }
 
-    // `dotnet build` with the test command's project or solution and the build options it shares
-    // with `dotnet test`; its test-only filter and logger are dropped. Null for a command that is
+    // `dotnet build` with the test command's project or solution (positional, or --project /
+    // --solution) and the build options it shares with `dotnet test`; its test-only filter and
+    // logger are dropped. Null for a command that is
     // not `dotnet test` or holds an option not known to be safe to drop or pass on.
     internal static string BuildCommandOf(string testCommand)
     {
@@ -94,6 +104,10 @@ public sealed class AssemblyHookCheck : IAssemblyHookCheck
             if (!token.StartsWith('-') || token.StartsWith("-p:", StringComparison.Ordinal) || token.StartsWith("--property:", StringComparison.Ordinal))
             {
                 build.Add(Quote(token));
+            }
+            else if (ProjectOptions.Contains(token) && i + 1 < tokens.Count)
+            {
+                build.Add(Quote(tokens[++i]));
             }
             else if (BuildOptionsWithValue.Contains(token) && i + 1 < tokens.Count)
             {
