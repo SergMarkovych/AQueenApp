@@ -204,6 +204,62 @@ namespace AQueen.Tests.Business.Run
             Assert.IsTrue(allowed);
         }
 
+        [TestMethod]
+        public void ResolveRealPath_ColonSegment_IsNull()
+        {
+            // Retrieve — Path.Combine(parent, "a:b") would return the drive-relative "a:b",
+            // the same key for every folder that ends in that segment.
+            var policy = PolicyFor(_root);
+            var colonDir = Path.Combine(_root, "proj") + Path.DirectorySeparatorChar + "a:b";
+            var otherColonDir = _outside + Path.DirectorySeparatorChar + "a:b";
+
+            // Capture
+            var real = policy.ResolveRealPath(colonDir);
+            var otherReal = policy.ResolveRealPath(otherColonDir);
+            var overlap = policy.EvaluateRunsRootOverlap(colonDir);
+
+            // Assert
+            Assert.IsNull(real, $"a ':' segment after the drive root must not resolve: {real}");
+            Assert.IsNull(otherReal, $"a ':' segment after the drive root must not resolve: {otherReal}");
+            Assert.AreEqual(RunsRootOverlap.Unresolvable, overlap);
+        }
+
+        [TestMethod]
+        public void IsAllowed_ColonSegmentUnderRoot_Rejected()
+        {
+            // Retrieve
+            var policy = PolicyFor(_root);
+
+            // Capture
+            var verdict = policy.Evaluate(Path.Combine(_root, "proj") + Path.DirectorySeparatorChar + "a:b");
+
+            // Assert
+            Assert.AreEqual(WorkingDirVerdict.OutsideRoots, verdict);
+        }
+
+        [TestMethod]
+        public void IsAllowed_StreamSuffixOnJunctionPointingOutside_Rejected()
+        {
+            // Retrieve — root/escape -> outside, named through its index stream, which hides
+            // the link from LinkTarget.
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("NTFS streams exist only on Windows.");
+            }
+
+            var link = Path.Combine(_root, "escape");
+            CreateDirectoryLinkOrInconclusive(link, _outside);
+            var policy = PolicyFor(_root);
+
+            // Capture
+            var allowed = policy.IsAllowed(link + "::$INDEX_ALLOCATION");
+            var real = policy.ResolveRealPath(link + "::$INDEX_ALLOCATION");
+
+            // Assert
+            Assert.IsFalse(allowed, "a stream suffix must not hide a junction that resolves outside the root");
+            Assert.IsNull(real);
+        }
+
         private static WorkingDirPolicy PolicyFor(params string[] roots)
             => new(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] }), StubWorkingDirPolicy.TestRunsRoot);
 

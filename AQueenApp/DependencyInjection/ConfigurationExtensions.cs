@@ -99,6 +99,15 @@ public static partial class ServicesExtensions
                 $"{RunsRootOptions.SectionName}:{nameof(RunsRootOptions.Root)} must be an absolute path.")
             .ValidateOnStart();
 
+        // AB#826: how many projects the listing returns. A misspelled key or a cap below 1
+        // crashes startup.
+        services.AddOptions<ProjectsOptions>()
+            .Bind(configuration.GetSection(ProjectsOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
+            .Validate(
+                options => ProjectsOptions.Validate(options) is null,
+                $"{ProjectsOptions.SectionName}:{nameof(ProjectsOptions.MaxListed)} must be at least 1.")
+            .ValidateOnStart();
+
         // AB#838: how old a run still Pending at boot may be and still be re-enqueued. A
         // misspelled key would silently fall back to the default, so it crashes startup.
         // AB#882: so does a MaxResumes below 1; the validator names the bad setting.
