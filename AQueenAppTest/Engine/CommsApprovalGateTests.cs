@@ -19,6 +19,19 @@ namespace AQueen.Tests.Engine
     [TestClass]
     public class CommsApprovalGateTests
     {
+        // AB#902: the Planner walks the contract's working folder for projects, so it gets an
+        // empty folder of its own, never the shared %TEMP% root.
+        private string _workingDir;
+
+        [TestInitialize]
+        public void Setup() => _workingDir = Directory.CreateTempSubdirectory("aqueen-commsgate-").FullName;
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_workingDir, recursive: true); } catch (IOException) { }
+        }
+
         [TestMethod]
         public async Task Confirm_MapsToApproved()
         {
@@ -117,8 +130,8 @@ namespace AQueen.Tests.Engine
 
         // The gate only reads contract.ContractId; the real Planner-built
         // contract keeps these tests honest about the production shape.
-        private static ExecutionContract Contract()
-            => ContractFactory.IdeContract(Path.GetTempPath());
+        private ExecutionContract Contract()
+            => ContractFactory.IdeContract(_workingDir);
 
         private static Answer AnswerWith(ApprovalOption selected, AnswerOutcome outcome)
             => new()
