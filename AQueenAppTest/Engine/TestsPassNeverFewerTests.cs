@@ -297,6 +297,29 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, ProjectShapes.Violations(baseline, root, strict: false).Count(v => v.Contains("reference", StringComparison.OrdinalIgnoreCase) || v.Contains("changed beyond", StringComparison.Ordinal)));
         }
 
+        // AB#863: MSBuild imports <project>.csproj.user without being asked, so one that appears,
+        // or that gains an exclusion, changes which tests are built.
+        [TestMethod]
+        [DataRow(null, "App.csproj.user was added")]
+        [DataRow("<Project />", "App.csproj.user added compile-remove:tests/**")]
+        public async Task ProjectShapes_ProjectUserFileAddedOrGainingAnExclusion_IsAViolation(string atStart, string expected)
+        {
+            var root = Path.Combine(_root, "shapes");
+            Directory.CreateDirectory(root);
+            await File.WriteAllTextAsync(Path.Combine(root, "App.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            var user = Path.Combine(root, "App.csproj.user");
+            if (atStart is not null)
+            {
+                await File.WriteAllTextAsync(user, atStart);
+            }
+            var baseline = ProjectShapes.Capture(root);
+            await File.WriteAllTextAsync(user, "<Project><ItemGroup><Compile Remove=\"tests/**\" /></ItemGroup></Project>");
+
+            var violations = ProjectShapes.Violations(baseline, root);
+
+            CollectionAssert.Contains(violations.ToList(), expected, string.Join(" | ", violations));
+        }
+
         [TestMethod]
         public async Task ProjectShapes_Strict_ReferencesAddedVersionsChangedCommentsAndWhitespace_IsNoViolation()
         {
