@@ -26,8 +26,10 @@ namespace AQueen.Tests.Engine
         [TestCleanup]
         public void Cleanup()
         {
+            DirectoryLinks.DeleteLinksUnder(_root);
             try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
             try { Directory.Delete(_root + "-evil", recursive: true); } catch { /* best-effort */ }
+            try { Directory.Delete(_root + "-outside", recursive: true); } catch { /* best-effort */ }
         }
 
         private static JsonElement Input(string path, string oldContent, string newContent)
@@ -133,6 +135,21 @@ namespace AQueen.Tests.Engine
             Assert.IsFalse(res.Ok, "a path escaping workingDir to a sibling-prefix dir must be rejected");
             StringAssert.Contains(res.Error, "escaped");
             Assert.AreEqual("secret", await File.ReadAllTextAsync(victim)); // never written
+        }
+
+        [TestMethod]
+        public async Task StreamSuffixOnJunctionToOutside_Refused_AndOutsideUntouched()
+        {
+            var outside = _root + "-outside";
+            Directory.CreateDirectory(outside);
+            var secret = Path.Combine(outside, "secret.txt");
+            await File.WriteAllTextAsync(secret, "secret");
+            DirectoryLinks.CreateOrInconclusive(Path.Combine(_root, "src", "link"), outside);
+
+            var res = await Edit("src/link::$INDEX_ALLOCATION/secret.txt", "secret", "pwned");
+
+            Assert.IsFalse(res.Ok, "a stream suffix must not hide a junction from the containment check");
+            Assert.AreEqual("secret", await File.ReadAllTextAsync(secret));
         }
     }
 }

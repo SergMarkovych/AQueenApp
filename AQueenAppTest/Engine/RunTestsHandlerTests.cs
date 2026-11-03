@@ -7,16 +7,31 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
 {
-    // Drives run_tests against the real SampleProject fixture — a real
+    // Drives run_tests against a copy of the real SampleProject fixture — a real
     // subprocess test, not a mock.
     [TestClass]
     public class RunTestsHandlerTests
     {
+        private string _sampleRoot;
+        private string _workingDir;
+
+        [TestInitialize]
+        public void Setup()
+        {
+            _sampleRoot = Path.Combine(Path.GetTempPath(), $"aqueen-sample-{Guid.NewGuid():N}");
+            _workingDir = SampleProjectCopy.Create(_sampleRoot);
+        }
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_sampleRoot, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+
         [TestMethod]
         public async Task RunTests_AgainstFixture_BeforePatch_ExitsNonZero()
         {
-            var workingDir = LocateFixture();
-            var contract = ContractFactory.IdeContract(workingDir);
+            var contract = ContractFactory.IdeContract(_workingDir);
             var dispatcher = new ActionDispatcher([new RunTestsHandler()]);
 
             var action = new AgentAction(ActionKind.RunTests, JsonDocument.Parse("{}").RootElement);
@@ -35,8 +50,7 @@ namespace AQueen.Tests.Engine
             Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", sentinel);
             try
             {
-                var workingDir = LocateFixture();
-                var contract = ContractFactory.IdeContract(workingDir);
+                var contract = ContractFactory.IdeContract(_workingDir);
                 var dispatcher = new ActionDispatcher([new RunTestsHandler()]);
 
                 var action = new AgentAction(ActionKind.RunTests, JsonDocument.Parse("{}").RootElement);
@@ -51,20 +65,6 @@ namespace AQueen.Tests.Engine
             {
                 Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", null);
             }
-        }
-
-        private static string LocateFixture()
-        {
-            var dir = new DirectoryInfo(AppContext.BaseDirectory);
-            while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AQueenApp.slnx")))
-            {
-                dir = dir.Parent;
-            }
-            if (dir is null)
-            {
-                throw new InvalidOperationException("Could not locate AQueenApp repo root from test base directory.");
-            }
-            return Path.Combine(dir.FullName, "tests", "Fixtures", "SampleProject");
         }
     }
 }
