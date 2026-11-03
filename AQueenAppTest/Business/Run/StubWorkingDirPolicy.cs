@@ -9,10 +9,18 @@ namespace AQueen.Tests.Business.Run
     // here only the caller's handling of the verdict is under test. Unconfigured is
     // the real policy with no roots (guard off: any existing directory), the
     // production default for callers that are not testing the guard.
-    internal sealed class StubWorkingDirPolicy(WorkingDirVerdict verdict) : IWorkingDirPolicy
+    internal sealed class StubWorkingDirPolicy(WorkingDirVerdict verdict, RunsRootOverlap runsRootOverlap = RunsRootOverlap.Clear) : IWorkingDirPolicy
     {
+        // AB#820: a runs root no test working dir overlaps. Never created; it sits at a drive
+        // root, not under %TEMP% or the test output folder, because tests work in both and a
+        // folder holding the runs root is refused.
+        public static RunsRootPath TestRunsRoot { get; } = RunsRootPath.Resolve(new RunsRootOptions
+        {
+            Root = Path.Combine(Path.GetPathRoot(Path.GetTempPath()), $"aqueen-test-runs-root-{Guid.NewGuid():N}", "runs"),
+        });
+
         public static IWorkingDirPolicy Unconfigured { get; } =
-            new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions()));
+            new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions()), TestRunsRoot);
 
         public bool IsEnforced => true;
 
@@ -24,5 +32,9 @@ namespace AQueen.Tests.Business.Run
 
         // Path identity is not part of the stubbed verdict: the real resolution.
         public string ResolveRealPath(string workingDir) => Unconfigured.ResolveRealPath(workingDir);
+
+        public RunsRootOverlap EvaluateRunsRootOverlap(string workingDir) => runsRootOverlap;
+
+        public string RunsRoot => TestRunsRoot.Full;
     }
 }

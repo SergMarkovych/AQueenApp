@@ -989,6 +989,8 @@ function friendlyApiError(err) {
     return { field: 'folder', text: /required/i.test(message) ? 'Choose a folder.' : "This folder doesn't exist." };
   }
   if (code === 'ERRRUN004') return { field: 'folder', text: outsideRootsText(message) };
+  // AB#829: not a .NET project; the server's reason names what the folder holds instead.
+  if (code === 'ERRRUN031') return { field: 'folder', text: message };
   const busy = /has (\d+) pending or running task\(s\); its folder cannot change/.exec(message);
   if (busy) {
     const n = Number(busy[1]);
@@ -4433,7 +4435,7 @@ async function onStart(event) {
       startDraft = null;
       showError($('start-error'), 'This start can\u2019t be repeated any more. Press Start task to start it as a new task.');
     } else if (err.code === 'ERRRUN028' && !$('task-kind').hidden) {
-      // AB#884: "Add a feature" in a folder without a test project; the reason goes by the kind choice.
+      // AB#884, AB#829: a folder without a test project (either kind, Governed); the reason goes by the kind choice.
       startDraft.unconfirmed = false;
       showError($('task-kind-error'), capitalize(err.message));
       if (!$('task-kind-error').querySelector('svg')) $('task-kind-error').prepend(icon('alert'));

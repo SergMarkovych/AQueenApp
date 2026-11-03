@@ -129,7 +129,9 @@ namespace AQueen.Tests.Engine
 
         // A real child started through the launcher. cmd.exe adds PROMPT to its own
         // environment when it is missing; the launcher sets its build-server switches after
-        // the withholding.
+        // the withholding. AB#853: the planted names go into the launch's own Environment
+        // (the host's plus the planted, withheld by the same filter) rather than the
+        // process environment, which parallel tests and test hosts would read.
         [TestMethod]
         public async Task ProcessLauncher_RealChild_SeesOnlyAllowlistedNames()
         {
@@ -142,47 +144,50 @@ namespace AQueen.Tests.Engine
             var configurationSection = $"DOTNET_ConnectionStrings__AQT{id}";
             var aspNetConfigurationSection = $"ASPNETCORE_ConnectionStrings__AQT{id}";
             string[] planted = [unlisted, secret, dotNet, nuGet, configurationSection, aspNetConfigurationSection];
-            var launcher = new ProcessLauncher(ProcessContainment.ForCurrentPlatform());
-            foreach (var name in planted)
+            var hostEnvironment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (System.Collections.DictionaryEntry entry in System.Environment.GetEnvironmentVariables())
             {
-                System.Environment.SetEnvironmentVariable(name, "1");
-            }
-
-            try
-            {
-                // Capture
-                var outcome = await launcher.RunAsync(
-                    ProcessLaunch.ForCommand(OperatingSystem.IsWindows() ? "cmd /c set" : "env", Path.GetTempPath(), TimeSpan.FromSeconds(60)),
-                    CancellationToken.None);
-                var seen = outcome.Stdout
-                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                    .Where(line => line.IndexOf('=', StringComparison.Ordinal) > 0)
-                    .Select(line => line[..line.IndexOf('=', StringComparison.Ordinal)])
-                    .ToList();
-                var unexpected = seen
-                    .Where(name => !string.Equals(name, "PROMPT", StringComparison.OrdinalIgnoreCase))
-                    .Where(name => !ProcessLauncher.BuildServerOverrides.ContainsKey(name))
-                    .Where(name => !ChildEnvironment.IsInherited(name))
-                    .ToList();
-
-                // Assert
-                Assert.AreEqual(0, outcome.ExitCode, outcome.Stderr);
-                Assert.IsTrue(seen.Exists(name => string.Equals(name, "PATH", StringComparison.OrdinalIgnoreCase)), "PATH must survive");
-                CollectionAssert.Contains(seen, dotNet);
-                CollectionAssert.Contains(seen, nuGet);
-                CollectionAssert.DoesNotContain(seen, unlisted);
-                CollectionAssert.DoesNotContain(seen, secret);
-                CollectionAssert.DoesNotContain(seen, configurationSection);
-                CollectionAssert.DoesNotContain(seen, aspNetConfigurationSection);
-                Assert.AreEqual(0, unexpected.Count, "not allowlisted: " + string.Join(", ", unexpected));
-            }
-            finally
-            {
-                foreach (var name in planted)
+                if (entry.Key is string name && entry.Value is string value)
                 {
-                    System.Environment.SetEnvironmentVariable(name, null);
+                    hostEnvironment[name] = value;
                 }
             }
+
+            foreach (var name in planted)
+            {
+                hostEnvironment[name] = "1";
+            }
+
+            var launcher = new ProcessLauncher(ProcessContainment.ForCurrentPlatform());
+
+            // Capture
+            var outcome = await launcher.RunAsync(
+                ProcessLaunch.ForCommand(OperatingSystem.IsWindows() ? "cmd /c set" : "env", Path.GetTempPath(), TimeSpan.FromSeconds(60)) with
+                {
+                    Environment = hostEnvironment,
+                },
+                CancellationToken.None);
+            var seen = outcome.Stdout
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Where(line => line.IndexOf('=', StringComparison.Ordinal) > 0)
+                .Select(line => line[..line.IndexOf('=', StringComparison.Ordinal)])
+                .ToList();
+            var unexpected = seen
+                .Where(name => !string.Equals(name, "PROMPT", StringComparison.OrdinalIgnoreCase))
+                .Where(name => !ProcessLauncher.BuildServerOverrides.ContainsKey(name))
+                .Where(name => !ChildEnvironment.IsInherited(name))
+                .ToList();
+
+            // Assert
+            Assert.AreEqual(0, outcome.ExitCode, outcome.Stderr);
+            Assert.IsTrue(seen.Exists(name => string.Equals(name, "PATH", StringComparison.OrdinalIgnoreCase)), "PATH must survive");
+            CollectionAssert.Contains(seen, dotNet);
+            CollectionAssert.Contains(seen, nuGet);
+            CollectionAssert.DoesNotContain(seen, unlisted);
+            CollectionAssert.DoesNotContain(seen, secret);
+            CollectionAssert.DoesNotContain(seen, configurationSection);
+            CollectionAssert.DoesNotContain(seen, aspNetConfigurationSection);
+            Assert.AreEqual(0, unexpected.Count, "not allowlisted: " + string.Join(", ", unexpected));
         }
 
         private static Dictionary<string, string> Environment(params string[] names)

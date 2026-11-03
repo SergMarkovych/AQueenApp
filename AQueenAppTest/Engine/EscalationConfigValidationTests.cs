@@ -109,6 +109,75 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(provider.GetRequiredService<IOptions<EscalationSettings>>().Value.WalledConditions);
         }
 
+        // AB#823: ClaudeCliDelegateSettings:Model and EscalationSettings:DelegateModel are both
+        // passed to the CLI as the value of --model, so a value the CLI would read as another
+        // option, or one carrying whitespace, crashes startup.
+        private const string BaseModelKey = "ClaudeCliDelegateSettings:Model";
+
+        private const string DelegateModelKey = "EscalationSettings:DelegateModel";
+
+        [TestMethod]
+        [DataRow(BaseModelKey, "--add-dir")]
+        [DataRow(BaseModelKey, "-x")]
+        [DataRow(BaseModelKey, "claude opus")]
+        [DataRow(BaseModelKey, " sonnet")]
+        [DataRow(BaseModelKey, "sonnet\t")]
+        [DataRow(BaseModelKey, "sonnet\u0007")]
+        [DataRow(DelegateModelKey, "--add-dir")]
+        [DataRow(DelegateModelKey, "-x")]
+        [DataRow(DelegateModelKey, "claude opus")]
+        [DataRow(DelegateModelKey, " sonnet")]
+        [DataRow(DelegateModelKey, "sonnet\t")]
+        [DataRow(DelegateModelKey, "sonnet\u0007")]
+        public void AddConfigurations_MalformedModelArgument_Throws(string key, string raw)
+        {
+            var configuration = Config((key, raw));
+
+            var ex = Assert.ThrowsExactly<System.InvalidOperationException>(
+                () => new ServiceCollection().AddConfigurations(configuration));
+
+            StringAssert.Contains(ex.Message, key);
+        }
+
+        [TestMethod]
+        [DataRow(BaseModelKey, "claude-sonnet-4-5")]
+        [DataRow(BaseModelKey, "opus")]
+        [DataRow(BaseModelKey, "claude-opus-4-1[1m]")]
+        [DataRow(DelegateModelKey, "claude-sonnet-4-5")]
+        [DataRow(DelegateModelKey, "opus")]
+        [DataRow(DelegateModelKey, "claude-opus-4-1[1m]")]
+        public void AddConfigurations_WellFormedModelArgument_Binds(string key, string raw)
+        {
+            var services = new ServiceCollection();
+
+            services.AddConfigurations(Config((key, raw)));
+            using var provider = services.BuildServiceProvider();
+
+            Assert.AreEqual(raw, BoundModel(provider, key));
+        }
+
+        // Blank is unset for both: the subscription default for the base model, the delegate's
+        // own model for DelegateModel.
+        [TestMethod]
+        [DataRow(BaseModelKey, "")]
+        [DataRow(BaseModelKey, "   ")]
+        [DataRow(DelegateModelKey, "")]
+        [DataRow(DelegateModelKey, "   ")]
+        public void AddConfigurations_BlankModelArgument_IsUnset(string key, string raw)
+        {
+            var services = new ServiceCollection();
+
+            services.AddConfigurations(Config((key, raw)));
+            using var provider = services.BuildServiceProvider();
+
+            Assert.IsTrue(string.IsNullOrWhiteSpace(BoundModel(provider, key)));
+        }
+
+        private static string BoundModel(ServiceProvider provider, string key)
+            => key == BaseModelKey
+                ? provider.GetRequiredService<IOptions<ClaudeCliDelegateSettings>>().Value.Model
+                : provider.GetRequiredService<IOptions<EscalationSettings>>().Value.DelegateModel;
+
         private static IConfiguration Config(params (string Key, string Value)[] entries)
         {
             var data = new Dictionary<string, string>();

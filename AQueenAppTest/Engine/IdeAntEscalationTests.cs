@@ -252,6 +252,29 @@ namespace AQueen.Tests.Engine
                 "FilesChanged must reflect the delegate's reported diff entry count.");
         }
 
+        // AB#823: the delegate audits its run under the run's ids, as the step after the
+        // walled loop's last, from the escalation actor.
+        [TestMethod]
+        public async Task EscalationEnabled_Walled_DelegateIsCalledWithTheRunsAuditContext()
+        {
+            // Arrange
+            var contract = PassingContract(_workingDir, Ulid.New(), maxSteps: 10);
+            var fakeDelegate = new FakeDelegate(succeeds: true, fixesTests: true, _sourcePath);
+            var ant = BuildAnt(new SameActionGateway(), new RunStore(_runsRoot), fakeDelegate, enabled: true);
+
+            // Act
+            var result = await ant.RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var call = fakeDelegate.LastCall;
+            Assert.IsNotNull(call);
+            Assert.AreEqual(contract.RunId, call.RunId);
+            Assert.AreEqual(contract.ContractId, call.ContractId);
+            Assert.AreEqual(contract.TaskId, call.TaskId);
+            Assert.AreEqual(result.TotalSteps + 1, call.StepNumber);
+            Assert.AreEqual(IdeAnt.EscalationActorId, call.CallerActorId);
+        }
+
         [TestMethod]
         public async Task EscalationDisabled_HasNoEscalationInfo()
         {
@@ -351,9 +374,12 @@ namespace AQueen.Tests.Engine
             // default so existing tests still see FilesChanged == 0.
             public IReadOnlyList<FileChange> Diff { get; init; } = [];
 
-            public Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, CancellationToken ct)
+            public DelegateCallContext LastCall { get; private set; }
+
+            public Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, DelegateCallContext call, CancellationToken ct)
             {
                 CallCount++;
+                LastCall = call;
                 if (_fixesTests)
                 {
                     File.WriteAllText(_sourcePath, FixedSource);

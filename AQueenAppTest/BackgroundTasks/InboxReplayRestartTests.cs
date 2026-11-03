@@ -38,6 +38,7 @@ namespace AQueen.Tests.BackgroundTasks
 
         private string _dbPath;
         private string _runsRoot;
+        private string _workingDir;
         private DbContextOptions<AQueenContext> _options;
 
         [TestInitialize]
@@ -45,6 +46,7 @@ namespace AQueen.Tests.BackgroundTasks
         {
             _dbPath = Path.Combine(Path.GetTempPath(), $"aqueen-replay-{Guid.NewGuid():N}.db");
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-replay-runs-{Guid.NewGuid():N}");
+            _workingDir = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-replay-wd-").FullName);
             _options = new DbContextOptionsBuilder<AQueenContext>().UseSqlite($"Data Source={_dbPath}").Options;
             using var context = new AQueenContext(_options);
             context.Database.Migrate();
@@ -61,6 +63,8 @@ namespace AQueen.Tests.BackgroundTasks
                 {
                     Directory.Delete(_runsRoot, recursive: true);
                 }
+
+                Directory.Delete(_workingDir, recursive: true);
             }
             catch (IOException)
             {
@@ -335,19 +339,19 @@ namespace AQueen.Tests.BackgroundTasks
             => comms.Notifications.Count(n => n.Text.StartsWith("Started run", StringComparison.Ordinal));
 
         private Process StartProcess(params InboxPollResult[] polls)
-            => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck: false, polls);
+            => new(_options, new RunStore(_runsRoot), _workingDir, blindReceiptCheck: false, polls);
 
         private Process StartProcess(string workingDir, params InboxPollResult[] polls)
             => new(_options, new RunStore(_runsRoot), workingDir, blindReceiptCheck: false, polls);
 
         private Process StartProcess(InboxPollResult poll, bool blindReceiptCheck)
-            => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck, [poll]);
+            => new(_options, new RunStore(_runsRoot), _workingDir, blindReceiptCheck, [poll]);
 
         private Process StartProcessWithFailingBinding(params InboxPollResult[] polls)
-            => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck: false, polls, failBinding: true);
+            => new(_options, new RunStore(_runsRoot), _workingDir, blindReceiptCheck: false, polls, failBinding: true);
 
         private Process StartProcess(TimeProvider clock, params InboxPollResult[] polls)
-            => new(_options, new RunStore(_runsRoot), Path.GetTempPath(), blindReceiptCheck: false, polls, clock: clock);
+            => new(_options, new RunStore(_runsRoot), _workingDir, blindReceiptCheck: false, polls, clock: clock);
 
         // One host lifetime over the shared database file: the production run-start path
         // (starter -> facade -> run index) and receipt store, with Comms and the awaiter

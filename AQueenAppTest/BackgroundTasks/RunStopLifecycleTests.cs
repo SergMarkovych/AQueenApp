@@ -35,7 +35,7 @@ namespace AQueen.Tests.BackgroundTasks
         public void Setup()
         {
             _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-wd-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(_workingDir);
+            DotNetFolders.Seed(Directory.CreateDirectory(_workingDir).FullName);
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
             _index = new InMemoryRunIndex(TimeProvider.System);
             _registry = new RunCancellationRegistry(_index);

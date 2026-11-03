@@ -4,6 +4,7 @@ using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
+using AQueen.Tests.TestBase;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -27,7 +28,7 @@ namespace AQueen.Tests.Business.Run
         [TestInitialize]
         public void Setup()
         {
-            _dir = Directory.CreateTempSubdirectory("aqueen-idem-").FullName;
+            _dir = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-idem-").FullName);
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-idem-runs-{Guid.NewGuid():N}");
             _clock = new ManualClock(new DateTimeOffset(2026, 10, 27, 12, 0, 0, TimeSpan.Zero));
             _index = new InMemoryRunIndex(_clock);

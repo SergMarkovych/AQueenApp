@@ -59,7 +59,7 @@ namespace AQueen.Tests.BackgroundTasks
             // AB#879: a resume clears bin/ and obj/ under the run's working dir, so each test
             // gets its own (never the shared temp directory).
             _workDir = Path.Combine(Path.GetTempPath(), $"aqueen-pause-work-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(_workDir);
+            DotNetFolders.Seed(Directory.CreateDirectory(_workDir).FullName);
             _options = new DbContextOptionsBuilder<AQueenContext>().UseSqlite($"Data Source={_dbPath}").Options;
             using var context = new AQueenContext(_options);
             context.Database.Migrate();

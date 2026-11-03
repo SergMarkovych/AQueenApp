@@ -7,6 +7,7 @@ using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Enums;
@@ -34,7 +35,7 @@ namespace AQueen.Tests.Business.Run
         public void Setup()
         {
             _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-wd-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(_workingDir);
+            DotNetFolders.Seed(Directory.CreateDirectory(_workingDir).FullName);
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
 
             _index = new InMemoryRunIndex(TimeProvider.System);
@@ -475,6 +476,89 @@ namespace AQueen.Tests.Business.Run
             Assert.IsTrue(result.IsSuccess);
             Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict);
         }
+
+        // AB#854: a run that ended without success cannot vouch for an accepted decision, so with
+        // no row (its row write failed) it is served for review, not accepted.
+        [TestMethod]
+        public async Task GetAcceptanceAsync_FailedRun_NoRow_FilesAccepted_ServesReviewQueue()
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            await SealLightDecisionAsync(store, runId, GovernanceLane.Full).ConfigureAwait(false);
+            _index.MarkRunning(runId);
+            _index.Fail(runId, "boom");
+
+            // Act
+            var result = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(_index.Get(runId).Acceptance, "precondition: no row recorded");
+            Assert.IsTrue(result.IsSuccess);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, result.Value.Verdict);
+            Assert.AreEqual(NextAction.EscalateHuman, result.Value.NextAction);
+        }
+
+        // AB#854: a stopped run holding an accepted row is served, listed and filtered as review.
+        [TestMethod]
+        public async Task StoppedRun_RowAccepted_IsReviewQueueInAcceptanceListAndVerdictFilter()
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            await SealLightDecisionAsync(store, runId, GovernanceLane.Full).ConfigureAwait(false);
+            _index.RecordAcceptance(runId, new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.Passed, true));
+            _index.MarkRunning(runId);
+            _index.MarkStopped(runId, "stopped by owner");
+
+            // Act
+            var acceptance = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+            var all = await facade.GetRunsAsync().ConfigureAwait(false);
+            var onlyAccepted = await facade.GetRunsAsync(verdict: AcceptanceVerdict.Accepted).ConfigureAwait(false);
+            var onlyReview = await facade.GetRunsAsync(verdict: AcceptanceVerdict.ReviewQueue).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Stopped, _index.Get(runId).Status, "precondition");
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, acceptance.Value.Verdict);
+            var listed = all.Value.Single(r => r.RunId == runId);
+            Assert.AreEqual(AcceptanceVerdict.ReviewQueue, listed.Verdict);
+            Assert.AreEqual(RunAcceptanceReasons.Unverified, listed.VerdictReason);
+            Assert.IsTrue(listed.EvidencePresent);
+            Assert.IsFalse(onlyAccepted.Value.Any(r => r.RunId == runId), "a stopped run never matches the accepted filter");
+            Assert.IsTrue(onlyReview.Value.Any(r => r.RunId == runId));
+        }
+
+        [TestMethod]
+        public async Task SucceededRun_RowAccepted_IsAcceptedInAcceptanceListAndVerdictFilter()
+        {
+            // Arrange
+            var (facade, store) = SignedFacade();
+            var runId = await StartedRunIdAsync(facade).ConfigureAwait(false);
+            await SealLightDecisionAsync(store, runId, GovernanceLane.Full).ConfigureAwait(false);
+            var row = new RunAcceptanceSummary(AcceptanceVerdict.Accepted, RunAcceptanceReasons.Passed, true);
+            _index.RecordAcceptance(runId, row);
+            _index.MarkRunning(runId);
+            _index.Complete(runId, SucceededOutcome(Ulid.Parse(runId)));
+
+            // Act
+            var acceptance = await facade.GetAcceptanceAsync(runId).ConfigureAwait(false);
+            var all = await facade.GetRunsAsync().ConfigureAwait(false);
+            var onlyAccepted = await facade.GetRunsAsync(verdict: AcceptanceVerdict.Accepted).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Succeeded, _index.Get(runId).Status, "precondition");
+            Assert.AreEqual(AcceptanceVerdict.Accepted, acceptance.Value.Verdict);
+            Assert.AreEqual(NextAction.EmitCompleted, acceptance.Value.NextAction);
+            var listed = all.Value.Single(r => r.RunId == runId);
+            Assert.AreEqual(row, new RunAcceptanceSummary(listed.Verdict.Value, listed.VerdictReason, listed.EvidencePresent.Value));
+            Assert.IsTrue(onlyAccepted.Value.Any(r => r.RunId == runId));
+        }
+
+        private static Outcome SucceededOutcome(Ulid runId) => new(
+            RunId: runId, ContractId: Ulid.New(), TaskId: Ulid.New(), Result: OutcomeResult.Success,
+            TotalSteps: 1, TotalDurationMs: 1, TotalUsage: new AQueen.Types.Ledger.ModelUsage(0, 0, 0, 0, new Money("USD", "0")),
+            SuccessCriteria: [], CriticVerdict: CriticVerdict.Pass, CriticNotes: "ok", FailureHandling: null,
+            Lane: GovernanceLane.Full, ResolvedLane: GovernanceLane.Full);
 
         private static async Task WriteFindingAsync(RunStore store, string runId, AcceptanceDecision sealedDecision)
         {

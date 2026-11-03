@@ -8,6 +8,7 @@ using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
 using AQueen.Tests.Business.Run;
+using AQueen.Tests.TestBase;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -31,8 +32,8 @@ namespace AQueen.Tests.Business.Project
         [TestInitialize]
         public void Setup()
         {
-            _dirA = Directory.CreateTempSubdirectory("aqueen-prj-a-").FullName;
-            _dirB = Directory.CreateTempSubdirectory("aqueen-prj-b-").FullName;
+            _dirA = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-prj-a-").FullName);
+            _dirB = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-prj-b-").FullName);
             _index = new InMemoryRunIndex(TimeProvider.System);
             _store = new InMemoryProjectStore(TimeProvider.System, _index);
             _facade = FacadeWith(StubWorkingDirPolicy.Unconfigured);

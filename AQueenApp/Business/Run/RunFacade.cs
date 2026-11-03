@@ -161,6 +161,13 @@ namespace AQueen.App.Business.Run
                     RunErrorCodes.WorkingDirNotFound, $"workingDir does not exist: {workingDir}");
             }
 
+            // AB#820: never where the run's own records live, guard on or off.
+            if (workingDirPolicy.RunsRootRefusal(workingDir) is { } runsRootRefusal)
+            {
+                logger.LogWarning("Run start rejected: workingDir {WorkingDir}: {Reason}", LogText.Escape(workingDir), LogText.Escape(runsRootRefusal.Message));
+                return Result<RunAcceptedMessage>.Fail(runsRootRefusal.Code, runsRootRefusal.Message);
+            }
+
             // AB#808: the enum converter also binds integers, so an out-of-range number
             // would register a run that only fails later at dispatch. Reject it up front.
             if (requestedMode is { } runMode && !Enum.IsDefined(runMode))
@@ -168,13 +175,13 @@ namespace AQueen.App.Business.Run
                 return Result<RunAcceptedMessage>.Fail(RunErrorCodes.UnknownRunMode, $"runMode is not a known mode: {runMode}");
             }
 
-            // ADR-0025 D2 (AB#884): a new feature is proven only by new tests in a test root; in a
-            // folder without one (the planner's own discovery) the run could never pass, so it is
-            // refused before anything is registered. Follow-ups that inherited the kind included.
-            if (kind == TaskKind.AddFeature && FeatureTasksEnabled && NoTestProjectRefusal(workingDir) is { } noTests)
+            // AB#829, ADR-0025 D2 (AB#884): a folder the run could never pass in is refused before
+            // anything is registered or spent. Follow-ups that inherited the kind included; the mode
+            // is the one the run registers with (the project's default when the request has none).
+            if (StartFolderRefusal(workingDir, kind, requestedMode ?? RunMode.Governed) is { } refusal)
             {
-                logger.LogInformation("Run start rejected: no test project found for an \"add a feature\" task in {WorkingDir}.", LogText.Escape(workingDir));
-                return Result<RunAcceptedMessage>.Fail(RunErrorCodes.NoTestProject, noTests);
+                logger.LogInformation("Run start rejected ({Code}): the {Kind} task could never pass in {WorkingDir}.", refusal.Code, kind, LogText.Escape(workingDir));
+                return Result<RunAcceptedMessage>.Fail(refusal.Code, refusal.Message);
             }
 
             DomainContext domain = null;
@@ -268,7 +275,7 @@ namespace AQueen.App.Business.Run
                     continue;
                 }
 
-                if (verdict is { } wanted && record.Acceptance?.Verdict != wanted)
+                if (verdict is { } wanted && ServedAcceptance.ForRunStatus(record.Acceptance, record.Status)?.Verdict != wanted)
                 {
                     continue;
                 }
@@ -342,9 +349,58 @@ namespace AQueen.App.Business.Run
             });
         }
 
-        // The plain refusal for an "Add a feature" start in workingDir, or null when the planner's
-        // test-root discovery finds at least one test root there.
-        private static string NoTestProjectRefusal(string workingDir)
+        private const string DotNetOnly = "AQueen works only on .NET projects for now: it needs";
+
+        // Top-level files that say what kind of project a folder without a .NET project is.
+        private static readonly (string File, string Language)[] OtherProjectMarkers =
+        [
+            ("pyproject.toml", "Python"), ("requirements.txt", "Python"), ("setup.py", "Python"),
+            ("package.json", "JavaScript"), ("go.mod", "Go"), ("Cargo.toml", "Rust"), ("pom.xml", "Java"), ("build.gradle", "Java"),
+        ];
+
+        // The refusal for a start in workingDir, or null. A Governed run is graded by the folder's
+        // tests through dotnet (Planner's default criteria), so it needs a .NET test project. A
+        // Baseline (APrime) run has no success-criteria gate, so it has no check the folder could never meet.
+        internal static (string Code, string Message)? StartFolderRefusal(string workingDir, TaskKind kind, RunMode mode)
+        {
+            if (mode == RunMode.APrime)
+            {
+                return null;
+            }
+
+            if (NotDotNetRefusal(workingDir) is { } notDotNet)
+            {
+                return (RunErrorCodes.NotDotNetProject, notDotNet);
+            }
+
+            return NoTestProjectRefusal(workingDir, kind) is { } noTests ? (RunErrorCodes.NoTestProject, noTests) : null;
+        }
+
+        // A folder that cannot be read is left to the test-project discovery below.
+        private static string NotDotNetRefusal(string workingDir)
+        {
+            if (Planner.HasDotNetProject(workingDir) is not false)
+            {
+                return null;
+            }
+
+            foreach (var (file, language) in OtherProjectMarkers)
+            {
+                if (File.Exists(Path.Combine(workingDir, file)))
+                {
+                    return $"This folder looks like a {language} project (it has {file}). {DotNetOnly} a .sln, .slnx or .csproj file to build and test a change.";
+                }
+            }
+
+            return Directory.EnumerateFileSystemEntries(workingDir).Any()
+                ? $"This folder has no .sln, .slnx or .csproj file. {DotNetOnly} one to build and test a change."
+                : $"This folder is empty. {DotNetOnly} a .sln, .slnx or .csproj file to build and test a change.";
+        }
+
+        // The planner's test-root discovery decides. A bug fix runs the tests already there, so a
+        // root test project without a tests/ folder serves it; a layout that cannot be read refuses
+        // only a feature, since a bug fix started there before this check existed.
+        private static string NoTestProjectRefusal(string workingDir, TaskKind kind)
         {
             var discovery = Planner.DiscoverTestRoots(workingDir);
             if (!string.IsNullOrEmpty(discovery.Glob))
@@ -352,14 +408,22 @@ namespace AQueen.App.Business.Run
                 return null;
             }
 
+            var feature = kind == TaskKind.AddFeature;
             if (discovery.Glob is null)
             {
-                return $"could not find a test project: {discovery.UnreadableReason}";
+                return feature ? $"could not find a test project: {discovery.UnreadableReason}" : null;
             }
 
-            return discovery.RootTestProjectWithoutTestsFolder
-                ? "This folder's test project has no tests/ folder for new test files, so a new feature can't be proven. Add a tests/ folder or a separate test project, or choose Fix a bug."
-                : "This folder has no test project, so a new feature can't be proven. Add a test project, or choose Fix a bug.";
+            if (discovery.RootTestProjectWithoutTestsFolder)
+            {
+                return feature
+                    ? "This folder's test project has no tests/ folder for new test files, so a new feature can't be proven. Add a tests/ folder or a separate test project, or choose Fix a bug."
+                    : null;
+            }
+
+            return feature
+                ? "This folder has no test project, so a new feature can't be proven. Add a test project first."
+                : "This folder has no test project, so a fix can't be checked: AQueen checks a fix by running the folder's tests with dotnet test. Add a test project first.";
         }
 
         private static bool IsSameRequest(RunRecord holder, RunRequestDto request)
@@ -568,7 +632,7 @@ namespace AQueen.App.Business.Run
                 return Result<RunAcceptanceMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
-            var served = await ServedAcceptance.ReadAsync(runStore, runUlid, record.Acceptance, legacyLedgerGate, ct).ConfigureAwait(false);
+            var served = (await ServedAcceptance.ReadAsync(runStore, runUlid, record.Acceptance, legacyLedgerGate, ct).ConfigureAwait(false))?.ForRunStatus(record.Status);
             if (served is null)
             {
                 return Result<RunAcceptanceMessage>.Fail(
@@ -647,6 +711,7 @@ namespace AQueen.App.Business.Run
                 currentPhase = runStore.TryReadProgress(runUlid)?.Phase;
             }
 
+            var acceptance = ServedAcceptance.ForRunStatus(record.Acceptance, record.Status);
             return new RunMessage
             {
                 RunId = record.RunId,
@@ -665,9 +730,9 @@ namespace AQueen.App.Business.Run
                 CurrentPhase = currentPhase,
                 Source = record.Source,
                 ChannelId = string.IsNullOrWhiteSpace(record.ChannelId) ? null : record.ChannelId,
-                Verdict = record.Acceptance?.Verdict,
-                VerdictReason = record.Acceptance?.Reason,
-                EvidencePresent = record.Acceptance?.EvidencePresent,
+                Verdict = acceptance?.Verdict,
+                VerdictReason = acceptance?.Reason,
+                EvidencePresent = acceptance?.EvidencePresent,
                 FollowsRunId = record.FollowsRunId,
                 Kind = record.Kind,
                 ShipState = record.Ship?.State,

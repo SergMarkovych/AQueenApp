@@ -422,7 +422,7 @@ namespace AQueen.Tests.Integration
 
         private static string UniqueName() => $"project-{Guid.NewGuid():N}";
 
-        private string NewProjectDir() => Directory.CreateDirectory(Path.Combine(_root, Guid.NewGuid().ToString("N"))).FullName;
+        private string NewProjectDir() => DotNetFolders.Seed(Directory.CreateDirectory(Path.Combine(_root, Guid.NewGuid().ToString("N"))).FullName);
 
         private async Task<string> CreateProjectAsync(string name, string workingDir)
         {

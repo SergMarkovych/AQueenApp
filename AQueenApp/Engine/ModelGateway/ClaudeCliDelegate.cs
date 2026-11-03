@@ -1,10 +1,15 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AQueen.App.Business.Run;
 using AQueen.App.Engine.Runtime;
+using AQueen.Types;
 using AQueen.Types.Configurations;
 using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.ModelGateway;
@@ -31,24 +36,127 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 {
     private readonly IClaudeCliProcess _process;
     private readonly ClaudeCliDelegateSettings _settings;
+    private readonly string _model;
+    private readonly IModelCallAuditor _auditor;
+    private readonly TimeProvider _clock;
+    private readonly ILogger<ClaudeCliDelegate> _logger;
 
-    public ClaudeCliDelegate(IClaudeCliProcess process, IOptions<ClaudeCliDelegateSettings> settings)
-        : this(process, settings?.Value!)
+    public ClaudeCliDelegate(
+        IClaudeCliProcess process,
+        IOptions<ClaudeCliDelegateSettings> settings,
+        IOptions<EscalationSettings> escalation,
+        IModelCallAuditor auditor,
+        TimeProvider clock,
+        ILogger<ClaudeCliDelegate> logger)
+        : this(process, settings?.Value!, auditor, escalation?.Value, clock, logger)
     {
     }
 
-    internal ClaudeCliDelegate(IClaudeCliProcess process, ClaudeCliDelegateSettings settings)
+    internal ClaudeCliDelegate(
+        IClaudeCliProcess process,
+        ClaudeCliDelegateSettings settings,
+        IModelCallAuditor auditor,
+        EscalationSettings? escalation = null,
+        TimeProvider? clock = null,
+        ILogger<ClaudeCliDelegate>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(auditor);
         _process = process;
         _settings = settings;
+        _model = EffectiveModel(settings, escalation);
+        _auditor = auditor;
+        _clock = clock ?? TimeProvider.System;
+        _logger = logger ?? NullLogger<ClaudeCliDelegate>.Instance;
     }
 
-    public async Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, CancellationToken ct)
+    // The audit row's ModelId when no model is passed and the CLI runs the subscription
+    // default; the same label ClaudeCliSettings.Model defaults to.
+    internal const string SubscriptionDefaultModelId = "claude-cli";
+
+    // AB#823: EscalationSettings.DelegateModel, when set, is the model the delegate runs;
+    // otherwise its own ClaudeCliDelegateSettings.Model. Empty means the subscription default.
+    internal static string EffectiveModel(ClaudeCliDelegateSettings settings, EscalationSettings? escalation)
+        => !string.IsNullOrWhiteSpace(escalation?.DelegateModel)
+            ? escalation.DelegateModel
+            : settings.Model ?? string.Empty;
+
+    private const string ModelErrorStopReason = "model_error";
+
+    private const string EscapeStopReason = "escape_detected";
+
+    private readonly record struct DelegateAudit(
+        bool Succeeded,
+        string StopReason,
+        string? ErrorClass,
+        decimal CostUsd,
+        int NumTurns,
+        string? Response);
+
+    // AB#823: one row per run that reached the CLI, written to the same audit the gateways
+    // write. The CLI reports no token counts, so those stay 0; cost and turns are its own.
+    // The write ignores the run's token: a cancelled run is the one whose cost would
+    // otherwise go missing. A failed write is logged and never changes the run's result,
+    // which carries the diff and escape signal the caller acts on.
+    private async Task AuditAsync(
+        DelegateCallContext call,
+        ClaudeCliProcessRequest request,
+        DateTimeOffset startedAt,
+        DateTimeOffset finishedAt,
+        DelegateAudit audit)
+    {
+        var modelId = string.IsNullOrWhiteSpace(_model) ? SubscriptionDefaultModelId : _model;
+        try
+        {
+            var row = new ModelCallAuditRow(
+                CallId: Ulid.New(),
+                RunId: call.RunId,
+                ContractId: call.ContractId,
+                TaskId: call.TaskId,
+                StepNumber: call.StepNumber,
+                CallerActorId: call.CallerActorId,
+                ModelId: modelId,
+                Attempt: 1,
+                StartedAt: startedAt,
+                FinishedAt: finishedAt,
+                DurationMs: (int)(finishedAt - startedAt).TotalMilliseconds,
+                InputTokens: 0,
+                OutputTokens: 0,
+                CacheReadTokens: 0,
+                CacheCreationTokens: 0,
+                Cost: new Money("USD", audit.CostUsd.ToString(UsdFormat, CultureInfo.InvariantCulture)),
+                StopReason: audit.StopReason,
+                Outcome: audit.Succeeded ? "success" : "failed",
+                ErrorClass: audit.ErrorClass,
+                RequestHash: HashText(string.Join('\n', request.Arguments) + "\n" + request.StdinPrompt),
+                ResponseHash: audit.Response is null ? null : HashText(audit.Response),
+                Provider: ModelProviders.ClaudeCli,
+                Host: null,
+                NumTurns: audit.NumTurns);
+            await _auditor.WriteAsync(row, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Model-call audit write failed for claude CLI delegate run {RunId} step {StepNumber}; the delegation's result is unchanged.",
+                call.RunId.Value,
+                call.StepNumber);
+        }
+    }
+
+    // Six decimals like every gateway's amounts, never rounded (RunDetailProjection.ToUsd).
+    private const string UsdFormat = "0.000000############################";
+
+    private static string HashText(string text)
+        => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+
+    public async Task<DelegateResult> RunAsync(string taskPrompt, string sandboxDir, DelegateCallContext call, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(taskPrompt);
         ArgumentNullException.ThrowIfNull(sandboxDir);
+        ArgumentNullException.ThrowIfNull(call);
         ct.ThrowIfCancellationRequested();
 
         var sandboxRoot = Path.GetFullPath(sandboxDir);
@@ -63,32 +171,57 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         var beforeProtected = SnapshotProtected(protectedRoots, sandboxRoot);
 
         var request = BuildProcessRequest(taskPrompt, sandboxRoot);
+        var startedAt = _clock.GetUtcNow();
+        DateTimeOffset? finishedAt = null;
+        ClaudeCliProcessResult? completed = null;
         ClaudeCliProcessResult result;
         Dictionary<string, string> afterSandbox;
         Dictionary<string, string> afterProtected;
-        ProtectedRestore restore;
         try
         {
             result = await _process.RunAsync(request, ct).ConfigureAwait(false);
+            completed = result;
+            finishedAt = _clock.GetUtcNow();
             afterSandbox = SnapshotTree(sandboxRoot);
             afterProtected = SnapshotProtected(protectedRoots, sandboxRoot);
         }
-        finally
+        catch (Exception ex)
         {
-            // Runs on every exit, including a CLI fault and an after-run snapshot that
-            // throws (e.g. a subdirectory the agent made unlistable). The root's protected
-            // files are listed on their own, so a walk that fails below the root still puts
-            // them back; the build configuration files below it (AB#861) need the walk. It
-            // does not throw: any exception from the try block is what leaves RunAsync,
-            // after the protected files are put back.
-            restore = RestoreProtected(protectedOriginals, sandboxRoot);
-            var purgeFailures = PurgeBuildOutput(beforeSandbox, sandboxRoot);
-            if (purgeFailures.Count > 0)
+            // A CLI fault or an after-run snapshot that throws (e.g. a subdirectory the agent
+            // made unlistable) still puts the protected files back. A clean restore lets the
+            // fault leave RunAsync unchanged. A failed one is an escape (AB#852): the run comes
+            // back as the failed, escaped result the success path reports, naming the fault,
+            // and a cancellation stays a cancellation that carries the failures, so the
+            // executor fails the run instead of resuming it in this sandbox.
+            // AB#823: every path out of here is audited first, with the fault's type. When the
+            // CLI itself finished and only the after-run walk threw, the row keeps the cost,
+            // turns and response the CLI reported.
+            var faultedAt = finishedAt ?? _clock.GetUtcNow();
+            var (spentUsd, spentTurns) = completed is null ? (0m, 0) : SpendOf(completed);
+            var faultRestore = RestoreAfterRun(protectedOriginals, beforeSandbox, sandboxRoot);
+            if (faultRestore.Failures.Count == 0)
             {
-                restore = new ProtectedRestore(restore.Changed, [.. restore.Failures, .. purgeFailures]);
+                await AuditAsync(call, request, startedAt, faultedAt, new DelegateAudit(false, ModelErrorStopReason, ex.GetType().Name, spentUsd, spentTurns, completed?.Stdout)).ConfigureAwait(false);
+                throw;
             }
+
+            await AuditAsync(call, request, startedAt, faultedAt, new DelegateAudit(false, EscapeStopReason, ex.GetType().Name, spentUsd, spentTurns, completed?.Stdout)).ConfigureAwait(false);
+            var reason = EscapeReason([.. faultRestore.Changed.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)], faultRestore.Failures);
+            if (ex is OperationCanceledException && ct.IsCancellationRequested)
+            {
+                throw new DelegateRestoreFailedCanceledException(reason, faultRestore.Failures, ex, ct);
+            }
+
+            return new DelegateResult(
+                Succeeded: false,
+                Diff: [],
+                Notes: $"{reason}; claude CLI delegate threw {ex.GetType().Name}: {ex.Message}",
+                CostUsd: 0m,
+                NumTurns: 0,
+                EscapeDetected: true);
         }
 
+        var restore = RestoreAfterRun(protectedOriginals, beforeSandbox, sandboxRoot);
         var diff = DiffTrees(beforeSandbox, afterSandbox);
         var protectedInSandbox = ProtectedSandboxChanges(diff, sandboxRoot)
             .Concat(restore.Changed)
@@ -99,15 +232,10 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             || protectedInSandbox.Count > 0
             || restore.Failures.Count > 0;
 
-        var (envelopeOk, notes, costUsd, numTurns) = ClassifyEnvelope(result);
+        var (envelopeOk, notes, costUsd, numTurns, subtype) = ClassifyEnvelope(result);
         if (protectedInSandbox.Count > 0 || restore.Failures.Count > 0)
         {
-            var reason = "protected path changed: " + string.Join(", ", protectedInSandbox);
-            if (restore.Failures.Count > 0)
-            {
-                reason += "; protected path restore failed: " + string.Join(", ", restore.Failures);
-            }
-
+            var reason = EscapeReason(protectedInSandbox, restore.Failures);
             notes = notes is null ? reason : reason + "; " + notes;
         }
 
@@ -115,6 +243,9 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         // the run cannot be trusted once it has touched something outside the sandbox,
         // or a file inside it that ActionDispatcher's protected-path rule denies.
         var succeeded = envelopeOk && !escapeDetected;
+
+        var stopReason = escapeDetected ? EscapeStopReason : subtype ?? ModelErrorStopReason;
+        await AuditAsync(call, request, startedAt, finishedAt.Value, new DelegateAudit(succeeded, stopReason, null, costUsd, numTurns, result.Stdout)).ConfigureAwait(false);
 
         return new DelegateResult(
             Succeeded: succeeded,
@@ -143,10 +274,10 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             _settings.MaxTurns.ToString(System.Globalization.CultureInfo.InvariantCulture),
         };
         args.AddRange(ClaudeCliIsolation.Arguments);
-        if (!string.IsNullOrWhiteSpace(_settings.Model))
+        if (!string.IsNullOrWhiteSpace(_model))
         {
             args.Add("--model");
-            args.Add(_settings.Model);
+            args.Add(_model);
         }
 
         return new ClaudeCliProcessRequest(
@@ -158,11 +289,11 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             Environment: ClaudeCliIsolation.BuildEnvironment(sourceEnvironment));
     }
 
-    // (ok, notes, costUsd, numTurns). A non-zero exit, an is_error envelope, a
+    // (ok, notes, costUsd, numTurns, subtype). A non-zero exit, an is_error envelope, a
     // subscription/auth cap or a non-JSON envelope all classify as not-ok; the CLI's
     // result text (or the failure detail) is surfaced as Notes. Reuses the runner's
     // subscription-marker heuristic so a usage cap is reported, not mistaken for success.
-    internal static (bool Ok, string? Notes, decimal CostUsd, int NumTurns) ClassifyEnvelope(
+    internal static (bool Ok, string? Notes, decimal CostUsd, int NumTurns, string? Subtype) ClassifyEnvelope(
         ClaudeCliProcessResult result)
     {
         var stdout = result.Stdout?.Trim() ?? string.Empty;
@@ -171,7 +302,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 
         if (ClaudeCliRunner.LooksLikeSubscriptionOrAuthFailure(combined))
         {
-            return (false, "claude CLI hit a subscription/usage limit or auth issue: " + Truncate(combined, 400), 0m, 0);
+            return (false, "claude CLI hit a subscription/usage limit or auth issue: " + Truncate(combined, 400), 0m, 0, null);
         }
 
         DelegateEnvelope? envelope = null;
@@ -190,7 +321,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         if (envelope is null)
         {
             var detail = stderr.Length > 0 ? stderr : stdout;
-            return (false, $"claude CLI delegate failed (exit {result.ExitCode}): " + Truncate(detail, 400), 0m, 0);
+            return (false, $"claude CLI delegate failed (exit {result.ExitCode}): " + Truncate(detail, 400), 0m, 0, null);
         }
 
         var cost = envelope.TotalCostUsd ?? 0m;
@@ -200,7 +331,13 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             ? (ok ? null : $"claude CLI delegate reported an error (subtype: {envelope.Subtype ?? "unknown"}).")
             : envelope.Result;
 
-        return (ok, notes, cost, turns);
+        return (ok, notes, cost, turns, string.IsNullOrWhiteSpace(envelope.Subtype) ? null : envelope.Subtype);
+    }
+
+    private static (decimal CostUsd, int NumTurns) SpendOf(ClaudeCliProcessResult result)
+    {
+        var (_, _, costUsd, numTurns, _) = ClassifyEnvelope(result);
+        return (costUsd, numTurns);
     }
 
     // The sandbox's parent is added to the protected set at runtime so a sibling run's
@@ -325,6 +462,32 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 
     private readonly record struct ProtectedRestore(IReadOnlyList<string> Changed, IReadOnlyList<string> Failures);
 
+    // The one restore after every run, clean or faulted. The root's protected files are
+    // listed on their own, so a walk that fails below the root still puts them back; the
+    // build configuration files below it (AB#861) need the walk. It does not throw.
+    private static ProtectedRestore RestoreAfterRun(
+        IReadOnlyDictionary<string, byte[]?> originals,
+        IReadOnlyDictionary<string, string> beforeSandbox,
+        string sandboxRoot)
+    {
+        var restore = RestoreProtected(originals, sandboxRoot);
+        var purgeFailures = PurgeBuildOutput(beforeSandbox, sandboxRoot);
+        return purgeFailures.Count > 0
+            ? new ProtectedRestore(restore.Changed, [.. restore.Failures, .. purgeFailures])
+            : restore;
+    }
+
+    private static string EscapeReason(IReadOnlyList<string> protectedChanged, IReadOnlyList<string> restoreFailures)
+    {
+        var reason = "protected path changed: " + string.Join(", ", protectedChanged);
+        if (restoreFailures.Count > 0)
+        {
+            reason += "; protected path restore failed: " + string.Join(", ", restoreFailures);
+        }
+
+        return reason;
+    }
+
     private static List<string> ListProtectedRoot(string sandboxRoot)
         => Directory.EnumerateFiles(sandboxRoot, "*", SearchOption.TopDirectoryOnly)
             .Select(Path.GetFileName)
@@ -366,11 +529,11 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
 
     // Best-effort, per file, never throws. Compares a fresh listing with the saved
     // originals: a protected name that was not there before is removed, and an
-    // original that is missing or whose bytes differ is rewritten. Added names are
+    // original that is missing or whose bytes differ is recreated. Added names are
     // removed first: on a case-insensitive file system an added case variant is the
     // same file as a deleted original, and removing it after the rewrite would delete
     // the restore. An original that was unreadable before the run is left to the diff.
-    // A file below the root is rewritten only where its directory still resolves inside
+    // A file below the root is recreated only where its directory still resolves inside
     // the sandbox and the file is not a link, so a restore never writes through one.
     private static ProtectedRestore RestoreProtected(IReadOnlyDictionary<string, byte[]?> originals, string sandboxRoot)
     {
@@ -401,7 +564,7 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
             changed.Add(name);
             try
             {
-                File.Delete(Path.Combine(sandboxRoot, name));
+                DeleteRestoreTarget(new FileInfo(Path.Combine(sandboxRoot, name)));
             }
             catch (Exception ex) when (IsRestoreIoFailure(ex))
             {
@@ -424,25 +587,23 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
                 continue;
             }
 
-            if (stillPresent && ContentEquals(path, bytes))
+            // AB#852: on Windows a byte-equal file can still carry a named stream the content
+            // compare does not see, so it is recreated too; only a byte change counts as changed.
+            var intact = stillPresent && ContentEquals(path, bytes);
+            if (intact && !OperatingSystem.IsWindows())
             {
                 continue;
             }
 
-            changed.Add(name);
-            try
+            var failure = Replace(sandboxRoot, path, bytes, intact);
+            if (!intact || failure is not null)
             {
-                if (!PrepareRestoreTarget(sandboxRoot, path))
-                {
-                    failures.Add($"{name} (its directory no longer resolves inside the sandbox)");
-                    continue;
-                }
-
-                File.WriteAllBytes(path, bytes);
+                changed.Add(name);
             }
-            catch (Exception ex) when (IsRestoreIoFailure(ex))
+
+            if (failure is not null)
             {
-                failures.Add($"{name} ({ex.Message})");
+                failures.Add($"{name} ({failure})");
             }
         }
 
@@ -473,32 +634,94 @@ public sealed class ClaudeCliDelegate : IClaudeCliDelegate
         }
     }
 
-    // AB#861: false when the file's directory resolves outside the sandbox (a junction the
-    // agent put in its place). A link at the file's own path is removed, not written through,
-    // and a missing directory is recreated.
-    private static bool PrepareRestoreTarget(string sandboxRoot, string path)
+    // AB#861 / AB#852: puts one protected file back; null on success, else why it failed. The
+    // file's directory must still resolve inside the sandbox (not a junction the agent put in
+    // its place), and a missing directory is recreated. The original bytes go to a new temp
+    // file beside it, which then replaces whatever is at the path in one rename, so the name
+    // is never missing: a failed replace leaves the file as it was. A link is replaced, not
+    // written through, a read-only flag cannot refuse the replace, and the new file carries
+    // no named stream and none of the attributes the agent set. An intact file keeps its
+    // write time, so the restore alone does not make the next build rebuild.
+    private static string? Replace(string sandboxRoot, string path, byte[] bytes, bool intact)
     {
-        var directory = Path.GetDirectoryName(path);
-        if (directory is null)
+        string? temp = null;
+        try
+        {
+            var directory = Path.GetDirectoryName(path);
+            if (directory is null)
+            {
+                return OutsideSandbox;
+            }
+
+            Directory.CreateDirectory(directory);
+            var realDirectory = WorkingDirPolicy.RealPathOf(directory);
+            var realRoot = WorkingDirPolicy.RealPathOf(sandboxRoot);
+            if (realDirectory is null || realRoot is null || !WorkingDirPolicy.IsSameOrUnder(realDirectory, realRoot))
+            {
+                return OutsideSandbox;
+            }
+
+            temp = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.restore");
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+            }
+
+            var target = new FileInfo(path);
+            if (intact)
+            {
+                File.SetLastWriteTimeUtc(temp, target.LastWriteTimeUtc);
+            }
+
+            ClearReadOnly(target);
+            File.Move(temp, path, overwrite: true);
+            temp = null;
+            return null;
+        }
+        catch (Exception ex) when (IsRestoreIoFailure(ex))
+        {
+            return ex.Message;
+        }
+        finally
+        {
+            if (temp is not null)
+            {
+                _ = TryDelete(temp);
+            }
+        }
+    }
+
+    private const string OutsideSandbox = "its directory no longer resolves inside the sandbox";
+
+    // A link is left as it is (it is replaced or deleted as itself); anything else has its
+    // read-only flag cleared, which would otherwise refuse the replace or the delete.
+    private static void ClearReadOnly(FileInfo file)
+    {
+        if (file.Exists && !file.Attributes.HasFlag(FileAttributes.ReparsePoint) && file.Attributes.HasFlag(FileAttributes.ReadOnly))
+        {
+            file.Attributes &= ~FileAttributes.ReadOnly;
+        }
+    }
+
+    private static void DeleteRestoreTarget(FileInfo file)
+    {
+        ClearReadOnly(file);
+        file.Delete();
+    }
+
+    // A temp file left by a failed replace is not a protected name; failing to remove it
+    // does not change the restore's outcome, which is already reported.
+    private static bool TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+            return true;
+        }
+        catch (Exception ex) when (IsRestoreIoFailure(ex))
         {
             return false;
         }
-
-        Directory.CreateDirectory(directory);
-        var realDirectory = WorkingDirPolicy.RealPathOf(directory);
-        var realRoot = WorkingDirPolicy.RealPathOf(sandboxRoot);
-        if (realDirectory is null || realRoot is null || !WorkingDirPolicy.IsSameOrUnder(realDirectory, realRoot))
-        {
-            return false;
-        }
-
-        var file = new FileInfo(path);
-        if (file.Exists && file.Attributes.HasFlag(FileAttributes.ReparsePoint))
-        {
-            file.Delete();
-        }
-
-        return true;
     }
 
     private static bool ContentEquals(string path, byte[] expected)

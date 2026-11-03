@@ -21,7 +21,7 @@ namespace AQueenApp
             if (LedgerKeyCommand.IsInvocation(args))
             {
                 Environment.ExitCode = LedgerKeyCommand.RunAsync(
-                    args, new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory), new UserEnvironmentVariables(), Console.Out, CancellationToken.None)
+                    args, LedgerKeyCommand.HostRunsRoot(), new DpapiHostSecretStore(DpapiHostSecretStore.DefaultDirectory), new UserEnvironmentVariables(), Console.Out, CancellationToken.None)
                     .GetAwaiter().GetResult();
                 return;
             }
@@ -54,6 +54,11 @@ namespace AQueenApp
                         "{Switch} is ON (bench only): the Light lane runs WITHOUT run-code isolation (AB#845) and every governed run is stamped non-isolated. Light lane enabled: {LightLaneEnabled}.",
                         BenchNonIsolatedSwitch.Argument, laneOptions.LightLaneEnabled);
                 }
+
+                // AB#820: resolving the runs root here fixes it for the host's lifetime and names it.
+                logger.LogInformation(
+                    "Run records: {RunsRoot}; no run may work in this folder, inside it, or in a folder holding it.",
+                    scope.ServiceProvider.GetRequiredService<RunsRootPath>().Real);
 
                 // AB#809: the run working-dir allowlist. Off is a back-compat default, so
                 // say so loudly; on, flag an inbox default that /goal runs would be denied.

@@ -94,6 +94,48 @@ namespace AQueen.Tests.Integration
             Assert.IsTrue(body.Length > 0, $"{path} is empty");
         }
 
+        // AB#865: the dashboard's static files revalidate on every load, so a reload after an update
+        // fetches the new file, and an unchanged one comes back as a 304.
+        [TestMethod]
+        [DataRow("/app.js")]
+        [DataRow("/app.css")]
+        public async Task GetStaticAsset_RevalidatesOnEveryLoad(string path)
+        {
+            // Arrange
+            var first = await _client.GetAsync(new Uri(path, UriKind.Relative));
+            var etag = first.Headers.ETag;
+            using var conditional = new HttpRequestMessage(HttpMethod.Get, new Uri(path, UriKind.Relative));
+            if (etag is not null)
+            {
+                conditional.Headers.IfNoneMatch.Add(etag);
+            }
+
+            // Act
+            var revalidated = await _client.SendAsync(conditional);
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, first.StatusCode);
+            Assert.IsTrue(first.Headers.CacheControl?.NoCache == true, $"{path} must carry Cache-Control: no-cache, got '{first.Headers.CacheControl}'");
+            Assert.IsNotNull(etag, $"{path} must carry an ETag to revalidate against");
+            Assert.AreEqual(HttpStatusCode.NotModified, revalidated.StatusCode);
+            Assert.IsTrue(revalidated.Headers.CacheControl?.NoCache == true, $"the 304 for {path} must keep Cache-Control: no-cache");
+        }
+
+        // AB#865: the page carrying the API token stays no-store (AB#862), not the static files' no-cache.
+        [TestMethod]
+        [DataRow("/")]
+        [DataRow("/index.html")]
+        public async Task GetIndex_StaysNoStore(string path)
+        {
+            // Act
+            var response = await _client.GetAsync(new Uri(path, UriKind.Relative));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.IsTrue(response.Headers.CacheControl?.NoStore == true, $"{path} must stay no-store");
+            Assert.IsFalse(response.Headers.CacheControl?.NoCache == true, $"{path} must not pick up the static files' no-cache");
+        }
+
         // ADR-0023: PUT replaces the project, so the project dialog must carry the risk hint
         // or every dashboard edit would clear it.
         [TestMethod]
@@ -162,6 +204,17 @@ namespace AQueen.Tests.Integration
             StringAssert.Contains(script, "} else if (err.code === 'ERRRUN028' && !$('task-kind').hidden) {");
             StringAssert.Contains(script, "showError($('task-kind-error'), capitalize(err.message));");
             StringAssert.Contains(script, "if (event.target === $('working-dir') || event.target.name === 'kind') showError($('task-kind-error'), '');");
+        }
+
+        // AB#829: a folder that is not a .NET project is the folder's fault: the reason sits by the folder field.
+        [TestMethod]
+        public async Task TaskDialog_ShowsTheNotDotNetReason_ByTheFolder()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            StringAssert.Contains(script, "if (code === 'ERRRUN031') return { field: 'folder', text: message };");
         }
 
         [TestMethod]
