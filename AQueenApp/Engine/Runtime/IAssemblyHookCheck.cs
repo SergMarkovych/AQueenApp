@@ -41,7 +41,10 @@ public sealed record AssemblyHookFacts(
 // Identity: assembly, full name and the hashes of the documents it is defined in, which a
 // definition present at run start keeps. Document: the first document outside the test roots
 // (relative, '/'), or null when it has none in the tree. Via: the framework type it reaches.
-public sealed record HookDefinition(string Assembly, string FullName, string Document, string Via, string Identity);
+// AB#894: Documents: every document it is defined in (relative, '/', in order), then one null
+// entry when any cannot be placed in the tree (a mapped or relative PDB path, generated source)
+// or it has none; null when not recorded (facts journaled before AB#894).
+public sealed record HookDefinition(string Assembly, string FullName, string Document, string Via, string Identity, IReadOnlyList<string> Documents = null);
 
 // Identity: the assembly, the attribute's constructor and its value blob.
 public sealed record HookAttribute(string Assembly, string Attribute, string Via, string Identity);

@@ -379,8 +379,11 @@ build-level red (rejected by Probe 1).
   grading the existing-tests criterion asks the run's assembly check (D8, AB#891) on the
   old-suite run of the test command, which the tests-pass grading of that command shares: the
   edit stands only when that check read the build and found no test hook changed since run
-  start, including no framework hook the edited file held at run start (changed or removed)
-  and no assembly-level hook attribute gone. Otherwise, and when the check could not run (no
+  start, including no framework hook the edited file held at run start in any of the hook's
+  source files (changed or removed: removing a hook can turn a red test green with no
+  feature), no run-start hook whose source files cannot all be placed in the tree (a
+  `<PathMap>` or deterministic-paths build, generated source), and no assembly-level hook
+  attribute gone. Otherwise, and when the check could not run (no
   run-start facts, a build that fails, an old-suite run that did not complete, no assembly
   check at all), the criterion fails with the frozen reason and why the check did not vouch.
 - **Build and test configuration is frozen anywhere in the tree:** `*.props`,
@@ -697,9 +700,11 @@ the failing tests pass"):
       that passes is now trusted. A missing PDB, an unreadable assembly or a build that fails
       fails closed. AB#894 makes this check the authority for edits to files the syntax
       scanner counted hooks in at run start (D2): such an edit stands only when the old-suite
-      copy's check finds no hook changed, the file held no framework hook at run start and no
-      assembly-level hook attribute is gone; a check that could not run refuses it
-      (`HookedFileEditTests`);
+      copy's check finds no hook changed, the file held no framework hook at run start (every
+      source file of the hook is recorded, so a partial type's second file counts), every
+      run-start hook can be placed in the tree (a mapped PDB path or generated part refuses),
+      and no assembly-level hook attribute is gone; a check that could not run refuses it
+      (`HookedFileEditTests`, including hook removal with and without `<PathMap>`);
     - AB#891 round 1: a `#line` (other than `default` / `hidden`), `#line (...) - (...)` span or
       `#pragma checksum` directive the run adds to any C# file, test roots included, is refused
       at dispatch (recoverable, rule `source-map`) and fails grading against the step-0
@@ -728,7 +733,10 @@ the failing tests pass"):
   attribute names by `typeof` (an xUnit `AssemblyFixture` type in the same file, say) is not
   refused, the same as such a type in a file with no hooks today. A custom `Assert` or trusted
   attribute in the edited file is judged by the canary's binding check (AB#891), not here. A
-  NEW file holding a false positive (the repo's own `[AssemblyInitialize]`-named attribute) is
+  hook is tied to the edited file only through its PDB documents: a repo whose run-start hook
+  has a document outside the tree (`<PathMap>`, deterministic source paths, source-generated
+  parts) cannot edit any syntax-hooked file during a feature task, which is the AB#889 freeze
+  again for that repo (fail closed, not a bypass). A NEW file holding a false positive (the repo's own `[AssemblyInitialize]`-named attribute) is
   still refused at dispatch. While an edited hooked file is pending, every grading of the
   existing-tests criterion (each `run_tests` step) runs the old-suite copy build if the
   tests-pass grading did not already.

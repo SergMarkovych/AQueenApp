@@ -162,13 +162,60 @@ namespace AQueen.Tests.Engine
             StringAssert.StartsWith(reason, "'src/Legacy.cs' holds test setup code and is frozen during a feature task");
         }
 
+        // Real builds: REMOVING a real hook a file held at run start (a red test made green by
+        // deleting the setup it fails under) is refused. With <PathMap> the PDB's source paths are
+        // not in the tree, so the hook cannot be tied to the edited file: that fails closed.
+        [TestMethod]
+        [DataRow(false, "'src/Legacy.cs' holds test setup code (SampleProject.Legacy, which hooks into the test framework", DisplayName = "plain build")]
+        [DataRow(true, "test setup code outside the test folders cannot be ruled out: SampleProject.Legacy in ", DisplayName = "PathMap build")]
+        public async Task RealHookInSrc_Removed_IsRefusedOnTheBuiltCopy(bool pathMap, string expected)
+        {
+            const string Legacy =
+                "using Microsoft.VisualStudio.TestTools.UnitTesting;\n\nnamespace SampleProject;\n\n[TestClass]\npublic class Legacy\n{\n"
+                + "    [AssemblyInitialize]\n    public static void Init(TestContext context) => System.Console.WriteLine(\"start\");\n}\n";
+            var project = pathMap
+                ? AssertionCanaryTests.MSTestProject.Replace("</PropertyGroup>", "    <PathMap>$(MSBuildProjectDirectory)=/_/</PathMap>\n  </PropertyGroup>", StringComparison.Ordinal)
+                : AssertionCanaryTests.MSTestProject;
+            var (dir, contract, snapshot, runStart, gate) = await SampleRunAsync(project, ("src/Legacy.cs", Legacy));
+
+            var dispatched = await Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Replace("src/Legacy.cs", "[TestClass]\npublic class Legacy\n{\n    [AssemblyInitialize]\n", "public class Legacy\n{\n"), contract, snapshot, CancellationToken.None);
+            var run = await CriterionCommands.RunWithoutAddedTestsAsync(ProcessLauncher.Shared, "dotnet test", dir, Roots, snapshot, gate, Timeout, CancellationToken.None);
+            var pass = await CriteriaEvaluator.PassesAsync(Freeze(contract), Commands(contract, () => run), runStart, dir, CancellationToken.None);
+
+            Assert.AreEqual(ActionResultStatus.Ok, dispatched.Status, dispatched.Error);
+            Assert.IsNotNull(run.HookViolation, "removing a real hook must not pass");
+            StringAssert.StartsWith(run.HookViolation, expected);
+            Assert.IsFalse(pass);
+        }
+
+        // Real builds: a partial type whose hook lives only in its second file; the edit strips it.
+        [TestMethod]
+        public async Task RealHookInThePartsSecondFile_Removed_IsRefusedOnTheBuiltCopy()
+        {
+            const string First = "namespace SampleProject;\n\npublic partial class Legacy\n{\n    public static int One() => 1;\n}\n";
+            const string Second =
+                "using Microsoft.VisualStudio.TestTools.UnitTesting;\n\nnamespace SampleProject;\n\n[TestClass]\npublic partial class Legacy\n{\n"
+                + "    [AssemblyInitialize]\n    public static void Init(TestContext context) => System.Console.WriteLine(\"start\");\n}\n";
+            var (dir, contract, snapshot, runStart, gate) = await SampleRunAsync(AssertionCanaryTests.MSTestProject, ("src/LegacyA.cs", First), ("src/LegacyB.cs", Second));
+
+            var dispatched = await Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Replace("src/LegacyB.cs", "[TestClass]\npublic partial class Legacy\n{\n    [AssemblyInitialize]\n", "public partial class Legacy\n{\n"), contract, snapshot, CancellationToken.None);
+            var run = await CriterionCommands.RunWithoutAddedTestsAsync(ProcessLauncher.Shared, "dotnet test", dir, Roots, snapshot, gate, Timeout, CancellationToken.None);
+            var pass = await CriteriaEvaluator.PassesAsync(Freeze(contract), Commands(contract, () => run), runStart, dir, CancellationToken.None);
+
+            Assert.AreEqual(0, snapshot.HookCountAtStart("src/LegacyA.cs"), "only the second file is hooked by syntax");
+            Assert.AreEqual(ActionResultStatus.Ok, dispatched.Status, dispatched.Error);
+            Assert.IsNotNull(run.HookViolation, "removing a real hook must not pass");
+            StringAssert.StartsWith(run.HookViolation, "'src/LegacyB.cs' holds test setup code (SampleProject.Legacy, which hooks into the test framework");
+            Assert.IsFalse(pass);
+        }
+
         // The judge on recorded facts: a hook a pending file held at run start that is gone now, or
         // an assembly-level hook attribute that is gone, is refused for the edit; without an edited
         // hooked file both are as before (a removed hook alone is not a new one).
         [TestMethod]
         public void Judge_HookedEdit_RemovingAHookTheFileHeld_OrAnAssemblyHook_IsRefused()
         {
-            var held = new HookDefinition("App", "App.Legacy", "src/Legacy.cs", "it applies X in nunit.framework", "App|App.Legacy|AA");
+            var held = new HookDefinition("App", "App.Legacy", "src/Legacy.cs", "it applies X in nunit.framework", "App|App.Legacy|AA", ["src/Legacy.cs"]);
             var attribute = new HookAttribute("App", "[nunit.framework]NUnit.Framework.ParallelizableAttribute", "NUnit.Framework.ParallelizableAttribute in nunit.framework", "App|x");
             var heldGate = new AssemblyHookGate(new FixedCheck(Facts()), new AssemblyHookFacts(null, [held], [], []), Roots);
             var attributeGate = new AssemblyHookGate(new FixedCheck(Facts()), new AssemblyHookFacts(null, [], [attribute], []), Roots);
@@ -179,6 +226,31 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(new AssemblyHookReading(heldGate, empty).Violation());
             Assert.IsNull(new AssemblyHookReading(attributeGate, empty).Violation([]));
             Assert.IsNull(new AssemblyHookReading(heldGate, empty).Violation(["src/Other.cs"]), "a hook held by a file that was not edited");
+        }
+
+        // The judge on recorded facts: every document of a run-start hook counts (a partial type's
+        // second file), and a hook that cannot be tied to its files (a mapped PDB path, generated
+        // source, none, or facts journaled before AB#894) fails closed while a hooked file is edited.
+        [TestMethod]
+        [DataRow(false, DisplayName = "a document outside the tree")]
+        [DataRow(true, DisplayName = "documents not recorded")]
+        public void Judge_HookedEdit_AHookThatCannotBeTiedToItsFiles_FailsClosed(bool notRecorded)
+        {
+            var untied = new HookDefinition("App", "App.Legacy", null, "it applies X in nunit.framework", "App|App.Legacy|AA", notRecorded ? null : [null]);
+            var gate = new AssemblyHookGate(new FixedCheck(Facts()), new AssemblyHookFacts(null, [untied], [], []), Roots);
+            var empty = new AssemblyHookFacts(null, [], [], []);
+
+            StringAssert.StartsWith(new AssemblyHookReading(gate, empty).Violation(["src/Boot.cs"]), "test setup code outside the test folders cannot be ruled out: App.Legacy in App hooks into the test framework (it applies X in nunit.framework) and not all of its source files can be placed in the tree, so it cannot be told whether the edit to 'src/Boot.cs' changed or removed it");
+            Assert.IsNull(new AssemblyHookReading(gate, empty).Violation(), "with no hooked file edited, as before");
+        }
+
+        [TestMethod]
+        public void Judge_HookedEdit_APartialTypesSecondFile_IsTied()
+        {
+            var partial = new HookDefinition("App", "App.Legacy", "src/LegacyA.cs", "it applies X in nunit.framework", "App|App.Legacy|AA,BB", ["src/LegacyA.cs", "src/LegacyB.cs"]);
+            var gate = new AssemblyHookGate(new FixedCheck(Facts()), new AssemblyHookFacts(null, [partial], [], []), Roots);
+
+            StringAssert.StartsWith(new AssemblyHookReading(gate, new AssemblyHookFacts(null, [], [], [])).Violation(["src/LegacyB.cs"]), "'src/LegacyB.cs' holds test setup code (App.Legacy, which hooks into the test framework");
         }
 
         // --- (c) the assembly check could not run: fail closed ---
@@ -283,10 +355,13 @@ namespace AQueen.Tests.Engine
 
         // A real add-only run on a copy of the SampleProject fixture (MSTest) with extra src files
         // at run start: its snapshot and its run-start assembly facts.
-        private async Task<(string Dir, ExecutionContract Contract, TestEditSnapshot Snapshot, FileBaseline RunStart, AssemblyHookGate Gate)> SampleRunAsync(params (string Path, string Content)[] files)
+        private Task<(string Dir, ExecutionContract Contract, TestEditSnapshot Snapshot, FileBaseline RunStart, AssemblyHookGate Gate)> SampleRunAsync(params (string Path, string Content)[] files)
+            => SampleRunAsync(AssertionCanaryTests.MSTestProject, files);
+
+        private async Task<(string Dir, ExecutionContract Contract, TestEditSnapshot Snapshot, FileBaseline RunStart, AssemblyHookGate Gate)> SampleRunAsync(string project, params (string Path, string Content)[] files)
         {
             var dir = SampleProjectCopy.Create(_root);
-            Write(dir, "SampleProject.csproj", AssertionCanaryTests.MSTestProject);
+            Write(dir, "SampleProject.csproj", project);
             Write(dir, "src/Calculator.cs", "namespace SampleProject;\n\npublic static class Calculator\n{\n    public static int Add(int x, int y) => x + y;\n}\n");
             Write(dir, "tests/CalculatorTests.cs", AssertionCanaryTests.MSTestTests);
             foreach (var (path, content) in files)

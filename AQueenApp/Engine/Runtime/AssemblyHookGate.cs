@@ -77,13 +77,27 @@ public sealed class AssemblyHookReading
 
         var edited = hookedEdits.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var held = Gate.RunStart.Definitions
-            .Where(d => d.Document is not null && edited.Contains(d.Document))
-            .OrderBy(d => d.Document, StringComparer.Ordinal)
-            .ThenBy(d => d.FullName, StringComparer.Ordinal)
+            .Select(d => (Definition: d, File: d.Documents?.Where(p => p is not null).Order(StringComparer.Ordinal).FirstOrDefault(edited.Contains)))
+            .Where(h => h.File is not null)
+            .OrderBy(h => h.File, StringComparer.Ordinal)
+            .ThenBy(h => h.Definition.FullName, StringComparer.Ordinal)
             .FirstOrDefault();
-        if (held is not null)
+        if (held.Definition is not null)
         {
-            return $"'{held.Document}' holds test setup code ({held.FullName}, which hooks into the test framework ({held.Via})) and is frozen during a feature task; add new test files under {Folders(Gate.TestRoots)} instead";
+            return $"'{held.File}' holds test setup code ({held.Definition.FullName}, which hooks into the test framework ({held.Definition.Via})) and is frozen during a feature task; add new test files under {Folders(Gate.TestRoots)} instead";
+        }
+
+        // A run-start hook that cannot be tied to its files may be the edited file's: a removal
+        // leaves no new identity behind, so it is refused rather than missed.
+        var untied = edited.Count == 0
+            ? null
+            : Gate.RunStart.Definitions
+                .Where(d => d.Documents is not { Count: > 0 } || d.Documents.Any(p => p is null))
+                .OrderBy(d => d.FullName, StringComparer.Ordinal)
+                .FirstOrDefault();
+        if (untied is not null)
+        {
+            return CannotRuleOut + $"{untied.FullName} in {untied.Assembly} hooks into the test framework ({untied.Via}) and not all of its source files can be placed in the tree, so it cannot be told whether the edit to '{hookedEdits.Order(StringComparer.Ordinal).First()}' changed or removed it";
         }
 
         var definitions = Gate.RunStart.Definitions.Select(d => d.Identity).ToHashSet(StringComparer.Ordinal);
