@@ -80,6 +80,7 @@ namespace AQueen.Tests.Integration
         {
             // Arrange
             Start(featureTasksEnabled);
+            WithTestProject(_root);
 
             // Act
             var started = await _runs.StartRunAsync(Request("fix the rounding", kind: null));
@@ -181,7 +182,7 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
             var error = await response.Content.ReadFromJsonAsync<ResultError>();
             Assert.AreEqual(RunErrorCodes.NoTestProject, error.Code);
-            Assert.AreEqual("This folder has no test project, so a new feature can't be proven. Add a test project, or choose Fix a bug.", error.Message);
+            Assert.AreEqual("This folder has no test project, so a new feature can't be proven. Add a test project first.", error.Message);
             Assert.AreEqual(0, RunsIn(_root));
         }
 
@@ -265,21 +266,200 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual(0, RunsIn(withoutTests));
         }
 
-        // Fixing a bug needs no new tests: a folder without a test project starts as before.
+        // AB#829: a bug fix is graded by "dotnet test exits 0" with at least one test run, so a .NET
+        // folder without a test project could never pass: refused before anything is registered.
+        [TestMethod]
+        [DataRow(TaskKindNames.FixBug, true)]
+        [DataRow(null, true)]
+        [DataRow(TaskKindNames.FixBug, false)]
+        public async Task PostRun_FixBugInAFolderWithoutATestProject_Returns400_AndRegistersNothing(string kind, bool featureTasksEnabled)
+        {
+            // Arrange
+            Start(featureTasksEnabled);
+            Write(_root, "App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("fix the rounding", kind));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.NoTestProject, error.Code);
+            Assert.AreEqual("This folder has no test project, so a fix can't be checked: AQueen checks a fix by running the folder's tests with dotnet test. Add a test project first.", error.Message);
+            Assert.AreEqual(0, RunsIn(_root));
+        }
+
         [TestMethod]
         [DataRow(TaskKindNames.FixBug)]
         [DataRow(null)]
-        public async Task PostRun_FixBugInAFolderWithoutATestProject_IsAccepted(string kind)
+        public async Task PostRun_FixBugInADotNetFolderWithATestProject_IsAccepted(string kind)
         {
             // Arrange
-            Start(featureTasksEnabled: true);
-            Write(_root, "App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            Start(featureTasksEnabled: false);
+            Write(_root, "App.sln", string.Empty);
+            Write(_root, "src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            WithTestProject(_root);
 
             // Act
             var started = await _runs.StartRunAsync(Request("fix the rounding", kind));
 
             // Assert
             Assert.AreEqual(TaskKind.FixBug, (await _runs.GetRunAsync(started.RunId)).Kind);
+        }
+
+        // The tests/ folder only matters for new test files: a bug fix runs the root test project as it is.
+        [TestMethod]
+        public async Task PostRun_FixBugWithARootTestProjectWithoutATestsFolder_IsAccepted()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            Write(_root, "App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>");
+            Write(_root, "CalcTests.cs", "class CalcTests { }");
+
+            // Act
+            var started = await _runs.StartRunAsync(Request("fix the rounding", TaskKindNames.FixBug));
+
+            // Assert
+            Assert.AreEqual(TaskKind.FixBug, (await _runs.GetRunAsync(started.RunId)).Kind);
+        }
+
+        // AB#829 (AB#814): the runtime builds and tests .NET only; another kind of project is refused
+        // at once, naming what was found, instead of failing after its budget is spent.
+        [TestMethod]
+        [DataRow("pyproject.toml", "Python", DisplayName = "pyproject.toml")]
+        [DataRow("requirements.txt", "Python", DisplayName = "requirements.txt")]
+        [DataRow("package.json", "JavaScript", DisplayName = "package.json")]
+        public async Task PostRun_FixBugInAnotherKindOfProject_Returns400_NamingWhatItFound(string marker, string language)
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+            Write(_root, marker, string.Empty);
+            Write(_root, "app/main.py", "print('hi')");
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("fix the rounding", kind: null));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.NotDotNetProject, error.Code);
+            Assert.AreEqual(
+                $"This folder looks like a {language} project (it has {marker}). AQueen works only on .NET projects for now: it needs a .sln, .slnx or .csproj file to build and test a change.",
+                error.Message);
+            Assert.AreEqual(0, RunsIn(_root));
+        }
+
+        [TestMethod]
+        public async Task PostRun_FixBugInAnEmptyFolder_Returns400_SayingItIsEmpty()
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("fix the rounding", TaskKindNames.FixBug));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.NotDotNetProject, error.Code);
+            Assert.AreEqual(
+                "This folder is empty. AQueen works only on .NET projects for now: it needs a .sln, .slnx or .csproj file to build and test a change.",
+                error.Message);
+            Assert.AreEqual(0, RunsIn(_root));
+        }
+
+        // A project file only in build output or a tool folder is not the folder's own project.
+        [TestMethod]
+        [DataRow("README.md", DisplayName = "no project files")]
+        [DataRow("bin/Debug/App.csproj", DisplayName = "only under bin")]
+        [DataRow("node_modules/pkg/App.csproj", DisplayName = "only under node_modules")]
+        [DataRow(".git/App.sln", DisplayName = "only under .git")]
+        public async Task PostRun_FixBugInAFolderWithoutItsOwnProjectFile_Returns400(string onlyFile)
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+            Write(_root, onlyFile, string.Empty);
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("fix the rounding", TaskKindNames.FixBug));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.NotDotNetProject, error.Code);
+            Assert.AreEqual(
+                "This folder has no .sln, .slnx or .csproj file. AQueen works only on .NET projects for now: it needs one to build and test a change.",
+                error.Message);
+        }
+
+        // A Baseline (a_prime) run has no success-criteria gate, so neither refusal applies to it.
+        [TestMethod]
+        [DataRow("App.csproj", DisplayName = ".NET without a test project")]
+        [DataRow("pyproject.toml", DisplayName = "Python")]
+        public async Task PostRun_BaselineRun_IsAcceptedWhereAGovernedRunIsRefused(string onlyFile)
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+            Write(_root, onlyFile, "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            var request = Request("fix the rounding", TaskKindNames.FixBug);
+            request.RunMode = RunMode.APrime;
+
+            // Act
+            var started = await _runs.StartRunAsync(request);
+
+            // Assert
+            Assert.AreEqual(RunMode.APrime, (await _runs.GetRunAsync(started.RunId)).Mode);
+        }
+
+        // The mode the check sees is the one the run registers with: the project's default.
+        [TestMethod]
+        public async Task PostRun_ForAProjectWhoseDefaultIsBaseline_InAPythonFolder_IsAccepted()
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+            Write(_root, "pyproject.toml", string.Empty);
+            var project = await new ProjectHelper(_client).CreateProjectAsync(
+                new ProjectRequestDto { Name = $"py-{Guid.NewGuid():N}", WorkingDir = _root, DefaultRunMode = RunMode.APrime });
+
+            // Act
+            var started = await _runs.StartRunAsync(new RunRequestDto { Goal = "fix the rounding", ProjectId = project.ProjectId });
+
+            // Assert
+            Assert.AreEqual(RunMode.APrime, (await _runs.GetRunAsync(started.RunId)).Mode);
+        }
+
+        // As before this check, a bug fix in a folder whose layout cannot be read starts; only a
+        // feature, which needs a test root, is refused there.
+        [TestMethod]
+        public async Task PostRun_FixBugWhenTheLayoutCannotBeRead_IsAccepted()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            WithTestProject(_root);
+            Write(_root, "src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            using var locked = new FileStream(Path.Combine(_root, "src", "App", "App.csproj"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+            // Act
+            var started = await _runs.StartRunAsync(Request("fix the rounding", TaskKindNames.FixBug));
+
+            // Assert
+            Assert.AreEqual(TaskKind.FixBug, (await _runs.GetRunAsync(started.RunId)).Kind);
+        }
+
+        // An "Add a feature" start in such a folder gets the same plain reason, not "no test project".
+        [TestMethod]
+        public async Task PostRun_AddFeatureInAPythonFolder_Returns400_NotADotNetProject()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            Write(_root, "pyproject.toml", string.Empty);
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("add a discount code", TaskKindNames.AddFeature));
+
+            // Assert
+            Assert.AreEqual(RunErrorCodes.NotDotNetProject, (await response.Content.ReadFromJsonAsync<ResultError>()).Code);
+            Assert.AreEqual(0, RunsIn(_root));
         }
 
         // With the flag off, "add-feature" is still refused as turned off, before any folder probe.

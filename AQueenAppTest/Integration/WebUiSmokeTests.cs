@@ -206,6 +206,17 @@ namespace AQueen.Tests.Integration
             StringAssert.Contains(script, "if (event.target === $('working-dir') || event.target.name === 'kind') showError($('task-kind-error'), '');");
         }
 
+        // AB#829: a folder that is not a .NET project is the folder's fault: the reason sits by the folder field.
+        [TestMethod]
+        public async Task TaskDialog_ShowsTheNotDotNetReason_ByTheFolder()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            StringAssert.Contains(script, "if (code === 'ERRRUN031') return { field: 'folder', text: message };");
+        }
+
         [TestMethod]
         [DataRow("judged: 'Judged by the reviewer'")]
         [DataRow("if (checkKind === 'judged') return { glyph: 'dash', text: kind, cls: 'faint', kind: '' };")]

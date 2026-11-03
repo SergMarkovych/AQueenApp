@@ -7,6 +7,7 @@ using AQueen.App.Data.Runs;
 using AQueen.App.DependencyInjection;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
+using AQueen.Tests.TestBase;
 using AQueen.Types.Configurations;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.Configuration;
@@ -271,6 +272,7 @@ namespace AQueen.Tests.Business.Run
         {
             // Setup
             var facade = RunFacadeWith(new InMemoryRunIndex(TimeProvider.System), Policy());
+            DotNetFolders.Seed(_unrelated);
 
             // Retrieve
             var result = await facade.StartRunAsync(new RunRequestDto { Goal = Goal, WorkingDir = _unrelated }).ConfigureAwait(false);

@@ -7,6 +7,7 @@ using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Enums;
@@ -34,7 +35,7 @@ namespace AQueen.Tests.Business.Run
         public void Setup()
         {
             _workingDir = Path.Combine(Path.GetTempPath(), $"aqueen-wd-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(_workingDir);
+            DotNetFolders.Seed(Directory.CreateDirectory(_workingDir).FullName);
             _runsRoot = Path.Combine(Path.GetTempPath(), $"aqueen-runs-{Guid.NewGuid():N}");
 
             _index = new InMemoryRunIndex(TimeProvider.System);

@@ -40,7 +40,7 @@ namespace AQueen.Tests.Integration
         public void Setup()
         {
             _dbPath = Path.Combine(Path.GetTempPath(), $"aqueen-enumwire-{Guid.NewGuid():N}.db");
-            _workingDir = Directory.CreateTempSubdirectory("aqueen-enumwire-wd-").FullName;
+            _workingDir = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-enumwire-wd-").FullName);
 
             _factory = new WebApplicationFactory<AQueenApp.Program>()
                 .WithWebHostBuilder(b =>

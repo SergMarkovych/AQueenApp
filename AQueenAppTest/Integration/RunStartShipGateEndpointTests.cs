@@ -32,7 +32,7 @@ namespace AQueen.Tests.Integration
         public void Setup()
         {
             _dbPath = Path.Combine(Path.GetTempPath(), $"aqueen-shipgate-{Guid.NewGuid():N}.db");
-            _root = Directory.CreateTempSubdirectory("aqueen-shipgate-root-").FullName;
+            _root = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-shipgate-root-").FullName);
             _factory = new WebApplicationFactory<AQueenApp.Program>()
                 .WithWebHostBuilder(b =>
                 {
