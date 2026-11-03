@@ -9,9 +9,11 @@ using AQueen.Dto;
 using AQueen.Messages;
 using AQueen.Tests.Business.Run;
 using AQueen.Tests.TestBase;
+using AQueen.Types.Configurations;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Business.Project
@@ -946,7 +948,7 @@ namespace AQueen.Tests.Business.Project
         }
 
         private ProjectFacade FacadeWith(IWorkingDirPolicy policy)
-            => new(_store, _index, policy, new UncommittedChangesProbe(NullLogger<UncommittedChangesProbe>.Instance), NullLogger<ProjectFacade>.Instance);
+            => new(_store, _index, policy, new UncommittedChangesProbe(NullLogger<UncommittedChangesProbe>.Instance), new ProjectLifecycleGate(), Options.Create(new ProjectsOptions()), NullLogger<ProjectFacade>.Instance);
 
         private async Task<ProjectMessage> CreateAsync(string name, string workingDir)
         {

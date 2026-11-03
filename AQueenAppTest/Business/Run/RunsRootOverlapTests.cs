@@ -288,7 +288,7 @@ namespace AQueen.Tests.Business.Run
             var index = new InMemoryRunIndex(TimeProvider.System);
             var store = new InMemoryProjectStore(TimeProvider.System, index);
             var facade = new ProjectFacade(
-                store, index, Policy(), new UncommittedChangesProbe(NullLogger<UncommittedChangesProbe>.Instance), NullLogger<ProjectFacade>.Instance);
+                store, index, Policy(), new UncommittedChangesProbe(NullLogger<UncommittedChangesProbe>.Instance), new ProjectLifecycleGate(), Options.Create(new ProjectsOptions()), NullLogger<ProjectFacade>.Instance);
 
             // Retrieve
             var result = await facade.CreateProjectAsync(new ProjectRequestDto { Name = "Self", WorkingDir = _repo }).ConfigureAwait(false);

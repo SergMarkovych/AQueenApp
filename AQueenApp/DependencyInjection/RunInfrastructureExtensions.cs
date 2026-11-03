@@ -25,6 +25,10 @@ public static partial class ServicesExtensions
         // context per operation via IDbContextFactory). InMemoryProjectStore for tests.
         services.AddSingleton<IProjectStore, EfProjectStore>();
 
+        // AB#826: serializes a project's archive against run starts for it. Singleton: the
+        // gates outlive the scoped project and run facades that take them.
+        services.AddSingleton<IProjectLifecycleGate, ProjectLifecycleGate>();
+
         // ADR-0023: the Queen's project-default risk hint. Stateless over the two singletons above.
         services.AddSingleton<IRunRiskHintSource, ProjectRiskHintSource>();
 

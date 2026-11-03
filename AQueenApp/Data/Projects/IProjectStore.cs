@@ -65,6 +65,10 @@ namespace AQueen.App.Data.Projects
         // Every project, archived included, in no particular order.
         IReadOnlyList<ProjectRecord> GetAll();
 
+        // AB#826: the listing. Non-archived projects (archived ones too when includeArchived,
+        // after them), each group most recently created first, at most `limit`.
+        IReadOnlyList<ProjectRecord> List(bool includeArchived, int limit);
+
         // Saved, or NameTaken / WorkingDirTaken when a non-archived project already
         // has the name (case-insensitive) or the normalized working dir.
         ProjectWriteResult Create(ProjectDraft draft);

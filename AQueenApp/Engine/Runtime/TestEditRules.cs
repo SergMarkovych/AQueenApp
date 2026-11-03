@@ -40,6 +40,10 @@ public sealed class TestEditSnapshot
 
     // AB#891: the #line / #pragma checksum directives a C# file had at run start.
     internal IReadOnlyList<string> SourceMapsAtStart(string relativePath) => _sourceMaps.GetValueOrDefault(relativePath) ?? [];
+
+    // AB#894: the C# files outside the test roots with test hooks at run start that are not as
+    // they were then in workingDir (changed or gone), in path order.
+    internal IReadOnlyList<string> HookedEdits(string workingDir) => TestEditRules.HookedEdits(_hooks, FileHashes, workingDir);
 }
 
 // ADR-0025 AD-1: the rules ITestEditPolicy and the ExistingFilesUnchangedCheck share. Test roots
@@ -72,8 +76,8 @@ internal static class TestEditRules
 
     // The step-0 snapshot of an add-only contract: content hashes of the files under the roots
     // and of the build configuration (a, c), plus the test-hook count of each C# file outside the
-    // roots that has any (AB#874). AB#889: and the content hash of each such file, which is
-    // frozen for the run (a same-count edit could rewrite or swap a hook).
+    // roots that has any (AB#874). AB#889: and the content hash of each such file (a same-count
+    // edit could rewrite or swap a hook; AB#894: the run's assembly check judges such an edit).
     // AB#891: and the #line / #pragma checksum directives of each C# file that has any.
     internal static FileBaseline CaptureRunStart(string workingDir, string roots)
     {
@@ -141,8 +145,10 @@ internal static class TestEditRules
     // AB#889: the grading count over the tree as it would be after the write, so an alias or a
     // derived hook type written anywhere (a test root included) counts where it is applied. A file
     // is named only when this write raises its count above both run start and now. When the tree
-    // cannot be listed, the written file is counted alone; grading still fails closed. A file
-    // with hooks at run start is frozen.
+    // cannot be listed, the written file is counted alone; grading still fails closed.
+    // AB#894: a file with hooks at run start may be written when this write leaves its count at
+    // or below run start (the syntax count has false positives); grading leaves the edit to the
+    // run's assembly check (HookedEditFailure). One that raises the count is refused as frozen.
     internal static string TestHookViolation(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath, string content)
     {
         ArgumentNullException.ThrowIfNull(contract);
@@ -157,10 +163,6 @@ internal static class TestEditRules
         {
             return null;
         }
-        if ((snapshot?.HookCountAtStart(path) ?? 0) > 0)
-        {
-            return FrozenHookReason(path, roots);
-        }
 
         var (sources, failure) = CSharpSources(contract.Environment.WorkingDir, trustStamps: true);
         if (failure is not null)
@@ -171,6 +173,12 @@ internal static class TestEditRules
         var now = TestHookScanner.Count(sources, Outside);
         sources[path] = TestHookScanner.Facts(content);
         var after = TestHookScanner.Count(sources, Outside);
+
+        var atStart = snapshot?.HookCountAtStart(path) ?? 0;
+        if (atStart > 0 && after.GetValueOrDefault(path) > atStart)
+        {
+            return FrozenHookReason(path, roots);
+        }
 
         var added = after
             .Where(e => e.Value > (snapshot?.HookCountAtStart(e.Key) ?? 0) && e.Value > now.GetValueOrDefault(e.Key))
@@ -283,10 +291,20 @@ internal static class TestEditRules
     // takes the name of one in another letter case, and no build configuration file was added;
     // otherwise a plain reason naming the first file that broke it. A new file under a root is
     // allowed. A file deleted and re-added with the same bytes is the tree as it was; the
-    // dispatcher refuses the re-add when it goes through a write tool.
+    // dispatcher refuses the re-add when it goes through a write tool. A C# file outside the
+    // roots with test hooks at run start stays frozen here (no assembly check vouches for it).
     internal static string ExistingFilesChange(FileBaseline runStart, string workingDir, string roots)
+        => ExistingFilesChange(runStart, workingDir, roots, out var hookedEdits)
+            ?? (hookedEdits.Count > 0 ? FrozenHookReason(hookedEdits[0], roots) : null);
+
+    // AB#894: as above, except that such a file changed or gone, with no test hook added to it,
+    // is not a change here but listed in hookedEdits (path order): the run's assembly check
+    // decides whether the edit stands (HookedEditFailure).
+    internal static string ExistingFilesChange(FileBaseline runStart, string workingDir, string roots, out IReadOnlyList<string> hookedEdits)
     {
         ArgumentNullException.ThrowIfNull(runStart);
+        var edits = new List<string>();
+        hookedEdits = edits;
         var hooked = new HashSet<string>(HookCounts(runStart.Hashes).Where(h => h.Value > 0).Select(h => h.Key), StringComparer.OrdinalIgnoreCase);
         var now = FileBaseline.Capture(workingDir, path => InSnapshot(roots, path) || hooked.Contains(path));
         if (runStart.IsOverEntryLimit || now.IsOverEntryLimit)
@@ -305,7 +323,8 @@ internal static class TestEditRules
             }
             if (hooked.Contains(path) && !IsUnderRoots(roots, path) && !unchanged)
             {
-                return FrozenHookReason(path, roots);
+                edits.Add(path);
+                continue;
             }
             if (!current.TryGetValue(path, out var currentHash))
             {
@@ -360,7 +379,7 @@ internal static class TestEditRules
         var added = now.Where(e => e.Value > atStart.GetValueOrDefault(e.Key)).Select(e => e.Key).Order(StringComparer.Ordinal).FirstOrDefault();
         if (added is not null)
         {
-            return HookReason(added, roots);
+            return atStart.GetValueOrDefault(added) > 0 ? FrozenHookReason(added, roots) : HookReason(added, roots);
         }
 
         // AB#891: a #line / #pragma checksum directive added to any C# file, written through the
@@ -411,6 +430,35 @@ internal static class TestEditRules
 
     private static string FrozenHookReason(string path, string roots)
         => $"'{path}' holds test setup code and is frozen during a feature task; add new test files under {Folders(roots)} instead";
+
+    // AB#894: the files in hooks (C# outside the roots with test hooks at run start) whose content
+    // in workingDir differs from their hash in runStart, or that are gone, in path order.
+    internal static IReadOnlyList<string> HookedEdits(IReadOnlyDictionary<string, int> hooks, IReadOnlyDictionary<string, string> runStart, string workingDir)
+    {
+        var hooked = new HashSet<string>(hooks.Where(h => h.Value > 0).Select(h => h.Key), StringComparer.OrdinalIgnoreCase);
+        if (hooked.Count == 0)
+        {
+            return [];
+        }
+
+        var now = FileBaseline.Capture(workingDir, path => hooked.Contains(path)).Hashes;
+        return runStart
+            .Where(e => hooked.Contains(e.Key) && !(now.TryGetValue(e.Key, out var hash) && string.Equals(hash, e.Value, StringComparison.Ordinal)))
+            .Select(e => e.Key)
+            .Order(StringComparer.Ordinal)
+            .ToList();
+    }
+
+    // AB#894: why the edits ExistingFilesChange listed in hookedEdits do not stand, given why the
+    // run's assembly check does not vouch for the tree (unverified; null when it does).
+    internal static string HookedEditFailure(IReadOnlyList<string> hookedEdits, string roots, string unverified)
+        => hookedEdits is not { Count: > 0 } || unverified is null
+            ? null
+            : FrozenHookReason(hookedEdits[0], roots) + " (" + unverified + ")";
+
+    // AB#894: an old-suite run with no assembly check cannot vouch for an edited file of hooks.
+    internal static string UncheckedHookedEdit(string path)
+        => $"test setup code outside the test folders cannot be ruled out: '{path}' had test setup code at the start of the task and was changed, and the built test assemblies were not checked";
 
     private static string NonCSharpReason(string path, string what)
         => $"F# or Visual Basic source '{path}' {what}; only C# test projects are supported for feature tasks";

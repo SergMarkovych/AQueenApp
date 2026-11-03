@@ -262,6 +262,56 @@ namespace AQueen.Tests.Data.Projects
             Assert.IsNull(store.Get(created.ProjectId).DefaultRiskHint, "an update without a hint clears it");
         }
 
+        [TestMethod]
+        public void List_WithoutArchived_ReturnsNewestNonArchivedUpToTheLimit()
+        {
+            // Arrange — ids carry the creation order; the newest project is archived.
+            Seed(("Alpha", 1, false), ("Bravo", 2, false), ("Charlie", 3, false), ("Delta", 4, true));
+            var store = new EfProjectStore(Factory, SteppingClockFrom(Start));
+
+            // Act
+            var listed = store.List(includeArchived: false, limit: 2);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { "Charlie", "Bravo" }, listed.Select(p => p.Name).ToArray());
+        }
+
+        [TestMethod]
+        public void List_IncludeArchived_PutsNonArchivedFirstThenNewestArchived()
+        {
+            // Arrange
+            Seed(("Alpha", 1, false), ("Bravo", 2, true), ("Charlie", 3, true), ("Delta", 4, false));
+            var store = new EfProjectStore(Factory, SteppingClockFrom(Start));
+
+            // Act
+            var listed = store.List(includeArchived: true, limit: 3);
+
+            // Assert
+            CollectionAssert.AreEqual(new[] { "Delta", "Alpha", "Charlie" }, listed.Select(p => p.Name).ToArray());
+        }
+
+        // Rows written straight to the table, so each id's ULID timestamp (Start + minutes) is chosen.
+        private void Seed(params (string Name, int Minutes, bool Archived)[] projects)
+        {
+            using var context = Factory.CreateDbContext();
+            foreach (var (name, minutes, archived) in projects)
+            {
+                var createdAt = Start.AddMinutes(minutes);
+                context.Projects.Add(new ProjectEntity
+                {
+                    Id = AQueen.Types.Ids.Ulid.New(createdAt).Value,
+                    Name = name,
+                    WorkingDir = Dir(name),
+                    NormalizedWorkingDir = Dir(name),
+                    DefaultRunMode = RunMode.Governed,
+                    CreatedAt = createdAt,
+                    Archived = archived,
+                });
+            }
+
+            context.SaveChanges();
+        }
+
         private static string Dir(string name) => Path.Combine(Path.GetTempPath(), "aqueen-store-tests", name);
 
         private static ProjectDraft Draft(string name, string workingDir, string channelId = null, RunMode mode = RunMode.Governed, RiskClass? hint = null)

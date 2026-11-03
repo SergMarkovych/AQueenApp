@@ -34,7 +34,8 @@ namespace AQueen.App.Business.Run
         TimeProvider clock = null,
         IShipFolderGate shipGate = null,
         IOptions<FeatureTasksOptions> featureTasks = null,
-        ILegacyLedgerGate legacyLedgerGate = null) : IRunFacade
+        ILegacyLedgerGate legacyLedgerGate = null,
+        IProjectLifecycleGate lifecycleGate = null) : IRunFacade
     {
         // AB#857: how long a repeated Idempotency-Key returns the run it started.
         internal static readonly TimeSpan IdempotencyWindow = TimeSpan.FromHours(24);
@@ -108,6 +109,7 @@ namespace AQueen.App.Business.Run
             var channelId = request.ChannelId;
             var requestedMode = request.RunMode;
             string projectId = null;
+            string projectFolderKey = null;
 
             // AB#821: a run for a project works in the project's directory and defaults
             // to its channel and run mode; the policy below still judges that directory.
@@ -116,11 +118,7 @@ namespace AQueen.App.Business.Run
                 var project = projectStore.Get(request.ProjectId);
                 if (project is null || project.Archived)
                 {
-                    return Result<RunAcceptedMessage>.Fail(
-                        ProjectErrorCodes.NotFound,
-                        project is null
-                            ? $"project not found: {request.ProjectId}"
-                            : $"project {request.ProjectId} is archived and cannot start new tasks.");
+                    return ProjectUnavailable(project, request.ProjectId);
                 }
 
                 if (!string.IsNullOrWhiteSpace(request.WorkingDir)
@@ -143,6 +141,7 @@ namespace AQueen.App.Business.Run
                 channelId = string.IsNullOrWhiteSpace(request.ChannelId) ? project.ChannelId : request.ChannelId;
                 requestedMode ??= project.DefaultRunMode;
                 projectId = project.ProjectId;
+                projectFolderKey = project.NormalizedWorkingDir;
             }
 
             // AB#809: the allowed-roots verdict comes first, so an outside path is refused
@@ -191,34 +190,67 @@ namespace AQueen.App.Business.Run
                 domain = new DomainContext(request.DomainId, payload);
             }
 
-            // ADR-0025 Ship: Keep commits and Discard rewrites the folder's working tree, so a
-            // task never starts while one of them holds the folder. The hold covers the
-            // registration; after it, the ship side refuses because this run is unfinished.
-            using var shipHold = shipGate?.TryEnterStart(workingDir);
-            if (shipGate is not null && shipHold is null)
-            {
-                return Result<RunAcceptedMessage>.Fail(
-                    RunErrorCodes.ShipInProgress, "A Keep or Discard is in progress for this folder. Start the task once it has finished.");
-            }
-
+            // AB#826: archiving and a folder move check for active runs and write under the
+            // project's lifecycle gate, so the archived flag and the folder are read again under it
+            // and the run registered before it is let go. Only that read and the registration are held, not the folder checks above.
+            var projectHold = projectId is null || lifecycleGate is null
+                ? null
+                : await lifecycleGate.AcquireAsync(projectId, CancellationToken.None).ConfigureAwait(false);
             RunRecord record;
             try
             {
-                record = runIndex.Register(
-                    request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source, inboxMessageId, idempotencyKey, followsRunId, kind);
+                if (projectHold is not null)
+                {
+                    var current = projectStore.Get(projectId);
+                    if (current is null || current.Archived)
+                    {
+                        return ProjectUnavailable(current, projectId);
+                    }
+
+                    // The folder the checks above judged is no longer the project's.
+                    if (!ProjectWorkingDir.AreSame(current.NormalizedWorkingDir, projectFolderKey))
+                    {
+                        return Result<RunAcceptedMessage>.Fail(
+                            ProjectErrorCodes.Conflict,
+                            $"project {projectId} moved to another folder while the task was starting; start the task again.");
+                    }
+                }
+
+                // ADR-0025 Ship: Keep commits and Discard rewrites the folder's working tree, so a
+                // task never starts while one of them holds the folder. The hold covers the
+                // registration; after it, the ship side refuses because this run is unfinished.
+                using var shipHold = shipGate?.TryEnterStart(workingDir);
+                if (shipGate is not null && shipHold is null)
+                {
+                    return Result<RunAcceptedMessage>.Fail(
+                        RunErrorCodes.ShipInProgress, "A Keep or Discard is in progress for this folder. Start the task once it has finished.");
+                }
+
+                try
+                {
+                    record = runIndex.Register(
+                        request.Goal, workingDir, channelId, domain, requestedMode ?? RunMode.Governed, projectId, source, inboxMessageId, idempotencyKey, followsRunId, kind);
+                }
+                catch (DuplicateInboundMessageException ex)
+                {
+                    logger.LogInformation("Inbound message {MessageId} already started a run; no second run registered.", ex.MessageId);
+                    return Result<RunAcceptedMessage>.Fail(
+                        RunErrorCodes.DuplicateInboundMessage, $"inbound message {ex.MessageId} has already started a run.");
+                }
+                catch (DuplicateIdempotencyKeyException)
+                {
+                    // A concurrent request with the same key committed first: answer as its repeat.
+                    return runIndex.FindByIdempotencyKey(idempotencyKey) is { } winner
+                        ? Replay(winner, request, idempotencyKey)
+                        : Result<RunAcceptedMessage>.Fail(RunErrorCodes.IdempotencyKeyConflict, $"Idempotency-Key {idempotencyKey} is in use; retry the request.");
+                }
             }
-            catch (DuplicateInboundMessageException ex)
+            finally
             {
-                logger.LogInformation("Inbound message {MessageId} already started a run; no second run registered.", ex.MessageId);
-                return Result<RunAcceptedMessage>.Fail(
-                    RunErrorCodes.DuplicateInboundMessage, $"inbound message {ex.MessageId} has already started a run.");
-            }
-            catch (DuplicateIdempotencyKeyException)
-            {
-                // A concurrent request with the same key committed first: answer as its repeat.
-                return runIndex.FindByIdempotencyKey(idempotencyKey) is { } winner
-                    ? Replay(winner, request, idempotencyKey)
-                    : Result<RunAcceptedMessage>.Fail(RunErrorCodes.IdempotencyKeyConflict, $"Idempotency-Key {idempotencyKey} is in use; retry the request.");
+                if (projectHold is not null)
+                {
+                    await projectHold.DisposeAsync().ConfigureAwait(false);
+                }
             }
 
             await runQueue.EnqueueAsync(record.RunId, CancellationToken.None).ConfigureAwait(false);
@@ -357,6 +389,13 @@ namespace AQueen.App.Business.Run
             ("pyproject.toml", "Python"), ("requirements.txt", "Python"), ("setup.py", "Python"),
             ("package.json", "JavaScript"), ("go.mod", "Go"), ("Cargo.toml", "Rust"), ("pom.xml", "Java"), ("build.gradle", "Java"),
         ];
+
+        private static Result<RunAcceptedMessage> ProjectUnavailable(ProjectRecord project, string projectId)
+            => Result<RunAcceptedMessage>.Fail(
+                ProjectErrorCodes.NotFound,
+                project is null
+                    ? $"project not found: {projectId}"
+                    : $"project {projectId} is archived and cannot start new tasks.");
 
         // The refusal for a start in workingDir, or null. A Governed run is graded by the folder's
         // tests through dotnet (Planner's default criteria), so it needs a .NET test project. A

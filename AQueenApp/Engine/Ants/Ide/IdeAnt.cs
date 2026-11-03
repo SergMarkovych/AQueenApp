@@ -357,7 +357,7 @@ public sealed class IdeAnt : IExecutionAnt
             : escalated;
     }
 
-    private const string RunStartFilesKind = "run-start-files";
+    private const string RunStartFilesKind = RunStartTree.ManifestKind;
 
     // AB#875: the step-0 manifest, replayed when journaled, captured only before the run starts.
     private static async Task<IReadOnlyDictionary<string, string>?> RunStartFilesAsync(RunJournalContext journal, string workingDir, CancellationToken ct)
@@ -711,12 +711,18 @@ public sealed class IdeAnt : IExecutionAnt
         var testEdits = TestEditSnapshot.From(contract, testBaseline);
 
         // AB#875: a feature run also journals the run-start hash of every file, the manifest its
-        // proof rebuilds the run-start code against. Only feature runs, so every other run's
-        // journal is unchanged. A run that started before this capture existed has none, and
-        // its red half is unavailable rather than captured from the tree it edited.
-        if (feature is not null)
+        // proof rebuilds the run-start code against. AB#863: so does a run with reference tests,
+        // whose expected test ids are listed on that rebuilt tree. Only those runs, so every other
+        // run's journal is unchanged. A run that started before this capture existed has none,
+        // and its red half (its reference grade) is unavailable rather than taken from the tree
+        // it edited.
+        if (feature is not null || contract.SuccessCriteria.Any(c => c.Check is ReferenceTestsCheck))
         {
-            feature.RunStartFiles = await RunStartFilesAsync(journal, workingDir, ct).ConfigureAwait(false);
+            var runStartFiles = await RunStartFilesAsync(journal, workingDir, ct).ConfigureAwait(false);
+            if (feature is not null)
+            {
+                feature.RunStartFiles = runStartFiles;
+            }
         }
 
         // AB#891: an add-only run's run-start assembly facts, journaled before the run starts.
@@ -1826,7 +1832,7 @@ public sealed class IdeAnt : IExecutionAnt
                 : criterion.Check switch
                 {
                     ExitCodeCheck exitCode => criterionCommands.FailureOf(exitCode),
-                    ExistingFilesUnchangedCheck existing => CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir),
+                    ExistingFilesUnchangedCheck existing => await CriteriaEvaluator.ExistingFilesFailureAsync(existing, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false),
                     _ => null,
                 };
             results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail, reason));
@@ -1851,8 +1857,9 @@ public sealed class IdeAnt : IExecutionAnt
             {
                 return true;
             }
+            // AB#894: an edit to a file with test hooks at run start is left to grading.
             if (condition.Trigger is ExistingFilesUnchangedCheck existing
-                && CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir) is not null)
+                && CriteriaEvaluator.ExistingFilesFailure(existing, testBaseline, workingDir, out _) is not null)
             {
                 return true;
             }

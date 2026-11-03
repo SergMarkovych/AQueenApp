@@ -8,7 +8,8 @@ namespace AQueen.App.Business.Project
     // refuses (WorkingDirNotAllowed) or that does not exist ("ERRRUN002").
     public interface IProjectFacade
     {
-        // Ordered by name; archived projects only when includeArchived.
+        // Ordered by name; archived projects only when includeArchived. At most
+        // Projects:MaxListed (AB#826): non-archived first, then the most recently created.
         Task<Result<IReadOnlyList<ProjectMessage>>> GetProjectsAsync(bool includeArchived);
 
         // Fails NotFound for an unknown id (archived projects are returned).

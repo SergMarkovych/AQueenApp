@@ -292,7 +292,7 @@ When the dispatcher throws `ContractViolationException`:
 
 Contract violations never escalate to a human silently — the entire failure surface is in the ledger and outcome, both visible.
 
-Exception (AB#883, ADR-0025 D2): on an "Add a feature" run with `FeatureTasks:Enabled` on, the five feature-test rules (`frozen-test`, `frozen-build-config`, `test-hook`, `non-csharp-source`, and `source-map`: a `#line` / `#pragma checksum` directive added to a C# file or, AB#895, a `.razor` / `.cshtml` source) do not end the run. The refused write is journaled as an error action result, handed back to the agent, and recorded with `verificationResult.details = "refused: <rule>"`. The fourth such refusal ends the run as above, with rule `repeated-refusals`.
+Exception (AB#883, ADR-0025 D2): on an "Add a feature" run with `FeatureTasks:Enabled` on, the five feature-test rules (`frozen-test`, `frozen-build-config`, `test-hook`, `non-csharp-source`, and `source-map`: a `#line` / `#pragma checksum` directive added to a C# file or, AB#895, a `.razor` / `.cshtml` source) do not end the run. The refused write is journaled as an error action result, handed back to the agent, and recorded with `verificationResult.details = "refused: <rule>"`. The fourth such refusal ends the run as above, with rule `repeated-refusals`. Since AB#894, `test-hook` does not refuse a write to a C# file outside the test roots that had test hooks by syntax at run start when the write adds none to it; the run's assembly check decides that edit at grading and fails closed when it cannot run (ADR-0025 D2, D8).
 
 ## 11. v1 worked example — one Gateway call
 

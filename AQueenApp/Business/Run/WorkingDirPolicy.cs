@@ -236,7 +236,16 @@ namespace AQueen.App.Business.Run
                 return null;
             }
 
-            var candidate = Path.Combine(realParent, Path.GetFileName(path));
+            // AB#826: a ':' past the drive root names a drive (Combine would return the
+            // drive-relative "a:b" itself) or an NTFS stream, which hides a junction from
+            // LinkTarget. Refused, as FileEditing.TryContain refuses it.
+            var name = Path.GetFileName(path);
+            if (name.Contains(':', StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            var candidate = Path.Combine(realParent, name);
             var info = new DirectoryInfo(candidate);
             if (info.LinkTarget is null)
             {

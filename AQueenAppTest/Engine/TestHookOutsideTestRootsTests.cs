@@ -162,25 +162,25 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir));
         }
 
-        // AB#889 r2: a src file that had hooks at run start is frozen: a same-count edit could
-        // rewrite a hook's body or swap [TestInitialize] for [AssemblyInitialize].
+        // AB#889 r2: a same-count edit of a src file that had hooks at run start could rewrite a
+        // hook's body or swap [TestInitialize] for [AssemblyInitialize]. AB#894: it is dispatched
+        // (the syntax count has false positives) and left to the run's assembly check at grading;
+        // without that check's verdict the file is still frozen (HookedFileEditTests).
         [TestMethod]
         [DataRow("var x = 1;", "var x = 2;", DisplayName = "body edit")]
         [DataRow("[TestInitialize]", "[AssemblyInitialize]", DisplayName = "hook swapped at the same count")]
-        public async Task ExistingSrcFileWithHooksAtStart_Edited_IsRefused_AndFailsVerify(string oldString, string newString)
+        public async Task ExistingSrcFileWithHooksAtStart_SameCountEdit_IsLeftToGrading_AndFailsVerifyWithoutTheAssemblyCheck(string oldString, string newString)
         {
             var dir = RootProject();
             const string Legacy = "[TestClass]\npublic class Legacy\n{\n    [TestInitialize] public void Init() { var x = 1; }\n}\n";
             Write(dir, "src/Legacy.cs", Legacy);
             var (contract, snapshot, runStart) = FeatureRun(dir);
 
-            var refused = await Assert.ThrowsExactlyAsync<ContractViolationException>(
-                () => Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Replace("src/Legacy.cs", oldString, newString), contract, snapshot, CancellationToken.None)).ConfigureAwait(false);
-            Write(dir, "src/Legacy.cs", Legacy.Replace(oldString, newString, StringComparison.Ordinal));
+            var dispatched = await Dispatcher().DispatchAsync(FeatureTestEditPolicyTests.Replace("src/Legacy.cs", oldString, newString), contract, snapshot, CancellationToken.None).ConfigureAwait(false);
 
-            Assert.AreEqual("test-hook", refused.Rule);
-            StringAssert.Contains(refused.Message, "'src/Legacy.cs' holds test setup code and is frozen during a feature task");
+            Assert.AreEqual(ActionResultStatus.Ok, dispatched.Status, dispatched.Error);
             StringAssert.Contains(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, dir), "'src/Legacy.cs' holds test setup code and is frozen during a feature task");
+            Assert.IsFalse(await CriteriaEvaluator.PassesAsync(Freeze(contract), CriterionCommands.For(contract, 0), runStart, dir, CancellationToken.None).ConfigureAwait(false));
         }
 
         // An untouched src file with hooks at run start does not fail grading.
