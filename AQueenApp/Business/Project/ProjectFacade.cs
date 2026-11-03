@@ -76,46 +76,54 @@ namespace AQueen.App.Business.Project
             return Task.FromResult(Result<ProjectMessage>.Ok(ToMessage(write.Project, TaskStats(projects))));
         }
 
-        public Task<Result<ProjectMessage>> UpdateProjectAsync(string projectId, ProjectRequestDto request)
+        public async Task<Result<ProjectMessage>> UpdateProjectAsync(string projectId, ProjectRequestDto request)
         {
             var existing = projectStore.Get(projectId);
             if (existing is null)
             {
-                return Task.FromResult(NotFound<ProjectMessage>(projectId));
+                return NotFound<ProjectMessage>(projectId);
             }
 
             var draft = Validate(request);
             if (!draft.IsSuccess)
             {
-                return Task.FromResult(Result<ProjectMessage>.Fail(draft.Error.Code, draft.Error.Message));
+                return Result<ProjectMessage>.Fail(draft.Error.Code, draft.Error.Message);
             }
 
-            // Moving the project to another folder: its live tasks would keep running in
-            // the old one, so refuse; otherwise pin its folder-only history first, as
-            // archiving does, so the old runs stay its own.
-            List<string> pinRunIds = null;
-            if (!ProjectWorkingDir.AreSame(existing.NormalizedWorkingDir, draft.Value.NormalizedWorkingDir))
+            // AB#826: a folder move's active-runs check and its write hold the project's
+            // lifecycle gate, as archiving does, so a run start cannot register in the old folder.
+            ProjectWriteResult write;
+            var hold = await lifecycleGate.AcquireAsync(existing.ProjectId, CancellationToken.None).ConfigureAwait(false);
+            await using (hold.ConfigureAwait(false))
             {
-                var (active, folderOnly) = FolderHistory(existing);
-                if (active > 0)
+                // Moving the project to another folder: its live tasks would keep running in
+                // the old one, so refuse; otherwise pin its folder-only history first, as
+                // archiving does, so the old runs stay its own.
+                List<string> pinRunIds = null;
+                if (!ProjectWorkingDir.AreSame(existing.NormalizedWorkingDir, draft.Value.NormalizedWorkingDir))
                 {
-                    return Task.FromResult(Result<ProjectMessage>.Fail(
-                        ProjectErrorCodes.Conflict,
-                        $"project {projectId} has {active} pending or running task(s); its folder cannot change until they finish."));
+                    var (active, folderOnly) = FolderHistory(existing);
+                    if (active > 0)
+                    {
+                        return Result<ProjectMessage>.Fail(
+                            ProjectErrorCodes.Conflict,
+                            $"project {projectId} has {active} pending or running task(s); its folder cannot change until they finish.");
+                    }
+
+                    pinRunIds = folderOnly;
                 }
 
-                pinRunIds = folderOnly;
+                write = projectStore.Update(projectId, draft.Value, pinRunIds);
             }
 
-            var write = projectStore.Update(projectId, draft.Value, pinRunIds);
             if (write.Status != ProjectWriteStatus.Saved)
             {
-                return Task.FromResult(WriteFailure(write, projectId, draft.Value));
+                return WriteFailure(write, projectId, draft.Value);
             }
 
             logger.LogInformation("Project {ProjectId} updated.", projectId);
             var projects = projectStore.GetAll();
-            return Task.FromResult(Result<ProjectMessage>.Ok(ToMessage(write.Project, TaskStats(projects))));
+            return Result<ProjectMessage>.Ok(ToMessage(write.Project, TaskStats(projects)));
         }
 
         public async Task<Result> ArchiveProjectAsync(string projectId)

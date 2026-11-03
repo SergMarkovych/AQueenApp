@@ -82,6 +82,36 @@ namespace AQueen.Tests.Business.Project
         }
 
         [TestMethod]
+        public async Task UpdateProjectAsync_RunStartsBetweenFolderMoveCheckAndWrite_RunIsRefused()
+        {
+            // Arrange — the run start begins after the move found no active run, before it
+            // writes the new folder.
+            var project = AddProject("Alpha");
+            var newDir = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-gate-moved-").FullName);
+            Task<Result<RunAcceptedMessage>> start = null;
+            _hookedStore.BeforeUpdate = () => start = _runs.StartRunAsync(new RunRequestDto { Goal = "g", ProjectId = project.ProjectId });
+
+            try
+            {
+                // Act
+                var update = await _projects.UpdateProjectAsync(project.ProjectId, new ProjectRequestDto { Name = "Alpha", WorkingDir = newDir }).ConfigureAwait(false);
+                Assert.IsNotNull(start, "the update hook must have started the run");
+                var run = await start.ConfigureAwait(false);
+
+                // Assert — exactly one wins: the move.
+                Assert.IsTrue(update.IsSuccess, update.Error?.Message);
+                Assert.AreEqual(newDir, _store.Get(project.ProjectId).WorkingDir);
+                Assert.IsFalse(run.IsSuccess, "a run must not register in the folder its project moved away from");
+                Assert.AreEqual(ProjectErrorCodes.Conflict, run.Error.Code);
+                Assert.AreEqual(0, _index.GetAll().Count, "no run may be registered");
+            }
+            finally
+            {
+                try { Directory.Delete(newDir, recursive: true); } catch (IOException) { }
+            }
+        }
+
+        [TestMethod]
         public async Task StartRunAsync_ArchiveBetweenItsCheckAndRegistration_ArchiveIsRefused()
         {
             // Arrange — the archive begins after the run start found the project not archived,
@@ -148,8 +178,6 @@ namespace AQueen.Tests.Business.Project
 
             // Act
             await cts.CancelAsync().ConfigureAwait(false);
-            await held.DisposeAsync().ConfigureAwait(false);
-            var next = gate.AcquireAsync("p1", CancellationToken.None);
             var cancelled = false;
             try
             {
@@ -159,6 +187,9 @@ namespace AQueen.Tests.Business.Project
             {
                 cancelled = true;
             }
+
+            await held.DisposeAsync().ConfigureAwait(false);
+            var next = gate.AcquireAsync("p1", CancellationToken.None);
 
             // Assert
             Assert.IsTrue(cancelled, "a cancelled wait must throw");
@@ -192,10 +223,12 @@ namespace AQueen.Tests.Business.Project
             return write.Project;
         }
 
-        // Runs a hook once just before the archive reaches the real store.
+        // Runs a hook once just before an archive / update reaches the real store.
         private sealed class HookedProjectStore(IProjectStore inner) : IProjectStore
         {
             public Action BeforeArchive { get; set; }
+
+            public Action BeforeUpdate { get; set; }
 
             public ProjectRecord Get(string projectId) => inner.Get(projectId);
 
@@ -206,7 +239,12 @@ namespace AQueen.Tests.Business.Project
             public ProjectWriteResult Create(ProjectDraft draft) => inner.Create(draft);
 
             public ProjectWriteResult Update(string projectId, ProjectDraft draft, IReadOnlyCollection<string> pinRunIds = null)
-                => inner.Update(projectId, draft, pinRunIds);
+            {
+                var hook = BeforeUpdate;
+                BeforeUpdate = null;
+                hook?.Invoke();
+                return inner.Update(projectId, draft, pinRunIds);
+            }
 
             public bool Archive(string projectId, IReadOnlyCollection<string> pinRunIds = null)
             {

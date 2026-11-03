@@ -109,6 +109,7 @@ namespace AQueen.App.Business.Run
             var channelId = request.ChannelId;
             var requestedMode = request.RunMode;
             string projectId = null;
+            string projectFolderKey = null;
 
             // AB#821: a run for a project works in the project's directory and defaults
             // to its channel and run mode; the policy below still judges that directory.
@@ -140,6 +141,7 @@ namespace AQueen.App.Business.Run
                 channelId = string.IsNullOrWhiteSpace(request.ChannelId) ? project.ChannelId : request.ChannelId;
                 requestedMode ??= project.DefaultRunMode;
                 projectId = project.ProjectId;
+                projectFolderKey = project.NormalizedWorkingDir;
             }
 
             // AB#809: the allowed-roots verdict comes first, so an outside path is refused
@@ -188,9 +190,9 @@ namespace AQueen.App.Business.Run
                 domain = new DomainContext(request.DomainId, payload);
             }
 
-            // AB#826: archiving checks for active runs and writes under the project's lifecycle
-            // gate, so the archived flag is read again under it and the run registered before it
-            // is let go. Only that read and the registration are held, not the folder checks above.
+            // AB#826: archiving and a folder move check for active runs and write under the
+            // project's lifecycle gate, so the archived flag and the folder are read again under it
+            // and the run registered before it is let go. Only that read and the registration are held, not the folder checks above.
             var projectHold = projectId is null || lifecycleGate is null
                 ? null
                 : await lifecycleGate.AcquireAsync(projectId, CancellationToken.None).ConfigureAwait(false);
@@ -203,6 +205,14 @@ namespace AQueen.App.Business.Run
                     if (current is null || current.Archived)
                     {
                         return ProjectUnavailable(current, projectId);
+                    }
+
+                    // The folder the checks above judged is no longer the project's.
+                    if (!ProjectWorkingDir.AreSame(current.NormalizedWorkingDir, projectFolderKey))
+                    {
+                        return Result<RunAcceptedMessage>.Fail(
+                            ProjectErrorCodes.Conflict,
+                            $"project {projectId} moved to another folder while the task was starting; start the task again.");
                     }
                 }
 
