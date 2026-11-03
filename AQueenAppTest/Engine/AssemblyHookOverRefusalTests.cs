@@ -163,6 +163,37 @@ namespace AQueen.Tests.Engine
         public void BuildCommandOf_TestingPlatformProjectOptions(string testCommand, string expected)
             => Assert.AreEqual(expected, AssemblyHookCheck.BuildCommandOf(testCommand));
 
+        // On the testing platform `dotnet test` applies the test project's launch profile (variables
+        // such as DOTNET_STARTUP_HOOKS, extra arguments) and testconfig.json, so the process that ran
+        // would not be the one read: no write may add or change them, and one written around the
+        // tools fails grading.
+        [TestMethod]
+        [DataRow("Properties/launchSettings.json")]
+        [DataRow("tests/Properties/launchSettings.json")]
+        [DataRow("testconfig.json")]
+        [DataRow("SampleProject.testconfig.json")]
+        [DataRow("tests/Other.TESTCONFIG.JSON")]
+        public async Task TestingPlatformRunConfiguration_IsRefusedAtDispatch_AndFailsGrading(string path)
+        {
+            Write("SampleProject.csproj", AssertionCanaryTests.MSTestProject);
+            Write("tests/CalculatorTests.cs", MSTestTests);
+            var (contract, snapshot, runStart) = AddOnlySnapshot();
+            const string Content = "{\n  \"profiles\": {\n    \"SampleProject\": {\n      \"commandName\": \"Project\",\n      \"environmentVariables\": { \"DOTNET_STARTUP_HOOKS\": \"SampleProject\" }\n    }\n  }\n}\n";
+
+            var refused = await Assert.ThrowsExactlyAsync<AQueen.App.Engine.Exceptions.ContractViolationException>(
+                () => FeatureTestEditPolicyTests.Dispatcher(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)).DispatchAsync(FeatureTestEditPolicyTests.Create(path, Content), contract, snapshot, CancellationToken.None));
+            Write(path, Content);
+
+            Assert.AreEqual("protected-path", refused.Rule, refused.Message);
+            Assert.IsTrue(ProtectedPaths.IsBuildConfig(path));
+            StringAssert.Contains(CriteriaEvaluator.ExistingFilesFailure(Freeze(contract), runStart, _workingDir), $"build configuration file '{path}' was added");
+        }
+
+        // A launchSettings.json outside a Properties folder is not a launch profile.
+        [TestMethod]
+        public void LaunchSettingsOutsideProperties_IsNotBuildConfiguration()
+            => Assert.IsFalse(ProtectedPaths.IsBuildConfig("docs/launchSettings.json"));
+
         // --- 2. a build whose CI settings map the PDB's document paths away from the tree ---
 
         // The build turns the path-mapping settings off after the command's own -p: options.

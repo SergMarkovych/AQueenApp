@@ -712,8 +712,14 @@ the failing tests pass"):
   `.razor` / `.cshtml` sources, which are now scanned like C# files (anywhere on a line, since a
   directive may follow a markup-to-code transition). Still open: on the testing platform the
   criterion runs and the canary pass `--logger trx`, which that mode refuses ("Unknown option '--logger'"), so an add-only run there still fails closed at those
-  steps (not at the assembly check); a `--test-modules` command cannot be built and fails
-  closed; and in a Razor source any text such as `C# line` reads as a directive, so a run
+  steps (not at the assembly check, AB#898); a `--test-modules` command cannot be built and
+  fails closed; that platform also applies a test project's `Properties/launchSettings.json`
+  (environment variables such as `DOTNET_STARTUP_HOOKS`, extra arguments) and `testconfig.json`
+  / `*.testconfig.json` to the run, so the process that ran need not be the one read: those
+  files are now frozen build configuration (refused at dispatch, a new one fails grading), but
+  one present at run start still applies, and `--no-launch-profile` is not passed because the
+  default runner's `dotnet test` rejects it (MSB1001); when AB#898 lets those runs through, the
+  hook-check runs should pass it on that platform; and in a Razor source any text such as `C# line` reads as a directive, so a run
   that adds it is refused.
 - **Residual (AB#892).** The scratch covers only state reached through the `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_CLI_HOME` variables. Any absolute path the run can write that is shared

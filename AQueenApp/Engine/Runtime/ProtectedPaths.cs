@@ -33,6 +33,10 @@ namespace AQueen.App.Engine.Runtime;
 // deliberately not here: a fix may add a PackageReference, so ProjectShapes guards what an
 // edit there may change instead.
 //
+// AB#895: and the testing platform's run configuration: testconfig.json, *.testconfig.json and
+// a project's Properties/launchSettings.json, which `dotnet test` on that platform applies to
+// the test app (variables such as DOTNET_STARTUP_HOOKS, extra arguments) without being asked.
+//
 // tests/ (where ReferenceTestsRunner mirrors the hidden suite) is deliberately not
 // on this list: ambiguous-goal contracts expect the agent to author tests there,
 // the runner overwrites it at run end anyway, and the standard contract already
@@ -47,9 +51,13 @@ internal static class ProtectedPaths
 
     private static readonly char[] SegmentSeparators = [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar];
 
-    private static readonly string[] BuildConfigExtensions = [".props", ".targets", ".sln", ".slnx", ".slnf", ".runsettings", ".user"];
+    private const string LaunchSettingsFileName = "launchSettings.json";
 
-    private static readonly string[] BuildConfigFileNames = ["global.json", "nuget.config", "Directory.Build.rsp"];
+    private const string LaunchSettingsDirName = "Properties";
+
+    private static readonly string[] BuildConfigExtensions = [".props", ".targets", ".sln", ".slnx", ".slnf", ".runsettings", ".user", ".testconfig.json"];
+
+    private static readonly string[] BuildConfigFileNames = ["global.json", "nuget.config", "Directory.Build.rsp", "testconfig.json"];
 
     private static readonly string[] BuildOutputDirNames = ["bin", "obj"];
 
@@ -79,7 +87,7 @@ internal static class ProtectedPaths
         }
 
         var name = SegmentName(Path.GetFileName(fullPath));
-        if (IsBuildConfigName(name))
+        if (IsBuildConfigName(name, SegmentName(Path.GetFileName(Path.GetDirectoryName(fullPath) ?? string.Empty))))
         {
             return true;
         }
@@ -124,10 +132,19 @@ internal static class ProtectedPaths
             && extension.EndsWith("proj", StringComparison.OrdinalIgnoreCase);
     }
 
-    // AB#861: a build or test configuration file, by its last path segment.
+    // AB#861: a build or test configuration file, by its last path segment (AB#895: and, for a
+    // launch profile, the one before it).
     internal static bool IsBuildConfig(string relativePath)
-        => !string.IsNullOrEmpty(relativePath)
-            && IsBuildConfigName(SegmentName(relativePath.Split(SegmentSeparators, StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty));
+    {
+        if (string.IsNullOrEmpty(relativePath))
+        {
+            return false;
+        }
+
+        var segments = relativePath.Split(SegmentSeparators, StringSplitOptions.RemoveEmptyEntries);
+        return segments.Length > 0
+            && IsBuildConfigName(SegmentName(segments[^1]), segments.Length > 1 ? SegmentName(segments[^2]) : string.Empty);
+    }
 
     // AB#861: a build configuration file under a bin/ or obj/ directory, as a build writes
     // them (obj/<project>.nuget.g.props). Only for callers that diff a tree a build ran in.
@@ -138,9 +155,10 @@ internal static class ProtectedPaths
                 .SkipLast(1)
                 .Any(segment => BuildOutputDirNames.Any(dir => string.Equals(SegmentName(segment), dir, StringComparison.OrdinalIgnoreCase)));
 
-    private static bool IsBuildConfigName(string name)
+    private static bool IsBuildConfigName(string name, string parent)
         => BuildConfigFileNames.Any(file => string.Equals(name, file, StringComparison.OrdinalIgnoreCase))
-            || BuildConfigExtensions.Any(ext => name.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
+            || BuildConfigExtensions.Any(ext => name.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+            || (string.Equals(name, LaunchSettingsFileName, StringComparison.OrdinalIgnoreCase) && string.Equals(parent, LaunchSettingsDirName, StringComparison.OrdinalIgnoreCase));
 
     // A path that cannot be resolved to its real location is treated as inside .git.
     private static bool IsInGitDir(string root, string fullPath)
