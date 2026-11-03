@@ -916,7 +916,8 @@ change, when either of these happens:
    *Built ahead (2026-10-28), in every mode:* the `create_file` action (AB#867,
    `ed835d2`), so the agent can add new test and production files; it refuses new
    project files. The assertion canary (AB#868, `c925d70`): `tests-pass` fails when the
-   tests' `Assert` or test attributes do not resolve to the framework's own assembly. The
+   tests' `Assert` or test attributes do not resolve to the framework's own assembly (AB#869:
+   by the package file it was loaded from, not only its name and key token). The
    rest of this phase, and the flag itself, are not built.
 
    *As built (AB#875 part 1, 2026-11-01), "Add a feature" with the flag on only:* the agent

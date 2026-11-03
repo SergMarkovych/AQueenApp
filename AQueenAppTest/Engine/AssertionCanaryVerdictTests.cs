@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 using AQueen.App.Engine.Runtime;
 using AQueen.Types.Contracts;
@@ -21,11 +22,13 @@ namespace AQueen.Tests.Engine
         private static readonly TimeSpan Timeout = TimeSpan.FromMinutes(1);
 
         private string _root;
+        private string _packages;
 
         [TestInitialize]
         public void Setup()
         {
             _root = Path.Combine(Path.GetTempPath(), $"aqueen-ab868-v-{Guid.NewGuid():N}");
+            _packages = Path.Combine(Path.GetTempPath(), $"aqueen-ab869-p-{Guid.NewGuid():N}");
             Directory.CreateDirectory(Path.Combine(_root, "tests"));
         }
 
@@ -33,6 +36,7 @@ namespace AQueen.Tests.Engine
         public void Cleanup()
         {
             try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            try { Directory.Delete(_packages, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 
         // (e) A test project whose framework the canary does not know cannot have its assertions
@@ -168,7 +172,7 @@ namespace AQueen.Tests.Engine
         public async Task EveryCanaryTestFails_Holds()
         {
             await WriteXunitTreeAsync();
-            var launcher = new CanaryLauncher(_ => "Failed");
+            var launcher = new CanaryLauncher(_ => "Failed", packages: _packages);
 
             var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test --no-build", _root, Timeout, CancellationToken.None);
 
@@ -321,13 +325,80 @@ namespace AQueen.Tests.Engine
             await File.WriteAllTextAsync(Path.Combine(_root, "tests", "AddTests.cs"), XunitTests);
         }
 
+        // AB#869: a framework name whose file is not the package's own (a forged copy by HintPath).
+        [TestMethod]
+        public async Task ProbeReportsAFrameworkAssemblyNotFromItsPackage_IsNotHeld()
+        {
+            await WriteXunitTreeAsync();
+            var launcher = new CanaryLauncher(_ => "Failed", packages: _packages, assets: PackageEvidence.ForgedAssert);
+
+            var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.Contains(verdict.Reason, "in namespace Calc.Tests, Assert resolves to Xunit.Assert in xunit.assert, but the file it was loaded from (bin/xunit.assert.dll) is not the file of a package the test project restored");
+            Assert.IsFalse(verdict.Reason.Contains("xunit.core", StringComparison.Ordinal), "the genuine xunit.core is not named: " + verdict.Reason);
+        }
+
+        // AB#869: packages restored into the tree are files the run could have written.
+        [TestMethod]
+        public async Task PackagesFolderInsideTheTree_IsNotHeld()
+        {
+            await WriteXunitTreeAsync();
+            var launcher = new CanaryLauncher(_ => "Failed", packages: _packages, assets: PackageEvidence.PackagesInTree);
+
+            var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.Contains(verdict.Reason, "Calc.csproj restored its packages into a folder inside the tree, whose files the run could have written");
+        }
+
+        // AB#869: no restore output, no package to tie the framework's file to: not held.
+        [TestMethod]
+        public async Task NoRestoreOutput_IsNotHeld()
+        {
+            await WriteXunitTreeAsync();
+            var launcher = new CanaryLauncher(_ => "Failed", packages: _packages, assets: PackageEvidence.None);
+
+            var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome);
+            StringAssert.Contains(verdict.Reason, "its file cannot be tied to a package: the restore output of Calc.csproj (project.assets.json) could not be read");
+        }
+
+        // AB#869: every process the canary starts restores (or builds) with the host's NuGet config.
+        [TestMethod]
+        public async Task CanaryRun_RestoresWithTheHostsNuGetConfig()
+        {
+            await WriteXunitTreeAsync();
+            var launcher = new CanaryLauncher(_ => "Failed", packages: _packages);
+
+            await AssertionCanary.RunAsync(launcher, "dotnet test", _root, Timeout, CancellationToken.None);
+
+            var property = System.Text.RegularExpressions.Regex.Match(launcher.LastArguments, "\"-p:RestoreConfigFile=([^\"]+)\"");
+            Assert.IsTrue(property.Success, launcher.LastArguments);
+            Assert.IsFalse(property.Groups[1].Value.StartsWith(launcher.LastWorkingDirectory, StringComparison.OrdinalIgnoreCase), "the config is the host's, outside the copied tree");
+            CollectionAssert.Contains(launcher.ConfigSections.ToArray(), "packageSources");
+        }
+
+        private enum PackageEvidence
+        {
+            Genuine,
+            ForgedAssert,
+            PackagesInTree,
+            None,
+        }
+
         // Answers a canary run with one TRX result per name in its exact-name filter, with the
         // outcome outcomeOf gives (null: the test is not reported); a binding probe's result
-        // carries the xunit identities, Assert's being assertIdentity. Every run exits 1. An
-        // MSBuild evaluation is answered with no items.
-        private sealed class CanaryLauncher(Func<string, string> outcomeOf, string assertIdentity = "Xunit.Assert|xunit.assert|8D05B1BB7A6FDB6C", int evaluationExitCode = 0) : IProcessLauncher
+        // carries the xunit identities, Assert's being assertIdentity, each loaded from the copy's
+        // bin/. Every run exits 1. An MSBuild evaluation is answered with no items. AB#869: the run
+        // also writes the copy's restore output as assets says, against packages (a folder outside
+        // the copy) holding the xunit.assert and xunit.core files; Genuine: bin/ holds the same bytes.
+        private sealed class CanaryLauncher(Func<string, string> outcomeOf, string assertIdentity = "Xunit.Assert|xunit.assert|8D05B1BB7A6FDB6C", int evaluationExitCode = 0, string packages = null, PackageEvidence assets = PackageEvidence.Genuine) : IProcessLauncher
         {
             private const string Core = "xunit.core|8D05B1BB7A6FDB6C";
+
+            public IReadOnlyList<string> ConfigSections { get; private set; } = [];
 
             public int Runs { get; private set; }
 
@@ -361,6 +432,12 @@ namespace AQueen.Tests.Engine
                 var filter = Regex.Match(LastArguments, "--filter \"([^\"]+)\"").Groups[1].Value;
                 var prefix = Regex.Match(LastArguments, "LogFilePrefix=([0-9a-f]+)").Groups[1].Value;
                 var resultsDir = Regex.Match(LastArguments, "--results-directory \"([^\"]+)\"").Groups[1].Value;
+                var config = Regex.Match(LastArguments, "\"-p:RestoreConfigFile=([^\"]+)\"").Groups[1].Value;
+                ConfigSections = config.Length > 0 && File.Exists(config)
+                    ? [.. System.Xml.Linq.XDocument.Load(config).Root.Elements().Select(e => e.Name.LocalName)]
+                    : [];
+                await WriteRestoreOutputAsync(LastWorkingDirectory, ct);
+                string Loaded(string identity) => identity + "|" + Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.Combine(LastWorkingDirectory, "bin", identity.Split('|')[1] + ".dll")));
                 var results = filter.Split('|')
                     .Select(clause => clause["FullyQualifiedName=".Length..])
                     .Select(name => (Name: name, Outcome: outcomeOf(name)))
@@ -372,13 +449,49 @@ namespace AQueen.Tests.Engine
                         + "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
                         + string.Concat(results.Select((r, i) => $"<UnitTestResult testId=\"t{i}\" testName=\"{r.Name}\" outcome=\"{r.Outcome}\">"
                             + (r.Name.Contains(".Probe_", StringComparison.Ordinal)
-                                ? $"<Output><ErrorInfo><Message>System.InvalidOperationException : AQUEEN-CANARY-BIND[Calc.Tests.Probe|Calc|;{assertIdentity};Xunit.FactAttribute|{Core};Xunit.TheoryAttribute|{Core}]</Message></ErrorInfo></Output>"
+                                ? $"<Output><ErrorInfo><Message>System.InvalidOperationException : AQUEEN-CANARY-BIND[{Loaded("Calc.Tests.Probe|Calc|")};{Loaded(assertIdentity)};{Loaded("Xunit.FactAttribute|" + Core)};{Loaded("Xunit.TheoryAttribute|" + Core)}]</Message></ErrorInfo></Output>"
                                 : string.Empty)
                             + "</UnitTestResult>"))
                         + "</Results><ResultSummary outcome=\"Completed\" /></TestRun>";
                     await File.WriteAllTextAsync(Path.Combine(resultsDir, prefix + "_net10.0_1.trx"), trx, ct);
                 }
                 return new ProcessOutcome(1, string.Empty, string.Empty);
+            }
+
+            // obj/project.assets.json (Calc.csproj is at the copy's root) and the bin/ files.
+            private async Task WriteRestoreOutputAsync(string tree, CancellationToken ct)
+            {
+                if (packages is null || assets == PackageEvidence.None)
+                {
+                    return;
+                }
+
+                var folder = assets == PackageEvidence.PackagesInTree ? Path.Combine(tree, "packages") : packages;
+                var files = new[] { ("xunit.assert", "2.9.3", "lib/net6.0/xunit.assert.dll"), ("xunit.extensibility.core", "2.9.3", "lib/netstandard1.1/xunit.core.dll") };
+                Directory.CreateDirectory(Path.Combine(tree, "bin"));
+                Directory.CreateDirectory(Path.Combine(tree, "obj"));
+                foreach (var (id, version, asset) in files)
+                {
+                    var packaged = Path.Combine(folder, id, version, asset.Replace('/', Path.DirectorySeparatorChar));
+                    Directory.CreateDirectory(Path.GetDirectoryName(packaged));
+                    await File.WriteAllTextAsync(packaged, "package " + id, ct);
+                    var loaded = id == "xunit.assert" && assets == PackageEvidence.ForgedAssert ? "forged " + id : "package " + id;
+                    await File.WriteAllTextAsync(Path.Combine(tree, "bin", Path.GetFileName(asset)), loaded, ct);
+                }
+
+                var json = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["targets"] = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["net10.0"] = new System.Text.Json.Nodes.JsonObject(files.Select(f => KeyValuePair.Create<string, System.Text.Json.Nodes.JsonNode>(
+                            $"{f.Item1}/{f.Item2}",
+                            new System.Text.Json.Nodes.JsonObject { ["type"] = "package", ["runtime"] = new System.Text.Json.Nodes.JsonObject { [f.Item3] = new System.Text.Json.Nodes.JsonObject() } }))),
+                    },
+                    ["libraries"] = new System.Text.Json.Nodes.JsonObject(files.Select(f => KeyValuePair.Create<string, System.Text.Json.Nodes.JsonNode>(
+                        $"{f.Item1}/{f.Item2}", new System.Text.Json.Nodes.JsonObject { ["type"] = "package", ["path"] = $"{f.Item1}/{f.Item2}" }))),
+                    ["packageFolders"] = new System.Text.Json.Nodes.JsonObject { [folder + Path.DirectorySeparatorChar] = new System.Text.Json.Nodes.JsonObject() },
+                };
+                await File.WriteAllTextAsync(Path.Combine(tree, "obj", "project.assets.json"), json.ToJsonString(), ct);
             }
         }
     }

@@ -46,9 +46,15 @@ public sealed class AssemblyHookCheck : IAssemblyHookCheck
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDir);
         ArgumentException.ThrowIfNullOrWhiteSpace(testRoots);
         using var copy = HostTreeCopy.Create(workingDir, CopyPrefix, null, out var failure);
-        return copy is null
-            ? AssemblyHookFacts.Unavailable("the code could not be copied: " + failure)
-            : await BuildAndReadAsync(testCommand, copy.Tree, testRoots, null, timeout, ct).ConfigureAwait(false);
+        if (copy is null)
+        {
+            return AssemblyHookFacts.Unavailable("the code could not be copied: " + failure);
+        }
+
+        // AB#869: restored as the canary's and the old suite's copies are, with the host's NuGet config.
+        return copy.RestoreProperty(out var restoreFailure) is { } restoreProperty
+            ? await BuildAndReadAsync(testCommand.Trim() + " " + restoreProperty, copy.Tree, testRoots, null, timeout, ct).ConfigureAwait(false)
+            : AssemblyHookFacts.Unavailable("the code could not be restored: " + restoreFailure);
     }
 
     public async Task<AssemblyHookFacts> BuildAndReadAsync(string testCommand, string tree, string testRoots, string ignoredDir, TimeSpan timeout, CancellationToken ct)

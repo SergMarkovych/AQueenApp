@@ -218,18 +218,24 @@ internal sealed class CriterionCommands
             return new CriterionRun(-1, false, "the tree without the run's new test files could not be copied: " + failure);
         }
 
+        // AB#869: the copy restores with the host's NuGet config only (HostTreeCopy.RestoreProperty).
+        if (copy.RestoreProperty(out var restoreFailure) is not { } restoreProperty)
+        {
+            return new CriterionRun(-1, false, "the tree without the run's new test files could not be restored: " + restoreFailure);
+        }
+
         // AB#894: the edited files that had test hooks by syntax at run start, which only this
         // run's assembly check can vouch for.
         var hookedEdits = snapshot.HookedEdits(workingDir);
         if (hooks is null)
         {
-            var plain = await RunAsync(launcher, AssertionCanary.WithoutBuildSwitches(command), copy.Tree, timeout, ct).ConfigureAwait(false);
+            var plain = await RunAsync(launcher, AssertionCanary.WithoutBuildSwitches(command) + " " + restoreProperty, copy.Tree, timeout, ct).ConfigureAwait(false);
             return hookedEdits.Count == 0 ? plain : plain with { HookViolation = TestEditRules.UncheckedHookedEdit(hookedEdits[0]) };
         }
 
         // AB#891: build and read the copy before any of its code runs, then run it unbuilt, and
         // check that the assemblies it ran are the ones read.
-        var reading = await hooks.BuildAndReadAsync(command, copy.Tree, null, timeout, ct).ConfigureAwait(false);
+        var reading = await hooks.BuildAndReadAsync(command.Trim() + " " + restoreProperty, copy.Tree, null, timeout, ct).ConfigureAwait(false);
         var (run, outcome) = await RunCapturingAsync(launcher, AssertionCanary.WithoutBuildSwitches(command) + " --no-build", copy.Tree, timeout, ct).ConfigureAwait(false);
         return run with { HookViolation = reading.Violation(hookedEdits) ?? reading.Ran(outcome?.Stdout) };
     }

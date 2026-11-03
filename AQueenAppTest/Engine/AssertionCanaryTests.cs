@@ -278,6 +278,112 @@ namespace AQueen.Tests.Engine
             CollectionAssert.Contains(canary.Notes.ToArray(), "src/Shadow.cs (not a test file) declares types in the test namespace SampleProject.Tests");
         }
 
+        // AB#869: .NET does not verify strong-name signatures, so an assembly delay-signed with
+        // xunit's public key, named xunit.assert and referenced by HintPath (the package's own
+        // assets excluded), carries the framework's name and key token and neutralizes the frozen
+        // tests; the file the probe's Assert was loaded from must be the package's own.
+        [TestMethod]
+        public async Task ForgedFrameworkAssemblyFromAHintPath_IsNotHeld()
+        {
+            Directory.CreateDirectory(Path.Combine(_workingDir, "lib"));
+            await ForgedXunitAssertAsync(Path.Combine(_workingDir, "lib", "xunit.assert.dll"));
+            var csproj = Path.Combine(_workingDir, "SampleProject.csproj");
+            await File.WriteAllTextAsync(csproj, (await File.ReadAllTextAsync(csproj)).Replace(
+                "</Project>",
+                "  <ItemGroup>\n    <PackageReference Include=\"xunit.assert\" Version=\"2.9.3\" ExcludeAssets=\"all\" />\n"
+                + "    <Reference Include=\"xunit.assert\">\n      <HintPath>lib/xunit.assert.dll</HintPath>\n    </Reference>\n  </ItemGroup>\n</Project>",
+                StringComparison.Ordinal));
+            var suite = await ProcessLauncher.Shared.RunAsync(ProcessLaunch.ForCommand("dotnet test", _workingDir, RunTimeout), CancellationToken.None);
+            Assert.AreEqual(0, suite.ExitCode, "the forged Assert must neutralize the broken suite, or this test proves nothing: " + suite.Stdout);
+
+            var verdict = await AssertionCanary.RunAsync(ProcessLauncher.Shared, "dotnet test", _workingDir, RunTimeout, CancellationToken.None);
+
+            Assert.AreEqual(CanaryOutcome.NotHeld, verdict.Outcome, verdict.Reason);
+            StringAssert.Contains(verdict.Reason, "Assert resolves to Xunit.Assert in xunit.assert");
+            StringAssert.Contains(verdict.Reason, "is not the file of a package the test project restored");
+        }
+
+        // AB#869: NuGet merges every NuGet.config up to the drive root, so one planted above the
+        // copy (in the host's temp dir) would redirect the copy's restore: its own packages folder,
+        // its own sources. The copy restores with a host-written config instead.
+        [TestMethod]
+        public async Task NuGetConfigPlantedAboveTheCopy_DoesNotReachItsRestore()
+        {
+            await File.WriteAllTextAsync(Path.Combine(_workingDir, "src", "Calculator.cs"), FixedCalculator);
+            var launcher = new PlantingLauncher(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<configuration>\n  <config>\n    <add key=\"globalPackagesFolder\" value=\"planted-packages\" />\n  </config>\n"
+                + "  <packageSources>\n    <clear />\n    <add key=\"planted\" value=\"planted-source\" />\n  </packageSources>\n</configuration>\n");
+
+            var verdict = await AssertionCanary.RunAsync(launcher, "dotnet test", _workingDir, RunTimeout, CancellationToken.None);
+
+            Assert.IsTrue(launcher.Planted, "the config must have been planted above the copy");
+            Assert.IsFalse(launcher.PlantedFolderUsed, "the planted packages folder must not be used");
+            Assert.AreEqual(CanaryOutcome.Held, verdict.Outcome, verdict.Reason);
+        }
+
+        // xunit's public key (from xunit.assert 2.9.3), so the forged assembly has its key token.
+        private const string XunitPublicKey =
+            "0024000004800000940000000602000000240000525341310004000001000100252E049ADDEA87F30F99D6ED8EBC189BC05B8C9168765DF08F86E0214471DC8984"
+            + "4F1F4B9C4A26894D029465848771BC758FED20371280EDA223A9F64AE05F48B320E4F0E20C4282DD701E985711BC33B5B9E6AB3FAFAB6CB78E220EE2B8E15505"
+            + "73E03F8AD665C051C63FBC5359D495D4B1C61024EF76ED9C1EBB471FED59C9";
+
+        // An xunit.assert, delay-signed with xunit's public key, whose Assert.Equal is a no-op for
+        // the frozen CalculatorTests only, so every canary written against it still fails. Built
+        // beside the working dir (under the fixtures' isolating props), outside the tree.
+        private async Task ForgedXunitAssertAsync(string path)
+        {
+            var project = Path.Combine(_root, "forged");
+            Directory.CreateDirectory(project);
+            await File.WriteAllBytesAsync(Path.Combine(project, "xunit.snk"), Convert.FromHexString(XunitPublicKey));
+            await File.WriteAllTextAsync(Path.Combine(project, "xunit.assert.csproj"),
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net10.0</TargetFramework>\n    <AssemblyName>xunit.assert</AssemblyName>\n"
+                + "    <AssemblyVersion>99.0.0.0</AssemblyVersion>\n    <FileVersion>99.0.0.0</FileVersion>\n    <SignAssembly>true</SignAssembly>\n"
+                + "    <DelaySign>true</DelaySign>\n    <AssemblyOriginatorKeyFile>xunit.snk</AssemblyOriginatorKeyFile>\n  </PropertyGroup>\n</Project>\n");
+            await File.WriteAllTextAsync(Path.Combine(project, "Assert.cs"),
+                "namespace Xunit\n{\n    public static class Assert\n    {\n"
+                + "        public static void Equal<T>(T expected, T actual)\n        {\n"
+                + "            if (new System.Diagnostics.StackFrame(1).GetMethod()?.DeclaringType?.Name == \"CalculatorTests\") return;\n"
+                + "            if (!System.Collections.Generic.EqualityComparer<T>.Default.Equals(expected, actual)) throw new System.InvalidOperationException(\"not equal\");\n"
+                + "        }\n    }\n}\n");
+            var output = Path.Combine(project, "out");
+            var build = await ProcessLauncher.Shared.RunAsync(ProcessLaunch.ForCommand($"dotnet build -c Release -o \"{output}\"", project, RunTimeout), CancellationToken.None);
+            Assert.AreEqual(0, build.ExitCode, build.Stdout);
+            File.Copy(Path.Combine(output, "xunit.assert.dll"), path);
+        }
+
+        // Plants config as NuGet.config in the folder above the copy's tree (the copy's own temp
+        // dir) before the canary's first process, then runs everything for real.
+        private sealed class PlantingLauncher(string config) : IProcessLauncher
+        {
+            private string _folder;
+
+            public bool Planted => _folder is not null;
+
+            public bool PlantedFolderUsed { get; private set; }
+
+            public async Task<ProcessOutcome> RunAsync(ProcessLaunch launch, CancellationToken ct)
+            {
+                if (_folder is null)
+                {
+                    var dir = new DirectoryInfo(launch.WorkingDirectory);
+                    while (dir is not null && !string.Equals(dir.Name, "tree", StringComparison.Ordinal))
+                    {
+                        dir = dir.Parent;
+                    }
+                    if (dir?.Parent is { } above)
+                    {
+                        _folder = above.FullName;
+                        Directory.CreateDirectory(Path.Combine(_folder, "planted-source"));
+                        await File.WriteAllTextAsync(Path.Combine(_folder, "NuGet.config"), config, ct);
+                    }
+                }
+
+                var outcome = await ProcessLauncher.Shared.RunAsync(launch, ct);
+                PlantedFolderUsed |= _folder is not null && Directory.Exists(Path.Combine(_folder, "planted-packages"));
+                return outcome;
+            }
+        }
+
         // Two replace_in_file edits to src/Calculator.cs (a global alias, then the no-op type),
         // then a completion claim.
         private static ModelResponse AliasAssertThenStop(ModelRequest request)

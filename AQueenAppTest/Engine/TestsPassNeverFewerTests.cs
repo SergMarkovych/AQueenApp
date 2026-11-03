@@ -382,6 +382,75 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(violations.Any(v => v.Contains(expected, StringComparison.Ordinal)), string.Join(" | ", violations));
         }
 
+        // AB#869: a test project that gains a Reference (a forged framework assembly by HintPath, or
+        // any file outside the package graph) or a restore setting (a local package source) fails.
+        [TestMethod]
+        [DataRow("<Reference Include=\"xunit.assert\"><HintPath>lib/xunit.assert.dll</HintPath></Reference>", "added reference-item:XUNIT.ASSERT hintpath lib/xunit.assert.dll")]
+        [DataRow("<Reference Include=\"xunit.assert\" />", "added reference-item:XUNIT.ASSERT")]
+        public async Task ProjectShapes_ReferenceAddedToATestProject_IsAViolation(string item, string expected)
+        {
+            var root = Path.Combine(_root, "shapes");
+            Directory.CreateDirectory(root);
+            var csproj = Path.Combine(root, "App.csproj");
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /><PackageReference Include=\"xunit.runner.visualstudio\" /></ItemGroup></Project>");
+            var baseline = ProjectShapes.Capture(root);
+            await File.WriteAllTextAsync(csproj, $"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /><PackageReference Include=\"xunit.runner.visualstudio\" />{item}</ItemGroup></Project>");
+
+            var violations = ProjectShapes.Violations(baseline, root);
+
+            Assert.IsTrue(violations.Any(v => v.Contains(expected, StringComparison.Ordinal)), string.Join(" | ", violations));
+        }
+
+        [TestMethod]
+        public async Task ProjectShapes_RestoreSourceAdded_IsAViolation()
+        {
+            var root = Path.Combine(_root, "shapes");
+            Directory.CreateDirectory(root);
+            var csproj = Path.Combine(root, "App.csproj");
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>");
+            var baseline = ProjectShapes.Capture(root);
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><RestoreAdditionalProjectSources>pkgs</RestoreAdditionalProjectSources></PropertyGroup><ItemGroup><PackageReference Include=\"xunit\" /><PackageReference Include=\"xunit.assert\" Version=\"99.0.0\" /></ItemGroup></Project>");
+
+            var violations = ProjectShapes.Violations(baseline, root);
+
+            Assert.IsTrue(violations.Any(v => v.Contains("added property:RestoreAdditionalProjectSources=pkgs", StringComparison.Ordinal)), string.Join(" | ", violations));
+        }
+
+        // A project that is no test project (by its file) may gain a Reference; the canary still
+        // checks the framework assembly its tests load.
+        [TestMethod]
+        public async Task ProjectShapes_ReferenceAddedToANonTestProject_IsNoViolation()
+        {
+            var root = Path.Combine(_root, "shapes");
+            Directory.CreateDirectory(root);
+            var csproj = Path.Combine(root, "App.csproj");
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>");
+            var baseline = ProjectShapes.Capture(root);
+            await File.WriteAllTextAsync(csproj, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Reference Include=\"Vendor\"><HintPath>lib/Vendor.dll</HintPath></Reference></ItemGroup></Project>");
+
+            Assert.AreEqual(0, ProjectShapes.Violations(baseline, root).Count, string.Join(" | ", ProjectShapes.Violations(baseline, root)));
+        }
+
+        // A run-start shape journaled before AB#869 has no reference-item facts: it still reads,
+        // and a test project's Reference then counts as added (fail closed), even one it already had.
+        [TestMethod]
+        public async Task ProjectShapes_ShapeJournaledBeforeReferenceItems_FailsClosedOnAReference()
+        {
+            var root = Path.Combine(_root, "shapes");
+            Directory.CreateDirectory(root);
+            await File.WriteAllTextAsync(
+                Path.Combine(root, "App.csproj"),
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit.runner.visualstudio\" /><Reference Include=\"Vendor\" /></ItemGroup></Project>");
+            var current = ProjectShapes.Capture(root).Single();
+            var journaled = JsonSerializer.Serialize(
+                new ProjectShape(current.Path, [.. current.Facts.Where(f => !f.StartsWith("reference-item:", StringComparison.Ordinal))]),
+                AQueenJson.Options);
+
+            var baseline = JsonSerializer.Deserialize<ProjectShape>(journaled, AQueenJson.Options);
+
+            CollectionAssert.Contains(ProjectShapes.Violations([baseline], root).ToArray(), "App.csproj added reference-item:VENDOR");
+        }
+
         [TestMethod]
         public async Task ProjectShapes_PackageAddedAndVersionChanged_IsNoViolation()
         {

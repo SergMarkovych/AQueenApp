@@ -61,6 +61,12 @@ internal sealed record ProjectShape(string Path, IReadOnlyList<string> Facts);
 // gone or no longer readable fails too. The never-fewer-tests run check catches the effect; this
 // catches the edit when the run-start listing was unavailable; then, as nothing else would
 // catch an exclusion, any change but an added PackageReference / ProjectReference fails.
+// AB#869: nor what the test framework is: a test project (AssertionCanary.DeclaresTestProject,
+// by its file) may not gain or change a Reference item (a forged framework assembly by HintPath),
+// and no project may change a Restore* property (a local package source or packages folder). A
+// shape journaled before AB#869 has no reference-item or Restore* facts, so every Reference a
+// test project now has, and every Restore* property, counts as added: it fails closed, never
+// silently passes.
 internal static class ProjectShapes
 {
     // A tree too large to walk: the shape cannot be checked, so the criterion fails.
@@ -70,14 +76,17 @@ internal static class ProjectShapes
 
     private static readonly string[] ProjectExtensions = [".csproj", ".fsproj", ".vbproj"];
 
-    private const string GuardedPropertyPrefix = "VSTest";
+    private static readonly string[] GuardedPropertyPrefixes = ["VSTest", "Restore"];
 
     private const string ReferenceFact = "reference:";
 
+    private const string ReferenceItemFact = "reference-item:";
+
     private const string ContentFact = "content:";
 
-    // Plus every property whose name starts with GuardedPropertyPrefix (VSTestTestCaseFilter,
-    // VSTestSetting, VSTestTestAdapterPath, ...).
+    // Plus every property whose name starts with a GuardedPropertyPrefixes entry (VSTestTestCaseFilter,
+    // VSTestSetting, VSTestTestAdapterPath, ..., AB#869 RestoreAdditionalProjectSources,
+    // RestorePackagesPath, RestoreConfigFile, ...).
     private static readonly HashSet<string> GuardedProperties = new(StringComparer.OrdinalIgnoreCase)
     {
         "IsTestProject",
@@ -182,6 +191,8 @@ internal static class ProjectShapes
     //   sdk: the Project element's Sdk attribute and each Sdk element
     //   package: a test framework PackageReference id
     //   reference: each plain PackageReference / ProjectReference id (compared only when strict)
+    //   reference-item: in a test project, each Reference item's Include (or Update / Remove),
+    //   HintPath and Conditions (AB#869)
     //   content: a hash of the file without comments, plain references and the ItemGroups only
     //   they filled (compared only when strict); a Remove= or Update= reference item stays in it
     internal static IReadOnlyList<string> Facts(XDocument project)
@@ -193,12 +204,17 @@ internal static class ProjectShapes
             facts.Add("sdk:" + rootSdk.Trim());
         }
 
+        var testProject = AssertionCanary.DeclaresTestProject(project);
         foreach (var element in project.Descendants())
         {
             var name = element.Name.LocalName;
             if (IsPlainReference(element))
             {
                 facts.Add(ReferenceFact + name.ToUpperInvariant() + ":" + Attribute(element, "Include").ToUpperInvariant());
+            }
+            if (testProject && string.Equals(name, "Reference", StringComparison.OrdinalIgnoreCase))
+            {
+                facts.Add(ReferenceItemFact + ReferenceItem(element));
             }
 
             if (string.Equals(name, CompileItem, StringComparison.OrdinalIgnoreCase))
@@ -232,8 +248,23 @@ internal static class ProjectShapes
         return [.. facts];
     }
 
+    // "XUNIT.ASSERT hintpath lib/xunit.assert.dll if <condition>": the item's Include, or its
+    // Update / Remove, its HintPath and the Conditions on its group and itself.
+    private static string ReferenceItem(XElement element)
+    {
+        var identity = Attribute(element, "Include") is { Length: > 0 } include
+            ? include.ToUpperInvariant()
+            : Attribute(element, "Update") is { Length: > 0 } update
+                ? "update " + update.ToUpperInvariant()
+                : "remove " + Attribute(element, "Remove").ToUpperInvariant();
+        var hintPath = element.Elements().FirstOrDefault(e => string.Equals(e.Name.LocalName, "HintPath", StringComparison.OrdinalIgnoreCase))?.Value.Trim() is { Length: > 0 } hint
+            ? " hintpath " + hint
+            : Attribute(element, "HintPath") is { Length: > 0 } hintAttribute ? " hintpath " + hintAttribute : string.Empty;
+        return identity + hintPath + (element.Parent is { } group ? Condition(group) : string.Empty) + Condition(element);
+    }
+
     private static bool IsGuardedProperty(string name)
-        => GuardedProperties.Contains(name) || name.StartsWith(GuardedPropertyPrefix, StringComparison.OrdinalIgnoreCase);
+        => GuardedProperties.Contains(name) || GuardedPropertyPrefixes.Any(p => name.StartsWith(p, StringComparison.OrdinalIgnoreCase));
 
     private static bool IsStrictOnly(string fact)
         => fact.StartsWith(ReferenceFact, StringComparison.Ordinal) || fact.StartsWith(ContentFact, StringComparison.Ordinal);
