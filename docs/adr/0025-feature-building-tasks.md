@@ -389,7 +389,7 @@ build-level red (rejected by Probe 1).
   start, including no framework hook the edited file held at run start in any of the hook's
   source files (changed or removed: removing a hook can turn a red test green with no
   feature), no run-start hook whose source files cannot all be placed in the tree (a
-  `<PathMap>` or deterministic-paths build, generated source), and no assembly-level hook
+  mapped PDB path the hook build could not override, generated source), and no assembly-level hook
   attribute gone. Otherwise, and when the check could not run (no
   run-start facts, a build that fails, an old-suite run that did not complete, no assembly
   check at all), the criterion fails with the frozen reason and why the check did not vouch.
@@ -711,7 +711,7 @@ the failing tests pass"):
       source file of the hook is recorded, so a partial type's second file counts), every
       run-start hook can be placed in the tree (a mapped PDB path or generated part refuses),
       and no assembly-level hook attribute is gone; a check that could not run refuses it
-      (`HookedFileEditTests`, including hook removal with and without `<PathMap>`);
+      (`HookedFileEditTests`, including hook removal with and without a repo `<PathMap>`, and a journal round trip);
     - AB#891 round 1: a `#line` (other than `default` / `hidden`), `#line (...) - (...)` span or
       `#pragma checksum` directive the run adds to any C# file, test roots included, is refused
       at dispatch (recoverable, rule `source-map`) and fails grading against the step-0
@@ -760,8 +760,9 @@ the failing tests pass"):
   refused, the same as such a type in a file with no hooks today. A custom `Assert` or trusted
   attribute in the edited file is judged by the canary's binding check (AB#891), not here. A
   hook is tied to the edited file only through its PDB documents: a repo whose run-start hook
-  has a document outside the tree (`<PathMap>`, deterministic source paths, source-generated
-  parts) cannot edit any syntax-hooked file during a feature task, which is the AB#889 freeze
+  has a document outside the tree (source-generated parts, or run-start facts journaled
+  before AB#894; a repo `<PathMap>` or deterministic paths no longer cause it, since the hook
+  build overrides them, AB#895) cannot edit any syntax-hooked file during a feature task, which is the AB#889 freeze
   again for that repo (fail closed, not a bypass). A NEW file holding a false positive (the repo's own `[AssemblyInitialize]`-named attribute) is
   still refused at dispatch. While an edited hooked file is pending, every grading of the
   existing-tests criterion (each `run_tests` step) runs the old-suite copy build if the

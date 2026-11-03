@@ -92,6 +92,27 @@ namespace AQueen.Tests.Engine
             StringAssert.StartsWith(await CriteriaEvaluator.ExistingFilesFailureAsync(Freeze(contract), Commands(contract, () => Passing() with { HookViolation = "x" }), runStart, dir, CancellationToken.None), "'src/Boot.cs' holds test setup code and is frozen during a feature task");
         }
 
+        // The loop: the run-start facts journaled at step 0 (assembly-hooks-start) keep every
+        // document of a hook, the null entry for one outside the tree included, when read back the
+        // way a resume replays them (AB#882), so a resumed run ties the hook to its second file.
+        [TestMethod]
+        public async Task Loop_RunStartFacts_JournalRoundTrip_KeepsEveryDocumentOfAHook()
+        {
+            var dir = Repo(("src/Boot.cs", OwnHook));
+            var runStore = SignedRunStores.Create(Path.Combine(_root, "runs"));
+            var contract = FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)).Plan("add Twice", dir, Ulid.New()) with { MaxSteps = 3 };
+            var partial = new HookDefinition("App", "App.Legacy", "src/LegacyA.cs", "it applies X in nunit.framework", "App|App.Legacy|AA,BB", ["src/LegacyA.cs", "src/LegacyB.cs", null]);
+            var check = new FixedCheck(new AssemblyHookFacts(null, [partial], [], []));
+
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReplaceThenKilled(runStore, "src/Boot.cs", "\"start\"", "\"begin\"", check).RunAsync(contract, null, CancellationToken.None));
+            var entry = (await runStore.ReadJournalAsync(contract.RunId, CancellationToken.None)).Single(e => e.Kind.StartsWith(IdeAnt.AssemblyHooksStartKind, StringComparison.Ordinal));
+            var replayed = JsonSerializer.Deserialize<AssemblyHookFacts>(entry.ResultJson, AQueen.Types.Serialization.AQueenJson.Options);
+            var reading = new AssemblyHookReading(new AssemblyHookGate(new FixedCheck(Facts()), replayed, Roots), Facts());
+
+            CollectionAssert.AreEqual(new[] { "src/LegacyA.cs", "src/LegacyB.cs", null }, replayed.Definitions.Single().Documents.ToArray());
+            StringAssert.StartsWith(reading.Violation(["src/LegacyB.cs"]), "'src/LegacyB.cs' holds test setup code (App.Legacy");
+        }
+
         // The loop: the edit-test failure condition leaves a same-count edit of a hooked file to
         // grading, so the run reaches step 2 (where the scripted host is killed) with the edit in
         // place, instead of stopping at step 1 and rolling it back.
@@ -163,11 +184,12 @@ namespace AQueen.Tests.Engine
         }
 
         // Real builds: REMOVING a real hook a file held at run start (a red test made green by
-        // deleting the setup it fails under) is refused. With <PathMap> the PDB's source paths are
-        // not in the tree, so the hook cannot be tied to the edited file: that fails closed.
+        // deleting the setup it fails under) is refused. The hook build overrides the repo's
+        // <PathMap> (AB#895), so the PDB still places the hook in the edited file; a hook it cannot
+        // place fails closed (the Judge_ tests).
         [TestMethod]
         [DataRow(false, "'src/Legacy.cs' holds test setup code (SampleProject.Legacy, which hooks into the test framework", DisplayName = "plain build")]
-        [DataRow(true, "test setup code outside the test folders cannot be ruled out: SampleProject.Legacy in ", DisplayName = "PathMap build")]
+        [DataRow(true, "'src/Legacy.cs' holds test setup code (SampleProject.Legacy, which hooks into the test framework", DisplayName = "PathMap build")]
         public async Task RealHookInSrc_Removed_IsRefusedOnTheBuiltCopy(bool pathMap, string expected)
         {
             const string Legacy =
@@ -413,7 +435,7 @@ namespace AQueen.Tests.Engine
         // The loop with a launcher that starts nothing (every command exits 0 at once), a model that
         // replaces text in a file at step 1 and is killed at step 2, and an assembly check that
         // finds nothing.
-        private static IdeAnt ReplaceThenKilled(AQueen.App.Engine.Persistence.RunStore runStore, string path, string oldString, string newString)
+        private static IdeAnt ReplaceThenKilled(AQueen.App.Engine.Persistence.RunStore runStore, string path, string oldString, string newString, IAssemblyHookCheck check = null)
             => new(
                 new Mocks.FakeModelGateway(request => request.StepNumber > 1
                     ? throw new InvalidOperationException("host killed")
@@ -431,7 +453,7 @@ namespace AQueen.Tests.Engine
                 new NoOwnerAwaiter(),
                 TimeSpan.FromMinutes(5),
                 processLauncher: ScriptedLauncher.Exits(0),
-                assemblyHookCheck: new FixedCheck(Facts()));
+                assemblyHookCheck: check ?? new FixedCheck(Facts()));
 
         private sealed class NoOwnerAwaiter : AQueen.App.BackgroundTasks.IRunInputAwaiter
         {
