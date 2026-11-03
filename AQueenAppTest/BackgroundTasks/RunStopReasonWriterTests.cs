@@ -338,6 +338,21 @@ namespace AQueen.Tests.BackgroundTasks
         }
 
         [TestMethod]
+        public async Task StartupPass_PausedRunWithAnUnsignedJournal_RecordsError()
+        {
+            // Arrange — AB#849: a journal written without signing does not verify.
+            var runId = PausedRun(expiresIn: TimeSpan.FromDays(1));
+            await new RunStore(_runsRoot).AppendActivityAsync(
+                new ActivityJournalEntry(Ulid.Parse(runId), 0, "baseline", "{}", DateTimeOffset.UtcNow), CancellationToken.None).ConfigureAwait(false);
+
+            // Act
+            await Resumption().StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+            // Assert — an integrity failure, as on a live resume, not a restart.
+            AssertEnded(runId, RunStatus.Failed, RunInterruption.JournalFailedReason, RunStopReason.Error);
+        }
+
+        [TestMethod]
         public async Task GetRun_CarriesTheStopReason_OnTheWireAsSnakeCase_AndOmitsItWhenUnknown()
         {
             // Arrange

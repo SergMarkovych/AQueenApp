@@ -690,11 +690,11 @@ const STOP_ERRORS = {
   clarify_undeliverable: "its question couldn't be sent to you",
 };
 
-// AB#824: plain words for the stop reason the server records on the run (stopReason).
-// Runs recorded before it carry none and keep the labels derived from their error; 'error'
-// is left to those labels too, since the error text says more.
+// AB#824: plain words for the stop reason the server records on the run (stopReason), the
+// fallback when the outcome and error say nothing more specific. Beside the status badge, so
+// no "Stopped"/"Failed" prefix. 'error' has none: the error text says more.
 const STOP_REASON_LABELS = {
-  owner: 'Stopped by you',
+  owner: 'by you',
   budget_cost: 'cost budget reached',
   budget_steps: 'step budget reached',
   budget_tokens: 'token budget reached',
@@ -705,12 +705,9 @@ const STOP_REASON_LABELS = {
   no_answer: 'no answer in time',
 };
 
-// "Stopped by you", "Stopped: cost budget reached", "Failed: host restarted"; '' without a known reason.
+// '' without a known reason.
 function stopReasonLabel(run) {
-  const reason = run && run.stopReason ? String(run.stopReason) : '';
-  const text = own(STOP_REASON_LABELS, reason);
-  if (!text) return '';
-  return reason === 'owner' ? text : `${run.status === 'failed' ? 'Failed' : 'Stopped'}: ${text}`;
+  return (run && run.stopReason && own(STOP_REASON_LABELS, String(run.stopReason))) || '';
 }
 
 // The engine's stop condition in plain words; an unknown one is shown as recorded.
@@ -868,6 +865,9 @@ const FAILURE_LABELS = {
   stuck: 'kept repeating',
 };
 
+// failureLabel's fallbacks, which say nothing specific (AB#824: the stop reason then may).
+const GENERIC_FAILURE_LABELS = new Set(['failed', 'error']);
+
 // The short outcome-column label of a failed task.
 function failureLabel(run) {
   const error = String(run.error || '');
@@ -977,7 +977,7 @@ function stoppedCopy(state) {
   const reason = stopReasonText(run);
   if (!reason) {
     const label = stopReasonLabel(run);
-    return { why: label ? `${label} at ${at}.` : `It stopped at ${at} before it could finish.`, runAgain: 'primary' };
+    return { why: label ? `${capitalize(label)} at ${at}.` : `It stopped at ${at} before it could finish.`, runAgain: 'primary' };
   }
   const limit = timeLimitMs(state.contract);
   const extra = /^timeout/i.test(stopCondition(run)) && Number.isFinite(limit) ? ` (limit ${limitDur(limit)})` : '';
@@ -997,11 +997,15 @@ function outcomeText(run) {
   if (key === 'running' || key === 'waiting') return `${dur(workingMs(run))} elapsed`;
   if (key === 'stopped') {
     if (stoppedByOwner(run) && stoppedBeforeStart(run, app.finalProgressFetched.has(run.runId))) return 'removed from queue';
-    return stopReasonLabel(run) || (stoppedByOwner(run) ? 'by you' : stopReasonText(run));
+    if (stoppedByOwner(run)) return 'by you';
+    return stopReasonText(run) || stopReasonLabel(run);
   }
   if (key === 'nochange') return 'changed no files';
-  if (key === 'interrupted') return stopReasonLabel(run) || 'by a restart';
-  if (key === 'failed') return stopReasonLabel(run) || failureLabel(run);
+  if (key === 'interrupted') return 'by a restart';
+  if (key === 'failed') {
+    const label = failureLabel(run);
+    return GENERIC_FAILURE_LABELS.has(label) ? stopReasonLabel(run) || label : label;
+  }
   const checks = outcomeChecks(run);
   return checks ? `${checks.passed}/${checks.total} checks` : '';
 }

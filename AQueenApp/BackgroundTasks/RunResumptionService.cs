@@ -218,7 +218,7 @@ namespace AQueen.App.BackgroundTasks
                 var reason = await runStore.HasLegacyUnboundLedgerAsync(runUlid, ct).ConfigureAwait(false)
                     ? RunInterruption.LedgerLegacyUnboundReason
                     : RunInterruption.JournalFailedReason;
-                runIndex.Fail(record.RunId, reason, RunStopReason.HostRestart, RunStatus.Paused);
+                runIndex.Fail(record.RunId, reason, RunStopReason.Error, RunStatus.Paused);
                 return;
             }
 
@@ -228,7 +228,7 @@ namespace AQueen.App.BackgroundTasks
             // is not continued; the run fails and the drain sends its notice.
             if (answered && await LedgerDistrustReasonAsync(record.RunId, runUlid, ct).ConfigureAwait(false) is { } distrust)
             {
-                runIndex.Fail(record.RunId, distrust, RunStopReason.HostRestart, RunStatus.Paused);
+                runIndex.Fail(record.RunId, distrust, RunStopReason.Error, RunStatus.Paused);
                 return;
             }
 

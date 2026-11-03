@@ -155,21 +155,23 @@ namespace AQueen.Tests.Integration
             StringAssert.Contains(script, "defaultRiskHint: own(RISK_HINTS, riskHint) ? riskHint : null");
         }
 
-        // AB#824: a finished task's outcome names the stop reason the server recorded, and a task
-        // recorded before it (no stopReason) keeps the labels derived from its error.
+        // AB#824: a finished task's outcome prefers the specific text from its outcome or error
+        // (AB#866's undeliverable question among them) and falls back to the recorded stop reason,
+        // which carries no "Stopped"/"Failed" prefix since it sits beside the status badge.
         [TestMethod]
-        public async Task GetAppJs_OutcomeNamesTheRecordedStopReason_FallingBackWithoutOne()
+        public async Task GetAppJs_OutcomePrefersTheSpecificText_ThenTheRecordedStopReason()
         {
             // Act
             var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
 
             // Assert
-            StringAssert.Contains(script, "owner: 'Stopped by you',");
+            StringAssert.Contains(script, "clarify_undeliverable: \"its question couldn't be sent to you\",");
+            StringAssert.Contains(script, "return stopReasonText(run) || stopReasonLabel(run);");
+            StringAssert.Contains(script, "return GENERIC_FAILURE_LABELS.has(label) ? stopReasonLabel(run) || label : label;");
             StringAssert.Contains(script, "budget_cost: 'cost budget reached',");
             StringAssert.Contains(script, "host_restart: 'host restarted',");
-            StringAssert.Contains(script, "return reason === 'owner' ? text : `${run.status === 'failed' ? 'Failed' : 'Stopped'}: ${text}`;");
-            StringAssert.Contains(script, "return stopReasonLabel(run) || (stoppedByOwner(run) ? 'by you' : stopReasonText(run));");
-            StringAssert.Contains(script, "if (key === 'failed') return stopReasonLabel(run) || failureLabel(run);");
+            Assert.IsFalse(script.Contains("'Stopped: ", StringComparison.Ordinal) || script.Contains("? 'Failed' : 'Stopped'}: ", StringComparison.Ordinal),
+                "a stop reason label does not repeat the status badge");
         }
 
         // AB#868: a failed check shows the reason its result carries, under the check.
