@@ -157,7 +157,8 @@ public static partial class ServicesExtensions
         // perform a bounded sub-task inside a run's sandbox dir, contained by cwd +
         // no --add-dir, with a protected-path escape backstop. Distinct from the
         // claude-cli MODEL provider above (ADR-0013), which walls the CLI at one turn.
-        // Runner-only here: not yet wired into the IdeAnt loop (AB#546) or metrics (AB#547).
+        // IdeAnt calls it as the last-resort escalation (AB#546, below); each run it makes is
+        // written to the model-call audit (AB#823).
         services.AddScoped<IClaudeCliProcess, ClaudeCliProcess>();
         services.AddScoped<IClaudeCliDelegate, ClaudeCliDelegate>();
 

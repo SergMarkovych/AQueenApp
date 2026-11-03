@@ -102,6 +102,9 @@ public sealed class IdeAnt : IExecutionAnt
     private const string Gate1ActorId = "gate1";
     private const string Gate1Tool = "gate_verdict";
 
+    // AB#823: the actor on the escalation delegate's model-call audit row.
+    internal const string EscalationActorId = "escalation";
+
     private static readonly JsonElement Gate1ToolSchema = JsonDocument.Parse(
         """
         {
@@ -574,8 +577,19 @@ public sealed class IdeAnt : IExecutionAnt
     {
         var workingDir = contract.Environment.WorkingDir;
 
+        // AB#823: the delegate writes the run's model-call audit row under this run's ids, so
+        // its cost reaches model-calls.jsonl. The step is one past the walled result's
+        // TotalSteps. That is not always past the loop's last model call: a VerificationFailed
+        // stop reports step - 1, so the row can share the last ide-ant call's StepNumber. The
+        // actor (escalation) tells them apart; no consumer keys a row by step alone.
+        var call = new DelegateCallContext(
+            RunId: contract.RunId,
+            ContractId: contract.ContractId,
+            TaskId: contract.TaskId,
+            StepNumber: walledResult.TotalSteps + 1,
+            CallerActorId: EscalationActorId);
         var delegateResult = await _delegate!
-            .RunAsync(BuildEscalationPrompt(contract, prompts), workingDir, ct)
+            .RunAsync(BuildEscalationPrompt(contract, prompts), workingDir, call, ct)
             .ConfigureAwait(false);
 
         // AB#570: durable audit of the delegation, attached to every escalation outcome.

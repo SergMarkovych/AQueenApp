@@ -160,6 +160,24 @@ namespace AQueen.Tests.Business.SystemModel
             Assert.AreEqual("opus", escalation.ModelId);
         }
 
+        // AB#823: the model the delegate runs, so DelegateModel wins over the delegate's own.
+        [TestMethod]
+        public void GetModel_DelegateModelSet_ReportsIt()
+        {
+            // Arrange
+            var sut = Build(new Config
+            {
+                Escalation = new EscalationSettings { Enabled = true, DelegateModel = "sonnet" },
+                Delegate = new ClaudeCliDelegateSettings { Model = "opus" },
+            });
+
+            // Act
+            var escalation = sut.GetModel().Value.Escalation;
+
+            // Assert
+            Assert.AreEqual("sonnet", escalation.ModelId);
+        }
+
         [TestMethod]
         public void GetModel_EscalationDefault_IsDisabledWithTheSubscriptionModel()
         {
