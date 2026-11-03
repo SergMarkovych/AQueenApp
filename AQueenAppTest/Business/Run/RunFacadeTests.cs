@@ -182,7 +182,7 @@ namespace AQueen.Tests.Business.Run
         private RunFacade FacadeWithRoots(params string[] roots)
             => new(
                 _index, _queue, new RunStore(_runsRoot), _cancellation, _inputAwaiter,
-                new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] })),
+                new WorkingDirPolicy(Options.Create(new RunWorkspaceOptions { AllowedWorkingRoots = [.. roots] }), StubWorkingDirPolicy.TestRunsRoot),
                 new InMemoryProjectStore(TimeProvider.System), AQueen.Tests.TestBase.PhaseRecorders.For(new RunStore(_runsRoot)),
                 AQueen.Tests.TestBase.PauseServices.For(_index, new RunStore(_runsRoot), _queue), NullLogger<RunFacade>.Instance);
 

@@ -31,6 +31,49 @@ namespace AQueen.Tests.Engine
             }
         }
 
+        // Hides `link` from a stat by the current user: deny reading the link's own
+        // attributes (/L) and listing its parent. Dispose restores both ACLs so the
+        // tree can be deleted. Inconclusive when the denial does not take effect here.
+        public static IDisposable DenyStatOrInconclusive(string parent, string link, string probeFile)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("ACL-based stat denial is Windows-only.");
+            }
+
+            var restore = new AclRestore(parent, link);
+            Icacls($"\"{link}\" /L /deny \"{Environment.UserName}:(RA,REA)\"");
+            Icacls($"\"{parent}\" /deny \"{Environment.UserName}:(RD)\"");
+            if (Directory.Exists(link) || !File.Exists(probeFile))
+            {
+                restore.Dispose();
+                Assert.Inconclusive("the link could not be hidden from a stat here.");
+            }
+            return restore;
+        }
+
+        private static void Icacls(string args)
+        {
+            var psi = new ProcessStartInfo("icacls.exe", args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var process = Process.Start(psi);
+            process.WaitForExit();
+        }
+
+        private sealed class AclRestore(string parent, string link) : IDisposable
+        {
+            public void Dispose()
+            {
+                Icacls($"\"{parent}\" /reset");
+                Icacls($"\"{link}\" /L /reset");
+            }
+        }
+
         public static void CreateOrInconclusive(string link, string target)
         {
             try

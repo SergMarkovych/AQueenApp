@@ -27,18 +27,45 @@ internal static class FileEditing
         string relativePath,
         out string fullPath,
         out string? error)
+        => TryContain(workingDir, relativePath, directory: false, out fullPath, out error);
+
+    // Directory variant (list_files): the root itself is a valid target, and the
+    // target is resolved as a directory chain rather than as a leaf file.
+    internal static bool TryEnsureContainedDirectory(
+        string workingDir,
+        string relativePath,
+        out string fullPath,
+        out string? error)
+        => TryContain(workingDir, relativePath, directory: true, out fullPath, out error);
+
+    private static bool TryContain(
+        string workingDir,
+        string relativePath,
+        bool directory,
+        out string fullPath,
+        out string? error)
     {
+        // ':' never belongs in a working-dir-relative path: it names a drive or an NTFS
+        // stream ("link::$INDEX_ALLOCATION"), and a stream suffix hides a junction from
+        // ResolveLinkTarget, so the resolved-space check below would see a plain dir.
+        if (relativePath.Contains(':', StringComparison.Ordinal))
+        {
+            fullPath = Path.GetFullPath(workingDir);
+            error = $"'{relativePath}' is not a valid path: ':' (a drive or an NTFS stream suffix) is not allowed.";
+            return false;
+        }
+
         fullPath = Path.GetFullPath(Path.Combine(workingDir, relativePath));
+        if (directory)
+        {
+            fullPath = Path.TrimEndingDirectorySeparator(fullPath);
+        }
         var rootFull = Path.GetFullPath(workingDir);
 
         // Anchor the containment check on a trailing separator so a sibling dir that
         // merely shares a name-prefix ("...\proj-evil" vs "...\proj") is NOT treated as
         // inside. Both paths come from GetFullPath, so the casing/prefix is consistent.
-        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
-            ? rootFull
-            : rootFull + Path.DirectorySeparatorChar;
-
-        if (!fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        if (!IsUnder(fullPath, rootFull, allowRoot: directory))
         {
             error = $"resolved path '{fullPath}' escaped workingDir '{rootFull}'.";
             return false;
@@ -50,11 +77,8 @@ internal static class FileEditing
         // UNDER workingDir pointing outside is correctly rejected — including a
         // junctioned PARENT directory, which a leaf-only resolve missed.
         var realRoot = ResolveDirChain(rootFull);
-        var realRootWithSep = realRoot.EndsWith(Path.DirectorySeparatorChar)
-            ? realRoot
-            : realRoot + Path.DirectorySeparatorChar;
-        var realPath = ResolveRealPath(fullPath);
-        if (!realPath.StartsWith(realRootWithSep, StringComparison.Ordinal))
+        var realPath = directory ? ResolveRealDir(fullPath) : ResolveRealPath(fullPath);
+        if (Unresolved(realRoot) || Unresolved(realPath) || !IsUnder(realPath, realRoot, allowRoot: directory))
         {
             error = $"resolved path '{realPath}' escaped workingDir '{rootFull}'.";
             return false;
@@ -64,10 +88,24 @@ internal static class FileEditing
         return true;
     }
 
+    private static bool IsUnder(string path, string root, bool allowRoot)
+    {
+        var rootWithSep = root.EndsWith(Path.DirectorySeparatorChar)
+            ? root
+            : root + Path.DirectorySeparatorChar;
+        return path.StartsWith(rootWithSep, StringComparison.Ordinal)
+            || (allowRoot && string.Equals(path, Path.TrimEndingDirectorySeparator(root), StringComparison.Ordinal));
+    }
+
     // A path that cannot be contained in any workingDir — returned on a resolution
     // failure (e.g. a symlink cycle) so containment fails CLOSED rather than open.
     private static readonly string ResolutionFailedSentinel =
         Path.Combine(Path.GetTempPath(), "__aqueen_unresolved__", Guid.NewGuid().ToString("N"));
+
+    // The sentinel can surface as a prefix (an ancestor failed to resolve), and the root
+    // and target can share it, so it is refused explicitly rather than by IsUnder.
+    private static bool Unresolved(string path)
+        => path.StartsWith(ResolutionFailedSentinel, StringComparison.Ordinal);
 
     // Canonicalize fullPath by resolving reparse points on the leaf AND every ancestor
     // directory — a junctioned/symlinked PARENT (e.g. src/out -> outside) escapes even
@@ -102,22 +140,40 @@ internal static class FileEditing
         }
     }
 
+    private static string ResolveRealDir(string fullPath)
+    {
+        try
+        {
+            return ResolveDirChain(fullPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ResolutionFailedSentinel;
+        }
+    }
+
     // Resolve a directory's canonical path, chasing reparse points on it AND its
     // ancestors (recursing toward the root) so nested junctions resolve fully.
     private static string ResolveDirChain(string dir)
     {
         if (Directory.Exists(dir))
         {
-            // Defensive: ResolveLinkTarget throws on some roots (e.g. a drive root the
-            // recursion walks up to). A throw means "can't resolve here" → treat as a
-            // non-link and keep walking, rather than failing the whole resolve.
-            FileSystemInfo? target = null;
+            // ResolveLinkTarget throws on a drive root the recursion walks up to; a non-link
+            // dir that throws is kept as a non-link. A reparse point that throws fails CLOSED:
+            // an unresolved link must never fall back to its lexical path.
+            var info = new DirectoryInfo(dir);
+            FileSystemInfo? target;
             try
             {
-                target = new DirectoryInfo(dir).ResolveLinkTarget(returnFinalTarget: true);
+                target = info.ResolveLinkTarget(returnFinalTarget: true);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    return ResolutionFailedSentinel;
+                }
+                target = null;
             }
             if (target is not null)
             {
@@ -130,6 +186,35 @@ internal static class FileEditing
                 return dir;
             }
             return Path.GetFullPath(Path.Combine(ResolveDirChain(parent), Path.GetFileName(dir)));
+        }
+
+        // Not a visible dir: walk on lexically only when the name is truly absent (or a
+        // plain file). A name that can't be statted, or a link, must not be treated as
+        // missing, or a junction hidden by an ACL would be compared lexically.
+        bool isLink;
+        try
+        {
+            isLink = File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            isLink = false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ResolutionFailedSentinel;
+        }
+        if (isLink)
+        {
+            try
+            {
+                var linkTarget = new DirectoryInfo(dir).ResolveLinkTarget(returnFinalTarget: true);
+                return linkTarget is null ? ResolutionFailedSentinel : Path.GetFullPath(linkTarget.FullName);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return ResolutionFailedSentinel;
+            }
         }
 
         var p = Path.GetDirectoryName(dir);

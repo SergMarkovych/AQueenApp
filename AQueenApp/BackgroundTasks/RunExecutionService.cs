@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using AQueen.App.Business.Run;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Exceptions;
+using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 using AQueen.Messages;
 using AQueen.Types.Ids;
@@ -94,16 +95,19 @@ namespace AQueen.App.BackgroundTasks
             // before a cancellation token is registered. Failed is persisted BEFORE
             // Unregister (the AB#810 order), so a cancel-while-queued tombstone is dropped
             // and a late Cancel sees the terminal status. A missing dir is left to the
-            // dispatch, as before.
-            if (workingDirPolicy.Evaluate(record.WorkingDir) == WorkingDirVerdict.OutsideRoots)
+            // dispatch, as before. AB#820: a dir that overlaps the runs root is refused the
+            // same way, guard on or off.
+            var refusal = workingDirPolicy.Evaluate(record.WorkingDir) == WorkingDirVerdict.OutsideRoots
+                ? workingDirPolicy.OutsideRootsMessage(record.WorkingDir)
+                : workingDirPolicy.RunsRootRefusal(record.WorkingDir)?.Message;
+            if (refusal is not null)
             {
-                var reason = workingDirPolicy.OutsideRootsMessage(record.WorkingDir);
-                logger.LogWarning("Run {RunId} not driven: {Reason}", runId, LogText.Escape(reason));
-                var failed = runIndex.Fail(runId, reason);
+                logger.LogWarning("Run {RunId} not driven: {Reason}", runId, LogText.Escape(refusal));
+                var failed = runIndex.Fail(runId, refusal);
                 cancellation.Unregister(runId);
                 if (failed)
                 {
-                    await NotifyOwnerOfFailureAsync(runId, reason, stoppingToken).ConfigureAwait(false);
+                    await NotifyOwnerOfFailureAsync(runId, refusal, stoppingToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -161,6 +165,28 @@ namespace AQueen.App.BackgroundTasks
                     .NotifyCompletedAsync(runId, runIndex.Get(runId)?.Status.ToString() ?? outcome.Result.ToString(),
                         outcome.CriticNotes, runToken)
                     .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (FindDelegateRestoreFailure(ex) is { } restoreFailed)
+            {
+                // AB#852: cancelled while a claude CLI delegate ran, and the delegate could not
+                // put the sandbox's protected files back. The sandbox is not trusted, so the run
+                // fails instead of staying Interrupted for a resume or Stopped. A host shutdown
+                // still propagates; an owner stop keeps the drain loop going.
+                logger.LogError(ex, "Run {RunId} failed: its delegate was cancelled and could not restore protected files: {Failures}",
+                    runId, LogText.Escape(string.Join("; ", restoreFailed.RestoreFailures)));
+                if (runIndex.Fail(runId, RunInterruption.DelegateRestoreFailedReason))
+                {
+                    await CleanupCancelledRunAsync(runId, RunStatus.Failed.ToString(), RunInterruption.DelegateRestoreFailedReason).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
+
+                if (stoppingToken.IsCancellationRequested)
+                {
+                    throw;
+                }
             }
             catch (OperationCanceledException) when (runToken.IsCancellationRequested)
             {
@@ -254,6 +280,26 @@ namespace AQueen.App.BackgroundTasks
             await CleanupCancelledRunAsync(runId, RunInterruption.StoppedReason).ConfigureAwait(false);
             logger.LogInformation("Run {RunId} stopped by owner control; continuing drain loop.", runId);
             return false;
+        }
+
+        // AB#852: the delegate's restore-failed cancellation, thrown as is or wrapped by a layer
+        // above the delegate.
+        private static DelegateRestoreFailedCanceledException FindDelegateRestoreFailure(Exception ex)
+        {
+            for (var current = ex; current is not null; current = current.InnerException)
+            {
+                if (current is DelegateRestoreFailedCanceledException restoreFailed)
+                {
+                    return restoreFailed;
+                }
+
+                if (current is AggregateException aggregate)
+                {
+                    return aggregate.InnerExceptions.Select(FindDelegateRestoreFailure).FirstOrDefault(found => found is not null);
+                }
+            }
+
+            return null;
         }
 
         // ADR-0021 D3: the run's owner question timed out. It is Paused, not finished: no

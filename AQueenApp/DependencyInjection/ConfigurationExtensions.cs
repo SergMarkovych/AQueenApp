@@ -85,6 +85,15 @@ public static partial class ServicesExtensions
                 $"{ProofScratchOptions.SectionName}:{nameof(ProofScratchOptions.Root)} must be an absolute path.")
             .ValidateOnStart();
 
+        // AB#820: where the run records live. Unset is "runs" under the current directory, where
+        // the stores always wrote; a relative root or a misspelled key crashes startup.
+        services.AddOptions<RunsRootOptions>()
+            .Bind(configuration.GetSection(RunsRootOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
+            .Validate(
+                options => RunsRootOptions.Validate(options) is null,
+                $"{RunsRootOptions.SectionName}:{nameof(RunsRootOptions.Root)} must be an absolute path.")
+            .ValidateOnStart();
+
         // AB#838: how old a run still Pending at boot may be and still be re-enqueued. A
         // misspelled key would silently fall back to the default, so it crashes startup.
         // AB#882: so does a MaxResumes below 1; the validator names the bad setting.

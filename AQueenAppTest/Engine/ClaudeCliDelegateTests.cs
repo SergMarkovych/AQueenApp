@@ -262,8 +262,234 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
         }
 
+        // AB#852: a delegate that arms the marker and then marks it read-only must not keep
+        // the armed bytes because the restore write is refused.
         [TestMethod]
-        public async Task AfterRunSnapshotThrows_RestoresOriginalBytes_AndRethrows()
+        public async Task SandboxFixtureMarkerTamperedThenReadOnly_RestoresOriginalBytes()
+        {
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    var marker = Path.Combine(req.WorkingDirectory, "aqueen-fixture.json");
+                    File.WriteAllText(marker, "{\"armed\":true}");
+                    File.SetAttributes(marker, FileAttributes.ReadOnly | FileAttributes.Hidden);
+                });
+            var sut = Build(process, _protectedDir);
+
+            try
+            {
+                var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+                Assert.IsFalse(result.Succeeded);
+                Assert.IsTrue(result.EscapeDetected);
+                Assert.IsFalse(result.Notes!.Contains("restore failed", StringComparison.Ordinal), result.Notes);
+                Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+            }
+            finally
+            {
+                if (File.Exists(MarkerPath))
+                {
+                    File.SetAttributes(MarkerPath, FileAttributes.Normal);
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task SandboxFixtureMarkerAddedReadOnly_FailsRun_RemovesAddedMarker()
+        {
+            var added = Path.Combine(_sandbox, "aqueen-fixture.json");
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(_ =>
+                {
+                    File.WriteAllText(added, "{\"armed\":true}");
+                    File.SetAttributes(added, FileAttributes.ReadOnly);
+                });
+            var sut = Build(process, _protectedDir);
+
+            try
+            {
+                var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+                Assert.IsFalse(result.Succeeded);
+                Assert.IsTrue(result.EscapeDetected);
+                Assert.IsFalse(result.Notes!.Contains("restore failed", StringComparison.Ordinal), result.Notes);
+                Assert.IsFalse(File.Exists(added));
+            }
+            finally
+            {
+                if (File.Exists(added))
+                {
+                    File.SetAttributes(added, FileAttributes.Normal);
+                }
+            }
+        }
+
+        // AB#852: a named stream is not seen by the content hash, so a byte-equal marker can
+        // still carry one. The restore recreates the file, which leaves no named stream behind.
+        // HostTreeCopy's File.Copy carries streams such as Zone.Identifier into the sandbox, so a
+        // stream alone is not treated as an escape.
+        [TestMethod]
+        public async Task SandboxFixtureMarkerGainsAlternateStream_RestoreLeavesNoNamedStream()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("alternate data streams are an NTFS feature.");
+            }
+
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var stream = MarkerPath + ":payload";
+            var streamWritten = false;
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(_ =>
+                {
+                    try
+                    {
+                        File.WriteAllText(stream, "stashed");
+                        streamWritten = StreamExists(stream);
+                    }
+                    catch (Exception ex) when (ex is IOException or NotSupportedException or UnauthorizedAccessException)
+                    {
+                        streamWritten = false;
+                    }
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            if (!streamWritten)
+            {
+                Assert.Inconclusive("the temp volume does not support alternate data streams.");
+            }
+
+            Assert.IsFalse(StreamExists(stream), "the restore must not leave a named stream on a protected file.");
+            Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+            Assert.IsTrue(result.Succeeded, result.Notes);
+        }
+
+        private static bool StreamExists(string streamPath)
+        {
+            try
+            {
+                using var _ = File.OpenRead(streamPath);
+                return true;
+            }
+            catch (FileNotFoundException)
+            {
+                return false;
+            }
+        }
+
+        // AB#852: the CLI faults after the agent has made the marker unrestorable. The restore
+        // failure must reach the caller as the escape signal, not be dropped with the fault.
+        [TestMethod]
+        public async Task ProcessThrowsAfterBlockingMarkerRestore_ReturnsEscape_WithFaultInNotes()
+        {
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.Delete(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    Directory.CreateDirectory(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    throw new TimeoutException("claude CLI delegate did not complete within 600s.");
+                });
+            var sut = Build(process, _protectedDir);
+
+            var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsFalse(result.Succeeded);
+            Assert.IsTrue(result.EscapeDetected);
+            StringAssert.Contains(result.Notes!, "protected path restore failed: aqueen-fixture.json");
+            StringAssert.Contains(result.Notes!, "TimeoutException: claude CLI delegate did not complete within 600s.");
+        }
+
+        // AB#852: a cancelled run stays cancelled, but the cancellation names the restore failure.
+        [TestMethod]
+        public async Task CancelledAfterBlockingMarkerRestore_ThrowsCancellation_NamingRestoreFailure()
+        {
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            using var cts = new CancellationTokenSource();
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(req =>
+                {
+                    File.Delete(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    Directory.CreateDirectory(Path.Combine(req.WorkingDirectory, "aqueen-fixture.json"));
+                    cts.Cancel();
+                    cts.Token.ThrowIfCancellationRequested();
+                });
+            var sut = Build(process, _protectedDir);
+
+            var thrown = await Assert.ThrowsExactlyAsync<DelegateRestoreFailedCanceledException>(
+                () => sut.RunAsync("task", _sandbox, cts.Token)).ConfigureAwait(false);
+
+            StringAssert.Contains(thrown.Message, "protected path restore failed: aqueen-fixture.json");
+            Assert.IsTrue(thrown.RestoreFailures.Any(f => f.StartsWith("aqueen-fixture.json", StringComparison.Ordinal)), string.Join("; ", thrown.RestoreFailures));
+            Assert.AreEqual(cts.Token, thrown.CancellationToken);
+            Assert.IsInstanceOfType<OperationCanceledException>(thrown.InnerException);
+        }
+
+        // AB#852: an intact protected file is replaced, never deleted first. When the replace
+        // cannot happen (here the sandbox refuses new files), the file the agent never touched
+        // is still there with its bytes, and the failure is reported.
+        [TestMethod]
+        public async Task IntactMarkerReplaceFails_LeavesOriginalInPlace_AndReportsFailure()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("the intact-file replace runs on Windows only.");
+            }
+
+            await File.WriteAllTextAsync(MarkerPath, OriginalMarker).ConfigureAwait(false);
+            var denied = false;
+            var process = new FakeClaudeCliProcess(SuccessEnvelope("done"))
+                .OnRun(_ => denied = TryDenyAddFile(_sandbox));
+            var sut = Build(process, _protectedDir);
+
+            try
+            {
+                var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
+
+                if (!denied)
+                {
+                    Assert.Inconclusive("adding files could not be denied on this host.");
+                }
+
+                Assert.IsFalse(result.Succeeded);
+                Assert.IsTrue(result.EscapeDetected);
+                StringAssert.Contains(result.Notes!, "protected path restore failed: aqueen-fixture.json");
+                Assert.IsTrue(File.Exists(MarkerPath), "an untouched protected file must never be left missing.");
+                Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
+            }
+            finally
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    SetWindowsDeny(_sandbox, System.Security.AccessControl.FileSystemRights.CreateFiles, deny: false);
+                }
+            }
+        }
+
+        private static bool TryDenyAddFile(string dir)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return false;
+            }
+
+            SetWindowsDeny(dir, System.Security.AccessControl.FileSystemRights.CreateFiles, deny: true);
+            try
+            {
+                File.WriteAllText(Path.Combine(dir, "probe-" + Guid.NewGuid().ToString("N")), "x");
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        [TestMethod]
+        public async Task AfterRunSnapshotThrows_RestoresOriginalBytes_AndReportsTheFailedWalk()
         {
             // The agent arms the marker, then creates a subdirectory it denies itself
             // listing on, so the after-run recursive walk throws. The restore must not
@@ -283,21 +509,20 @@ namespace AQueen.Tests.Engine
 
             try
             {
-                Exception? thrown = null;
-                try
-                {
-                    await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (UnauthorizedAccessException ex)
-                {
-                    thrown = ex;
-                }
+                var result = await sut.RunAsync("task", _sandbox, CancellationToken.None).ConfigureAwait(false);
 
-                if (!lockApplied || thrown is null)
+                if (!lockApplied)
                 {
                     Assert.Inconclusive("listing could not be denied on this host (e.g. running as root).");
                 }
 
+                // AB#852: the restore's own walk below the root fails on the same directory, so
+                // the build configuration there cannot be put back. That is an escape, and the
+                // fault comes back as the escaped result instead of being rethrown without it.
+                Assert.IsFalse(result.Succeeded);
+                Assert.IsTrue(result.EscapeDetected);
+                StringAssert.Contains(result.Notes!, "protected path restore failed: sandbox could not be listed below the root");
+                StringAssert.Contains(result.Notes!, "claude CLI delegate threw UnauthorizedAccessException");
                 Assert.AreEqual(OriginalMarker, await File.ReadAllTextAsync(MarkerPath).ConfigureAwait(false));
             }
             finally
@@ -347,12 +572,16 @@ namespace AQueen.Tests.Engine
 
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
         private static void SetWindowsListDeny(string dir, bool deny)
+            => SetWindowsDeny(dir, System.Security.AccessControl.FileSystemRights.ListDirectory, deny);
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        private static void SetWindowsDeny(string dir, System.Security.AccessControl.FileSystemRights rights, bool deny)
         {
             var info = new DirectoryInfo(dir);
             var security = info.GetAccessControl();
             var rule = new System.Security.AccessControl.FileSystemAccessRule(
                 System.Security.Principal.WindowsIdentity.GetCurrent().User!,
-                System.Security.AccessControl.FileSystemRights.ListDirectory,
+                rights,
                 System.Security.AccessControl.AccessControlType.Deny);
             if (deny)
             {
