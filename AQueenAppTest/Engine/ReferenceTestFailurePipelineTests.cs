@@ -179,12 +179,19 @@ namespace AQueen.Tests.Engine
             Options.Create(new ContractCompilerOptions()),
             NullLogger<ReferenceTestsRunner>.Instance);
 
-        // The run-start capture IdeAnt journals at step 0; this working dir has no project file.
+        // The run-start capture and file manifest IdeAnt journals at step 0; this working dir is
+        // empty.
         private async Task JournalRunStartAsync(Ulid runId)
-            => await new RunStore(_runsRoot).AppendActivityAsync(
+        {
+            var store = new RunStore(_runsRoot);
+            await store.AppendActivityAsync(
                 new ActivityJournalEntry(runId, 0, JournaledRunStartBaseline.CaptureKind, JsonSerializer.Serialize(new RunStartCapture([], [], 0, "dotnet test", 0), AQueenJson.Options), DateTimeOffset.UtcNow),
                 JournaledRunStartBaseline.CaptureKey(0),
                 CancellationToken.None);
+            await store.AppendActivityAsync(
+                new ActivityJournalEntry(runId, 0, RunStartTree.ManifestKind, JsonSerializer.Serialize(new Dictionary<string, string>(), AQueenJson.Options), DateTimeOffset.UtcNow),
+                CancellationToken.None);
+        }
 
         private static ExecutionContract BuildContractWithReferenceTests(
             string workingDir,

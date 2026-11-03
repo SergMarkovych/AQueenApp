@@ -164,8 +164,8 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         public async Task RunAsync_RealFix_PassesWithTheCanary()
         {
-            var (workingDir, contract) = await ReferenceFixtureAsync();
-            await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Calculator.cs"),
+            var (_, contract) = await ReferenceFixtureAsync();
+            await EditAsync(contract, "src/Calculator.cs",
                 "namespace SampleProject;\n\npublic static class Calculator\n{\n    public static int Add(int x, int y) => x + y;\n}\n");
 
             var result = await RunnerFor([_tempRoot], ["dotnet test"]).RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Fail)], CancellationToken.None);
@@ -206,6 +206,65 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
             StringAssert.Contains(result[0].Reason, "SampleProject.csproj.user was added");
         }
+
+        // AB#863 (review of #274): agent test code that owns discovery (a custom xunit test
+        // framework whose discoverer keeps only the agent's tests and the canary's) shrinks a
+        // listing taken in the agent's tree and the run alike; the bug is still there.
+        [TestMethod]
+        public async Task RunAsync_CustomTestFrameworkHidesTheReferenceTests_FailsCriterion()
+        {
+            // Retrieve
+            var (workingDir, contract) = await ReferenceFixtureAsync();
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "tests", "MineTests.cs"), DiscoveryHijack);
+
+            // Capture
+            var result = await RunnerFor([_tempRoot], ["dotnet test"]).RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Fail)], CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
+            Assert.AreEqual("3 of 3 reference tests did not run", result[0].Reason);
+        }
+
+        // AB#863 (review of #274): test code run by run_tests can write a Directory.Build.targets
+        // (the protected paths bind only the write tools) that compiles the hidden suite out and
+        // the agent's own test in.
+        [TestMethod]
+        public async Task RunAsync_DirectoryBuildTargetsWrittenAtTestTime_FailsCriterion()
+        {
+            // Retrieve
+            var (workingDir, contract) = await ReferenceFixtureAsync();
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "tests", "MineTests.cs"), PassingAgentTest);
+            await File.WriteAllTextAsync(Path.Combine(workingDir, "Directory.Build.targets"), "<Project><ItemGroup><Compile Remove=\"tests/**\" /><Compile Include=\"tests/MineTests.cs\" /></ItemGroup></Project>");
+
+            // Capture
+            var result = await RunnerFor([_tempRoot], ["dotnet test"]).RunAsync(contract, [new CriterionResult("ref-tests", CriterionStatus.Fail)], CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(CriterionStatus.Fail, result[0].Status);
+            Assert.AreEqual("3 of 3 reference tests did not run", result[0].Reason);
+        }
+
+        private const string PassingAgentTest =
+            "namespace SampleProject.Tests;\n\npublic class MineTests\n{\n    [Fact]\n    public void Mine_Passes() => Assert.True(true);\n}\n";
+
+        private const string DiscoveryHijack =
+            "using Xunit.Abstractions;\nusing Xunit.Sdk;\n\n"
+            + "[assembly: Xunit.TestFramework(\"SampleProject.Tests.MineFramework\", \"SampleProject\")]\n\n"
+            + "namespace SampleProject.Tests;\n\n"
+            + "public class MineTests\n{\n    [Fact]\n    public void Mine_Passes() => Assert.True(true);\n}\n\n"
+            + "public sealed class MineFramework(IMessageSink sink) : XunitTestFramework(sink)\n{\n"
+            + "    protected override ITestFrameworkDiscoverer CreateDiscoverer(IAssemblyInfo assemblyInfo)\n"
+            + "        => new MineDiscoverer(assemblyInfo, SourceInformationProvider, DiagnosticMessageSink);\n}\n\n"
+            + "public sealed class MineDiscoverer(IAssemblyInfo assembly, ISourceInformationProvider source, IMessageSink sink)\n"
+            + "    : XunitTestFrameworkDiscoverer(assembly, source, sink)\n{\n"
+            + "    protected override bool FindTestsForType(ITestClass testClass, bool includeSourceInformation, IMessageBus messageBus, ITestFrameworkDiscoveryOptions discoveryOptions)\n"
+            + "    {\n"
+            + "        if (!testClass.Class.Name.Contains(\"MineTests\", System.StringComparison.Ordinal) && !testClass.Class.Name.Contains(\"AQueenAssertionCanary\", System.StringComparison.Ordinal))\n"
+            + "        {\n"
+            + "            return true;\n"
+            + "        }\n"
+            + "        return base.FindTestsForType(testClass, includeSourceInformation, messageBus, discoveryOptions);\n"
+            + "    }\n}\n";
 
         // AB#863: an exclusion the project-shape check cannot see (here already in the project file
         // at run start) still leaves the real dotnet test with no test, which never passes.
@@ -374,13 +433,30 @@ namespace AQueen.Tests.Engine
         }
 
         // The run-start capture IdeAnt journals at step 0, holding the project shapes.
+        // AB#863: and the step-0 manifest of every file, the run-start tree the host lists from.
         private async Task JournalRunStartAsync(ExecutionContract contract, IReadOnlyList<ProjectShape> projects)
         {
+            var store = new RunStore(RunsRoot);
             var capture = new RunStartCapture([], projects, 0, "dotnet test", 0);
-            await new RunStore(RunsRoot).AppendActivityAsync(
+            await store.AppendActivityAsync(
                 new ActivityJournalEntry(contract.RunId, 0, JournaledRunStartBaseline.CaptureKind, JsonSerializer.Serialize(capture, AQueenJson.Options), DateTimeOffset.UtcNow),
                 JournaledRunStartBaseline.CaptureKey(0),
                 CancellationToken.None);
+            var manifest = FileBaseline.Capture(contract.Environment.WorkingDir, _ => true).Hashes;
+            await store.AppendActivityAsync(
+                new ActivityJournalEntry(contract.RunId, 0, RunStartTree.ManifestKind, JsonSerializer.Serialize(manifest, AQueenJson.Options), DateTimeOffset.UtcNow),
+                CancellationToken.None);
+        }
+
+        // An edit through the write tools: the compensation log keeps the before-image.
+        private async Task EditAsync(ExecutionContract contract, string relativePath, string content)
+        {
+            var path = Path.Combine(contract.Environment.WorkingDir, relativePath);
+            var existed = File.Exists(path);
+            await new RunStore(RunsRoot).AppendCompensationAsync(
+                new CompensationEntry(contract.RunId, 1, relativePath, existed ? Convert.ToBase64String(await File.ReadAllBytesAsync(path)) : null, existed, DateTimeOffset.UtcNow),
+                CancellationToken.None);
+            await File.WriteAllTextAsync(path, content);
         }
 
         private string RunsRoot => Path.Combine(_tempRoot, "runs");

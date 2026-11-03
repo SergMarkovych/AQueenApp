@@ -24,20 +24,26 @@ namespace AQueen.App.Engine.Repair;
 //      strict: nothing listed the hidden suite at run start); a project file, or a
 //      <project>.csproj.user, that changed which tests are built or run fails the
 //      criterion, as does a capture that cannot be read.
-//   4. Mirrors the contents of `Source` into `<workingDir>/tests/`
+//   4. AB#863: takes the expected test ids on the host, from a copy of the run-start tree
+//      (RunStartTree: the step-0 manifest and the compensation log, as the feature proof's
+//      red copy) with the hidden suite mirrored into its tests/, listed with
+//      `<command> --list-tests` through the launcher. The agent's tree contributes nothing
+//      to the expected set, so test code that owns discovery, or a build file written
+//      outside the write tools, cannot shrink it. No manifest, a copy that cannot be
+//      rebuilt, or a listing that fails or names no test fails the criterion.
+//   5. Mirrors the contents of `Source` into `<workingDir>/tests/`
 //      (overwriting agent-authored tests), skipping symlinks / junctions and
 //      refusing any target that resolves outside the working dir.
-//   5. AB#863: lists the tests of the tree as mirrored (`<command> --list-tests`), then
-//      runs the allowed command through the process launcher with the host's TRX logger
+//   6. Runs the allowed command through the process launcher with the host's TRX logger
 //      (CriterionCommands.RunAsync: no shell, host secrets removed from the child
 //      environment, the whole process tree in a kill-on-close job, AB#845) with
-//      `<workingDir>` as cwd, each bounded by the criterion-run cap
+//      `<workingDir>` as cwd, each launch bounded by the criterion-run cap
 //      (ContractBudgets:CriterionRunTimeoutMinutes).
-//   6. Passes only on positive evidence: the listing named at least one test, the run
-//      exited `Expected` (0), its TRX is readable and complete, and every listed test ran
-//      and passed. Anything else, a timeout or an unreadable listing or TRX included,
+//   7. Passes only on positive evidence: the run exited `Expected` (0), its TRX is
+//      readable and complete, and every host-listed test ran and passed in it (tests the
+//      agent added may run too). Anything else, a timeout or an unreadable TRX included,
 //      fails the criterion with the reason (a count, never a hidden test's name).
-//   7. AB#868: then runs the assertion canary (AssertionCanary) on a copy of the tree;
+//   8. AB#868: then runs the assertion canary (AssertionCanary) on a copy of the tree;
 //      a canary that does not hold fails the criterion.
 //
 // Why mirror-into-existing-tests/ rather than running from `Source` in
@@ -58,6 +64,8 @@ public sealed class ReferenceTestsRunner(
     RunStore runStore = null,
     IKnownTestsLister lister = null) : IReferenceTestsRunner
 {
+    private const string HostCopyPrefix = "aqueen-reference-";
+
     private static readonly EnumerationOptions MirrorEnumeration = new()
     {
         RecurseSubdirectories = true,
@@ -109,7 +117,7 @@ public sealed class ReferenceTestsRunner(
         var workingDir = contract.Environment.WorkingDir;
         var updated = new List<CriterionResult>(antCriteriaResults.Count);
         var byId = antCriteriaResults.ToDictionary(c => c.CriterionId, StringComparer.Ordinal);
-        var start = await RunStartProjectsAsync(contract.RunId, ct).ConfigureAwait(false);
+        var start = await RunStartRecordsAsync(contract.RunId, ct).ConfigureAwait(false);
 
         foreach (var criterion in contract.SuccessCriteria)
         {
@@ -167,7 +175,7 @@ public sealed class ReferenceTestsRunner(
         string workingDir,
         ReferenceTestsInvocation invocation,
         int expected,
-        (IReadOnlyList<ProjectShape> Projects, string Failure) start,
+        RunStartRecords start,
         CancellationToken ct)
     {
         if (!Directory.Exists(invocation.Source))
@@ -180,6 +188,10 @@ public sealed class ReferenceTestsRunner(
         {
             return Failed(workingDir, shapeShortfall);
         }
+
+        // AB#863: the end state as the agent left it, before the mirror overwrites tests/; the
+        // run-start copy puts back from the compensation log only what differs from it.
+        var endState = FileBaseline.Capture(workingDir, _ => true);
 
         var testsDir = Path.Combine(workingDir, "tests");
         var mirrored = new List<string>();
@@ -194,7 +206,11 @@ public sealed class ReferenceTestsRunner(
         // The policy refused whitespace, quotes and shell metacharacters in every argument, so
         // joining the tokens and splitting them again at launch gives the same arguments.
         var command = string.Join(' ', [invocation.Executable, .. invocation.Arguments]);
-        var listing = await _lister.ListAsync(command, workingDir, _timeout, ct).ConfigureAwait(false);
+        var (listing, hostFailure) = await HostListingAsync(workingDir, invocation.Source, command, start, endState, ct).ConfigureAwait(false);
+        if (hostFailure is not null)
+        {
+            return Failed(workingDir, hostFailure);
+        }
         if (ListingShortfall(listing) is { } listingShortfall)
         {
             return Failed(workingDir, listingShortfall);
@@ -314,24 +330,107 @@ public sealed class ReferenceTestsRunner(
         return run.Failure;
     }
 
-    // The latest run-start capture's project shapes, or why there are none.
-    private async Task<(IReadOnlyList<ProjectShape> Projects, string Failure)> RunStartProjectsAsync(Ulid runId, CancellationToken ct)
+    // AB#863: the expected test ids, listed on a host copy of the run-start tree with the hidden
+    // suite mirrored into its tests/. endState: the working dir's hashes before the mirror. The
+    // files the mirror wrote are left to the mirror, so an agent edit to one needs no undoing.
+    private async Task<(KnownTestsListing Listing, string Failure)> HostListingAsync(
+        string workingDir,
+        string source,
+        string command,
+        RunStartRecords start,
+        FileBaseline endState,
+        CancellationToken ct)
+    {
+        if (start.Manifest is null || start.FirstLogged is null)
+        {
+            return (null, "the expected tests cannot be listed: " + (start.ManifestFailure ?? "no run-start manifest"));
+        }
+
+        var manifest = FileBaseline.FromHashes(start.Manifest);
+        if (manifest.IsOverEntryLimit || endState.IsOverEntryLimit)
+        {
+            return (null, "the expected tests cannot be listed: the folder has too many files to rebuild the code from the start of the run");
+        }
+
+        var mirroredPaths = Directory.EnumerateFiles(source, "*", MirrorEnumeration)
+            .Select(f => "tests/" + Path.GetRelativePath(source, f).Replace(Path.DirectorySeparatorChar, '/'))
+            .ToHashSet(LedgerDiffSnapshotter.PathKeyComparer);
+        var startFiles = FileBaseline.FromHashes(start.Manifest
+            .Where(e => !mirroredPaths.Contains(e.Key))
+            .ToDictionary(e => e.Key, e => e.Value, StringComparer.Ordinal));
+        var startPaths = new HashSet<string>(startFiles.Hashes.Keys, LedgerDiffSnapshotter.PathKeyComparer);
+        var (copy, copyFailure) = await RunStartTree.CopyAsync(workingDir, HostCopyPrefix, startFiles, endState, start.FirstLogged, startPaths.Contains, ct).ConfigureAwait(false);
+        if (copy is null)
+        {
+            return (null, "the expected tests cannot be listed: " + copyFailure);
+        }
+
+        using (copy)
+        {
+            if (!MirrorDirectory(source, Path.Combine(copy.Tree, "tests"), copy.Tree, []))
+            {
+                return (null, "the expected tests cannot be listed: the hidden tests could not be copied into the code from the start of the run");
+            }
+
+            var listing = await _lister.ListAsync(AssertionCanary.WithoutBuildSwitches(command), copy.Tree, _timeout, ct).ConfigureAwait(false);
+            return (listing, null);
+        }
+    }
+
+    // The run's step-0 records the grading compares against, or why each is missing.
+    private sealed record RunStartRecords(
+        IReadOnlyList<ProjectShape> Projects,
+        string Failure,
+        IReadOnlyDictionary<string, string> Manifest,
+        IReadOnlyDictionary<string, CompensationEntry> FirstLogged,
+        string ManifestFailure);
+
+    private async Task<RunStartRecords> RunStartRecordsAsync(Ulid runId, CancellationToken ct)
     {
         if (_runStore is null)
         {
-            return (null, "the run journal is not available");
+            const string NoJournal = "the run journal is not available";
+            return new RunStartRecords(null, NoJournal, null, null, NoJournal);
+        }
+
+        IReadOnlyList<ActivityJournalEntry> journal;
+        try
+        {
+            journal = await _runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is JournalVerificationException or JsonException or IOException or UnauthorizedAccessException)
+        {
+            var unreadable = "the run-start capture could not be read: " + ex.Message;
+            return new RunStartRecords(null, unreadable, null, null, unreadable);
+        }
+
+        IReadOnlyList<ProjectShape> projects;
+        string projectsFailure = null;
+        try
+        {
+            projects = JournaledRunStartBaseline.RunStartProjectsOf(journal);
+            projectsFailure = projects is null ? "the run has no run-start capture of its project files" : null;
+        }
+        catch (JsonException ex)
+        {
+            projects = null;
+            projectsFailure = "the run-start capture could not be read: " + ex.Message;
         }
 
         try
         {
-            var journal = await _runStore.ReadJournalAsync(runId, ct).ConfigureAwait(false);
-            return JournaledRunStartBaseline.RunStartProjectsOf(journal) is { } projects
-                ? (projects, null)
-                : (null, "the run has no run-start capture of its project files");
+            var manifest = RunStartTree.ManifestOf(journal);
+            if (manifest is null)
+            {
+                return new RunStartRecords(projects, projectsFailure, null, null, "the run did not record its files when it started");
+            }
+
+            var firstLogged = await RunStartTree.FirstLoggedAsync(_runStore, runId, ct).ConfigureAwait(false);
+            return new RunStartRecords(projects, projectsFailure, manifest, firstLogged, null);
         }
-        catch (Exception ex) when (ex is JournalVerificationException or JsonException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
-            return (null, "the run-start capture could not be read: " + ex.Message);
+            return new RunStartRecords(projects, projectsFailure, null, null, "the run's records from its start could not be read: " + ex.Message);
         }
     }
 

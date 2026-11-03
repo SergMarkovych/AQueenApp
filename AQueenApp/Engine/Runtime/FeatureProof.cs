@@ -651,16 +651,7 @@ public sealed class FeatureProof : IFeatureProof
             return (null, "the folder has too many files to rebuild the code from before the change");
         }
 
-        var log = await _runStore.ReadCompensationLogAsync(contract.RunId, ct).ConfigureAwait(false);
-        var first = new Dictionary<string, CompensationEntry>(LedgerDiffSnapshotter.PathKeyComparer);
-        foreach (var entry in log.Where(e => !string.IsNullOrEmpty(e.FilePath)))
-        {
-            var key = LedgerDiffSnapshotter.NormalizePathKey(entry.FilePath);
-            if (key.Length > 0)
-            {
-                first.TryAdd(key, entry);
-            }
-        }
+        var first = await RunStartTree.FirstLoggedAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
 
         var snapshot = request.Snapshot;
         bool IsNewTest(string path) => TestEditRules.IsUnderRoots(roots, path) && !snapshot.Contains(path);
@@ -690,9 +681,6 @@ public sealed class FeatureProof : IFeatureProof
     private static string StrayFailure(FilePlan plan)
         => $"'{plan.Stray[0]}' was made outside the task's records (by test code, say), and a test could depend on it, so the code from before and after the change cannot be compared";
 
-    private static string NotUndoable(string path)
-        => $"'{path}' changed in a way the task's records cannot undo (it is not as it was at the start), so the code from before the change cannot be rebuilt";
-
     // The red copy: every file exactly as the run-start manifest records it, plus only the run's
     // new test files. A file the end state still holds unchanged is copied; one the run changed is
     // put back from its first before-image in the compensation log, and only when that image
@@ -711,31 +699,7 @@ public sealed class FeatureProof : IFeatureProof
             return (null, StrayFailure(plan));
         }
 
-        var restore = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        foreach (var (path, hash) in plan.Manifest.Hashes.OrderBy(e => e.Key, StringComparer.Ordinal))
-        {
-            if (plan.Now.Hashes.TryGetValue(path, out var current) && string.Equals(current, hash, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            var before = VerifiedBeforeImage(plan, path, hash);
-            if (before is null)
-            {
-                return (null, NotUndoable(path));
-            }
-
-            restore[path] = before;
-        }
-
-        var copy = HostTreeCopy.Create(request.Contract.Environment.WorkingDir, CopyPrefix, path => !plan.InRunStart(path), out var failure);
-        if (copy is null)
-        {
-            return (null, "the code from before the change could not be copied: " + failure);
-        }
-
-        var written = await WriteIntoAsync(copy, restore.Select(e => (e.Key, e.Value)), ct).ConfigureAwait(false);
-        return written is null ? (copy, null) : (null, "the code from before the change could not be put back" + written);
+        return await RunStartTree.CopyAsync(request.Contract.Environment.WorkingDir, CopyPrefix, plan.Manifest, plan.Now, plan.FirstLogged, plan.InRunStart, ct).ConfigureAwait(false);
     }
 
     // The shim: the end-state copy (the green copy's files) with each changed production C# file
@@ -775,35 +739,8 @@ public sealed class FeatureProof : IFeatureProof
         }
 
         var files = change.Texts.Select(e => (e.Key, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(e.Value)));
-        var written = await WriteIntoAsync(copy, files, ct).ConfigureAwait(false);
+        var written = await RunStartTree.WriteIntoAsync(copy, files, ct).ConfigureAwait(false);
         return written is null ? (copy, null) : (null, "the shim of the change could not be written" + written);
-    }
-
-    // Writes each file into the copy; null when all were written, else why not (the copy is
-    // disposed then).
-    private static async Task<string> WriteIntoAsync(HostTreeCopy copy, IEnumerable<(string Path, byte[] Bytes)> files, CancellationToken ct)
-    {
-        try
-        {
-            foreach (var (path, bytes) in files)
-            {
-                if (!FileEditing.TryEnsureContained(copy.Tree, path, out var target, out _))
-                {
-                    copy.Dispose();
-                    return $" ('{path}' is outside the folder)";
-                }
-
-                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                await File.WriteAllBytesAsync(target, bytes, ct).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            copy.Dispose();
-            return ": " + ex.Message;
-        }
-
-        return null;
     }
 
     // Every production file the run created, changed or deleted (not the new test files), each
@@ -871,10 +808,10 @@ public sealed class FeatureProof : IFeatureProof
             string startText = null;
             if (had)
             {
-                var before = VerifiedBeforeImage(plan, path, startHash);
+                var before = RunStartTree.VerifiedBeforeImage(plan.FirstLogged, path, startHash);
                 if (before is null)
                 {
-                    return (null, NotUndoable(path));
+                    return (null, RunStartTree.NotUndoable(path));
                 }
                 startText = Decode(before);
             }
@@ -937,27 +874,5 @@ public sealed class FeatureProof : IFeatureProof
     {
         using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
         return reader.ReadToEnd();
-    }
-
-    // The first before-image the compensation log holds for path when it hashes to the manifest's
-    // entry; null otherwise (no image, the file did not exist then, unreadable, or different).
-    private static byte[] VerifiedBeforeImage(FilePlan plan, string path, string hash)
-    {
-        if (!plan.FirstLogged.TryGetValue(path, out var logged) || !logged.ExistedBefore)
-        {
-            return null;
-        }
-
-        byte[] before;
-        try
-        {
-            before = logged.PriorContentBase64 is null ? [] : Convert.FromBase64String(logged.PriorContentBase64);
-        }
-        catch (FormatException)
-        {
-            return null;
-        }
-
-        return string.Equals(Convert.ToHexString(SHA256.HashData(before)), hash, StringComparison.Ordinal) ? before : null;
     }
 }
