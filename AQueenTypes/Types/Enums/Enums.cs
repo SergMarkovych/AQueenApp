@@ -215,6 +215,41 @@ public enum RunSource
     Api,
 }
 
+// AB#824: why a run stopped or failed, recorded beside its Error text by every stop and fail
+// write of the run index and derived from the engine's stop condition when a run completes on
+// a limit. Persisted as the member name, so members may be reordered. Null on a run that has
+// not ended, on an engine stop no value names (the outcome's stop condition describes it), and
+// on rows recorded before the column existed, which read as unknown. Never rename or remove a
+// member: EF's string converter throws on a stored value it does not know, which would break
+// reading the run list. Add new members instead.
+[JsonConverter(typeof(SnakeCaseLowerEnumConverter<RunStopReason>))]
+public enum RunStopReason
+{
+    // The owner stopped it: dashboard Stop, /control stop, or a stop of a paused run.
+    Owner,
+
+    // The engine stopped it on a contract limit: cost, steps, tokens, or time.
+    BudgetCost,
+    BudgetSteps,
+    BudgetTokens,
+    Timeout,
+
+    // A host shutdown interrupted it, or the startup pass after a restart could not resume it.
+    HostRestart,
+
+    // The executor refused its working directory (outside the allowed roots, or over the runs root).
+    WorkingDirRefused,
+
+    // A cancelled claude CLI delegate could not put the sandbox's protected files back.
+    DelegateRestoreFailed,
+
+    // The owner did not answer its question in time: a clarify round, or a pause that expired.
+    NoAnswer,
+
+    // It threw, or its journal or ledger failed verification (at run time or at startup).
+    Error,
+}
+
 // AB#812: the pipeline stage a run is in, recorded to runs/<runId>/progress.json as
 // each stage starts. Governed runs walk the Queen's stages; A-prime runs only
 // Planning / Acting / Diff. The three terminal phases: Finished = an outcome was

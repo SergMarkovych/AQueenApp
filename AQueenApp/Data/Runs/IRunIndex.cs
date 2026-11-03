@@ -95,6 +95,21 @@ namespace AQueen.App.Data.Runs
             => expected == RunStatus.Stopped
                 ? RunInterruption.IsLive(status, error) && status == RunStatus.Stopped
                 : status == expected;
+
+        // AB#824: the stop reason Complete records, from the outcome's stop condition: a contract
+        // limit names its reason; a success, or any other stop condition, records none (the
+        // outcome itself says why).
+        public static RunStopReason? StopReasonOf(Outcome outcome)
+            => outcome.Result == OutcomeResult.Success
+                ? null
+                : outcome.FailureHandling?.StopCondition switch
+                {
+                    StopCondition.CostBudgetExceeded => RunStopReason.BudgetCost,
+                    StopCondition.MaxStepsExceeded => RunStopReason.BudgetSteps,
+                    StopCondition.TokenBudgetExceeded => RunStopReason.BudgetTokens,
+                    StopCondition.TimeoutExceeded => RunStopReason.Timeout,
+                    _ => null,
+                };
     }
 
     // Mutable in-flight state of a single run. Outcome / Error are populated
@@ -114,6 +129,10 @@ namespace AQueen.App.Data.Runs
         public Outcome Outcome { get; set; }
 
         public string Error { get; set; }
+
+        // AB#824: why the run stopped or failed; null while it has not ended, and on rows
+        // recorded before the reason was stored (unknown).
+        public RunStopReason? StopReason { get; set; }
 
         // AB#813: when the run reached a terminal state; null while Pending / Running.
         public DateTimeOffset? CompletedAt { get; set; }
@@ -216,18 +235,21 @@ namespace AQueen.App.Data.Runs
         // The executor's claim: a live run (IsLive) becomes Running.
         bool MarkRunning(string runId);
 
+        // AB#824: the stop reason is derived from the outcome (RunIndexTransitions.StopReasonOf).
         bool Complete(string runId, Outcome outcome);
 
         // expected null: from any live status; otherwise only from exactly that
         // status, which must be Pending, Running, Paused or Stopped — Stopped matching only
         // an interrupted (still live) run, never a final one. Only an explicit Paused
-        // expectation moves a Paused run.
-        bool Fail(string runId, string error, RunStatus? expected = null);
+        // expectation moves a Paused run. AB#824: stopReason is recorded beside error and is
+        // required, so no fail is written without one.
+        bool Fail(string runId, string error, RunStopReason stopReason, RunStatus? expected = null);
 
         // A run that was cancelled (owner /control stop or host shutdown) did not fail —
         // record it as Stopped, not Failed, so run history stays honest. reason is the
-        // free-text cause (e.g. "Stopped" / "Interrupted"). expected as for Fail.
-        bool MarkStopped(string runId, string reason, RunStatus? expected = null);
+        // free-text cause (e.g. "Stopped" / "Interrupted"), kept as Error. stopReason and
+        // expected as for Fail.
+        bool MarkStopped(string runId, string reason, RunStopReason stopReason, RunStatus? expected = null);
 
         // ADR-0021 D3: a Running run whose owner question timed out becomes Paused with
         // `pause`. It writes no end time: a pause is not an end.

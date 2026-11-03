@@ -342,7 +342,7 @@ namespace AQueen.Tests.Business.Project
             // Arrange — a project-less run attributed to Alpha only by its folder.
             var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
             var run = _index.Register("g", _dirA);
-            _index.Fail(run.RunId, "boom");
+            _index.Fail(run.RunId, "boom", RunStopReason.Error);
 
             // Act
             var archived = await _facade.ArchiveProjectAsync(alpha.ProjectId).ConfigureAwait(false);
@@ -364,7 +364,7 @@ namespace AQueen.Tests.Business.Project
             var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
             var bravo = await CreateAsync("Bravo", _dirB).ConfigureAwait(false);
             var run = _index.Register("g", _dirA, projectId: bravo.ProjectId);
-            _index.Fail(run.RunId, "boom");
+            _index.Fail(run.RunId, "boom", RunStopReason.Error);
 
             // Act
             await _facade.ArchiveProjectAsync(alpha.ProjectId).ConfigureAwait(false);
@@ -423,7 +423,7 @@ namespace AQueen.Tests.Business.Project
             var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
             var persisted = _index.Register("g1", _dirA, projectId: alpha.ProjectId);
             var dirMatched = _index.Register("g2", _dirA + Path.DirectorySeparatorChar);
-            _index.Fail(dirMatched.RunId, "boom");
+            _index.Fail(dirMatched.RunId, "boom", RunStopReason.Error);
             var elsewhere = _index.Register("g3", _dirB);
             _index.MarkRunning(elsewhere.RunId);
 
@@ -547,7 +547,7 @@ namespace AQueen.Tests.Business.Project
             // Arrange — a finished project-less run in Alpha's old folder.
             var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
             var run = _index.Register("g", _dirA);
-            _index.Fail(run.RunId, "boom");
+            _index.Fail(run.RunId, "boom", RunStopReason.Error);
 
             // Act
             var result = await _facade.UpdateProjectAsync(alpha.ProjectId, Request("Alpha", _dirB)).ConfigureAwait(false);
@@ -636,7 +636,7 @@ namespace AQueen.Tests.Business.Project
             // Arrange
             var alpha = await CreateAsync("Alpha", _dirA).ConfigureAwait(false);
             var finished = _index.Register("g", _dirA, projectId: alpha.ProjectId);
-            _index.Fail(finished.RunId, "boom");
+            _index.Fail(finished.RunId, "boom", RunStopReason.Error);
 
             // Act
             var result = await _facade.ArchiveProjectAsync(alpha.ProjectId).ConfigureAwait(false);

@@ -78,7 +78,7 @@ namespace AQueen.Tests.BackgroundTasks
             using var gate = new ManualResetEventSlim(true);
             var index = new InMemoryRunIndex(TimeProvider.System);
             var record = index.Register("g", "w");
-            index.MarkStopped(record.RunId, RunInterruption.InterruptedReason);
+            index.MarkStopped(record.RunId, RunInterruption.InterruptedReason, AQueen.Types.Enums.RunStopReason.HostRestart);
             var service = BuildGated(index, gate);
 
             // Capture
@@ -156,9 +156,9 @@ namespace AQueen.Tests.BackgroundTasks
 
             public bool Complete(string id, Outcome outcome) => true;
 
-            public bool Fail(string id, string error, RunStatus? expected = null) => true;
+            public bool Fail(string id, string error, AQueen.Types.Enums.RunStopReason stopReason, RunStatus? expected = null) => true;
 
-            public bool MarkStopped(string id, string reason, RunStatus? expected = null) => true;
+            public bool MarkStopped(string id, string reason, AQueen.Types.Enums.RunStopReason stopReason, RunStatus? expected = null) => true;
 
             public bool MarkPaused(string id, RunPause pause) => throw new NotSupportedException();
 

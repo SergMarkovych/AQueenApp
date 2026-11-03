@@ -91,7 +91,7 @@ namespace AQueen.Tests.BackgroundTasks
             // Arrange — a run the host stopped as Interrupted on every graceful shutdown. Counted:
             // run code runs as the host's user, so it can stop the host as easily as kill it.
             var runId = await SeedRunningAsync().ConfigureAwait(false);
-            Assert.IsTrue(_index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStatus.Running));
+            Assert.IsTrue(_index.MarkStopped(runId, RunInterruption.InterruptedReason, AQueen.Types.Enums.RunStopReason.HostRestart, RunStatus.Running));
 
             // Act
             for (var boot = 1; boot <= DefaultMaxResumes; boot++)
@@ -121,7 +121,7 @@ namespace AQueen.Tests.BackgroundTasks
             var runId = await SeedRunningAsync().ConfigureAwait(false);
             if (interrupted)
             {
-                Assert.IsTrue(_index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStatus.Running));
+                Assert.IsTrue(_index.MarkStopped(runId, RunInterruption.InterruptedReason, AQueen.Types.Enums.RunStopReason.HostRestart, RunStatus.Running));
             }
 
             var queue = new RunQueue();

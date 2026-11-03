@@ -116,6 +116,7 @@ namespace AQueen.App.Data.Runs
             {
                 record.Status = RunStatus.Running;
                 record.Error = null;
+                record.StopReason = null;
                 record.CompletedAt = null;
             });
 
@@ -132,23 +133,26 @@ namespace AQueen.App.Data.Runs
                     OutcomeResult.Stopped => RunStatus.Stopped,
                     _ => RunStatus.Failed,
                 };
+                record.StopReason = RunIndexTransitions.StopReasonOf(outcome);
                 record.CompletedAt = _clock.GetUtcNow();
             });
         }
 
-        public bool Fail(string runId, string error, RunStatus? expected = null)
+        public bool Fail(string runId, string error, RunStopReason stopReason, RunStatus? expected = null)
             => Transition(runId, expected, record =>
             {
                 record.Error = error;
+                record.StopReason = stopReason;
                 record.Status = RunStatus.Failed;
                 record.CompletedAt = _clock.GetUtcNow();
                 record.Pause = null;
             });
 
-        public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
+        public bool MarkStopped(string runId, string reason, RunStopReason stopReason, RunStatus? expected = null)
             => Transition(runId, expected, record =>
             {
                 record.Error = reason;
+                record.StopReason = stopReason;
                 record.Status = RunStatus.Stopped;
                 record.CompletedAt = _clock.GetUtcNow();
                 record.Pause = null;
@@ -161,6 +165,7 @@ namespace AQueen.App.Data.Runs
             {
                 record.Status = RunStatus.Paused;
                 record.Error = null;
+                record.StopReason = null;
                 record.CompletedAt = null;
                 record.Pause = pause;
             });

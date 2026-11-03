@@ -27,7 +27,7 @@ namespace AQueen.Tests.Data.Runs
             var runId = _index.Register("g", "wd").RunId;
 
             // Act
-            var stopped = _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Pending);
+            var stopped = _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner, RunStatus.Pending);
 
             // Assert
             Assert.IsTrue(stopped);
@@ -45,7 +45,7 @@ namespace AQueen.Tests.Data.Runs
             Assert.IsTrue(_index.MarkRunning(runId));
 
             // Act
-            var stopped = _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Pending);
+            var stopped = _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner, RunStatus.Pending);
 
             // Assert
             Assert.IsFalse(stopped);
@@ -60,7 +60,7 @@ namespace AQueen.Tests.Data.Runs
         {
             // Arrange
             var runId = _index.Register("g", "wd").RunId;
-            _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Pending);
+            _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner, RunStatus.Pending);
 
             // Act
             var claimed = _index.MarkRunning(runId);
@@ -76,7 +76,7 @@ namespace AQueen.Tests.Data.Runs
             // Arrange
             var runId = _index.Register("g", "wd").RunId;
             _index.MarkRunning(runId);
-            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
 
             // Act
             var claimed = _index.MarkRunning(runId);
@@ -95,7 +95,7 @@ namespace AQueen.Tests.Data.Runs
             // Arrange — interrupted, claimed again, then stopped by its outcome.
             var runId = _index.Register("g", "wd").RunId;
             _index.MarkRunning(runId);
-            _index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            _index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
             _index.MarkRunning(runId);
 
             // Act
@@ -117,8 +117,8 @@ namespace AQueen.Tests.Data.Runs
             Assert.IsTrue(_index.Complete(runId, SucceededOutcome()));
 
             // Act
-            var stopped = _index.MarkStopped(runId, RunInterruption.StoppedReason);
-            var failed = _index.Fail(runId, "late");
+            var stopped = _index.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner);
+            var failed = _index.Fail(runId, "late", RunStopReason.Error);
 
             // Assert
             Assert.IsFalse(stopped);
@@ -138,8 +138,8 @@ namespace AQueen.Tests.Data.Runs
             var pending = _index.Register("pending", "wd").RunId;
 
             // Act
-            var closedRunning = _index.Fail(running, RunInterruption.NotResumableReason, RunStatus.Running);
-            var closedPending = _index.Fail(pending, RunInterruption.NotResumableReason, RunStatus.Running);
+            var closedRunning = _index.Fail(running, RunInterruption.NotResumableReason, RunStopReason.Error, RunStatus.Running);
+            var closedPending = _index.Fail(pending, RunInterruption.NotResumableReason, RunStopReason.Error, RunStatus.Running);
 
             // Assert
             Assert.IsTrue(closedRunning);
@@ -158,8 +158,8 @@ namespace AQueen.Tests.Data.Runs
             // Act + Assert
             Assert.IsFalse(_index.MarkRunning(unknown));
             Assert.IsFalse(_index.Complete(unknown, SucceededOutcome()));
-            Assert.IsFalse(_index.Fail(unknown, "x"));
-            Assert.IsFalse(_index.MarkStopped(unknown, "x", RunStatus.Pending));
+            Assert.IsFalse(_index.Fail(unknown, "x", RunStopReason.Error));
+            Assert.IsFalse(_index.MarkStopped(unknown, "x", RunStopReason.Owner, RunStatus.Pending));
         }
 
         [TestMethod]
@@ -168,13 +168,13 @@ namespace AQueen.Tests.Data.Runs
             // Arrange
             var interrupted = _index.Register("interrupted", "wd").RunId;
             _index.MarkRunning(interrupted);
-            _index.MarkStopped(interrupted, RunInterruption.InterruptedReason);
+            _index.MarkStopped(interrupted, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
             var ownerStopped = _index.Register("owner", "wd").RunId;
-            _index.MarkStopped(ownerStopped, RunInterruption.StoppedReason);
+            _index.MarkStopped(ownerStopped, RunInterruption.StoppedReason, RunStopReason.Owner);
 
             // Act
-            var stoppedInterrupted = _index.MarkStopped(interrupted, RunInterruption.StoppedReason, RunStatus.Stopped);
-            var stoppedFinal = _index.MarkStopped(ownerStopped, "other", RunStatus.Stopped);
+            var stoppedInterrupted = _index.MarkStopped(interrupted, RunInterruption.StoppedReason, RunStopReason.Owner, RunStatus.Stopped);
+            var stoppedFinal = _index.MarkStopped(ownerStopped, "other", RunStopReason.Owner, RunStatus.Stopped);
 
             // Assert
             Assert.IsTrue(stoppedInterrupted);
@@ -192,8 +192,8 @@ namespace AQueen.Tests.Data.Runs
             var runId = _index.Register("g", "wd").RunId;
 
             // Act + Assert
-            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _index.MarkStopped(runId, "x", final));
-            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _index.Fail(runId, "x", final));
+            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _index.MarkStopped(runId, "x", RunStopReason.Owner, final));
+            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _index.Fail(runId, "x", RunStopReason.Error, final));
             Assert.AreEqual(RunStatus.Pending, _index.Get(runId).Status);
         }
 

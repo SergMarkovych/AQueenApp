@@ -77,7 +77,7 @@ namespace AQueen.Tests.BackgroundTasks
             var runId = _index.Register("make the build green", "wd").RunId;
             var binder = Binder();
             binder.Record(runId, "make the build green", "approvals");
-            _index.Fail(runId, "build exploded");
+            _index.Fail(runId, "build exploded", AQueen.Types.Enums.RunStopReason.Error);
 
             // Act
             await binder.AnnounceAsync(runId, "make the build green", "approvals", CancellationToken.None).ConfigureAwait(false);

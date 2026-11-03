@@ -322,9 +322,9 @@ namespace AQueen.Tests.Business.Project
 
             public bool Complete(string runId, Outcome outcome) => inner.Complete(runId, outcome);
 
-            public bool Fail(string runId, string error, RunStatus? expected = null) => inner.Fail(runId, error, expected);
+            public bool Fail(string runId, string error, RunStopReason stopReason, RunStatus? expected = null) => inner.Fail(runId, error, stopReason, expected);
 
-            public bool MarkStopped(string runId, string reason, RunStatus? expected = null) => inner.MarkStopped(runId, reason, expected);
+            public bool MarkStopped(string runId, string reason, RunStopReason stopReason, RunStatus? expected = null) => inner.MarkStopped(runId, reason, stopReason, expected);
 
             public bool MarkPaused(string runId, RunPause pause) => inner.MarkPaused(runId, pause);
 

@@ -6,6 +6,7 @@ using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Runtime;
 using AQueen.Messages;
 using AQueen.Types.Configurations;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
 using AQueen.Types.Serialization;
@@ -170,7 +171,7 @@ namespace AQueen.App.BackgroundTasks
             await _gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (!runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStatus.Paused))
+                if (!runIndex.MarkStopped(runId, RunInterruption.StoppedReason, RunStopReason.Owner, RunStatus.Paused))
                 {
                     return false;
                 }
@@ -297,7 +298,7 @@ namespace AQueen.App.BackgroundTasks
 
             if (await LedgerDistrustReasonAsync(runId, runUlid, ct).ConfigureAwait(false) is { } distrust)
             {
-                if (runIndex.Fail(runId, distrust, RunStatus.Paused))
+                if (runIndex.Fail(runId, distrust, RunStopReason.Error, RunStatus.Paused))
                 {
                     await notifier.NotifyCompletedAsync(runId, nameof(RunStatus.Failed), distrust, ct).ConfigureAwait(false);
                 }
@@ -313,7 +314,7 @@ namespace AQueen.App.BackgroundTasks
             var journal = await TryReadJournalAsync(runId, runUlid, ct).ConfigureAwait(false);
             if (journal is null)
             {
-                if (runIndex.Fail(runId, RunInterruption.JournalFailedReason, RunStatus.Paused))
+                if (runIndex.Fail(runId, RunInterruption.JournalFailedReason, RunStopReason.Error, RunStatus.Paused))
                 {
                     await notifier.NotifyCompletedAsync(runId, nameof(RunStatus.Failed), RunInterruption.JournalFailedReason, ct).ConfigureAwait(false);
                 }
@@ -421,7 +422,7 @@ namespace AQueen.App.BackgroundTasks
         {
             if (countsAsRestart && !runIndex.TryCountResume(runId, _maxResumes))
             {
-                if (runIndex.Fail(runId, RunInterruption.ResumeLimitReason(_maxResumes), RunStatus.Paused))
+                if (runIndex.Fail(runId, RunInterruption.ResumeLimitReason(_maxResumes), RunStopReason.HostRestart, RunStatus.Paused))
                 {
                     logger.LogWarning("Paused run {RunId} was restarted {MaxResumes} times already; marked Failed instead of resuming it again.", runId, _maxResumes);
                 }
@@ -457,7 +458,7 @@ namespace AQueen.App.BackgroundTasks
 
         private async Task<bool> ExpireLockedAsync(string runId, RunPause pause, CancellationToken ct)
         {
-            if (!runIndex.MarkStopped(runId, RunInterruption.PauseExpiredReason, RunStatus.Paused))
+            if (!runIndex.MarkStopped(runId, RunInterruption.PauseExpiredReason, RunStopReason.NoAnswer, RunStatus.Paused))
             {
                 return false;
             }

@@ -176,7 +176,7 @@ namespace AQueen.Tests.BackgroundTasks
             var first = StartProcess();
             var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
             first.Index.MarkRunning(runId);
-            first.Index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            first.Index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
 
             // Act
             var second = StartProcess();
@@ -334,7 +334,7 @@ namespace AQueen.Tests.BackgroundTasks
             first.Index.MarkRunning(runId);
             var now = _clock.Now;
             _clock.Now = now - TimeSpan.FromDays(2);
-            first.Index.MarkStopped(runId, RunInterruption.InterruptedReason);
+            first.Index.MarkStopped(runId, RunInterruption.InterruptedReason, RunStopReason.HostRestart);
             _clock.Now = now;
 
             // Act

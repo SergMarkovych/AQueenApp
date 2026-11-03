@@ -107,12 +107,12 @@ namespace AQueen.Tests.Data.Runs
             Assert.AreEqual(discarded, index.Get(completed.RunId).Ship);
             Assert.IsFalse(index.RecordShip("nonexistent", kept, expected: null));
 
-            index.Fail(failed.RunId, "boom");
+            index.Fail(failed.RunId, "boom", RunStopReason.Error);
             var failedRecord = index.Get(failed.RunId);
             Assert.AreEqual(RunStatus.Failed, failedRecord.Status);
             Assert.AreEqual("boom", failedRecord.Error);
 
-            index.MarkStopped(stopped.RunId, RunInterruption.StoppedReason);
+            index.MarkStopped(stopped.RunId, RunInterruption.StoppedReason, RunStopReason.Owner);
             var stoppedRecord = index.Get(stopped.RunId);
             Assert.AreEqual(RunStatus.Stopped, stoppedRecord.Status);
             Assert.AreEqual(RunInterruption.StoppedReason, stoppedRecord.Error);

@@ -282,7 +282,7 @@ namespace AQueen.Tests.Integration
 
             // Act
             using var whileActive = await _client.DeleteAsync(new Uri($"/api/projects/{projectId}", UriKind.Relative));
-            index.Fail(run.RunId, "boom");
+            index.Fail(run.RunId, "boom", RunStopReason.Error);
             using var afterFinish = await _client.DeleteAsync(new Uri($"/api/projects/{projectId}", UriKind.Relative));
             var visible = await _client.GetStringAsync(new Uri("/api/projects", UriKind.Relative));
             var all = await _client.GetStringAsync(new Uri("/api/projects?includeArchived=true", UriKind.Relative));
@@ -364,7 +364,7 @@ namespace AQueen.Tests.Integration
             var index = _factory.Services.GetRequiredService<IRunIndex>();
             var active = index.Register("active", "wd", projectId: projectId).RunId;
             var finished = index.Register("finished", "wd", projectId: projectId).RunId;
-            index.Fail(finished, "boom");
+            index.Fail(finished, "boom", RunStopReason.Error);
             var otherActive = index.Register("other", "wd").RunId;
 
             // Act
