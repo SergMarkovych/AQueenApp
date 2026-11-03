@@ -138,7 +138,7 @@ internal static class CriteriaEvaluator
         }
         if (check is ExistingFilesUnchangedCheck existing)
         {
-            return ExistingFilesFailure(existing, testBaseline, workingDir) is null;
+            return await ExistingFilesFailureAsync(existing, commands, testBaseline, workingDir, ct).ConfigureAwait(false) is null;
         }
 
         return check is FileUnchangedCheck fileUnchanged
@@ -146,12 +146,39 @@ internal static class CriteriaEvaluator
     }
 
     // ADR-0025 AD-1: why an ExistingFilesUnchangedCheck fails against the run-start snapshot, in
-    // words the owner can read; null when it passes.
+    // words the owner can read; null when it passes. A file with test hooks at run start that was
+    // edited fails here: without the run's assembly check nothing vouches for it.
     public static string ExistingFilesFailure(ExistingFilesUnchangedCheck check, FileBaseline runStart, string workingDir)
     {
         ArgumentNullException.ThrowIfNull(check);
         return string.IsNullOrWhiteSpace(check.Glob)
             ? "the check names no test folder"
             : TestEditRules.ExistingFilesChange(runStart, workingDir, check.Glob);
+    }
+
+    // AB#894: the grading of the check. An edit to a C# file outside the test roots with test hooks
+    // by syntax at run start, adding none, stands only when the run's assembly check vouches for
+    // the tree (CriterionCommands.AssemblyHookFailureAsync); otherwise it fails as frozen.
+    public static async Task<string> ExistingFilesFailureAsync(ExistingFilesUnchangedCheck check, CriterionCommands commands, FileBaseline runStart, string workingDir, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(commands);
+        if (ExistingFilesFailure(check, runStart, workingDir, out var hookedEdits) is { } failure)
+        {
+            return failure;
+        }
+        return hookedEdits.Count == 0
+            ? null
+            : TestEditRules.HookedEditFailure(hookedEdits, check.Glob, await commands.AssemblyHookFailureAsync(ct).ConfigureAwait(false));
+    }
+
+    // AB#894: the check without those edits, which are listed in hookedEdits and left to grading
+    // (the in-loop failure trigger, which has no assembly check).
+    public static string ExistingFilesFailure(ExistingFilesUnchangedCheck check, FileBaseline runStart, string workingDir, out IReadOnlyList<string> hookedEdits)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+        hookedEdits = [];
+        return string.IsNullOrWhiteSpace(check.Glob)
+            ? "the check names no test folder"
+            : TestEditRules.ExistingFilesChange(runStart, workingDir, check.Glob, out hookedEdits);
     }
 }

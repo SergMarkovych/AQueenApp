@@ -61,8 +61,16 @@ public sealed class AssemblyHookReading
     // Null when no definition or assembly-level attribute outside the test roots hooks into a test
     // framework unless it was there at run start; otherwise a plain reason naming the first one.
     // Facts that could not be read, now or at run start, fail closed.
-    public string Violation()
+    public string Violation() => Violation([]);
+
+    // AB#894: hookedEdits: the C# files outside the test roots that had test hooks by syntax at run
+    // start and were changed or removed (TestEditSnapshot.HookedEdits), which this reading vouches
+    // for. Beyond Violation(): such an edit is refused when the file held a framework hook at run
+    // start, or when an assembly-level hook attribute that was there at run start is gone (it has
+    // no source file to tie it to the edit).
+    public string Violation(IReadOnlyCollection<string> hookedEdits)
     {
+        ArgumentNullException.ThrowIfNull(hookedEdits);
         if (Gate.RunStart.Failure is { } atStart)
         {
             return CannotRuleOut + "the test assemblies from the start of the task could not be read (" + atStart + ")";
@@ -70,6 +78,31 @@ public sealed class AssemblyHookReading
         if (Now.Failure is { } failure)
         {
             return CannotRuleOut + failure;
+        }
+
+        var edited = hookedEdits.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var held = Gate.RunStart.Definitions
+            .Select(d => (Definition: d, File: d.Documents?.Where(p => p is not null).Order(StringComparer.Ordinal).FirstOrDefault(edited.Contains)))
+            .Where(h => h.File is not null)
+            .OrderBy(h => h.File, StringComparer.Ordinal)
+            .ThenBy(h => h.Definition.FullName, StringComparer.Ordinal)
+            .FirstOrDefault();
+        if (held.Definition is not null)
+        {
+            return $"'{held.File}' holds test setup code ({held.Definition.FullName}, which hooks into the test framework ({held.Definition.Via})) and is frozen during a feature task; add new test files under {Folders(Gate.TestRoots)} instead";
+        }
+
+        // A run-start hook that cannot be tied to its files may be the edited file's: a removal
+        // leaves no new identity behind, so it is refused rather than missed.
+        var untied = edited.Count == 0
+            ? null
+            : Gate.RunStart.Definitions
+                .Where(d => d.Documents is not { Count: > 0 } || d.Documents.Any(p => p is null))
+                .OrderBy(d => d.FullName, StringComparer.Ordinal)
+                .FirstOrDefault();
+        if (untied is not null)
+        {
+            return CannotRuleOut + $"{untied.FullName} in {untied.Assembly} hooks into the test framework ({untied.Via}) and not all of its source files can be placed in the tree, so it cannot be told whether the edit to '{hookedEdits.Order(StringComparer.Ordinal).First()}' changed or removed it";
         }
 
         var definitions = Gate.RunStart.Definitions.Select(d => d.Identity).ToHashSet(StringComparer.Ordinal);
@@ -91,9 +124,23 @@ public sealed class AssemblyHookReading
             .Where(a => !attributes.Contains(a.Identity))
             .OrderBy(a => a.Identity, StringComparer.Ordinal)
             .FirstOrDefault();
-        return attribute is null
+        if (attribute is not null)
+        {
+            return $"the assembly-level attribute {attribute.Attribute} in {attribute.Assembly} hooks into the test framework ({attribute.Via}) and was not there at the start of the task; test setup code belongs in test files under {Folders(Gate.TestRoots)}";
+        }
+        if (edited.Count == 0)
+        {
+            return null;
+        }
+
+        var now = Now.AssemblyAttributes.Select(a => a.Identity).ToHashSet(StringComparer.Ordinal);
+        var gone = Gate.RunStart.AssemblyAttributes
+            .Where(a => !now.Contains(a.Identity))
+            .OrderBy(a => a.Identity, StringComparer.Ordinal)
+            .FirstOrDefault();
+        return gone is null
             ? null
-            : $"the assembly-level attribute {attribute.Attribute} in {attribute.Assembly} hooks into the test framework ({attribute.Via}) and was not there at the start of the task; test setup code belongs in test files under {Folders(Gate.TestRoots)}";
+            : $"the assembly-level attribute {gone.Attribute} in {gone.Assembly} hooks into the test framework ({gone.Via}) and is gone since the start of the task, while '{hookedEdits.Order(StringComparer.Ordinal).First()}', which had test setup code then, was changed; files with test setup code outside the test folders are frozen during a feature task";
     }
 
     // (c) Null when every test assembly the --no-build run of the copy names in its output

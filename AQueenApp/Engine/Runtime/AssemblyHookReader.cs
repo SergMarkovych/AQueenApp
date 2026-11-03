@@ -197,7 +197,12 @@ internal sealed class AssemblyHookReader : IDisposable
 
             var fullName = FullName(md, handle);
             var identity = $"{module.Name}|{fullName}|{string.Join(",", kept.Select(p => p.Hash).Order(StringComparer.Ordinal))}";
-            definitions.TryAdd(identity, new HookDefinition(module.Name, fullName, outside?.Relative, via, identity));
+            var documents = kept.Where(p => p.Relative is not null).Select(p => p.Relative).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            if (kept.Count == 0 || kept.Any(p => p.Relative is null))
+            {
+                documents.Add(null);
+            }
+            definitions.TryAdd(identity, new HookDefinition(module.Name, fullName, outside?.Relative, via, identity, documents));
         }
 
         foreach (var handle in trusted)

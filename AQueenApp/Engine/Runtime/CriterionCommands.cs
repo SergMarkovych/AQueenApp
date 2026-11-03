@@ -73,6 +73,7 @@ internal sealed class CriterionCommands
     };
 
     private readonly HashSet<string> _plainTestCommands;
+    private readonly string _testCommand;
     private readonly int? _testExitCode;
     private readonly IReadOnlyList<string> _runTestsCommands;
     private readonly Func<string, CancellationToken, Task<CriterionRun>> _run;
@@ -105,6 +106,7 @@ internal sealed class CriterionCommands
             .Where(c => !string.IsNullOrWhiteSpace(c))
             .Select(TestBaseline.NormalizeCommand)
             .ToHashSet(StringComparer.Ordinal);
+        _testCommand = testCommand;
         _testExitCode = testExitCode;
         _runTestsCommands = runTestsCommands;
         _run = run;
@@ -216,16 +218,20 @@ internal sealed class CriterionCommands
             return new CriterionRun(-1, false, "the tree without the run's new test files could not be copied: " + failure);
         }
 
+        // AB#894: the edited files that had test hooks by syntax at run start, which only this
+        // run's assembly check can vouch for.
+        var hookedEdits = snapshot.HookedEdits(workingDir);
         if (hooks is null)
         {
-            return await RunAsync(launcher, AssertionCanary.WithoutBuildSwitches(command), copy.Tree, timeout, ct).ConfigureAwait(false);
+            var plain = await RunAsync(launcher, AssertionCanary.WithoutBuildSwitches(command), copy.Tree, timeout, ct).ConfigureAwait(false);
+            return hookedEdits.Count == 0 ? plain : plain with { HookViolation = TestEditRules.UncheckedHookedEdit(hookedEdits[0]) };
         }
 
         // AB#891: build and read the copy before any of its code runs, then run it unbuilt, and
         // check that the assemblies it ran are the ones read.
         var reading = await hooks.BuildAndReadAsync(command, copy.Tree, null, timeout, ct).ConfigureAwait(false);
         var (run, outcome) = await RunCapturingAsync(launcher, AssertionCanary.WithoutBuildSwitches(command) + " --no-build", copy.Tree, timeout, ct).ConfigureAwait(false);
-        return run with { HookViolation = reading.Violation() ?? reading.Ran(outcome?.Stdout) };
+        return run with { HookViolation = reading.Violation(hookedEdits) ?? reading.Ran(outcome?.Stdout) };
     }
 
     public async Task<bool> PassesAsync(ExitCodeCheck check, CancellationToken ct)
@@ -314,6 +320,21 @@ internal sealed class CriterionCommands
         return string.IsNullOrWhiteSpace(check.Command)
             ? null
             : _canaries[check.Command];
+    }
+
+    // AB#894: why the run's assembly check does not vouch for the current tree generation, null
+    // when it read the build and found no test hook changed since run start. The check is the
+    // old-suite run of the contract's test command, shared with that command's tests-pass
+    // grading. No old-suite run, or one that did not complete, vouches for nothing.
+    public async Task<string> AssemblyHookFailureAsync(CancellationToken ct)
+    {
+        if (_oldSuite is null || string.IsNullOrWhiteSpace(_testCommand))
+        {
+            return "no assembly check ran";
+        }
+
+        var run = await _oldSuiteRuns.GetOrRunAsync(TestBaseline.NormalizeCommand(_testCommand), t => _oldSuite(_testCommand.Trim(), t), ct).ConfigureAwait(false);
+        return run.HookViolation ?? run.Failure;
     }
 
     // AB#875: the AB#874 old-suite run of this check's command in the current tree generation,
