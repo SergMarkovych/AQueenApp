@@ -96,13 +96,20 @@ namespace AQueen.App.Business.Project
             var hold = await lifecycleGate.AcquireAsync(existing.ProjectId, CancellationToken.None).ConfigureAwait(false);
             await using (hold.ConfigureAwait(false))
             {
+                // Read again under the gate: another update may have moved it since.
+                var current = projectStore.Get(projectId);
+                if (current is null)
+                {
+                    return NotFound<ProjectMessage>(projectId);
+                }
+
                 // Moving the project to another folder: its live tasks would keep running in
                 // the old one, so refuse; otherwise pin its folder-only history first, as
                 // archiving does, so the old runs stay its own.
                 List<string> pinRunIds = null;
-                if (!ProjectWorkingDir.AreSame(existing.NormalizedWorkingDir, draft.Value.NormalizedWorkingDir))
+                if (!ProjectWorkingDir.AreSame(current.NormalizedWorkingDir, draft.Value.NormalizedWorkingDir))
                 {
-                    var (active, folderOnly) = FolderHistory(existing);
+                    var (active, folderOnly) = FolderHistory(current);
                     if (active > 0)
                     {
                         return Result<ProjectMessage>.Fail(

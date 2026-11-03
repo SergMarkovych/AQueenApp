@@ -112,6 +112,41 @@ namespace AQueen.Tests.Business.Project
         }
 
         [TestMethod]
+        public async Task UpdateProjectAsync_MovedAwayAfterItsFirstRead_DecidesOnTheCurrentFolder()
+        {
+            // Arrange — after update B reads the project in its first folder (before its gate),
+            // update A moves it to a second folder and a run starts there. B then asks for the
+            // first folder back: a move away from a folder with an active run.
+            var project = AddProject("Alpha");
+            var secondDir = DotNetFolders.Seed(Directory.CreateTempSubdirectory("aqueen-gate-second-").FullName);
+            Task<Result<ProjectMessage>> moveA = null;
+            _hookedStore.AfterGet = () =>
+            {
+                moveA = _projects.UpdateProjectAsync(project.ProjectId, new ProjectRequestDto { Name = "Alpha", WorkingDir = secondDir });
+                _index.Register("g", secondDir, projectId: project.ProjectId);
+            };
+
+            try
+            {
+                // Act
+                var moveB = await _projects.UpdateProjectAsync(project.ProjectId, new ProjectRequestDto { Name = "Alpha", WorkingDir = _dir }).ConfigureAwait(false);
+                Assert.IsNotNull(moveA, "the read hook must have started the first move");
+                var movedA = await moveA.ConfigureAwait(false);
+
+                // Assert — A moved the project; B is refused because the run in the second folder is active.
+                Assert.IsTrue(movedA.IsSuccess, movedA.Error?.Message);
+                Assert.IsFalse(moveB.IsSuccess, "a move must be judged on the folder the project is in now");
+                Assert.AreEqual(ProjectErrorCodes.Conflict, moveB.Error.Code);
+                StringAssert.Contains(moveB.Error.Message, "pending or running");
+                Assert.AreEqual(secondDir, _store.Get(project.ProjectId).WorkingDir);
+            }
+            finally
+            {
+                try { Directory.Delete(secondDir, recursive: true); } catch (IOException) { }
+            }
+        }
+
+        [TestMethod]
         public async Task StartRunAsync_ArchiveBetweenItsCheckAndRegistration_ArchiveIsRefused()
         {
             // Arrange — the archive begins after the run start found the project not archived,
@@ -223,14 +258,23 @@ namespace AQueen.Tests.Business.Project
             return write.Project;
         }
 
-        // Runs a hook once just before an archive / update reaches the real store.
+        // Runs a hook once just before an archive / update reaches the real store, or just after a read.
         private sealed class HookedProjectStore(IProjectStore inner) : IProjectStore
         {
             public Action BeforeArchive { get; set; }
 
             public Action BeforeUpdate { get; set; }
 
-            public ProjectRecord Get(string projectId) => inner.Get(projectId);
+            public Action AfterGet { get; set; }
+
+            public ProjectRecord Get(string projectId)
+            {
+                var project = inner.Get(projectId);
+                var hook = AfterGet;
+                AfterGet = null;
+                hook?.Invoke();
+                return project;
+            }
 
             public IReadOnlyList<ProjectRecord> GetAll() => inner.GetAll();
 
