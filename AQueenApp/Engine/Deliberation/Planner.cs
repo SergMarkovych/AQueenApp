@@ -729,19 +729,31 @@ public sealed class Planner
         }
     }
 
-    // AB#829: whether workingDir holds a .sln, .slnx or .csproj of its own; build output and tool
-    // or cache folders (BuildArtifactDirs) are not walked. Null when the folder cannot be read.
+    // AB#829: the folders a project-file search never walks: the runtime's build, tool and cache
+    // folders, except "build", where a .NET repo may keep a build project (e.g. build/_build.csproj).
+    private static readonly HashSet<string> NotProjectDirs = new(
+        BuildArtifactDirs.Names.Where(n => !string.Equals(n, "build", StringComparison.OrdinalIgnoreCase)),
+        StringComparer.OrdinalIgnoreCase);
+
+    private delegate bool FileNameMatch(ReadOnlySpan<char> fileName);
+
+    // The files under workingDir whose name matches, outside NotProjectDirs. Throws IOException /
+    // UnauthorizedAccessException like Directory.EnumerateFiles.
+    private static FileSystemEnumerable<string> FindProjectFiles(string workingDir, FileNameMatch matches)
+        => new(workingDir, (ref FileSystemEntry entry) => entry.ToFullPath(),
+            new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.None })
+        {
+            ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory && matches(entry.FileName),
+            ShouldRecursePredicate = (ref FileSystemEntry entry) => !NotProjectDirs.Contains(entry.FileName.ToString()),
+        };
+
+    // AB#829: whether workingDir holds a .sln, .slnx or .csproj of its own. Null when the folder
+    // cannot be read.
     internal static bool? HasDotNetProject(string workingDir)
     {
-        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.None };
         try
         {
-            var projectFiles = new FileSystemEnumerable<string>(workingDir, (ref FileSystemEntry entry) => entry.ToFullPath(), options)
-            {
-                ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory && IsDotNetProjectFile(entry.FileName),
-                ShouldRecursePredicate = (ref FileSystemEntry entry) => !BuildArtifactDirs.Names.Contains(entry.FileName.ToString()),
-            };
-            return projectFiles.Any();
+            return FindProjectFiles(workingDir, IsDotNetProjectFile).Any();
         }
         catch (IOException)
         {
@@ -754,19 +766,22 @@ public sealed class Planner
     }
 
     private static bool IsDotNetProjectFile(ReadOnlySpan<char> fileName)
-        => fileName.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
+        => IsCsproj(fileName)
             || fileName.EndsWith(".sln", StringComparison.OrdinalIgnoreCase)
             || fileName.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsCsproj(ReadOnlySpan<char> fileName) => fileName.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase);
 
     private sealed record DiscoveredProject(string CsprojPath, string RelativeDir, bool IsBuildOutput, bool IsTestByLayout);
 
     // Every .csproj under workingDir with its directory relative to it, whether that directory is
     // build output, and whether the layout marks it a test project (under tests/, or "Test" in the
-    // project or folder name). Throws IOException / UnauthorizedAccessException like the walk.
+    // project or folder name). AB#829: NotProjectDirs are not walked. Throws IOException /
+    // UnauthorizedAccessException like the walk.
     private static List<DiscoveredProject> DiscoverProjects(string workingDir)
     {
         var projects = new List<DiscoveredProject>();
-        foreach (var csproj in Directory.EnumerateFiles(workingDir, "*.csproj", SearchOption.AllDirectories))
+        foreach (var csproj in FindProjectFiles(workingDir, IsCsproj))
         {
             var dir = Path.GetDirectoryName(csproj);
             if (dir is null) { continue; }

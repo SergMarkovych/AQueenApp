@@ -169,8 +169,9 @@ namespace AQueen.App.Business.Run
             }
 
             // AB#829, ADR-0025 D2 (AB#884): a folder the run could never pass in is refused before
-            // anything is registered or spent. Follow-ups that inherited the kind included.
-            if (StartFolderRefusal(workingDir, kind) is { } refusal)
+            // anything is registered or spent. Follow-ups that inherited the kind included; the mode
+            // is the one the run registers with (the project's default when the request has none).
+            if (StartFolderRefusal(workingDir, kind, requestedMode ?? RunMode.Governed) is { } refusal)
             {
                 logger.LogInformation("Run start rejected ({Code}): the {Kind} task could never pass in {WorkingDir}.", refusal.Code, kind, LogText.Escape(workingDir));
                 return Result<RunAcceptedMessage>.Fail(refusal.Code, refusal.Message);
@@ -350,10 +351,16 @@ namespace AQueen.App.Business.Run
             ("package.json", "JavaScript"), ("go.mod", "Go"), ("Cargo.toml", "Rust"), ("pom.xml", "Java"), ("build.gradle", "Java"),
         ];
 
-        // The refusal for a start in workingDir, or null. The runtime builds and grades with dotnet
-        // only, and every kind is graded by the folder's tests (Planner's default criteria).
-        internal static (string Code, string Message)? StartFolderRefusal(string workingDir, TaskKind kind)
+        // The refusal for a start in workingDir, or null. A Governed run is graded by the folder's
+        // tests through dotnet (Planner's default criteria), so it needs a .NET test project. A
+        // Baseline (APrime) run has no success-criteria gate, so it has no check the folder could never meet.
+        internal static (string Code, string Message)? StartFolderRefusal(string workingDir, TaskKind kind, RunMode mode)
         {
+            if (mode == RunMode.APrime)
+            {
+                return null;
+            }
+
             if (NotDotNetRefusal(workingDir) is { } notDotNet)
             {
                 return (RunErrorCodes.NotDotNetProject, notDotNet);

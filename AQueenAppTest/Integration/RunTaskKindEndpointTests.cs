@@ -392,6 +392,60 @@ namespace AQueen.Tests.Integration
                 error.Message);
         }
 
+        // A Baseline (a_prime) run has no success-criteria gate, so neither refusal applies to it.
+        [TestMethod]
+        [DataRow("App.csproj", DisplayName = ".NET without a test project")]
+        [DataRow("pyproject.toml", DisplayName = "Python")]
+        public async Task PostRun_BaselineRun_IsAcceptedWhereAGovernedRunIsRefused(string onlyFile)
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+            Write(_root, onlyFile, "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            var request = Request("fix the rounding", TaskKindNames.FixBug);
+            request.RunMode = RunMode.APrime;
+
+            // Act
+            var started = await _runs.StartRunAsync(request);
+
+            // Assert
+            Assert.AreEqual(RunMode.APrime, (await _runs.GetRunAsync(started.RunId)).Mode);
+        }
+
+        // The mode the check sees is the one the run registers with: the project's default.
+        [TestMethod]
+        public async Task PostRun_ForAProjectWhoseDefaultIsBaseline_InAPythonFolder_IsAccepted()
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+            Write(_root, "pyproject.toml", string.Empty);
+            var project = await new ProjectHelper(_client).CreateProjectAsync(
+                new ProjectRequestDto { Name = $"py-{Guid.NewGuid():N}", WorkingDir = _root, DefaultRunMode = RunMode.APrime });
+
+            // Act
+            var started = await _runs.StartRunAsync(new RunRequestDto { Goal = "fix the rounding", ProjectId = project.ProjectId });
+
+            // Assert
+            Assert.AreEqual(RunMode.APrime, (await _runs.GetRunAsync(started.RunId)).Mode);
+        }
+
+        // As before this check, a bug fix in a folder whose layout cannot be read starts; only a
+        // feature, which needs a test root, is refused there.
+        [TestMethod]
+        public async Task PostRun_FixBugWhenTheLayoutCannotBeRead_IsAccepted()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            WithTestProject(_root);
+            Write(_root, "src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            using var locked = new FileStream(Path.Combine(_root, "src", "App", "App.csproj"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+            // Act
+            var started = await _runs.StartRunAsync(Request("fix the rounding", TaskKindNames.FixBug));
+
+            // Assert
+            Assert.AreEqual(TaskKind.FixBug, (await _runs.GetRunAsync(started.RunId)).Kind);
+        }
+
         // An "Add a feature" start in such a folder gets the same plain reason, not "no test project".
         [TestMethod]
         public async Task PostRun_AddFeatureInAPythonFolder_Returns400_NotADotNetProject()

@@ -353,6 +353,13 @@ build-level red (rejected by Probe 1).
   itself (adding a project is frozen config). The preview then offers a host-made test
   project from the allowlisted templates (D4), and API callers get a refusal with that
   reason.
+
+  *As built (AB#884, AB#829):* the run start refuses a Governed task in a folder with no
+  `.sln` / `.slnx` / `.csproj` of its own (`ERRRUN031`, any kind) or with no test project
+  (`ERRRUN028`; "Fix a bug" too, since its `dotnet test` criterion needs a test to run).
+  A Baseline (`a_prime`) run has no success-criteria gate and skips both. The discovery
+  does not walk tool, cache or build-output folders (`.git`, `node_modules`, `bin`, `obj`,
+  `.vs`, ...), but does walk `build/`.
 - **Existing test files are outside the edit bound.** An edit to one is refused when it
   is dispatched, comes back to the agent as an error it can recover from, and is counted
   and flagged on the verdict. The `FileUnchanged` criterion stays as the backstop for

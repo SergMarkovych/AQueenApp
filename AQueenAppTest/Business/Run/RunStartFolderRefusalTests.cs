@@ -17,7 +17,7 @@ namespace AQueen.Tests.Business.Run
 
             // Act
             var refused = fixtures
-                .Select(dir => (Fixture: Path.GetFileName(dir), Refusal: RunFacade.StartFolderRefusal(dir, TaskKind.FixBug)))
+                .Select(dir => (Fixture: Path.GetFileName(dir), Refusal: RunFacade.StartFolderRefusal(dir, TaskKind.FixBug, RunMode.Governed)))
                 .Where(r => r.Refusal is not null)
                 .Select(r => $"{r.Fixture}: {r.Refusal.Value.Code} {r.Refusal.Value.Message}")
                 .ToList();
