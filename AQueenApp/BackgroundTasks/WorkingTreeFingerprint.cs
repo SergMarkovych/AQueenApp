@@ -24,8 +24,8 @@ namespace AQueen.App.BackgroundTasks
 
     // Two walks, each entry by relative path in ordinal order with a hash of its content:
     //   - the working dir, as WorkingTree walks it, skipping only the
-    //     BuildArtifactDirs.NotFingerprinted directories (bin, obj, node_modules, .git; AB#887:
-    //     build/ and dist/ are walked, a project may live there). A link inside the walked tree
+    //     BuildArtifactDirs.NotFingerprinted directories (BuildArtifactDirs.Names except build
+    //     and dist; AB#887: those two are walked, a project may live there). A link inside the walked tree
     //     is recorded by its target, whose content is hashed at its own path; a link that leaves
     //     the tree, cannot be resolved, or lands in a BuildArtifactDirs directory (the wider set,
     //     kept as it was) hides content this may not read, so the tree cannot be verified.

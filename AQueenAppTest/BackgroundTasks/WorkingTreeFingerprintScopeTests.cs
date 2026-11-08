@@ -8,7 +8,8 @@ namespace AQueen.Tests.BackgroundTasks
     // SDK resolver read Directory.Build.*, Directory.Packages.props, NuGet.config and
     // global.json from every folder above the working dir, so those files are hashed at each
     // ancestor level; and build/ and dist/ may hold a project (the NUKE build/_build layout),
-    // so they are walked like source. bin/, obj/, node_modules/ and .git stay out of the walk.
+    // so they are walked like source. bin/, obj/, node_modules/, .git and the IDE and tool
+    // caches (.vs is rewritten and locked while a solution is open) stay out of the walk.
     [TestClass]
     public class WorkingTreeFingerprintScopeTests
     {
@@ -148,6 +149,14 @@ namespace AQueen.Tests.BackgroundTasks
         [DataRow("build/_build/obj/_build.csproj.nuget.g.targets")]
         [DataRow("build/_build/bin/Debug/_build.dll")]
         [DataRow("node_modules/pkg/index.js")]
+        [DataRow(".vs/AQueen/v17/.suo")]
+        [DataRow(".vscode/settings.json")]
+        [DataRow(".idea/workspace.xml")]
+        [DataRow(".venv/Lib/site-packages/pkg/mod.py")]
+        [DataRow(".cache/tool/state.json")]
+        [DataRow(".next/cache/x.json")]
+        [DataRow("src/__pycache__/mod.cpython-312.pyc")]
+        [DataRow(".pytest_cache/v/cache/lastfailed")]
         public async Task EditInsideASkippedDir_DoesNotChangeTheFingerprint(string relative)
         {
             // Arrange
