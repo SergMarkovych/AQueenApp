@@ -4,6 +4,7 @@ using AQueen.App.Business.Project;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.Persistence;
 using AQueen.Dto;
 using AQueen.Messages;
@@ -689,6 +690,15 @@ namespace AQueen.App.Business.Run
             }
 
             // AB#905: a refused compile seals nothing; what it drafted is served, flagged refused.
+            // Only a run already failed by a refusal is read: it has no journal writer left, and a
+            // dashboard poll must never contend with a live run's journal append.
+            if (record.Status != RunStatus.Failed
+                || record.Error is null
+                || !record.Error.StartsWith(ContractRefusedException.ReasonPrefix, StringComparison.Ordinal))
+            {
+                return Result<RunContractMessage>.Fail(RunErrorCodes.NotAvailable, $"run {runId} has no sealed contract yet.");
+            }
+
             IReadOnlyList<RefusedDraftCriterion> drafted;
             try
             {

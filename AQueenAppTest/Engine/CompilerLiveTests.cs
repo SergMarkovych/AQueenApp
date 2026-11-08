@@ -700,6 +700,7 @@ namespace AQueen.Tests.Engine
             var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
                 () => harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
             var journal = await harness.RunStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(index.Fail(run.RunId, refused.Message), "the executor records the refusal as the run's error");
             var contract = await Facade(index, harness.RunStore).GetContractAsync(run.RunId).ConfigureAwait(false);
 
             // Assert
@@ -746,11 +747,35 @@ namespace AQueen.Tests.Engine
             var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
             var run = index.Register(weakening, WorkingDir());
             var harness = Harness(Script(TestsPassOnlyDraft()));
-            await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
                 () => harness.Queen.RunAsync(Ulid.Parse(run.RunId), weakening, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            Assert.IsTrue(index.Fail(run.RunId, refused.Message));
 
             // Capture
             var contract = await Facade(index, harness.RunStore).GetContractAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(contract.IsSuccess);
+            Assert.AreEqual(AQueen.App.Business.Run.RunErrorCodes.NotAvailable, contract.Error.Code);
+        }
+
+        [TestMethod]
+        [DataRow("running")]
+        [DataRow("failed-otherwise")]
+        public async Task GetContract_RunNotFailedByARefusal_NeverReadsTheJournal(string state)
+        {
+            // Retrieve: a run with no contract.json whose journal another writer holds exclusively.
+            // A live run's engine appends to it, so a poll must not open it; a read would throw here.
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            Assert.IsTrue(state == "running" ? index.MarkRunning(run.RunId) : index.Fail(run.RunId, "the model server is down"));
+            var store = SignedRunStores.Create(_runsRoot);
+            var dir = store.RunDirectory(Ulid.Parse(run.RunId));
+            Directory.CreateDirectory(dir);
+            using var held = new FileStream(Path.Combine(dir, "journal.jsonl"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+
+            // Capture
+            var contract = await Facade(index, store).GetContractAsync(run.RunId).ConfigureAwait(false);
 
             // Assert
             Assert.IsFalse(contract.IsSuccess);
