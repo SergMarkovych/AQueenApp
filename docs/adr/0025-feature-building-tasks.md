@@ -1018,6 +1018,23 @@ change, when either of these happens:
 
    *Verifiable:* FB3 refused at Requirements with no run registered; FB2s, FB5, FR1; a
    changed tree yields `preview_stale`; the in-run 403 is unchanged.
+
+   *As built (AB#914, 2026-11-08), pre-existing red tests, "Add a feature" with the flag on
+   only (the run's sealed kind; `CriterionCommands.KeepsBaselineRed` is "not Fix a bug"):* the
+   listed tests that the host's run-start TRX run of the same command failed and never passed
+   (`BaselineRedOf`) leave the `RequireBaselineTests` must-pass set, in the loop's grading and
+   in the old-suite run. The set comes only from the journaled run-start capture, never from a
+   later run, and ids match exactly (ordinal, data-row suffix included). Such a test must
+   still run: one missing or skipped at the end fails with "tests that already failed at the
+   start no longer run". One that now passes is allowed and reported. A non-zero exit is
+   allowed only when the run completed and every name of every failed result (TRX test name
+   and Class.Method) also failed at start; any new failure fails as before. The agent's first
+   message names those tests as not part of the task, to be left as they are; the
+   existing-tests-unchanged rule still forbids editing them. The `feature.proof` event carries
+   `baselineRed[testId, end]` (`still-red`/`now-green`/`missing`/`not-run`; absent when there
+   are none), and Verify's evidence line lists them. FB5 runs end to end in
+   `FeatureFb5Tests` (scripted gateway, real dotnet): Accepted, the red test still ran and
+   still fails, its files unchanged. "Fix a bug" and flag-off runs grade as before.
 4. **Review + Ship.**
    - The "what changed" summary, with notes against the approved requirements.
    - **Keep** commits only the run's own changed and created files on a branch, with an

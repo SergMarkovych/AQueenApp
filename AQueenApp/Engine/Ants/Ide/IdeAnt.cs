@@ -339,7 +339,7 @@ public sealed class IdeAnt : IExecutionAnt
         // Cheaper than escalation, so it runs first; a real pass short-circuits.
         if (IsTerminalReverifyEligible(coreResult))
         {
-            var reverified = await TryTerminalReverifyAsync(contract, coreResult, feature, ct).ConfigureAwait(false);
+            var reverified = await TryTerminalReverifyAsync(contract, coreResult, prompts.Kind, feature, ct).ConfigureAwait(false);
             if (reverified.Result == OutcomeResult.Success)
             {
                 return await ProvenAsync(contract, reverified, feature, ct).ConfigureAwait(false);
@@ -425,7 +425,7 @@ public sealed class IdeAnt : IExecutionAnt
             {
                 var request = new FeatureProofRequest(
                     contract, feature.Mapping, start, feature.Snapshot, result.SuccessCriteria, feature.OldSuite(result.SuccessCriteria), _criterionRunTimeout, feature.Memo, feature.RunStartFiles);
-                var proof = await feature.Proof.ProveAsync(request, token).ConfigureAwait(false) with { JournalKind = kind, Step = step, RefusedEdits = feature.RefusedEdits };
+                var proof = await feature.Proof.ProveAsync(request, token).ConfigureAwait(false) with { JournalKind = kind, Step = step, RefusedEdits = feature.RefusedEdits, BaselineRed = feature.BaselineRed() };
                 await _runStore.AppendFeatureProofAsync(contract, proof, token).ConfigureAwait(false);
                 return proof;
             }, ct)
@@ -501,6 +501,7 @@ public sealed class IdeAnt : IExecutionAnt
     private async Task<AntRunResult> TryTerminalReverifyAsync(
         ExecutionContract contract,
         AntRunResult walledResult,
+        TaskKind kind,
         FeatureRun? feature,
         CancellationToken ct)
     {
@@ -524,7 +525,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(journal, contract, ct).ConfigureAwait(false));
+        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(journal, contract, ct).ConfigureAwait(false), kind);
         var criteria = await EvaluateCriteriaAsync(contract, liveCommands, testBaseline, workingDir, feature is not null, ct).ConfigureAwait(false);
         feature?.TrackAfterLoop(liveCommands);
 
@@ -618,6 +619,7 @@ public sealed class IdeAnt : IExecutionAnt
         // capture: a delegate that edited a test to force a pass would otherwise be
         // baselined against its own tampering and the cheat would go undetected.
         var escalationJournal = await RunJournalContext.LoadAsync(_runStore, contract.RunId, ct).ConfigureAwait(false);
+        var kind = prompts.Kind;
         var suiteBaseline = (await RunStartAsync(contract, ct).ConfigureAwait(false)).Suite;
         var (baselineHashes, _) = await escalationJournal
             .RunStartActivityAsync("baseline",
@@ -625,7 +627,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(escalationJournal, contract, ct).ConfigureAwait(false));
+        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(escalationJournal, contract, ct).ConfigureAwait(false), kind);
         var criteria = await EvaluateCriteriaAsync(contract, liveCommands, testBaseline, workingDir, feature is not null, ct).ConfigureAwait(false);
         feature?.TrackAfterLoop(liveCommands);
 
@@ -752,13 +754,15 @@ public sealed class IdeAnt : IExecutionAnt
 
         // AB#881: the tree generation lastTestExitCode was recorded at.
         var lastTestExitCodeGeneration = treeGeneration.Value;
-        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks);
+        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks, prompts.Kind);
         feature?.Track(criterionCommands);
 
         var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
+        // AB#914: the tests kept red are named as not part of the task, so the agent leaves them.
+        var baselineRed = TestSuiteBaseline.CommandsOf(contract).SelectMany(criterionCommands.BaselineRedIds).Distinct(StringComparer.Ordinal).ToList();
         messages.Add(new Message(MessageRole.User,
         [
-            new TextBlock(prompts.Observation(observation.RawText)),
+            new TextBlock(prompts.Observation(observation.RawText) + (baselineRed.Count > 0 ? prompts.BaselineRed(baselineRed) : string.Empty)),
         ]));
 
         // AB#575 sub-item 1: finish (or re-run) compensation BEFORE the step loop
@@ -1190,7 +1194,7 @@ public sealed class IdeAnt : IExecutionAnt
             // command runs no longer describe it.
             if (!IsReadOnlyAction(action.Kind))
             {
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks, prompts.Kind);
                 feature?.Track(criterionCommands);
             }
 
@@ -1222,7 +1226,7 @@ public sealed class IdeAnt : IExecutionAnt
                     .ConfigureAwait(false);
                 lastTestExitCode = verifyResult.ExitCode;
                 lastTestExitCodeGeneration = treeGeneration.Value;
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks, prompts.Kind);
                 feature?.Track(criterionCommands);
                 var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
@@ -1757,7 +1761,8 @@ public sealed class IdeAnt : IExecutionAnt
         TestSuiteBaseline suite,
         TreeGeneration generation,
         TestEditSnapshot testEdits,
-        AssemblyHookGate? hooks)
+        AssemblyHookGate? hooks,
+        TaskKind kind)
     {
         var workingDir = contract.Environment.WorkingDir;
         var madeAt = generation.Value;
@@ -1786,7 +1791,7 @@ public sealed class IdeAnt : IExecutionAnt
                     t => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits).WithHooks(hooks), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
-        }, generation, testExitCode.Generation, oldSuite);
+        }, generation, testExitCode.Generation, oldSuite, kind);
     }
 
     // AB#766: the run's latest run-start capture (one per point; the Live compile may have made
@@ -1803,7 +1808,7 @@ public sealed class IdeAnt : IExecutionAnt
             ct);
 
     // Terminal re-verify and escalation run after the loop, bounded by the cap alone.
-    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite, TestEditSnapshot testEdits, AssemblyHookGate? hooks)
+    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite, TestEditSnapshot testEdits, AssemblyHookGate? hooks, TaskKind kind)
     {
         var workingDir = contract.Environment.WorkingDir;
         var testRoots = TestEditRules.RootsOf(contract);
@@ -1812,7 +1817,8 @@ public sealed class IdeAnt : IExecutionAnt
             (command, token) => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits).WithHooks(hooks), _criterionRunTimeout, token),
             oldSuite: testRoots is null
                 ? null
-                : (command, token) => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, hooks, _criterionRunTimeout, token));
+                : (command, token) => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, hooks, _criterionRunTimeout, token),
+            kind: kind);
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
@@ -2304,6 +2310,10 @@ public sealed class IdeAnt : IExecutionAnt
             Generation?.Advance();
             Commands = commands;
         }
+
+        // AB#914: the tests the old-suite check keeps red and how they ended; null for none.
+        public IReadOnlyList<BaselineRedTest>? BaselineRed()
+            => _oldSuite is not null && Commands?.BaselineRedOf((ExitCodeCheck)_oldSuite.Check) is { Count: > 0 } red ? red : null;
 
         public OldSuiteProof OldSuite(IReadOnlyList<CriterionResult> criteria)
         {

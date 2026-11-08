@@ -5,6 +5,8 @@ using AQueen.App.Business.Run;
 using AQueen.App.Engine.Deliberation;
 using AQueen.Types.Configurations;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Ledger;
 
 namespace AQueen.App.Engine.Runtime;
 
@@ -59,6 +61,9 @@ internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOn
 // passed. When the run-start listing failed, at least one passed test is required instead.
 // AB#868: then the assertion canary (AssertionCanary) must hold on a copy of the tree: a
 // shadowed Assert or a runner that reports no failure fails the check.
+// AB#914 (ADR-0025 FB5): on a run that is not "Fix a bug" (KeepsBaselineRed), the listed tests the
+// run-start run failed (BaselineRedOf) leave the must-pass set but must still run, and a non-zero
+// exit holds only when every failed test also failed at run start.
 // One instance per loop exit code; not thread-safe.
 internal sealed class CriterionCommands
 {
@@ -92,6 +97,9 @@ internal sealed class CriterionCommands
     private readonly int _testExitCodeGeneration;
     private readonly Func<string, CancellationToken, Task<CriterionRun>> _oldSuite;
     private readonly TreeMemo<CriterionRun> _oldSuiteRuns;
+    private readonly bool _keepsBaselineRed;
+
+    private static readonly IReadOnlySet<string> NoBaselineRed = new HashSet<string>(StringComparer.Ordinal);
 
     private CriterionCommands(
         string testCommand,
@@ -103,7 +111,8 @@ internal sealed class CriterionCommands
         Func<string, CancellationToken, Task<CanaryVerdict>> canary,
         TreeGeneration generation,
         int testExitCodeGeneration,
-        Func<string, CancellationToken, Task<CriterionRun>> oldSuite)
+        Func<string, CancellationToken, Task<CriterionRun>> oldSuite,
+        bool keepsBaselineRed)
     {
         _plainTestCommands = runTestsCommands
             .Append(testCommand)
@@ -124,6 +133,7 @@ internal sealed class CriterionCommands
         _testExitCodeGeneration = testExitCodeGeneration;
         _oldSuite = oldSuite;
         _oldSuiteRuns = new TreeMemo<CriterionRun>(generation);
+        _keepsBaselineRed = keepsBaselineRed;
     }
 
     public static TimeSpan DefaultRunTimeout { get; } = new ContractBudgetOptions().CriterionRunTimeout;
@@ -140,7 +150,8 @@ internal sealed class CriterionCommands
     // one. On a later generation the exit code is unknown, so a plain command fails. oldSuite
     // (AB#874): how a RequireBaselineTests command runs on a copy without the test files an
     // add-only run added (RunWithoutAddedTestsAsync); used only for an add-only contract, where
-    // null fails closed because the run-start snapshot is the caller's.
+    // null fails closed because the run-start snapshot is the caller's. kind (AB#914): the run's
+    // sealed task kind; "Fix a bug" (the default) keeps every run-start red test required.
     public static CriterionCommands For(
         ExecutionContract contract,
         int? testExitCode,
@@ -149,7 +160,8 @@ internal sealed class CriterionCommands
         Func<string, CancellationToken, Task<CanaryVerdict>> canary = null,
         TreeGeneration generation = null,
         int? testExitCodeGeneration = null,
-        Func<string, CancellationToken, Task<CriterionRun>> oldSuite = null)
+        Func<string, CancellationToken, Task<CriterionRun>> oldSuite = null,
+        TaskKind kind = TaskKind.FixBug)
     {
         ArgumentNullException.ThrowIfNull(contract);
         var workingDir = contract.Environment.WorkingDir;
@@ -172,8 +184,13 @@ internal sealed class CriterionCommands
             canary ?? ((command, ct) => AssertionCanary.RunAsync(ProcessLauncher.Shared, command, workingDir, AssertionCanary.TrustedGlob(contract), DefaultRunTimeout, ct)),
             generation,
             testExitCodeGeneration ?? generation.Value,
-            oldSuite);
+            oldSuite,
+            KeepsBaselineRed(kind));
     }
+
+    // AB#914 (ADR-0025 FB5): every kind but "Fix a bug" keeps the tests that already failed at run
+    // start out of the must-pass set; a fix must make them pass.
+    internal static bool KeepsBaselineRed(TaskKind kind) => kind != TaskKind.FixBug;
 
     private const string NoSnapshot = "the run-start snapshot of the tests is not available, so the files the run added cannot be told apart";
 
@@ -259,10 +276,12 @@ internal sealed class CriterionCommands
             return false;
         }
 
+        // AB#914: with tests kept red, the TRX run below says whether only they failed.
+        var baselineRed = check.RequireBaselineTests ? BaselineRedFor(command) : NoBaselineRed;
         if (check.RequireBaselineTests && plain)
         {
             var testExitCode = TestExitCode();
-            if (testExitCode != check.Expected)
+            if (testExitCode != check.Expected && (testExitCode is null || baselineRed.Count == 0))
             {
                 return Fail(command, $"the test command exited {testExitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}, expected {check.Expected}");
             }
@@ -276,7 +295,7 @@ internal sealed class CriterionCommands
         }
 
         var listing = _suite.ListingFor(command);
-        if (BaselineShortfall(run, check.Expected, listing, _suite.StartRunFor(command)) is { } shortfall)
+        if (BaselineShortfall(run, check.Expected, listing, _suite.StartRunFor(command), baselineRed) is { } shortfall)
         {
             return Fail(command, shortfall);
         }
@@ -311,7 +330,7 @@ internal sealed class CriterionCommands
             return Fail(command, hook);
         }
 
-        return BaselineShortfall(oldRun, check.Expected, listing, _suite.StartRunFor(command)) is not { } oldShortfall
+        return BaselineShortfall(oldRun, check.Expected, listing, _suite.StartRunFor(command), baselineRed) is not { } oldShortfall
             || Fail(command, "with the test files this run added taken out, the old tests do not hold: " + oldShortfall);
     }
 
@@ -361,6 +380,61 @@ internal sealed class CriterionCommands
             : _runs[check.Command];
     }
 
+    // AB#914: the tests this command keeps red (BaselineRedOf), in order; empty on a "Fix a bug" run.
+    public IReadOnlyList<string> BaselineRedIds(string command)
+        => string.IsNullOrWhiteSpace(command) ? [] : [.. BaselineRedFor(TestBaseline.NormalizeCommand(command)).Order(StringComparer.Ordinal)];
+
+    // AB#914: each test this check's command keeps red and how it ended in the command's run in the
+    // current tree generation; empty when it keeps none.
+    public IReadOnlyList<BaselineRedTest> BaselineRedOf(ExitCodeCheck check)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+        if (!check.RequireBaselineTests || string.IsNullOrWhiteSpace(check.Command))
+        {
+            return [];
+        }
+
+        var run = _runs[check.Command];
+        return [.. BaselineRedIds(check.Command).Select(t => new BaselineRedTest(t, EndOf(t, run)))];
+    }
+
+    // AB#914: how a test kept red ended in run, by its exact id.
+    internal static BaselineRedEnd EndOf(string test, CriterionRun run)
+    {
+        if (run is not { RanTests: { } ran })
+        {
+            return BaselineRedEnd.NotRun;
+        }
+        if (!ran.Contains(test, StringComparer.Ordinal) || (run.NotExecutedTests ?? []).Contains(test, StringComparer.Ordinal))
+        {
+            return BaselineRedEnd.Missing;
+        }
+
+        return (run.PassedTests ?? []).Contains(test, StringComparer.Ordinal) && !(run.FailedTests ?? []).Contains(test, StringComparer.Ordinal)
+            ? BaselineRedEnd.NowGreen
+            : BaselineRedEnd.StillRed;
+    }
+
+    // AB#914: the listed tests the command's run-start TRX run failed and never passed, read from the
+    // host's run-start capture only, never from a later run; empty without a listing or a readable
+    // start run that completed. Ids are exact (ordinal): a name differing in case or data row is
+    // another test.
+    internal static IReadOnlySet<string> BaselineRedOf(KnownTestsListing listing, CriterionRun startRun)
+    {
+        if (listing is not { Listed: true, Tests.Count: > 0 }
+            || startRun is not { TestsRan: > 0, RunAborted: false, RanTests: not null, FailedTests: { Count: > 0 } failedAtStart })
+        {
+            return NoBaselineRed;
+        }
+
+        var failed = failedAtStart.ToHashSet(StringComparer.Ordinal);
+        var passed = (startRun.PassedTests ?? []).ToHashSet(StringComparer.Ordinal);
+        return listing.Tests.Where(t => failed.Contains(t) && !passed.Contains(t)).ToHashSet(StringComparer.Ordinal);
+    }
+
+    private IReadOnlySet<string> BaselineRedFor(string command)
+        => _keepsBaselineRed ? BaselineRedOf(_suite.ListingFor(command), _suite.StartRunFor(command)) : NoBaselineRed;
+
     // AB#909: the run's filter selected no test: it ran none and exited 0 (as VSTest does with an
     // empty TRX), or none of the tests that passed is one the filter names. A run that did not
     // complete (a crashed testhost) says nothing about the filter.
@@ -386,14 +460,19 @@ internal sealed class CriterionCommands
     // (NotExecuted) may stay skipped, one it did not run at all (e.g. NUnit [Explicit]) is not
     // required; a test that ran at start and is skipped now fails. Without a readable startRun
     // that completed (a crashed testhost never reached the rest) every listed test must pass.
-    internal static string BaselineShortfall(CriterionRun run, int expected, KnownTestsListing listing, CriterionRun startRun = null)
+    // AB#914: baselineRed (the caller's BaselineRedOf, kept only where startRun failed it too) leaves
+    // the must-pass set but must still run, not skipped; a run expected to exit 0 may exit otherwise
+    // only when it completed and every test it failed (by each of its names) failed at start too.
+    internal static string BaselineShortfall(CriterionRun run, int expected, KnownTestsListing listing, CriterionRun startRun = null, IReadOnlySet<string> baselineRed = null)
     {
         ArgumentNullException.ThrowIfNull(run);
         if (run.TestsRan <= 0)
         {
             return run.Failure is null ? "0 tests ran" : $"0 tests ran ({run.Failure})";
         }
-        if (run.ExitCode != expected)
+
+        var red = baselineRed is { Count: > 0 } ? BaselineRedOf(listing, startRun).Where(baselineRed.Contains).ToHashSet(StringComparer.Ordinal) : [];
+        if (run.ExitCode != expected && !OnlyRedAtStartFailed(run, expected, red, startRun))
         {
             return $"the test run exited {run.ExitCode}, expected {expected}";
         }
@@ -418,15 +497,35 @@ internal sealed class CriterionCommands
         bool NotRunAtStart(string test) => startRan is not null && !startRan.Contains(test);
         bool SkippedAtStart(string test) => startPassedOrFailed is not null && !startPassedOrFailed.Contains(test);
 
-        var baseline = listing.Tests.Distinct(StringComparer.Ordinal).ToList();
+        var baseline = listing.Tests.Distinct(StringComparer.Ordinal).Where(t => !red.Contains(t)).ToList();
         var missing = baseline.Where(t => !ran.Contains(t) && !NotRunAtStart(t)).ToList();
         if (missing.Count > 0)
         {
             return $"baseline tests missing: {Named(missing, baseline.Count)}";
         }
 
+        var skippedNow = (run.NotExecutedTests ?? []).ToHashSet(StringComparer.Ordinal);
+        var redGone = red.Where(t => !ran.Contains(t) || skippedNow.Contains(t)).Order(StringComparer.Ordinal).ToList();
+        if (redGone.Count > 0)
+        {
+            return $"tests that already failed at the start no longer run (they must stay and still run): {Named(redGone, red.Count)}";
+        }
+
         var notPassed = baseline.Where(t => !passed.Contains(t) && !SkippedAtStart(t)).ToList();
         return notPassed.Count > 0 ? $"baseline tests did not pass: {Named(notPassed, baseline.Count)}" : null;
+    }
+
+    // AB#914: a TRX names each failed result by its test name and its Class.Method, so a different
+    // test cannot pass as a red one unless both of its names failed at start.
+    private static bool OnlyRedAtStartFailed(CriterionRun run, int expected, IReadOnlySet<string> red, CriterionRun startRun)
+    {
+        if (expected != 0 || red.Count == 0 || run is not { RunAborted: false, FailedTests: { Count: > 0 } failed })
+        {
+            return false;
+        }
+
+        var failedAtStart = (startRun?.FailedTests ?? []).ToHashSet(StringComparer.Ordinal);
+        return failed.All(failedAtStart.Contains);
     }
 
     // Runs the command through the launcher (no shell, host secrets scrubbed, the whole process

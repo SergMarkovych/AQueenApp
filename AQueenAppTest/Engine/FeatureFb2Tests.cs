@@ -239,7 +239,7 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(original.Notes, replayed.Notes);
         }
 
-        private static JsonObject Draft() => new()
+        internal static JsonObject Draft() => new()
         {
             ["goal"] = Goal,
             ["successCriteria"] = new JsonArray
@@ -282,7 +282,7 @@ namespace AQueen.Tests.Engine
 
         // The test class an agent reading the prompt would write: the one the first "checked by:"
         // filter names, or, with no filter shown, a name guessed from the goal.
-        private static (string Namespace, string Type) TestClassFrom(string prompt)
+        internal static (string Namespace, string Type) TestClassFrom(string prompt)
         {
             var shown = CheckedByFilter.Match(prompt);
             var name = shown.Success ? shown.Groups["name"].Value : "SampleProject.Tests.DiscountCodeTests";
