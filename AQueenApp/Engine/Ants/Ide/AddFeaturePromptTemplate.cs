@@ -25,7 +25,7 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
 
     private const string NewTestsFilterNote = " (your new tests for this criterion must be selected by this filter)";
 
-    private const int MaxShownFilter = 200;
+    private const int MaxShown = 200;
 
     private const string FrozenTestsRules =
         "- The tests are fixed for this task. Do not add, edit or delete tests; build the change in the source files.\n";
@@ -84,7 +84,7 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
             return null;
         }
 
-        var line = "checked by: " + check.Command.Trim();
+        var line = "checked by: " + Shown(check.Command);
         return testsCanBeAdded && !check.RequireBaselineTests && TriviallyTrueCriteria.HasFilter(check)
             ? line + NewTestsFilterNote
             : line;
@@ -100,12 +100,32 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
         var sb = new StringBuilder();
         foreach (var criterion in criteria)
         {
-            var expression = criterion.Expression.Length > MaxShownFilter ? criterion.Expression[..MaxShownFilter] + "..." : criterion.Expression;
-            sb.Append("\ncriterion ").Append(criterion.CriterionId).Append(": its filter ").Append(expression)
+            sb.Append("\ncriterion ").Append(criterion.CriterionId).Append(": its filter ").Append(Shown(criterion.Expression))
                 .Append(" selected no test; name your new test class or method so the filter selects it.");
         }
 
         return sb.ToString();
+    }
+
+    // A command or filter as one prompt line: each run of control characters (CR, LF, tab) is one
+    // space, and past MaxShown characters it is cut with an ellipsis.
+    private static string Shown(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (var c in text.Trim())
+        {
+            if (!char.IsControl(c))
+            {
+                sb.Append(c);
+            }
+            else if (sb.Length > 0 && sb[^1] != ' ')
+            {
+                sb.Append(' ');
+            }
+        }
+
+        var line = sb.ToString();
+        return line.Length > MaxShown ? line[..MaxShown] + "..." : line;
     }
 
     public string OwnerAnswered(string answer)

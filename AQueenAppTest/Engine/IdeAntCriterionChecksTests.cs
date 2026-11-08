@@ -121,6 +121,27 @@ namespace AQueen.Tests.Engine
         }
 
         [TestMethod]
+        public async Task AddFeature_AnAbortedFilteredRun_IsNotReportedAsSelectingNoTest()
+        {
+            // Arrange — the testhost crashed: every filtered run's TRX summary says Aborted, with no result.
+            var contract = FeatureContract();
+            var gateway = new ScriptedRun.Gateway();
+            var aborted = ScriptedLauncher.Suite(launch => (
+                (launch.Arguments ?? string.Empty).Contains("--filter", StringComparison.Ordinal) ? 0 : 1,
+                string.Empty,
+                "Aborted",
+                []));
+
+            // Act
+            await ScriptedRun.Ant(gateway, new RunStore(_runsRoot), new ScriptedRun.CapturingDelegate(), ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: true), launcher: aborted)
+                .RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(FeatureVerification, ScriptedRun.Text(gateway.Main(2).Messages[^1]));
+            Assert.IsFalse(ScriptedRun.Text(gateway.Main(5).Messages[^1]).Contains("selected no test", StringComparison.Ordinal));
+        }
+
+        [TestMethod]
         public async Task FixBug_AFilterThatSelectedNoTest_LeavesTheNudgesUnchanged()
         {
             // Arrange

@@ -9,6 +9,34 @@ namespace AQueen.Tests.Engine
     [TestClass]
     public class AntPromptTemplateCheckTests
     {
+        // Only a run that completed, exited 0 and ran no test (or passed none the filter names) is
+        // a filter that selected nothing: tests that ran and failed, a crashed testhost, or a
+        // non-zero exit with no test (a build that did not finish) are not.
+        [TestMethod]
+        [DataRow(0, "no test passed", 0, false, true, DisplayName = "exit 0, no test ran")]
+        [DataRow(0, "no passed test matches the filter", 2, false, true, DisplayName = "tests passed, none the filter names")]
+        [DataRow(1, "no test passed", 3, false, false, DisplayName = "tests ran and failed")]
+        [DataRow(1, "no test passed", 0, true, false, DisplayName = "testhost crashed")]
+        [DataRow(0, "no test passed", 0, true, false, DisplayName = "aborted, exit 0")]
+        [DataRow(0, "no passed test matches the filter", 2, true, false, DisplayName = "aborted, none the filter names")]
+        [DataRow(1, "no test passed", 0, false, false, DisplayName = "non-zero exit, no test ran")]
+        [DataRow(0, "no TRX was written", 0, false, false, DisplayName = "no TRX")]
+        public void SelectedNoTest_OnlyForACompletedRunThatSelectedNothing(int exitCode, string failure, int testsRan, bool aborted, bool expected)
+        {
+            // Arrange
+            var run = new AQueen.App.Engine.Runtime.CriterionRun(exitCode, false, failure, testsRan, [], [], [], RunAborted: aborted);
+
+            // Act
+            var selectedNothing = AQueen.App.Engine.Runtime.CriterionCommands.SelectedNoTest(run);
+
+            // Assert
+            Assert.AreEqual(expected, selectedNothing);
+        }
+
+        [TestMethod]
+        public void SelectedNoTest_NoRun_IsFalse()
+            => Assert.IsFalse(AQueen.App.Engine.Runtime.CriterionCommands.SelectedNoTest(null));
+
         private const string Save10Filter = "dotnet test --filter \"FullyQualifiedName~DiscountCodeSave10Tests\"";
 
         private const string Save10Description = "New tests verify that code SAVE10 takes 10% off the subtotal before tax";
@@ -57,6 +85,37 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(
                 "\ncriterion long: its filter " + expression[..200] + "... selected no test; name your new test class or method so the filter selects it.",
                 text);
+        }
+
+        [TestMethod]
+        public void DescribeCheck_ANewlineInAQuotedFilter_IsShownOnOneLine()
+        {
+            // Arrange
+            var template = AntPromptTemplateResolver.Template(TaskKind.AddFeature, testsCanBeAdded: true);
+            var check = new SuccessCriterion("save10", Save10Description, new ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~Discount\r\nSave10Tests\"", 0));
+
+            // Act
+            var line = template.DescribeCheck(check);
+
+            // Assert
+            Assert.AreEqual(
+                "checked by: dotnet test --filter \"FullyQualifiedName~Discount Save10Tests\" (your new tests for this criterion must be selected by this filter)",
+                line);
+        }
+
+        [TestMethod]
+        public void DescribeCheck_CapsALongCommand()
+        {
+            // Arrange
+            var template = AntPromptTemplateResolver.Template(TaskKind.AddFeature, testsCanBeAdded: false);
+            var command = "dotnet test --filter \"FullyQualifiedName~" + new string('A', 300) + "\"";
+            var check = new SuccessCriterion("long", "a long filter", new ExitCodeCheck(command, 0));
+
+            // Act
+            var line = template.DescribeCheck(check);
+
+            // Assert
+            Assert.AreEqual("checked by: " + command[..200] + "...", line);
         }
 
         [TestMethod]

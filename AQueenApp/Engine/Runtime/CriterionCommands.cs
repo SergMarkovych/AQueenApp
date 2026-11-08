@@ -361,12 +361,13 @@ internal sealed class CriterionCommands
             : _runs[check.Command];
     }
 
-    // AB#909: the run's filter selected no test: it ran none (VSTest then exits 0 with an empty
-    // TRX), or none of the tests that passed is one the filter names.
+    // AB#909: the run's filter selected no test: it ran none and exited 0 (as VSTest does with an
+    // empty TRX), or none of the tests that passed is one the filter names. A run that did not
+    // complete (a crashed testhost) says nothing about the filter.
     public static bool SelectedNoTest(CriterionRun run)
-        => run is not null
+        => run is { RunAborted: false }
             && (string.Equals(run.Failure, NoPassedTestMatches, StringComparison.Ordinal)
-                || (run.TestsRan == 0 && string.Equals(run.Failure, NoTestPassed, StringComparison.Ordinal)));
+                || (run.TestsRan == 0 && run.ExitCode == 0 && string.Equals(run.Failure, NoTestPassed, StringComparison.Ordinal)));
 
     // Why the last grading of this check's command in the current tree generation failed, null
     // when it passed, was never graded, or failed before any reason was recorded (a check
