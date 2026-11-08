@@ -4,12 +4,12 @@
   decisions AD-3 to AD-8. AD-1 and AD-2, the two ADR-0022 amendments, are **agreed by
   AB#766 (2026-10-27) with conditions**, listed under each. The governing owner decision is "the regular SDLC
   app-building flow". See "Owner decisions (2026-10-27)" at the end.
-- Build status (2026-10-28): Phase 0 is built (AB#861, `9822440`; AB#866, `28f64b7`).
-  Phase 1 is built by AB#766 (`c218578`). Phase 4's Keep and Discard is built (AB#857
-  part 2, `abdd058`); its Review summary is not. Ahead of Phase 2: the `create_file`
-  action (AB#867, `ed835d2`) and the assertion canary (AB#868, `c925d70`). Nothing runs
-  behind `FeatureTasks:Enabled` yet; the flag is not in the code. Each phase below
-  carries a dated *As built* note.
+- Build status (2026-11-08): Phase 0 is built (AB#861, `9822440`; AB#866, `28f64b7`).
+  Phase 1 is built by AB#766 (`c218578`). Phase 2, "Add a feature" behind
+  `FeatureTasks:Enabled`, is built and **verified live**: FB2 was Accepted on a real model on
+  main `2898262` (AB#911; see the Phase 2 *Verified live* note). Phase 3 (Requirements) is
+  next and not built. Phase 4's Keep and Discard is built (AB#857 part 2, `abdd058`); its
+  Review summary is not. Each phase below carries a dated *As built* note.
 - Date: 2026-10-27
 - Deciders: Serg
 - Tracking: AB#860
@@ -1007,6 +1007,24 @@ change, when either of these happens:
    builds that restore get no overrides. The directory is deleted when the process ends; a
    locked file is retried briefly, then left and logged, never failing the verdict. Cost: one or two
    extra red runs per mapped test, on feature runs only.
+
+   *Verified live (AB#911, 2026-11-08):* FB2 ran against a real model (claude-cli sonnet,
+   `Live`, flag on) on an isolated host, with the exact FB2 goal on a green `invoice-calc` repo
+   that has no coverlet. The first four runs found four gaps, each fixed before the next run:
+   - The Live compile did not see the task kind (AB#904).
+   - The compile refusal was unclear to the owner (AB#905).
+   - The agent could not see each criterion's test filter (AB#909).
+   - Coverage needed coverlet.collector (AB#910, which falls back to the built-in .NET
+     collector).
+
+   Run 5 (main `2898262`) was **Accepted** in 9 steps for US$0.26:
+   - Gate L1 passed all 5 criteria, and Gate L2 scored 0.90.
+   - All 7 mapped tests were assertion-red on the shim (it built with 0 failures), green on
+     the change, and red again.
+   - Each test covered 2 or 3 changed lines.
+   - No existing test was changed, and `dotnet test` passed 11 of 11.
+
+   The live total for FB2 was about US$0.91.
 3. **Requirements, only after FB2 is Accepted on the bench.**
    - The async preview job and its signed record, and the user story with acceptance
      criteria.
