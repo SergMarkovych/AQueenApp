@@ -113,8 +113,9 @@ registered.
   of this ADR. Durable pause and resume later builds on ADR-0021's Paused status (owner decision 4).
 - **Refusal reason codes form a closed catalogue:** `no_observable_signal`,
   `ambiguity_unresolved`, `tool_surface_forbidden`, `rule_of_two_violation`,
-  `governance_weakening`, `budget_impossible`, `draft_invalid`. A code outside the
-  catalogue is a bug, not a refusal.
+  `governance_weakening`, `budget_impossible`, `draft_invalid`, and (ADR-0025 D6,
+  AB#904) `no_new_test_check`: an "Add a feature" compile whose drafts never held a check
+  that runs a new test. A code outside the catalogue is a bug, not a refusal.
 
 ### 2. Three kinds of check, three responses
 

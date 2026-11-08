@@ -231,6 +231,9 @@ public sealed class Planner
         return EffectiveTestEdits(workingDir, runId, requested, TryReadFixtureMarker(workingDir)?.IsAmbiguousGoal ?? false, out _);
     }
 
+    // AB#904: ITestEditPolicy.AllowsNewTests for a contract this Planner built; false with no policy.
+    internal bool AllowsNewTests(ExecutionContract contract) => _testEditPolicy?.AllowsNewTests(contract) ?? false;
+
     private TestEditPolicy EffectiveTestEdits(string workingDir, Ulid runId, TestEditPolicy requested, bool isAmbiguousGoal, out string testRoots)
     {
         testRoots = null;

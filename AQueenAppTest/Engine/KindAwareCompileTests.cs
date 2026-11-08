@@ -1,0 +1,191 @@
+using System.Text.Json.Nodes;
+using AQueen.App.Engine.Deliberation;
+using AQueen.Tests.Mocks;
+using AQueen.Types.Configurations;
+using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
+using AQueen.Types.Gateway;
+using AQueen.Types.Ids;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AQueen.Tests.Engine
+{
+    // AB#904: the Live compile knows the task kind. A fix-bug compile (and any compile while
+    // FeatureTasks:Enabled is off) must stay byte-identical to the compile before task kinds
+    // reached it, so its draft prompt is pinned here as a golden.
+    [TestClass]
+    public class KindAwareCompileTests
+    {
+        private const string FixBugIntent = "Make the failing parser test pass.";
+
+        private const string FixBugFirstPrompt =
+            "Intent:\nMake the failing parser test pass.\n\nCall compile_contract with the goal and success criteria.";
+
+        private const string FixBugRetryPrompt =
+            "Intent:\nMake the failing parser test pass.\n\n"
+            + "Your previous draft was REJECTED for the following reason(s). Correct ALL of them in this attempt:\n"
+            + "  - successCriteria[tests-pass]: description is empty or whitespace\n"
+            + "\nCall compile_contract with the goal and success criteria.";
+
+        [TestMethod]
+        public async Task FixBug_DraftPrompt_IsTheGolden_OnTheFirstDraftAndOnARetry()
+        {
+            // Retrieve
+            var (gateway, requests) = Recording(NoDescriptionDraft(), ContractCompilerTests.ValidDraft());
+            var compiler = ContractCompilerTests.NewCompiler(gateway);
+
+            // Action
+            var outcome = await ContractCompilerTests.CompileAsync(compiler, FixBugIntent).ConfigureAwait(false);
+
+            // Assert
+            ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome);
+            CollectionAssert.AreEqual(new[] { FixBugFirstPrompt, FixBugRetryPrompt }, requests.Select(UserPrompt).ToArray());
+        }
+
+        [TestMethod]
+        public async Task AddFeature_DraftPrompt_SaysTheTaskBuildsNewBehaviour_AndNamesTheTestRoots()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_root, "fb2"));
+            var (gateway, requests) = Recording(CompilerLiveTests.Fb2Draft());
+            var compiler = FeatureCompiler(gateway);
+
+            // Action
+            var outcome = await compiler.CompileAsync(FeatureFb2Tests.Goal, dir, Ulid.New(), null, GreenFeatureContext(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome);
+            var prompt = UserPrompt(requests.Single());
+            StringAssert.StartsWith(prompt, "Intent:\n" + FeatureFb2Tests.Goal + "\n\nThis task adds a feature");
+            StringAssert.Contains(prompt, "tests/**");
+            StringAssert.EndsWith(prompt, "\nCall compile_contract with the goal and success criteria.");
+        }
+
+        // ADR-0022 §4 refuses a trivially-true criterion at once; under AddFeature it is sent back
+        // with the reason, like any other draft problem, and refused only once the budget is spent.
+        [TestMethod]
+        public async Task AddFeature_TriviallyTrueCriterion_IsRetriedWithTheReason_AndTheNextDraftCompiles()
+        {
+            // Retrieve: the owner's command expects exit 1, so it is no new-test check.
+            var dir = SampleProjectCopy.Create(Path.Combine(_root, "fb2"));
+            var (gateway, requests) = Recording(OwnerExitOneDraft(), CompilerLiveTests.Fb2Draft());
+            var compiler = FeatureCompiler(gateway);
+
+            // Action
+            var outcome = await compiler.CompileAsync(OwnerExitOneIntent, dir, Ulid.New(), null, GreenFeatureContext(), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome);
+            Assert.AreEqual(2, requests.Count);
+            StringAssert.Contains(UserPrompt(requests[1]), "matches no known test, so it passes without running one");
+        }
+
+        [TestMethod]
+        public async Task FixBug_TriviallyTrueCriterion_IsStillRefusedAtOnce()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_root, "fb2"));
+            var (gateway, requests) = Recording(OwnerExitOneDraft(), CompilerLiveTests.Fb2Draft());
+            var compiler = FeatureCompiler(gateway);
+
+            // Action
+            var outcome = await compiler.CompileAsync(OwnerExitOneIntent, dir, Ulid.New(), null, GreenFeatureContext() with { TaskKind = TaskKind.FixBug }, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var refused = ContractCompilerTests.AssertOutcome<CompileOutcome.Refused>(outcome);
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
+            Assert.AreEqual(1, requests.Count);
+        }
+
+        // With no listing nothing shows a filter runs only new tests, so no draft can fix it.
+        [TestMethod]
+        public async Task AddFeature_TestsCouldNotBeListed_RefusesNoNewTestCheck_WithoutAModelCall()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_root, "fb2"));
+            var (gateway, requests) = Recording(CompilerLiveTests.Fb2Draft());
+            var compiler = FeatureCompiler(gateway);
+
+            // Action
+            var outcome = await compiler.CompileAsync(FeatureFb2Tests.Goal, dir, Ulid.New(), null, GreenFeatureContext() with { KnownTests = [], KnownTestsUnavailable = true }, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var refused = ContractCompilerTests.AssertOutcome<CompileOutcome.Refused>(outcome);
+            Assert.AreEqual(CompileRefusalCode.NoNewTestCheck, refused.Code);
+            StringAssert.Contains(refused.Detail, "could not be listed");
+            Assert.AreEqual(0, requests.Count);
+        }
+
+        [TestInitialize]
+        public void Setup() => _root = Path.Combine(Path.GetTempPath(), $"aqueen-ab904-{Guid.NewGuid():N}");
+
+        [TestCleanup]
+        public void Cleanup()
+        {
+            try { Directory.Delete(_root, recursive: true); } catch (DirectoryNotFoundException) { } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+
+        private string _root;
+
+        private const string OwnerExitOneIntent = FeatureFb2Tests.Goal + ". `dotnet test --filter FullyQualifiedName~DiscountTests` exits 1.";
+
+        private static JsonObject OwnerExitOneDraft() => new()
+        {
+            ["goal"] = "Add discount codes to Invoice.Total",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("discount-exit-one", "DiscountTests exits 1", ContractCompilerTests.ExitCodeCheck("dotnet test --filter FullyQualifiedName~DiscountTests", 1)),
+                ContractCompilerTests.Criterion("c-discount", "SAVE10 takes 10% off", ContractCompilerTests.ExitCodeCheck(FeatureFb2Tests.Filter, 0)),
+            },
+        };
+
+        private static ContractCompiler FeatureCompiler(FakeModelGateway gateway)
+            => new(
+                gateway,
+                FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)),
+                Options.Create(new ContractCompilerOptions { MaxAttempts = 3 }),
+                NullLogger<ContractCompiler>.Instance);
+
+        // SampleProject at the start: its three tests are listed and pass.
+        private static CompileContext GreenFeatureContext()
+        {
+            string[] tests =
+            [
+                "SampleProject.Tests.CalculatorTests.Add_TwoAndThree_ReturnsFive",
+                "SampleProject.Tests.CalculatorTests.Add_ZeroAndZero_ReturnsZero",
+                "SampleProject.Tests.CalculatorTests.Add_NegativeOperands_SumsCorrectly",
+            ];
+            return new CompileContext
+            {
+                TaskKind = TaskKind.AddFeature,
+                KnownTests = tests,
+                Baseline = TestBaseline.FromRun(new Dictionary<string, int>(StringComparer.Ordinal) { ["dotnet test"] = 0 }, tests, []),
+            };
+        }
+
+        internal static string UserPrompt(ModelRequest request)
+            => string.Concat(request.Messages.SelectMany(m => m.Content).OfType<TextBlock>().Select(t => t.Text));
+
+        internal static (FakeModelGateway Gateway, List<ModelRequest> Requests) Recording(params JsonObject[] drafts)
+        {
+            var requests = new List<ModelRequest>();
+            var gateway = new FakeModelGateway(request =>
+            {
+                requests.Add(request);
+                return ContractCompilerTests.CompileResponse(drafts[Math.Min(requests.Count - 1, drafts.Length - 1)]);
+            });
+            return (gateway, requests);
+        }
+
+        private static JsonObject NoDescriptionDraft() => new()
+        {
+            ["goal"] = "make the failing parser test pass",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("tests-pass", " ", ContractCompilerTests.ExitCodeCheck("dotnet test", 0)),
+            },
+        };
+    }
+}
