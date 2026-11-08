@@ -241,7 +241,9 @@ public static partial class ServicesExtensions
             .ValidateOnStart();
         services.AddScoped<ContractCompiler>();
         services.AddScoped<IContractCompilerShadow, ContractCompilerShadow>();
-        services.AddScoped<IContractCompilerLive, ContractCompilerLive>();
+        // AB#904: the task-kind source is resolved on first use, as for ITestEditPolicy above.
+        services.AddScoped<IContractCompilerLive>(sp => ActivatorUtilities.CreateInstance<ContractCompilerLive>(
+            sp, (Func<IRunTaskKindSource>)sp.GetRequiredService<IRunTaskKindSource>));
         services.AddHostedService<LiveCompilerStartupGuard>();
         services.AddSingleton<IKnownTestsLister, DotnetKnownTestsLister>();
 

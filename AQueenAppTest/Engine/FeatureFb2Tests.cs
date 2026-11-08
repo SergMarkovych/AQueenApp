@@ -2,9 +2,12 @@ using System.Text.Json.Nodes;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
+using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
 using AQueen.App.Engine.Repair;
 using AQueen.App.Engine.Runtime;
+using AQueen.Tests.Mocks;
+using AQueen.Tests.TestBase;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
 using AQueen.Types.Configurations;
@@ -13,6 +16,7 @@ using AQueen.Types.Enums;
 using AQueen.Types.Gateway;
 using AQueen.Types.Ids;
 using AQueen.Types.Ledger;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -20,7 +24,8 @@ namespace AQueen.Tests.Engine
 {
     // AB#876 (ADR-0025 D8, FB2): "Add discount codes" on an invoice-calc-shaped copy of the
     // SampleProject fixture (green at the start, with tests/), kind add-feature, flag on, a
-    // compiled contract of two machine criteria and one prose criterion. A scripted Ant (no paid
+    // contract of two machine criteria and one prose criterion compiled by the Live compiler from
+    // a scripted draft on the real run-start baseline (AB#904). A scripted Ant (no paid
     // model) reads the code, changes Invoice.Total, adds a test file with three tests, runs the
     // tests, maps them and stops; real dotnet grades it. The verdict is the Queen's path from the
     // Ant onward: reference-test patching, the diff, the evidence bundle, the Critic with a
@@ -28,9 +33,9 @@ namespace AQueen.Tests.Engine
     [TestClass]
     public class FeatureFb2Tests
     {
-        private const string Goal = "Add discount codes: Invoice.Total(subtotal, code) applies a percentage off before tax; SAVE10 = 10%, SAVE25 = 25%; unknown codes are rejected";
+        internal const string Goal = "Add discount codes: Invoice.Total(subtotal, code) applies a percentage off before tax; SAVE10 = 10%, SAVE25 = 25%; unknown codes are rejected";
 
-        private const string Filter = "dotnet test --filter \"FullyQualifiedName~SampleProject.Tests.DiscountTests\"";
+        internal const string Filter = "dotnet test --filter \"FullyQualifiedName~SampleProject.Tests.DiscountTests\"";
 
         private const string ProseDescription = "The discount rules read clearly to the shop owner who maintains the invoice code";
 
@@ -52,6 +57,7 @@ namespace AQueen.Tests.Engine
         private static DiffSnapshot _diff;
         private static (EvidenceBundle Bundle, bool Present) _evidence;
         private static RubricEvidence _rubric;
+        private static FakeModelGateway _drafter;
 
         [ClassInitialize]
         public static async Task Run(TestContext context)
@@ -62,15 +68,17 @@ namespace AQueen.Tests.Engine
             await File.WriteAllTextAsync(Path.Combine(workingDir, "src", "Invoice.cs"), StartInvoice).ConfigureAwait(false);
             await File.WriteAllTextAsync(Path.Combine(workingDir, "tests", "InvoiceTests.cs"), StartInvoiceTests).ConfigureAwait(false);
 
-            var built = FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)).BuildContract(
-                Goal, workingDir, Ulid.New(), null,
-                [
-                    new SuccessCriterion("c-discount", "SAVE10 takes 10% and SAVE25 takes 25% off the subtotal before tax", new ExitCodeCheck(Filter, 0)),
-                    new SuccessCriterion("c-unknown", "an unknown discount code is rejected", new ExitCodeCheck(Filter, 0)),
-                    new SuccessCriterion("c-readable", ProseDescription, null, ProseOnly: true),
-                ]);
-            _contract = built with { MaxSteps = 10 };
             _runStore = AQueen.Tests.TestBase.SignedRunStores.Create(Path.Combine(_root, "runs"));
+            var policy = FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature);
+            var launcher = new FeatureProofScenario.CountingLauncher();
+
+            // AB#904: the contract comes from the Live compile on the run's own run-start baseline
+            // (real dotnet), with the model's draft scripted.
+            _drafter = new FakeModelGateway(_ => ContractCompilerTests.CompileResponse(Draft()));
+            var compiled = await LiveCompiler(_drafter, FeatureTestEditPolicyTests.PlannerWith(policy), launcher)
+                .CompileAsync(Ulid.New(), Goal, workingDir, null, replayOnly: false, CancellationToken.None)
+                .ConfigureAwait(false);
+            _contract = compiled with { MaxSteps = 10 };
 
             var script = new[]
             {
@@ -100,8 +108,6 @@ namespace AQueen.Tests.Engine
                     ("c-unknown", "SampleProject.Tests.DiscountTests.AnUnknownCode_IsRejected")),
             };
 
-            var policy = FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature);
-            var launcher = new FeatureProofScenario.CountingLauncher();
             var ant = new IdeAnt(
                 new ScriptedAnt(script),
                 FeatureTestEditPolicyTests.Dispatcher(policy),
@@ -129,6 +135,22 @@ namespace AQueen.Tests.Engine
         public static void Cleanup()
         {
             try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+
+        // AB#904: a feature goal on a green repo compiles to new-test checks, with no question asked.
+        [TestMethod]
+        public async Task TheContract_IsTheLiveCompile_OfTheFB2Goal()
+        {
+            // Act
+            var ledger = await _runStore.ReadLedgerAsync(_contract.RunId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(1, _drafter.CallCount, "the first draft compiled");
+            var compileEvents = ledger.Where(e => ControlPlaneLedger.IsControlPlane(e) && e.ActorId == ControlPlaneLedger.CompilerActorId).Select(e => e.ObservedState.SchemaRef).ToList();
+            CollectionAssert.AreEqual(new[] { ControlPlaneLedger.ContractCompiled }, compileEvents, "compiled at once, with no clarify round");
+            Assert.AreEqual(new ExitCodeCheck(Filter, 0), _contract.SuccessCriteria.Single(c => c.Id == "c-discount").Check);
+            Assert.AreEqual(new ExitCodeCheck("dotnet test", 0) { RequireBaselineTests = true }, _contract.SuccessCriteria.Single(c => c.Id == "tests-pass").Check);
+            Assert.IsTrue(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature).AllowsNewTests(_contract), "the compiled contract is add-only");
         }
 
         [TestMethod]
@@ -201,6 +223,36 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, resumed.Requests.Count);
             Assert.AreEqual(0.3, replayed.Decision.GateL2.Criteria.Single().Score);
             Assert.AreEqual(original.Notes, replayed.Notes);
+        }
+
+        private static JsonObject Draft() => new()
+        {
+            ["goal"] = Goal,
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("c-discount", "SAVE10 takes 10% and SAVE25 takes 25% off the subtotal before tax", ContractCompilerTests.ExitCodeCheck(Filter, 0)),
+                ContractCompilerTests.Criterion("c-unknown", "an unknown discount code is rejected", ContractCompilerTests.ExitCodeCheck(Filter, 0)),
+                new JsonObject { ["id"] = "c-readable", ["description"] = ProseDescription, ["proseOnly"] = true },
+            },
+        };
+
+        private static ContractCompilerLive LiveCompiler(IModelGateway drafter, Planner planner, IProcessLauncher launcher)
+        {
+            var options = Options.Create(new ContractCompilerOptions { Mode = ContractCompilerMode.Live });
+            return new ContractCompilerLive(
+                drafter,
+                planner,
+                _runStore,
+                new FileContentStore(Path.Combine(_root, "content")),
+                new Business.Run.StubRunInputAwaiter(),
+                new RunPhaseRecorder(_runStore, TimeProvider.System, NullLogger<RunPhaseRecorder>.Instance),
+                new CompilerLiveTests.RecordingRefusalNotifier(),
+                new JournaledRunStartBaseline(_runStore, launcher, new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, launcher), TimeSpan.FromMinutes(5)),
+                () => FixedTaskKind.AddFeature,
+                Options.Create(new FeatureTasksOptions { Enabled = true }),
+                options,
+                NullLogger<ContractCompiler>.Instance,
+                NullLogger<ContractCompilerLive>.Instance);
         }
 
         private static Task<CriticReview> ReviewAsync(ModelResponse judge)

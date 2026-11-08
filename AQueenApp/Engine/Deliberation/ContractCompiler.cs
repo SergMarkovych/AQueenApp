@@ -200,16 +200,30 @@ public sealed class ContractCompiler
         var draftTemperature = surfaceFloor == RiskClass.High ? _divergenceTemperature : 0m;
         var deliverables = _deliverables.Where(d => d.Intent.FindFirst(intent) is not null).ToList();
         var statedBudget = StatedBudget.Parse(intent);
+        var feature = context.TaskKind == TaskKind.AddFeature && _planner.AllowsNewTests(surface)
+            ? new FeatureScope(context, TriviallyTrueCriteria.RunTestsCommands(surface), TestEditRules.RootsOf(surface))
+            : null;
+        // With no listing the feature proof cannot tell a new test from an old one (FeatureProof
+        // NotANewTest), so no draft can pass it: refuse before any model call. An empty test
+        // project (NoTestsAtStart) is not listed either, with its own reason.
+        if (feature is not null && context.KnownTestsUnavailable)
+        {
+            return new CompileOutcome.Refused(
+                CompileRefusalCode.NoNewTestCheck,
+                context.NoTestsAtStart ? FeatureScope.NoTestsYetReason : FeatureScope.UnlistedReason);
+        }
 
         IReadOnlyList<string> lastViolations = [];
         var lastDraftTriviallyTrue = false;
+        var lastDraftRunsNoNewTest = false;
 
         for (var attempt = 1; attempt <= _maxAttempts; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             lastDraftTriviallyTrue = false;
+            lastDraftRunsNoNewTest = false;
 
-            var request = BuildRequest(intent, runId, lastViolations, draftTemperature);
+            var request = BuildRequest(intent, runId, lastViolations, draftTemperature, feature);
             var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
 
             var (draft, parseViolation) = TryParseDraft(response);
@@ -227,8 +241,10 @@ public sealed class ContractCompiler
                     $"draft redefines the harness-pinned criterion '{redefined.Id}'");
             }
 
-            var trivial = TriviallyTrueCriterion(draft, context, deliverables);
-            if (trivial is not null)
+            // AB#904: under AddFeature a trivially-true criterion is sent back with its reason (repair
+            // class) and refused only once the budget is spent; fix-bug keeps the refusal at once.
+            var trivial = TriviallyTrueCriterion(draft, context, deliverables, feature);
+            if (trivial is not null && feature is null)
             {
                 return new CompileOutcome.Refused(CompileRefusalCode.GovernanceWeakening, trivial);
             }
@@ -259,19 +275,26 @@ public sealed class ContractCompiler
             shapeViolations.AddRange(modelTriviallyTrue.Select(c => TriviallyTrueViolation(c, runTests)));
             if (context.KnownTestsUnavailable)
             {
-                shapeViolations.AddRange(UnlistedFilterViolations(draft, context, deliverables, runTests));
+                shapeViolations.AddRange(UnlistedFilterViolations(draft, context, deliverables, runTests, feature));
             }
-            shapeViolations.AddRange(NewTestFilterViolations(draft, deliverables));
+            shapeViolations.AddRange(NewTestFilterViolations(draft, deliverables, feature));
+            if (trivial is not null)
+            {
+                shapeViolations.Add(trivial);
+            }
+            var noNewTest = feature?.NoNewTestViolations(draft, pinned) ?? [];
+            shapeViolations.AddRange(noNewTest);
             if (shapeViolations.Count > 0)
             {
                 lastViolations = shapeViolations;
-                lastDraftTriviallyTrue = modelTriviallyTrue.Count > 0;
+                lastDraftTriviallyTrue = modelTriviallyTrue.Count > 0 || trivial is not null;
+                lastDraftRunsNoNewTest = noNewTest.Count > 0;
                 continue;
             }
 
             var contract = scaffold with { RiskClass = effectiveRisk };
 
-            var ambiguities = CollectAmbiguities(intent, workingDir, context, draft, contract, pinned, deliverables, statedBudget);
+            var ambiguities = CollectAmbiguities(intent, workingDir, context, draft, contract, pinned, deliverables, statedBudget, feature);
             if (ambiguities.Count > 0)
             {
                 return Ambiguous(ambiguities, context.ClarifyRounds);
@@ -286,7 +309,7 @@ public sealed class ContractCompiler
 
             if (effectiveRisk == RiskClass.High)
             {
-                var divergence = await ProbeDivergenceAsync(intent, runId, draft, ct).ConfigureAwait(false);
+                var divergence = await ProbeDivergenceAsync(intent, runId, draft, feature, ct).ConfigureAwait(false);
                 if (divergence is not null)
                 {
                     return Ambiguous([(AmbiguityTrigger.DivergenceProbe, divergence)], context.ClarifyRounds);
@@ -303,6 +326,16 @@ public sealed class ContractCompiler
                 $"draft still adds a trivially-true criterion after {_maxAttempts} attempt(s): {string.Join("; ", lastViolations)}");
         }
 
+        if (lastDraftRunsNoNewTest)
+        {
+            _logger.LogInformation(
+                "Run {RunId}: no draft ran a new test after {Attempts} attempt(s); the last was sent back for: {Violations}",
+                runId,
+                _maxAttempts,
+                string.Join("; ", lastViolations));
+            return new CompileOutcome.Refused(CompileRefusalCode.NoNewTestCheck, FeatureScope.NoNewTestReason);
+        }
+
         return new CompileOutcome.Refused(
             CompileRefusalCode.DraftInvalid,
             $"no valid draft after {_maxAttempts} attempt(s): {string.Join("; ", lastViolations)}");
@@ -316,7 +349,8 @@ public sealed class ContractCompiler
         ExecutionContract contract,
         List<SuccessCriterion> pinned,
         List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables,
-        IReadOnlyList<StatedBound> statedBudget)
+        IReadOnlyList<StatedBound> statedBudget,
+        FeatureScope feature)
     {
         var ambiguities = new List<(AmbiguityTrigger Trigger, string Question)>();
 
@@ -324,14 +358,17 @@ public sealed class ContractCompiler
         ambiguities.AddRange(ClarifyQuestions(unverifiable).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
         ambiguities.AddRange(ExitCodeQuestions(draft, contract, context, deliverables).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
 
+        // AB#904: a feature run starts green by design; its draft already runs a new test, which
+        // binds the goal (NoNewTestViolations), so trigger 1 is not asked.
         var refactorCovered = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Refactor && Covers(d, draft.SuccessCriteria));
-        var alreadyGreen = refactorCovered ? null : AlreadyGreenQuestion(context, draft, contract, pinned, deliverables);
+        var alreadyGreen = refactorCovered || feature is not null ? null : AlreadyGreenQuestion(context, draft, contract, pinned, deliverables);
         if (alreadyGreen is not null)
         {
             ambiguities.Add((AmbiguityTrigger.UnverifiableCriterion, alreadyGreen));
         }
 
-        foreach (var (rule, _, _) in deliverables.Where(d => !Covers(d, draft.SuccessCriteria)))
+        // AB#904: for a feature run the new test the intent asks for is the new-test check the draft already has.
+        foreach (var (rule, _, _) in deliverables.Where(d => !(feature is not null && d.Rule.Kind == DeliverableKind.Test) && !Covers(d, draft.SuccessCriteria)))
         {
             ambiguities.Add((AmbiguityTrigger.UnderspecifiedSurface, rule.Kind == DeliverableKind.Refactor
                 ? "This reads as a refactor. Should the success check be that the existing tests stay green and no test file is edited?"
@@ -474,10 +511,10 @@ public sealed class ContractCompiler
         return new CompileOutcome.Clarify(questions, triggers);
     }
 
-    private async Task<string> ProbeDivergenceAsync(string intent, Ulid runId, ContractDraft draft, CancellationToken ct)
+    private async Task<string> ProbeDivergenceAsync(string intent, Ulid runId, ContractDraft draft, FeatureScope feature, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var response = await _gateway.CallAsync(BuildRequest(intent, runId, [], _divergenceTemperature), ct).ConfigureAwait(false);
+        var response = await _gateway.CallAsync(BuildRequest(intent, runId, [], _divergenceTemperature, feature), ct).ConfigureAwait(false);
         var (probe, violation) = TryParseDraft(response);
         if (probe is null)
         {
@@ -514,10 +551,16 @@ public sealed class ContractCompiler
     private static string TriviallyTrueCriterion(
         ContractDraft draft,
         CompileContext context,
-        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables,
+        FeatureScope feature)
     {
-        foreach (var criterion in draft.SuccessCriteria.Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables)))
+        foreach (var criterion in draft.SuccessCriteria.Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables, feature)))
         {
+            if (feature is not null && feature.UnreadableAgainstListing((ExitCodeCheck)criterion.Check))
+            {
+                // Bare method names say nothing about a FullyQualifiedName filter; NoNewTestViolations asks for Name~.
+                continue;
+            }
             var (verdict, expression) = TriviallyTrueCriteria.Filter((ExitCodeCheck)criterion.Check, context.KnownTests);
             if (verdict == FilterVerdict.MatchesNothing)
             {
@@ -610,9 +653,10 @@ public sealed class ContractCompiler
         ContractDraft draft,
         CompileContext context,
         List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables,
-        List<string> runTests)
+        List<string> runTests,
+        FeatureScope feature)
         => draft.SuccessCriteria
-            .Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables))
+            .Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables, feature))
             .Select(c => (Criterion: c, Filter: TriviallyTrueCriteria.Filter((ExitCodeCheck)c.Check, context.KnownTests)))
             .Where(f => f.Filter.Verdict == FilterVerdict.Undecidable)
             .Select(f => $"successCriteria[{f.Criterion.Id}]: the filter '{f.Filter.Expression}' cannot be checked because "
@@ -622,11 +666,13 @@ public sealed class ContractCompiler
 
     // AB#766: a new test's filter the host cannot read (Category=, parentheses, negation) can
     // never be shown to name the added test, so the draft is sent back (repair class).
+    // AB#904: under AddFeature every bounded filter is meant to name a new test, so each is read.
     private static IEnumerable<string> NewTestFilterViolations(
         ContractDraft draft,
-        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
+        List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables,
+        FeatureScope feature)
         => draft.SuccessCriteria
-            .Where(c => c.Check is ExitCodeCheck e && TriviallyTrueCriteria.HasFilter(e) && IsNewTestCriterion(c, deliverables))
+            .Where(c => c.Check is ExitCodeCheck e && TriviallyTrueCriteria.HasFilter(e) && (feature?.WithinBound(e) ?? IsNewTestCriterion(c, deliverables)))
             .Select(c => (Criterion: c, Filter: TriviallyTrueCriteria.Filter((ExitCodeCheck)c.Check, [NewTestFilterProbe])))
             .Where(f => f.Filter.Verdict == FilterVerdict.Undecidable)
             .Select(f => $"successCriteria[{f.Criterion.Id}]: the new test's filter '{f.Filter.Expression}' cannot be checked; "
@@ -634,6 +680,10 @@ public sealed class ContractCompiler
 
     private static bool IsNewTestCriterion(SuccessCriterion criterion, List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables)
         => deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Test && Covers(d, [criterion]));
+
+    // AB#904: under AddFeature a new-test criterion is decided by the run-start listing, not by wording.
+    private static bool IsNewTestCriterion(SuccessCriterion criterion, List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables, FeatureScope feature)
+        => feature?.IsNewTest(criterion) ?? IsNewTestCriterion(criterion, deliverables);
 
     private static string CriterionText(SuccessCriterion criterion)
         => (criterion.Id ?? string.Empty).Replace('-', ' ').Replace('_', ' ') + " " + criterion.Description;
@@ -713,7 +763,7 @@ public sealed class ContractCompiler
     private static string ClarifyQuestion(SuccessCriterion criterion)
         => $"Criterion '{criterion.Id}' ({criterion.Description}) has no executable check. {ClarifyAsk}";
 
-    private static ModelRequest BuildRequest(string intent, Ulid runId, IReadOnlyList<string> priorViolations, decimal temperature)
+    private static ModelRequest BuildRequest(string intent, Ulid runId, IReadOnlyList<string> priorViolations, decimal temperature, FeatureScope feature)
     {
         var tools = new[]
         {
@@ -732,7 +782,7 @@ public sealed class ContractCompiler
             CallerActorId: CallerActorId,
             ModelProfileRef: "claude-sonnet-4-6",
             SystemPrompt: [new SystemPromptPart(SystemRole, null)],
-            Messages: [new Message(MessageRole.User, [new TextBlock(BuildUserPrompt(intent, priorViolations))])],
+            Messages: [new Message(MessageRole.User, [new TextBlock(BuildUserPrompt(intent, priorViolations, feature))])],
             Tools: tools,
             MaxOutputTokens: 4096,
             Temperature: temperature,
@@ -741,10 +791,24 @@ public sealed class ContractCompiler
             ToolChoice: ToolChoice.Required);
     }
 
-    private static string BuildUserPrompt(string intent, IReadOnlyList<string> priorViolations)
+    private static string BuildUserPrompt(string intent, IReadOnlyList<string> priorViolations, FeatureScope feature)
     {
         var sb = new StringBuilder();
         sb.Append("Intent:\n").Append(intent).Append('\n');
+
+        // AB#904: only an "Add a feature" compile adds this; a fix-bug prompt is unchanged.
+        if (feature is not null)
+        {
+            sb.Append("\nThis task adds a feature: it builds new behaviour, so no test checks it yet. ")
+              .Append("The agent will add new tests for it in the project's test folders (").Append(feature.TestRootsText).Append("). ")
+              .Append("The host already checks that the existing tests stay green, so you need no criterion for that.\n")
+              .Append("Make each goal criterion an exitCode check, expecting 0, that runs the new tests, for example ")
+              .Append("'dotnet test --filter \"").Append(feature.ExampleFilter).Append("\"' with ")
+              .Append(feature.ListedByMethodName
+                  ? "a new test method name you choose. This project's tests are listed by method name, so filter with Name~, not FullyQualifiedName~. "
+                  : "a new test class or test name you choose. ")
+              .Append("Do not filter on a test that exists today.\n");
+        }
 
         if (priorViolations.Count > 0)
         {
@@ -846,5 +910,116 @@ public sealed class ContractCompiler
         }
 
         return violations;
+    }
+
+    // AB#904 (ADR-0025): an "Add a feature" compile (CompileContext.TaskKind) of a run whose
+    // contract may add new tests (ITestEditPolicy.AllowsNewTests). Null on every other compile,
+    // which then runs exactly as before task kinds reached the compiler.
+    private sealed class FeatureScope
+    {
+        public const string NoNewTestReason =
+            "Couldn't turn this goal into checks that new tests can prove. Try naming the behaviour you want, e.g. 'SAVE10 gives 10% off'.";
+
+        public const string UnlistedReason =
+            "The tests in this project could not be listed before the work, so no check can show it runs only new tests. "
+            + "Check that 'dotnet test --list-tests' works in the project folder, then try again.";
+
+        public const string NoTestsYetReason =
+            "This project has no tests yet, so new tests can't be told apart from old ones. Add one passing test and start again.";
+
+        private const string MethodNameFilter = "Name~NewBehaviour_Works";
+
+        private const string FullNameFilter = "FullyQualifiedName~NewBehaviourTests";
+
+        private readonly CompileContext _context;
+        private readonly List<string> _runTests;
+        private readonly List<string> _knownTests;
+
+        public FeatureScope(CompileContext context, List<string> runTests, string testRoots)
+        {
+            _context = context;
+            _runTests = runTests;
+            TestRootsText = string.Join(", ", (testRoots ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+
+            // Trimmed and without a data row's arguments, as FeatureProof reads the listing.
+            _knownTests = [.. (context.KnownTests ?? [])
+                .Select(id => id is null ? string.Empty : id.IndexOf('(', StringComparison.Ordinal) is var paren and >= 0 ? id[..paren].Trim() : id.Trim())
+                .Where(id => id.Length > 0)];
+
+            // The listing names MSTest / NUnit tests by method only. One such id is enough: a mixed
+            // listing is read as bare too (fail closed).
+            ListedByMethodName = _knownTests.Exists(id => !TestMapping.IsFullName(id));
+        }
+
+        public string TestRootsText { get; }
+
+        public bool ListedByMethodName { get; }
+
+        public string ExampleFilter => ListedByMethodName ? MethodNameFilter : FullNameFilter;
+
+        public bool WithinBound(ExitCodeCheck check)
+            => TriviallyTrueCriteria.HasFilter(check) && TriviallyTrueCriteria.WithinRunTestsBound(check, _runTests);
+
+        // A filter on something other than Name, read against a listing of bare method names.
+        public bool UnreadableAgainstListing(ExitCodeCheck check)
+            => ListedByMethodName && TriviallyTrueCriteria.HasFilter(check) && !TriviallyTrueCriteria.FiltersOnNameOnly(check);
+
+        // A plain run_tests command whose name filter selects no test the run-start listing named.
+        // It is red before the work by construction, so it is not trivially true: the feature
+        // proof (AB#875/#890: mapped new tests, red-then-green, coverage) is what stops a trivial pass.
+        // Against bare method names only a Name clause can be read: a FullyQualifiedName or
+        // ClassName clause on an existing class matches none of them, so it is never new.
+        // An unlisted run (empty test project included) is refused before any draft, so the
+        // KnownTestsUnavailable guard is only belt and braces.
+        public bool IsNewTest(SuccessCriterion criterion)
+        {
+            if (criterion.Check is not ExitCodeCheck check || !WithinBound(check))
+            {
+                return false;
+            }
+            if (_context.KnownTestsUnavailable || UnreadableAgainstListing(check))
+            {
+                return false;
+            }
+            return TriviallyTrueCriteria.Filter(check, _knownTests).Verdict == FilterVerdict.MatchesNothing;
+        }
+
+        // ADR-0025 D6: a feature contract needs at least one machine criterion, here a new-test check,
+        // and every bounded filter must select only new tests: an old, already-green test beside a
+        // new one would satisfy its goal criterion without the work, and so would an unfiltered
+        // suite run. The host's own suite check (RequireBaselineTests, added by the Planner) and a
+        // pinned criterion are not the draft's. An unreadable filter is NewTestFilterViolations'.
+        public List<string> NoNewTestViolations(ContractDraft draft, List<SuccessCriterion> pinned)
+        {
+            var violations = new List<string>();
+            foreach (var criterion in draft.SuccessCriteria.Where(c =>
+                c.Check is ExitCodeCheck { RequireBaselineTests: false } e
+                && !TriviallyTrueCriteria.HasFilter(e)
+                && TriviallyTrueCriteria.WithinRunTestsBound(e, _runTests)
+                && !pinned.Contains(c)))
+            {
+                violations.Add($"successCriteria[{criterion.Id}]: runs the whole existing suite, which already passes; filter on the new test class or method");
+            }
+            foreach (var criterion in draft.SuccessCriteria.Where(c => c.Check is ExitCodeCheck e && WithinBound(e) && !IsNewTest(c)))
+            {
+                var check = (ExitCodeCheck)criterion.Check;
+                var (verdict, expression) = TriviallyTrueCriteria.Filter(check, _knownTests);
+                if (UnreadableAgainstListing(check))
+                {
+                    violations.Add($"successCriteria[{criterion.Id}]: this repo's tests are listed by method name; filter on the new test method with Name~<NewMethod>, e.g. '{MethodNameFilter}'");
+                }
+                else if (verdict == FilterVerdict.Matches)
+                {
+                    violations.Add($"successCriteria[{criterion.Id}]: the filter '{expression}' matches tests that exist today, so it cannot show the new behaviour; filter on a new test {(ListedByMethodName ? "method name" : "class or test name")}");
+                }
+            }
+            if (!draft.SuccessCriteria.Any(IsNewTest))
+            {
+                violations.Add("successCriteria: no criterion runs a new test. This task adds a feature, so add an exitCode check, expecting 0, "
+                    + $"that runs the new tests the agent will write, e.g. 'dotnet test --filter \"{ExampleFilter}\"', "
+                    + (ListedByMethodName ? "on a test method name that does not exist yet" : "on a test class or test name that does not exist yet"));
+            }
+            return violations;
+        }
     }
 }

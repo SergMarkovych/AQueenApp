@@ -769,6 +769,8 @@ const COMPILE_REFUSALS = {
     fix: 'Edit the goal to allow more time, steps or cost, or take the limit out, then start again.' },
   draft_invalid: { why: "AQueen couldn't turn the goal into a plan it can check.",
     fix: 'Edit the goal to say more plainly what should change and how you would know it worked, then start again.' },
+  no_new_test_check: { why: "AQueen couldn't find a way for new tests to show the feature works.",
+    fix: "Edit the goal to name the behaviour you want, for example 'SAVE10 gives 10% off', then start again." },
 };
 
 // Recorded reasons that need their own words; the code's sentence covers the rest. retry: a
@@ -783,6 +785,12 @@ const COMPILE_REFUSAL_CASES = [
   { code: 'draft_invalid', match: /^compile_fault:/,
     why: "AQueen couldn't finish planning the task: the model didn't answer in time or returned an error.",
     fix: 'Nothing was changed. Run it again.', retry: true },
+  { code: 'no_new_test_check', match: /^The tests in this project could not be listed/,
+    why: "AQueen couldn't list this project's tests before starting, so it can't tell new tests from old ones.",
+    fix: 'Check that the project builds and its tests can be listed, then start again.' },
+  { code: 'no_new_test_check', match: /^This project has no tests yet/,
+    why: "This project has no tests yet, so AQueen can't tell the new tests from the old ones.",
+    fix: 'Add one passing test to the project, then start again.' },
   { code: 'draft_invalid', match: /^compile_replay_/,
     why: "AQueen couldn't safely pick this task back up.",
     fix: 'Nothing was changed. Run it again to start over.', retry: true },

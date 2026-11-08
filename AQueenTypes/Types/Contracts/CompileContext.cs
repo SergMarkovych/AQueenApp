@@ -1,3 +1,5 @@
+using AQueen.Types.Enums;
+
 namespace AQueen.Types.Contracts;
 
 public sealed record CompileContext
@@ -28,6 +30,10 @@ public sealed record CompileContext
     // AB#766: the run-start listing ran and named no test. A new test's filter then cannot pass
     // before the work, so it binds the goal; a plain suite run passes on nothing and does not.
     public bool NoTestsAtStart { get; init; }
+
+    // AB#904 (ADR-0025): the run's task kind, AddFeature only while FeatureTasks:Enabled is on.
+    // FixBug, the default, compiles exactly as before task kinds reached the compiler.
+    public TaskKind TaskKind { get; init; }
 }
 
 public sealed record CompileScope(string Name, string WorkingDir, string ChannelId);

@@ -133,6 +133,17 @@ internal static class TriviallyTrueCriteria
         return (anyMatch ? FilterVerdict.Matches : FilterVerdict.MatchesNothing, expression);
     }
 
+    // AB#904: true when the check has one readable filter whose every clause is on Name (the
+    // method name), the only property a listing of bare method names can be read against.
+    public static bool FiltersOnNameOnly(ExitCodeCheck check)
+    {
+        var (verdict, expression) = Filter(check, ["Aqueen.Probe.NameOnlyProbe"]);
+        return verdict is FilterVerdict.Matches or FilterVerdict.MatchesNothing
+            && expression.Split('|').SelectMany(group => group.Split('&')).All(part =>
+                Clause.Match(part.Trim()) is { Success: true } clause
+                && string.Equals(clause.Groups["prop"].Value, "Name", StringComparison.OrdinalIgnoreCase));
+    }
+
     // AB#766: the known tests a decidable name filter selects; empty when it is undecidable or
     // selects none.
     public static List<string> MatchingTests(ExitCodeCheck check, IReadOnlyCollection<string> knownTests)

@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AQueen.App.BackgroundTasks;
+using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Exceptions;
 using AQueen.App.Engine.ModelGateway;
 using AQueen.App.Engine.Persistence;
@@ -38,6 +39,8 @@ public sealed class ContractCompilerLive(
     IRunPhaseRecorder phaseRecorder,
     ICompilerRefusalNotifier refusalNotifier,
     IRunStartBaseline runStartBaseline,
+    Func<IRunTaskKindSource> taskKinds,
+    IOptions<FeatureTasksOptions> featureTasks,
     IOptions<ContractCompilerOptions> options,
     ILogger<ContractCompiler> compilerLogger,
     ILogger<ContractCompilerLive> logger) : IContractCompilerLive
@@ -396,8 +399,10 @@ public sealed class ContractCompilerLive(
         CompileOutcome outcome;
         try
         {
+            // Inside the try: a run-index fault is the compiler-failed refusal, like any other.
+            var kinded = context with { TaskKind = CompileTaskKind(runId) };
             outcome = await ContractCompilerShadow
-                .WithinAsync(token => compiler.CompileAsync(intent, workingDir, runId, domain, context, token), settings.CompileTimeout, ct)
+                .WithinAsync(token => compiler.CompileAsync(intent, workingDir, runId, domain, kinded, token), settings.CompileTimeout, ct)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -418,6 +423,12 @@ public sealed class ContractCompilerLive(
         var described = Describe(outcome, clarifyRounds, floor, counting.Calls, intentHash, runId);
         return described.Status == StatusRefused ? described with { DraftCriteria = CompileRecords.DraftedCriteria(counting.LastResponse) } : described;
     }
+
+    // AB#904 (ADR-0025): the kind the run was started with, read from the same task-kind source
+    // as the test-edit policy and IdeAnt's seal. The flag is read first, so a flag-off compile
+    // never resolves the source and compiles as FixBug, exactly as before.
+    private TaskKind CompileTaskKind(Ulid runId)
+        => featureTasks.Value.Enabled && taskKinds().KindFor(runId) == TaskKind.AddFeature ? TaskKind.AddFeature : TaskKind.FixBug;
 
     private CompileRound Describe(CompileOutcome outcome, int clarifyRounds, RiskClass floor, int drafts, string intentHash, Ulid runId)
     {
