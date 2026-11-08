@@ -751,6 +751,74 @@ function failedCopy(error) {
   return { why, runAgain: 'primary', box: title || err || box.fix || box.raw ? box : null };
 }
 
+// AB#905: the compiler's refusal codes (CompileRefusalCode) in plain words: why the task didn't
+// start and what to change. The recorded reason stays behind "Details".
+const COMPILE_REFUSALS = {
+  no_observable_signal: { why: "AQueen couldn't tell what should be different once the task is done.",
+    fix: 'Edit the goal to say what should work when it is done, then start again.' },
+  ambiguity_unresolved: { why: 'AQueen still had open questions after asking you, so it did not start.',
+    fix: 'Edit the goal so it answers the questions in Details, then start again.' },
+  tool_surface_forbidden: { why: 'This task would need tools that AQueen is set up not to use.',
+    fix: 'Reword the goal so it needs less, or ask whoever set up AQueen to allow it, then start again.' },
+  rule_of_two_violation: { why: 'This task would mix outside content, private data and outside access, which AQueen never does in one task.',
+    fix: 'Split the goal into smaller tasks that each do less, then start again.' },
+  governance_weakening: { why: "AQueen couldn't find a check that proves this task is done.",
+    more: 'A check that passes before any work starts proves nothing.',
+    fix: 'Edit the goal to name a test that fails today and should pass once the work is done, or ask for new tests, then start again.' },
+  budget_impossible: { why: 'The limit in the goal is too small for the task to finish.',
+    fix: 'Edit the goal to allow more time, steps or cost, or take the limit out, then start again.' },
+  draft_invalid: { why: "AQueen couldn't turn the goal into a plan it can check.",
+    fix: 'Edit the goal to say more plainly what should change and how you would know it worked, then start again.' },
+};
+
+// Recorded reasons that need their own words; the code's sentence covers the rest. retry: a
+// second try can differ, so Run again stays the main action.
+const COMPILE_REFUSAL_CASES = [
+  { code: 'governance_weakening', match: /^intent asks to weaken governance/,
+    why: 'The goal asks to skip or loosen the checks, and AQueen always keeps them.',
+    fix: 'Edit the goal so it leaves the tests and checks as they are, then start again.' },
+  { code: 'governance_weakening', match: /^draft redefines the harness-pinned criterion/,
+    why: "AQueen's plan tried to change a check that every task keeps.",
+    fix: 'Run it again. If it happens again, reword the goal.', retry: true },
+  { code: 'draft_invalid', match: /^compile_fault:/,
+    why: "AQueen couldn't finish planning the task: the model didn't answer in time or returned an error.",
+    fix: 'Nothing was changed. Run it again.', retry: true },
+  { code: 'draft_invalid', match: /^compile_replay_/,
+    why: "AQueen couldn't safely pick this task back up.",
+    fix: 'Nothing was changed. Run it again to start over.', retry: true },
+];
+
+const COMPILE_REFUSED = /^compile_refused:([a-z_]+): ?([\s\S]*)$/;
+
+// The checks a refused compile drafted (GET contract, refused: true), for "What AQueen proposed".
+function proposedChecks(proposed) {
+  const criteria = proposed && Array.isArray(proposed.criteria) ? proposed.criteria : [];
+  const checks = criteria.map((c) => ({ text: String(c.description || c.id || ''), command: c.command ? String(c.command) : '' }))
+    .filter((c) => c.text || c.command);
+  return checks.length ? checks : null;
+}
+
+// A task the compiler did not let start (error "compile_refused:<code>: <detail>"): the plain
+// sentence, what AQueen proposed, and the recorded reason behind "Details". The same goal is
+// refused the same way again, so editing the goal is the main action and Run again is kept only
+// where a second try can differ. Nothing ran, so there is nothing to follow up. Null otherwise.
+function compileRefusalCopy(state) {
+  const match = COMPILE_REFUSED.exec(String(state.run.error || ''));
+  if (!match) return null;
+  const [, code, detail] = match;
+  const copy = COMPILE_REFUSAL_CASES.find((c) => c.code === code && c.match.test(detail))
+    || own(COMPILE_REFUSALS, code)
+    || { why: "AQueen didn't start this task.", fix: 'Edit the goal, then start again.' };
+  return {
+    why: copy.why,
+    runAgain: copy.retry ? 'primary' : code === 'draft_invalid' ? 'secondary' : null,
+    editGoal: !copy.retry,
+    followUp: false,
+    box: { cls: 'fail', icon: 'alert', title: copy.more || '', err: null, fix: copy.fix,
+      proposed: proposedChecks(state.proposed), raw: state.run.error, rawLabel: 'Details' },
+  };
+}
+
 // The checks a finished task failed: from its outcome, else from the judges' gate 1.
 function failedChecks(run, acceptance) {
   const criteria = run.outcome && Array.isArray(run.outcome.successCriteria) ? run.outcome.successCriteria : [];
@@ -854,6 +922,7 @@ function failureLabel(run) {
     const checks = failedChecks(run, acceptanceFor(run));
     return checks.ids.length ? 'checks failed' : 'failed';
   }
+  if (COMPILE_REFUSED.test(error)) return 'not started';
   if (/Required secret '/.test(error)) return 'secret missing';
   if (/error_max_turns|claude CLI/i.test(error)) return 'CLI error';
   if (/HttpClient\.Timeout/i.test(error)) return 'model timed out';
@@ -933,7 +1002,7 @@ function explain(state) {
       return { why: checks.judged ? `${checks.passed} of ${checks.total} checks passed. Not judged.` : 'Not judged.', runAgain: 'secondary' };
     }
     case 'failed':
-      return run.error ? failedCopy(run.error) : failedOutcomeCopy(state);
+      return run.error ? compileRefusalCopy(state) || failedCopy(run.error) : failedOutcomeCopy(state);
     case 'interrupted':
       return interruptedCopy(run);
     default:
@@ -953,6 +1022,12 @@ function stoppedCopy(state) {
   }
   const reason = stopReasonText(run);
   if (!reason) return { why: `It stopped at ${at} before it could finish.`, runAgain: 'primary' };
+  // AB#905: the question never reached the owner; it is answered by editing the goal.
+  if (run.error === 'clarify_undeliverable' && run.undeliveredQuestion) {
+    return { why: `${capitalize(reason)}.`, runAgain: 'secondary', editGoal: true, followUp: false,
+      box: { cls: '', icon: 'question', title: 'Its question:',
+        question: String(run.undeliveredQuestion), fix: 'Edit the goal to answer it, then start again.' } };
+  }
   const limit = timeLimitMs(state.contract);
   const extra = /^timeout/i.test(stopCondition(run)) && Number.isFinite(limit) ? ` (limit ${limitDur(limit)})` : '';
   return { why: `${capitalize(reason)}${extra}.`, runAgain: 'primary' };
@@ -1107,9 +1182,12 @@ function emptyState(iconName, title, text, action) {
 function reasonBox(box) {
   return h('div', { class: `reason${box.cls ? ` ${box.cls}` : ''}` }, icon(box.icon),
     box.title ? h('p', { class: 't' }, box.title) : null,
+    box.question ? h('blockquote', { class: 'question' }, box.question) : null,
     box.err ? h('p', { class: 'err' }, renderSegments(box.err)) : null,
     box.fix ? h('p', { class: 'fix' }, box.critic ? null : h('span', { class: 'lbl' }, 'What to do: '), renderSegments(box.fix)) : null,
-    box.raw ? h('details', {}, h('summary', {}, 'Full error text'), h('pre', { class: 'pre' }, box.raw),
+    box.proposed ? h('div', { class: 'proposed' }, h('p', { class: 'lbl' }, 'What AQueen proposed'),
+      h('ul', {}, box.proposed.map((c) => h('li', {}, c.text, c.command ? [c.text ? ' · runs ' : 'Runs ', h('code', {}, c.command)] : null)))) : null,
+    box.raw ? h('details', {}, h('summary', {}, box.rawLabel || 'Full error text'), h('pre', { class: 'pre' }, box.raw),
       copyButton(box.raw, 'Copy error', 'Copied error')) : null);
 }
 
@@ -1590,7 +1668,7 @@ async function refreshSideData() {
     if (run.status === 'running' && !app.contractById.has(run.runId)) {
       jobs.push(async () => {
         const { status, data } = await getOnce(runPath(run.runId, '/contract'));
-        if (status === 200 && data) app.contractById.set(run.runId, data);
+        if (status === 200 && data && !data.refused) app.contractById.set(run.runId, data);
       });
     }
     if (run.status !== 'running' || run.runId === app.taskId) return;
@@ -2457,6 +2535,7 @@ function newDetailState(runId) {
     ledger: [],
     agents: null,
     contract: null,
+    proposed: null,
     acceptance: null,
     diff: null,
     contractTries: 0,
@@ -2550,7 +2629,9 @@ async function pollDetailOnce(state, gen) {
       const empty = result.value.status === 204 || value === null;
       if (key === 'contract' && empty && terminal) state.contractTries += 1;
       if (!empty) {
-        if (key === 'ledger') state.ledger = Array.isArray(value) ? value.filter((e) => !isControlPlaneEntry(e)) : [];
+        // AB#905: a refused compile sealed nothing; its drafted checks are what it proposed.
+        if (key === 'contract' && value.refused) { state.proposed = value; state.contractTries = LATE_ARTIFACT_ATTEMPTS; }
+        else if (key === 'ledger') state.ledger = Array.isArray(value) ? value.filter((e) => !isControlPlaneEntry(e)) : [];
         else state[key] = value;
       }
       // 204 for progress/agents/ledger keeps the last known value: the engine's
@@ -2739,18 +2820,23 @@ function renderHeader(state) {
   if (confirmOpen && (!stoppable || stopping || offline)) setCancelConfirm(false);
 
   const copy = live ? null : explain(state);
+  // AB#905: a task that never started because of its goal leads with editing that goal.
+  setHidden($('edit-goal-button'), !copy || !copy.editGoal);
   const again = $('run-again-button');
   setHidden(again, !copy || !copy.runAgain);
   if (copy && copy.runAgain) setClass(again, `btn ${copy.runAgain === 'primary' ? 'btn-primary' : 'btn-secondary'}`);
   // AB#857: every finished task can be followed up; it is the main action unless running
-  // the same goal again is the fix.
+  // the same goal again (or editing it) is the fix. A task that never ran has nothing to follow.
   const follow = $('follow-up-button');
-  setHidden(follow, !copy);
-  if (copy) setClass(follow, `btn ${copy.runAgain === 'primary' ? 'btn-secondary' : 'btn-primary'}`);
-  const hint = copy && copy.runAgain ? 'Run again: the same goal, from scratch. Follow up: a new instruction that builds on this result.'
-    : 'Follow up: a new instruction that builds on this result.';
-  setText($('again-hint'), copy ? hint : '');
-  setHidden($('again-hint'), !copy);
+  setHidden(follow, !copy || copy.followUp === false);
+  if (copy) setClass(follow, `btn ${copy.runAgain === 'primary' || copy.editGoal ? 'btn-secondary' : 'btn-primary'}`);
+  const hint = copy ? [
+    copy.editGoal ? 'Edit goal and start again: a new task from this goal, changed as you like.' : '',
+    copy.runAgain ? 'Run again: the same goal, from scratch.' : '',
+    copy.followUp === false ? '' : 'Follow up: a new instruction that builds on this result.',
+  ].filter(Boolean).join(' ') : '';
+  setText($('again-hint'), hint);
+  setHidden($('again-hint'), !hint);
 
   const stage = currentStage(run, state.progress);
   const ran = stepsRan(state);
@@ -4163,10 +4249,11 @@ let startBusy = false;
 // Falls back to a folder field when the host has no projects API, or when the owner
 // picks "Another folder".
 // New task opens blank every time (only the scope's project, or the only project,
-// preselected); Run again opens prefilled from the task it copies; Follow up (AB#857)
+// preselected); Run again opens prefilled from the task it copies, and so does Edit goal and
+// start again (AB#905), titled New task; Follow up (AB#857)
 // opens on the task's project or folder with an empty goal. Escape / Cancel discard
 // any draft.
-function openTaskDialog(prefill, followUp = false) {
+function openTaskDialog(prefill, followUp = false, editGoal = false) {
   const run = prefill && prefill.runId ? prefill : null;
   taskFollows = run && followUp ? run : null;
   startDraft = null;
@@ -4177,7 +4264,7 @@ function openTaskDialog(prefill, followUp = false) {
   showError($('working-dir-error'), '');
   showError($('task-kind-error'), '');
   setAttr($('working-dir'), 'aria-invalid', null);
-  setText($('task-dialog-title'), taskFollows ? 'Follow up' : run ? 'Run again' : 'New task');
+  setText($('task-dialog-title'), taskFollows ? 'Follow up' : run && !editGoal ? 'Run again' : 'New task');
   const supported = app.projectsSupported === true;
   const projects = visibleProjects();
   const runProject = run && run.projectId && projects.some((p) => p.projectId === run.projectId) ? run.projectId : null;
@@ -4194,8 +4281,8 @@ function openTaskDialog(prefill, followUp = false) {
       renderInto($('prefill-note'), `follow|${run.runId}|${changes}|${gone}`, () => [icon('followup'),
         h('span', {}, `Follows up on \u201c${snippet(run.goal, 60)}\u201d (task ${shortTaskId(run.runId)}).${changes}${gone}`)]);
     } else {
-      renderInto($('prefill-note'), `${run.runId}|${gone}`, () => [icon('retry'),
-        h('span', {}, `${sentence(`Copied from the task that ${verb} at ${when(run.completedAt || run.createdAt)}`)}${gone} Change anything before you start.`)]);
+      renderInto($('prefill-note'), `${run.runId}|${gone}|${editGoal}`, () => [icon('retry'),
+        h('span', {}, `${sentence(`Copied from the task that ${verb} at ${when(run.completedAt || run.createdAt)}`)}${gone} ${editGoal ? 'Edit the goal, then start.' : 'Change anything before you start.'}`)]);
     }
   }
   const picker = $('task-project');
@@ -4770,6 +4857,7 @@ $('all-more').addEventListener('click', () => {
 $('new-task-button').addEventListener('click', () => openTaskDialog());
 $('now-new-task').addEventListener('click', () => openTaskDialog());
 $('run-again-button').addEventListener('click', () => { if (detail && detail.run) openTaskDialog(detail.run); });
+$('edit-goal-button').addEventListener('click', () => { if (detail && detail.run) openTaskDialog(detail.run, false, true); });
 $('follow-up-button').addEventListener('click', () => { if (detail && detail.run) openTaskDialog(detail.run, true); });
 $('edit-project-button').addEventListener('click', () => {
   const project = app.scope ? projectById(app.scope) : null;

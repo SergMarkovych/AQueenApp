@@ -189,6 +189,10 @@ public sealed class ContractCompilerLive(
                     {
                         await RecordOnceAsync(journal, clarifyRounds, appendRefusal, ct).ConfigureAwait(false);
                     }
+                    if (result.DraftCriteria is { Count: > 0 } drafted)
+                    {
+                        await journal.RunAsync(CompileRecords.RefusedDraftKind, _ => Task.FromResult(drafted), ct).ConfigureAwait(false);
+                    }
                     if (code == CompileRefusalCode.GovernanceWeakening)
                     {
                         await journal
@@ -411,7 +415,8 @@ public sealed class ContractCompilerLive(
             return Fault(ex, "the compiler failed; a run never starts on a partial contract", counting.Calls, intentHash);
         }
 
-        return Describe(outcome, clarifyRounds, floor, counting.Calls, intentHash, runId);
+        var described = Describe(outcome, clarifyRounds, floor, counting.Calls, intentHash, runId);
+        return described.Status == StatusRefused ? described with { DraftCriteria = CompileRecords.DraftedCriteria(counting.LastResponse) } : described;
     }
 
     private CompileRound Describe(CompileOutcome outcome, int clarifyRounds, RiskClass floor, int drafts, string intentHash, Ulid runId)
@@ -560,6 +565,8 @@ public sealed class ContractCompilerLive(
         public string IntentHash { get; init; }
 
         public bool Fault { get; init; }
+
+        public IReadOnlyList<RefusedDraftCriterion> DraftCriteria { get; init; }
     }
 
     private sealed class DraftCountingGateway(IModelGateway inner) : IModelGateway
@@ -568,10 +575,12 @@ public sealed class ContractCompilerLive(
 
         public int Calls => Volatile.Read(ref _calls);
 
-        public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
+        public ModelResponse LastResponse { get; private set; }
+
+        public async Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
         {
             Interlocked.Increment(ref _calls);
-            return inner.CallAsync(request, ct);
+            return LastResponse = await inner.CallAsync(request, ct).ConfigureAwait(false);
         }
     }
 
