@@ -231,6 +231,73 @@ namespace AQueen.Tests.Integration
             StringAssert.Contains(script, mapping);
         }
 
+        // AB#905: every compile refusal code in the closed catalogue has a plain sentence and a next
+        // step in app.js, and neither repeats the code or the compiler's own words.
+        [TestMethod]
+        public async Task GetAppJs_NamesEveryCompileRefusalCodeInPlainWords()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            string[] jargon = ["_", "governance", "criterion", "criteria", "filter", "FullyQualifiedName", "contract", "compile", "draft", "known test"];
+            foreach (var code in Enum.GetValues<AQueen.Types.Enums.CompileRefusalCode>())
+            {
+                var wire = AQueen.App.Engine.Exceptions.ContractRefusedException.WireName(code);
+                var entry = System.Text.RegularExpressions.Regex.Match(script,
+                    $@"^  {wire}: \{{ why: (?<q>['""])(?<why>.+?)\k<q>,\s+(?:more: (?<m>['""])(?<more>.+?)\k<m>,\s+)?fix: (?<f>['""])(?<fix>.+?)\k<f> \}},\r?$",
+                    System.Text.RegularExpressions.RegexOptions.Multiline);
+                Assert.IsTrue(entry.Success, $"COMPILE_REFUSALS has no plain sentence and next step for {wire}");
+                foreach (var text in new[] { entry.Groups["why"].Value, entry.Groups["more"].Value, entry.Groups["fix"].Value })
+                {
+                    foreach (var word in jargon)
+                    {
+                        Assert.IsFalse(text.Contains(word, StringComparison.OrdinalIgnoreCase), $"{wire}: '{text}' uses '{word}'");
+                    }
+                }
+            }
+            StringAssert.Contains(script, "governance_weakening: { why: \"AQueen couldn't find a check that proves this task is done.\",");
+            StringAssert.Contains(script, "more: 'A check that passes before any work starts proves nothing.',");
+        }
+
+        // AB#905: a refused compile reads as the plain sentence, keeps the recorded reason behind
+        // "Details", lists what AQueen proposed, and makes editing the goal the main action.
+        [TestMethod]
+        public async Task GetAppJs_CompileRefusal_ShowsPlainCopy_DetailsAndEditGoalAsTheMainAction()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+            var html = await _client.GetStringAsync(new Uri("/", UriKind.Relative));
+
+            // Assert
+            StringAssert.Contains(script, "return run.error ? compileRefusalCopy(state) || failedCopy(run.error) : failedOutcomeCopy(state);");
+            StringAssert.Contains(script, "proposed: proposedChecks(state.proposed), raw: state.run.error, rawLabel: 'Details' },");
+            StringAssert.Contains(script, "h('summary', {}, box.rawLabel || 'Full error text')");
+            StringAssert.Contains(script, "h('p', { class: 'lbl' }, 'What AQueen proposed')");
+            StringAssert.Contains(script, "runAgain: copy.retry ? 'primary' : code === 'draft_invalid' ? 'secondary' : null,");
+            StringAssert.Contains(script, "setHidden($('edit-goal-button'), !copy || !copy.editGoal);");
+            StringAssert.Contains(script, "$('edit-goal-button').addEventListener('click', () => { if (detail && detail.run) openTaskDialog(detail.run, false, true); });");
+            StringAssert.Contains(script, "setText($('task-dialog-title'), taskFollows ? 'Follow up' : run && !editGoal ? 'Run again' : 'New task');");
+            StringAssert.Contains(script, "if (key === 'contract' && value.refused) { state.proposed = value; state.contractTries = LATE_ARTIFACT_ATTEMPTS; }");
+            StringAssert.Contains(script, "if (status === 200 && data && !data.refused) app.contractById.set(run.runId, data);");
+            StringAssert.Contains(html, "id=\"edit-goal-button\" class=\"btn btn-primary\" data-icon-before=\"edit\"");
+            StringAssert.Contains(html, ">Edit goal and start again</button>");
+        }
+
+        // AB#905: a compile question that could not be sent is shown under "couldn't be sent", with
+        // the way to answer it.
+        [TestMethod]
+        public async Task GetAppJs_UndeliveredQuestion_IsShownWithItsNextStep()
+        {
+            // Act
+            var script = await _client.GetStringAsync(new Uri("/app.js", UriKind.Relative));
+
+            // Assert
+            StringAssert.Contains(script, "if (run.error === 'clarify_undeliverable' && run.undeliveredQuestion) {");
+            StringAssert.Contains(script, "question: String(run.undeliveredQuestion), fix: 'Edit the goal to answer it, then start again.' } };");
+            StringAssert.Contains(script, "box.question ? h('blockquote', { class: 'question' }, box.question) : null,");
+        }
+
         // AB#862: one fetch wrapper (api()) sends the API token, so every API call carries it.
         [TestMethod]
         public async Task GetAppJs_SendsTheApiTokenThroughItsOneFetchCall()
@@ -378,6 +445,7 @@ namespace AQueen.Tests.Integration
             // Assert
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
             Assert.IsFalse(body.Contains("pendingQuestion", StringComparison.OrdinalIgnoreCase), body);
+            Assert.IsFalse(body.Contains("undeliveredQuestion", StringComparison.OrdinalIgnoreCase), body);
         }
 
         private static StringContent JsonBody(string json)

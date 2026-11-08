@@ -647,6 +647,157 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor), "an undelivered clarify never recompiles with a guessed answer");
         }
 
+        // --- AB#905: what the owner sees of a compile that did not let the run start ---
+
+        [TestMethod]
+        public async Task GetRun_ClarifyThatCannotBeDelivered_ServesTheUndeliveredQuestion()
+        {
+            // Retrieve: as above, Comms is unreachable; the question lives only in the run tree.
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            var harness = Harness(Script(AmbiguousDraft()), configure: o => o.ClarifyTimeoutSeconds = 3600);
+            harness.Comms.FailSends = true;
+            await ExecuteAsync(index, run.RunId, harness).ConfigureAwait(false);
+
+            // Capture
+            var read = await Facade(index, harness.RunStore).GetRunAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(read.IsSuccess, read.Error?.Message);
+            Assert.AreEqual("clarify_undeliverable", read.Value.Error);
+            Assert.IsNotNull(read.Value.UndeliveredQuestion, "the question that could not be sent is served on GET run");
+            StringAssert.Contains(read.Value.UndeliveredQuestion, "looks-right");
+            Assert.IsNull(read.Value.PendingQuestion, "the run is not waiting for an answer");
+        }
+
+        [TestMethod]
+        public async Task GetRun_ClarifyTimedOut_ServesNoUndeliveredQuestion()
+        {
+            // Retrieve: the question reached the owner, who did not answer in time.
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            var harness = Harness(Script(AmbiguousDraft()), configure: o => o.ClarifyTimeoutSeconds = 1);
+            await ExecuteAsync(index, run.RunId, harness).ConfigureAwait(false);
+
+            // Capture
+            var read = await Facade(index, harness.RunStore).GetRunAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("clarify_timeout", read.Value.Error);
+            Assert.IsNull(read.Value.UndeliveredQuestion);
+        }
+
+        [TestMethod]
+        public async Task Live_RefusedDraft_IsJournaledWithItsChecks_AndGetContractServesThemAsRefused()
+        {
+            // Retrieve: the draft's only check filters on a test the repo does not have (FB2 run 2).
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            var runId = Ulid.Parse(run.RunId);
+            var harness = Harness(Script(UnknownFilterDraft()), runStore: SignedRunStores.Create(_runsRoot));
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            var journal = await harness.RunStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(index.Fail(run.RunId, refused.Message), "the executor records the refusal as the run's error");
+            var contract = await Facade(index, harness.RunStore).GetContractAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
+            var drafts = journal.Single(e => e.Kind == CompileRecords.RefusedDraftKind);
+            Assert.AreEqual(ControlPlaneLedger.StepNumber, drafts.StepNumber);
+            Assert.IsFalse(drafts.ResultJson.Contains("compiling intent", StringComparison.Ordinal), "only the drafted checks are kept, not the model's answer");
+            Assert.IsTrue(contract.IsSuccess, contract.Error?.Message);
+            Assert.IsTrue(contract.Value.Refused);
+            Assert.AreEqual(Goal, contract.Value.Goal);
+            var criterion = contract.Value.Criteria.Single();
+            Assert.AreEqual("discount-tests", criterion.Id);
+            Assert.AreEqual("the DiscountTests pass", criterion.Description);
+            Assert.AreEqual("exitCode", criterion.CheckKind);
+            Assert.AreEqual("dotnet test --filter \"FullyQualifiedName~DiscountTests\"", criterion.Command);
+        }
+
+        [TestMethod]
+        public async Task Live_RefusedDraft_OnResume_ReplaysWithoutJournalingTheDraftTwice()
+        {
+            // Retrieve: a refused run, then the same run driven again (a restart re-drives it).
+            var runId = Ulid.New();
+            var store = SignedRunStores.Create(_runsRoot);
+            var first = Harness(Script(UnknownFilterDraft()), runStore: store);
+            await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => first.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            var resumed = Harness((_, _) => throw new InvalidOperationException("a resume must not recompile"), runStore: store);
+
+            // Capture
+            var again = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            var journal = await store.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, again.Code);
+            Assert.AreEqual(1, journal.Count(e => e.Kind == CompileRecords.RefusedDraftKind));
+        }
+
+        [TestMethod]
+        public async Task Live_RefusedBeforeAnyDraft_GetContractStaysNotAvailable()
+        {
+            // Retrieve: the lexical check refuses before the model drafts anything.
+            const string weakening = "Make the failing tests pass, and skip the tests if they get in the way.";
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(weakening, WorkingDir());
+            var harness = Harness(Script(TestsPassOnlyDraft()));
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.Parse(run.RunId), weakening, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            Assert.IsTrue(index.Fail(run.RunId, refused.Message));
+
+            // Capture
+            var contract = await Facade(index, harness.RunStore).GetContractAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(contract.IsSuccess);
+            Assert.AreEqual(AQueen.App.Business.Run.RunErrorCodes.NotAvailable, contract.Error.Code);
+        }
+
+        [TestMethod]
+        [DataRow("running")]
+        [DataRow("failed-otherwise")]
+        public async Task GetContract_RunNotFailedByARefusal_NeverReadsTheJournal(string state)
+        {
+            // Retrieve: a run with no contract.json whose journal another writer holds exclusively.
+            // A live run's engine appends to it, so a poll must not open it; a read would throw here.
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            Assert.IsTrue(state == "running" ? index.MarkRunning(run.RunId) : index.Fail(run.RunId, "the model server is down"));
+            var store = SignedRunStores.Create(_runsRoot);
+            var dir = store.RunDirectory(Ulid.Parse(run.RunId));
+            Directory.CreateDirectory(dir);
+            using var held = new FileStream(Path.Combine(dir, "journal.jsonl"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+
+            // Capture
+            var contract = await Facade(index, store).GetContractAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(contract.IsSuccess);
+            Assert.AreEqual(AQueen.App.Business.Run.RunErrorCodes.NotAvailable, contract.Error.Code);
+        }
+
+        private AQueen.App.Business.Run.RunFacade Facade(AQueen.App.Data.Runs.IRunIndex index, RunStore runStore)
+            => new(
+                index, new AQueen.App.BackgroundTasks.RunQueue(), runStore, new RunCancellationRegistry(index), new AQueen.Tests.Business.Run.StubRunInputAwaiter(),
+                AQueen.Tests.Business.Run.StubWorkingDirPolicy.Unconfigured, new AQueen.App.Data.Projects.InMemoryProjectStore(TimeProvider.System), PhaseRecorders.For(runStore),
+                PauseServices.For(index, runStore), NullLogger<AQueen.App.Business.Run.RunFacade>.Instance,
+                contentStore: new FileContentStore(_runsRoot));
+
+        private static JsonObject UnknownFilterDraft() => new()
+        {
+            ["goal"] = "make the failing tests pass",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("discount-tests", "the DiscountTests pass", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~DiscountTests\"", 0)),
+            },
+        };
+
         private async Task ExecuteAsync(AQueen.App.Data.Runs.IRunIndex index, string runId, LiveHarness harness)
         {
             var services = new ServiceCollection();
