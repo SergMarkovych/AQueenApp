@@ -203,9 +203,14 @@ public sealed class ContractCompiler
         var feature = context.TaskKind == TaskKind.AddFeature && _planner.AllowsNewTests(surface)
             ? new FeatureScope(context, TriviallyTrueCriteria.RunTestsCommands(surface), TestEditRules.RootsOf(surface))
             : null;
-        if (feature is { Unlisted: true })
+        // With no listing the feature proof cannot tell a new test from an old one (FeatureProof
+        // NotANewTest), so no draft can pass it: refuse before any model call. An empty test
+        // project (NoTestsAtStart) is not listed either, with its own reason.
+        if (feature is not null && context.KnownTestsUnavailable)
         {
-            return new CompileOutcome.Refused(CompileRefusalCode.NoNewTestCheck, FeatureScope.UnlistedReason);
+            return new CompileOutcome.Refused(
+                CompileRefusalCode.NoNewTestCheck,
+                context.NoTestsAtStart ? FeatureScope.NoTestsYetReason : FeatureScope.UnlistedReason);
         }
 
         IReadOnlyList<string> lastViolations = [];
@@ -919,6 +924,9 @@ public sealed class ContractCompiler
             "The tests in this project could not be listed before the work, so no check can show it runs only new tests. "
             + "Check that 'dotnet test --list-tests' works in the project folder, then try again.";
 
+        public const string NoTestsYetReason =
+            "This project has no tests yet, so new tests can't be told apart from old ones. Add one passing test and start again.";
+
         private const string MethodNameFilter = "Name~NewBehaviour_Works";
 
         private const string FullNameFilter = "FullyQualifiedName~NewBehaviourTests";
@@ -947,9 +955,6 @@ public sealed class ContractCompiler
 
         public bool ListedByMethodName { get; }
 
-        // A test project with no test yet is not a listing that failed.
-        public bool Unlisted => _context.KnownTestsUnavailable && !_context.NoTestsAtStart;
-
         public string ExampleFilter => ListedByMethodName ? MethodNameFilter : FullNameFilter;
 
         public bool WithinBound(ExitCodeCheck check)
@@ -964,15 +969,13 @@ public sealed class ContractCompiler
         // proof (AB#875/#890: mapped new tests, red-then-green, coverage) is what stops a trivial pass.
         // Against bare method names only a Name clause can be read: a FullyQualifiedName or
         // ClassName clause on an existing class matches none of them, so it is never new.
+        // An unlisted run (empty test project included) is refused before any draft, so the
+        // KnownTestsUnavailable guard is only belt and braces.
         public bool IsNewTest(SuccessCriterion criterion)
         {
             if (criterion.Check is not ExitCodeCheck check || !WithinBound(check))
             {
                 return false;
-            }
-            if (_context.NoTestsAtStart)
-            {
-                return TriviallyTrueCriteria.Filter(check, [NewTestFilterProbe]).Verdict is FilterVerdict.Matches or FilterVerdict.MatchesNothing;
             }
             if (_context.KnownTestsUnavailable || UnreadableAgainstListing(check))
             {
@@ -981,16 +984,14 @@ public sealed class ContractCompiler
             return TriviallyTrueCriteria.Filter(check, _knownTests).Verdict == FilterVerdict.MatchesNothing;
         }
 
-        // ADR-0025 D6: a feature contract needs at least one machine criterion, here a new-test check.
+        // ADR-0025 D6: a feature contract needs at least one machine criterion, here a new-test check,
+        // and every bounded filter must select only new tests: an old, already-green test beside a
+        // new one would satisfy its goal criterion without the work. A criterion with no filter
+        // (the host's tests-pass) is not checked here. An unreadable filter is NewTestFilterViolations'.
         public List<string> NoNewTestViolations(ContractDraft draft)
         {
-            if (draft.SuccessCriteria.Any(IsNewTest))
-            {
-                return [];
-            }
-
             var violations = new List<string>();
-            foreach (var criterion in draft.SuccessCriteria.Where(c => c.Check is ExitCodeCheck e && WithinBound(e)))
+            foreach (var criterion in draft.SuccessCriteria.Where(c => c.Check is ExitCodeCheck e && WithinBound(e) && !IsNewTest(c)))
             {
                 var check = (ExitCodeCheck)criterion.Check;
                 var (verdict, expression) = TriviallyTrueCriteria.Filter(check, _knownTests);
@@ -1003,9 +1004,12 @@ public sealed class ContractCompiler
                     violations.Add($"successCriteria[{criterion.Id}]: the filter '{expression}' matches tests that exist today, so it cannot show the new behaviour; filter on a new test {(ListedByMethodName ? "method name" : "class or test name")}");
                 }
             }
-            violations.Add("successCriteria: no criterion runs a new test. This task adds a feature, so add an exitCode check, expecting 0, "
-                + $"that runs the new tests the agent will write, e.g. 'dotnet test --filter \"{ExampleFilter}\"', "
-                + (ListedByMethodName ? "on a test method name that does not exist yet" : "on a test class or test name that does not exist yet"));
+            if (!draft.SuccessCriteria.Any(IsNewTest))
+            {
+                violations.Add("successCriteria: no criterion runs a new test. This task adds a feature, so add an exitCode check, expecting 0, "
+                    + $"that runs the new tests the agent will write, e.g. 'dotnet test --filter \"{ExampleFilter}\"', "
+                    + (ListedByMethodName ? "on a test method name that does not exist yet" : "on a test class or test name that does not exist yet"));
+            }
             return violations;
         }
     }

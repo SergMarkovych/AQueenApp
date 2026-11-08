@@ -1670,21 +1670,99 @@ namespace AQueen.Tests.Engine
             }
         }
 
-        // A test project with no test yet: the listing names none, and any readable filter is new.
+        // A test project with no test yet: the feature proof cannot tell new tests from old ones
+        // without a listing (FeatureProof NotANewTest), so the compile refuses before any spend.
         [TestMethod]
-        public async Task Live_AddFeature_EmptyTestProject_ANewTestFilterCompiles()
+        public async Task Live_AddFeature_EmptyTestProject_IsRefusedAtOnce_WithItsOwnReason()
         {
             // Retrieve
             var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
             var harness = FeatureHarness(Script(Fb2Draft()), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature), ScriptedLauncher.Suite(0, "No test is available"));
 
             // Capture
-            await harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None).ConfigureAwait(false);
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
 
             // Assert
-            Assert.IsTrue(harness.Ant.Invoked, "an empty test project is not 'tests could not be listed'");
-            Assert.AreEqual(new ExitCodeCheck(FeatureFb2Tests.Filter, 0), harness.Ant.Contract.SuccessCriteria.Single(c => c.Id == "c-discount").Check);
+            Assert.AreEqual(CompileRefusalCode.NoNewTestCheck, refused.Code);
+            Assert.AreEqual("This project has no tests yet, so new tests can't be told apart from old ones. Add one passing test and start again.", refused.Detail);
+            Assert.AreEqual(0, harness.Gateway.Calls(CompilerActor), "refused before any model call");
+            Assert.IsFalse(harness.Ant.Invoked);
         }
+
+        // Critic round 2: every bounded filter of a feature draft must select only new tests; an
+        // old, already-green test class beside one new-test criterion is sent back, then refused.
+        [TestMethod]
+        [DataRow("full", false)]
+        [DataRow("full", true)]
+        [DataRow("bare", false)]
+        public async Task Live_AddFeature_AnOldTestFilterBesideANewOne_IsSentBack(string listing, bool fixedOnRetry)
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var bare = listing == "bare";
+            var launcher = bare ? ScriptedLauncher.Suite(0, "Passed!  - Failed: 0, Passed: 1", ("Total_AddsTax", "Passed")) : GreenSampleProject();
+            var mixed = OldBesideNewDraft(bare ? "Name~ApplyDiscount_Save10" : "FullyQualifiedName~DiscountTests", bare ? "FullyQualifiedName~InvoiceTests" : "FullyQualifiedName~CalculatorTests");
+            var harness = FeatureHarness(fixedOnRetry ? Script(mixed, Fb2Draft()) : Script(mixed), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature), launcher);
+            Task Run() => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None);
+
+            // Capture
+            ContractRefusedException refused = null;
+            if (fixedOnRetry)
+            {
+                await Run().ConfigureAwait(false);
+            }
+            else
+            {
+                refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(Run).ConfigureAwait(false);
+            }
+
+            // Assert
+            var prompts = harness.Gateway.Prompts(CompilerActor);
+            StringAssert.Contains(prompts[1], "successCriteria[c-unknown]");
+            StringAssert.Contains(prompts[1], bare ? "listed by method name" : "matches tests that exist today");
+            Assert.AreEqual(fixedOnRetry, harness.Ant.Invoked);
+            if (fixedOnRetry)
+            {
+                Assert.AreEqual(2, prompts.Count);
+            }
+            else
+            {
+                Assert.AreEqual(CompileRefusalCode.NoNewTestCheck, refused.Code);
+                Assert.AreEqual(3, prompts.Count);
+            }
+        }
+
+        [TestMethod]
+        public async Task Live_FixBug_AnOldTestFilterBesideANewOne_IsStillRefusedAtOnce()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = Harness(
+                Script(OldBesideNewDraft("FullyQualifiedName~DiscountTests", "FullyQualifiedName~CalculatorTests")),
+                launcher: GreenSampleProject(),
+                planner: FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.FixBug)),
+                featureTasks: true);
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
+            StringAssert.Contains(refused.Detail, "criterion 'c-discount' filters on 'FullyQualifiedName~DiscountTests', which matches no known test");
+            Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor));
+        }
+
+        private static JsonObject OldBesideNewDraft(string newFilter, string oldFilter) => new()
+        {
+            ["goal"] = "Add discount codes to Invoice.Total",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("c-discount", "SAVE10 takes 10% off", ContractCompilerTests.ExitCodeCheck($"dotnet test --filter \"{newFilter}\"", 0)),
+                ContractCompilerTests.Criterion("c-unknown", "an unknown discount code is rejected", ContractCompilerTests.ExitCodeCheck($"dotnet test --filter \"{oldFilter}\"", 0)),
+            },
+        };
 
         [TestMethod]
         public async Task Live_TaskKindSourceThrows_IsTheCompilerFailedRefusal()
