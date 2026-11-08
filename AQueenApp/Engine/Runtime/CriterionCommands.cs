@@ -66,6 +66,10 @@ internal sealed class CriterionCommands
 
     private const int MaxNamedTests = 10;
 
+    private const string NoTestPassed = "no test passed";
+
+    private const string NoPassedTestMatches = "no passed test matches the filter";
+
     private static readonly XmlReaderSettings TrxReaderSettings = new()
     {
         DtdProcessing = DtdProcessing.Prohibit,
@@ -347,6 +351,23 @@ internal sealed class CriterionCommands
             : _oldSuiteRuns[check.Command];
     }
 
+    // AB#909: the run of this check's command in the current tree generation, null when it did not
+    // run (a plain command graded on the loop's exit code, one outside the run_tests bound).
+    public CriterionRun RunOf(ExitCodeCheck check)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+        return string.IsNullOrWhiteSpace(check.Command)
+            ? null
+            : _runs[check.Command];
+    }
+
+    // AB#909: the run's filter selected no test: it ran none (VSTest then exits 0 with an empty
+    // TRX), or none of the tests that passed is one the filter names.
+    public static bool SelectedNoTest(CriterionRun run)
+        => run is not null
+            && (string.Equals(run.Failure, NoPassedTestMatches, StringComparison.Ordinal)
+                || (run.TestsRan == 0 && string.Equals(run.Failure, NoTestPassed, StringComparison.Ordinal)));
+
     // Why the last grading of this check's command in the current tree generation failed, null
     // when it passed, was never graded, or failed before any reason was recorded (a check
     // without RequireBaselineTests).
@@ -556,14 +577,14 @@ internal sealed class CriterionCommands
     {
         if (results.Passed.Count == 0)
         {
-            return (false, "no test passed");
+            return (false, NoTestPassed);
         }
 
         // AB#766: a filter the host cannot read (Category=, parentheses, negation) names no test
         // it can check, so it never passes on "some test passed".
         return TriviallyTrueCriteria.Filter(new ExitCodeCheck(command, 0), results.Passed).Verdict switch
         {
-            FilterVerdict.MatchesNothing => (false, "no passed test matches the filter"),
+            FilterVerdict.MatchesNothing => (false, NoPassedTestMatches),
             FilterVerdict.Undecidable => (false, "the filter cannot be checked against the tests that passed"),
             _ => (true, null),
         };

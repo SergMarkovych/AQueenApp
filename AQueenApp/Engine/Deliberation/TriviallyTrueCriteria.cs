@@ -94,6 +94,23 @@ internal static class TriviallyTrueCriteria
             .Any(b => string.Equals(command, b, StringComparison.Ordinal) || command.StartsWith(b + " ", StringComparison.Ordinal));
     }
 
+    // AB#909: the expression of the check's one --filter argument; null without exactly one, or for an empty one.
+    public static string FilterExpression(ExitCodeCheck check)
+    {
+        if (!HasFilter(check))
+        {
+            return null;
+        }
+        var arguments = FilterArgument.Matches(check.Command);
+        if (arguments.Count != 1 || FilterFlag.Count(check.Command) != 1)
+        {
+            return null;
+        }
+        var argument = arguments[0];
+        var expression = (argument.Groups["quoted"].Success ? argument.Groups["quoted"].Value : argument.Groups["bare"].Value).Trim();
+        return expression.Length == 0 ? null : expression;
+    }
+
     public static (FilterVerdict Verdict, string Expression) Filter(ExitCodeCheck check, IReadOnlyCollection<string> knownTests)
     {
         if (!HasFilter(check))
