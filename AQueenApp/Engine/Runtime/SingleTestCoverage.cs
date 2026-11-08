@@ -16,15 +16,28 @@ internal sealed record CoverageOutcome(int Covered, IReadOnlyList<string> Sample
 // collector ("XPlat Code Coverage", Cobertura), and counts the lines it executed that are
 // executable lines inside a production member the run added or changed. The test assembly is
 // included, so a project whose code and tests share an assembly is measured too; only the
-// run's changed production lines count. The repo's files are not touched: when its test
-// project does not reference the collector the run writes no report and coverage is unavailable.
+// run's changed production lines count. The repo's files are not touched. AB#910: when the test
+// reported but coverlet wrote no report (the project does not reference coverlet.collector, and
+// an add-only run cannot add it), the test runs once more with the built-in .NET collector
+// ("Code Coverage", which Microsoft.NET.Test.Sdk brings; it includes the test assembly by
+// default). Which collector a project has is read from that outcome, not from its project
+// files: a reference can come from Directory.Build.props or an import, and a solution's test
+// projects can differ.
 // The filter is FullyQualifiedName=<id>, then FullyQualifiedName~<id> when nothing reported; a
 // neighbour the latter also matches would mix its coverage in, so then coverage is unavailable.
 internal static class SingleTestCoverage
 {
     internal const string Collector = "XPlat Code Coverage";
 
+    internal const string BuiltInCollector = "Code Coverage;Format=cobertura";
+
+    internal const string NoReport = "the test run wrote no coverage report (neither coverlet nor the built-in .NET coverage collector produced one)";
+
     private const string RunSettings = "DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.";
+
+    private const string CoverletArguments = $" --collect \"{Collector}\" -- {RunSettings}IncludeTestAssembly=true {RunSettings}Format=cobertura";
+
+    private const string BuiltInArguments = $" --collect \"{BuiltInCollector}\"";
 
     private const int MaxSamples = 3;
 
@@ -110,7 +123,8 @@ internal static class SingleTestCoverage
         }
     }
 
-    // One coverage run with the exact or the contains filter; null when the test did not report.
+    // One coverage run with the exact or the contains filter, then the built-in collector's when
+    // coverlet wrote no report; null when the test did not report.
     private static async Task<CoverageOutcome> RunOnceAsync(
         IProcessLauncher launcher,
         ProofScratch scratch,
@@ -124,15 +138,52 @@ internal static class SingleTestCoverage
         TimeSpan timeout,
         CancellationToken ct)
     {
+        var (failure, reports) = await CollectAsync(launcher, scratch, testCommand, testId, tree, resultsDir, exact, CoverletArguments, timeout, ct).ConfigureAwait(false);
+        if (failure is not null || reports is null)
+        {
+            return failure;
+        }
+        if (reports.Length == 0)
+        {
+            var builtInDir = resultsDir + "-builtin";
+            Directory.CreateDirectory(builtInDir);
+            (failure, reports) = await CollectAsync(launcher, scratch, testCommand, testId, tree, builtInDir, exact, BuiltInArguments, timeout, ct).ConfigureAwait(false);
+            if (failure is not null)
+            {
+                return failure;
+            }
+            if (reports is null)
+            {
+                return Unavailable("the test did not report in the built-in coverage run");
+            }
+        }
+
+        return reports.Length == 0 ? Unavailable(NoReport) : Read(reports, realTree, changed);
+    }
+
+    // One test run with one collector. Failure: why coverage is unavailable; otherwise Reports:
+    // the Cobertura reports the run wrote, null when the test did not report.
+    private static async Task<(CoverageOutcome Failure, string[] Reports)> CollectAsync(
+        IProcessLauncher launcher,
+        ProofScratch scratch,
+        string testCommand,
+        string testId,
+        string tree,
+        string resultsDir,
+        bool exact,
+        string collectorArguments,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
         if (!scratch.TryOpen(out var lease, out var scratchFailure))
         {
-            return Unavailable(scratchFailure);
+            return (Unavailable(scratchFailure), null);
         }
 
         var prefix = Guid.NewGuid().ToString("N");
         var command = SingleTestRun.Command(testCommand, testId, noBuild: true, exact)
-            + $" --logger \"trx;LogFilePrefix={prefix}\" --results-directory \"{resultsDir}\" --collect \"{Collector}\""
-            + $" -- {RunSettings}IncludeTestAssembly=true {RunSettings}Format=cobertura";
+            + $" --logger \"trx;LogFilePrefix={prefix}\" --results-directory \"{resultsDir}\""
+            + collectorArguments;
         ProcessOutcome outcome;
         await using (lease.ConfigureAwait(false))
         {
@@ -140,32 +191,32 @@ internal static class SingleTestCoverage
         }
         if (outcome.TimedOut)
         {
-            return Unavailable($"the coverage run timed out after {timeout}");
+            return (Unavailable($"the coverage run timed out after {timeout}"), null);
         }
 
         var others = SingleTestRun.OtherResults(Directory.GetFiles(resultsDir, prefix + "*.trx"), testId, out var reported);
         if (others is null)
         {
-            return Unavailable("the coverage run's results could not be read");
+            return (Unavailable("the coverage run's results could not be read"), null);
         }
         if (!reported)
         {
-            return null;
+            return (null, null);
         }
         if (others.Count > 0)
         {
-            return Unavailable($"another test ran with it ('{others[0]}'), so what this one executes cannot be told apart");
+            return (Unavailable($"another test ran with it ('{others[0]}'), so what this one executes cannot be told apart"), null);
         }
 
-        var reports = Directory.GetFiles(resultsDir, "coverage.cobertura.xml", SearchOption.AllDirectories);
-        return reports.Length == 0
-            ? Unavailable($"the test run wrote no coverage report (the test project does not reference the \"{Collector}\" collector, coverlet.collector)")
-            : Read(reports, realTree, changed);
+        // coverlet writes <guid>/coverage.cobertura.xml, the built-in collector
+        // <guid>/<user>_<machine>_<time>.cobertura.xml.
+        return (null, Directory.GetFiles(resultsDir, "*.cobertura.xml", SearchOption.AllDirectories));
     }
 
-    // The changed lines the reports show executed (hits > 0). A report's file name is resolved
-    // against its sources and made relative to tree; a deterministic build's mapped name
-    // ("/_/src/X.cs") is matched to the one changed path it ends with.
+    // The changed lines the reports show executed (hits > 0). A report's file name is absolute
+    // (the built-in collector) or relative to one of its sources (coverlet; to tree when it has
+    // none), and is made relative to tree; one outside tree is ignored, except a deterministic
+    // build's mapped name ("/_/src/X.cs"), which is matched to the one changed path it ends with.
     internal static CoverageOutcome Read(IReadOnlyCollection<string> reports, string tree, IReadOnlyDictionary<string, IReadOnlySet<int>> changed)
     {
         ArgumentNullException.ThrowIfNull(reports);
@@ -219,7 +270,9 @@ internal static class SingleTestCoverage
             return null;
         }
 
-        IEnumerable<string> candidates = Path.IsPathRooted(filename) ? [filename] : sources.Select(s => Path.Combine(s, filename));
+        IEnumerable<string> candidates = Path.IsPathRooted(filename) ? [filename]
+            : sources.Count > 0 ? sources.Select(s => Path.Combine(s, filename))
+            : [Path.Combine(tree, filename)];
         foreach (var candidate in candidates)
         {
             string relative;
@@ -240,8 +293,23 @@ internal static class SingleTestCoverage
         }
 
         var normalized = filename.Replace('\\', '/');
+        if (!IsMappedSourceRoot(normalized))
+        {
+            return null;
+        }
         var ending = changedPaths.Where(p => normalized.EndsWith("/" + p, PathComparison)).Take(2).ToList();
         return ending.Count == 1 ? ending[0] : null;
+    }
+
+    // "/_/..." or "/_<n>/...": the source roots a deterministic build maps its paths to.
+    private static bool IsMappedSourceRoot(string normalized)
+    {
+        if (!normalized.StartsWith("/_", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var end = normalized.IndexOf('/', 2);
+        return end >= 2 && !normalized.AsSpan(2, end - 2).ContainsAnyExceptInRange('0', '9');
     }
 
     private static CoverageOutcome Unavailable(string why) => new(0, [], why);

@@ -149,9 +149,9 @@ namespace AQueen.Tests.Engine
     }
 
     // AB#890: what the shim cannot neutralise, or a shim that does not build, leaves the
-    // criterion unproven with the specific reason; never proven by fallback. And coverage that
-    // cannot be collected (the test project does not reference the collector) leaves it
-    // unproven too. Real dotnet, one run per case.
+    // criterion unproven with the specific reason; never proven by fallback. AB#910: a test project
+    // without coverlet.collector is still measured, by the built-in .NET coverage collector.
+    // Real dotnet, one run per case.
     [TestClass]
     public class FeatureProofShimDegradeTests
     {
@@ -261,10 +261,10 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriterionStatus.Fail, result.SuccessCriteria.Single(c => c.CriterionId == "c-new").Status);
         }
 
-        // The red half is proven on the old code; the test project has no coverage collector, so
-        // coverage is unavailable and the criterion is not proven.
+        // AB#910: the test project does not reference coverlet.collector and the add-only run
+        // cannot add it; the built-in collector Microsoft.NET.Test.Sdk brings measures the test.
         [TestMethod]
-        public async Task CoverageCollectorAbsent_LeavesTheCriterionUnproven_WithTheReason()
+        public async Task CoverletAbsent_TheBuiltInCollectorMeasuresTheTest_AndTheCriterionIsProven()
         {
             // Arrange
             var project = Path.Combine(_workingDir, "SampleProject.csproj");
@@ -284,12 +284,12 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(ProofMethod.OldCode, test.Method);
             Assert.AreEqual(RedResult.Assertion, test.Red, test.RedDetail);
             Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
-            Assert.AreEqual(0, test.CoveredChangedLines);
-            StringAssert.StartsWith(test.CoverageDetail, "coverage unavailable: the test run wrote no coverage report");
+            Assert.IsNull(test.CoverageDetail, test.CoverageDetail);
+            Assert.IsTrue(test.CoveredChangedLines >= 1, test.CoverageDetail);
+            Assert.IsTrue(test.CoveredLineSamples.All(s => s.StartsWith("src/Calculator.cs:", StringComparison.Ordinal)), string.Join(", ", test.CoveredLineSamples));
             Assert.AreEqual(ShimStatus.NotNeeded, proof.Shim);
             var criterion = result.SuccessCriteria.Single(c => c.CriterionId == "c-new");
-            Assert.AreEqual(CriterionStatus.Fail, criterion.Status);
-            StringAssert.StartsWith(criterion.Reason, "built, tests pass, coverage unavailable: the test run wrote no coverage report");
+            Assert.AreEqual(CriterionStatus.Pass, criterion.Status, criterion.Reason);
         }
 
         private static void AssertShimUnavailable(AntRunResult result, MappedTestProof test, FeatureProofRecord proof, string why)
