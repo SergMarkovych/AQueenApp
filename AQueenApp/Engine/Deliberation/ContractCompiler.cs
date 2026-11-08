@@ -282,7 +282,7 @@ public sealed class ContractCompiler
             {
                 shapeViolations.Add(trivial);
             }
-            var noNewTest = feature?.NoNewTestViolations(draft) ?? [];
+            var noNewTest = feature?.NoNewTestViolations(draft, pinned) ?? [];
             shapeViolations.AddRange(noNewTest);
             if (shapeViolations.Count > 0)
             {
@@ -986,11 +986,20 @@ public sealed class ContractCompiler
 
         // ADR-0025 D6: a feature contract needs at least one machine criterion, here a new-test check,
         // and every bounded filter must select only new tests: an old, already-green test beside a
-        // new one would satisfy its goal criterion without the work. A criterion with no filter
-        // (the host's tests-pass) is not checked here. An unreadable filter is NewTestFilterViolations'.
-        public List<string> NoNewTestViolations(ContractDraft draft)
+        // new one would satisfy its goal criterion without the work, and so would an unfiltered
+        // suite run. The host's own suite check (RequireBaselineTests, added by the Planner) and a
+        // pinned criterion are not the draft's. An unreadable filter is NewTestFilterViolations'.
+        public List<string> NoNewTestViolations(ContractDraft draft, List<SuccessCriterion> pinned)
         {
             var violations = new List<string>();
+            foreach (var criterion in draft.SuccessCriteria.Where(c =>
+                c.Check is ExitCodeCheck { RequireBaselineTests: false } e
+                && !TriviallyTrueCriteria.HasFilter(e)
+                && TriviallyTrueCriteria.WithinRunTestsBound(e, _runTests)
+                && !pinned.Contains(c)))
+            {
+                violations.Add($"successCriteria[{criterion.Id}]: runs the whole existing suite, which already passes; filter on the new test class or method");
+            }
             foreach (var criterion in draft.SuccessCriteria.Where(c => c.Check is ExitCodeCheck e && WithinBound(e) && !IsNewTest(c)))
             {
                 var check = (ExitCodeCheck)criterion.Check;

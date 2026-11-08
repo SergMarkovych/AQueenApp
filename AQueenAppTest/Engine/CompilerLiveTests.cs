@@ -1754,6 +1754,77 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor));
         }
 
+        // Critic round 3: an unfiltered suite run as a goal criterion passes on the old suite alone.
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task Live_AddFeature_AWholeSuiteRunAsAGoalCriterion_IsSentBack(bool fixedOnRetry)
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var draft = WholeSuiteBesideNewDraft();
+            var harness = FeatureHarness(fixedOnRetry ? Script(draft, Fb2Draft()) : Script(draft), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature));
+            Task Run() => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None);
+
+            // Capture
+            ContractRefusedException refused = null;
+            if (fixedOnRetry)
+            {
+                await Run().ConfigureAwait(false);
+            }
+            else
+            {
+                refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(Run).ConfigureAwait(false);
+            }
+
+            // Assert
+            var prompts = harness.Gateway.Prompts(CompilerActor);
+            StringAssert.Contains(prompts[1], "successCriteria[c-unknown]: runs the whole existing suite, which already passes; filter on the new test class or method");
+            Assert.AreEqual(fixedOnRetry, harness.Ant.Invoked);
+            if (fixedOnRetry)
+            {
+                Assert.AreEqual(2, prompts.Count);
+                Assert.AreEqual(new ExitCodeCheck("dotnet test", 0) { RequireBaselineTests = true }, harness.Ant.Contract.SuccessCriteria.Single(c => c.Id == "tests-pass").Check,
+                    "the host's old-suite check is still there and was not sent back");
+            }
+            else
+            {
+                Assert.AreEqual(CompileRefusalCode.NoNewTestCheck, refused.Code);
+                Assert.AreEqual(3, prompts.Count);
+            }
+        }
+
+        [TestMethod]
+        public async Task Live_FixBug_AWholeSuiteRunBesideANewFilter_IsStillRefusedAtOnce()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = Harness(
+                Script(WholeSuiteBesideNewDraft()),
+                launcher: GreenSampleProject(),
+                planner: FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.FixBug)),
+                featureTasks: true);
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
+            StringAssert.Contains(refused.Detail, "criterion 'c-discount' filters on 'FullyQualifiedName~DiscountTests', which matches no known test");
+            Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor));
+        }
+
+        private static JsonObject WholeSuiteBesideNewDraft() => new()
+        {
+            ["goal"] = "Add discount codes to Invoice.Total",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("c-discount", "SAVE10 takes 10% off", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~DiscountTests\"", 0)),
+                ContractCompilerTests.Criterion("c-unknown", "an unknown discount code is rejected", ContractCompilerTests.ExitCodeCheck("dotnet test", 0)),
+            },
+        };
+
         private static JsonObject OldBesideNewDraft(string newFilter, string oldFilter) => new()
         {
             ["goal"] = "Add discount codes to Invoice.Total",
