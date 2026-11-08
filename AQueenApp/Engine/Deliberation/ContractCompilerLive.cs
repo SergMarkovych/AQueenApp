@@ -390,14 +390,15 @@ public sealed class ContractCompilerLive(
             Baseline = baseline.ToTestBaseline(),
             BaselineUnavailable = !baseline.Captured,
             NoTestsAtStart = baseline.NoTestsAtStart,
-            TaskKind = CompileTaskKind(runId),
         };
         var intentHash = AcceptanceRefs.ContentRef(intent);
         CompileOutcome outcome;
         try
         {
+            // Inside the try: a run-index fault is the compiler-failed refusal, like any other.
+            var kinded = context with { TaskKind = CompileTaskKind(runId) };
             outcome = await ContractCompilerShadow
-                .WithinAsync(token => compiler.CompileAsync(intent, workingDir, runId, domain, context, token), settings.CompileTimeout, ct)
+                .WithinAsync(token => compiler.CompileAsync(intent, workingDir, runId, domain, kinded, token), settings.CompileTimeout, ct)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

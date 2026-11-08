@@ -203,7 +203,7 @@ public sealed class ContractCompiler
         var feature = context.TaskKind == TaskKind.AddFeature && _planner.AllowsNewTests(surface)
             ? new FeatureScope(context, TriviallyTrueCriteria.RunTestsCommands(surface), TestEditRules.RootsOf(surface))
             : null;
-        if (feature is not null && context.KnownTestsUnavailable)
+        if (feature is { Unlisted: true })
         {
             return new CompileOutcome.Refused(CompileRefusalCode.NoNewTestCheck, FeatureScope.UnlistedReason);
         }
@@ -270,7 +270,7 @@ public sealed class ContractCompiler
             shapeViolations.AddRange(modelTriviallyTrue.Select(c => TriviallyTrueViolation(c, runTests)));
             if (context.KnownTestsUnavailable)
             {
-                shapeViolations.AddRange(UnlistedFilterViolations(draft, context, deliverables, runTests));
+                shapeViolations.AddRange(UnlistedFilterViolations(draft, context, deliverables, runTests, feature));
             }
             shapeViolations.AddRange(NewTestFilterViolations(draft, deliverables, feature));
             if (trivial is not null)
@@ -551,6 +551,11 @@ public sealed class ContractCompiler
     {
         foreach (var criterion in draft.SuccessCriteria.Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables, feature)))
         {
+            if (feature is not null && feature.UnreadableAgainstListing((ExitCodeCheck)criterion.Check))
+            {
+                // Bare method names say nothing about a FullyQualifiedName filter; NoNewTestViolations asks for Name~.
+                continue;
+            }
             var (verdict, expression) = TriviallyTrueCriteria.Filter((ExitCodeCheck)criterion.Check, context.KnownTests);
             if (verdict == FilterVerdict.MatchesNothing)
             {
@@ -643,9 +648,10 @@ public sealed class ContractCompiler
         ContractDraft draft,
         CompileContext context,
         List<(DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage)> deliverables,
-        List<string> runTests)
+        List<string> runTests,
+        FeatureScope feature)
         => draft.SuccessCriteria
-            .Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables))
+            .Where(c => c.Check is ExitCodeCheck && !IsNewTestCriterion(c, deliverables, feature))
             .Select(c => (Criterion: c, Filter: TriviallyTrueCriteria.Filter((ExitCodeCheck)c.Check, context.KnownTests)))
             .Where(f => f.Filter.Verdict == FilterVerdict.Undecidable)
             .Select(f => $"successCriteria[{f.Criterion.Id}]: the filter '{f.Filter.Expression}' cannot be checked because "
@@ -792,7 +798,10 @@ public sealed class ContractCompiler
               .Append("The agent will add new tests for it in the project's test folders (").Append(feature.TestRootsText).Append("). ")
               .Append("The host already checks that the existing tests stay green, so you need no criterion for that.\n")
               .Append("Make each goal criterion an exitCode check, expecting 0, that runs the new tests, for example ")
-              .Append("'dotnet test --filter \"FullyQualifiedName~NewBehaviourTests\"' with a new test class or test name you choose. ")
+              .Append("'dotnet test --filter \"").Append(feature.ExampleFilter).Append("\"' with ")
+              .Append(feature.ListedByMethodName
+                  ? "a new test method name you choose. This project's tests are listed by method name, so filter with Name~, not FullyQualifiedName~. "
+                  : "a new test class or test name you choose. ")
               .Append("Do not filter on a test that exists today.\n");
         }
 
@@ -901,7 +910,7 @@ public sealed class ContractCompiler
     // AB#904 (ADR-0025): an "Add a feature" compile (CompileContext.TaskKind) of a run whose
     // contract may add new tests (ITestEditPolicy.AllowsNewTests). Null on every other compile,
     // which then runs exactly as before task kinds reached the compiler.
-    private sealed class FeatureScope(CompileContext context, List<string> runTests, string testRoots)
+    private sealed class FeatureScope
     {
         public const string NoNewTestReason =
             "Couldn't turn this goal into checks that new tests can prove. Try naming the behaviour you want, e.g. 'SAVE10 gives 10% off'.";
@@ -910,28 +919,66 @@ public sealed class ContractCompiler
             "The tests in this project could not be listed before the work, so no check can show it runs only new tests. "
             + "Check that 'dotnet test --list-tests' works in the project folder, then try again.";
 
-        private const string NoNewTestViolation =
-            "successCriteria: no criterion runs a new test. This task adds a feature, so add an exitCode check, expecting 0, "
-            + "that runs the new tests the agent will write, e.g. 'dotnet test --filter \"FullyQualifiedName~NewBehaviourTests\"', "
-            + "on a test class or test name that does not exist yet";
+        private const string MethodNameFilter = "Name~NewBehaviour_Works";
 
-        public string TestRootsText { get; } = string.Join(", ", (testRoots ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        private const string FullNameFilter = "FullyQualifiedName~NewBehaviourTests";
+
+        private readonly CompileContext _context;
+        private readonly List<string> _runTests;
+        private readonly List<string> _knownTests;
+
+        public FeatureScope(CompileContext context, List<string> runTests, string testRoots)
+        {
+            _context = context;
+            _runTests = runTests;
+            TestRootsText = string.Join(", ", (testRoots ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+
+            // Trimmed and without a data row's arguments, as FeatureProof reads the listing.
+            _knownTests = [.. (context.KnownTests ?? [])
+                .Select(id => id is null ? string.Empty : id.IndexOf('(', StringComparison.Ordinal) is var paren and >= 0 ? id[..paren].Trim() : id.Trim())
+                .Where(id => id.Length > 0)];
+
+            // The listing names MSTest / NUnit tests by method only. One such id is enough: a mixed
+            // listing is read as bare too (fail closed).
+            ListedByMethodName = _knownTests.Exists(id => !TestMapping.IsFullName(id));
+        }
+
+        public string TestRootsText { get; }
+
+        public bool ListedByMethodName { get; }
+
+        // A test project with no test yet is not a listing that failed.
+        public bool Unlisted => _context.KnownTestsUnavailable && !_context.NoTestsAtStart;
+
+        public string ExampleFilter => ListedByMethodName ? MethodNameFilter : FullNameFilter;
 
         public bool WithinBound(ExitCodeCheck check)
-            => TriviallyTrueCriteria.HasFilter(check) && TriviallyTrueCriteria.WithinRunTestsBound(check, runTests);
+            => TriviallyTrueCriteria.HasFilter(check) && TriviallyTrueCriteria.WithinRunTestsBound(check, _runTests);
+
+        // A filter on something other than Name, read against a listing of bare method names.
+        public bool UnreadableAgainstListing(ExitCodeCheck check)
+            => ListedByMethodName && TriviallyTrueCriteria.HasFilter(check) && !TriviallyTrueCriteria.FiltersOnNameOnly(check);
 
         // A plain run_tests command whose name filter selects no test the run-start listing named.
         // It is red before the work by construction, so it is not trivially true: the feature
         // proof (AB#875/#890: mapped new tests, red-then-green, coverage) is what stops a trivial pass.
+        // Against bare method names only a Name clause can be read: a FullyQualifiedName or
+        // ClassName clause on an existing class matches none of them, so it is never new.
         public bool IsNewTest(SuccessCriterion criterion)
         {
-            if (criterion.Check is not ExitCodeCheck check || !WithinBound(check) || context.KnownTestsUnavailable)
+            if (criterion.Check is not ExitCodeCheck check || !WithinBound(check))
             {
                 return false;
             }
-            return context.NoTestsAtStart
-                ? TriviallyTrueCriteria.Filter(check, [NewTestFilterProbe]).Verdict is FilterVerdict.Matches or FilterVerdict.MatchesNothing
-                : TriviallyTrueCriteria.Filter(check, context.KnownTests).Verdict == FilterVerdict.MatchesNothing;
+            if (_context.NoTestsAtStart)
+            {
+                return TriviallyTrueCriteria.Filter(check, [NewTestFilterProbe]).Verdict is FilterVerdict.Matches or FilterVerdict.MatchesNothing;
+            }
+            if (_context.KnownTestsUnavailable || UnreadableAgainstListing(check))
+            {
+                return false;
+            }
+            return TriviallyTrueCriteria.Filter(check, _knownTests).Verdict == FilterVerdict.MatchesNothing;
         }
 
         // ADR-0025 D6: a feature contract needs at least one machine criterion, here a new-test check.
@@ -942,13 +989,23 @@ public sealed class ContractCompiler
                 return [];
             }
 
-            var violations = draft.SuccessCriteria
-                .Where(c => c.Check is ExitCodeCheck e && WithinBound(e))
-                .Select(c => (Criterion: c, Filter: TriviallyTrueCriteria.Filter((ExitCodeCheck)c.Check, context.KnownTests)))
-                .Where(f => f.Filter.Verdict == FilterVerdict.Matches)
-                .Select(f => $"successCriteria[{f.Criterion.Id}]: the filter '{f.Filter.Expression}' matches tests that exist today, so it cannot show the new behaviour; filter on a new test class or test name")
-                .ToList();
-            violations.Add(NoNewTestViolation);
+            var violations = new List<string>();
+            foreach (var criterion in draft.SuccessCriteria.Where(c => c.Check is ExitCodeCheck e && WithinBound(e)))
+            {
+                var check = (ExitCodeCheck)criterion.Check;
+                var (verdict, expression) = TriviallyTrueCriteria.Filter(check, _knownTests);
+                if (UnreadableAgainstListing(check))
+                {
+                    violations.Add($"successCriteria[{criterion.Id}]: this repo's tests are listed by method name; filter on the new test method with Name~<NewMethod>, e.g. '{MethodNameFilter}'");
+                }
+                else if (verdict == FilterVerdict.Matches)
+                {
+                    violations.Add($"successCriteria[{criterion.Id}]: the filter '{expression}' matches tests that exist today, so it cannot show the new behaviour; filter on a new test {(ListedByMethodName ? "method name" : "class or test name")}");
+                }
+            }
+            violations.Add("successCriteria: no criterion runs a new test. This task adds a feature, so add an exitCode check, expecting 0, "
+                + $"that runs the new tests the agent will write, e.g. 'dotnet test --filter \"{ExampleFilter}\"', "
+                + (ListedByMethodName ? "on a test method name that does not exist yet" : "on a test class or test name that does not exist yet"));
             return violations;
         }
     }
