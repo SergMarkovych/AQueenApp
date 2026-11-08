@@ -2,6 +2,7 @@ using System.Diagnostics;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
+using AQueen.App.Engine.Runtime;
 using AQueen.Messages;
 using AQueen.Tests.Engine;
 using AQueen.Tests.TestBase;
@@ -249,6 +250,23 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsFalse(Directory.Exists(InRepo("build/_build/obj")));
             Assert.IsFalse(Directory.Exists(InRepo("src/A/obj")));
             Assert.IsTrue(File.Exists(InRepo("build/_build/_build.csproj")));
+        }
+
+        // A working dir that is gone has no bin/ or obj/ to lose, even inside a repo: the guard
+        // must not refuse because git cannot start there.
+        [TestMethod]
+        public async Task MissingWorkingDirInsideARepo_IsNotRefusedByTheTrackedGuard()
+        {
+            // Arrange
+            InitRepo("src/A/A.csproj");
+
+            // Act
+            var refusal = await BuildOutputPurge.TrackedOutputRefusalAsync(
+                    ProcessLauncher.Shared, InRepo("gone"), CancellationToken.None)
+                .ConfigureAwait(false);
+
+            // Assert
+            Assert.IsNull(refusal);
         }
 
         // A repo with only the given paths committed (forced: an ignore file never hides one).

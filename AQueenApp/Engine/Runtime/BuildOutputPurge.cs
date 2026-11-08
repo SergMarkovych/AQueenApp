@@ -188,13 +188,14 @@ internal static class BuildOutputPurge
 
     internal static readonly TimeSpan GitTimeout = TimeSpan.FromSeconds(30);
 
-    // AB#887: null when Purge(Everything) would delete no file git tracks, or when the root is
-    // not in a git repo (no .git at or above it); else the refusal in owner words. The tracked
+    // AB#887: null when Purge(Everything) would delete no file git tracks, when the root does
+    // not exist (nothing to delete, as Purge finds), or when it is not in a git repo (no .git at
+    // or above it); else the refusal in owner words. The tracked
     // files come from one read-only `git ls-files` through HostGit (repo config cannot run
     // anything); a repo git cannot list refuses too, since it cannot be shown safe.
     internal static async Task<string> TrackedOutputRefusalAsync(IProcessLauncher launcher, string root, CancellationToken ct)
     {
-        if (!IsInGitRepo(root))
+        if (!Directory.Exists(root) || !IsInGitRepo(root))
         {
             return null;
         }
