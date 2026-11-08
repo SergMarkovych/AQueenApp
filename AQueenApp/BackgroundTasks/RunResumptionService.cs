@@ -265,7 +265,8 @@ namespace AQueen.App.BackgroundTasks
         // ADR-0021 D3: the age runs from the row's last request for an executor — its latest
         // resume when it has one (RunRecord.QueuedAt) — and a row whose owner answer is in
         // its journal (a resumed pause) is re-enqueued whatever its age: that answer is never
-        // thrown away as stale.
+        // thrown away as stale. AB#887: such a row's working tree is checked again (and its build
+        // output cleared) by the executor right before it claims it, so it is not checked here.
         [SuppressMessage("Design", "CA1031:Do not catch general exception types",
             Justification = "One bad Pending row must not cost the rest of the pass or host startup.")]
         private async Task RequeuePendingRunsAsync(

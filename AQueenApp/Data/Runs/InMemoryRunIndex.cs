@@ -110,13 +110,15 @@ namespace AQueen.App.Data.Runs
             }
         }
 
-        // As EfRunIndex: the claim clears a resumed run's stop reason and end time.
+        // As EfRunIndex: the claim clears a resumed run's stop reason and end time, and the
+        // pause a resumed run kept for the executor's check (AB#887).
         public bool MarkRunning(string runId)
             => Transition(runId, expected: null, record =>
             {
                 record.Status = RunStatus.Running;
                 record.Error = null;
                 record.CompletedAt = null;
+                record.ResumedPause = null;
             });
 
         public bool Complete(string runId, Outcome outcome)
@@ -143,6 +145,7 @@ namespace AQueen.App.Data.Runs
                 record.Status = RunStatus.Failed;
                 record.CompletedAt = _clock.GetUtcNow();
                 record.Pause = null;
+                record.ResumedPause = null;
             });
 
         public bool MarkStopped(string runId, string reason, RunStatus? expected = null)
@@ -152,6 +155,7 @@ namespace AQueen.App.Data.Runs
                 record.Status = RunStatus.Stopped;
                 record.CompletedAt = _clock.GetUtcNow();
                 record.Pause = null;
+                record.ResumedPause = null;
             });
 
         public bool MarkPaused(string runId, RunPause pause)
@@ -166,12 +170,22 @@ namespace AQueen.App.Data.Runs
             });
         }
 
+        // As EfRunIndex: the pause is kept as ResumedPause until the claim (AB#887).
         public bool ResumePaused(string runId)
             => Transition(runId, RunStatus.Paused, record =>
             {
                 record.Status = RunStatus.Pending;
+                record.ResumedPause = record.Pause;
                 record.Pause = null;
                 record.ResumedAt = _clock.GetUtcNow();
+            });
+
+        public bool ReturnToPaused(string runId)
+            => Transition(runId, RunStatus.Pending, record => record.ResumedPause is not null, record =>
+            {
+                record.Status = RunStatus.Paused;
+                record.Pause = record.ResumedPause;
+                record.ResumedPause = null;
             });
 
         public bool TryCountResume(string runId, int maxResumes)
@@ -237,6 +251,10 @@ namespace AQueen.App.Data.Runs
         // The in-memory compare-and-swap: one lock makes the status check and the write a
         // single step, the same guarantee EfRunIndex gets from a conditioned UPDATE.
         private bool Transition(string runId, RunStatus? expected, Action<RunRecord> apply)
+            => Transition(runId, expected, static _ => true, apply);
+
+        // As above, also conditioned on the record (as EfRunIndex adds a column condition).
+        private bool Transition(string runId, RunStatus? expected, Func<RunRecord, bool> condition, Action<RunRecord> apply)
         {
             if (expected is { } status)
             {
@@ -253,7 +271,7 @@ namespace AQueen.App.Data.Runs
                 var matches = expected is { } exact
                     ? RunIndexTransitions.Matches(exact, record.Status, record.Error)
                     : RunInterruption.IsLive(record.Status, record.Error);
-                if (!matches)
+                if (!matches || !condition(record))
                 {
                     return false;
                 }

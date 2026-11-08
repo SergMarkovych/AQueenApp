@@ -812,6 +812,232 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.AreEqual(RunInterruption.JournalFailedReason, host.Index.Get(runId).Error);
         }
 
+        // AB#887: the resume checked the tree, then the run waited in the serial queue behind
+        // another run, whose code changed the tree. The executor checks again when it picks
+        // the run up: back to Paused with the resume refusal's reason, never driven.
+        [TestMethod]
+        public async Task ResumedRunQueuedBehindAnotherRun_WhoseCodeChangesTheTree_GoesBackToPaused_AndNeverRuns()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            var other = await host.StartUnboundRunAsync().ConfigureAwait(false);
+            var answered = await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            _dispatcher.Enqueue(() =>
+            {
+                _tree.Value = "edited-by-the-other-run";
+                return Succeeded(Ulid.Parse(other));
+            });
+            host.Comms.Notifications.Clear();
+
+            // Act
+            var firstDrive = await host.DriveNextAsync().ConfigureAwait(false);
+            var secondDrive = await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(answered.IsSuccess, answered.Error?.Message);
+            Assert.AreEqual(other, firstDrive, "control: the other run was ahead in the queue");
+            Assert.AreEqual(runId, secondDrive, "control: the resumed run was picked up");
+            Assert.AreEqual(2, _dispatcher.Drives, "the paused run's first drive and the other run; the resumed run is never driven");
+            var record = host.Index.Get(runId);
+            Assert.AreEqual(RunStatus.Paused, record.Status, "back to Paused, not failed");
+            Assert.AreEqual(new RunPause(PausedStep, Question, _clock.Now, _clock.Now + RunPause.DefaultTtl, "tree-at-pause"), record.Pause);
+            var notice = host.Comms.Notifications.Single(n => n.MessageThreadId == Thread);
+            StringAssert.Contains(notice.Text, $"Run {RunText.ShortId(runId)} cannot resume: its working tree changed while it was paused");
+            var answer = (await ReadJournalAsync(runId).ConfigureAwait(false)).Single(e => e.Kind == IdeAnt.AskOwnerKind);
+            Assert.AreEqual("\"use SQLite\"", answer.ResultJson, "the journaled answer stays for the next resume");
+        }
+
+        // AB#887: an answered run still Pending at a restart is re-queued by the startup scan
+        // whatever its age, and the tree may have changed while the host was down.
+        [TestMethod]
+        public async Task AnsweredRunRequeuedAtRestart_WithTheTreeChanged_GoesBackToPaused_AndNeverRuns()
+        {
+            // Arrange
+            var first = StartProcess();
+            var runId = await first.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await first.DriveNextAsync().ConfigureAwait(false);
+            var answered = await first.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            _tree.Value = "edited-while-the-host-was-down";
+            var second = StartProcess();
+            await second.StartupAsync().ConfigureAwait(false);
+
+            // Act
+            var driven = await second.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(answered.IsSuccess, answered.Error?.Message);
+            Assert.AreEqual(runId, driven, "control: the startup scan re-queued the answered run");
+            Assert.AreEqual(1, _dispatcher.Drives, "only the drive that paused it");
+            Assert.AreEqual(RunStatus.Paused, second.Index.Get(runId).Status, "back to Paused, not failed");
+            var notice = second.Comms.Notifications.Single(n => n.MessageThreadId == Thread);
+            StringAssert.Contains(notice.Text, "cannot resume: its working tree changed while it was paused");
+        }
+
+        // AB#887: build output planted after the resume's purge is cleared again when the run
+        // is picked up, before anything is built.
+        [TestMethod]
+        public async Task ResumedRunWithTheTreeUnchanged_IsPurgedWhenPickedUp_AndRuns()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            var obj = Path.Combine(_workDir, "tests", "App.Tests", "obj");
+            Directory.CreateDirectory(obj);
+            await File.WriteAllTextAsync(Path.Combine(obj, "App.Tests.csproj.nuget.g.targets"), "<Project />").ConfigureAwait(false);
+            bool? objAtDispatch = null;
+            _dispatcher.Enqueue(() =>
+            {
+                objAtDispatch = Directory.Exists(obj);
+                return Succeeded(Ulid.Parse(runId));
+            });
+
+            // Act
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(false, objAtDispatch, "obj/ planted after the resume is gone before the run builds");
+            Assert.AreEqual(RunStatus.Succeeded, host.Index.Get(runId).Status);
+            Assert.AreEqual(2, _dispatcher.Drives);
+        }
+
+        [TestMethod]
+        public async Task ResumedRunWhoseBuildOutputCannotBeCleared_GoesBackToPaused_AndNeverRuns()
+        {
+            // Arrange
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("only Windows keeps an open file from being deleted.");
+            }
+
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            var locked = Path.Combine(_workDir, "tests", "App.Tests", "obj", "locked.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(locked));
+            await File.WriteAllTextAsync(locked, "held").ConfigureAwait(false);
+            host.Comms.Notifications.Clear();
+
+            // Act
+            using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                await host.DriveNextAsync().ConfigureAwait(false);
+            }
+
+            // Assert
+            Assert.AreEqual(1, _dispatcher.Drives, "only the drive that paused it");
+            Assert.AreEqual(RunStatus.Paused, host.Index.Get(runId).Status, "back to Paused, not failed");
+            var notice = host.Comms.Notifications.Single(n => n.MessageThreadId == Thread);
+            StringAssert.Contains(notice.Text, "cannot resume: build output could not be cleared (tests/App.Tests/obj/locked.txt:");
+        }
+
+        // AB#887: the check is for resumed runs only; a run never paused is not fingerprinted
+        // (a fault here would surface) and keeps its build output.
+        [TestMethod]
+        public async Task FreshRunNeverPaused_IsNotCheckedOrPurged_AndRuns()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            var built = Path.Combine(_workDir, "tests", "App.Tests", "obj", "project.assets.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(built));
+            await File.WriteAllTextAsync(built, "{}").ConfigureAwait(false);
+            _tree.Fault = new InvalidOperationException("a run never paused must not be fingerprinted");
+
+            // Act
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunStatus.Succeeded, host.Index.Get(runId).Status);
+            Assert.AreEqual(1, _dispatcher.Drives);
+            Assert.IsTrue(File.Exists(built), "a fresh run's build output is not cleared");
+        }
+
+        // AB#887: the dequeue refusal keeps the journaled answer, so restoring the tree and
+        // answering again resumes with that answer, as after a startup refusal.
+        [TestMethod]
+        public async Task AfterADequeueRefusal_RestoringTheTreeAndAnsweringAgain_RunsWithTheJournaledAnswer()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            _tree.Value = "edited";
+            await host.DriveNextAsync().ConfigureAwait(false);
+            _tree.Value = "tree-at-pause";
+
+            // Act
+            var again = await host.Facade.AnswerAsync(runId, "a second answer").ConfigureAwait(false);
+            var driven = await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(again.IsSuccess, again.Error?.Message);
+            Assert.AreEqual(runId, driven);
+            Assert.AreEqual(RunStatus.Succeeded, host.Index.Get(runId).Status);
+            Assert.AreEqual(2, _dispatcher.Drives, "the first drive, then the one resume that ran");
+            var answer = (await ReadJournalAsync(runId).ConfigureAwait(false)).Single(e => e.Kind == IdeAnt.AskOwnerKind);
+            Assert.AreEqual("\"use SQLite\"", answer.ResultJson, "the journaled answer stands; the later one is not written");
+        }
+
+        // AB#887: a host shutdown while the executor checks a resumed run leaves it Pending
+        // with its pause, so the next start re-queues it and checks it again.
+        [TestMethod]
+        public async Task HostShutdownDuringTheCheck_LeavesTheResumedRunPendingWithItsPause()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            using var stopping = new CancellationTokenSource();
+            await stopping.CancelAsync().ConfigureAwait(false);
+
+            // Act
+            await Assert.ThrowsAsync<OperationCanceledException>(() => host.DriveNextAsync(stopping.Token)).ConfigureAwait(false);
+
+            // Assert
+            var record = host.Index.Get(runId);
+            Assert.AreEqual(RunStatus.Pending, record.Status, "not ended Interrupted, which would drop its pause");
+            Assert.AreEqual("tree-at-pause", record.ResumedPause?.Fingerprint, "the pause stays for the next start's check");
+            Assert.AreEqual(1, _dispatcher.Drives);
+        }
+
+        // AB#887: the claim of a resumed run that passes the check clears the kept pause.
+        [TestMethod]
+        public async Task ResumedRunThatPassesTheCheck_IsClaimed_AndKeepsNoPause()
+        {
+            // Arrange
+            var host = StartProcess();
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            _dispatcher.Enqueue(Pause(PausedStep + 2));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            var queued = host.Index.Get(runId);
+
+            // Act
+            await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(new RunPause(PausedStep, Question, _clock.Now, _clock.Now + RunPause.DefaultTtl, "tree-at-pause"), queued.ResumedPause, "control: kept while queued");
+            Assert.IsNull(queued.Pause, "a queued run is not Paused");
+            var pausedAgain = host.Index.Get(runId);
+            Assert.AreEqual(RunStatus.Paused, pausedAgain.Status);
+            Assert.AreEqual(PausedStep + 2, pausedAgain.Pause.Step, "the later pause, not the kept one");
+            Assert.IsNull(pausedAgain.ResumedPause);
+        }
+
         private Process StartProcess(params InboxPollResult[] polls)
             => new(_options, new RunStore(_runsRoot), _clock, _tree, _dispatcher, _projects, polls, _workDir);
 
@@ -933,14 +1159,16 @@ namespace AQueen.Tests.BackgroundTasks
 
             // Drives the next queued run the way the executor's loop does; null when the
             // queue is empty.
-            public async Task<string> DriveNextAsync()
+            public Task<string> DriveNextAsync() => DriveNextAsync(CancellationToken.None);
+
+            public async Task<string> DriveNextAsync(CancellationToken stoppingToken)
             {
                 if (!Queue.TryDequeue(out var runId))
                 {
                     return null;
                 }
 
-                await _provider.GetRequiredService<RunExecutionService>().ExecuteRunAsync(runId, CancellationToken.None).ConfigureAwait(false);
+                await _provider.GetRequiredService<RunExecutionService>().ExecuteRunAsync(runId, stoppingToken).ConfigureAwait(false);
                 return runId;
             }
 

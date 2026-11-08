@@ -60,6 +60,15 @@ namespace AQueen.App.BackgroundTasks
         // on any resume; a refusal keeps the run Paused and tells the owner in its topic.
         Task<RunResumeResult> FinishInterruptedResumeAsync(string runId, CancellationToken ct);
 
+        // AB#887: the executor, right before it claims a resumed run (one Pending with a kept
+        // pause, RunRecord.ResumedPause). The run waited in the serial queue, or across a
+        // restart, after its resume was checked, so the working tree is checked again as on
+        // any resume, and build output is cleared again. A refusal puts the run back to Paused
+        // (its journaled answer stays) and tells the owner in its topic, as a startup refusal
+        // does. Null when the run may be claimed, or is no longer a resumed Pending run (the
+        // claim then decides); otherwise the refusal, and the run is not to be claimed.
+        Task<RunResumeResult?> CheckBeforeStartAsync(string runId, CancellationToken ct);
+
         // A pause notice Comms did not take is owed (the binding's PauseNotifiedAt is older
         // than the pause, or unset). Sends each owed one, records it, and returns how many
         // went out. Run by the startup notice drain and the periodic sweeper.
@@ -223,6 +232,35 @@ namespace AQueen.App.BackgroundTasks
                 return await CommitResumeAsync(runId, countsAsRestart: true).ConfigureAwait(false)
                     ? new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {RunText.ShortId(runId)} with your answer.")
                     : ResumeLimitResult(runId);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        public async Task<RunResumeResult?> CheckBeforeStartAsync(string runId, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (runIndex.Get(runId) is not { Status: RunStatus.Pending, ResumedPause: { } pause } record)
+                {
+                    return null;
+                }
+
+                if (await TreeRefusalAsync(runId, record, pause, ct).ConfigureAwait(false) is not { } refused)
+                {
+                    return null;
+                }
+
+                if (runIndex.ReturnToPaused(runId))
+                {
+                    logger.LogWarning("Resumed run {RunId} not started: it is Paused again ({Reason}).", runId, refused.Status);
+                    await notifier.NotifyOwnerAsync(runId, refused.Message, ct).ConfigureAwait(false);
+                }
+
+                return refused;
             }
             finally
             {
