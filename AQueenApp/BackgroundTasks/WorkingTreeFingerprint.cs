@@ -23,11 +23,17 @@ namespace AQueen.App.BackgroundTasks
     public sealed record WorkingTreeFingerprintResult(string Value, string Refusal);
 
     // Two walks, each entry by relative path in ordinal order with a hash of its content:
-    //   - the working dir, as WorkingTree walks it (only BuildArtifactDirs directories, .git
-    //     among them, are skipped). A link inside the walked tree is recorded by its target,
-    //     whose content is hashed at its own path; a link that leaves the tree, cannot be
-    //     resolved, or lands in a skipped directory hides content this never reads, so the
-    //     tree cannot be verified.
+    //   - the working dir, as WorkingTree walks it, skipping only the
+    //     BuildArtifactDirs.NotFingerprinted directories (bin, obj, node_modules, .git; AB#887:
+    //     build/ and dist/ are walked, a project may live there). A link inside the walked tree
+    //     is recorded by its target, whose content is hashed at its own path; a link that leaves
+    //     the tree, cannot be resolved, or lands in a BuildArtifactDirs directory (the wider set,
+    //     kept as it was) hides content this may not read, so the tree cannot be verified.
+    //   - AB#887: each HostTreeCopy.AncestorFiles name (Directory.Build.*, Directory.Packages.props,
+    //     NuGet.config, global.json, ...) directly in every ancestor of the working dir up to
+    //     the volume root, as `ancestor:../<name>`, `ancestor:../../<name>`, ...: MSBuild, NuGet
+    //     and the SDK resolver read them. A missing one is "absent"; one that exists but cannot
+    //     be read fails, naming it. No ancestor folder is walked.
     //   - every file of the git dir the working dir belongs to, and of its common dir, that
     //     can change what this worktree resolves, builds or commits (GitDirFiles): HEAD,
     //     refs, packed-refs, reftable, index, config, info and hooks, so a branch or HEAD
@@ -135,7 +141,7 @@ namespace AQueen.App.BackgroundTasks
         private static async Task<string> FingerprintAsync(string root, Budget budget, ILinkTargetResolver linkResolver, CancellationToken ct)
         {
             // The walk stops one entry past the cap, so an oversized tree is never listed in full.
-            if (!WorkingTree.TryEnumerate(root, out var entries, budget.MaxFiles))
+            if (!WorkingTree.TryEnumerate(root, out var entries, budget.MaxFiles, BuildArtifactDirs.NotFingerprinted))
             {
                 throw new UnverifiableTreeException($"working tree has more than {budget.MaxFiles} files");
             }
@@ -165,6 +171,13 @@ namespace AQueen.App.BackgroundTasks
                     {
                         AppendField(tree, await ContentHashAsync(entry.FullPath, file, buffer, budget, ct).ConfigureAwait(false));
                     }
+                }
+
+                AppendField(tree, "ancestors");
+                foreach (var (relative, path) in AncestorBuildFiles(root))
+                {
+                    AppendField(tree, "ancestor:" + relative);
+                    AppendField(tree, await AncestorContentHashAsync(path, file, buffer, budget, ct).ConfigureAwait(false));
                 }
 
                 var headRef = gitDirs.Count > 0 ? await HeadRefAsync(gitDirs[0].Dir, ct).ConfigureAwait(false) : null;
@@ -330,7 +343,8 @@ namespace AQueen.App.BackgroundTasks
                 : bases.Select(b => Resolve(b, value, PointerReason(entry))).ToList();
         }
 
-        // Lexically: the walked tree (no skipped directory on the way), or a git dir outside
+        // Lexically: the walked tree (no BuildArtifactDirs directory on the way: the wider set,
+        // so a pointer into build/ or dist/ still refuses as it did), or a git dir outside
         // the parts GitDirFiles leaves out (taken coarsely: anything under worktrees, logs,
         // refs, objects, modules or lfs, any objects directory, FETCH_HEAD).
         private static bool IsHashed(string path, bool isDirectory, string root, IReadOnlyList<(string Label, string Dir)> gitDirs)
@@ -437,16 +451,72 @@ namespace AQueen.App.BackgroundTasks
 
             await using (stream.ConfigureAwait(false))
             {
-                budget.SpendFile(stream.Length);
-                int read;
-                while ((read = await stream.ReadAsync(buffer.AsMemory(0, BufferSize), ct).ConfigureAwait(false)) > 0)
+                return await StreamHashAsync(stream, hash, buffer, budget, ct).ConfigureAwait(false);
+            }
+        }
+
+        // A missing ancestor build file is "absent" and spends no budget; one that exists but
+        // cannot be opened or read (a denied read, a sharing violation, a folder by that name)
+        // fails with its path in owner words.
+        private static async Task<string> AncestorContentHashAsync(string path, IncrementalHash hash, byte[] buffer, Budget budget, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            FileStream stream;
+            try
+            {
+                stream = new FileStream(path, ReadOptions);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return "absent";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new UnverifiableTreeException($"{path} cannot be read: {ex.Message}", AncestorReason(path));
+            }
+
+            await using (stream.ConfigureAwait(false))
+            {
+                try
                 {
-                    budget.SpendBytes(read);
-                    hash.AppendData(buffer, 0, read);
+                    return await StreamHashAsync(stream, hash, buffer, budget, ct).ConfigureAwait(false);
                 }
+                catch (IOException ex)
+                {
+                    throw new UnverifiableTreeException($"{path} cannot be read: {ex.Message}", AncestorReason(path));
+                }
+            }
+        }
+
+        private static string AncestorReason(string path) => $"a build file above the working dir cannot be read ({path})";
+
+        private static async Task<string> StreamHashAsync(FileStream stream, IncrementalHash hash, byte[] buffer, Budget budget, CancellationToken ct)
+        {
+            budget.SpendFile(stream.Length);
+            int read;
+            while ((read = await stream.ReadAsync(buffer.AsMemory(0, BufferSize), ct).ConfigureAwait(false)) > 0)
+            {
+                budget.SpendBytes(read);
+                hash.AppendData(buffer, 0, read);
             }
 
             return Convert.ToHexString(hash.GetHashAndReset());
+        }
+
+        // Every ancestor of root, nearest first, up to and including the volume root, with each
+        // AncestorFiles name directly in it, in ordinal order. Relative is the up-path from root.
+        private static IEnumerable<(string Relative, string Path)> AncestorBuildFiles(string root)
+        {
+            var names = HostTreeCopy.AncestorFiles.Order(StringComparer.Ordinal).ToList();
+            var up = string.Empty;
+            for (var dir = Path.GetDirectoryName(root); dir is not null; dir = Path.GetDirectoryName(dir))
+            {
+                up += "../";
+                foreach (var name in names)
+                {
+                    yield return (up + name, Path.Combine(dir, name));
+                }
+            }
         }
 
         // Found as git would, without running it: the nearest .git directory or `gitdir:`

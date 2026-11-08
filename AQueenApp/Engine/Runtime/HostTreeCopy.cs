@@ -12,8 +12,9 @@ internal sealed class HostTreeCopy : IDisposable
 {
     private const int MaxAncestorLevels = 16;
 
-    // Ancestor files MSBuild, NuGet and the SDK resolver read from above the working dir.
-    private static readonly HashSet<string> AncestorFiles = new(StringComparer.OrdinalIgnoreCase)
+    // Ancestor files MSBuild, NuGet and the SDK resolver read from above the working dir. AB#887:
+    // WorkingTreeFingerprint hashes the same names at every ancestor level.
+    internal static readonly HashSet<string> AncestorFiles = new(StringComparer.OrdinalIgnoreCase)
     {
         "Directory.Build.props",
         "Directory.Build.targets",

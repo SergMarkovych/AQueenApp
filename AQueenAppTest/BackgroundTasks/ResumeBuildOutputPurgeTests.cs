@@ -152,6 +152,50 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsTrue(File.Exists(Path.Combine(outside, "keep.txt")), "its target is untouched");
         }
 
+        // AB#887: a NUKE build project lives under build/_build; a planted
+        // obj/*.nuget.g.targets there would be imported by the resumed run's first build.
+        [TestMethod]
+        [DataRow("build/_build")]
+        [DataRow("dist/tools/Gen")]
+        public async Task ProjectUnderBuildOrDist_ItsBinAndObjAreGoneAfterTheResume(string project)
+        {
+            // Arrange
+            Write(project + "/Proj.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            Write(project + "/obj/Proj.csproj.nuget.g.targets", "<Project />");
+            Write(project + "/bin/Debug/Proj.dll", "MZ-original");
+            var runId = await PausedRunAsync().ConfigureAwait(false);
+            Write(project + "/obj/Proj.csproj.nuget.g.targets", "<Project><Import Project=\"planted.targets\" /></Project>");
+
+            // Act
+            var result = await _pauses.ResumeAsync(runId, "go", CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunResumeStatus.Resumed, result.Status, result.Message);
+            Assert.IsFalse(Directory.Exists(InRepo(project + "/obj")));
+            Assert.IsFalse(Directory.Exists(InRepo(project + "/bin")));
+            Assert.IsTrue(File.Exists(InRepo(project + "/Proj.csproj")));
+            Assert.IsTrue(File.Exists(InRepo("node_modules/pkg/bin/cli.js")), "node_modules is still not entered");
+        }
+
+        // A package's bin/ under node_modules or a Python venv is not .NET build output.
+        [TestMethod]
+        [DataRow("node_modules/pkg/bin/cli.js")]
+        [DataRow(".venv/Lib/site-packages/pkg/bin/tool.exe")]
+        [DataRow(".venv/bin/python")]
+        public async Task PackageBinOutsideABuildTree_IsKeptByTheResume(string relative)
+        {
+            // Arrange
+            Write(relative, "keep");
+            var runId = await PausedRunAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _pauses.ResumeAsync(runId, "go", CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunResumeStatus.Resumed, result.Status, result.Message);
+            Assert.IsTrue(File.Exists(InRepo(relative)));
+        }
+
         private async Task<string> PausedRunAsync()
         {
             var runId = _index.Register("goal", _repo).RunId;
