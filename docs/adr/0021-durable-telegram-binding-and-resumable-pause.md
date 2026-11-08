@@ -275,7 +275,16 @@ The table has an index on `(channel, thread)` for inbound routing.
   Pending row until the claim, and a tree that changed or build output that
   cannot be cleared puts the run back to Paused (not Failed), with the reply a
   refused resume gives, in the run's topic; its journaled answer stays, so the
-  next answer resumes with it. Criterion commands run with `--no-build` /
+  next answer resumes with it. What this covers: tree changes made, and
+  finished, while the run waited in the queue or across a restart, before the
+  claim. What it does not cover: an escaped process still alive that writes
+  after the check, before the run's first build (for example one woken by the
+  purge's own deletes). That is the fingerprint TOCTOU that only ADR-0024
+  Phase 3 (run code under its own identity) closes. Residual: the claim clears
+  the pause, so a host shutdown right after it leaves the run Running or
+  Interrupted with no pause, and the startup scan re-drives that run
+  (`RunResumptionService`) with no tree check; that path never had one.
+  Criterion commands run with `--no-build` /
   `--no-restore` dropped, so a cleared tree is built before it is tested.
   Residuals (AB#887): `node_modules/` is not cleared, and node test runners load
   code from it; config keys that run commands (`core.fsmonitor`, `filter.*`,

@@ -1038,8 +1038,41 @@ namespace AQueen.Tests.BackgroundTasks
             Assert.IsNull(pausedAgain.ResumedPause);
         }
 
+        // AB#887 (review nit): the executor decides on the refusal's own write, not on a re-read
+        // after the pause gate is released. An owner answer that lands right after a refusal
+        // (the run Pending and queued again) must not be taken for a final run.
+        [TestMethod]
+        public async Task OwnerAnswerRightAfterADequeueRefusal_KeepsTheTopicOpen_AndTheRunRuns()
+        {
+            // Arrange
+            AnswerRightAfterARefusal answering = null;
+            var host = StartProcess(pauses => answering = new AnswerRightAfterARefusal(pauses, _tree, "tree-at-pause"));
+            var runId = await host.StartBoundRunAsync(Thread).ConfigureAwait(false);
+            _dispatcher.Enqueue(Pause(PausedStep));
+            await host.DriveNextAsync().ConfigureAwait(false);
+            await host.Facade.AnswerAsync(runId, "use SQLite").ConfigureAwait(false);
+            _tree.Value = "edited";
+
+            // Act
+            await host.DriveNextAsync().ConfigureAwait(false);
+            var afterTheRefusal = host.Index.Get(runId).Status;
+            var closedAfterTheRefusal = host.Comms.ClosedTopics.Count;
+            var driven = await host.DriveNextAsync().ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunResumeStatus.AlreadyAnswered, answering.Answer?.Status, "control: the answer landed after the refusal");
+            Assert.AreEqual(RunStatus.Pending, afterTheRefusal, "control: the answer queued the run again");
+            Assert.AreEqual(0, closedAfterTheRefusal, "the run's topic stays open for the run the answer queued");
+            Assert.AreEqual(runId, driven);
+            Assert.AreEqual(RunStatus.Succeeded, host.Index.Get(runId).Status);
+            CollectionAssert.AreEqual(new[] { (Thread, Channel) }, host.Comms.ClosedTopics, "closed once, when the run finished");
+        }
+
         private Process StartProcess(params InboxPollResult[] polls)
             => new(_options, new RunStore(_runsRoot), _clock, _tree, _dispatcher, _projects, polls, _workDir);
+
+        private Process StartProcess(Func<IRunPauseService, IRunPauseService> decoratePauses)
+            => new(_options, new RunStore(_runsRoot), _clock, _tree, _dispatcher, _projects, [], _workDir, decoratePauses);
 
         private Process StartSignedProcess()
             => new(_options, SignedRunStores.Create(_runsRoot), _clock, _tree, _dispatcher, _projects, [], _workDir);
@@ -1101,7 +1134,8 @@ namespace AQueen.Tests.BackgroundTasks
                 IRunModeDispatcher dispatcher,
                 IProjectStore projects,
                 InboxPollResult[] polls,
-                string workDir)
+                string workDir,
+                Func<IRunPauseService, IRunPauseService> decoratePauses = null)
             {
                 WorkDir = workDir;
                 Comms = new RecordingCommsClient(polls);
@@ -1122,7 +1156,16 @@ namespace AQueen.Tests.BackgroundTasks
                 services.AddSingleton<IRunInputAwaiter, StubRunInputAwaiter>();
                 services.AddSingleton(dispatcher);
                 services.AddSingleton(fingerprint);
-                services.AddSingleton<IRunPauseService, RunPauseService>();
+                if (decoratePauses is null)
+                {
+                    services.AddSingleton<IRunPauseService, RunPauseService>();
+                }
+                else
+                {
+                    services.AddSingleton<RunPauseService>();
+                    services.AddSingleton(sp => decoratePauses(sp.GetRequiredService<RunPauseService>()));
+                }
+
                 services.AddSingleton(StubWorkingDirPolicy.Unconfigured);
                 services.AddSingleton(Options.Create(new InboxConsumerOptions { Enabled = true, ChannelId = DefaultChannel }));
                 services.AddSingleton(Options.Create(new RunResumptionOptions()));
@@ -1200,6 +1243,40 @@ namespace AQueen.Tests.BackgroundTasks
                 Comms.Notifications.Clear();
                 return runId;
             }
+        }
+
+        // The real pause service, except that right after the executor's check refuses a run,
+        // the tree is restored and the owner answers again (as a Telegram answer landing in
+        // that moment would), before the executor acts on the refusal.
+        private sealed class AnswerRightAfterARefusal(IRunPauseService inner, FixedFingerprint tree, string restoredTree) : IRunPauseService
+        {
+            public RunResumeResult? Answer { get; private set; }
+
+            public async Task<RunStartCheck> CheckBeforeStartAsync(string runId, CancellationToken ct)
+            {
+                var check = await inner.CheckBeforeStartAsync(runId, ct).ConfigureAwait(false);
+                if (check.Refusal is not null)
+                {
+                    tree.Value = restoredTree;
+                    Answer = await inner.ResumeAsync(runId, "a later answer", ct).ConfigureAwait(false);
+                }
+
+                return check;
+            }
+
+            public Task<bool> PauseAsync(string runId, int step, string question, CancellationToken ct) => inner.PauseAsync(runId, step, question, ct);
+
+            public bool IsPaused(string runId) => inner.IsPaused(runId);
+
+            public Task<RunResumeResult> ResumeAsync(string runId, string answer, CancellationToken ct) => inner.ResumeAsync(runId, answer, ct);
+
+            public Task<bool> StopAsync(string runId, CancellationToken ct) => inner.StopAsync(runId, ct);
+
+            public Task<int> ExpireDueAsync(CancellationToken ct) => inner.ExpireDueAsync(ct);
+
+            public Task<RunResumeResult> FinishInterruptedResumeAsync(string runId, CancellationToken ct) => inner.FinishInterruptedResumeAsync(runId, ct);
+
+            public Task<int> SendOwedPauseNoticesAsync(CancellationToken ct) => inner.SendOwedPauseNoticesAsync(ct);
         }
 
         // Each drive takes the next scripted step (a pause throws RunPausedException, as the

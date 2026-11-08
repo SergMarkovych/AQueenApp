@@ -352,12 +352,12 @@ namespace AQueen.App.BackgroundTasks
                 + "the run is failed, as the drive's own catch-all does.")]
         private async Task<bool> HeldBeforeStartAsync(string runId, CancellationToken stoppingToken)
         {
-            RunResumeResult? refused;
+            RunStartCheck check;
             try
             {
                 using var scope = scopeFactory.CreateScope();
                 var pauses = scope.ServiceProvider.GetRequiredService<IRunPauseService>();
-                refused = await pauses.CheckBeforeStartAsync(runId, stoppingToken).ConfigureAwait(false);
+                check = await pauses.CheckBeforeStartAsync(runId, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -380,13 +380,15 @@ namespace AQueen.App.BackgroundTasks
                 return true;
             }
 
-            if (refused is not { } refusal)
+            if (check.Refusal is not { } refusal)
             {
                 return false;
             }
 
+            // Decided on the check's own swap, never a re-read: an owner answer can move the run
+            // back to Pending (and queue it) as soon as the pause gate is released.
             logger.LogWarning("Resumed run {RunId} not started: {Reason}", runId, LogText.Escape(refusal.Message));
-            if (runIndex.Get(runId)?.Status != RunStatus.Paused)
+            if (!check.Repaused)
             {
                 await SkipFinishedRunAsync(runId).ConfigureAwait(false);
             }
