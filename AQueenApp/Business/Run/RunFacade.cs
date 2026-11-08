@@ -35,7 +35,8 @@ namespace AQueen.App.Business.Run
         IShipFolderGate shipGate = null,
         IOptions<FeatureTasksOptions> featureTasks = null,
         ILegacyLedgerGate legacyLedgerGate = null,
-        IProjectLifecycleGate lifecycleGate = null) : IRunFacade
+        IProjectLifecycleGate lifecycleGate = null,
+        IContentStore contentStore = null) : IRunFacade
     {
         // AB#857: how long a repeated Idempotency-Key returns the run it started.
         internal static readonly TimeSpan IdempotencyWindow = TimeSpan.FromHours(24);
@@ -288,7 +289,34 @@ namespace AQueen.App.Business.Run
                 message.OutcomeVerified = await runStore.VerifyOutcomeAsync(runUlid, CancellationToken.None).ConfigureAwait(false);
             }
 
+            if (record.Status == RunStatus.Stopped
+                && string.Equals(record.Error, RunInterruption.ClarifyUndeliverableReason, StringComparison.Ordinal)
+                && Ulid.TryParse(runId, out var stoppedUlid))
+            {
+                message.UndeliveredQuestion = await UndeliveredQuestionAsync(stoppedUlid).ConfigureAwait(false);
+            }
+
             return Result<RunMessage>.Ok(message);
+        }
+
+        // AB#905: the question an undeliverable clarify stopped on, so the owner can answer it in
+        // the goal. Display only: records that do not verify show no question.
+        private async Task<string> UndeliveredQuestionAsync(Ulid runId)
+        {
+            if (contentStore is null)
+            {
+                return null;
+            }
+
+            try
+            {
+                return await CompileRecords.ReadLastClarifyQuestionAsync(runStore, contentStore, runId, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is LedgerChainVerificationException or ContentIntegrityException or JsonException)
+            {
+                logger.LogWarning(ex, "The undelivered question of run {RunId} could not be read; it is not shown.", runId);
+                return null;
+            }
         }
 
         public Task<Result<IReadOnlyList<RunMessage>>> GetRunsAsync(string projectId = null, bool activeOnly = false, AcceptanceVerdict? verdict = null)
@@ -648,20 +676,33 @@ namespace AQueen.App.Business.Run
 
         public async Task<Result<RunContractMessage>> GetContractAsync(string runId, CancellationToken ct = default)
         {
-            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is null)
+            if (!Ulid.TryParse(runId, out var runUlid) || runIndex.Get(runId) is not { } record)
             {
                 return Result<RunContractMessage>.Fail(RunErrorCodes.NotFound, $"run not found: {runId}");
             }
 
             var contractPath = Path.Combine(runStore.RunDirectory(runUlid), "contract.json");
             var contract = await RunArtifactReader.ReadJsonAsync<ExecutionContract>(contractPath, ct).ConfigureAwait(false);
-            if (contract is null)
+            if (contract is not null)
             {
-                return Result<RunContractMessage>.Fail(
-                    RunErrorCodes.NotAvailable, $"run {runId} has no sealed contract yet.");
+                return Result<RunContractMessage>.Ok(RunDetailProjection.ToContractMessage(contract));
             }
 
-            return Result<RunContractMessage>.Ok(RunDetailProjection.ToContractMessage(contract));
+            // AB#905: a refused compile seals nothing; what it drafted is served, flagged refused.
+            IReadOnlyList<RefusedDraftCriterion> drafted;
+            try
+            {
+                drafted = await CompileRecords.ReadRefusedDraftAsync(runStore, runUlid, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is JournalVerificationException or JsonException)
+            {
+                logger.LogWarning(ex, "The refused draft of run {RunId} could not be read; it is not shown.", runId);
+                drafted = null;
+            }
+
+            return drafted is { Count: > 0 }
+                ? Result<RunContractMessage>.Ok(RunDetailProjection.ToRefusedContractMessage(record.Goal, drafted))
+                : Result<RunContractMessage>.Fail(RunErrorCodes.NotAvailable, $"run {runId} has no sealed contract yet.");
         }
 
         public async Task<Result<RunAcceptanceMessage>> GetAcceptanceAsync(string runId, CancellationToken ct = default)

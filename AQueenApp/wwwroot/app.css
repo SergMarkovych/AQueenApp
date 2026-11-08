@@ -704,6 +704,9 @@ dialog.modal::backdrop { background: var(--scrim); }
 .reason .err, .reason .fix { color: var(--text); overflow-wrap: anywhere; }
 .reason code { overflow-wrap: anywhere; }
 .reason .fix .lbl { font-weight: var(--fw-bold); }
+.reason .question { margin: 0; padding-left: var(--sp-3); border-left: 2px solid var(--border); color: var(--text); white-space: pre-line; overflow-wrap: anywhere; }
+.reason .proposed .lbl { font-weight: var(--fw-bold); }
+.reason .proposed ul { margin: var(--sp-1) 0 0; padding-left: var(--sp-5); }
 .reason details summary { cursor: pointer; color: var(--text-2); font-size: var(--fs-13); }
 .reason details .pre { margin: var(--sp-2) 0 var(--sp-1); background: var(--surface); }
 .reason > :not(.icon) { grid-column: 2; }
