@@ -68,7 +68,7 @@ namespace AQueen.Tests.Data.Runs
             index.MarkRunning(running.RunId);
             Assert.AreEqual(RunStatus.Running, index.Get(running.RunId).Status);
 
-            // ADR-0021 D3: a pause round-trips its columns; a resume clears them.
+            // ADR-0021 D3: a pause round-trips its columns; a resume ends the Paused status.
             var pausedAt = DateTimeOffset.Parse("2026-01-02T00:00:00Z");
             var pause = new RunPause(3, "which db?", pausedAt, pausedAt.AddDays(7), "tree");
             Assert.IsTrue(index.MarkPaused(running.RunId, pause));
@@ -79,7 +79,16 @@ namespace AQueen.Tests.Data.Runs
             var resumedRecord = index.Get(running.RunId);
             Assert.AreEqual(RunStatus.Pending, resumedRecord.Status);
             Assert.IsNull(resumedRecord.Pause);
+
+            // AB#887: the resumed run keeps its pause until the claim; a refused claim puts it
+            // back to Paused on it.
+            Assert.AreEqual(pause, resumedRecord.ResumedPause);
+            Assert.IsTrue(index.ReturnToPaused(running.RunId));
+            Assert.AreEqual(pause, index.Get(running.RunId).Pause);
+            Assert.IsTrue(index.ResumePaused(running.RunId));
             index.MarkRunning(running.RunId);
+            Assert.IsNull(index.Get(running.RunId).ResumedPause);
+            Assert.IsFalse(index.ReturnToPaused(running.RunId));
 
             // AB#882: the resume count goes up to the cap and stops there.
             Assert.IsTrue(index.TryCountResume(running.RunId, 1));

@@ -330,6 +330,8 @@ namespace AQueen.Tests.Business.Project
 
             public bool ResumePaused(string runId) => inner.ResumePaused(runId);
 
+            public bool ReturnToPaused(string runId) => inner.ReturnToPaused(runId);
+
             public bool TryCountResume(string runId, int maxResumes) => inner.TryCountResume(runId, maxResumes);
 
             public bool RecordAcceptance(string runId, AQueen.Types.Acceptance.RunAcceptanceSummary summary, bool onlyIfUnrecorded = false)

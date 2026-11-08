@@ -103,7 +103,8 @@ namespace AQueen.App.Data.Runs
         }
 
         // A claimed run is live again: the stop reason and end time a resumed
-        // (Stopped/"Interrupted") run carried are cleared with the claim.
+        // (Stopped/"Interrupted") run carried are cleared with the claim, and so is the pause
+        // a resumed (Paused -> Pending) run kept for the executor's check (AB#887).
         public bool MarkRunning(string runId)
         {
             using var context = _contextFactory.CreateDbContext();
@@ -111,7 +112,12 @@ namespace AQueen.App.Data.Runs
                 .ExecuteUpdate(s => s
                     .SetProperty(x => x.Status, RunStatus.Running)
                     .SetProperty(x => x.Error, (string)null)
-                    .SetProperty(x => x.CompletedAt, (DateTimeOffset?)null)) == 1;
+                    .SetProperty(x => x.CompletedAt, (DateTimeOffset?)null)
+                    .SetProperty(x => x.PausedStep, (int?)null)
+                    .SetProperty(x => x.PausedQuestion, (string)null)
+                    .SetProperty(x => x.PausedAt, (DateTimeOffset?)null)
+                    .SetProperty(x => x.PauseExpiresAt, (DateTimeOffset?)null)
+                    .SetProperty(x => x.PauseFingerprint, (string)null)) == 1;
         }
 
         public bool Complete(string runId, Outcome outcome)
@@ -177,6 +183,8 @@ namespace AQueen.App.Data.Runs
                     .SetProperty(x => x.PauseFingerprint, pause.Fingerprint)) == 1;
         }
 
+        // AB#887: the pause columns stay on the Pending row (read back as ResumedPause) until
+        // MarkRunning, so the executor can check the tree again when it claims the run.
         public bool ResumePaused(string runId)
         {
             var resumedAt = _clock.GetUtcNow();
@@ -184,12 +192,15 @@ namespace AQueen.App.Data.Runs
             return Live(context, runId, RunStatus.Paused)
                 .ExecuteUpdate(s => s
                     .SetProperty(x => x.Status, RunStatus.Pending)
-                    .SetProperty(x => x.ResumedAt, resumedAt)
-                    .SetProperty(x => x.PausedStep, (int?)null)
-                    .SetProperty(x => x.PausedQuestion, (string)null)
-                    .SetProperty(x => x.PausedAt, (DateTimeOffset?)null)
-                    .SetProperty(x => x.PauseExpiresAt, (DateTimeOffset?)null)
-                    .SetProperty(x => x.PauseFingerprint, (string)null)) == 1;
+                    .SetProperty(x => x.ResumedAt, resumedAt)) == 1;
+        }
+
+        public bool ReturnToPaused(string runId)
+        {
+            using var context = _contextFactory.CreateDbContext();
+            return Live(context, runId, RunStatus.Pending)
+                .Where(x => x.PausedStep != null && x.PausedAt != null && x.PauseExpiresAt != null)
+                .ExecuteUpdate(s => s.SetProperty(x => x.Status, RunStatus.Paused)) == 1;
         }
 
         public bool TryCountResume(string runId, int maxResumes)
@@ -254,6 +265,11 @@ namespace AQueen.App.Data.Runs
                 || (x.Status == RunStatus.Stopped && x.Error == RunInterruption.InterruptedReason));
         }
 
+        private static RunPause StoredPause(RunEntity entity)
+            => entity is { PausedStep: { } step, PausedAt: { } pausedAt, PauseExpiresAt: { } expiresAt }
+                ? new RunPause(step, entity.PausedQuestion ?? string.Empty, pausedAt, expiresAt, entity.PauseFingerprint)
+                : null;
+
         private static RunRecord ToRecord(RunEntity entity)
         {
             var outcome = string.IsNullOrEmpty(entity.OutcomeJson)
@@ -287,9 +303,8 @@ namespace AQueen.App.Data.Runs
                 Acceptance = entity.Verdict is { } verdict
                     ? new RunAcceptanceSummary(verdict, entity.VerdictReason, entity.EvidencePresent ?? false)
                     : null,
-                Pause = entity is { Status: RunStatus.Paused, PausedStep: { } step, PausedAt: { } pausedAt, PauseExpiresAt: { } expiresAt }
-                    ? new RunPause(step, entity.PausedQuestion ?? string.Empty, pausedAt, expiresAt, entity.PauseFingerprint)
-                    : null,
+                Pause = entity.Status == RunStatus.Paused ? StoredPause(entity) : null,
+                ResumedPause = entity.Status == RunStatus.Pending ? StoredPause(entity) : null,
                 Ship = entity is { ShipState: { } shipState, ShippedAt: { } shippedAt }
                     ? new RunShip(shipState, entity.ShipBranch, entity.ShipBaseBranch, entity.ShipCommit, shippedAt)
                     : null,

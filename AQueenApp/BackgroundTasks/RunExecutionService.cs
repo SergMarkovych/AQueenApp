@@ -117,6 +117,16 @@ namespace AQueen.App.BackgroundTasks
                 return;
             }
 
+            // AB#887: a resumed run waited in this queue (behind a run whose code could write
+            // its tree) or across a restart after its resume was checked, so it is checked
+            // again here, the last step before the claim. Before Register: a host shutdown
+            // during the check leaves it Pending with its pause for the next start to check,
+            // where the cancellation catch below would end it Interrupted without one.
+            if (record.ResumedPause is not null && await HeldBeforeStartAsync(runId, stoppingToken).ConfigureAwait(false))
+            {
+                return;
+            }
+
             // AB#502: register a per-run token linked to the host token so /control
             // stop can cancel THIS run by id without tearing down the host. The queen
             // gets the linked token, not the raw host token.
@@ -329,6 +339,61 @@ namespace AQueen.App.BackgroundTasks
             {
                 logger.LogError(ex, "Pausing run {RunId} failed; it stays Running until the next start resumes it.", runId);
             }
+        }
+
+        // AB#887: true when the resumed run must not be claimed. The pause service compares the
+        // working tree with the pause and clears build output, as on the resume; a refusal puts
+        // the run back to Paused and tells the owner. A run that turned final meanwhile gets its
+        // final state reported. A check that throws fails the run, as any other fault before the
+        // dispatch does (Failed persisted before Unregister, the AB#810 order); it never lets
+        // the run start. A host shutdown propagates.
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+            Justification = "A check that cannot complete must neither start the run nor end the drain loop; "
+                + "the run is failed, as the drive's own catch-all does.")]
+        private async Task<bool> HeldBeforeStartAsync(string runId, CancellationToken stoppingToken)
+        {
+            RunStartCheck check;
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var pauses = scope.ServiceProvider.GetRequiredService<IRunPauseService>();
+                check = await pauses.CheckBeforeStartAsync(runId, stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Resumed run {RunId} not started: its working tree could not be checked.", runId);
+                var failed = runIndex.Fail(runId, ex.Message);
+                cancellation.Unregister(runId);
+                if (failed)
+                {
+                    await NotifyOwnerOfFailureAsync(runId, ex.Message, stoppingToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+                }
+
+                return true;
+            }
+
+            if (check.Refusal is not { } refusal)
+            {
+                return false;
+            }
+
+            // Decided on the check's own swap, never a re-read: an owner answer can move the run
+            // back to Pending (and queue it) as soon as the pause gate is released.
+            logger.LogWarning("Resumed run {RunId} not started: {Reason}", runId, LogText.Escape(refusal.Message));
+            if (!check.Repaused)
+            {
+                await SkipFinishedRunAsync(runId).ConfigureAwait(false);
+            }
+
+            return true;
         }
 
         // AB#827: the executor's own write found the run already final (stopped while
