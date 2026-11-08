@@ -35,13 +35,11 @@ internal static class BuildArtifactDirs
         Names.Where(n => !string.Equals(n, "build", StringComparison.OrdinalIgnoreCase) && !string.Equals(n, "dist", StringComparison.OrdinalIgnoreCase)),
         StringComparer.OrdinalIgnoreCase);
 
-    // AB#887: the directories the resume purge (BuildOutputPurge.Everything) does not enter.
-    // A bin/ there is a package's or a venv's own, not .NET build output, and deleting it
-    // breaks the package.
-    public static readonly HashSet<string> NotPurged = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".git",
-        "node_modules",
-        ".venv",
-    };
+    // AB#887: the directories the resume purge (BuildOutputPurge.Everything) does not enter:
+    // Names without build/ and dist/ (a NUKE build/_build project has its own obj/) and
+    // without bin/ and obj/ (the output it clears). A bin/ under node_modules, a venv or an
+    // IDE or tool cache is not .NET build output, and deleting it breaks what owns it.
+    public static readonly HashSet<string> NotPurged = new(
+        Names.Where(n => n is not ("build" or "dist" or "bin" or "obj")),
+        StringComparer.OrdinalIgnoreCase);
 }

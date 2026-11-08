@@ -47,6 +47,10 @@ namespace AQueen.Tests.BackgroundTasks
         [DataRow("../global.json", true)]
         [DataRow("../NuGet.config", false)]
         [DataRow("../../Directory.Build.rsp", false)]
+        [DataRow("../.globalconfig", false)]
+        [DataRow("../../.globalconfig", true)]
+        [DataRow("../.editorconfig", true)]
+        [DataRow("../../.editorconfig", false)]
         public async Task AncestorBuildFileChangedWhilePaused_ChangesTheFingerprint(string relativeUp, bool existedBefore)
         {
             // Arrange

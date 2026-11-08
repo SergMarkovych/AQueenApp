@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 namespace AQueen.App.Engine.Runtime;
@@ -20,8 +21,10 @@ namespace AQueen.App.Engine.Runtime;
 //     KeepLink keep the rest).
 //   - RunPauseService on resume (Everything): every bin/ and obj/ directory, whole, build/
 //     and dist/ included (AB#887: a NUKE build/_build project has its own obj/). The
-//     BuildArtifactDirs.NotPurged directories (.git, node_modules, .venv) are not entered:
-//     their bin/ directories are not .NET build output.
+//     BuildArtifactDirs.NotPurged directories (.git, node_modules, .venv, the IDE and tool
+//     caches) are not entered: their bin/ directories are not .NET build output. Before it
+//     runs, TrackedOutputRefusalAsync refuses when a bin/ or obj/ it would clear holds a file
+//     git tracks (AB#887): that is source, and deleting it loses work.
 internal static class BuildOutputPurge
 {
     // KeepFile(relative, fullPath): leave this file (never a link). KeepLink(relative): leave
@@ -181,6 +184,78 @@ internal static class BuildOutputPurge
         }
 
         return null;
+    }
+
+    internal static readonly TimeSpan GitTimeout = TimeSpan.FromSeconds(30);
+
+    // AB#887: null when Purge(Everything) would delete no file git tracks, or when the root is
+    // not in a git repo (no .git at or above it); else the refusal in owner words. The tracked
+    // files come from one read-only `git ls-files` through HostGit (repo config cannot run
+    // anything); a repo git cannot list refuses too, since it cannot be shown safe.
+    internal static async Task<string> TrackedOutputRefusalAsync(IProcessLauncher launcher, string root, CancellationToken ct)
+    {
+        if (!IsInGitRepo(root))
+        {
+            return null;
+        }
+
+        string listed;
+        try
+        {
+            listed = await HostGit.RunAsync(launcher, root, ["ls-files", "-z", "--cached", "--", "."], GitTimeout, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or IOException)
+        {
+            listed = null;
+        }
+
+        if (listed is null)
+        {
+            return "git could not list the files it tracks, so bin/ and obj/ cannot be cleared without risking them; resume refused";
+        }
+
+        var first = FirstInPurgedOutput(listed.Split('\0', StringSplitOptions.RemoveEmptyEntries));
+        return first is null
+            ? null
+            : $"bin/ or obj/ holds files tracked by git ({first}); resume refused, rename the folder or untrack the files";
+    }
+
+    // The first relative path (`/`-separated) Purge(Everything) would delete: one with a bin/
+    // or obj/ directory on it before any .git or NotPurged directory.
+    internal static string FirstInPurgedOutput(IEnumerable<string> relativePaths)
+        => relativePaths.FirstOrDefault(IsInPurgedOutput);
+
+    private static bool IsInPurgedOutput(string relative)
+    {
+        var segments = relative.Split('/');
+        for (var i = 0; i < segments.Length - 1; i++)
+        {
+            if (IsBuildOutputDirName(segments[i]))
+            {
+                return true;
+            }
+
+            if (BuildArtifactDirs.NotPurged.Contains(segments[i]))
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsInGitRepo(string root)
+    {
+        for (var dir = root; dir is not null; dir = Path.GetDirectoryName(dir))
+        {
+            var dotGit = Path.Combine(dir, ".git");
+            if (Directory.Exists(dotGit) || File.Exists(dotGit))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsBuildOutputDirName(string name)

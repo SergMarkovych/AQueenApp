@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using AQueen.App.BackgroundTasks;
 using AQueen.App.Data.Runs;
 using AQueen.App.Engine.Persistence;
@@ -46,6 +47,11 @@ namespace AQueen.Tests.BackgroundTasks
             DirectoryLinks.DeleteLinksUnder(_root);
             try
             {
+                foreach (var file in Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories))
+                {
+                    File.SetAttributes(file, FileAttributes.Normal);
+                }
+
                 Directory.Delete(_root, recursive: true);
             }
             catch (IOException)
@@ -182,6 +188,13 @@ namespace AQueen.Tests.BackgroundTasks
         [DataRow("node_modules/pkg/bin/cli.js")]
         [DataRow(".venv/Lib/site-packages/pkg/bin/tool.exe")]
         [DataRow(".venv/bin/python")]
+        [DataRow(".vs/x/bin/keep.dll")]
+        [DataRow(".vscode/bin/keep.dll")]
+        [DataRow(".idea/obj/keep.dll")]
+        [DataRow(".cache/tool/bin/keep.dll")]
+        [DataRow(".next/obj/keep.dll")]
+        [DataRow("src/__pycache__/bin/keep.dll")]
+        [DataRow(".pytest_cache/bin/keep.dll")]
         public async Task PackageBinOutsideABuildTree_IsKeptByTheResume(string relative)
         {
             // Arrange
@@ -194,6 +207,95 @@ namespace AQueen.Tests.BackgroundTasks
             // Assert
             Assert.AreEqual(RunResumeStatus.Resumed, result.Status, result.Message);
             Assert.IsTrue(File.Exists(InRepo(relative)));
+        }
+
+        // A bin/ or obj/ git tracks is source, not output the purge may delete: the resume is
+        // refused before anything is deleted, and the file survives.
+        [TestMethod]
+        [DataRow("build/bin/sign.ps1")]
+        [DataRow("src/A/obj/keep.props")]
+        public async Task TrackedFileUnderBinOrObj_RefusesTheResume_AndTheFileSurvives(string tracked)
+        {
+            // Arrange
+            Write(tracked, "Write-Host signed");
+            InitRepo(tracked);
+            var runId = await PausedRunAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _pauses.ResumeAsync(runId, "go", CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunResumeStatus.WorkingTreeChanged, result.Status, result.Message);
+            StringAssert.Contains(result.Message, $"bin/ or obj/ holds files tracked by git ({tracked}); resume refused, rename the folder or untrack the files");
+            Assert.IsTrue(File.Exists(InRepo(tracked)));
+            Assert.IsTrue(File.Exists(InRepo("src/A/obj/A.csproj.nuget.g.targets")), "nothing is deleted before the refusal");
+            Assert.AreEqual(RunStatus.Paused, _index.Get(runId).Status);
+        }
+
+        [TestMethod]
+        public async Task UntrackedObjUnderBuildInARepo_IsPurged()
+        {
+            // Arrange
+            Write("build/_build/_build.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            Write("build/_build/obj/_build.csproj.nuget.g.targets", "<Project />");
+            InitRepo("build/_build/_build.csproj", "src/A/A.csproj", "node_modules/pkg/bin/cli.js");
+            var runId = await PausedRunAsync().ConfigureAwait(false);
+
+            // Act
+            var result = await _pauses.ResumeAsync(runId, "go", CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(RunResumeStatus.Resumed, result.Status, result.Message);
+            Assert.IsFalse(Directory.Exists(InRepo("build/_build/obj")));
+            Assert.IsFalse(Directory.Exists(InRepo("src/A/obj")));
+            Assert.IsTrue(File.Exists(InRepo("build/_build/_build.csproj")));
+        }
+
+        // A repo with only the given paths committed (forced: an ignore file never hides one).
+        private void InitRepo(params string[] committed)
+        {
+            if (!TryGit("--version"))
+            {
+                Assert.Inconclusive("git is not on PATH.");
+            }
+
+            Git("init", "-q");
+            foreach (var path in committed)
+            {
+                Git("add", "-f", "--", path);
+            }
+
+            Git("commit", "-q", "-m", "first");
+        }
+
+        private void Git(params string[] args)
+        {
+            if (!TryGit(args))
+            {
+                Assert.Fail($"git {string.Join(' ', args)} failed in {_repo}.");
+            }
+        }
+
+        private bool TryGit(params string[] args)
+        {
+            var psi = new ProcessStartInfo("git") { WorkingDirectory = _repo, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var arg in (string[])["-c", "user.email=test@example.invalid", "-c", "user.name=test", "-c", "commit.gpgsign=false", .. args])
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            try
+            {
+                using var process = Process.Start(psi);
+                process.StandardOutput.ReadToEnd();
+                process.StandardError.ReadToEnd();
+                process.WaitForExit();
+                return process.ExitCode == 0;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                return false;
+            }
         }
 
         private async Task<string> PausedRunAsync()

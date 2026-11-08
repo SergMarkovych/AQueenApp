@@ -30,7 +30,7 @@ namespace AQueen.App.BackgroundTasks
     //     the tree, cannot be resolved, or lands in a BuildArtifactDirs directory (the wider set,
     //     kept as it was) hides content this may not read, so the tree cannot be verified.
     //   - AB#887: each HostTreeCopy.AncestorFiles name (Directory.Build.*, Directory.Packages.props,
-    //     NuGet.config, global.json, ...) directly in every ancestor of the working dir up to
+    //     NuGet.config, global.json, ...) and .editorconfig / .globalconfig directly in every ancestor of the working dir up to
     //     the volume root, as `ancestor:../<name>`, `ancestor:../../<name>`, ...: MSBuild, NuGet
     //     and the SDK resolver read them. A missing one is "absent"; one that exists but cannot
     //     be read fails, naming it. No ancestor folder is walked.
@@ -79,6 +79,10 @@ namespace AQueen.App.BackgroundTasks
         private const string RefPrefix = "ref:";
 
         private static readonly string[] ConfigFileNames = ["config", "config.worktree"];
+
+        // AB#887: the compiler reads these from every folder above each source file
+        // (.globalconfig has no root=true stop). Fingerprint only: HostTreeCopy does not copy them.
+        private static readonly string[] CompilerAncestorFiles = [".editorconfig", ".globalconfig"];
 
         private static readonly string[] UnhashedGitDirTops = ["worktrees", "logs", "refs", "objects", "modules", "lfs"];
 
@@ -507,7 +511,7 @@ namespace AQueen.App.BackgroundTasks
         // AncestorFiles name directly in it, in ordinal order. Relative is the up-path from root.
         private static IEnumerable<(string Relative, string Path)> AncestorBuildFiles(string root)
         {
-            var names = HostTreeCopy.AncestorFiles.Order(StringComparer.Ordinal).ToList();
+            var names = HostTreeCopy.AncestorFiles.Concat(CompilerAncestorFiles).Order(StringComparer.Ordinal).ToList();
             var up = string.Empty;
             for (var dir = Path.GetDirectoryName(root); dir is not null; dir = Path.GetDirectoryName(dir))
             {

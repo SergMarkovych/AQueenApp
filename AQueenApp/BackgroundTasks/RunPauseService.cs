@@ -89,8 +89,11 @@ namespace AQueen.App.BackgroundTasks
         IRunBindingStore bindingStore,
         TimeProvider clock,
         IOptions<RunResumptionOptions> resumptionOptions,
-        ILogger<RunPauseService> logger) : IRunPauseService, IDisposable
+        ILogger<RunPauseService> logger,
+        IProcessLauncher launcher = null) : IRunPauseService, IDisposable
     {
+        private readonly IProcessLauncher _launcher = launcher ?? ProcessLauncher.Shared;
+
         private readonly int _maxResumes = resumptionOptions.Value.MaxResumes;
 
         internal const int MaxQuestionLength = 4000;
@@ -377,7 +380,7 @@ namespace AQueen.App.BackgroundTasks
                         + "so it would continue on files it has not seen. Restore the tree and answer again, or stop the run.");
             }
 
-            return BuildOutputRefusal(runId, record);
+            return await BuildOutputRefusalAsync(runId, record, ct).ConfigureAwait(false);
         }
 
         // AB#879: build output survives a no-op or incremental build and the fingerprint does
@@ -385,8 +388,9 @@ namespace AQueen.App.BackgroundTasks
         // deleted before the run is queued to build anything (links removed, never followed).
         // A delete that fails refuses the resume and the run stays paused: it never continues
         // on part-cleared output. A drive root or the temp directory is never a project folder
-        // to clear. Null when cleared.
-        private RunResumeResult? BuildOutputRefusal(string runId, RunRecord record)
+        // to clear. AB#887: a bin/ or obj/ holding a file git tracks refuses before anything is
+        // deleted. Null when cleared.
+        private async Task<RunResumeResult?> BuildOutputRefusalAsync(string runId, RunRecord record, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(record.WorkingDir))
             {
@@ -395,6 +399,12 @@ namespace AQueen.App.BackgroundTasks
 
             var shortId = RunText.ShortId(runId);
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(record.WorkingDir));
+            if (!IsSharedRoot(root) && await BuildOutputPurge.TrackedOutputRefusalAsync(_launcher, root, ct).ConfigureAwait(false) is { } tracked)
+            {
+                logger.LogWarning("Run {RunId} not resumed: build output under {WorkingDir} cannot be cleared safely ({Reason}).", runId, root, tracked);
+                return new RunResumeResult(RunResumeStatus.WorkingTreeChanged, $"Run {shortId} cannot resume: {tracked}.");
+            }
+
             var failure = IsSharedRoot(root)
                 ? new BuildOutputPurge.Failure(root, "a drive root or the temp directory, not a project folder", Listing: false)
                 : BuildOutputPurge.Purge(root, BuildOutputPurge.Everything).FirstOrDefault();
