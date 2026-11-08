@@ -892,7 +892,7 @@ public sealed class IdeAnt : IExecutionAnt
                     consecutiveNoToolUseNudges++;
                     messages.Add(new Message(MessageRole.User,
                     [
-                        new TextBlock(prompts.NoToolCall),
+                        new TextBlock(prompts.NoToolCall + prompts.FiltersSelectedNothing(FiltersSelectingNothing(contract, criterionCommands, criteria))),
                     ]));
                     continue;
                 }
@@ -1249,14 +1249,6 @@ public sealed class IdeAnt : IExecutionAnt
                     []);
             }
 
-            // Feed the action result back into the conversation BEFORE Gate-1 so
-            // the gate reviews the conversation including this step's outcome.
-            messages.Add(new Message(MessageRole.User,
-            [
-                new ToolResultBlock(toolUse.ToolCallId, actionResult.Output, actionResult.Status == ActionResultStatus.Error),
-                new TextBlock(prompts.Verification(FormatExitCode(lastTestExitCode))),
-            ]));
-
             // Overall success check runs BEFORE the Gate-1 block: on a cadence step
             // where this action already converges the run, a Gate-1 call would be
             // pure waste (its nudge is discarded by the immediate Success return).
@@ -1264,6 +1256,15 @@ public sealed class IdeAnt : IExecutionAnt
             var allCriteria = await EvaluateCriteriaAsync(contract, criterionCommands, testBaseline, workingDir, feature is not null, ct).ConfigureAwait(false);
             // AB#875: a feature run converges only once it has said which tests prove what.
             var converged = AllPass(allCriteria) && feature is not { MappingClean: false };
+
+            // Feed the action result back into the conversation BEFORE Gate-1 so
+            // the gate reviews the conversation including this step's outcome.
+            // AB#909: after the grading, so a feature run hears which criterion's filter selected no test.
+            messages.Add(new Message(MessageRole.User,
+            [
+                new ToolResultBlock(toolUse.ToolCallId, actionResult.Output, actionResult.Status == ActionResultStatus.Error),
+                new TextBlock(prompts.Verification(FormatExitCode(lastTestExitCode)) + prompts.FiltersSelectedNothing(FiltersSelectingNothing(contract, criterionCommands, allCriteria))),
+            ]));
 
             // AB#532 Gate-1: every N steps run the cheap inline critic, UNLESS this
             // step already converged (above). The model call is journaled (kind
@@ -1416,7 +1417,12 @@ public sealed class IdeAnt : IExecutionAnt
     // showed qwen2.5:7b dropping the `src/` prefix once before retrying;
     // surfacing the path glob here prevents that retry on every future run.
     internal static string BuildContractContext(ExecutionContract contract)
+        => BuildContractContext(contract, AntPromptTemplateResolver.FixBug);
+
+    // AB#909: prompts adds its line about each visible criterion's check (a fix adds none).
+    internal static string BuildContractContext(ExecutionContract contract, IAntPromptTemplate prompts)
     {
+        ArgumentNullException.ThrowIfNull(prompts);
         var sb = new StringBuilder();
         sb.Append("Contract goal: ").Append(contract.Goal).Append("\n\n");
 
@@ -1432,6 +1438,10 @@ public sealed class IdeAnt : IExecutionAnt
             foreach (var criterion in visibleCriteria)
             {
                 sb.Append("- ").Append(criterion.Id).Append(": ").Append(criterion.Description).Append('\n');
+                if (prompts.DescribeCheck(criterion) is { Length: > 0 } check)
+                {
+                    sb.Append("  ").Append(check).Append('\n');
+                }
             }
             sb.Append('\n');
         }
@@ -1485,7 +1495,7 @@ public sealed class IdeAnt : IExecutionAnt
         var parts = new List<SystemPromptPart>
         {
             new(prompts.SystemRules, cache),
-            new(BuildContractContext(contract), cache),
+            new(BuildContractContext(contract, prompts), cache),
         };
 
         var recallContext = BuildRecallContext(recall);
@@ -1838,6 +1848,25 @@ public sealed class IdeAnt : IExecutionAnt
             results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail, reason));
         }
         return results;
+    }
+
+    // AB#909: the visible criteria graded failing on this tree because their test filter selected no test.
+    private static List<CriterionFilter> FiltersSelectingNothing(ExecutionContract contract, CriterionCommands criterionCommands, IReadOnlyList<CriterionResult> criteria)
+    {
+        var failed = criteria.Where(c => c.Status == CriterionStatus.Fail).Select(c => c.CriterionId).ToHashSet(StringComparer.Ordinal);
+        var filters = new List<CriterionFilter>();
+        foreach (var criterion in contract.ProducerVisibleCriteria())
+        {
+            if (failed.Contains(criterion.Id)
+                && criterion.Check is ExitCodeCheck { RequireBaselineTests: false } check
+                && TriviallyTrueCriteria.HasFilter(check)
+                && CriterionCommands.SelectedNoTest(criterionCommands.RunOf(check)))
+            {
+                filters.Add(new CriterionFilter(criterion.Id, TriviallyTrueCriteria.FilterExpression(check) ?? check.Command.Trim()));
+            }
+        }
+
+        return filters;
     }
 
     // AB#876: a Judged criterion does not block convergence, but the run converges on its machine

@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using AQueen.App.Engine.Ants;
 using AQueen.App.Engine.Ants.Ide;
 using AQueen.App.Engine.Deliberation;
@@ -36,6 +37,8 @@ namespace AQueen.Tests.Engine
         internal const string Goal = "Add discount codes: Invoice.Total(subtotal, code) applies a percentage off before tax; SAVE10 = 10%, SAVE25 = 25%; unknown codes are rejected";
 
         internal const string Filter = "dotnet test --filter \"FullyQualifiedName~SampleProject.Tests.DiscountTests\"";
+
+        private static readonly Regex CheckedByFilter = new("checked by: dotnet test --filter \"FullyQualifiedName~(?<name>[\\w.]+)\"", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
 
         private const string ProseDescription = "The discount rules read clearly to the shop owner who maintains the invoice code";
 
@@ -80,10 +83,11 @@ namespace AQueen.Tests.Engine
                 .ConfigureAwait(false);
             _contract = compiled with { MaxSteps = 10 };
 
-            var script = new[]
+            // AB#909: the scripted agent names its test class from the filter the prompt shows it.
+            var script = new Func<string, ModelResponse>[]
             {
-                FeatureProofScenario.Tool("read_file", new JsonObject { ["path"] = "src/Invoice.cs" }),
-                FeatureProofScenario.Tool("replace_in_file", new JsonObject
+                _ => FeatureProofScenario.Tool("read_file", new JsonObject { ["path"] = "src/Invoice.cs" }),
+                _ => FeatureProofScenario.Tool("replace_in_file", new JsonObject
                 {
                     ["path"] = "src/Invoice.cs",
                     ["oldString"] = "    public static decimal Total(decimal subtotal) => decimal.Round(subtotal * (1 + TaxRate), 2);",
@@ -93,19 +97,28 @@ namespace AQueen.Tests.Engine
                         + "            _ => throw new ArgumentException($\"Unknown discount code '{code}'.\", nameof(code)),\n        };\n"
                         + "        return decimal.Round(subtotal * (1 - off) * (1 + TaxRate), 2);\n    }",
                 }),
-                FeatureProofScenario.Tool("create_file", new JsonObject
+                prompt =>
                 {
-                    ["path"] = "tests/DiscountTests.cs",
-                    ["content"] = "namespace SampleProject.Tests;\n\npublic class DiscountTests\n{\n"
-                        + "    [Fact]\n    public void Save10_TakesTenPercentOffBeforeTax() => Assert.Equal(108.00m, Invoice.Total(100m, \"SAVE10\"));\n\n"
-                        + "    [Fact]\n    public void Save25_TakesTwentyFivePercentOffBeforeTax() => Assert.Equal(90.00m, Invoice.Total(100m, \"SAVE25\"));\n\n"
-                        + "    [Fact]\n    public void AnUnknownCode_IsRejected() => Assert.Throws<ArgumentException>(() => Invoice.Total(100m, \"BOGUS\"));\n}\n",
-                }),
-                FeatureProofScenario.Tool("run_tests", new JsonObject()),
-                FeatureProofScenario.MapTests(
-                    ("c-discount", "SampleProject.Tests.DiscountTests.Save10_TakesTenPercentOffBeforeTax"),
-                    ("c-discount", "SampleProject.Tests.DiscountTests.Save25_TakesTwentyFivePercentOffBeforeTax"),
-                    ("c-unknown", "SampleProject.Tests.DiscountTests.AnUnknownCode_IsRejected")),
+                    var (ns, type) = TestClassFrom(prompt);
+                    return FeatureProofScenario.Tool("create_file", new JsonObject
+                    {
+                        ["path"] = "tests/" + type + ".cs",
+                        ["content"] = "namespace " + ns + ";\n\npublic class " + type + "\n{\n"
+                            + "    [Fact]\n    public void Save10_TakesTenPercentOffBeforeTax() => Assert.Equal(108.00m, Invoice.Total(100m, \"SAVE10\"));\n\n"
+                            + "    [Fact]\n    public void Save25_TakesTwentyFivePercentOffBeforeTax() => Assert.Equal(90.00m, Invoice.Total(100m, \"SAVE25\"));\n\n"
+                            + "    [Fact]\n    public void AnUnknownCode_IsRejected() => Assert.Throws<ArgumentException>(() => Invoice.Total(100m, \"BOGUS\"));\n}\n",
+                    });
+                },
+                _ => FeatureProofScenario.Tool("run_tests", new JsonObject()),
+                prompt =>
+                {
+                    var (ns, type) = TestClassFrom(prompt);
+                    var full = ns + "." + type + ".";
+                    return FeatureProofScenario.MapTests(
+                        ("c-discount", full + "Save10_TakesTenPercentOffBeforeTax"),
+                        ("c-discount", full + "Save25_TakesTwentyFivePercentOffBeforeTax"),
+                        ("c-unknown", full + "AnUnknownCode_IsRejected"));
+                },
             };
 
             var ant = new IdeAnt(
@@ -118,6 +131,7 @@ namespace AQueen.Tests.Engine
                 new Business.Run.StubRunInputAwaiter(),
                 TimeSpan.FromMinutes(5),
                 processLauncher: launcher,
+                promptTemplates: new AntPromptTemplateResolver(FixedTaskKind.AddFeature, Options.Create(new FeatureTasksOptions { Enabled = true })),
                 testEditPolicy: policy,
                 featureProof: new FeatureProof(policy, _runStore, launcher));
 
@@ -266,8 +280,18 @@ namespace AQueen.Tests.Engine
                 new AcceptanceInputs(_evidence.Bundle, _evidence.Present, 1, 4), null, null, _rubric, CancellationToken.None);
         }
 
-        // The Ant's turns by step; Gate-1 always proceeds.
-        private sealed class ScriptedAnt(ModelResponse[] script) : AQueen.App.Engine.ModelGateway.IModelGateway
+        // The test class an agent reading the prompt would write: the one the first "checked by:"
+        // filter names, or, with no filter shown, a name guessed from the goal.
+        private static (string Namespace, string Type) TestClassFrom(string prompt)
+        {
+            var shown = CheckedByFilter.Match(prompt);
+            var name = shown.Success ? shown.Groups["name"].Value : "SampleProject.Tests.DiscountCodeTests";
+            var dot = name.LastIndexOf('.');
+            return (name[..dot], name[(dot + 1)..]);
+        }
+
+        // The Ant's turns by step, each read against the system prompt it was sent; Gate-1 always proceeds.
+        private sealed class ScriptedAnt(Func<string, ModelResponse>[] script) : AQueen.App.Engine.ModelGateway.IModelGateway
         {
             public Task<ModelResponse> CallAsync(ModelRequest request, CancellationToken ct)
             {
@@ -277,7 +301,8 @@ namespace AQueen.Tests.Engine
                     return Task.FromResult(FeatureProofScenario.Tool("gate_verdict", new JsonObject { ["verdict"] = "proceed", ["reason"] = "on track" }));
                 }
 
-                return Task.FromResult(request.StepNumber <= script.Length ? script[request.StepNumber - 1] : FeatureProofScenario.Prose());
+                var prompt = string.Concat(request.SystemPrompt.Select(p => p.Text));
+                return Task.FromResult(request.StepNumber <= script.Length ? script[request.StepNumber - 1](prompt) : FeatureProofScenario.Prose());
             }
         }
     }

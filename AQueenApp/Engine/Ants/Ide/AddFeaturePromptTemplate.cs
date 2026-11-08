@@ -1,4 +1,5 @@
 using System.Text;
+using AQueen.App.Engine.Deliberation;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 
@@ -17,9 +18,14 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
     // AB#875: the structured mapping the proof checks test by test.
     private const string MapTestsRule =
         "- Before you finish, call map_tests to say which of your new tests prove each criterion, by full name "
-        + "(Namespace.Class.Method). Each must fail an assertion on the code as it was before your change and pass after it.\n"
+        + "(Namespace.Class.Method). Each mapped test must be selected by that criterion's filter. Each must fail an "
+        + "assertion on the code as it was before your change and pass after it.\n"
         + "- A criterion no test command checks (prose only) is judged by the reviewer after the run: build it too, "
         + "but do not map tests to it.\n";
+
+    private const string NewTestsFilterNote = " (your new tests for this criterion must be selected by this filter)";
+
+    private const int MaxShown = 200;
 
     private const string FrozenTestsRules =
         "- The tests are fixed for this task. Do not add, edit or delete tests; build the change in the source files.\n";
@@ -68,6 +74,59 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
 
     public string Verification(string exitCode)
         => $"Verification: test command exit code is {exitCode}. Continue, or stop with a short summary once every criterion is met and the tests pass.";
+
+    // AB#909: the descriptions need not name the test the filter selects, so the agent sees the command.
+    public string DescribeCheck(SuccessCriterion criterion)
+    {
+        ArgumentNullException.ThrowIfNull(criterion);
+        if (criterion.ProseOnly || criterion.Check is not ExitCodeCheck check || string.IsNullOrWhiteSpace(check.Command))
+        {
+            return null;
+        }
+
+        var line = "checked by: " + Shown(check.Command);
+        return testsCanBeAdded && !check.RequireBaselineTests && TriviallyTrueCriteria.HasFilter(check)
+            ? line + NewTestsFilterNote
+            : line;
+    }
+
+    public string FiltersSelectedNothing(IReadOnlyList<CriterionFilter> criteria)
+    {
+        if (!testsCanBeAdded || criteria is not { Count: > 0 })
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder();
+        foreach (var criterion in criteria)
+        {
+            sb.Append("\ncriterion ").Append(criterion.CriterionId).Append(": its filter ").Append(Shown(criterion.Expression))
+                .Append(" selected no test; name your new test class or method so the filter selects it.");
+        }
+
+        return sb.ToString();
+    }
+
+    // A command or filter as one prompt line: each run of control characters (CR, LF, tab) is one
+    // space, and past MaxShown characters it is cut with an ellipsis.
+    private static string Shown(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (var c in text.Trim())
+        {
+            if (!char.IsControl(c))
+            {
+                sb.Append(c);
+            }
+            else if (sb.Length > 0 && sb[^1] != ' ')
+            {
+                sb.Append(' ');
+            }
+        }
+
+        var line = sb.ToString();
+        return line.Length > MaxShown ? line[..MaxShown] + "..." : line;
+    }
 
     public string OwnerAnswered(string answer)
         => $"Owner answered: {answer}\nContinue building what the goal asks for.";

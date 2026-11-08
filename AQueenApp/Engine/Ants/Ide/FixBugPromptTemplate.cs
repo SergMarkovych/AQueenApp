@@ -46,6 +46,10 @@ public sealed class FixBugPromptTemplate : IAntPromptTemplate
     public string Verification(string exitCode)
         => $"Verification: test command exit code is {exitCode}. Continue or, if tests pass, stop.";
 
+    public string DescribeCheck(SuccessCriterion criterion) => null;
+
+    public string FiltersSelectedNothing(IReadOnlyList<CriterionFilter> criteria) => string.Empty;
+
     public string OwnerAnswered(string answer)
         => $"Owner answered: {answer}\nContinue making the tests pass.";
 
