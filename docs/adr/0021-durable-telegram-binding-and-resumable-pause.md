@@ -266,13 +266,25 @@ The table has an index on `(channel, thread)` for inbound routing.
   way; an include inside it refuses. The owner is told which pointer or link
   refused (in the pause notice, and in the reply to a resume refused then); the
   cause is not stored with the pause, so later replies list every possible cause.
-  The fingerprint check and the purge run when the resume is accepted, not when
-  the executor dequeues the run. A resumed run can wait behind a long run in the
-  serial executor, and after a restart the startup scan requeues a Pending run
-  with a journaled answer (`RunResumptionService`) without a new fingerprint. A
-  process that escaped its job could change the tree in that window: the existing
-  fingerprint TOCTOU, closed by ADR-0024 Phase 3 or by moving the fingerprint and
-  purge to dequeue time. Criterion commands run with `--no-build` /
+  *Amended (AB#887):* the fingerprint check and the purge run when the resume is
+  accepted and again when the executor picks the run up, right before it claims
+  it. A resumed run can wait behind a long run in the serial executor, and after
+  a restart the startup scan requeues a Pending run with a journaled answer
+  (`RunResumptionService`); code that escaped its job could change the tree in
+  that window. So the pause (step, question, expiry, fingerprint) stays on the
+  Pending row until the claim, and a tree that changed or build output that
+  cannot be cleared puts the run back to Paused (not Failed), with the reply a
+  refused resume gives, in the run's topic; its journaled answer stays, so the
+  next answer resumes with it. What this covers: tree changes made, and
+  finished, while the run waited in the queue or across a restart, before the
+  claim. What it does not cover: an escaped process still alive that writes
+  after the check, before the run's first build (for example one woken by the
+  purge's own deletes). That is the fingerprint TOCTOU that only ADR-0024
+  Phase 3 (run code under its own identity) closes. Residual: the claim clears
+  the pause, so a host shutdown right after it leaves the run Running or
+  Interrupted with no pause, and the startup scan re-drives that run
+  (`RunResumptionService`) with no tree check; that path never had one.
+  Criterion commands run with `--no-build` /
   `--no-restore` dropped, so a cleared tree is built before it is tested.
   Residuals (AB#887): `node_modules/` is not cleared, and node test runners load
   code from it; config keys that run commands (`core.fsmonitor`, `filter.*`,

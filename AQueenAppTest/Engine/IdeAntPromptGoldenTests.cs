@@ -75,6 +75,11 @@ namespace AQueen.Tests.Engine
             + "with a tool call — call edit_file with the corrected whole-file content to apply "
             + "the fix, or run_tests to check progress. Do not describe the change in prose.";
 
+        internal const string GoldenCriteriaSection =
+            "\n\nSuccess criteria (targets):\n"
+            + "- discount-applies: a valid code lowers the total by its percentage\n\n"
+            + "Allowed tools and their bounds:\n";
+
         internal const string Answer = "use the second option";
 
         internal static string GoldenEscalationPrompt(ExecutionContract contract)
@@ -141,6 +146,7 @@ namespace AQueen.Tests.Engine
         {
             var step1 = gateway.Main(1);
             Assert.AreEqual(GoldenSystemRules, step1.SystemPrompt[0].Text);
+            StringAssert.Contains(step1.SystemPrompt[1].Text, GoldenCriteriaSection);
             var observation = ScriptedRun.Text(step1.Messages[0]);
             Assert.IsTrue(observation.StartsWith("Observation:\n", StringComparison.Ordinal), observation);
             Assert.IsTrue(observation.EndsWith(GoldenObservationTail, StringComparison.Ordinal), observation);
@@ -200,7 +206,7 @@ namespace AQueen.Tests.Engine
                 new SuccessCriterion("hidden-guard", "holdout guard text", new ExitCodeCheck(FailingCommand, 0), Holdout: true),
             ];
 
-            public static IdeAnt Ant(IModelGateway gateway, RunStore runStore, CapturingDelegate escalation, IAntPromptTemplateResolver prompts = null, IFeatureProof featureProof = null)
+            public static IdeAnt Ant(IModelGateway gateway, RunStore runStore, CapturingDelegate escalation, IAntPromptTemplateResolver prompts = null, IFeatureProof featureProof = null, IProcessLauncher launcher = null)
                 => new(
                     gateway,
                     Dispatcher(),
@@ -212,6 +218,7 @@ namespace AQueen.Tests.Engine
                     TimeSpan.FromSeconds(30),
                     escalation,
                     new EscalationSettings { Enabled = true },
+                    processLauncher: launcher,
                     promptTemplates: prompts,
                     featureProof: featureProof);
 

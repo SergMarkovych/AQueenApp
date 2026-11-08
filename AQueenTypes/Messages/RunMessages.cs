@@ -78,6 +78,12 @@ namespace AQueen.Messages
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string PendingQuestion { get; set; }
 
+        // AB#905: the compile question a run stopped on because it could not be sent to the
+        // owner (Error clarify_undeliverable), read from the run's signed ledger. Set by
+        // GET /api/runs/{runId} only; null (omitted) otherwise.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string UndeliveredQuestion { get; set; }
+
         // ADR-0021 D3: when a Paused run's pause expires and the run stops. Null (and
         // omitted from the wire) unless the run is Paused.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

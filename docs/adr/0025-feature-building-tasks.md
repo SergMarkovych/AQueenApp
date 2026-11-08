@@ -953,8 +953,11 @@ change, when either of these happens:
    iterators, a computing constructor initializer, `#if` regions, or a created, changed or
    deleted non-C# production file. Per-test coverage runs each passing test alone on the green
    copy with `--collect "XPlat Code Coverage"` (coverlet.collector, test assembly included,
-   Cobertura); no report (the repo does not reference the collector; its files are never
-   edited) is "coverage unavailable: <reason>", and no executed changed line is "coverage: <test>
+   Cobertura); when that writes no report (the repo does not reference coverlet.collector; its
+   files are never edited) the test runs once more with the built-in .NET collector,
+   `--collect "Code Coverage;Format=cobertura"` (Microsoft.CodeCoverage, which
+   Microsoft.NET.Test.Sdk brings; AB#910). No report from either is "coverage unavailable:
+   <reason>", and no executed changed line is "coverage: <test>
    doesn't run your change" (the filter is the exact test name first). The `feature.proof` event
    carries per test `coveredChangedLines`, `coveredLineSamples` and `coverageDetail`, and
    `shim` (`not-needed`/`built`/`unavailable`/`did-not-build`) with `shimBuildFailures`.

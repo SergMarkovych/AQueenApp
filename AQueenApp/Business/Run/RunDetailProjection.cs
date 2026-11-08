@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Reflection;
 using System.Text.Json.Serialization;
+using AQueen.App.Engine.Deliberation;
 using AQueen.Messages;
 using AQueen.Types;
 using AQueen.Types.Acceptance;
@@ -46,6 +47,23 @@ namespace AQueen.App.Business.Run
             Timeout = contract.Timeout,
             TokenBudget = contract.TokenBudget,
             CostBudget = contract.CostBudget,
+        };
+
+        // AB#905: a refused compile's drafted checks. A kind outside the CheckSpec catalogue is
+        // not reported; the budgets stay unset since nothing was sealed.
+        public static RunContractMessage ToRefusedContractMessage(string goal, IReadOnlyList<RefusedDraftCriterion> drafted) => new()
+        {
+            Goal = goal,
+            Criteria = drafted
+                .Select(c => new RunCriterionMessage
+                {
+                    Id = c.Id,
+                    Description = c.Description,
+                    CheckKind = c.CheckKind is not null && CheckKinds.ContainsValue(c.CheckKind) ? c.CheckKind : null,
+                    Command = c.Command,
+                })
+                .ToList(),
+            Refused = true,
         };
 
         public static RunAcceptanceMessage ToAcceptanceMessage(AcceptanceDecision decision) => new()

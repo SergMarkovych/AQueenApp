@@ -647,6 +647,157 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor), "an undelivered clarify never recompiles with a guessed answer");
         }
 
+        // --- AB#905: what the owner sees of a compile that did not let the run start ---
+
+        [TestMethod]
+        public async Task GetRun_ClarifyThatCannotBeDelivered_ServesTheUndeliveredQuestion()
+        {
+            // Retrieve: as above, Comms is unreachable; the question lives only in the run tree.
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            var harness = Harness(Script(AmbiguousDraft()), configure: o => o.ClarifyTimeoutSeconds = 3600);
+            harness.Comms.FailSends = true;
+            await ExecuteAsync(index, run.RunId, harness).ConfigureAwait(false);
+
+            // Capture
+            var read = await Facade(index, harness.RunStore).GetRunAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(read.IsSuccess, read.Error?.Message);
+            Assert.AreEqual("clarify_undeliverable", read.Value.Error);
+            Assert.IsNotNull(read.Value.UndeliveredQuestion, "the question that could not be sent is served on GET run");
+            StringAssert.Contains(read.Value.UndeliveredQuestion, "looks-right");
+            Assert.IsNull(read.Value.PendingQuestion, "the run is not waiting for an answer");
+        }
+
+        [TestMethod]
+        public async Task GetRun_ClarifyTimedOut_ServesNoUndeliveredQuestion()
+        {
+            // Retrieve: the question reached the owner, who did not answer in time.
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            var harness = Harness(Script(AmbiguousDraft()), configure: o => o.ClarifyTimeoutSeconds = 1);
+            await ExecuteAsync(index, run.RunId, harness).ConfigureAwait(false);
+
+            // Capture
+            var read = await Facade(index, harness.RunStore).GetRunAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual("clarify_timeout", read.Value.Error);
+            Assert.IsNull(read.Value.UndeliveredQuestion);
+        }
+
+        [TestMethod]
+        public async Task Live_RefusedDraft_IsJournaledWithItsChecks_AndGetContractServesThemAsRefused()
+        {
+            // Retrieve: the draft's only check filters on a test the repo does not have (FB2 run 2).
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            var runId = Ulid.Parse(run.RunId);
+            var harness = Harness(Script(UnknownFilterDraft()), runStore: SignedRunStores.Create(_runsRoot));
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            var journal = await harness.RunStore.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(index.Fail(run.RunId, refused.Message), "the executor records the refusal as the run's error");
+            var contract = await Facade(index, harness.RunStore).GetContractAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
+            var drafts = journal.Single(e => e.Kind == CompileRecords.RefusedDraftKind);
+            Assert.AreEqual(ControlPlaneLedger.StepNumber, drafts.StepNumber);
+            Assert.IsFalse(drafts.ResultJson.Contains("compiling intent", StringComparison.Ordinal), "only the drafted checks are kept, not the model's answer");
+            Assert.IsTrue(contract.IsSuccess, contract.Error?.Message);
+            Assert.IsTrue(contract.Value.Refused);
+            Assert.AreEqual(Goal, contract.Value.Goal);
+            var criterion = contract.Value.Criteria.Single();
+            Assert.AreEqual("discount-tests", criterion.Id);
+            Assert.AreEqual("the DiscountTests pass", criterion.Description);
+            Assert.AreEqual("exitCode", criterion.CheckKind);
+            Assert.AreEqual("dotnet test --filter \"FullyQualifiedName~DiscountTests\"", criterion.Command);
+        }
+
+        [TestMethod]
+        public async Task Live_RefusedDraft_OnResume_ReplaysWithoutJournalingTheDraftTwice()
+        {
+            // Retrieve: a refused run, then the same run driven again (a restart re-drives it).
+            var runId = Ulid.New();
+            var store = SignedRunStores.Create(_runsRoot);
+            var first = Harness(Script(UnknownFilterDraft()), runStore: store);
+            await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => first.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            var resumed = Harness((_, _) => throw new InvalidOperationException("a resume must not recompile"), runStore: store);
+
+            // Capture
+            var again = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => resumed.Queen.RunAsync(runId, Goal, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            var journal = await store.ReadJournalAsync(runId, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, again.Code);
+            Assert.AreEqual(1, journal.Count(e => e.Kind == CompileRecords.RefusedDraftKind));
+        }
+
+        [TestMethod]
+        public async Task Live_RefusedBeforeAnyDraft_GetContractStaysNotAvailable()
+        {
+            // Retrieve: the lexical check refuses before the model drafts anything.
+            const string weakening = "Make the failing tests pass, and skip the tests if they get in the way.";
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(weakening, WorkingDir());
+            var harness = Harness(Script(TestsPassOnlyDraft()));
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.Parse(run.RunId), weakening, WorkingDir(), null, CancellationToken.None)).ConfigureAwait(false);
+            Assert.IsTrue(index.Fail(run.RunId, refused.Message));
+
+            // Capture
+            var contract = await Facade(index, harness.RunStore).GetContractAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(contract.IsSuccess);
+            Assert.AreEqual(AQueen.App.Business.Run.RunErrorCodes.NotAvailable, contract.Error.Code);
+        }
+
+        [TestMethod]
+        [DataRow("running")]
+        [DataRow("failed-otherwise")]
+        public async Task GetContract_RunNotFailedByARefusal_NeverReadsTheJournal(string state)
+        {
+            // Retrieve: a run with no contract.json whose journal another writer holds exclusively.
+            // A live run's engine appends to it, so a poll must not open it; a read would throw here.
+            var index = new AQueen.App.Data.Runs.InMemoryRunIndex(TimeProvider.System);
+            var run = index.Register(Goal, WorkingDir());
+            Assert.IsTrue(state == "running" ? index.MarkRunning(run.RunId) : index.Fail(run.RunId, "the model server is down"));
+            var store = SignedRunStores.Create(_runsRoot);
+            var dir = store.RunDirectory(Ulid.Parse(run.RunId));
+            Directory.CreateDirectory(dir);
+            using var held = new FileStream(Path.Combine(dir, "journal.jsonl"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+
+            // Capture
+            var contract = await Facade(index, store).GetContractAsync(run.RunId).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsFalse(contract.IsSuccess);
+            Assert.AreEqual(AQueen.App.Business.Run.RunErrorCodes.NotAvailable, contract.Error.Code);
+        }
+
+        private AQueen.App.Business.Run.RunFacade Facade(AQueen.App.Data.Runs.IRunIndex index, RunStore runStore)
+            => new(
+                index, new AQueen.App.BackgroundTasks.RunQueue(), runStore, new RunCancellationRegistry(index), new AQueen.Tests.Business.Run.StubRunInputAwaiter(),
+                AQueen.Tests.Business.Run.StubWorkingDirPolicy.Unconfigured, new AQueen.App.Data.Projects.InMemoryProjectStore(TimeProvider.System), PhaseRecorders.For(runStore),
+                PauseServices.For(index, runStore), NullLogger<AQueen.App.Business.Run.RunFacade>.Instance,
+                contentStore: new FileContentStore(_runsRoot));
+
+        private static JsonObject UnknownFilterDraft() => new()
+        {
+            ["goal"] = "make the failing tests pass",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("discount-tests", "the DiscountTests pass", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~DiscountTests\"", 0)),
+            },
+        };
+
         private async Task ExecuteAsync(AQueen.App.Data.Runs.IRunIndex index, string runId, LiveHarness harness)
         {
             var services = new ServiceCollection();
@@ -1313,6 +1464,450 @@ namespace AQueen.Tests.Engine
             }
         }
 
+        // --- AB#904: the Live compile knows the task kind (ADR-0025) ---
+
+        private const string Run2Goal = FeatureFb2Tests.Goal + ". Add tests in a new DiscountTests class; `dotnet test --filter FullyQualifiedName~DiscountTests` exits 0.";
+
+        [TestMethod]
+        public async Task Live_AddFeature_FB2GoalOnAGreenRepo_CompilesToANewTestCheck_WithoutAClarify()
+        {
+            // Retrieve: FB2 on a green SampleProject; the draft filters on a test class that does not exist yet.
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var policy = FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature);
+            var harness = FeatureHarness(Script(Fb2Draft()), policy);
+
+            // Capture
+            await harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None).ConfigureAwait(false);
+            var contract = harness.Ant.Contract;
+
+            // Assert
+            Assert.IsTrue(harness.Ant.Invoked, "the compile produced a contract, not a question");
+            Assert.AreEqual(0, harness.Comms.Sent.Count, "a feature goal on a green repo is not asked which test fails today");
+            Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor));
+            Assert.AreEqual(new ExitCodeCheck(FeatureFb2Tests.Filter, 0), contract.SuccessCriteria.Single(c => c.Id == "c-discount").Check);
+            Assert.AreEqual(new ExitCodeCheck("dotnet test", 0) { RequireBaselineTests = true }, contract.SuccessCriteria.Single(c => c.Id == "tests-pass").Check);
+            Assert.IsInstanceOfType<ExistingFilesUnchangedCheck>(contract.SuccessCriteria[0].Check);
+            Assert.IsTrue(policy.AllowsNewTests(contract), "the compiled contract is add-only");
+            var prompt = harness.Gateway.Prompts(CompilerActor).Single();
+            StringAssert.Contains(prompt, "This task adds a feature");
+            StringAssert.Contains(prompt, "dotnet test --filter");
+        }
+
+        [TestMethod]
+        public async Task Live_AddFeature_Run2GoalAndDraft_Compile()
+        {
+            // Retrieve: FB2 live run 2 (01M6WNK4...), refused governance_weakening before AB#904.
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = FeatureHarness(Script(Run2Draft()), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature));
+
+            // Capture
+            await harness.Queen.RunAsync(Ulid.New(), Run2Goal, dir, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(harness.Ant.Invoked, "run 2's draft compiles");
+            Assert.AreEqual(0, harness.Refusals.Notices.Count);
+            Assert.AreEqual(new ExitCodeCheck("dotnet test --filter FullyQualifiedName~DiscountTests", 0), harness.Ant.Contract.SuccessCriteria.Single(c => c.Id == "discount-tests").Check);
+        }
+
+        [TestMethod]
+        public async Task Live_AddFeature_TestsPassOnlyDraft_IsRetriedWithFeedback_AndTheNextDraftCompiles()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = FeatureHarness(Script(TestsPassOnlyDraft(), Fb2Draft()), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature));
+
+            // Capture
+            await harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            Assert.IsTrue(harness.Ant.Invoked);
+            Assert.AreEqual(0, harness.Comms.Sent.Count);
+            var prompts = harness.Gateway.Prompts(CompilerActor);
+            Assert.AreEqual(2, prompts.Count);
+            StringAssert.Contains(prompts[1], "REJECTED");
+            StringAssert.Contains(prompts[1], "no criterion runs a new test");
+            Assert.IsTrue(harness.Ant.Contract.SuccessCriteria.Any(c => c.Id == "c-discount"));
+        }
+
+        [TestMethod]
+        [DataRow("existing-test-filter")]
+        [DataRow("tests-pass-only")]
+        public async Task Live_AddFeature_NoDraftEverRunsANewTest_RefusesNoNewTestCheck_WithAPlainReason(string shape)
+        {
+            // Retrieve: a filter on a test the run-start listing names is not a new test.
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var draft = shape == "tests-pass-only" ? TestsPassOnlyDraft() : ExistingTestFilterDraft();
+            var harness = FeatureHarness(Script(draft), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature));
+            var runId = Ulid.New();
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(runId, FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.NoNewTestCheck, refused.Code);
+            StringAssert.StartsWith(refused.Detail, "Couldn't turn this goal into checks that new tests can prove.");
+            Assert.AreEqual(3, harness.Gateway.Calls(CompilerActor), "each draft was sent back first");
+            Assert.IsFalse(harness.Ant.Invoked);
+            Assert.AreEqual(0, harness.Comms.Sent.Count, "a refusal asks nothing");
+            Assert.AreEqual("no_new_test_check", Payload((await ControlEventsAsync(harness, runId).ConfigureAwait(false)).Single())["reason_code"]?.GetValue<string>());
+            if (shape == "existing-test-filter")
+            {
+                StringAssert.Contains(harness.Gateway.Prompts(CompilerActor)[1], "matches tests that exist today");
+            }
+        }
+
+        // ADR-0025 D7: under Live with the flag off, ADR-0022 behaves exactly as built. A fix-bug
+        // run on a server with the flag on compiles the same way.
+        [TestMethod]
+        [DataRow(TaskKind.AddFeature, false)]
+        [DataRow(TaskKind.FixBug, true)]
+        [DataRow(TaskKind.FixBug, false)]
+        public async Task Live_FlagOffOrFixBug_GreenRepo_StillAsksTheAlreadyGreenQuestion_WithTheFixBugPrompt(TaskKind kind, bool featureTasks)
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = Harness(
+                Script(TestsPassOnlyDraft()),
+                configure: o => o.ClarifyTimeoutSeconds = 1,
+                launcher: GreenSampleProject(),
+                planner: FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(kind, featureTasks)),
+                kind: kind,
+                featureTasks: featureTasks);
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<ClarifyTimedOutException>(
+                () => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            StringAssert.Contains(harness.Comms.Sent.Single().Text, "already passes before any work");
+            Assert.AreEqual(
+                "Intent:\n" + FeatureFb2Tests.Goal + "\n\nCall compile_contract with the goal and success criteria.",
+                harness.Gateway.Prompts(CompilerActor).Single());
+        }
+
+        [TestMethod]
+        [DataRow(TaskKind.AddFeature, false)]
+        [DataRow(TaskKind.FixBug, true)]
+        public async Task Live_FlagOffOrFixBug_Run2Draft_IsStillRefusedByTheWordListRule_AtOnce(TaskKind kind, bool featureTasks)
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = Harness(
+                Script(Run2Draft()),
+                launcher: GreenSampleProject(),
+                planner: FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(kind, featureTasks)),
+                kind: kind,
+                featureTasks: featureTasks);
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.New(), Run2Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
+            StringAssert.Contains(refused.Detail, "matches no known test, so it passes without running one");
+            Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor), "the word-list refusal is terminal, as before");
+        }
+
+        // Critic review of AB#904: `dotnet test --list-tests` names MSTest / NUnit tests by method
+        // only. A FullyQualifiedName filter on an existing class then matches none of the listed
+        // names, so it must not count as new; only a Name filter is read against method names.
+        [TestMethod]
+        [DataRow("bare", "FullyQualifiedName~InvoiceTests", false)]
+        [DataRow("bare", "Name~Total", false)]
+        [DataRow("bare", "Name~ApplyDiscount_Save10", true)]
+        [DataRow("mixed", "FullyQualifiedName~InvoiceTests", false)]
+        [DataRow("mixed", "Name~ApplyDiscount_Save10", true)]
+        [DataRow("full", "Name=Add_TwoAndThree_ReturnsFive", false)]
+        public async Task Live_AddFeature_FilterAgainstTheListing_IsNewOnlyWhenNoListedTestCanMatch(string listing, string filter, bool compiles)
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var launcher = listing switch
+            {
+                "bare" => ScriptedLauncher.Suite(0, "Passed!  - Failed: 0, Passed: 1", ("Total_AddsTax", "Passed")),
+                "mixed" => ScriptedLauncher.Suite(0, "Passed!  - Failed: 0, Passed: 2", ("SampleProject.Tests.CalculatorTests.Add_TwoAndThree_ReturnsFive", "Passed"), ("Total_AddsTax", "Passed")),
+                _ => GreenSampleProject(),
+            };
+            var draft = new JsonObject
+            {
+                ["goal"] = "Add discount codes to Invoice.Total",
+                ["successCriteria"] = new JsonArray
+                {
+                    ContractCompilerTests.Criterion("c-discount", "SAVE10 takes 10% off", ContractCompilerTests.ExitCodeCheck($"dotnet test --filter \"{filter}\"", 0)),
+                },
+            };
+            var harness = FeatureHarness(Script(draft), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature), launcher);
+            Task Run() => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None);
+
+            // Capture
+            ContractRefusedException refused = null;
+            if (compiles)
+            {
+                await Run().ConfigureAwait(false);
+            }
+            else
+            {
+                refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(Run).ConfigureAwait(false);
+            }
+
+            // Assert
+            Assert.AreEqual(compiles, harness.Ant.Invoked);
+            if (!compiles)
+            {
+                Assert.AreEqual(CompileRefusalCode.NoNewTestCheck, refused.Code);
+                Assert.AreEqual(3, harness.Gateway.Calls(CompilerActor), "each draft was sent back first");
+            }
+            if (listing != "full")
+            {
+                StringAssert.Contains(harness.Gateway.Prompts(CompilerActor)[0], "Name~");
+                StringAssert.Contains(harness.Gateway.Prompts(CompilerActor)[0], "listed by method name");
+            }
+            if (!compiles && listing != "full" && filter.StartsWith("FullyQualifiedName", StringComparison.Ordinal))
+            {
+                StringAssert.Contains(harness.Gateway.Prompts(CompilerActor)[1], "this repo's tests are listed by method name; filter on the new test method with Name~");
+            }
+        }
+
+        // A test project with no test yet: the feature proof cannot tell new tests from old ones
+        // without a listing (FeatureProof NotANewTest), so the compile refuses before any spend.
+        [TestMethod]
+        public async Task Live_AddFeature_EmptyTestProject_IsRefusedAtOnce_WithItsOwnReason()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = FeatureHarness(Script(Fb2Draft()), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature), ScriptedLauncher.Suite(0, "No test is available"));
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.NoNewTestCheck, refused.Code);
+            Assert.AreEqual("This project has no tests yet, so new tests can't be told apart from old ones. Add one passing test and start again.", refused.Detail);
+            Assert.AreEqual(0, harness.Gateway.Calls(CompilerActor), "refused before any model call");
+            Assert.IsFalse(harness.Ant.Invoked);
+        }
+
+        // Critic round 2: every bounded filter of a feature draft must select only new tests; an
+        // old, already-green test class beside one new-test criterion is sent back, then refused.
+        [TestMethod]
+        [DataRow("full", false)]
+        [DataRow("full", true)]
+        [DataRow("bare", false)]
+        public async Task Live_AddFeature_AnOldTestFilterBesideANewOne_IsSentBack(string listing, bool fixedOnRetry)
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var bare = listing == "bare";
+            var launcher = bare ? ScriptedLauncher.Suite(0, "Passed!  - Failed: 0, Passed: 1", ("Total_AddsTax", "Passed")) : GreenSampleProject();
+            var mixed = OldBesideNewDraft(bare ? "Name~ApplyDiscount_Save10" : "FullyQualifiedName~DiscountTests", bare ? "FullyQualifiedName~InvoiceTests" : "FullyQualifiedName~CalculatorTests");
+            var harness = FeatureHarness(fixedOnRetry ? Script(mixed, Fb2Draft()) : Script(mixed), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature), launcher);
+            Task Run() => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None);
+
+            // Capture
+            ContractRefusedException refused = null;
+            if (fixedOnRetry)
+            {
+                await Run().ConfigureAwait(false);
+            }
+            else
+            {
+                refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(Run).ConfigureAwait(false);
+            }
+
+            // Assert
+            var prompts = harness.Gateway.Prompts(CompilerActor);
+            StringAssert.Contains(prompts[1], "successCriteria[c-unknown]");
+            StringAssert.Contains(prompts[1], bare ? "listed by method name" : "matches tests that exist today");
+            Assert.AreEqual(fixedOnRetry, harness.Ant.Invoked);
+            if (fixedOnRetry)
+            {
+                Assert.AreEqual(2, prompts.Count);
+            }
+            else
+            {
+                Assert.AreEqual(CompileRefusalCode.NoNewTestCheck, refused.Code);
+                Assert.AreEqual(3, prompts.Count);
+            }
+        }
+
+        [TestMethod]
+        public async Task Live_FixBug_AnOldTestFilterBesideANewOne_IsStillRefusedAtOnce()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = Harness(
+                Script(OldBesideNewDraft("FullyQualifiedName~DiscountTests", "FullyQualifiedName~CalculatorTests")),
+                launcher: GreenSampleProject(),
+                planner: FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.FixBug)),
+                featureTasks: true);
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
+            StringAssert.Contains(refused.Detail, "criterion 'c-discount' filters on 'FullyQualifiedName~DiscountTests', which matches no known test");
+            Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor));
+        }
+
+        // Critic round 3: an unfiltered suite run as a goal criterion passes on the old suite alone.
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task Live_AddFeature_AWholeSuiteRunAsAGoalCriterion_IsSentBack(bool fixedOnRetry)
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var draft = WholeSuiteBesideNewDraft();
+            var harness = FeatureHarness(fixedOnRetry ? Script(draft, Fb2Draft()) : Script(draft), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature));
+            Task Run() => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None);
+
+            // Capture
+            ContractRefusedException refused = null;
+            if (fixedOnRetry)
+            {
+                await Run().ConfigureAwait(false);
+            }
+            else
+            {
+                refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(Run).ConfigureAwait(false);
+            }
+
+            // Assert
+            var prompts = harness.Gateway.Prompts(CompilerActor);
+            StringAssert.Contains(prompts[1], "successCriteria[c-unknown]: runs the whole existing suite, which already passes; filter on the new test class or method");
+            Assert.AreEqual(fixedOnRetry, harness.Ant.Invoked);
+            if (fixedOnRetry)
+            {
+                Assert.AreEqual(2, prompts.Count);
+                Assert.AreEqual(new ExitCodeCheck("dotnet test", 0) { RequireBaselineTests = true }, harness.Ant.Contract.SuccessCriteria.Single(c => c.Id == "tests-pass").Check,
+                    "the host's old-suite check is still there and was not sent back");
+            }
+            else
+            {
+                Assert.AreEqual(CompileRefusalCode.NoNewTestCheck, refused.Code);
+                Assert.AreEqual(3, prompts.Count);
+            }
+        }
+
+        [TestMethod]
+        public async Task Live_FixBug_AWholeSuiteRunBesideANewFilter_IsStillRefusedAtOnce()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = Harness(
+                Script(WholeSuiteBesideNewDraft()),
+                launcher: GreenSampleProject(),
+                planner: FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.FixBug)),
+                featureTasks: true);
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.GovernanceWeakening, refused.Code);
+            StringAssert.Contains(refused.Detail, "criterion 'c-discount' filters on 'FullyQualifiedName~DiscountTests', which matches no known test");
+            Assert.AreEqual(1, harness.Gateway.Calls(CompilerActor));
+        }
+
+        private static JsonObject WholeSuiteBesideNewDraft() => new()
+        {
+            ["goal"] = "Add discount codes to Invoice.Total",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("c-discount", "SAVE10 takes 10% off", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~DiscountTests\"", 0)),
+                ContractCompilerTests.Criterion("c-unknown", "an unknown discount code is rejected", ContractCompilerTests.ExitCodeCheck("dotnet test", 0)),
+            },
+        };
+
+        private static JsonObject OldBesideNewDraft(string newFilter, string oldFilter) => new()
+        {
+            ["goal"] = "Add discount codes to Invoice.Total",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("c-discount", "SAVE10 takes 10% off", ContractCompilerTests.ExitCodeCheck($"dotnet test --filter \"{newFilter}\"", 0)),
+                ContractCompilerTests.Criterion("c-unknown", "an unknown discount code is rejected", ContractCompilerTests.ExitCodeCheck($"dotnet test --filter \"{oldFilter}\"", 0)),
+            },
+        };
+
+        [TestMethod]
+        public async Task Live_TaskKindSourceThrows_IsTheCompilerFailedRefusal()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var harness = Harness(
+                Script(Fb2Draft()),
+                launcher: GreenSampleProject(),
+                planner: FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)),
+                featureTasks: true,
+                kindSource: new ThrowingKindSource());
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.DraftInvalid, refused.Code);
+            StringAssert.StartsWith(refused.Detail, "compile_fault:InvalidOperationException: the compiler failed");
+            Assert.IsFalse(harness.Ant.Invoked);
+        }
+
+        private sealed class ThrowingKindSource : IRunTaskKindSource
+        {
+            public TaskKind KindFor(Ulid runId) => throw new InvalidOperationException("the run index is unavailable");
+        }
+
+        private LiveHarness FeatureHarness(Func<ModelRequest, CancellationToken, Task<ModelResponse>> compile, ITestEditPolicy policy, IProcessLauncher launcher = null)
+            => Harness(
+                compile,
+                configure: o => o.ClarifyTimeoutSeconds = 1,
+                launcher: launcher ?? GreenSampleProject(),
+                planner: FeatureTestEditPolicyTests.PlannerWith(policy),
+                kind: TaskKind.AddFeature,
+                featureTasks: true);
+
+        // SampleProject at the start: every test passes, and the listing names them.
+        private static ScriptedLauncher GreenSampleProject()
+            => ScriptedLauncher.Suite(
+                0,
+                "Passed!  - Failed: 0, Passed: 3",
+                ("SampleProject.Tests.CalculatorTests.Add_TwoAndThree_ReturnsFive", "Passed"),
+                ("SampleProject.Tests.CalculatorTests.Add_ZeroAndZero_ReturnsZero", "Passed"),
+                ("SampleProject.Tests.CalculatorTests.Add_NegativeOperands_SumsCorrectly", "Passed"));
+
+        internal static JsonObject Fb2Draft() => new()
+        {
+            ["goal"] = "Add discount codes to Invoice.Total",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("c-discount", "SAVE10 takes 10% and SAVE25 takes 25% off the subtotal before tax", ContractCompilerTests.ExitCodeCheck(FeatureFb2Tests.Filter, 0)),
+                new JsonObject { ["id"] = "c-readable", ["description"] = "The discount rules read clearly to the shop owner", ["proseOnly"] = true },
+            },
+        };
+
+        private static JsonObject Run2Draft() => new()
+        {
+            ["goal"] = "Add discount codes to Invoice.Total, tested in a new DiscountTests class",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("discount-tests", "DiscountTests exits 0", ContractCompilerTests.ExitCodeCheck("dotnet test --filter FullyQualifiedName~DiscountTests", 0)),
+            },
+        };
+
+        private static JsonObject ExistingTestFilterDraft() => new()
+        {
+            ["goal"] = "Add discount codes to Invoice.Total",
+            ["successCriteria"] = new JsonArray
+            {
+                ContractCompilerTests.Criterion("calculator-tests", "the calculator tests pass", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"FullyQualifiedName~CalculatorTests\"", 0)),
+            },
+        };
+
         // --- harness ---
 
         private sealed record LiveHarness(
@@ -1338,7 +1933,10 @@ namespace AQueen.Tests.Engine
             IProcessLauncher launcher = null,
             Func<RunStore, IExecutionAnt> antFactory = null,
             bool realShadow = false,
-            Planner planner = null)
+            Planner planner = null,
+            TaskKind kind = TaskKind.FixBug,
+            bool featureTasks = false,
+            IRunTaskKindSource kindSource = null)
         {
             var compilerOptions = new ContractCompilerOptions { Mode = mode };
             configure?.Invoke(compilerOptions);
@@ -1362,6 +1960,8 @@ namespace AQueen.Tests.Engine
                 phaseRecorder,
                 refusals,
                 new JournaledRunStartBaseline(runStore, launcher, lister, TimeSpan.FromMinutes(1)),
+                () => kindSource ?? new FixedTaskKind(kind),
+                Options.Create(new FeatureTasksOptions { Enabled = featureTasks }),
                 options,
                 NullLogger<ContractCompiler>.Instance,
                 NullLogger<ContractCompilerLive>.Instance);

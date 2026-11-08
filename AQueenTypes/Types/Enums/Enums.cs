@@ -116,6 +116,9 @@ public enum CompileRefusalCode
     GovernanceWeakening,
     BudgetImpossible,
     DraftInvalid,
+
+    // AB#904 (ADR-0025 D6): an "Add a feature" draft never had a check that runs a new test.
+    NoNewTestCheck,
 }
 
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<AmbiguityTrigger>))]

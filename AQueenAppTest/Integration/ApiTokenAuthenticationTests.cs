@@ -101,6 +101,8 @@ namespace AQueen.Tests.Integration
             ["GET", "/api/system/limits"],
             // AB#875: a feature run's proof.
             ["GET", $"/api/runs/{UnknownRunId}/proof"],
+            // AB#905: a refused compile's drafts (GET contract) and the undelivered question (GET run, above).
+            ["GET", $"/api/runs/{UnknownRunId}/contract"],
         ];
 
         [TestMethod]

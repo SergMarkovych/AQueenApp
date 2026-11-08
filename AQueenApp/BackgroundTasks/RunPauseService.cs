@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using AQueen.App.Data.Projects;
 using AQueen.App.Data.Runs;
@@ -31,6 +32,12 @@ namespace AQueen.App.BackgroundTasks
     // Message is the owner-facing reason when the run did not resume.
     public readonly record struct RunResumeResult(RunResumeStatus Status, string Message);
 
+    // AB#887: the executor's check of a resumed run right before its claim. Refusal is null
+    // when the run may be claimed. Repaused is whether the refusal put the run back to Paused;
+    // false with a refusal means it was no longer a resumed Pending run (it turned final).
+    [StructLayout(LayoutKind.Auto)]
+    public readonly record struct RunStartCheck(RunResumeResult? Refusal, bool Repaused);
+
     // ADR-0021 D3: the Paused lifecycle. A run whose owner question timed out is paused,
     // not ended; the owner's answer, written into the run's journal as the paused step's
     // ask_owner activity, resumes it, so the replay continues past the question without
@@ -59,6 +66,15 @@ namespace AQueen.App.BackgroundTasks
         // resume's journal write and its status write). The working tree is checked again as
         // on any resume; a refusal keeps the run Paused and tells the owner in its topic.
         Task<RunResumeResult> FinishInterruptedResumeAsync(string runId, CancellationToken ct);
+
+        // AB#887: the executor, right before it claims a resumed run (one Pending with a kept
+        // pause, RunRecord.ResumedPause). The run waited in the serial queue, or across a
+        // restart, after its resume was checked, so the working tree is checked again as on
+        // any resume, and build output is cleared again. A refusal puts the run back to Paused
+        // (its journaled answer stays) and tells the owner in its topic, as a startup refusal
+        // does. No refusal when the run may be claimed, or is no longer a resumed Pending run
+        // (the claim then decides); otherwise the refusal, and the run is not to be claimed.
+        Task<RunStartCheck> CheckBeforeStartAsync(string runId, CancellationToken ct);
 
         // A pause notice Comms did not take is owed (the binding's PauseNotifiedAt is older
         // than the pause, or unset). Sends each owed one, records it, and returns how many
@@ -226,6 +242,38 @@ namespace AQueen.App.BackgroundTasks
                 return await CommitResumeAsync(runId, countsAsRestart: true).ConfigureAwait(false)
                     ? new RunResumeResult(RunResumeStatus.Resumed, $"Resuming run {RunText.ShortId(runId)} with your answer.")
                     : ResumeLimitResult(runId);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        public async Task<RunStartCheck> CheckBeforeStartAsync(string runId, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (runIndex.Get(runId) is not { Status: RunStatus.Pending, ResumedPause: { } pause } record)
+                {
+                    return default;
+                }
+
+                if (await TreeRefusalAsync(runId, record, pause, ct).ConfigureAwait(false) is not { } refused)
+                {
+                    return default;
+                }
+
+                // The swap's own result, not a later read: once the gate is released, an answer
+                // can move the run back to Pending and queue it again.
+                var repaused = runIndex.ReturnToPaused(runId);
+                if (repaused)
+                {
+                    logger.LogWarning("Resumed run {RunId} not started: it is Paused again ({Reason}).", runId, refused.Status);
+                    await notifier.NotifyOwnerAsync(runId, refused.Message, ct).ConfigureAwait(false);
+                }
+
+                return new RunStartCheck(refused, repaused);
             }
             finally
             {

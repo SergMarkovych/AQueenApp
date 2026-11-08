@@ -468,6 +468,8 @@ namespace AQueen.Tests.EnginePersistence
 
             public bool ResumePaused(string runId) => throw new NotSupportedException();
 
+            public bool ReturnToPaused(string runId) => throw new NotSupportedException();
+
             // AB#882: counts as the real index does (no row, or at the cap: false).
             public bool TryCountResume(string runId, int maxResumes)
             {

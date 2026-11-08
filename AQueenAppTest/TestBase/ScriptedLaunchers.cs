@@ -41,9 +41,13 @@ namespace AQueen.Tests.TestBase
         // listingHeader false: the listing prints its test names with no list header (an output
         // format the host cannot read).
         public static ScriptedLauncher Suite(Func<(int ExitCode, string Stdout, string Summary, (string Name, string Outcome)[] Results)> suite, bool listingHeader = true)
+            => Suite(_ => suite(), listingHeader);
+
+        // The suite is read per launch, so a test can answer a filtered run differently.
+        public static ScriptedLauncher Suite(Func<ProcessLaunch, (int ExitCode, string Stdout, string Summary, (string Name, string Outcome)[] Results)> suite, bool listingHeader = true)
             => new(launch =>
             {
-                var (exitCode, stdout, summary, results) = suite();
+                var (exitCode, stdout, summary, results) = suite(launch);
                 var arguments = launch.Arguments ?? string.Empty;
                 if (arguments.Contains("--list-tests", StringComparison.Ordinal))
                 {

@@ -94,6 +94,23 @@ internal static class TriviallyTrueCriteria
             .Any(b => string.Equals(command, b, StringComparison.Ordinal) || command.StartsWith(b + " ", StringComparison.Ordinal));
     }
 
+    // AB#909: the expression of the check's one --filter argument; null without exactly one, or for an empty one.
+    public static string FilterExpression(ExitCodeCheck check)
+    {
+        if (!HasFilter(check))
+        {
+            return null;
+        }
+        var arguments = FilterArgument.Matches(check.Command);
+        if (arguments.Count != 1 || FilterFlag.Count(check.Command) != 1)
+        {
+            return null;
+        }
+        var argument = arguments[0];
+        var expression = (argument.Groups["quoted"].Success ? argument.Groups["quoted"].Value : argument.Groups["bare"].Value).Trim();
+        return expression.Length == 0 ? null : expression;
+    }
+
     public static (FilterVerdict Verdict, string Expression) Filter(ExitCodeCheck check, IReadOnlyCollection<string> knownTests)
     {
         if (!HasFilter(check))
@@ -131,6 +148,17 @@ internal static class TriviallyTrueCriteria
 
         var anyMatch = knownTests.Any(test => groups.Exists(clauses => clauses.TrueForAll(c => Satisfies(test, c.Exact, c.Value))));
         return (anyMatch ? FilterVerdict.Matches : FilterVerdict.MatchesNothing, expression);
+    }
+
+    // AB#904: true when the check has one readable filter whose every clause is on Name (the
+    // method name), the only property a listing of bare method names can be read against.
+    public static bool FiltersOnNameOnly(ExitCodeCheck check)
+    {
+        var (verdict, expression) = Filter(check, ["Aqueen.Probe.NameOnlyProbe"]);
+        return verdict is FilterVerdict.Matches or FilterVerdict.MatchesNothing
+            && expression.Split('|').SelectMany(group => group.Split('&')).All(part =>
+                Clause.Match(part.Trim()) is { Success: true } clause
+                && string.Equals(clause.Groups["prop"].Value, "Name", StringComparison.OrdinalIgnoreCase));
     }
 
     // AB#766: the known tests a decidable name filter selects; empty when it is undecidable or

@@ -51,9 +51,10 @@ namespace AQueen.App.Data.Runs
         // for rows created before the column existed.
         public RunSource? Source { get; set; }
 
-        // ADR-0021 D3: set while the run is Paused, cleared when it resumes. The step and
-        // question it paused on, when it paused and when the pause expires, and the
-        // working-tree fingerprint a resume must still match. Null on every other run.
+        // ADR-0021 D3: set while the run is Paused, and (AB#887) kept while a resumed run is
+        // Pending, until the executor claims it. The step and question it paused on, when it
+        // paused and when the pause expires, and the working-tree fingerprint a resume, and
+        // the claim of a resumed run, must still match. Null on every other run.
         public int? PausedStep { get; set; }
 
         public string PausedQuestion { get; set; }

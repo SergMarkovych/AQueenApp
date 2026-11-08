@@ -149,9 +149,9 @@ namespace AQueen.Tests.Engine
     }
 
     // AB#890: what the shim cannot neutralise, or a shim that does not build, leaves the
-    // criterion unproven with the specific reason; never proven by fallback. And coverage that
-    // cannot be collected (the test project does not reference the collector) leaves it
-    // unproven too. Real dotnet, one run per case.
+    // criterion unproven with the specific reason; never proven by fallback. AB#910: a test project
+    // without coverlet.collector is still measured, by the built-in .NET coverage collector.
+    // Real dotnet, one run per case.
     [TestClass]
     public class FeatureProofShimDegradeTests
     {
@@ -261,10 +261,10 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(CriterionStatus.Fail, result.SuccessCriteria.Single(c => c.CriterionId == "c-new").Status);
         }
 
-        // The red half is proven on the old code; the test project has no coverage collector, so
-        // coverage is unavailable and the criterion is not proven.
+        // AB#910: the test project does not reference coverlet.collector and the add-only run
+        // cannot add it; the built-in collector Microsoft.NET.Test.Sdk brings measures the test.
         [TestMethod]
-        public async Task CoverageCollectorAbsent_LeavesTheCriterionUnproven_WithTheReason()
+        public async Task CoverletAbsent_TheBuiltInCollectorMeasuresTheTest_AndTheCriterionIsProven()
         {
             // Arrange
             var project = Path.Combine(_workingDir, "SampleProject.csproj");
@@ -284,12 +284,44 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(ProofMethod.OldCode, test.Method);
             Assert.AreEqual(RedResult.Assertion, test.Red, test.RedDetail);
             Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
+            Assert.IsNull(test.CoverageDetail, test.CoverageDetail);
+            Assert.IsTrue(test.CoveredChangedLines >= 1, test.CoverageDetail);
+            Assert.IsTrue(test.CoveredLineSamples.All(s => s.StartsWith("src/Calculator.cs:", StringComparison.Ordinal)), string.Join(", ", test.CoveredLineSamples));
+            Assert.AreEqual(ShimStatus.NotNeeded, proof.Shim);
+            var criterion = result.SuccessCriteria.Single(c => c.CriterionId == "c-new");
+            Assert.AreEqual(CriterionStatus.Pass, criterion.Status, criterion.Reason);
+        }
+
+        // The red half is proven on the old code; neither collector writes a report (the launcher
+        // drops the coverage runs' --collect), so coverage is unavailable and the criterion is not
+        // proven.
+        [TestMethod]
+        public async Task NeitherCollectorWritesAReport_LeavesTheCriterionUnproven_WithTheReason()
+        {
+            // Arrange
+            var launcher = new NoCoverageLauncher();
+
+            // Act
+            var (result, test, proof) = await RunAsync(
+                FeatureProofScenario.StartCalculator,
+                "public static int Clamp(int x) => x;",
+                "public static int Clamp(int x) => Math.Min(100, Math.Max(0, x));",
+                null,
+                null,
+                "Assert.Equal(100, Calculator.Clamp(150))",
+                launcher).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(2, launcher.CoverageLaunches, "the coverlet run, then the built-in collector's");
+            Assert.AreEqual(ProofMethod.OldCode, test.Method);
+            Assert.AreEqual(RedResult.Assertion, test.Red, test.RedDetail);
+            Assert.AreEqual(GreenResult.Passed, test.Green, test.GreenDetail);
             Assert.AreEqual(0, test.CoveredChangedLines);
-            StringAssert.StartsWith(test.CoverageDetail, "coverage unavailable: the test run wrote no coverage report");
+            Assert.AreEqual(FeatureProof.CoverageUnavailablePrefix + SingleTestCoverage.NoReport, test.CoverageDetail);
             Assert.AreEqual(ShimStatus.NotNeeded, proof.Shim);
             var criterion = result.SuccessCriteria.Single(c => c.CriterionId == "c-new");
             Assert.AreEqual(CriterionStatus.Fail, criterion.Status);
-            StringAssert.StartsWith(criterion.Reason, "built, tests pass, coverage unavailable: the test run wrote no coverage report");
+            StringAssert.StartsWith(criterion.Reason, "built, tests pass, coverage unavailable: " + SingleTestCoverage.NoReport);
         }
 
         private static void AssertShimUnavailable(AntRunResult result, MappedTestProof test, FeatureProofRecord proof, string why)
@@ -309,7 +341,7 @@ namespace AQueen.Tests.Engine
         // One run: the start Calculator, up to two replace_in_file edits, a new test file with one
         // test (assertion) mapped to c-new.
         private async Task<(AntRunResult Result, MappedTestProof Test, FeatureProofRecord Proof)> RunAsync(
-            string startCalculator, string old1, string new1, string old2, string new2, string assertion)
+            string startCalculator, string old1, string new1, string old2, string new2, string assertion, IProcessLauncher launcher = null)
         {
             await File.WriteAllTextAsync(Path.Combine(_workingDir, "src", "Calculator.cs"), startCalculator).ConfigureAwait(false);
             var contract = FeatureProofScenario.FeatureContract(_workingDir, Filter, "c-new");
@@ -329,11 +361,32 @@ namespace AQueen.Tests.Engine
             }
             script.Add(FeatureProofScenario.MapTests(("c-new", "SampleProject.Tests.NewTests.New")));
 
-            var result = await FeatureProofScenario.Ant(runStore, new FeatureProofScenario.CountingLauncher(), [.. script]).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
+            var result = await FeatureProofScenario.Ant(runStore, launcher ?? new FeatureProofScenario.CountingLauncher(), [.. script]).RunAsync(contract, null, CancellationToken.None).ConfigureAwait(false);
             var proof = await runStore.ReadFeatureProofAsync(contract.RunId, CancellationToken.None).ConfigureAwait(false);
             Assert.IsNotNull(proof, FeatureProofScenario.Describe(result));
             Assert.AreEqual(OutcomeResult.Success, result.Result, FeatureProofScenario.Describe(result));
             return (result, proof.Tests.Single(), proof);
+        }
+
+        // Real dotnet, except that a coverage run's collector (its trailing --collect and run
+        // settings) is dropped, so the test runs and reports but no collector writes a report.
+        private sealed class NoCoverageLauncher : IProcessLauncher
+        {
+            private const string Collect = " --collect \"";
+
+            public int CoverageLaunches { get; private set; }
+
+            public Task<ProcessOutcome> RunAsync(ProcessLaunch launch, CancellationToken ct)
+            {
+                ArgumentNullException.ThrowIfNull(launch);
+                var at = launch.Arguments?.IndexOf(Collect, StringComparison.Ordinal) ?? -1;
+                if (at >= 0)
+                {
+                    CoverageLaunches++;
+                    launch = launch with { Arguments = launch.Arguments[..at] };
+                }
+                return ProcessLauncher.Shared.RunAsync(launch, ct);
+            }
         }
     }
 

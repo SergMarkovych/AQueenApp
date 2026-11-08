@@ -150,6 +150,12 @@ namespace AQueen.App.Data.Runs
         // ADR-0021 D3: what the run paused on; set only while it is Paused.
         public RunPause Pause { get; set; }
 
+        // AB#887: the pause a resumed run continues from, kept while it is Pending (queued, or
+        // re-queued after a restart) and cleared when the executor claims it. The executor
+        // checks the working tree against its Fingerprint right before that claim. Null on
+        // every other run.
+        public RunPause ResumedPause { get; set; }
+
         // ADR-0021 D3: when the owner's answer last moved the run Paused -> Pending. Its
         // age since then, not since CreatedAt, is what makes a Pending run stale.
         public DateTimeOffset? ResumedAt { get; set; }
@@ -213,7 +219,8 @@ namespace AQueen.App.Data.Runs
         // returns false when the row was not in a state it may move from (another writer
         // got there first, or the run is unknown). A final status is never overwritten.
 
-        // The executor's claim: a live run (IsLive) becomes Running.
+        // The executor's claim: a live run (IsLive) becomes Running. AB#887: a resumed run's
+        // kept pause (ResumedPause) is cleared with it.
         bool MarkRunning(string runId);
 
         bool Complete(string runId, Outcome outcome);
@@ -233,9 +240,16 @@ namespace AQueen.App.Data.Runs
         // `pause`. It writes no end time: a pause is not an end.
         bool MarkPaused(string runId, RunPause pause);
 
-        // ADR-0021 D3: a Paused run whose answer is journaled goes back to Pending (the pause
-        // is cleared, ResumedAt is stamped), ready to be enqueued for journal replay.
+        // ADR-0021 D3: a Paused run whose answer is journaled goes back to Pending (ResumedAt is
+        // stamped), ready to be enqueued for journal replay. AB#887: the pause is kept as the
+        // run's ResumedPause until the executor claims it (MarkRunning).
         bool ResumePaused(string runId);
+
+        // AB#887: a resumed run the executor refused to claim (its working tree changed since
+        // the pause, or its build output could not be cleared) goes back from Pending to
+        // Paused on its kept pause, expiry unchanged; its journaled answer stays for the next
+        // resume. False when the run is not Pending with a kept pause.
+        bool ReturnToPaused(string runId);
 
         // AB#882: counts one more resume of the run, in one conditioned update, unless it has
         // already been resumed maxResumes times. False when the cap is reached (the count is

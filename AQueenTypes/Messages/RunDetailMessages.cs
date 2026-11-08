@@ -26,6 +26,12 @@ namespace AQueen.Messages
         public int TokenBudget { get; set; }
 
         public Money CostBudget { get; set; }
+
+        // AB#905: true when the compiler refused the run, so no contract was sealed. Criteria are
+        // then the checks it drafted (each with its Command) and the budgets are unset. Omitted
+        // when false.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool Refused { get; set; }
     }
 
     public class RunCriterionMessage
@@ -42,6 +48,10 @@ namespace AQueen.Messages
         // referenceTests | domainCheck, or judged for a prose-only criterion
         // (no machine check; the reviewer judges it).
         public string CheckKind { get; set; }
+
+        // AB#905: the command a refused compile's drafted check runs. Null (omitted) otherwise.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string Command { get; set; }
     }
 
     // GET /api/runs/{runId}/acceptance body: the Critic's latest acceptance decision.
