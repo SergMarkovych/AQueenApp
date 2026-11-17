@@ -120,7 +120,8 @@ internal sealed class FileBaseline
 
 // Evaluates a CheckSpec in the current working-tree state. An ExitCodeCheck is graded
 // by its own command (CriterionCommands, AB#843); a FileUnchangedCheck against the
-// run-start file baseline; any other spec is false in-loop (ReferenceTestsRunner grades
+// run-start file baseline; a ProductionChangedCheck (AB#913) against the run-start manifest
+// of every file (CriterionCommands.RunStartFiles); any other spec is false in-loop (ReferenceTestsRunner grades
 // reference tests after the Ant returns).
 internal static class CriteriaEvaluator
 {
@@ -140,6 +141,10 @@ internal static class CriteriaEvaluator
         {
             return await ExistingFilesFailureAsync(existing, commands, testBaseline, workingDir, ct).ConfigureAwait(false) is null;
         }
+        if (check is ProductionChangedCheck production)
+        {
+            return ProductionChangeFailure(production, commands.RunStartFiles, workingDir) is null;
+        }
 
         return check is FileUnchangedCheck fileUnchanged
             && !testBaseline.HasChanged(workingDir, fileUnchanged.Glob);
@@ -155,6 +160,38 @@ internal static class CriteriaEvaluator
             ? "the check names no test folder"
             : TestEditRules.ExistingFilesChange(runStart, workingDir, check.Glob);
     }
+
+    // ADR-0025 D2 (AB#913): why a "Clean up code" run shows no production change, in words the owner
+    // can read; null when at least one file outside the check's frozen tests, other than build
+    // configuration, was created, changed or deleted since the run-start manifest (RunStartTree.ChangeOf).
+    // The manifest and the end-state walk both leave out build output and tool folders (FileBaseline).
+    public static string ProductionChangeFailure(ProductionChangedCheck check, IReadOnlyDictionary<string, string> runStartFiles, string workingDir)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+        if (string.IsNullOrWhiteSpace(check.TestGlob))
+        {
+            return "the check names no test folder";
+        }
+        if (runStartFiles is null)
+        {
+            return "the task did not record its files at the start, so a change to them cannot be shown";
+        }
+
+        var manifest = FileBaseline.FromHashes(runStartFiles);
+        var now = FileBaseline.Capture(workingDir, _ => true);
+        if (manifest.IsOverEntryLimit || now.IsOverEntryLimit)
+        {
+            return "the folder has too many files to tell which ones changed";
+        }
+        return RunStartTree.Changes(manifest, now).Any(change => IsProduction(check.TestGlob, change.Path))
+            ? null
+            : NoProductionChange;
+    }
+
+    internal const string NoProductionChange = "No production file changed, so nothing was cleaned up.";
+
+    private static bool IsProduction(string testGlob, string path)
+        => !TestEditRules.IsUnderRoots(testGlob, path) && !TestEditRules.IsFrozenBuildConfig(path);
 
     // AB#894: the grading of the check. An edit to a C# file outside the test roots with test hooks
     // by syntax at run start, adding none, stands only when the run's assembly check vouches for

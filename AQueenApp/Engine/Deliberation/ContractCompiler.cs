@@ -142,8 +142,7 @@ public sealed class ContractCompiler
         var value = options.Value;
         _maxAttempts = Math.Max(1, value.MaxAttempts);
         _weakeningPhrases = PhraseLexicon.From(value.GovernanceWeakeningPhrases, ContractCompilerOptions.DefaultGovernanceWeakeningPhrases);
-        var rules = (value.Deliverables ?? []).Where(r => r is not null && !string.IsNullOrWhiteSpace(r.Name)).ToList();
-        _deliverables = [.. (rules.Count > 0 ? rules : ContractCompilerOptions.DefaultDeliverables)
+        _deliverables = [.. DeliverableRules(value)
             .Select(r => (r, PhraseLexicon.Of(r.IntentTerms), PhraseLexicon.Of(r.CoverageTerms)))
             .Where(r => r.Item2.Count > 0)];
         _vagueWords = WordSet(value.VagueOutcomeWords, ContractCompilerOptions.DefaultVagueOutcomeWords);
@@ -376,7 +375,7 @@ public sealed class ContractCompiler
 
         // AB#904: a feature run starts green by design; its draft already runs a new test, which
         // binds the goal (NoNewTestViolations), so trigger 1 is not asked.
-        var refactorCovered = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Refactor && Covers(d, draft.SuccessCriteria));
+        var refactorCovered = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Refactor && Covers(d, CoverageOf(d, context, draft, contract)));
         var alreadyGreen = refactorCovered || feature is not null ? null : AlreadyGreenQuestion(context, draft, contract, pinned, deliverables);
         if (alreadyGreen is not null)
         {
@@ -384,7 +383,7 @@ public sealed class ContractCompiler
         }
 
         // AB#904: for a feature run the new test the intent asks for is the new-test check the draft already has.
-        foreach (var (rule, _, _) in deliverables.Where(d => !(feature is not null && d.Rule.Kind == DeliverableKind.Test) && !Covers(d, draft.SuccessCriteria)))
+        foreach (var (rule, _, _) in deliverables.Where(d => !(feature is not null && d.Rule.Kind == DeliverableKind.Test) && !Covers(d, CoverageOf(d, context, draft, contract))))
         {
             ambiguities.Add((AmbiguityTrigger.UnderspecifiedSurface, (rule.Kind, plain) switch
             {
@@ -556,6 +555,16 @@ public sealed class ContractCompiler
             ? null
             : new CompileOutcome.Refused(CompileRefusalCode.BudgetImpossible, string.Join("; ", impossible.Select(f => f.Detail)));
     }
+
+    // ADR-0025 D2 (AB#913): on a "Clean up code" compile the planner's own refactor checks (the test
+    // freeze and tests-pass, in the sealed contract) cover the refactor deliverable; every other
+    // deliverable, and every other kind, is covered by the draft alone.
+    private static IReadOnlyList<SuccessCriterion> CoverageOf(
+        (DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage) deliverable,
+        CompileContext context,
+        ContractDraft draft,
+        ExecutionContract contract)
+        => deliverable.Rule.Kind == DeliverableKind.Refactor && context.TaskKind == TaskKind.Refactor ? contract.SuccessCriteria : draft.SuccessCriteria;
 
     private static bool Covers((DeliverableRule Rule, PhraseLexicon Intent, PhraseLexicon Coverage) deliverable, IReadOnlyList<SuccessCriterion> criteria)
     {
@@ -763,8 +772,18 @@ public sealed class ContractCompiler
     private static List<string> Words(string text)
         => [.. Word.Matches(PhraseLexicon.Normalize(text, formAsSpace: true)).Select(m => m.Value)];
 
-    // AB#904 (ADR-0025): TaskKind is AddFeature only while FeatureTasks:Enabled is on.
-    private static bool PlainQuestions(CompileContext context) => context.TaskKind == TaskKind.AddFeature;
+    // AB#904 (ADR-0025): TaskKind is AddFeature only while FeatureTasks:Enabled is on; AB#913: so is
+    // Refactor ("Clean up code"), whose owner is asked product questions too.
+    private static bool PlainQuestions(CompileContext context) => context.TaskKind is TaskKind.AddFeature or TaskKind.Refactor;
+
+    // The configured deliverable rules, or the defaults when none is usable. AB#913: the task-kind
+    // proposer reads the refactor terms from the same list.
+    internal static IReadOnlyList<DeliverableRule> DeliverableRules(ContractCompilerOptions value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        var rules = (value.Deliverables ?? []).Where(r => r is not null && !string.IsNullOrWhiteSpace(r.Name)).ToList();
+        return rules.Count > 0 ? rules : ContractCompilerOptions.DefaultDeliverables;
+    }
 
     private static HashSet<string> WordSet(IEnumerable<string> configured, IEnumerable<string> defaults)
     {
@@ -973,6 +992,10 @@ public sealed class ContractCompiler
             if (crit.Check is ExistingFilesUnchangedCheck)
             {
                 violations.Add($"successCriteria[{(string.IsNullOrWhiteSpace(crit.Id) ? i.ToString() : crit.Id)}]: check kind 'existingFilesUnchanged' is set by the harness, not by a draft; drop this criterion");
+            }
+            if (crit.Check is ProductionChangedCheck)
+            {
+                violations.Add($"successCriteria[{(string.IsNullOrWhiteSpace(crit.Id) ? i.ToString() : crit.Id)}]: check kind 'productionChanged' is set by the harness, not by a draft; drop this criterion");
             }
         }
 

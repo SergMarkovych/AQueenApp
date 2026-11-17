@@ -101,13 +101,14 @@ const CHECK_KINDS = {
   exitCode: 'Exit code',
   fileUnchanged: 'File unchanged',
   existingFilesUnchanged: 'Existing tests and build settings unchanged',
+  productionChanged: 'Production code changed',
   referenceTests: 'Reference tests',
   domainCheck: 'Domain check',
   judged: 'Judged by the reviewer',
 };
 
 const MODES = { governed: 'Governed', a_prime: 'Baseline' };
-const TASK_KINDS = { 'fix-bug': 'Fix a bug', 'add-feature': 'Add a feature' };
+const TASK_KINDS = { 'fix-bug': 'Fix a bug', 'add-feature': 'Add a feature', 'clean-up-code': 'Clean up code' };
 const RISK_HINTS = { low: 'Low', medium: 'Medium', high: 'High' };
 
 const $ = (id) => document.getElementById(id);
@@ -373,7 +374,7 @@ function modeLabel(mode) {
   return own(MODES, mode) || MODES.governed;
 }
 
-// ADR-0025: "Add a feature" is offered only while the server has feature tasks on.
+// ADR-0025: "Add a feature" and "Clean up code" (AB#913) are offered only while the server has feature tasks on.
 function featureTasksOn() {
   return Boolean(app.limits && app.limits.featureTasksEnabled === true);
 }

@@ -1051,8 +1051,42 @@ change, when either of these happens:
    on or off, and `Off` ask the ADR-0022 wording unchanged. There is no preview job yet, so
    these questions reach the owner through the in-run clarify.
 
+   *As built (AB#913, 2026-11-17), "Clean up code" and the proposed kind, with the flag on only:*
+   `TaskKind.Refactor` (wire name `clean-up-code`, owner label "Clean up code") is a third kind. The
+   run start, the Live compile's kind, the prompt template and the dashboard's kind choice accept it
+   only while `FeatureTasks:Enabled` is on; with the flag off it is refused as "Add a feature" is
+   (`ERRRUN027` at the start; a run started as a clean-up stops instead of running as a fix), and a
+   follow-up inherits its parent's kind when that is "Add a feature" or "Clean up code". The agent
+   gets its own template: restructure the production code without changing what it does, add, edit
+   or delete no test or build configuration file, every test must still pass, at least one
+   production file must change. The Planner seals the contract: one `FileUnchanged` freeze over the
+   discovered test roots and the literal `tests/**` (so a test file added, changed or deleted there
+   fails the run, as the in-loop trigger and the forbidden actions do; a drafted freeze the harness
+   one covers is dropped), the test-edit policy is Frozen whatever was asked, `tests-pass` with
+   `RequireBaselineTests`, and the new harness-only `productionChanged` check. A clean-up excuses
+   no red test: `CriterionCommands.KeepsBaselineRed` is now "Add a feature" only, so every listed
+   run-start test must run and pass. `productionChanged` passes only when a file outside the frozen
+   tests, other than build configuration and outside build output and tool folders, was created,
+   changed or deleted against the run-start manifest of every file, which the run now journals for
+   a clean-up too; otherwise it fails with "No production file changed, so nothing was cleaned
+   up." A drafted `productionChanged` is sent back like a drafted `existingFilesUnchanged`. On a
+   clean-up compile these planner checks cover the refactor deliverable, so the ADR-0022 "This
+   reads as a refactor" question is not asked, and the owner gets the product questions an "Add a
+   feature" compile gets. A clean-up in a folder whose only test project sits at the root with no
+   `tests/` folder is refused (its tests cannot be told from the code). `ITaskKindProposer`
+   proposes the kind from the goal and the folder's facts (an empty folder is "not yet"; the
+   compiler's own refactor terms or "clean up" give "Clean up code"; red tests the goal is about
+   give "Fix a bug"; anything else "Add a feature"), each with its reason; nothing calls it yet (the
+   preview job, AB#916, will). With the flag on, a folder holding nothing but `.git` counts as empty
+   (`Planner.IsEmptyFolder`), and the run start refuses it with "This folder is empty. Starting a
+   new app here isn't available yet; open a folder that already has a .NET project." (`ERRRUN031`).
+   Flag-off wording is unchanged, `.git`-only included. Not built yet: the D2 table's "judge at
+   threshold" for a clean-up, and the live FR1 bench run. The production-change check reads the
+   tree, not the compensation log, so a file that test code writes outside the frozen tests also
+   counts as a change.
+
    *As built (AB#914, 2026-11-08), pre-existing red tests, "Add a feature" with the flag on
-   only (the run's sealed kind; `CriterionCommands.KeepsBaselineRed` is "not Fix a bug"):* the
+   only (the run's sealed kind; `CriterionCommands.KeepsBaselineRed` is "Add a feature only" since AB#913):* the
    listed tests that the host's run-start TRX run of the same command failed and never passed
    (`BaselineRedOf`) leave the `RequireBaselineTests` must-pass set, in the loop's grading and
    in the old-suite run. The set comes only from the journaled run-start capture, never from a

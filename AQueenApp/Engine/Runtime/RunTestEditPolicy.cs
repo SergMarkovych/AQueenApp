@@ -8,7 +8,8 @@ using Microsoft.Extensions.Options;
 
 namespace AQueen.App.Engine.Runtime;
 
-// ADR-0025 AD-1: add-only tests only for an "Add a feature" run while FeatureTasks:Enabled is on.
+// ADR-0025 AD-1: add-only tests only for an "Add a feature" run while FeatureTasks:Enabled is on;
+// AB#913: a "Clean up code" run gets frozen tests, none added.
 // Read on every call, so turning the flag off freezes the test roots of every run at its next
 // write, resumed ones included (the kill switch, D8). The task-kind source (the run index) is
 // read only while the flag is on, so the flag-off path never touches it.
@@ -34,12 +35,21 @@ public sealed class RunTestEditPolicy : ITestEditPolicy
     }
 
     public TestEditPolicy For(Ulid runId, TestEditPolicy requested)
-    {
-        if (AddOnlyAllowed(runId))
+        => KindFor(runId) switch
         {
-            return TestEditPolicy.AddOnlyInTestRoots;
+            TaskKind.AddFeature => TestEditPolicy.AddOnlyInTestRoots,
+            TaskKind.Refactor => TestEditPolicy.Frozen,
+            _ => requested == TestEditPolicy.AddOnlyInTestRoots ? TestEditPolicy.Frozen : requested,
+        };
+
+    public TaskKind KindFor(Ulid runId)
+    {
+        if (!_options.Value.Enabled)
+        {
+            return TaskKind.FixBug;
         }
-        return requested == TestEditPolicy.AddOnlyInTestRoots ? TestEditPolicy.Frozen : requested;
+        var kind = _taskKinds.Value.KindFor(runId);
+        return kind is TaskKind.AddFeature or TaskKind.Refactor ? kind : TaskKind.FixBug;
     }
 
     public TestPathClass Classify(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath)
@@ -57,6 +67,5 @@ public sealed class RunTestEditPolicy : ITestEditPolicy
     public string TestHookViolation(ExecutionContract contract, TestEditSnapshot snapshot, string relativePath, string content)
         => TestEditRules.TestHookViolation(contract, snapshot, relativePath, content);
 
-    private bool AddOnlyAllowed(Ulid runId)
-        => _options.Value.Enabled && _taskKinds.Value.KindFor(runId) == TaskKind.AddFeature;
+    private bool AddOnlyAllowed(Ulid runId) => KindFor(runId) == TaskKind.AddFeature;
 }

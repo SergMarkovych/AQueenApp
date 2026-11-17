@@ -118,6 +118,73 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, requests.Count);
         }
 
+        private const string RefactorIntent = "Refactor Calculator.Add into smaller methods.";
+
+        // AB#913 (ADR-0025 D2): on a "Clean up code" compile the planner's refactor checks (the test
+        // freeze, tests-pass and the production change) cover the refactor deliverable, so a draft
+        // without a freeze is not asked the ADR-0022 refactor question.
+        [TestMethod]
+        public async Task Refactor_ADraftWithoutAFreeze_IsCoveredByThePlannersRefactorChecks_AndCompiles()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_root, "refactor"));
+            var (gateway, _) = Recording(ContractCompilerTests.ValidDraft());
+            var compiler = KindCompiler(gateway, TaskKind.Refactor);
+
+            // Action
+            var outcome = await compiler.CompileAsync(RefactorIntent, dir, Ulid.New(), null, AmbiguityTriggerTests.Context(green: true) with { TaskKind = TaskKind.Refactor }, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var contract = ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome).Contract;
+            Assert.AreEqual(1, contract.SuccessCriteria.Count(c => c.Check is ProductionChangedCheck));
+            var freeze = (FileUnchangedCheck)contract.SuccessCriteria.First(c => c.Check is FileUnchangedCheck).Check;
+            StringAssert.Contains(freeze.Glob, "tests/**");
+            Assert.IsTrue(contract.SuccessCriteria.All(c => c.Check is not ExitCodeCheck { Command: "dotnet test", Expected: 0 } e || e.RequireBaselineTests), "every plain test run holds every run-start test");
+        }
+
+        // Flag off (FixBug) the same draft is asked the ADR-0022 question, worded as before.
+        [TestMethod]
+        public async Task FixBug_TheSameRefactorDraft_IsStillAskedTheRefactorQuestion()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_root, "refactor"));
+            var (gateway, _) = Recording(ContractCompilerTests.ValidDraft());
+            var compiler = KindCompiler(gateway, TaskKind.FixBug);
+
+            // Action
+            var outcome = await compiler.CompileAsync(RefactorIntent, dir, Ulid.New(), null, AmbiguityTriggerTests.Context(green: true), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var clarify = ContractCompilerTests.AssertOutcome<CompileOutcome.Clarify>(outcome);
+            CollectionAssert.Contains(clarify.Questions.ToArray(), "This reads as a refactor. Should the success check be that the existing tests stay green and no test file is edited?");
+        }
+
+        [TestMethod]
+        public async Task Draft_CannotAuthorTheProductionChangedCheck()
+        {
+            // Retrieve
+            var forged = new JsonObject { ["kind"] = "productionChanged", ["testGlob"] = "tests/**" };
+            var gateway = AmbiguityTriggerTests.Sequence(
+                AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass(), ContractCompilerTests.Criterion("forged", "forged change", forged)),
+                AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass()));
+
+            // Action
+            var outcome = await ContractCompilerTests.NewCompiler(gateway.Gateway).CompileAsync(FixBugIntent, ContractCompilerTests.WorkingDir(), Ulid.New(), null, AmbiguityTriggerTests.Context(green: false), CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var contract = ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome).Contract;
+            Assert.AreEqual(2, gateway.Requests.Count);
+            StringAssert.Contains(UserPrompt(gateway.Requests[1]), "check kind 'productionChanged' is set by the harness, not by a draft; drop this criterion");
+            Assert.IsFalse(contract.SuccessCriteria.Any(c => c.Check is ProductionChangedCheck));
+        }
+
+        private static ContractCompiler KindCompiler(FakeModelGateway gateway, TaskKind kind)
+            => new(
+                gateway,
+                FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(kind)),
+                Options.Create(new ContractCompilerOptions { MaxAttempts = 3 }),
+                NullLogger<ContractCompiler>.Instance);
+
         [TestInitialize]
         public void Setup() => _root = Path.Combine(Path.GetTempPath(), $"aqueen-ab904-{Guid.NewGuid():N}");
 

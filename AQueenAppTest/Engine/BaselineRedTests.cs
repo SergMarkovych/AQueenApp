@@ -79,6 +79,22 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(0, commands.BaselineRedOf(TestsPass()).Count);
         }
 
+        // AB#913 (ADR-0025 D2): a clean-up excuses no red test; every run-start id must run and pass.
+        [TestMethod]
+        public async Task Refactor_SameRepo_TheRedTestStillRedAtTheEnd_FailsTheRun()
+        {
+            // Arrange
+            var commands = await CommandsAfterAsync(TaskKind.Refactor, () => Task.CompletedTask);
+
+            // Act
+            var passes = await commands.PassesAsync(TestsPass(), CancellationToken.None);
+
+            // Assert
+            Assert.IsFalse(passes);
+            Assert.AreEqual("the test command exited 1, expected 0", commands.FailureOf(TestsPass()));
+            Assert.AreEqual(0, commands.BaselineRedOf(TestsPass()).Count);
+        }
+
         [TestMethod]
         public async Task AddFeature_RedTestDeleted_Fails_WithAPlainReason()
         {
@@ -491,19 +507,22 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         [DataRow(TaskKind.FixBug, false)]
         [DataRow(TaskKind.AddFeature, true)]
-        public void KeepsBaselineRed_EveryKindButFixBug(TaskKind kind, bool keeps)
+        [DataRow(TaskKind.Refactor, false)]
+        public void KeepsBaselineRed_OnlyAddFeature(TaskKind kind, bool keeps)
             => Assert.AreEqual(keeps, CriterionCommands.KeepsBaselineRed(kind));
 
         [TestMethod]
-        public void Prompts_AddFeatureNamesTheRedTestsAsNotPartOfTheTask_FixBugSaysNothing()
+        public void Prompts_AddFeatureNamesTheRedTestsAsNotPartOfTheTask_FixBugAndCleanUpSayNothing()
         {
             // Act
             var feature = new AddFeaturePromptTemplate(testsCanBeAdded: true).BaselineRed(["A.B.Red"]);
             var fix = new FixBugPromptTemplate().BaselineRed(["A.B.Red"]);
+            var cleanUp = new CleanUpPromptTemplate().BaselineRed(["A.B.Red"]);
 
             // Assert
             Assert.AreEqual("\nThese tests already failed before your change and are not part of this task: A.B.Red. Leave them as they are; they still run, and the task does not need them to pass.", feature);
             Assert.AreEqual(string.Empty, fix);
+            Assert.AreEqual(string.Empty, cleanUp);
         }
 
         private static KnownTestsListing Listing(params string[] tests) => new(true, tests, null);

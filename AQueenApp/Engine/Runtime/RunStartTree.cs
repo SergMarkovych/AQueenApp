@@ -27,6 +27,34 @@ internal static class RunStartTree
         return entry is null ? null : JsonSerializer.Deserialize<Dictionary<string, string>>(entry.ResultJson, AQueenJson.Options);
     }
 
+    // AB#913: how the end state holds path against the run-start manifest: null when it holds it
+    // unchanged, otherwise "created", "changed" or "deleted". The feature proof's change reading and
+    // the "Clean up code" production-change check share it.
+    public static string ChangeOf(FileBaseline manifest, FileBaseline now, string path)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        ArgumentNullException.ThrowIfNull(now);
+        var had = manifest.Hashes.TryGetValue(path, out var startHash);
+        var has = now.Hashes.TryGetValue(path, out var endHash);
+        if (had && has && string.Equals(startHash, endHash, StringComparison.Ordinal))
+        {
+            return null;
+        }
+        return !had ? "created" : has ? "changed" : "deleted";
+    }
+
+    // AB#913: every path the end state holds differently from the run-start manifest, in ordinal order.
+    public static IEnumerable<(string Path, string What)> Changes(FileBaseline manifest, FileBaseline now)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        ArgumentNullException.ThrowIfNull(now);
+        return manifest.Hashes.Keys
+            .Union(now.Hashes.Keys, StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .Select(path => (Path: path, What: ChangeOf(manifest, now, path)))
+            .Where(change => change.What is not null);
+    }
+
     // The first compensation-log entry of each path, by normalized path key.
     public static async Task<Dictionary<string, CompensationEntry>> FirstLoggedAsync(RunStore runStore, Ulid runId, CancellationToken ct)
     {

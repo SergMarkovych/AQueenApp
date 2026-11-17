@@ -75,7 +75,7 @@ internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOn
 // passed. When the run-start listing failed, at least one passed test is required instead.
 // AB#868: then the assertion canary (AssertionCanary) must hold on a copy of the tree: a
 // shadowed Assert or a runner that reports no failure fails the check.
-// AB#914 (ADR-0025 FB5): on a run that is not "Fix a bug" (KeepsBaselineRed), the listed tests the
+// AB#914 (ADR-0025 FB5): on an "Add a feature" run (KeepsBaselineRed), the listed tests the
 // run-start run failed (BaselineRedOf) leave the must-pass set but must still run, and a non-zero
 // exit holds only when every failed test also failed at run start.
 // One instance per loop exit code; not thread-safe.
@@ -170,6 +170,8 @@ internal sealed class CriterionCommands
     // add-only run added (RunWithoutAddedTestsAsync); used only for an add-only contract, where
     // null fails closed because the run-start snapshot is the caller's. kind (AB#914): the run's
     // sealed task kind; "Fix a bug" (the default) keeps every run-start red test required.
+    // runStartFiles (AB#913): the run-start manifest of every file a ProductionChangedCheck is
+    // graded against; null when the run recorded none.
     public static CriterionCommands For(
         ExecutionContract contract,
         int? testExitCode,
@@ -179,7 +181,8 @@ internal sealed class CriterionCommands
         TreeGeneration generation = null,
         int? testExitCodeGeneration = null,
         Func<string, CancellationToken, Task<CriterionRun>> oldSuite = null,
-        TaskKind kind = TaskKind.FixBug)
+        TaskKind kind = TaskKind.FixBug,
+        IReadOnlyDictionary<string, string> runStartFiles = null)
     {
         ArgumentNullException.ThrowIfNull(contract);
         var workingDir = contract.Environment.WorkingDir;
@@ -203,12 +206,19 @@ internal sealed class CriterionCommands
             generation,
             testExitCodeGeneration ?? generation.Value,
             oldSuite,
-            KeepsBaselineRed(kind));
+            KeepsBaselineRed(kind))
+        {
+            RunStartFiles = runStartFiles,
+        };
     }
 
-    // AB#914 (ADR-0025 FB5): every kind but "Fix a bug" keeps the tests that already failed at run
-    // start out of the must-pass set; a fix must make them pass.
-    internal static bool KeepsBaselineRed(TaskKind kind) => kind != TaskKind.FixBug;
+    // AB#914 (ADR-0025 FB5): only "Add a feature" keeps the tests that already failed at run start
+    // out of the must-pass set. A fix must make them pass; AB#913: a clean-up excuses no red test,
+    // so every run-start test must run and pass.
+    internal static bool KeepsBaselineRed(TaskKind kind) => kind == TaskKind.AddFeature;
+
+    // AB#913: the run-start manifest of every file (RunStartTree.ManifestKind); null when none.
+    public IReadOnlyDictionary<string, string> RunStartFiles { get; private init; }
 
     private const string NoSnapshot = "the run-start snapshot of the tests is not available, so the files the run added cannot be told apart";
 

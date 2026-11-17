@@ -287,6 +287,18 @@ public sealed class Planner
             ];
         }
 
+        // ADR-0025 D2 (AB#913): a "Clean up code" run freezes every test file, in the discovered test
+        // roots and under tests/, and adds none; excuses no red test (tests-pass with
+        // RequireBaselineTests); and must change production code. The freeze goes first because IdeAnt baselines the
+        // first FileUnchanged glob, so a drafted freeze the harness one covers is dropped.
+        var refactorTests = !featureTests && !isAmbiguousGoal && testEdits == TestEditPolicy.Frozen && _testEditPolicy?.KindFor(runId) == TaskKind.Refactor
+            ? RefactorFrozenGlob(workingDir)
+            : null;
+        if (refactorTests is not null)
+        {
+            successCriteria = RefactorCriteria(successCriteria, refactorTests);
+        }
+
         // ADR-0022 §8 (AB#520): existing test files stay frozen, new ones may be added.
         // The freeze goes first because IdeAnt baselines the first FileUnchanged glob.
         var existingTests = testEdits == TestEditPolicy.AddOnly && !isAmbiguousGoal ? ExistingTestsGlob(workingDir) : null;
@@ -340,7 +352,7 @@ public sealed class Planner
             successCriteria, runId.Value, _acceptancePolicy?.HoldoutCount ?? 0);
 
         var createdAt = _clock.GetUtcNow();
-        var frozenTestsGlob = addOnlyTests ? existingTests : "tests/**";
+        var frozenTestsGlob = refactorTests ?? (addOnlyTests ? existingTests : LiteralTestsGlob);
 
         FailureCondition[] failureConditions = featureTests
             ?
@@ -515,6 +527,45 @@ public sealed class Planner
     }
 
     private const string PlannedTestCommand = "dotnet test";
+
+    internal const string TestsUntouchedId = "tests-untouched";
+
+    internal const string ProductionChangedId = "production-changed";
+
+    private const string TestsUntouchedFallbackId = "test-files-unchanged";
+
+    private const string ProductionChangedFallbackId = "production-code-changed";
+
+    private const string LiteralTestsGlob = "tests/**";
+
+    // AB#913: the test files a "Clean up code" run freezes: each discovered test root and the literal
+    // tests/**, as one OR-glob (IdeAnt baselines a single FileUnchanged glob).
+    internal static string RefactorFrozenGlob(string workingDir)
+        => string.Join(',', GlobParts(TestRootsGlob(workingDir)).Append(LiteralTestsGlob).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+
+    // AB#913: the freeze first, then the criteria with every plain test run held to the run-start
+    // suite (no red test excused), then the production change. A criterion that only freezes files
+    // the harness freeze already covers is dropped: two FileUnchanged globs cannot share the baseline.
+    private static List<SuccessCriterion> RefactorCriteria(IReadOnlyList<SuccessCriterion> criteria, string frozen)
+    {
+        var parts = GlobParts(frozen).ToHashSet(StringComparer.Ordinal);
+        var kept = criteria
+            .Where(c => !(c.Check is FileUnchangedCheck f && GlobParts(f.Glob).ToList() is { Count: > 0 } globs && globs.TrueForAll(parts.Contains)))
+            .ToList();
+        var withSuite = WithOldSuiteVerdict(kept);
+        return
+        [
+            new SuccessCriterion(FreeId(withSuite, TestsUntouchedId, TestsUntouchedFallbackId), "no test file is added, changed or deleted", new FileUnchangedCheck(frozen)),
+            .. withSuite,
+            new SuccessCriterion(FreeId(withSuite, ProductionChangedId, ProductionChangedFallbackId), "at least one production file is changed", new ProductionChangedCheck(frozen)),
+        ];
+    }
+
+    private static string FreeId(List<SuccessCriterion> criteria, string id, string fallback)
+        => criteria.Exists(c => string.Equals(c.Id, id, StringComparison.Ordinal)) ? fallback : id;
+
+    private static IEnumerable<string> GlobParts(string glob)
+        => (glob ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     // OR-glob of the files under tests/; "" when there are none, null (keep tests/ frozen) when one cannot be globbed.
     internal static string ExistingTestsGlob(string workingDir)
@@ -752,6 +803,12 @@ public sealed class Planner
 
     // AB#829: whether workingDir holds a .sln, .slnx or .csproj of its own. Null when the folder
     // cannot be read.
+    // ADR-0025 D4 (AB#913): a folder is empty when it holds nothing but .git (a git folder, or the
+    // file a git worktree has). Throws like Directory.EnumerateFileSystemEntries.
+    internal static bool IsEmptyFolder(string workingDir)
+        => Directory.EnumerateFileSystemEntries(workingDir)
+            .All(entry => string.Equals(Path.GetFileName(entry), ".git", StringComparison.OrdinalIgnoreCase));
+
     internal static bool? HasDotNetProject(string workingDir)
     {
         try
