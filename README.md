@@ -105,6 +105,9 @@ A Keep or Discard adds `ship.jsonl`.
 
 ## Getting started
 
+New or wiped machine? First do [`.claude/runbooks/machine-setup.md`](.claude/runbooks/machine-setup.md):
+tools, `az` sign-in, build and test, secrets, and the CI agent.
+
 1. Set `ANTHROPIC_API_KEY` in the environment — the Model Gateway loads it on
    first use; nothing else can read it.
 2. `dotnet run --project AQueenApp` — the startup migration creates the SQLite
