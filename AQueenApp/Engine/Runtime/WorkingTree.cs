@@ -15,6 +15,8 @@ namespace AQueen.App.Engine.Runtime;
 // yielded. A walk that visits more than maxEntries items fails rather than truncating. A
 // directory with a BuildArtifactDirs name is skipped, not walked or counted: every caller
 // drops those paths. AB#851: a file with such a name (a root `build` script) is walked.
+// AB#887: a caller may pass its own set of skipped names (WorkingTreeFingerprint passes
+// BuildArtifactDirs.NotFingerprinted); the default stays BuildArtifactDirs.Names.
 internal static class WorkingTree
 {
     internal const int MaxEntries = 100_000;
@@ -53,8 +55,9 @@ internal static class WorkingTree
 
     // False, with no entries, when the walk exceeds maxEntries: a caller must treat that as
     // a tree it could not see, never as an empty one.
-    public static bool TryEnumerate(string root, out IReadOnlyList<Entry> entries, int maxEntries = MaxEntries)
+    public static bool TryEnumerate(string root, out IReadOnlyList<Entry> entries, int maxEntries = MaxEntries, IReadOnlySet<string>? skippedDirs = null)
     {
+        var skipped = skippedDirs ?? BuildArtifactDirs.Names;
         var rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         var found = new List<Entry>();
         var expandedTargets = new HashSet<string>(PathComparer);
@@ -66,7 +69,7 @@ internal static class WorkingTree
             var (current, prefix, chain) = pending.Pop();
             foreach (var info in current.EnumerateFileSystemInfos("*", OneLevel))
             {
-                if (info is DirectoryInfo && BuildArtifactDirs.Names.Contains(info.Name))
+                if (info is DirectoryInfo && skipped.Contains(info.Name))
                 {
                     continue;
                 }
