@@ -4,12 +4,12 @@
   decisions AD-3 to AD-8. AD-1 and AD-2, the two ADR-0022 amendments, are **agreed by
   AB#766 (2026-10-27) with conditions**, listed under each. The governing owner decision is "the regular SDLC
   app-building flow". See "Owner decisions (2026-10-27)" at the end.
-- Build status (2026-10-28): Phase 0 is built (AB#861, `9822440`; AB#866, `28f64b7`).
-  Phase 1 is built by AB#766 (`c218578`). Phase 4's Keep and Discard is built (AB#857
-  part 2, `abdd058`); its Review summary is not. Ahead of Phase 2: the `create_file`
-  action (AB#867, `ed835d2`) and the assertion canary (AB#868, `c925d70`). Nothing runs
-  behind `FeatureTasks:Enabled` yet; the flag is not in the code. Each phase below
-  carries a dated *As built* note.
+- Build status (2026-11-08): Phase 0 is built (AB#861, `9822440`; AB#866, `28f64b7`).
+  Phase 1 is built by AB#766 (`c218578`). Phase 2, "Add a feature" behind
+  `FeatureTasks:Enabled`, is built and **verified live**: FB2 was Accepted on a real model on
+  main `2898262` (AB#911; see the Phase 2 *Verified live* note). Phase 3 (Requirements) is
+  next and not built. Phase 4's Keep and Discard is built (AB#857 part 2, `abdd058`); its
+  Review summary is not. Each phase below carries a dated *As built* note.
 - Date: 2026-10-27
 - Deciders: Serg
 - Tracking: AB#860
@@ -1007,6 +1007,24 @@ change, when either of these happens:
    builds that restore get no overrides. The directory is deleted when the process ends; a
    locked file is retried briefly, then left and logged, never failing the verdict. Cost: one or two
    extra red runs per mapped test, on feature runs only.
+
+   *Verified live (AB#911, 2026-11-08):* FB2 ran against a real model (claude-cli sonnet,
+   `Live`, flag on) on an isolated host, with the exact FB2 goal on a green `invoice-calc` repo
+   that has no coverlet. The first four runs found four gaps, each fixed before the next run:
+   - The Live compile did not see the task kind (AB#904).
+   - The compile refusal was unclear to the owner (AB#905).
+   - The agent could not see each criterion's test filter (AB#909).
+   - Coverage needed coverlet.collector (AB#910, which falls back to the built-in .NET
+     collector).
+
+   Run 5 (main `2898262`) was **Accepted** in 9 steps for US$0.26:
+   - Gate L1 passed all 5 criteria, and Gate L2 scored 0.90.
+   - All 7 mapped tests were assertion-red on the shim (it built with 0 failures), green on
+     the change, and red again.
+   - Each test covered 2 or 3 changed lines.
+   - No existing test was changed, and `dotnet test` passed 11 of 11.
+
+   The live total for FB2 was about US$0.91.
 3. **Requirements, only after FB2 is Accepted on the bench.**
    - The async preview job and its signed record, and the user story with acceptance
      criteria.
@@ -1031,6 +1049,50 @@ change, when either of these happens:
    criterion quotes the draft's plain description of it). "Fix a bug" runs, flag
    on or off, and `Off` ask the ADR-0022 wording unchanged. There is no preview job yet, so
    these questions reach the owner through the in-run clarify.
+
+   *As built (AB#914, 2026-11-08), pre-existing red tests, "Add a feature" with the flag on
+   only (the run's sealed kind; `CriterionCommands.KeepsBaselineRed` is "not Fix a bug"):* the
+   listed tests that the host's run-start TRX run of the same command failed and never passed
+   (`BaselineRedOf`) leave the `RequireBaselineTests` must-pass set, in the loop's grading and
+   in the old-suite run. The set comes only from the journaled run-start capture, never from a
+   later run, and ids match exactly (ordinal, data-row suffix included). Such a test must
+   still run: one missing or skipped at the end fails with "tests that already failed at the
+   start no longer run". One that now passes is allowed and reported. A non-zero exit is
+   allowed only when the run completed, every failed result (judged per result by its test name
+   and Class.Method together, since data rows, target frameworks and MSTest's bare-method display
+   names can share either one alone) carries a baseline-red name and no name that passed at start
+   (so a red data row whose method has green rows is not excused), the same pair of names failed
+   at start at least as many times (so a test green at start that shares a name, or one added
+   under a red test's name, is never excused), each TRX's `ResultSummary/Counters` match its
+   results (a consistency check; a data-driven parent is left out, as the logger leaves it out),
+   **and** the host's own run of the same command with those tests filtered out
+   (`--filter "FullyQualifiedName!=..."`, `ExcusedExitRefusalAsync`) exits as expected. That last
+   run is what the excuse rests on: test code can rewrite a TRX (AB#901), but not the exit code
+   of the process the host started. A command that sets its own filter or passes runner
+   arguments (`--`), a red result with no name a filter can hold, or a filter that would leave out
+   a name that passed at start (compared ignoring case, as the filter does), is not excused; any new
+   failure fails as before. The agent's first
+   message names those tests as not part of the task, to be left as they are; the
+   existing-tests-unchanged rule still forbids editing them. The `feature.proof` event carries
+   `baselineRed[testId, end]` (`still-red`/`now-green`/`missing`/`not-run`; absent when there
+   are none), and Verify's evidence line lists them. FB5 runs end to end in
+   `FeatureFb5Tests` (scripted gateway, real dotnet): Accepted, the red test still ran and
+   still fails, its files unchanged. "Fix a bug" and flag-off runs grade as before.
+
+   *As built (AB#915, 2026-11-08), the signed preview record only; the job, its endpoints and
+   the sealed Start are AB#916 and AB#917:* `IPreviewRecordStore` keeps one append-only
+   `previews/<previewId>/record.jsonl` under the runs root, signed with the ledger key through
+   the ledger signer. Each preview's chain starts at a keyed genesis of its id, and every line's
+   mac is domain-labelled, so a preview line never verifies as a run, ship or journal line, or in
+   another preview. The events are a closed set: `created` (the folder and its baseline
+   fingerprint, written once by the store), `drafted`, `clarify_requested`, `clarify_answered`,
+   `refused` and `approved`; a model-calling event carries its USD cost and usage. A read returns
+   the verified record or a typed failure (missing, tampered, foreign chain, truncated tail), never
+   unverified data. An append names the head it extends, so of two appends on one head only one
+   lands. Ids are host-generated ULIDs, checked before any file is touched. Previews older than
+   `PreviewRecords:Retention` (default 7 days; a bad value stops startup) are deleted by
+   `ExpireAsync`, which nothing calls yet. A clean cut of whole lines at the tail still verifies
+   with an older head; Start's check of the head hash (AD-2 (2)) is what catches it. A blank line anywhere is tampered (the host never writes one), and a read while another process appends to the record still reads, so a race between two writers ends as one append plus a typed head_moved, never an exception.
 4. **Review + Ship.**
    - The "what changed" summary, with notes against the approved requirements.
    - **Keep** commits only the run's own changed and created files on a branch, with an

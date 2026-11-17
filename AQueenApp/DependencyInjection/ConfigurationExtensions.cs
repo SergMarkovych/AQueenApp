@@ -99,6 +99,15 @@ public static partial class ServicesExtensions
                 $"{RunsRootOptions.SectionName}:{nameof(RunsRootOptions.Root)} must be an absolute path.")
             .ValidateOnStart();
 
+        // AB#915: how long a preview record is kept. A misspelled key, or a retention that is not more
+        // than zero or is over a year, crashes startup.
+        services.AddOptions<PreviewRecordOptions>()
+            .Bind(configuration.GetSection(PreviewRecordOptions.SectionName), binder => binder.ErrorOnUnknownConfiguration = true)
+            .Validate(
+                options => PreviewRecordOptions.Validate(options) is null,
+                $"{PreviewRecordOptions.SectionName}:{nameof(PreviewRecordOptions.Retention)} must be more than 0 and at most {PreviewRecordOptions.MaxRetention.TotalDays} days.")
+            .ValidateOnStart();
+
         // AB#826: how many projects the listing returns. A misspelled key or a cap below 1
         // crashes startup.
         services.AddOptions<ProjectsOptions>()

@@ -29,7 +29,7 @@ subprocesses), so `POST` returns immediately and you poll for the outcome.
 | `GET /api/runs/{runId}/contract` | Criteria (`id`, `description`, `holdout`, `checkKind`; `judged` for a prose-only criterion the reviewer judges) and budgets (`maxSteps`, ISO 8601 `timeout`, `tokenBudget`, `costBudget`) → `200`; `204` not sealed yet, `404` unknown. |
 | `GET /api/runs/{runId}/acceptance` | Verdict, next action, L1/L2 gate scores → `200`; `204` no decision (not judged yet, or an APrime run), `404` unknown. |
 | `GET /api/runs/{runId}/agents` | Per-actor model-call activity (calls, tokens, USD cost, duration, first/last call, `models[modelId, provider, host, calls, cost]`, `lastModelId`/`lastProvider`/`lastHost`) + totals (incl. `models`), live during a run → `200` (empty before the first call); `404` unknown. |
-| `GET /api/runs/{runId}/proof` | An "Add a feature" run's per-test proof (ADR-0025 D1, AB#875), read from the verified ledger: `tests[testId, criterionId, red, redDetail, method, green, greenDetail]`, `criteria[criterionId, proven, reason]`, `oldSuite`, `frozenFiles` → `200`; `204` no proof (every other run, or not graded yet), `404` unknown, `409 ERRRUN029` the run's ledger does not verify. |
+| `GET /api/runs/{runId}/proof` | An "Add a feature" run's per-test proof (ADR-0025 D1, AB#875), read from the verified ledger: `tests[testId, criterionId, red, redDetail, method, green, greenDetail]`, `criteria[criterionId, proven, reason]`, `oldSuite`, `frozenFiles`, `baselineRed[testId, end]` (AB#914: tests red at run start, kept out of the must-pass set; absent when none) → `200`; `204` no proof (every other run, or not graded yet), `404` unknown, `409 ERRRUN029` the run's ledger does not verify. |
 | `GET /api/runs/{runId}/diff` | The run's file changes (`truncated`, `entries[path, status, beforeContent, afterContent]`) → `200`; `204` not captured yet, `404` unknown. |
 | `GET /api/runs/{runId}/progress` | The pipeline stage the run is in: `phase`, `phaseStartedAt`, `history[phase, startedAt]`; `ownerWaitMs` (owner waits that have ended this drive — not counted against the time limit, which measures agent time only) and, while the run waits for an answer, `awaitingAnswerSince` and `answerDeadline` (when the wait times out and the run safe-pauses). Absent fields are omitted → `200`; `204` no stage yet, `404` unknown. |
 | `POST /api/runs/{runId}/cancel` | Request cancellation of a Pending/Running/Paused run (or one interrupted by a restart and waiting to resume) → `202` with `status` `stopped` when nothing was executing it (stopped at once), or `running` when its executor was signalled (poll for `stopped`); `404` unknown, `409` already terminal. |
@@ -104,6 +104,9 @@ A Keep or Discard adds `ship.jsonl`.
   `DevOps/BuildPipelines/azure-pipelines.yml` is an unused scaffold template.
 
 ## Getting started
+
+New or wiped machine? First do [`.claude/runbooks/machine-setup.md`](.claude/runbooks/machine-setup.md):
+tools, `az` sign-in, build and test, and secrets.
 
 1. Set `ANTHROPIC_API_KEY` in the environment — the Model Gateway loads it on
    first use; nothing else can read it.
@@ -184,10 +187,11 @@ leak outside `AQueen.App.Engine.ModelGateway`.
 
 CI (`azure-pipelines.yml`) builds, tests and publishes on every PR to `main` and every
 push to `main`. Since AB#864 (2026-10-27) it runs on the self-hosted agent
-`AQUEEN-LOCAL` in the `Default` pool: an agent service running as NETWORK SERVICE on the
-owner's PC, because the organization's free Microsoft-hosted minutes ran out. The
-tag-only Deploy placeholder uses the same pool. When that machine is off or its agent
-service is stopped, builds queue and wait; they do not fail. The agent needs network
+`AQUEEN-LOCAL` in the `Default` pool, on the owner's PC, because the organization's free
+Microsoft-hosted minutes ran out. Since AB#920 (2026-11-17) no agent runs on that PC by
+the owner's choice, so pipeline runs queue and never start. PRs are merged on a local
+full-suite run instead (see [`.claude/runbooks/machine-setup.md`](.claude/runbooks/machine-setup.md)
+section 6, which also says how to move CI to Microsoft-hosted agents). The agent needs network
 access to the `myaitesting2026` Azure Artifacts feed; the pipeline installs the .NET 10
 SDK itself (`UseDotNet@2`). To go back to hosted agents, set each job's pool back to a
 `vmImage`.
