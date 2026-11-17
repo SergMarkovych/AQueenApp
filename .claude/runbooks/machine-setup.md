@@ -120,6 +120,12 @@ $h = @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::AS
 | The connectionData call itself returns **401** | Wrong account or wrong organization on the token | Check the account (myaitesting2026) and the Organization field (`sandbox-mydev`) |
 | Pools returns **200** | The token is good | Run `config.cmd` again |
 
-### If `run.cmd` fails with a `CryptographicException`
+### If `run.cmd` fails with "Not enough memory resources" or a `CryptographicException`
 
-The agent's saved credentials (`.credentials_rsaparams`) were written by a different Windows account, so your account can't decrypt them. A common case is the old Windows service, which ran as NETWORK SERVICE. Register again (6c), moving the old files aside first.
+**Start it from a normal PowerShell or Windows Terminal window.** Don't start it from a terminal built into another app, such as the Terminal panel in the Claude desktop app. That environment blocks what the agent needs:
+- `run.cmd` fails with `Not enough memory resources are available to process this command`.
+- `Agent.Listener.exe run` fails with `CryptographicException: The specified procedure could not be found` at `CapiHelper.GetDefaultProvider`, while reading `.credentials_rsaparams`.
+
+Both errors appeared on MYSERVER on 2026-11-17, with fresh credentials, when the agent was started from the Claude Terminal panel.
+
+If you get a `CryptographicException` in a normal window too, the saved credentials were written by another Windows account (for example the old NETWORK SERVICE service). Register again (6c), moving the old files aside first.
