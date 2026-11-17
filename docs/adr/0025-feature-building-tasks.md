@@ -1045,15 +1045,19 @@ change, when either of these happens:
    later run, and ids match exactly (ordinal, data-row suffix included). Such a test must
    still run: one missing or skipped at the end fails with "tests that already failed at the
    start no longer run". One that now passes is allowed and reported. A non-zero exit is
-   allowed only when the run completed, every failed result (judged per result, since data rows,
-   target frameworks and display names can share a TRX test name or a Class.Method) carries a
-   baseline-red name, no baseline-red name labels more failed results than at start (so a test
-   green at start that shares a name, or one added under a red name, is never excused), and each
-   TRX's `ResultSummary/Counters` match its results (total, passed, failed, executed between
-   them; a data-driven parent is left out, as the logger leaves it out), a tripwire for a TRX rewritten after
-   the logger wrote it; any new failure fails as before. An in-process cheat that edits the TRX
-   consistently, counters included, is not detected, just as production code that detects it is
-   under test is not. The agent's first
+   allowed only when the run completed, every failed result (judged per result by its test name
+   and Class.Method together, since data rows, target frameworks and MSTest's bare-method display
+   names can share either one alone) carries a baseline-red name and no name that passed at start
+   (so a red data row whose method has green rows is not excused), the same pair of names failed
+   at start at least as many times (so a test green at start that shares a name, or one added
+   under a red test's name, is never excused), each TRX's `ResultSummary/Counters` match its
+   results (a consistency check; a data-driven parent is left out, as the logger leaves it out),
+   **and** the host's own run of the same command with those tests filtered out
+   (`--filter "FullyQualifiedName!=..."`, `ExcusedExitRefusalAsync`) exits as expected. That last
+   run is what the excuse rests on: test code can rewrite a TRX (AB#901), but not the exit code
+   of the process the host started. A command that sets its own filter or passes runner
+   arguments (`--`), or a red result with no name a filter can hold, is not excused; any new
+   failure fails as before. The agent's first
    message names those tests as not part of the task, to be left as they are; the
    existing-tests-unchanged rule still forbids editing them. The `feature.proof` event carries
    `baselineRed[testId, end]` (`still-red`/`now-green`/`missing`/`not-run`; absent when there

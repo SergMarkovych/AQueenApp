@@ -177,8 +177,9 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual("the test run exited 1, expected 0", shortfall);
         }
 
+        // Its rows can swap display names, and filtering out its method would leave out the green rows.
         [TestMethod]
-        public void BaselineShortfall_TheRedDataRowStillRed_Passes()
+        public void BaselineShortfall_ARedDataRowWhoseMethodHasGreenRows_IsNotExcused()
         {
             // Arrange
             var start = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 2)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 1)"], FailedResults: [["A.B.Row(x: 1)", "A.B.Row"]]);
@@ -189,7 +190,69 @@ namespace AQueen.Tests.Engine
             var shortfall = CriterionCommands.BaselineShortfall(run, 0, listing, start, CriterionCommands.BaselineRedOf(listing, start));
 
             // Assert
-            Assert.IsNull(shortfall);
+            Assert.AreEqual("the test run exited 1, expected 0", shortfall);
+        }
+
+        [TestMethod]
+        public void ExcludingRed_FiltersOutEveryFilterableNameOfTheRedResults()
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 3, [], [], [], FailedResults: [["Works", "A.Red.Works"], ["A.B.Row(x: 1)", "A.B.Row"], ["A.Other.Fails"]]);
+            var red = new HashSet<string>(["Works", "A.B.Row(x: 1)"], StringComparer.Ordinal);
+
+            // Act
+            var command = CriterionCommands.ExcludingRed("dotnet test", start, red);
+
+            // Assert
+            Assert.AreEqual("dotnet test --filter \"FullyQualifiedName!=A.B.Row&FullyQualifiedName!=A.Red.Works&FullyQualifiedName!=Works\"", command);
+        }
+
+        [TestMethod]
+        [DataRow("dotnet test --filter Category=Fast")]
+        [DataRow("dotnet test --filter:Category=Fast")]
+        [DataRow("dotnet test -- RunConfiguration.MaxCpuCount=1")]
+        public void ExcludingRed_ACommandWithItsOwnFilterOrRunnerArguments_CannotBeFiltered(string command)
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 1, [], [], [], FailedResults: [["A.Red.Works"]]);
+
+            // Act
+            var excluding = CriterionCommands.ExcludingRed(command, start, new HashSet<string>(["A.Red.Works"], StringComparer.Ordinal));
+
+            // Assert
+            Assert.IsNull(excluding);
+        }
+
+        [TestMethod]
+        public void ExcludingRed_ARedResultWithNoNameAFilterCanHold_CannotBeFiltered()
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 1, [], [], [], FailedResults: [["A.B.Row(s: \"x\")"]]);
+
+            // Act
+            var excluding = CriterionCommands.ExcludingRed("dotnet test", start, new HashSet<string>(["A.B.Row(s: \"x\")"], StringComparer.Ordinal));
+
+            // Assert
+            Assert.IsNull(excluding);
+        }
+
+        // Test code can rewrite the TRX so only the red test shows failing; the host's own run with
+        // the red test filtered out still exits 1.
+        [TestMethod]
+        public async Task AddFeature_OnlyTheRedTestFailsInTheTrx_ButTheHostsFilteredRunExits1_Fails()
+        {
+            // Arrange
+            var commands = await CommandsAfterAsync(TaskKind.AddFeature, () => Task.CompletedTask,
+                (command, ct) => command.Contains("--filter", StringComparison.Ordinal)
+                    ? Task.FromResult(new CriterionRun(1, false, null, 3))
+                    : CriterionCommands.RunAsync(ProcessLauncher.Shared, command, _workingDir, RunTimeout, ct));
+
+            // Act
+            var passes = await commands.PassesAsync(TestsPass(), CancellationToken.None);
+
+            // Assert
+            Assert.IsFalse(passes);
+            Assert.AreEqual("with the tests that already failed at the start filtered out, the test run exited 1, expected 0", commands.FailureOf(TestsPass()));
         }
 
         // The red set never grows past what the run-start run failed: a test named red by the caller
@@ -271,6 +334,23 @@ namespace AQueen.Tests.Engine
             var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"], FailedResults: [["A.B.Red"]]);
             var run = start with { TestsRan = 3, CountersAgree = true, FailedResults = [["A.B.Red"], ["A.B.Red"]] };
             var listing = Listing("A.B.C", "A.B.Red");
+
+            // Act
+            var shortfall = CriterionCommands.BaselineShortfall(run, 0, listing, start, CriterionCommands.BaselineRedOf(listing, start));
+
+            // Assert
+            Assert.AreEqual("the test run exited 1, expected 0", shortfall);
+        }
+
+        // MSTest names a result by its bare method name: the red A.Red.Works turns green, and a new
+        // C.New.Works fails under the same name. Its Class.Method never failed at start.
+        [TestMethod]
+        public void BaselineShortfall_ANewTestFailingUnderTheRedTestsBareName_IsNotExcused()
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 2, ["A.Green.Other", "Other", "A.Red.Works", "Works"], ["A.Green.Other", "Other"], [], FailedTests: ["A.Red.Works", "Works"], FailedResults: [["Works", "A.Red.Works"]]);
+            var run = new CriterionRun(1, true, null, 3, ["A.Green.Other", "Other", "A.Red.Works", "C.New.Works", "Works"], ["A.Green.Other", "Other", "A.Red.Works", "Works"], [], FailedTests: ["C.New.Works", "Works"], CountersAgree: true, FailedResults: [["Works", "C.New.Works"]]);
+            var listing = Listing("Other", "Works");
 
             // Act
             var shortfall = CriterionCommands.BaselineShortfall(run, 0, listing, start, CriterionCommands.BaselineRedOf(listing, start));
@@ -415,7 +495,7 @@ namespace AQueen.Tests.Engine
 
         // The run-start capture, then the change, then the loop's own run of the test command; the
         // assertion canary is taken as held (AssertionCanaryTests cover it).
-        private async Task<CriterionCommands> CommandsAfterAsync(TaskKind kind, Func<Task> change)
+        private async Task<CriterionCommands> CommandsAfterAsync(TaskKind kind, Func<Task> change, Func<string, CancellationToken, Task<CriterionRun>> run = null)
         {
             var suite = (await JournaledRunStartBaseline.CaptureOnceAsync(
                 new DotnetKnownTestsLister(null, NullLogger<DotnetKnownTestsLister>.Instance, ProcessLauncher.Shared), ProcessLauncher.Shared,
@@ -425,7 +505,7 @@ namespace AQueen.Tests.Engine
             var loopRun = await ProcessLauncher.Shared.RunAsync(
                 ProcessLaunch.ForCommand(_contract.Environment.TestCommand, _workingDir, RunTimeout), CancellationToken.None);
             return CriterionCommands.For(_contract, loopRun.ExitCode,
-                (command, ct) => CriterionCommands.RunAsync(ProcessLauncher.Shared, command, _workingDir, RunTimeout, ct),
+                run ?? ((command, ct) => CriterionCommands.RunAsync(ProcessLauncher.Shared, command, _workingDir, RunTimeout, ct)),
                 suite,
                 (_, _) => Task.FromResult(new CanaryVerdict(CanaryOutcome.Held)),
                 kind: kind);
