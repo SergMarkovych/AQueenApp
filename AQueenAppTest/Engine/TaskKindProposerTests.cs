@@ -37,7 +37,7 @@ namespace AQueen.Tests.Engine
         public void RefactorTerms_AreCleanUpCode(string intent)
         {
             // Act
-            var proposal = Proposer.Propose(intent, Facts(red: [RedTest]));
+            var proposal = Proposer.Propose(intent, Facts());
 
             // Assert
             Assert.AreEqual(new TaskKindProposal(TaskKind.Refactor, "Clean up code: the goal asks to change how the code is written, not what it does.", NotYet: false), proposal);
@@ -68,6 +68,8 @@ namespace AQueen.Tests.Engine
         [DataRow("The failing cents check", DisplayName = "failing")]
         [DataRow("Cents fails on halves", DisplayName = "fails")]
         [DataRow("Rounding is broken", DisplayName = "broken")]
+        [DataRow("There's a bug when dividing by zero", DisplayName = "bug")]
+        [DataRow("Two bugs in the totals", DisplayName = "bugs")]
         [DataRow("Make roundingtests pass", DisplayName = "the class name, any case")]
         [DataRow("Cents_RoundsHalfAwayFromZero should hold", DisplayName = "the method name")]
         public void RedTests_AndAGoalAboutThem_AreFixABug(string intent)
@@ -105,7 +107,9 @@ namespace AQueen.Tests.Engine
         [TestMethod]
         [DataRow("Add discount codes SAVE10 and SAVE25", DisplayName = "a new behaviour")]
         [DataRow("Fixes for the invoice totals", DisplayName = "fixes is not the word fix")]
-        [DataRow("Add a bug report form", DisplayName = "bug is no trigger")]
+        [DataRow("Add debug logging to the totals", DisplayName = "debug is not the word bug")]
+        [DataRow("Refactor the invoice code", DisplayName = "a refactor goal while tests fail")]
+        [DataRow("Clean up the invoice code", DisplayName = "a clean-up goal while tests fail")]
         [DataRow("Make the header red", DisplayName = "red is no trigger")]
         [DataRow("Add a total line to the invoice", DisplayName = "a red method name under 4 letters")]
         [DataRow("Add rounding to the totals", DisplayName = "part of a red class name")]

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using AQueen.Types.Contracts;
 using AQueen.Types.Ledger;
 using Microsoft.CodeAnalysis;
@@ -11,10 +12,13 @@ namespace AQueen.App.Engine.Runtime;
 // (a) an agent write tool touched it (the run's compensation log holds it), (b) it lies outside the
 // frozen tests and build configuration (the check's TestGlob, TestEditRules.IsFrozenBuildConfig),
 // (c) it is a source file, and (d) it differs from the run-start manifest (RunStartTree.Changes). A
-// changed C# file counts only when its syntax differs from the run-start one ignoring trivia
-// (comments, whitespace, directives), or when its run-start content cannot be read back from the
-// log (then the change is counted, not failed). A created C# file counts when it declares a type or
-// member; a deleted one counts. Links never count.
+// changed C# file counts only when its syntax differs from the run-start one ignoring comments and
+// whitespace, or its preprocessor directives or #if-disabled code differ (whitespace collapsed), or
+// when its run-start content cannot be read back from the log (then the change is counted, not
+// failed). A created C# file counts when it declares a type or member; a deleted one counts. A
+// .razor / .cshtml file counts when its text differs with whitespace runs collapsed. An F# or VB
+// file counts only in a repo whose run-start manifest holds a project of that language, and never
+// when created. Links never count. The proof is syntactic, not semantic.
 internal static class ProductionChange
 {
     internal const string NoChange = "No production file changed, so nothing was cleaned up.";
@@ -24,6 +28,8 @@ internal static class ProductionChange
     private static readonly string[] SourceExtensions = [".cs", ".fs", ".vb", ".razor", ".cshtml"];
 
     private static readonly CSharpParseOptions ParseOptions = new(LanguageVersion.Preview, DocumentationMode.None);
+
+    private static readonly Regex WhitespaceRun = new(@"\s+", RegexOptions.CultureInvariant);
 
     // Null when the run shows a production change; otherwise why not, in plain words.
     public static string Failure(ProductionChangedCheck check, IReadOnlyDictionary<string, string> runStartFiles, IReadOnlyDictionary<string, CompensationEntry> agentWrites, string workingDir)
@@ -61,7 +67,7 @@ internal static class ProductionChange
 
     internal static bool IsProductionSource(string testGlob, string path)
         => SourceExtensions.Any(ext => path.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
-            && !GlobMatcher.Matches(path, testGlob)
+            && !GlobMatcher.Matches(path, testGlob, anyDepthNames: true)
             && !TestEditRules.IsUnderRoots(testGlob, path)
             && !TestEditRules.IsFrozenBuildConfig(path);
 
@@ -79,7 +85,12 @@ internal static class ProductionChange
         {
             return false;
         }
-        if (what == "deleted" || !path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+        if (Is(path, ".fs") || Is(path, ".vb"))
+        {
+            var project = Is(path, ".fs") ? ".fsproj" : ".vbproj";
+            return what != "created" && manifest.Hashes.Keys.Any(key => Is(key, project));
+        }
+        if (what == "deleted")
         {
             return true;
         }
@@ -89,15 +100,37 @@ internal static class ProductionChange
         {
             return false;
         }
-        var endTree = CSharpSyntaxTree.ParseText(end, ParseOptions);
-        if (what == "created")
+        var start = what == "created" ? null : RunStartTree.VerifiedBeforeImage(agentWrites, path, startHash);
+        if (what != "created" && start is null)
         {
-            return endTree.GetRoot().DescendantNodes().OfType<MemberDeclarationSyntax>().Any();
+            return true;
+        }
+        if (!Is(path, ".cs"))
+        {
+            return !string.Equals(Collapsed(start is null ? string.Empty : Decode(start)), Collapsed(end), StringComparison.Ordinal);
         }
 
-        var start = RunStartTree.VerifiedBeforeImage(agentWrites, path, startHash);
-        return start is null || !SyntaxFactory.AreEquivalent(CSharpSyntaxTree.ParseText(Decode(start), ParseOptions), endTree, topLevel: false);
+        var endTree = CSharpSyntaxTree.ParseText(end, ParseOptions);
+        if (start is null)
+        {
+            return endTree.GetRoot().DescendantNodes().OfType<MemberDeclarationSyntax>()
+                .Any(member => member is not (BaseNamespaceDeclarationSyntax or GlobalStatementSyntax or IncompleteMemberSyntax));
+        }
+
+        var startTree = CSharpSyntaxTree.ParseText(Decode(start), ParseOptions);
+        return !SyntaxFactory.AreEquivalent(startTree, endTree, topLevel: false)
+            || !string.Equals(DirectivesAndDisabledCode(startTree), DirectivesAndDisabledCode(endTree), StringComparison.Ordinal);
     }
+
+    // The preprocessor directives and the code they disable (trivia AreEquivalent does not compare).
+    private static string DirectivesAndDisabledCode(SyntaxTree tree)
+        => Collapsed(string.Concat(tree.GetRoot().DescendantTrivia(descendIntoTrivia: true)
+            .Where(trivia => trivia.IsDirective || trivia.IsKind(SyntaxKind.DisabledTextTrivia))
+            .Select(trivia => trivia.ToFullString())));
+
+    private static string Collapsed(string text) => WhitespaceRun.Replace(text, " ").Trim();
+
+    private static bool Is(string path, string extension) => path.EndsWith(extension, StringComparison.OrdinalIgnoreCase);
 
     private static string ReadText(string workingDir, string path)
     {

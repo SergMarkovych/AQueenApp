@@ -20,6 +20,8 @@ namespace AQueen.Tests.Engine
     {
         private const string StartCalculator = "public static class Calculator\n{\n    public static int Add(int a, int b) { return a + b; }\n}\n";
 
+        private const string PlatformStart = "public static class Platform\n{\n#if NET8_0_OR_GREATER\n    public static int Old() => 1;\n#endif\n}\n";
+
         private string _dir;
 
         private string Frozen => Planner.RefactorFrozenGlob(_dir);
@@ -33,6 +35,8 @@ namespace AQueen.Tests.Engine
             Write("src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
             Write("src/App/Calculator.cs", StartCalculator);
             Write("README.md", "# App");
+            Write("src/App/Pages/Index.razor", "<h1>Hello</h1>\n<p>Welcome.</p>\n");
+            Write("src/App/Platform.cs", PlatformStart);
             Write("src/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>");
             Write("src/App.Tests/CalculatorTests.cs", "public class CalculatorTests { }");
             Write("tests/Smoke/SmokeTests.cs", "public class SmokeTests { }");
@@ -159,6 +163,9 @@ namespace AQueen.Tests.Engine
         [DataRow("edit", "src/App/Calculator.cs", "public static class Calculator\n{\n    public static int Add(int a, int b) { return Plus(a, b); }\n\n    private static int Plus(int a, int b) => a + b;\n}\n", DisplayName = "a method extracted")]
         [DataRow("create", "src/App/CalculatorParts.cs", "internal static class CalculatorParts { }", DisplayName = "a new type in a new file")]
         [DataRow("delete", "src/App/Calculator.cs", null, DisplayName = "a source file deleted")]
+        [DataRow("create", "src/App/C.cs", "namespace App;\npublic class C { }\n", DisplayName = "a new type in a file-scoped namespace")]
+        [DataRow("edit", "src/App/Pages/Index.razor", "<h1>Hello, world</h1>\n<p>Welcome.</p>\n", DisplayName = "a razor markup change")]
+        [DataRow("edit", "src/App/Platform.cs", "public static class Platform\n{\n#if NET8_0_OR_GREATER\n    public static int New() => 1;\n#endif\n}\n", DisplayName = "a rename inside an #if block")]
         public async Task ProductionChanged_PassesOnACodeChangeTheAgentMade(string what, string path, string content)
         {
             // Arrange
@@ -180,6 +187,11 @@ namespace AQueen.Tests.Engine
         [DataRow("edit", "src/App/Calculator.cs", "// Adds numbers.\npublic static class Calculator\n{\n    public static int Add(int a, int b) { return a + b; } // sum\n}\n", DisplayName = "comments only")]
         [DataRow("edit", "src/App/Calculator.cs", "public static class Calculator {\n\tpublic static int Add( int a, int b ) { return a + b; }\n}", DisplayName = "whitespace only")]
         [DataRow("create", "src/App/Empty.cs", "// nothing here yet", DisplayName = "a new C# file declaring nothing")]
+        [DataRow("create", "src/App/Ns.cs", "namespace App;\n", DisplayName = "a new C# file with only a namespace")]
+        [DataRow("create", "src/App/Script.cs", "System.Console.WriteLine(1);\n", DisplayName = "a new C# file with only a top-level statement")]
+        [DataRow("create", "src/App/Notes.fs", "x", DisplayName = "a new F# file in a C# repo")]
+        [DataRow("edit", "src/App/Pages/Index.razor", "<h1>Hello</h1>\n\n    <p>Welcome.</p>   \n\n", DisplayName = "a whitespace-only razor edit")]
+        [DataRow("edit", "src/App/Platform.cs", "public static class Platform\n{\n#if NET8_0_OR_GREATER\n    public static int Old() => 1;\n#endif\n    // platform helpers\n}\n", DisplayName = "a comment beside an #if block")]
         [DataRow("edit", "src/App.Tests/CalculatorTests.cs", "public class CalculatorTests { public void X() { } }", DisplayName = "a test root file")]
         [DataRow("create", "tests/Smoke/NewTests.cs", "public class NewTests { }", DisplayName = "a file under tests/")]
         [DataRow("edit", "src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>", DisplayName = "a project file")]
@@ -255,6 +267,69 @@ namespace AQueen.Tests.Engine
 
             // Assert
             Assert.AreEqual(passes, pass);
+        }
+
+        // AB#913: only a clean-up grades a kept freeze against the manifest. An "Add a feature" run and a
+        // reference-test run, which journal the manifest too, grade a drafted FileUnchanged exactly as
+        // before: against the run-start file baseline.
+        [TestMethod]
+        public async Task AddFeatureRun_ADraftedFreeze_IsGradedAsBefore()
+        {
+            // Arrange
+            SuccessCriterion[] drafted = [new("draft-readme", "the readme stays", new FileUnchangedCheck("README.md")), new("draft-run", "the tests pass", new ExitCodeCheck("dotnet test", 0))];
+            var contract = FeatureTestEditPolicyTests.PlannerWith(FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature)).BuildContract("Add a total", _dir, Ulid.New(), null, drafted);
+            var baseline = IdeAnt.CaptureRunStartFiles(contract, _dir);
+            var commands = CriterionCommands.For(contract, 0, runStartFiles: FileBaseline.Capture(_dir, _ => true).Hashes, kind: TaskKind.AddFeature);
+
+            // Act
+            var pass = await CriteriaEvaluator.PassesAsync(new FileUnchangedCheck("README.md"), commands, baseline, _dir, CancellationToken.None);
+
+            // Assert
+            Assert.IsNotNull(TestEditRules.RootsOf(contract), "an add-only contract");
+            Assert.AreEqual(!baseline.HasChanged(_dir, "README.md"), pass);
+        }
+
+        [TestMethod]
+        public async Task ReferenceTestRun_ASecondFreeze_IsGradedAsBefore()
+        {
+            // Arrange
+            var contract = ContractFactory.IdeContract(_dir) with
+            {
+                SuccessCriteria =
+                [
+                    new SuccessCriterion("ref", "hidden suite", new ReferenceTestsCheck(Path.Combine(Path.GetTempPath(), "aqueen-hidden"), "dotnet test", 0)),
+                    new SuccessCriterion("src", "src stays", new FileUnchangedCheck("src/**")),
+                    new SuccessCriterion("readme", "the readme stays", new FileUnchangedCheck("README.md")),
+                ],
+            };
+            var baseline = IdeAnt.CaptureRunStartFiles(contract, _dir);
+            var commands = CriterionCommands.For(contract, 0, runStartFiles: FileBaseline.Capture(_dir, _ => true).Hashes);
+
+            // Act
+            var pass = await CriteriaEvaluator.PassesAsync(new FileUnchangedCheck("README.md"), commands, baseline, _dir, CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(!baseline.HasChanged(_dir, "README.md"), pass);
+        }
+
+        // AB#913: "**/<name>" parts match at any depth only in the clean-up freeze; a drafted
+        // FileUnchanged("**/*.cs") on a "Fix a bug" run is the literal path, as before.
+        [TestMethod]
+        public async Task FixBugRun_ADraftedAnyDepthFreeze_IsTheLiteralPathAsBefore()
+        {
+            // Arrange
+            SuccessCriterion[] drafted = [new("draft-cs", "no C# changes", new FileUnchangedCheck("**/*.cs")), new("draft-run", "the tests pass", new ExitCodeCheck("dotnet test", 0))];
+            var contract = new Planner().BuildContract("Fix the total", _dir, Ulid.New(), null, drafted);
+            var baseline = IdeAnt.CaptureRunStartFiles(contract, _dir);
+            await File.WriteAllTextAsync(Path.Combine(_dir, "src", "App", "Calculator.cs"), "public static class Calculator { }");
+
+            // Act
+            var pass = await CriteriaEvaluator.PassesAsync(drafted[0].Check, CriterionCommands.For(contract, 0), baseline, _dir, CancellationToken.None);
+
+            // Assert
+            Assert.IsTrue(pass, "the literal path '**/*.cs' names no file, as before AB#913");
+            Assert.IsFalse(GlobMatcher.Matches("src/App/Calculator.cs", "**/*.cs"));
+            Assert.IsTrue(GlobMatcher.Matches("src/App/Calculator.cs", "**/*.cs", anyDepthNames: true));
         }
 
         // The dispatch-time guard refuses a write under the freeze glob, build configuration inside the

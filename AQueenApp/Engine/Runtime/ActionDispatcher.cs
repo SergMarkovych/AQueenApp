@@ -99,9 +99,10 @@ public sealed class ActionDispatcher : IActionDispatcher
         }
 
         // 4. Forbidden-action gate.
+        var refactorFreeze = CriteriaEvaluator.RefactorFreezeGlobOf(contract);
         foreach (var forbidden in contract.ForbiddenActions)
         {
-            if (MatchesForbidden(action, forbidden))
+            if (MatchesForbidden(action, forbidden, refactorFreeze))
             {
                 throw new ContractViolationException(
                     "forbidden-action",
@@ -260,7 +261,11 @@ public sealed class ActionDispatcher : IActionDispatcher
         }
     }
 
-    internal static bool MatchesForbidden(AgentAction action, ForbiddenAction forbidden)
+    internal static bool MatchesForbidden(AgentAction action, ForbiddenAction forbidden) => MatchesForbidden(action, forbidden, refactorFreezeGlob: null);
+
+    // AB#913: refactorFreezeGlob, the contract's "Clean up code" freeze: only a pathGlob equal to it
+    // matches "**/<name>" parts.
+    internal static bool MatchesForbidden(AgentAction action, ForbiddenAction forbidden, string refactorFreezeGlob)
     {
         // ForbiddenAction.pattern is a JsonElement matcher. v1 only encodes
         // { "kind": "<action-kind>", "pathGlob": "<glob>" } shape.
@@ -281,7 +286,8 @@ public sealed class ActionDispatcher : IActionDispatcher
             && action.Input.TryGetProperty("path", out var pathEl)
             && pathEl.ValueKind == JsonValueKind.String)
         {
-            return GlobMatcher.Matches(pathEl.GetString()!, globEl.GetString()!);
+            var glob = globEl.GetString()!;
+            return GlobMatcher.Matches(pathEl.GetString()!, glob, CriteriaEvaluator.IsRefactorFreeze(refactorFreezeGlob, glob));
         }
 
         // No discriminator we know — be conservative and don't claim a match.

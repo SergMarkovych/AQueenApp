@@ -119,6 +119,9 @@ public enum CompileRefusalCode
 
     // AB#904 (ADR-0025 D6): an "Add a feature" draft never had a check that runs a new test.
     NoNewTestCheck,
+
+    // AB#913 (ADR-0025 D2): a "Clean up code" compile whose run-start tests already fail.
+    TestsFailToday,
 }
 
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<AmbiguityTrigger>))]

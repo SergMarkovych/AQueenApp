@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -194,6 +195,15 @@ public sealed class ContractCompiler
                 "intent names no observable outcome, not even as prose");
         }
 
+        // ADR-0025 D2 (AB#913): a clean-up excuses no red test, so with tests failing at the start it
+        // could only spend its budget; refused before any model call.
+        if (context.TaskKind == TaskKind.Refactor && context.Baseline.RedTestCount > 0)
+        {
+            return new CompileOutcome.Refused(
+                CompileRefusalCode.TestsFailToday,
+                $"{context.Baseline.RedTestCount.ToString(CultureInfo.InvariantCulture)} test(s) fail today. Cleaning up code needs every test passing first: fix them first, or start this as Fix a bug.");
+        }
+
         var pinned = (context.PinnedCriteria ?? []).Where(c => c is not null).ToList();
         var surface = _planner.BuildContract(intent, workingDir, runId, domain, pinned);
         var surfaceFloor = RiskFloor.Max(RiskFloor.ForSurface(surface.AllowedActions, _capabilities, _forbidden), surface.RiskClass);
@@ -374,10 +384,11 @@ public sealed class ContractCompiler
         ambiguities.AddRange(ExitCodeQuestions(draft, contract, context, deliverables).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
 
         // AB#904: a feature run starts green by design; its draft already runs a new test, which
-        // binds the goal (NoNewTestViolations), so trigger 1 is not asked. AB#913: nor on a clean-up,
-        // which starts green by design and is bound by the planner's production-change check.
+        // binds the goal (NoNewTestViolations), so trigger 1 is not asked. AB#913: nor on a contract
+        // the planner's production-change check binds (a clean-up, green at the start by design).
         var refactorCovered = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Refactor && Covers(d, CoverageOf(d, context, draft, contract)));
-        var alreadyGreen = refactorCovered || feature is not null || context.TaskKind == TaskKind.Refactor ? null : AlreadyGreenQuestion(context, draft, contract, pinned, deliverables);
+        var productionBound = contract.SuccessCriteria.Any(c => c.Check is ProductionChangedCheck);
+        var alreadyGreen = refactorCovered || feature is not null || productionBound ? null : AlreadyGreenQuestion(context, draft, contract, pinned, deliverables);
         if (alreadyGreen is not null)
         {
             ambiguities.Add((AmbiguityTrigger.UnverifiableCriterion, alreadyGreen));

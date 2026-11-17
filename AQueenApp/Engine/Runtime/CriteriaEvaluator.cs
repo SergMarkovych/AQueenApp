@@ -32,8 +32,9 @@ internal sealed class FileBaseline
     // True when the tree was over the entry limit when this snapshot was taken.
     public bool IsOverEntryLimit => _hashes.ContainsKey(TreeLimitKey);
 
-    public static FileBaseline Capture(string root, string glob, int maxEntries = WorkingTree.MaxEntries)
-        => Capture(root, rel => GlobMatcher.Matches(rel, glob), rel => WorkingTree.LinkCouldHideMatch(rel, glob), maxEntries);
+    // AB#913: anyDepthNames as GlobMatcher's, for the "Clean up code" freeze only.
+    public static FileBaseline Capture(string root, string glob, int maxEntries = WorkingTree.MaxEntries, bool anyDepthNames = false)
+        => Capture(root, rel => GlobMatcher.Matches(rel, glob, anyDepthNames), rel => WorkingTree.LinkCouldHideMatch(rel, glob, anyDepthNames), maxEntries);
 
     // ADR-0025 AD-1: the files the include predicate selects, by relative path. A link is
     // recorded when it or anything under it could be selected.
@@ -89,9 +90,9 @@ internal sealed class FileBaseline
         return new FileBaseline(hashes);
     }
 
-    public bool HasChanged(string root, string glob, int maxEntries = WorkingTree.MaxEntries)
+    public bool HasChanged(string root, string glob, int maxEntries = WorkingTree.MaxEntries, bool anyDepthNames = false)
     {
-        var current = Capture(root, glob, maxEntries);
+        var current = Capture(root, glob, maxEntries, anyDepthNames);
         if (_hashes.ContainsKey(TreeLimitKey)
             || current._hashes.ContainsKey(TreeLimitKey)
             || current._hashes.Count != _hashes.Count)
@@ -150,13 +151,25 @@ internal static class CriteriaEvaluator
             return false;
         }
 
-        // AB#913: the run-start file baseline holds only its own glob's files (BaselineGlobOf), so on
-        // a run that journaled the manifest of every file any other FileUnchanged glob is graded
-        // against that manifest. Without one (a "Fix a bug" run), as before.
-        return commands.RunStartFiles is not null && !string.Equals(fileUnchanged.Glob, commands.BaselineGlob, StringComparison.Ordinal)
-            ? UnchangedSinceManifest(commands.RunStartFiles, workingDir, fileUnchanged.Glob)
-            : !testBaseline.HasChanged(workingDir, fileUnchanged.Glob);
+        // AB#913: on a "Clean up code" contract (a ProductionChangedCheck, whose run journals the
+        // manifest of every file) the run-start file baseline holds only the freeze's files, so any
+        // other FileUnchanged glob is graded against that manifest. Every other contract, as before.
+        // Only the freeze itself matches "**/<name>" parts (RefactorFreezeGlob).
+        if (commands.RefactorFreezeGlob is not null && !string.Equals(fileUnchanged.Glob, commands.BaselineGlob, StringComparison.Ordinal))
+        {
+            return commands.RunStartFiles is not null && UnchangedSinceManifest(commands.RunStartFiles, workingDir, fileUnchanged.Glob);
+        }
+        return !testBaseline.HasChanged(workingDir, fileUnchanged.Glob, anyDepthNames: IsRefactorFreeze(commands.RefactorFreezeGlob, fileUnchanged.Glob));
     }
+
+    // AB#913: the Planner's "Clean up code" freeze glob of a contract (its ProductionChangedCheck's
+    // TestGlob); null for any other contract.
+    internal static string RefactorFreezeGlobOf(ExecutionContract contract)
+        => contract?.SuccessCriteria?.Select(c => c.Check).OfType<ProductionChangedCheck>().FirstOrDefault()?.TestGlob;
+
+    // AB#913: glob is that freeze, the one glob "**/<name>" parts are matched in.
+    internal static bool IsRefactorFreeze(string refactorFreezeGlob, string glob)
+        => refactorFreezeGlob is not null && string.Equals(refactorFreezeGlob, glob, StringComparison.Ordinal);
 
     // The FileUnchanged glob the run-start file baseline of a contract that is not add-only is
     // captured for: its first FileUnchanged criterion's, or tests/** when it has none.

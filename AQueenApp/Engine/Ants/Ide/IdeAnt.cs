@@ -1655,11 +1655,18 @@ public sealed class IdeAnt : IExecutionAnt
     private static string ValidWireNames()
         => string.Join(", ", Enum.GetValues<ActionKind>().Select(WireName));
 
+    // AB#913: only the "Clean up code" freeze matches "**/<name>" parts.
+    private static FileBaseline CaptureBaselineGlob(ExecutionContract contract, string workingDir)
+    {
+        var glob = CriteriaEvaluator.BaselineGlobOf(contract);
+        return FileBaseline.Capture(workingDir, glob, anyDepthNames: CriteriaEvaluator.IsRefactorFreeze(CriteriaEvaluator.RefactorFreezeGlobOf(contract), glob));
+    }
+
     internal static FileBaseline CaptureRunStartFiles(ExecutionContract contract, string workingDir)
     {
         var testRoots = TestEditRules.RootsOf(contract);
         return testRoots is null
-            ? FileBaseline.Capture(workingDir, CriteriaEvaluator.BaselineGlobOf(contract))
+            ? CaptureBaselineGlob(contract, workingDir)
             : TestEditRules.CaptureRunStart(workingDir, testRoots);
     }
 
@@ -1900,7 +1907,7 @@ public sealed class IdeAnt : IExecutionAnt
         {
             // A FileUnchangedCheck used as a failure trigger fires when the files HAVE changed.
             if (condition.Trigger is FileUnchangedCheck fileUnchanged
-                && testBaseline.HasChanged(workingDir, fileUnchanged.Glob))
+                && testBaseline.HasChanged(workingDir, fileUnchanged.Glob, anyDepthNames: CriteriaEvaluator.IsRefactorFreeze(CriteriaEvaluator.RefactorFreezeGlobOf(contract), fileUnchanged.Glob)))
             {
                 return true;
             }

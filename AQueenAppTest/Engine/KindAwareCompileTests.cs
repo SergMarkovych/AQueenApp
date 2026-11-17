@@ -160,6 +160,47 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(1, contract.SuccessCriteria.Count(c => c.Check is ProductionChangedCheck));
         }
 
+        // A clean-up excuses no red test, so one started on a red project is refused before any model call.
+        [TestMethod]
+        public async Task Refactor_OnAProjectWithFailingTests_IsRefusedBeforeAnyModelCall()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_root, "cleanup-red"));
+            var (gateway, requests) = Recording(ContractCompilerTests.ValidDraft());
+            var compiler = KindCompiler(gateway, TaskKind.Refactor);
+            var context = new CompileContext
+            {
+                TaskKind = TaskKind.Refactor,
+                Baseline = TestBaseline.FromRun(new Dictionary<string, int>(StringComparer.Ordinal) { ["dotnet test"] = 1 }, ["A.B.Green"], ["A.B.Red", "A.B.AlsoRed"]),
+            };
+
+            // Action
+            var outcome = await compiler.CompileAsync("Clean up the calculator code", dir, Ulid.New(), null, context, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var refused = ContractCompilerTests.AssertOutcome<CompileOutcome.Refused>(outcome);
+            Assert.AreEqual(CompileRefusalCode.TestsFailToday, refused.Code);
+            Assert.AreEqual("2 test(s) fail today. Cleaning up code needs every test passing first: fix them first, or start this as Fix a bug.", refused.Detail);
+            Assert.AreEqual(0, requests.Count);
+        }
+
+        // Trigger 1 is skipped only when the contract holds the planner's production-change check: a
+        // Refactor-kind compile whose planner built no clean-up contract is asked it as before.
+        [TestMethod]
+        public async Task Refactor_WithoutTheProductionCheckInTheContract_IsStillAskedWhatFailsToday()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_root, "cleanup-nocheck"));
+            var (gateway, _) = Recording(ContractCompilerTests.ValidDraft());
+            var compiler = KindCompiler(gateway, TaskKind.FixBug);
+
+            // Action
+            var outcome = await compiler.CompileAsync("Clean up the calculator code", dir, Ulid.New(), null, AmbiguityTriggerTests.Context(green: true) with { TaskKind = TaskKind.Refactor }, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            AmbiguityTriggerTests.AssertClarify(outcome, AmbiguityTrigger.UnverifiableCriterion);
+        }
+
         // Flag off (FixBug) the same draft is asked the ADR-0022 question, worded as before.
         [TestMethod]
         public async Task FixBug_TheSameRefactorDraft_IsStillAskedTheRefactorQuestion()

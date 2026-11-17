@@ -772,6 +772,8 @@ const COMPILE_REFUSALS = {
     fix: 'Edit the goal to say more plainly what should change and how you would know it worked, then start again.' },
   no_new_test_check: { why: "AQueen couldn't find a way for new tests to show the feature works.",
     fix: "Edit the goal to name the behaviour you want, for example 'SAVE10 gives 10% off', then start again." },
+  tests_fail_today: { why: 'Some tests fail today, and cleaning up code needs every test passing first.',
+    fix: 'Fix the failing tests first, or start this task as Fix a bug.' },
 };
 
 // Recorded reasons that need their own words; the code's sentence covers the rest. retry: a

@@ -214,6 +214,7 @@ internal sealed class CriterionCommands
             RunStartFiles = runStartFiles,
             AgentWrites = agentWrites,
             BaselineGlob = TestEditRules.RootsOf(contract) is null ? CriteriaEvaluator.BaselineGlobOf(contract) : null,
+            RefactorFreezeGlob = CriteriaEvaluator.RefactorFreezeGlobOf(contract),
         };
     }
 
@@ -231,6 +232,9 @@ internal sealed class CriterionCommands
     // AB#913: the FileUnchanged glob the run-start file baseline was captured for (IdeAnt); null for
     // an add-only contract, whose baseline is its test-root snapshot.
     public string BaselineGlob { get; private init; }
+
+    // AB#913: the contract's "Clean up code" freeze glob (CriteriaEvaluator.RefactorFreezeGlobOf); null otherwise.
+    public string RefactorFreezeGlob { get; private init; }
 
     private const string NoSnapshot = "the run-start snapshot of the tests is not available, so the files the run added cannot be told apart";
 

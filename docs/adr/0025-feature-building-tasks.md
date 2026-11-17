@@ -1063,39 +1063,48 @@ change, when either of these happens:
    production file must change. The Planner seals the contract: one `FileUnchanged` freeze over the
    discovered test roots, the literal `tests/**` and build, test and analyzer configuration at any
    depth (`**/*.csproj`, `**/*.props`, `**/Directory.Build.*`, `**/*.editorconfig`, `**/nuget.config`,
-   `**/global.json` and the rest of `TestEditRules.IsFrozenBuildConfig`'s set, through a new
-   `**/<name>` glob shape), so a file added, changed or deleted there fails the run, as the in-loop
+   `**/global.json` and the rest of `TestEditRules.IsFrozenBuildConfig`'s set, through a
+   `**/<name>` glob shape that only this freeze opts into; every other glob, drafted or planned,
+   matches as before), so a file added, changed or deleted there fails the run, as the in-loop
    trigger and the dispatch-time forbidden actions do. A drafted freeze the harness one covers is
-   dropped; any other drafted `FileUnchanged` is graded against the run-start manifest of every file
-   (on any run that journals it), since the step-0 file baseline holds only the first freeze's
-   files. The test-edit policy is Frozen whatever was asked, `tests-pass` with
+   dropped; on a clean-up any other drafted `FileUnchanged` is graded against the run-start manifest
+   of every file, since the step-0 file baseline holds only the freeze's files (every other kind
+   grades them as before). The test-edit policy is Frozen whatever was asked, `tests-pass` with
    `RequireBaselineTests`, and the new harness-only `productionChanged` check. A clean-up excuses
    no red test: `CriterionCommands.KeepsBaselineRed` is now "Add a feature" only, so every listed
    run-start test must run and pass. `productionChanged` passes only when a source file (`.cs`,
    `.fs`, `.vb`, `.razor`, `.cshtml`) outside the freeze, that one of the agent's write tools touched
    (the run's compensation log), differs from the run-start manifest of every file, which the run
    now journals for a clean-up too. A changed C# file counts only when its syntax differs ignoring
-   comments and whitespace (Roslyn `AreEquivalent`), or when the log holds no run-start image of it
-   that matches the manifest (then the change is counted); a created one only when it declares a
-   type or member; a deleted one counts. A file written by anything but the agent's tools (a test
+   comments and whitespace (Roslyn `AreEquivalent`) or its directives or `#if`-disabled code differ,
+   or when the log holds no run-start image of it that matches the manifest (then the change is
+   counted); a created one only when it declares a type or member; a deleted one counts. A
+   `.razor` / `.cshtml` file counts when its text differs with whitespace runs collapsed; an F# or VB
+   file only in a repo with a project of that language at the start, and never a created one. A file written by anything but the agent's tools (a test
    run, say) does not count. Otherwise it fails with "No production file changed, so nothing was
    cleaned up." A drafted `productionChanged` is sent back like a drafted `existingFilesUnchanged`. On a
    clean-up compile these planner checks cover the refactor deliverable, so the ADR-0022 "This
    reads as a refactor" question is not asked; neither is the already-green question (a clean-up
    starts green by design), and the owner gets the product questions an "Add a feature" compile
-   gets. A clean-up in a folder whose only test project sits at the root with no
+   gets. A clean-up compile whose run-start tests already fail is refused before any model call
+   (`tests_fail_today`, "{n} test(s) fail today. Cleaning up code needs every test passing first:
+   fix them first, or start this as Fix a bug."), since it could only spend its budget. A clean-up
+   in a folder whose only test project sits at the root with no
    `tests/` folder is refused (its tests cannot be told from the code). `ITaskKindProposer`
    proposes the kind from the goal and the folder's facts, first match wins: an empty folder is "not
    yet"; a folder with no .NET project gets no kind; red tests the goal is about (it names a red
-   test's class or method of 4 letters or more, or says fix, failing, fails or broken) give "Fix a
-   bug"; the compiler's own refactor terms or "clean up" give "Clean up code"; anything else "Add a
-   feature"; each with its reason; nothing calls it yet (the
+   test's class or method of 4 letters or more, or says fix, failing, fails, broken, bug or bugs)
+   give "Fix a bug"; on a project with no red test, the compiler's own refactor terms or "clean up"
+   give "Clean up code"; anything else "Add a feature"; each with its reason; nothing calls it yet (the
    preview job, AB#916, will). With the flag on, a folder holding nothing but `.git` counts as empty
    (`Planner.IsEmptyFolder`), and the run start refuses it with "This folder is empty. Starting a
    new app here isn't available yet; open a folder that already has a .NET project." (`ERRRUN031`).
    Flag-off wording is unchanged, `.git`-only included. Not built yet: the D2 table's "judge at
    threshold" for a clean-up, and the live FR1 bench run. An escalated run's delegate writes
-   outside the compensation log, so its edits do not count as a production change.
+   outside the compensation log, so its edits do not count as a production change. Project files
+   other than `.csproj`, `.fsproj`, `.vbproj` and `.proj` (`*.shproj`, `*.sqlproj`, ...) are not in the
+   freeze glob, though the production-change check never counts them. The production-change proof is
+   syntactic, not semantic: an inserted `;` or redundant parentheses still counts as a change.
 
    *As built (AB#914, 2026-11-08), pre-existing red tests, "Add a feature" with the flag on
    only (the run's sealed kind; `CriterionCommands.KeepsBaselineRed` is "Add a feature only" since AB#913):* the
