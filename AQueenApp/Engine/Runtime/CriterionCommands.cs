@@ -396,7 +396,7 @@ internal sealed class CriterionCommands
     // that carries a red name (FullyQualifiedName is the Class.Method; a bare or display name
     // matches none). Null when it cannot be built safely: no run-start failed results, a command
     // that sets its own filter or passes arguments on to the runner ("--"), a red result with no
-    // name a filter can hold, or too many names.
+    // name a filter can hold, too many names, or a name that passed at start.
     internal static string ExcludingRed(string command, CriterionRun startRun, IReadOnlySet<string> red)
     {
         if (string.IsNullOrWhiteSpace(command)
@@ -423,7 +423,10 @@ internal sealed class CriterionCommands
             names.UnionWith(filterable);
         }
 
-        return names.Count is 0 or > MaxExcludedTests
+        // The filter compares names ignoring case: it must not leave out a test that passed at start
+        // (a red data row's method with green rows, a display name equal to a green test's name).
+        var passedAtStart = (startRun.PassedTests ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return names.Count is 0 or > MaxExcludedTests || names.Any(passedAtStart.Contains)
             ? null
             : $"{command} --filter \"{string.Join('&', names.Select(n => "FullyQualifiedName!=" + n))}\"";
     }

@@ -1056,7 +1056,8 @@ change, when either of these happens:
    (`--filter "FullyQualifiedName!=..."`, `ExcusedExitRefusalAsync`) exits as expected. That last
    run is what the excuse rests on: test code can rewrite a TRX (AB#901), but not the exit code
    of the process the host started. A command that sets its own filter or passes runner
-   arguments (`--`), or a red result with no name a filter can hold, is not excused; any new
+   arguments (`--`), a red result with no name a filter can hold, or a filter that would leave out
+   a name that passed at start (compared ignoring case, as the filter does), is not excused; any new
    failure fails as before. The agent's first
    message names those tests as not part of the task, to be left as they are; the
    existing-tests-unchanged rule still forbids editing them. The `feature.proof` event carries

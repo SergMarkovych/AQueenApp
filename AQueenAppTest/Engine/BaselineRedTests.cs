@@ -223,6 +223,24 @@ namespace AQueen.Tests.Engine
             Assert.IsNull(excluding);
         }
 
+        // A red row of a theory with a green row: filtering out its method would leave the green row
+        // unchecked, even when the run now fails only another red test. Names compare ignoring case.
+        [TestMethod]
+        [DataRow("NS.C.Foo")]
+        [DataRow("ns.c.foo")]
+        public void ExcludingRed_ANameThatPassedAtStart_CannotBeFiltered(string passedName)
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 3, [], ["NS.C.Foo(x: B)", passedName], [], FailedResults: [["NS.C.Foo(x: A)", "NS.C.Foo"], ["NS.R.Red"]]);
+            var red = new HashSet<string>(["NS.C.Foo(x: A)", "NS.R.Red"], StringComparer.Ordinal);
+
+            // Act
+            var excluding = CriterionCommands.ExcludingRed("dotnet test", start, red);
+
+            // Assert
+            Assert.IsNull(excluding);
+        }
+
         [TestMethod]
         public void ExcludingRed_ARedResultWithNoNameAFilterCanHold_CannotBeFiltered()
         {
