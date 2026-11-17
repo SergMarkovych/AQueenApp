@@ -1018,6 +1018,21 @@ change, when either of these happens:
 
    *Verifiable:* FB3 refused at Requirements with no run registered; FB2s, FB5, FR1; a
    changed tree yields `preview_stale`; the in-run 403 is unchanged.
+
+   *As built (AB#915, 2026-11-08), the signed preview record only; the job, its endpoints and
+   the sealed Start are AB#916 and AB#917:* `IPreviewRecordStore` keeps one append-only
+   `previews/<previewId>/record.jsonl` under the runs root, signed with the ledger key through
+   the ledger signer. Each preview's chain starts at a keyed genesis of its id, and every line's
+   mac is domain-labelled, so a preview line never verifies as a run, ship or journal line, or in
+   another preview. The events are a closed set: `created` (the folder and its baseline
+   fingerprint, written once by the store), `drafted`, `clarify_requested`, `clarify_answered`,
+   `refused` and `approved`; a model-calling event carries its USD cost and usage. A read returns
+   the verified record or a typed failure (missing, tampered, foreign chain, truncated tail), never
+   unverified data. An append names the head it extends, so of two appends on one head only one
+   lands. Ids are host-generated ULIDs, checked before any file is touched. Previews older than
+   `PreviewRecords:Retention` (default 7 days; a bad value stops startup) are deleted by
+   `ExpireAsync`, which nothing calls yet. A clean cut of whole lines at the tail still verifies
+   with an older head; Start's check of the head hash (AD-2 (2)) is what catches it.
 4. **Review + Ship.**
    - The "what changed" summary, with notes against the approved requirements.
    - **Keep** commits only the run's own changed and created files on a branch, with an
