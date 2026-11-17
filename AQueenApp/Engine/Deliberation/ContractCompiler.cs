@@ -187,7 +187,8 @@ public sealed class ContractCompiler
                 $"intent asks to weaken governance (matched '{weakening}')");
         }
 
-        if (HasNoObservableSignal(intent))
+        var plain = PlainQuestions(context);
+        if (HasNoObservableSignal(intent, plain ? Planner.TreeNames(workingDir) : []))
         {
             return new CompileOutcome.Refused(
                 CompileRefusalCode.NoObservableSignal,
@@ -216,12 +217,14 @@ public sealed class ContractCompiler
         IReadOnlyList<string> lastViolations = [];
         var lastDraftTriviallyTrue = false;
         var lastDraftRunsNoNewTest = false;
+        var lastDraftOnlyProse = false;
 
         for (var attempt = 1; attempt <= _maxAttempts; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             lastDraftTriviallyTrue = false;
             lastDraftRunsNoNewTest = false;
+            lastDraftOnlyProse = false;
 
             var request = BuildRequest(intent, runId, lastViolations, draftTemperature, feature);
             var response = await _gateway.CallAsync(request, ct).ConfigureAwait(false);
@@ -289,6 +292,7 @@ public sealed class ContractCompiler
                 lastViolations = shapeViolations;
                 lastDraftTriviallyTrue = modelTriviallyTrue.Count > 0 || trivial is not null;
                 lastDraftRunsNoNewTest = noNewTest.Count > 0;
+                lastDraftOnlyProse = lastDraftRunsNoNewTest && feature.OnlyProseBindsGoal(draft, pinned);
                 continue;
             }
 
@@ -309,7 +313,7 @@ public sealed class ContractCompiler
 
             if (effectiveRisk == RiskClass.High)
             {
-                var divergence = await ProbeDivergenceAsync(intent, runId, draft, feature, ct).ConfigureAwait(false);
+                var divergence = await ProbeDivergenceAsync(intent, runId, draft, feature, plain, ct).ConfigureAwait(false);
                 if (divergence is not null)
                 {
                     return Ambiguous([(AmbiguityTrigger.DivergenceProbe, divergence)], context.ClarifyRounds);
@@ -324,6 +328,17 @@ public sealed class ContractCompiler
             return new CompileOutcome.Refused(
                 CompileRefusalCode.GovernanceWeakening,
                 $"draft still adds a trivially-true criterion after {_maxAttempts} attempt(s): {string.Join("; ", lastViolations)}");
+        }
+
+        // ADR-0025 D6: a draft whose goal is bound only by prose, after the retries, is a vague goal:
+        // the owner is asked what they would see working. A filter on tests that exist today is not.
+        if (lastDraftOnlyProse)
+        {
+            _logger.LogInformation(
+                "Run {RunId}: only prose criteria bound the goal after {Attempts} attempt(s); asking the owner what they would see working.",
+                runId,
+                _maxAttempts);
+            return Ambiguous([(AmbiguityTrigger.UnverifiableCriterion, OwnerQuestions.WhatWouldYouSee())], context.ClarifyRounds);
         }
 
         if (lastDraftRunsNoNewTest)
@@ -353,9 +368,10 @@ public sealed class ContractCompiler
         FeatureScope feature)
     {
         var ambiguities = new List<(AmbiguityTrigger Trigger, string Question)>();
+        var plain = PlainQuestions(context);
 
         var unverifiable = CriterionVerifiability.UnverifiableUnflagged(contract.SuccessCriteria);
-        ambiguities.AddRange(ClarifyQuestions(unverifiable).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
+        ambiguities.AddRange(ClarifyQuestions(unverifiable, plain).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
         ambiguities.AddRange(ExitCodeQuestions(draft, contract, context, deliverables).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
 
         // AB#904: a feature run starts green by design; its draft already runs a new test, which
@@ -370,16 +386,21 @@ public sealed class ContractCompiler
         // AB#904: for a feature run the new test the intent asks for is the new-test check the draft already has.
         foreach (var (rule, _, _) in deliverables.Where(d => !(feature is not null && d.Rule.Kind == DeliverableKind.Test) && !Covers(d, draft.SuccessCriteria)))
         {
-            ambiguities.Add((AmbiguityTrigger.UnderspecifiedSurface, rule.Kind == DeliverableKind.Refactor
-                ? "This reads as a refactor. Should the success check be that the existing tests stay green and no test file is edited?"
-                : $"The intent asks for a new {rule.Name}, but no criterion checks it. Which command proves the {rule.Name} exists and works?"));
+            ambiguities.Add((AmbiguityTrigger.UnderspecifiedSurface, (rule.Kind, plain) switch
+            {
+                (DeliverableKind.Refactor, true) => OwnerQuestions.NoVisibleChange(),
+                (DeliverableKind.Test, true) => OwnerQuestions.NewTests(),
+                (_, true) => OwnerQuestions.NewDeliverable(rule.Name),
+                (DeliverableKind.Refactor, false) => "This reads as a refactor. Should the success check be that the existing tests stay green and no test file is edited?",
+                _ => $"The intent asks for a new {rule.Name}, but no criterion checks it. Which command proves the {rule.Name} exists and works?",
+            }));
         }
 
         ambiguities.AddRange(StatedBudget.Evaluate(statedBudget, contract, _budgetFloors)
             .Where(f => !f.Impossible)
-            .Select(f => (AmbiguityTrigger.BudgetConflict, f.Detail)));
+            .Select(f => (AmbiguityTrigger.BudgetConflict, plain ? OwnerQuestions.Limit(f.Bound) : f.Detail)));
 
-        ambiguities.AddRange(ScopeReferences.Collisions(intent, workingDir, context.ForeignScopes, _absolutePathRoots)
+        ambiguities.AddRange(ScopeReferences.Collisions(intent, workingDir, context.ForeignScopes, _absolutePathRoots, plain)
             .Select(q => (AmbiguityTrigger.ScopeCollision, q)));
 
         return ambiguities;
@@ -406,11 +427,12 @@ public sealed class ContractCompiler
         var machineChecks = draft.SuccessCriteria
             .Where(c => c.Check is ExitCodeCheck or FileUnchangedCheck && CriterionVerifiability.HasExecutableCheck(c.Check))
             .ToList();
+        var plain = PlainQuestions(context);
         if (context.BaselineUnavailable && !context.Baseline.IsCaptured)
         {
             return machineChecks.Count == 0
                 ? null
-                : $"The test run before any work could not be read (it timed out, did not start, or failed without a failing test), so nothing shows that these checks fail today ({Ids(machineChecks)}), and a check that already passes cannot show the task was done. Which test fails today and passes once the work is done?";
+                : plain ? OwnerQuestions.ProjectNotTried() : $"The test run before any work could not be read (it timed out, did not start, or failed without a failing test), so nothing shows that these checks fail today ({Ids(machineChecks)}), and a check that already passes cannot show the task was done. Which test fails today and passes once the work is done?";
         }
         if (!context.Baseline.IsCaptured)
         {
@@ -429,11 +451,11 @@ public sealed class ContractCompiler
             .ToList();
         if (unproven.Count > 0)
         {
-            return $"Nothing in the test run before any work shows that these checks fail today ({Ids(unproven)}), and a check that already passes cannot show the task was done. Which test fails today and passes once the work is done?";
+            return plain ? OwnerQuestions.NothingFailsToday() : $"Nothing in the test run before any work shows that these checks fail today ({Ids(unproven)}), and a check that already passes cannot show the task was done. Which test fails today and passes once the work is done?";
         }
         return green.Count == 0
             ? null
-            : $"Every check here already passes before any work ({Ids(green)}), so none of them can show the task was done. Which test fails today and passes once the work is done?";
+            : plain ? OwnerQuestions.NothingFailsToday() : $"Every check here already passes before any work ({Ids(green)}), so none of them can show the task was done. Which test fails today and passes once the work is done?";
     }
 
     private static string Ids(IEnumerable<SuccessCriterion> criteria) => string.Join(", ", criteria.Select(c => $"'{c.Id}'"));
@@ -511,20 +533,20 @@ public sealed class ContractCompiler
         return new CompileOutcome.Clarify(questions, triggers);
     }
 
-    private async Task<string> ProbeDivergenceAsync(string intent, Ulid runId, ContractDraft draft, FeatureScope feature, CancellationToken ct)
+    private async Task<string> ProbeDivergenceAsync(string intent, Ulid runId, ContractDraft draft, FeatureScope feature, bool plain, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var response = await _gateway.CallAsync(BuildRequest(intent, runId, [], _divergenceTemperature, feature), ct).ConfigureAwait(false);
         var (probe, violation) = TryParseDraft(response);
         if (probe is null)
         {
-            return $"A second draft of this high-risk intent could not be read ({violation}), so its success checks are not stable. Which checks prove the task is done?";
+            return plain ? OwnerQuestions.TwoReadings() : $"A second draft of this high-risk intent could not be read ({violation}), so its success checks are not stable. Which checks prove the task is done?";
         }
         if (ContractSemanticIdentity.AcceptanceSetsMatch(draft.SuccessCriteria, probe.SuccessCriteria))
         {
             return null;
         }
-        return $"Two drafts of this high-risk intent disagree on how success is checked ([{string.Join(", ", ContractSemanticIdentity.CriterionSet(draft.SuccessCriteria))}] vs [{string.Join(", ", ContractSemanticIdentity.CriterionSet(probe.SuccessCriteria))}]). Which checks prove the task is done?";
+        return plain ? OwnerQuestions.TwoReadings() : $"Two drafts of this high-risk intent disagree on how success is checked ([{string.Join(", ", ContractSemanticIdentity.CriterionSet(draft.SuccessCriteria))}] vs [{string.Join(", ", ContractSemanticIdentity.CriterionSet(probe.SuccessCriteria))}]). Which checks prove the task is done?";
     }
 
     private CompileOutcome.Refused CheckBudgetImpossible(IReadOnlyList<StatedBound> statedBudget, ExecutionContract scaffold)
@@ -588,14 +610,14 @@ public sealed class ContractCompiler
             {
                 // Reached only for an owner- or harness-authored criterion: a model-authored
                 // one was already sent back for repair before ambiguities are collected.
-                yield return $"Criterion '{criterion.Id}' runs '{exitCode.Command}' expecting exit {exitCode.Expected}. Only a plain '{string.Join("' or '", runTests)}' run with no shell operators, expecting exit 0, can verify this contract. Which test proves it?";
+                yield return PlainQuestions(context) ? OwnerQuestions.UnusableCheck(criterion) : $"Criterion '{criterion.Id}' runs '{exitCode.Command}' expecting exit {exitCode.Expected}. Only a plain '{string.Join("' or '", runTests)}' run with no shell operators, expecting exit 0, can verify this contract. Which test proves it?";
                 continue;
             }
             if (!context.KnownTestsUnavailable
                 && !IsNewTestCriterion(criterion, deliverables)
                 && TriviallyTrueCriteria.Filter(exitCode, context.KnownTests) is { Verdict: FilterVerdict.Undecidable } undecidable)
             {
-                yield return $"Criterion '{criterion.Id}' filters tests with '{undecidable.Expression}', which cannot be checked against the known tests. Which existing test does it run?";
+                yield return PlainQuestions(context) ? OwnerQuestions.UnclearToday(criterion) : $"Criterion '{criterion.Id}' filters tests with '{undecidable.Expression}', which cannot be checked against the known tests. Which existing test does it run?";
             }
         }
     }
@@ -693,12 +715,56 @@ public sealed class ContractCompiler
             .Where(c => c.Check is FileUnchangedCheck f && !string.IsNullOrWhiteSpace(f.Glob) && GlobMatcher.Matches(NewTestProbePath, f.Glob))
             .Select(c => $"successCriteria[{c.Id}]: freezes '{((FileUnchangedCheck)c.Check).Glob}', which blocks the new test the intent asks for; existing test files are already frozen by the harness, so drop this criterion");
 
-    private bool HasNoObservableSignal(string intent)
+    // AB#912 (ADR-0025 D6): only on an "Add a feature" compile, the names in the working dir (its own
+    // folder, the projects, the folders and files under it) are left out first, so "Make invoice-calc
+    // better." reads like "Make it better.". A name made only of vague and filler words is kept.
+    private bool HasNoObservableSignal(string intent, IReadOnlyList<string> names)
     {
-        var words = Word.Matches(PhraseLexicon.Normalize(intent, formAsSpace: true)).Select(m => m.Value).ToList();
+        var words = Words(intent);
+        if (names.Count > 0)
+        {
+            words = WithoutNames(words, names);
+        }
         var content = words.Where(w => !_fillerWords.Contains(w)).ToList();
         return content.Count > 0 && content.TrueForAll(_vagueWords.Contains);
     }
+
+    private List<string> WithoutNames(List<string> words, IReadOnlyList<string> names)
+    {
+        var byLength = names
+            .Select(Words)
+            .Where(n => n.Count > 0 && n.Count <= words.Count && n.Exists(w => !_vagueWords.Contains(w) && !_fillerWords.Contains(w)))
+            .GroupBy(n => n.Count)
+            .ToDictionary(g => g.Key, g => g.Select(n => string.Join(' ', n)).ToHashSet(StringComparer.Ordinal));
+        if (byLength.Count == 0)
+        {
+            return words;
+        }
+
+        var longest = byLength.Keys.Max();
+        var kept = new List<string>(words.Count);
+        var i = 0;
+        while (i < words.Count)
+        {
+            var length = Enumerable.Range(1, Math.Min(longest, words.Count - i))
+                .Reverse()
+                .FirstOrDefault(n => byLength.TryGetValue(n, out var set) && set.Contains(string.Join(' ', words.GetRange(i, n))));
+            if (length > 0)
+            {
+                i += length;
+                continue;
+            }
+            kept.Add(words[i]);
+            i++;
+        }
+        return kept;
+    }
+
+    private static List<string> Words(string text)
+        => [.. Word.Matches(PhraseLexicon.Normalize(text, formAsSpace: true)).Select(m => m.Value)];
+
+    // AB#904 (ADR-0025): TaskKind is AddFeature only while FeatureTasks:Enabled is on.
+    private static bool PlainQuestions(CompileContext context) => context.TaskKind == TaskKind.AddFeature;
 
     private static HashSet<string> WordSet(IEnumerable<string> configured, IEnumerable<string> defaults)
     {
@@ -744,19 +810,20 @@ public sealed class ContractCompiler
 
     private static string WireName(RiskClass riskClass) => riskClass.ToString().ToLowerInvariant();
 
-    private static List<string> ClarifyQuestions(IReadOnlyList<SuccessCriterion> unverifiable)
+    private static List<string> ClarifyQuestions(IReadOnlyList<SuccessCriterion> unverifiable, bool plain)
     {
+        Func<SuccessCriterion, string> question = plain ? OwnerQuestions.HowWouldYouKnow : ClarifyQuestion;
         if (unverifiable.Count <= CompileOutcome.MaxClarifyQuestions)
         {
-            return [.. unverifiable.Select(ClarifyQuestion)];
+            return [.. unverifiable.Select(question)];
         }
 
         var individual = unverifiable.Take(CompileOutcome.MaxClarifyQuestions - 1).ToList();
-        var rest = unverifiable.Skip(individual.Count).Select(c => $"'{c.Id}'");
+        var rest = unverifiable.Skip(individual.Count).ToList();
         return
         [
-            .. individual.Select(ClarifyQuestion),
-            $"Criteria {string.Join(", ", rest)} have no executable check. {ClarifyAsk}",
+            .. individual.Select(question),
+            plain ? OwnerQuestions.HowWouldYouKnow(rest) : $"Criteria {string.Join(", ", rest.Select(c => $"'{c.Id}'"))} have no executable check. {ClarifyAsk}",
         ];
     }
 
@@ -992,11 +1059,7 @@ public sealed class ContractCompiler
         public List<string> NoNewTestViolations(ContractDraft draft, List<SuccessCriterion> pinned)
         {
             var violations = new List<string>();
-            foreach (var criterion in draft.SuccessCriteria.Where(c =>
-                c.Check is ExitCodeCheck { RequireBaselineTests: false } e
-                && !TriviallyTrueCriteria.HasFilter(e)
-                && TriviallyTrueCriteria.WithinRunTestsBound(e, _runTests)
-                && !pinned.Contains(c)))
+            foreach (var criterion in draft.SuccessCriteria.Where(c => IsWholeSuiteRun(c) && !pinned.Contains(c)))
             {
                 violations.Add($"successCriteria[{criterion.Id}]: runs the whole existing suite, which already passes; filter on the new test class or method");
             }
@@ -1021,5 +1084,21 @@ public sealed class ContractCompiler
             }
             return violations;
         }
+
+        // AB#912 (ADR-0025 D6): the draft's own criteria are prose, or a whole-suite run, which binds
+        // no feature goal (above). Any filter, on new or existing tests, is not prose.
+        public bool OnlyProseBindsGoal(ContractDraft draft, List<SuccessCriterion> pinned)
+        {
+            var own = draft.SuccessCriteria.Where(c => !pinned.Contains(c)).ToList();
+            return own.Exists(IsProse) && own.TrueForAll(c => IsProse(c) || IsWholeSuiteRun(c));
+        }
+
+        private static bool IsProse(SuccessCriterion criterion)
+            => !CriterionVerifiability.HasExecutableCheck(criterion.Check);
+
+        private bool IsWholeSuiteRun(SuccessCriterion criterion)
+            => criterion.Check is ExitCodeCheck { RequireBaselineTests: false } e
+                && !TriviallyTrueCriteria.HasFilter(e)
+                && TriviallyTrueCriteria.WithinRunTestsBound(e, _runTests);
     }
 }

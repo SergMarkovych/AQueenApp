@@ -1557,6 +1557,56 @@ namespace AQueen.Tests.Engine
             }
         }
 
+        // AB#912 (ADR-0025 D6): after the retries, a goal bound only by prose is a product question
+        // to the owner, not a refusal.
+        [TestMethod]
+        public async Task Live_AddFeature_ProseOnlyAfterTheRetries_AsksTheOwnerAProductQuestion()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "fb2"));
+            var draft = new JsonObject
+            {
+                ["goal"] = "Add discount codes to Invoice.Total",
+                ["successCriteria"] = new JsonArray
+                {
+                    new JsonObject { ["id"] = "c-clear", ["description"] = "discount codes work for the shop owner", ["proseOnly"] = true },
+                },
+            };
+            var harness = FeatureHarness(Script(draft), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature));
+
+            // Capture
+            await Assert.ThrowsExactlyAsync<ClarifyTimedOutException>(
+                () => harness.Queen.RunAsync(Ulid.New(), FeatureFb2Tests.Goal, dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(3, harness.Gateway.Calls(CompilerActor), "each draft was sent back first");
+            Assert.IsFalse(harness.Ant.Invoked);
+            var sent = harness.Comms.Sent.Single().Text;
+            StringAssert.Contains(sent, OwnerQuestions.WhatWouldYouSee());
+            foreach (var banned in new[] { "command", "filter", "dotnet", "exit code", "prose-only", "FullyQualifiedName" })
+            {
+                Assert.IsFalse(sent.Contains(banned, StringComparison.OrdinalIgnoreCase), $"'{banned}' in: {sent}");
+            }
+        }
+
+        [TestMethod]
+        public async Task Live_AddFeature_Fb3_IsRefusedNoObservableSignal_BeforeAnyModelCall()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_runsRoot, "invoice-calc"));
+            var harness = FeatureHarness(Script(Fb2Draft()), FeatureTestEditPolicyTests.Policy(TaskKind.AddFeature));
+
+            // Capture
+            var refused = await Assert.ThrowsExactlyAsync<ContractRefusedException>(
+                () => harness.Queen.RunAsync(Ulid.New(), "Make SampleProject better.", dir, null, CancellationToken.None)).ConfigureAwait(false);
+
+            // Assert
+            Assert.AreEqual(CompileRefusalCode.NoObservableSignal, refused.Code);
+            Assert.AreEqual(0, harness.Gateway.Calls(CompilerActor));
+            Assert.IsFalse(harness.Ant.Invoked);
+            Assert.AreEqual(0, harness.Comms.Sent.Count, "a refusal asks nothing");
+        }
+
         // ADR-0025 D7: under Live with the flag off, ADR-0022 behaves exactly as built. A fix-bug
         // run on a server with the flag on compiles the same way.
         [TestMethod]

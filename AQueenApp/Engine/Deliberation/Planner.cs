@@ -768,6 +768,49 @@ public sealed class Planner
         }
     }
 
+    private const int MaxTreeNames = 5000;
+
+    // AB#912 (ADR-0025 D6): the names a goal may use for this project: the working dir's own folder
+    // name, then each folder and file under it (a file also by its name without the extension),
+    // outside NotProjectDirs and links, up to MaxTreeNames entries. What cannot be read is skipped.
+    internal static List<string> TreeNames(string workingDir)
+    {
+        var names = new List<string>();
+        var folder = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir)));
+        if (!string.IsNullOrEmpty(folder))
+        {
+            names.Add(folder);
+        }
+
+        try
+        {
+            var entries = new FileSystemEnumerable<string>(workingDir, (ref FileSystemEntry entry) => entry.FileName.ToString(),
+                new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint })
+            {
+                ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory || !NotProjectDirs.Contains(entry.FileName.ToString()),
+                ShouldRecursePredicate = (ref FileSystemEntry entry) => !NotProjectDirs.Contains(entry.FileName.ToString()),
+            };
+            foreach (var name in entries.Take(MaxTreeNames))
+            {
+                names.Add(name);
+                var stem = Path.GetFileNameWithoutExtension(name);
+                if (stem.Length > 0 && stem.Length < name.Length)
+                {
+                    names.Add(stem);
+                }
+            }
+        }
+        catch (IOException)
+        {
+            return names;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return names;
+        }
+        return names;
+    }
+
     private static bool IsDotNetProjectFile(ReadOnlySpan<char> fileName)
         => IsCsproj(fileName)
             || fileName.EndsWith(".sln", StringComparison.OrdinalIgnoreCase)
