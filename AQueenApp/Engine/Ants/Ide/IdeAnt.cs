@@ -359,6 +359,17 @@ public sealed class IdeAnt : IExecutionAnt
 
     private const string RunStartFilesKind = RunStartTree.ManifestKind;
 
+    // AB#913: a "Clean up code" contract, which grades its production change against the manifest.
+    private static bool GradesProductionChange(ExecutionContract contract)
+        => contract.SuccessCriteria.Any(c => c.Check is ProductionChangedCheck);
+
+    // AB#913: the manifest a criterion is graded against after the loop; null for a contract that
+    // grades none (nothing is read or journaled for it).
+    private static async Task<IReadOnlyDictionary<string, string>?> GradedRunStartFilesAsync(RunJournalContext journal, ExecutionContract contract, CancellationToken ct)
+        => GradesProductionChange(contract)
+            ? await RunStartFilesAsync(journal, contract.Environment.WorkingDir, ct).ConfigureAwait(false)
+            : null;
+
     // AB#875: the step-0 manifest, replayed when journaled, captured only before the run starts.
     private static async Task<IReadOnlyDictionary<string, string>?> RunStartFilesAsync(RunJournalContext journal, string workingDir, CancellationToken ct)
     {
@@ -525,7 +536,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(journal, contract, ct).ConfigureAwait(false), kind);
+        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(journal, contract, ct).ConfigureAwait(false), kind, await GradedRunStartFilesAsync(journal, contract, ct).ConfigureAwait(false));
         var criteria = await EvaluateCriteriaAsync(contract, liveCommands, testBaseline, workingDir, feature is not null, ct).ConfigureAwait(false);
         feature?.TrackAfterLoop(liveCommands);
 
@@ -627,7 +638,7 @@ public sealed class IdeAnt : IExecutionAnt
                 ct)
             .ConfigureAwait(false);
         var testBaseline = FileBaseline.FromHashes(baselineHashes);
-        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(escalationJournal, contract, ct).ConfigureAwait(false), kind);
+        var liveCommands = LiveCriterionCommands(contract, verify.ExitCode, suiteBaseline, TestEditSnapshot.From(contract, testBaseline), await AssemblyHookGateAsync(escalationJournal, contract, ct).ConfigureAwait(false), kind, await GradedRunStartFilesAsync(escalationJournal, contract, ct).ConfigureAwait(false));
         var criteria = await EvaluateCriteriaAsync(contract, liveCommands, testBaseline, workingDir, feature is not null, ct).ConfigureAwait(false);
         feature?.TrackAfterLoop(liveCommands);
 
@@ -717,10 +728,12 @@ public sealed class IdeAnt : IExecutionAnt
         // whose expected test ids are listed on that rebuilt tree. Only those runs, so every other
         // run's journal is unchanged. A run that started before this capture existed has none,
         // and its red half (its reference grade) is unavailable rather than taken from the tree
-        // it edited.
-        if (feature is not null || contract.SuccessCriteria.Any(c => c.Check is ReferenceTestsCheck))
+        // it edited. AB#913: so does a "Clean up code" run, whose production change is graded
+        // against it.
+        IReadOnlyDictionary<string, string>? runStartFiles = null;
+        if (feature is not null || contract.SuccessCriteria.Any(c => c.Check is ReferenceTestsCheck) || GradesProductionChange(contract))
         {
-            var runStartFiles = await RunStartFilesAsync(journal, workingDir, ct).ConfigureAwait(false);
+            runStartFiles = await RunStartFilesAsync(journal, workingDir, ct).ConfigureAwait(false);
             if (feature is not null)
             {
                 feature.RunStartFiles = runStartFiles;
@@ -754,7 +767,7 @@ public sealed class IdeAnt : IExecutionAnt
 
         // AB#881: the tree generation lastTestExitCode was recorded at.
         var lastTestExitCodeGeneration = treeGeneration.Value;
-        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks, prompts.Kind);
+        var criterionCommands = JournaledCriterionCommands(journal, contract, 0, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks, prompts.Kind, runStartFiles);
         feature?.Track(criterionCommands);
 
         var observation = BuildObservation(lastTestExitCode, start.Output ?? string.Empty, currentStep: 0);
@@ -1194,7 +1207,7 @@ public sealed class IdeAnt : IExecutionAnt
             // command runs no longer describe it.
             if (!IsReadOnlyAction(action.Kind))
             {
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks, prompts.Kind);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks, prompts.Kind, runStartFiles);
                 feature?.Track(criterionCommands);
             }
 
@@ -1226,7 +1239,7 @@ public sealed class IdeAnt : IExecutionAnt
                     .ConfigureAwait(false);
                 lastTestExitCode = verifyResult.ExitCode;
                 lastTestExitCodeGeneration = treeGeneration.Value;
-                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks, prompts.Kind);
+                criterionCommands = JournaledCriterionCommands(journal, contract, step, (lastTestExitCode, lastTestExitCodeGeneration), CriterionRunTimeout, suiteBaseline, treeGeneration, testEdits, hooks, prompts.Kind, runStartFiles);
                 feature?.Track(criterionCommands);
                 var rulePass = await CriteriaEvaluator.PassesAsync(verificationRule.Check, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false);
                 verification = new Verification(
@@ -1642,24 +1655,19 @@ public sealed class IdeAnt : IExecutionAnt
     private static string ValidWireNames()
         => string.Join(", ", Enum.GetValues<ActionKind>().Select(WireName));
 
+    // AB#913: only the "Clean up code" freeze matches "**/<name>" parts.
+    private static FileBaseline CaptureBaselineGlob(ExecutionContract contract, string workingDir)
+    {
+        var glob = CriteriaEvaluator.BaselineGlobOf(contract);
+        return FileBaseline.Capture(workingDir, glob, anyDepthNames: CriteriaEvaluator.IsRefactorFreeze(CriteriaEvaluator.RefactorFreezeGlobOf(contract), glob));
+    }
+
     internal static FileBaseline CaptureRunStartFiles(ExecutionContract contract, string workingDir)
     {
         var testRoots = TestEditRules.RootsOf(contract);
         return testRoots is null
-            ? FileBaseline.Capture(workingDir, FindFileUnchangedGlob(contract))
+            ? CaptureBaselineGlob(contract, workingDir)
             : TestEditRules.CaptureRunStart(workingDir, testRoots);
-    }
-
-    private static string FindFileUnchangedGlob(ExecutionContract contract)
-    {
-        foreach (var criterion in contract.SuccessCriteria)
-        {
-            if (criterion.Check is FileUnchangedCheck fileUnchanged)
-            {
-                return fileUnchanged.Glob;
-            }
-        }
-        return "tests/**";
     }
 
     // AB#43: read-only actions cannot mutate state, so absence of a
@@ -1762,7 +1770,8 @@ public sealed class IdeAnt : IExecutionAnt
         TreeGeneration generation,
         TestEditSnapshot testEdits,
         AssemblyHookGate? hooks,
-        TaskKind kind)
+        TaskKind kind,
+        IReadOnlyDictionary<string, string>? runStartFiles)
     {
         var workingDir = contract.Environment.WorkingDir;
         var madeAt = generation.Value;
@@ -1791,8 +1800,15 @@ public sealed class IdeAnt : IExecutionAnt
                     t => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits).WithHooks(hooks), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
-        }, generation, testExitCode.Generation, oldSuite, kind);
+        }, generation, testExitCode.Generation, oldSuite, kind, runStartFiles, AgentWritesOf(contract));
     }
+
+    // AB#913: what the agent's write tools touched (the compensation log's first entry per path), read
+    // at grading time, for a contract that grades a production change; null for every other.
+    private Func<CancellationToken, Task<IReadOnlyDictionary<string, CompensationEntry>>>? AgentWritesOf(ExecutionContract contract)
+        => GradesProductionChange(contract)
+            ? async t => await RunStartTree.FirstLoggedAsync(_runStore, contract.RunId, t).ConfigureAwait(false)
+            : null;
 
     // AB#766: the run's latest run-start capture (one per point; the Live compile may have made
     // several), or a fresh one before any edit. The tests are listed only when a criterion is
@@ -1808,7 +1824,7 @@ public sealed class IdeAnt : IExecutionAnt
             ct);
 
     // Terminal re-verify and escalation run after the loop, bounded by the cap alone.
-    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite, TestEditSnapshot testEdits, AssemblyHookGate? hooks, TaskKind kind)
+    private CriterionCommands LiveCriterionCommands(ExecutionContract contract, int? testExitCode, TestSuiteBaseline suite, TestEditSnapshot testEdits, AssemblyHookGate? hooks, TaskKind kind, IReadOnlyDictionary<string, string>? runStartFiles)
     {
         var workingDir = contract.Environment.WorkingDir;
         var testRoots = TestEditRules.RootsOf(contract);
@@ -1818,7 +1834,9 @@ public sealed class IdeAnt : IExecutionAnt
             oldSuite: testRoots is null
                 ? null
                 : (command, token) => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, hooks, _criterionRunTimeout, token),
-            kind: kind);
+            kind: kind,
+            runStartFiles: runStartFiles,
+            agentWrites: AgentWritesOf(contract));
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
@@ -1849,6 +1867,7 @@ public sealed class IdeAnt : IExecutionAnt
                 {
                     ExitCodeCheck exitCode => criterionCommands.FailureOf(exitCode),
                     ExistingFilesUnchangedCheck existing => await CriteriaEvaluator.ExistingFilesFailureAsync(existing, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false),
+                    ProductionChangedCheck production => await CriteriaEvaluator.ProductionChangeFailureAsync(production, criterionCommands, workingDir, ct).ConfigureAwait(false),
                     _ => null,
                 };
             results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail, reason));
@@ -1888,7 +1907,7 @@ public sealed class IdeAnt : IExecutionAnt
         {
             // A FileUnchangedCheck used as a failure trigger fires when the files HAVE changed.
             if (condition.Trigger is FileUnchangedCheck fileUnchanged
-                && testBaseline.HasChanged(workingDir, fileUnchanged.Glob))
+                && testBaseline.HasChanged(workingDir, fileUnchanged.Glob, anyDepthNames: CriteriaEvaluator.IsRefactorFreeze(CriteriaEvaluator.RefactorFreezeGlobOf(contract), fileUnchanged.Glob)))
             {
                 return true;
             }

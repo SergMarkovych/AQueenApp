@@ -89,22 +89,28 @@ namespace AQueen.App.Business.Run
                 return Result<RunAcceptedMessage>.Fail(RunErrorCodes.FollowsRunNotFound, $"followsRunId names no run: {followsRunId}");
             }
 
-            // ADR-0025: a follow-up without a kind continues the kind of the task it follows, as
-            // long as feature tasks are on; everything else defaults to fixing a bug.
+            // ADR-0025: a follow-up without a kind continues the kind of the task it follows (Add a
+            // feature, or AB#913 Clean up code), as long as feature tasks are on; everything else
+            // defaults to fixing a bug.
             TaskKind kind;
             if (string.IsNullOrWhiteSpace(request.Kind))
             {
-                kind = followed?.Kind == TaskKind.AddFeature && FeatureTasksEnabled ? TaskKind.AddFeature : TaskKind.FixBug;
+                kind = followed?.Kind is TaskKind.AddFeature or TaskKind.Refactor && FeatureTasksEnabled ? followed.Kind : TaskKind.FixBug;
             }
             else if (!TaskKindNames.TryParse(request.Kind.Trim(), out kind))
             {
+                // AB#913: "clean-up-code" is named only while feature tasks are on; flag off, as before.
                 return Result<RunAcceptedMessage>.Fail(
-                    RunErrorCodes.UnknownTaskKind, $"kind must be \"{TaskKindNames.FixBug}\" or \"{TaskKindNames.AddFeature}\".");
+                    RunErrorCodes.UnknownTaskKind,
+                    FeatureTasksEnabled
+                        ? $"kind must be \"{TaskKindNames.FixBug}\", \"{TaskKindNames.AddFeature}\" or \"{TaskKindNames.Refactor}\"."
+                        : $"kind must be \"{TaskKindNames.FixBug}\" or \"{TaskKindNames.AddFeature}\".");
             }
-            else if (kind == TaskKind.AddFeature && !FeatureTasksEnabled)
+            else if (kind != TaskKind.FixBug && !FeatureTasksEnabled)
             {
+                var what = kind == TaskKind.Refactor ? "Cleaning up code" : "Adding a feature";
                 return Result<RunAcceptedMessage>.Fail(
-                    RunErrorCodes.FeatureTasksOff, $"Adding a feature is turned off on this server. Start the task as \"{TaskKindNames.FixBug}\" instead.");
+                    RunErrorCodes.FeatureTasksOff, $"{what} is turned off on this server. Start the task as \"{TaskKindNames.FixBug}\" instead.");
             }
 
             var workingDir = request.WorkingDir;
@@ -179,7 +185,7 @@ namespace AQueen.App.Business.Run
             // AB#829, ADR-0025 D2 (AB#884): a folder the run could never pass in is refused before
             // anything is registered or spent. Follow-ups that inherited the kind included; the mode
             // is the one the run registers with (the project's default when the request has none).
-            if (StartFolderRefusal(workingDir, kind, requestedMode ?? RunMode.Governed) is { } refusal)
+            if (StartFolderRefusal(workingDir, kind, requestedMode ?? RunMode.Governed, FeatureTasksEnabled) is { } refusal)
             {
                 logger.LogInformation("Run start rejected ({Code}): the {Kind} task could never pass in {WorkingDir}.", refusal.Code, kind, LogText.Escape(workingDir));
                 return Result<RunAcceptedMessage>.Fail(refusal.Code, refusal.Message);
@@ -412,6 +418,8 @@ namespace AQueen.App.Business.Run
 
         private const string DotNetOnly = "AQueen works only on .NET projects for now: it needs";
 
+        internal const string EmptyFolderNotYet = "This folder is empty. Starting a new app here isn't available yet; open a folder that already has a .NET project.";
+
         // Top-level files that say what kind of project a folder without a .NET project is.
         private static readonly (string File, string Language)[] OtherProjectMarkers =
         [
@@ -429,14 +437,15 @@ namespace AQueen.App.Business.Run
         // The refusal for a start in workingDir, or null. A Governed run is graded by the folder's
         // tests through dotnet (Planner's default criteria), so it needs a .NET test project. A
         // Baseline (APrime) run has no success-criteria gate, so it has no check the folder could never meet.
-        internal static (string Code, string Message)? StartFolderRefusal(string workingDir, TaskKind kind, RunMode mode)
+        // AB#913: featureTasksEnabled words the empty folder (nothing but .git) as "not yet".
+        internal static (string Code, string Message)? StartFolderRefusal(string workingDir, TaskKind kind, RunMode mode, bool featureTasksEnabled = false)
         {
             if (mode == RunMode.APrime)
             {
                 return null;
             }
 
-            if (NotDotNetRefusal(workingDir) is { } notDotNet)
+            if (NotDotNetRefusal(workingDir, featureTasksEnabled) is { } notDotNet)
             {
                 return (RunErrorCodes.NotDotNetProject, notDotNet);
             }
@@ -444,12 +453,19 @@ namespace AQueen.App.Business.Run
             return NoTestProjectRefusal(workingDir, kind) is { } noTests ? (RunErrorCodes.NoTestProject, noTests) : null;
         }
 
-        // A folder that cannot be read is left to the test-project discovery below.
-        private static string NotDotNetRefusal(string workingDir)
+        // A folder that cannot be read is left to the test-project discovery below. ADR-0025 D4
+        // (AB#913): with feature tasks on, a folder holding nothing but .git is empty (Planner.IsEmptyFolder),
+        // and a new app there is "not yet"; with them off the wording is as before.
+        private static string NotDotNetRefusal(string workingDir, bool featureTasksEnabled)
         {
             if (Planner.HasDotNetProject(workingDir) is not false)
             {
                 return null;
+            }
+
+            if (featureTasksEnabled && Planner.IsEmptyFolder(workingDir))
+            {
+                return EmptyFolderNotYet;
             }
 
             foreach (var (file, language) in OtherProjectMarkers)
@@ -476,21 +492,27 @@ namespace AQueen.App.Business.Run
                 return null;
             }
 
+            // AB#913: a clean-up freezes the test roots, so it needs them found, as a feature does.
             var feature = kind == TaskKind.AddFeature;
+            var cleanUp = kind == TaskKind.Refactor;
             if (discovery.Glob is null)
             {
-                return feature ? $"could not find a test project: {discovery.UnreadableReason}" : null;
+                return feature || cleanUp ? $"could not find a test project: {discovery.UnreadableReason}" : null;
             }
 
             if (discovery.RootTestProjectWithoutTestsFolder)
             {
                 return feature
                     ? "This folder's test project has no tests/ folder for new test files, so a new feature can't be proven. Add a tests/ folder or a separate test project, or choose Fix a bug."
+                    : cleanUp
+                    ? "This folder's test project has no tests/ folder, so its tests can't be kept apart from the code to clean up. Move the tests into a tests/ folder or a separate test project, or choose Fix a bug."
                     : null;
             }
 
             return feature
                 ? "This folder has no test project, so a new feature can't be proven. Add a test project first."
+                : cleanUp
+                ? "This folder has no test project, so a clean-up can't be checked: AQueen checks that the code still works by running the folder's tests with dotnet test. Add a test project first."
                 : "This folder has no test project, so a fix can't be checked: AQueen checks a fix by running the folder's tests with dotnet test. Add a test project first.";
         }
 

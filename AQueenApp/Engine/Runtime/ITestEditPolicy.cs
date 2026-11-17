@@ -1,5 +1,6 @@
 using AQueen.App.Engine.Deliberation;
 using AQueen.Types.Contracts;
+using AQueen.Types.Enums;
 using AQueen.Types.Ids;
 
 namespace AQueen.App.Engine.Runtime;
@@ -24,9 +25,14 @@ public enum TestPathClass
 public interface ITestEditPolicy
 {
     // The policy a contract of this run is built with: AddOnlyInTestRoots for an "Add a feature"
-    // run while FeatureTasks:Enabled is on, whatever was requested; otherwise the requested
+    // run while FeatureTasks:Enabled is on, whatever was requested; Frozen for a "Clean up code"
+    // run with the flag on (AB#913: it adds and edits no test file); otherwise the requested
     // policy, except that AddOnlyInTestRoots is never granted to a run that may not add tests.
     TestEditPolicy For(Ulid runId, TestEditPolicy requested);
+
+    // ADR-0025 D2 (AB#913): the run's task kind as FeatureTasks:Enabled allows it: AddFeature or
+    // Refactor only while the flag is on, FixBug otherwise. The Planner shapes the contract by it.
+    TaskKind KindFor(Ulid runId);
 
     // How a write to relativePath is treated. snapshot: the run-start snapshot of an add-only
     // contract, null when there is none, in which case no test-root path counts as new.

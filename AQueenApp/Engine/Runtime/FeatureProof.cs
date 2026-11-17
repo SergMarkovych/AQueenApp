@@ -774,7 +774,8 @@ public sealed class FeatureProof : IFeatureProof
 
             var had = plan.Manifest.Hashes.TryGetValue(path, out var startHash);
             var has = plan.Now.Hashes.TryGetValue(path, out var endHash);
-            if (had && has && string.Equals(startHash, endHash, StringComparison.Ordinal))
+            var what = RunStartTree.ChangeOf(plan.Manifest, plan.Now, path);
+            if (what is null)
             {
                 if (path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !TestEditRules.IsUnderRoots(roots, path) && !startHash.StartsWith("link:", StringComparison.Ordinal))
                 {
@@ -788,7 +789,6 @@ public sealed class FeatureProof : IFeatureProof
                 continue;
             }
 
-            var what = !had ? "created" : has ? "changed" : "deleted";
             if (TestEditRules.IsUnderRoots(roots, path))
             {
                 unsupported ??= $"the run {what} the existing test file '{path}'";

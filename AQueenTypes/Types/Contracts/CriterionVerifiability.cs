@@ -13,6 +13,7 @@ public static class CriterionVerifiability
         ExitCodeCheck e => !string.IsNullOrWhiteSpace(e.Command),
         FileUnchangedCheck f => !string.IsNullOrWhiteSpace(f.Glob),
         ExistingFilesUnchangedCheck x => !string.IsNullOrWhiteSpace(x.Glob),
+        ProductionChangedCheck p => !string.IsNullOrWhiteSpace(p.TestGlob),
         ReferenceTestsCheck r => !string.IsNullOrWhiteSpace(r.Source) && !string.IsNullOrWhiteSpace(r.Command),
         DomainCheck d => !string.IsNullOrWhiteSpace(d.DomainId) && !string.IsNullOrWhiteSpace(d.RuleId),
         _ => false,

@@ -317,6 +317,7 @@ namespace AQueen.Tests.Engine
         [DataRow(TaskKind.FixBug, false, TaskKind.FixBug)]
         [DataRow(TaskKind.FixBug, true, TaskKind.FixBug)]
         [DataRow(TaskKind.AddFeature, true, TaskKind.AddFeature)]
+        [DataRow(TaskKind.Refactor, true, TaskKind.Refactor)]
         public void KindFor_IsAddFeature_OnlyForAnAddFeatureRunWithTheFlagOn(TaskKind stored, bool enabled, TaskKind expected)
         {
             var resolver = ScriptedRun.Prompts(stored, enabled);
@@ -332,6 +333,34 @@ namespace AQueen.Tests.Engine
             var resolver = ScriptedRun.Prompts(TaskKind.AddFeature, featureTasksEnabled: false);
 
             Assert.ThrowsExactly<AQueen.App.Engine.Exceptions.FeatureTasksTurnedOffException>(() => resolver.KindFor(Ulid.New()));
+        }
+
+        // AB#913: "Clean up code" fails closed with the flag off exactly as "Add a feature" does.
+        [TestMethod]
+        public void CleanUpRun_WithTheFlagOff_IsRefused_SealedOrNot()
+        {
+            var resolver = ScriptedRun.Prompts(TaskKind.Refactor, featureTasksEnabled: false);
+
+            var unsealed = Assert.ThrowsExactly<AQueen.App.Engine.Exceptions.FeatureTasksTurnedOffException>(() => resolver.KindFor(Ulid.New()));
+            var sealedRun = Assert.ThrowsExactly<AQueen.App.Engine.Exceptions.FeatureTasksTurnedOffException>(() => resolver.For(TaskKind.Refactor, testsCanBeAdded: false));
+
+            Assert.AreEqual(new AQueen.App.Engine.Exceptions.FeatureTasksTurnedOffException().Message, unsealed.Message);
+            Assert.AreEqual(unsealed.Message, sealedRun.Message);
+        }
+
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public void CleanUpRun_WithTheFlagOn_GetsTheCleanUpTemplate(bool testsCanBeAdded)
+        {
+            var template = ScriptedRun.Prompts(TaskKind.Refactor, featureTasksEnabled: true).For(TaskKind.Refactor, testsCanBeAdded);
+
+            Assert.IsInstanceOfType<CleanUpPromptTemplate>(template);
+            Assert.AreEqual(TaskKind.Refactor, template.Kind);
+            Assert.AreEqual("clean-up-code", template.Name);
+            StringAssert.Contains(template.SystemRules, "Do not add, edit or delete any test file or build configuration file");
+            StringAssert.Contains(template.SystemRules, "Every existing test must still pass. At least one production file must actually change.");
+            StringAssert.Contains(template.SystemRules, "without changing what it does");
         }
 
         [TestMethod]

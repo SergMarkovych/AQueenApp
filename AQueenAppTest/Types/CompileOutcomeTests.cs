@@ -18,6 +18,7 @@ namespace AQueen.Tests.Types
         [DataRow(CompileRefusalCode.BudgetImpossible, "\"budget_impossible\"")]
         [DataRow(CompileRefusalCode.DraftInvalid, "\"draft_invalid\"")]
         [DataRow(CompileRefusalCode.NoNewTestCheck, "\"no_new_test_check\"")]
+        [DataRow(CompileRefusalCode.TestsFailToday, "\"tests_fail_today\"")]
         public void RefusalCode_WireNameMatchesAdrCatalogue(CompileRefusalCode code, string expected)
         {
             var json = JsonSerializer.Serialize(code, AQueenJson.Options);
@@ -26,11 +27,11 @@ namespace AQueen.Tests.Types
         }
 
         [TestMethod]
-        public void RefusalCatalogue_IsClosedAtEightCodes()
+        public void RefusalCatalogue_IsClosedAtNineCodes()
         {
             var codes = Enum.GetValues<CompileRefusalCode>();
 
-            Assert.AreEqual(8, codes.Length, "ADR-0022 §1 defines a closed catalogue: its seven reason codes plus ADR-0025 D6's no_new_test_check (AB#904).");
+            Assert.AreEqual(9, codes.Length, "ADR-0022 §1 defines a closed catalogue: its seven reason codes plus ADR-0025 D6's no_new_test_check (AB#904) and D2's tests_fail_today (AB#913).");
         }
 
         [TestMethod]

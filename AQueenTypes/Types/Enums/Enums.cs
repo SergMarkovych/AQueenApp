@@ -119,6 +119,9 @@ public enum CompileRefusalCode
 
     // AB#904 (ADR-0025 D6): an "Add a feature" draft never had a check that runs a new test.
     NoNewTestCheck,
+
+    // AB#913 (ADR-0025 D2): a "Clean up code" compile whose run-start tests already fail.
+    TestsFailToday,
 }
 
 [JsonConverter(typeof(SnakeCaseLowerEnumConverter<AmbiguityTrigger>))]
@@ -174,12 +177,16 @@ public enum RunMode
 }
 
 // ADR-0025: what the owner asked the run to do, chosen at start: "Fix a bug" (fix-bug, the
-// default and what every run did before kinds existed) or "Add a feature" (add-feature).
+// default and what every run did before kinds existed), "Add a feature" (add-feature) or
+// "Clean up code" (clean-up-code, AB#913).
 [JsonConverter(typeof(KebabCaseLowerEnumConverter<TaskKind>))]
 public enum TaskKind
 {
     FixBug = 0,
     AddFeature = 1,
+
+    [JsonStringEnumMemberName(TaskKindNames.Refactor)]
+    Refactor = 2,
 }
 
 // ADR-0025: the wire names of TaskKind on the run-start request and the run.
@@ -188,6 +195,10 @@ public static class TaskKindNames
     public const string FixBug = "fix-bug";
 
     public const string AddFeature = "add-feature";
+
+    public const string Refactor = "clean-up-code";
+
+    public static IReadOnlyList<string> All { get; } = [FixBug, AddFeature, Refactor];
 
     public static bool TryParse(string value, out TaskKind kind)
     {
@@ -199,11 +210,21 @@ public static class TaskKindNames
             case AddFeature:
                 kind = TaskKind.AddFeature;
                 return true;
+            case Refactor:
+                kind = TaskKind.Refactor;
+                return true;
             default:
                 kind = TaskKind.FixBug;
                 return false;
         }
     }
+
+    public static string Of(TaskKind kind) => kind switch
+    {
+        TaskKind.AddFeature => AddFeature,
+        TaskKind.Refactor => Refactor,
+        _ => FixBug,
+    };
 }
 
 // AB#836: where a run was started from, persisted at Register so run history can

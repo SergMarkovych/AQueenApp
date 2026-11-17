@@ -104,16 +104,20 @@ internal static class WorkingTree
 
     // True when a link at linkPath could stand in for a path the glob matches: the link
     // itself, anything beneath it, or a glob root that lies beneath it.
-    public static bool LinkCouldHideMatch(string linkPath, string glob)
+    public static bool LinkCouldHideMatch(string linkPath, string glob) => LinkCouldHideMatch(linkPath, glob, anyDepthNames: false);
+
+    // AB#913: anyDepthNames as GlobMatcher's; then a "**/<name>" part matches at any depth, so
+    // anything under a link could match it.
+    public static bool LinkCouldHideMatch(string linkPath, string glob, bool anyDepthNames)
     {
-        if (GlobMatcher.Matches(linkPath, glob) || GlobMatcher.Matches(linkPath + "/x", glob))
+        if (GlobMatcher.Matches(linkPath, glob, anyDepthNames) || GlobMatcher.Matches(linkPath + "/x", glob, anyDepthNames))
         {
             return true;
         }
         var under = linkPath + "/";
         foreach (var part in glob.Split(','))
         {
-            if (part.Trim().StartsWith(under, StringComparison.Ordinal))
+            if (part.Trim().StartsWith(under, StringComparison.Ordinal) || (anyDepthNames && part.Trim().StartsWith("**/", StringComparison.Ordinal)))
             {
                 return true;
             }

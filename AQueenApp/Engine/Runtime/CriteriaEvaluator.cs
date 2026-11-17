@@ -32,8 +32,9 @@ internal sealed class FileBaseline
     // True when the tree was over the entry limit when this snapshot was taken.
     public bool IsOverEntryLimit => _hashes.ContainsKey(TreeLimitKey);
 
-    public static FileBaseline Capture(string root, string glob, int maxEntries = WorkingTree.MaxEntries)
-        => Capture(root, rel => GlobMatcher.Matches(rel, glob), rel => WorkingTree.LinkCouldHideMatch(rel, glob), maxEntries);
+    // AB#913: anyDepthNames as GlobMatcher's, for the "Clean up code" freeze only.
+    public static FileBaseline Capture(string root, string glob, int maxEntries = WorkingTree.MaxEntries, bool anyDepthNames = false)
+        => Capture(root, rel => GlobMatcher.Matches(rel, glob, anyDepthNames), rel => WorkingTree.LinkCouldHideMatch(rel, glob, anyDepthNames), maxEntries);
 
     // ADR-0025 AD-1: the files the include predicate selects, by relative path. A link is
     // recorded when it or anything under it could be selected.
@@ -89,9 +90,9 @@ internal sealed class FileBaseline
         return new FileBaseline(hashes);
     }
 
-    public bool HasChanged(string root, string glob, int maxEntries = WorkingTree.MaxEntries)
+    public bool HasChanged(string root, string glob, int maxEntries = WorkingTree.MaxEntries, bool anyDepthNames = false)
     {
-        var current = Capture(root, glob, maxEntries);
+        var current = Capture(root, glob, maxEntries, anyDepthNames);
         if (_hashes.ContainsKey(TreeLimitKey)
             || current._hashes.ContainsKey(TreeLimitKey)
             || current._hashes.Count != _hashes.Count)
@@ -120,7 +121,8 @@ internal sealed class FileBaseline
 
 // Evaluates a CheckSpec in the current working-tree state. An ExitCodeCheck is graded
 // by its own command (CriterionCommands, AB#843); a FileUnchangedCheck against the
-// run-start file baseline; any other spec is false in-loop (ReferenceTestsRunner grades
+// run-start file baseline; a ProductionChangedCheck (AB#913) against the run-start manifest
+// of every file (CriterionCommands.RunStartFiles); any other spec is false in-loop (ReferenceTestsRunner grades
 // reference tests after the Ant returns).
 internal static class CriteriaEvaluator
 {
@@ -140,9 +142,56 @@ internal static class CriteriaEvaluator
         {
             return await ExistingFilesFailureAsync(existing, commands, testBaseline, workingDir, ct).ConfigureAwait(false) is null;
         }
+        if (check is ProductionChangedCheck production)
+        {
+            return await ProductionChangeFailureAsync(production, commands, workingDir, ct).ConfigureAwait(false) is null;
+        }
+        if (check is not FileUnchangedCheck fileUnchanged)
+        {
+            return false;
+        }
 
-        return check is FileUnchangedCheck fileUnchanged
-            && !testBaseline.HasChanged(workingDir, fileUnchanged.Glob);
+        // AB#913: on a "Clean up code" contract (a ProductionChangedCheck, whose run journals the
+        // manifest of every file) the run-start file baseline holds only the freeze's files, so any
+        // other FileUnchanged glob is graded against that manifest. Every other contract, as before.
+        // Only the freeze itself matches "**/<name>" parts (RefactorFreezeGlob).
+        if (commands.RefactorFreezeGlob is not null && !string.Equals(fileUnchanged.Glob, commands.BaselineGlob, StringComparison.Ordinal))
+        {
+            return commands.RunStartFiles is not null && UnchangedSinceManifest(commands.RunStartFiles, workingDir, fileUnchanged.Glob);
+        }
+        return !testBaseline.HasChanged(workingDir, fileUnchanged.Glob, anyDepthNames: IsRefactorFreeze(commands.RefactorFreezeGlob, fileUnchanged.Glob));
+    }
+
+    // AB#913: the Planner's "Clean up code" freeze glob of a contract (its ProductionChangedCheck's
+    // TestGlob); null for any other contract.
+    internal static string RefactorFreezeGlobOf(ExecutionContract contract)
+        => contract?.SuccessCriteria?.Select(c => c.Check).OfType<ProductionChangedCheck>().FirstOrDefault()?.TestGlob;
+
+    // AB#913: glob is that freeze, the one glob "**/<name>" parts are matched in.
+    internal static bool IsRefactorFreeze(string refactorFreezeGlob, string glob)
+        => refactorFreezeGlob is not null && string.Equals(refactorFreezeGlob, glob, StringComparison.Ordinal);
+
+    // The FileUnchanged glob the run-start file baseline of a contract that is not add-only is
+    // captured for: its first FileUnchanged criterion's, or tests/** when it has none.
+    internal static string BaselineGlobOf(ExecutionContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        return contract.SuccessCriteria.Select(c => c.Check).OfType<FileUnchangedCheck>().FirstOrDefault()?.Glob ?? "tests/**";
+    }
+
+    // AB#913: no file under glob was created, changed or deleted since the run-start manifest.
+    internal static bool UnchangedSinceManifest(IReadOnlyDictionary<string, string> runStartFiles, string workingDir, string glob)
+    {
+        ArgumentNullException.ThrowIfNull(runStartFiles);
+        if (string.IsNullOrWhiteSpace(glob))
+        {
+            return false;
+        }
+        var manifest = FileBaseline.FromHashes(runStartFiles);
+        var now = FileBaseline.Capture(workingDir, _ => true);
+        return !manifest.IsOverEntryLimit
+            && !now.IsOverEntryLimit
+            && !RunStartTree.Changes(manifest, now).Any(change => GlobMatcher.Matches(change.Path, glob));
     }
 
     // ADR-0025 AD-1: why an ExistingFilesUnchangedCheck fails against the run-start snapshot, in
@@ -154,6 +203,16 @@ internal static class CriteriaEvaluator
         return string.IsNullOrWhiteSpace(check.Glob)
             ? "the check names no test folder"
             : TestEditRules.ExistingFilesChange(runStart, workingDir, check.Glob);
+    }
+
+    // ADR-0025 D2 (AB#913): why a "Clean up code" run shows no production change, in words the owner
+    // can read; null when it shows one (ProductionChange). The agent's writes are read from the run's
+    // compensation log at grading time.
+    public static async Task<string> ProductionChangeFailureAsync(ProductionChangedCheck check, CriterionCommands commands, string workingDir, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(commands);
+        var agentWrites = commands.AgentWrites is null ? null : await commands.AgentWrites(ct).ConfigureAwait(false);
+        return ProductionChange.Failure(check, commands.RunStartFiles, agentWrites, workingDir);
     }
 
     // AB#894: the grading of the check. An edit to a C# file outside the test roots with test hooks

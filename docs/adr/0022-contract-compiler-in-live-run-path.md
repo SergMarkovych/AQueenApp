@@ -115,7 +115,8 @@ registered.
   `ambiguity_unresolved`, `tool_surface_forbidden`, `rule_of_two_violation`,
   `governance_weakening`, `budget_impossible`, `draft_invalid`, and (ADR-0025 D6,
   AB#904) `no_new_test_check`: an "Add a feature" compile whose drafts never held a check
-  that runs a new test. A code outside the catalogue is a bug, not a refusal.
+  that runs a new test, and (ADR-0025 D2, AB#913) `tests_fail_today`: a "Clean up code" compile
+  whose run-start tests already fail. A code outside the catalogue is a bug, not a refusal.
 
 ### 2. Three kinds of check, three responses
 

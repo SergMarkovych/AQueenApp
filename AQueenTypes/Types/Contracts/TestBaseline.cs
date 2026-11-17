@@ -84,6 +84,9 @@ public sealed class TestBaseline
         return _passedTests.Contains(test) ? BaselineVerdict.Green : BaselineVerdict.Unknown;
     }
 
+    // AB#913: how many tests failed at run start (Red by TestVerdict); 0 when the outcomes are not known.
+    public int RedTestCount => HasTestOutcomes ? _failedTests.Count : 0;
+
     public static string NormalizeCommand(string command)
     {
         ArgumentNullException.ThrowIfNull(command);

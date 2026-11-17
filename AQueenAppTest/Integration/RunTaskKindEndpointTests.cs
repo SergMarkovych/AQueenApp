@@ -105,7 +105,97 @@ namespace AQueen.Tests.Integration
 
             // Assert
             Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
-            Assert.AreEqual(RunErrorCodes.UnknownTaskKind, (await response.Content.ReadFromJsonAsync<ResultError>()).Code);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.UnknownTaskKind, error.Code);
+            Assert.AreEqual("kind must be \"fix-bug\", \"add-feature\" or \"clean-up-code\".", error.Message);
+        }
+
+        // AB#913: with the flag off the refusal reads exactly as it did before "clean-up-code" existed.
+        [TestMethod]
+        public async Task PostRun_UnknownKindWithTheFlagOff_KeepsTheOldText()
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("build an app", "new-app"));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.UnknownTaskKind, error.Code);
+            Assert.AreEqual("kind must be \"fix-bug\" or \"add-feature\".", error.Message);
+        }
+
+        // ADR-0025 D2 (AB#913): "Clean up code" round-trips with its wire name while the flag is on.
+        [TestMethod]
+        public async Task PostRun_CleanUpCode_RoundTripsToGet()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            WithTestProject(_root);
+
+            // Act
+            var started = await _runs.StartRunAsync(Request("refactor the invoice code", TaskKindNames.Refactor));
+            var json = await _client.GetStringAsync(new Uri($"/api/runs/{started.RunId}", UriKind.Relative));
+
+            // Assert
+            Assert.AreEqual(TaskKind.Refactor, (await _runs.GetRunAsync(started.RunId)).Kind);
+            StringAssert.Contains(json, "\"kind\":\"clean-up-code\"");
+        }
+
+        [TestMethod]
+        public async Task PostRun_CleanUpCodeWithTheFlagOff_Returns400WithAPlainMessage()
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+            WithTestProject(_root);
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("refactor the invoice code", TaskKindNames.Refactor));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.FeatureTasksOff, error.Code);
+            Assert.AreEqual("Cleaning up code is turned off on this server. Start the task as \"fix-bug\" instead.", error.Message);
+            Assert.AreEqual(0, RunsIn(_root));
+        }
+
+        [TestMethod]
+        public async Task PostRun_FollowUpOfACleanUpWithoutKind_IsACleanUp()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            WithTestProject(_root);
+            var parent = await _runs.StartRunAsync(Request("refactor the invoice code", TaskKindNames.Refactor));
+            var follow = Request("now split the tax code too", kind: null);
+            follow.FollowsRunId = parent.RunId;
+
+            // Act
+            var started = await _runs.StartRunAsync(follow);
+
+            // Assert
+            Assert.AreEqual(TaskKind.Refactor, (await _runs.GetRunAsync(started.RunId)).Kind);
+        }
+
+        // ADR-0025 D4 (AB#913): with the flag on, a folder of nothing but .git is empty, and a new app is not yet.
+        [TestMethod]
+        public async Task PostRun_FlagOn_InAFolderWithOnlyGit_Returns400_NotYet()
+        {
+            // Arrange
+            Start(featureTasksEnabled: true);
+            Directory.CreateDirectory(Path.Combine(_root, ".git"));
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("build a csv to json app", TaskKindNames.AddFeature));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.NotDotNetProject, error.Code);
+            Assert.AreEqual("This folder is empty. Starting a new app here isn't available yet; open a folder that already has a .NET project.", error.Message);
+            Assert.AreEqual(0, RunsIn(_root));
         }
 
         [TestMethod]

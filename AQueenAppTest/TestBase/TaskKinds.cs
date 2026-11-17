@@ -11,6 +11,8 @@ namespace AQueen.Tests.TestBase
 
         public static FixedTaskKind AddFeature { get; } = new(TaskKind.AddFeature);
 
+        public static FixedTaskKind Refactor { get; } = new(TaskKind.Refactor);
+
         public TaskKind KindFor(Ulid runId) => kind;
     }
 }

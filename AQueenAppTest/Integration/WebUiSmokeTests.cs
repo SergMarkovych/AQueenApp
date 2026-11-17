@@ -182,6 +182,8 @@ namespace AQueen.Tests.Integration
             StringAssert.Contains(body, "<legend>What kind of task?</legend>");
             StringAssert.Contains(body, "<input type=\"radio\" name=\"kind\" value=\"fix-bug\" checked>");
             StringAssert.Contains(body, "<input type=\"radio\" name=\"kind\" value=\"add-feature\">");
+            StringAssert.Contains(body, "<input type=\"radio\" name=\"kind\" value=\"clean-up-code\">");
+            StringAssert.Contains(script, "'clean-up-code': 'Clean up code'");
             StringAssert.Contains(script, "return Boolean(app.limits && app.limits.featureTasksEnabled === true);");
             StringAssert.Contains(script, "setHidden($('task-kind'), !featureTasksOn());");
             StringAssert.Contains(script, "if (featureTasksOn()) request.kind = selectedKind();");

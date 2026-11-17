@@ -11,6 +11,7 @@ public static class ContractSemanticIdentity
         ExitCodeCheck e => Join("exitCode", Command(e.Command), Int(e.Expected)),
         FileUnchangedCheck f => Join("fileUnchanged", f.Glob?.Trim()),
         ExistingFilesUnchangedCheck x => Join("existingFilesUnchanged", x.Glob?.Trim()),
+        ProductionChangedCheck p => Join("productionChanged", p.TestGlob?.Trim()),
         ReferenceTestsCheck r => Join("referenceTests", r.Source?.Trim(), Command(r.Command), Int(r.Expected)),
         DomainCheck d => Join("domainCheck", d.DomainId, d.RuleId, Canonical(d.Params)),
         null => "none",

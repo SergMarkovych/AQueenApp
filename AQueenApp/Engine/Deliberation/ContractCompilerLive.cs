@@ -426,9 +426,17 @@ public sealed class ContractCompilerLive(
 
     // AB#904 (ADR-0025): the kind the run was started with, read from the same task-kind source
     // as the test-edit policy and IdeAnt's seal. The flag is read first, so a flag-off compile
-    // never resolves the source and compiles as FixBug, exactly as before.
+    // never resolves the source and compiles as FixBug, exactly as before. AB#913: "Clean up code"
+    // (Refactor) is a kind of its own with the flag on, as AddFeature is.
     private TaskKind CompileTaskKind(Ulid runId)
-        => featureTasks.Value.Enabled && taskKinds().KindFor(runId) == TaskKind.AddFeature ? TaskKind.AddFeature : TaskKind.FixBug;
+    {
+        if (!featureTasks.Value.Enabled)
+        {
+            return TaskKind.FixBug;
+        }
+        var kind = taskKinds().KindFor(runId);
+        return kind is TaskKind.AddFeature or TaskKind.Refactor ? kind : TaskKind.FixBug;
+    }
 
     private CompileRound Describe(CompileOutcome outcome, int clarifyRounds, RiskClass floor, int drafts, string intentHash, Ulid runId)
     {
