@@ -183,6 +183,9 @@ namespace AQueen.Tests.Engine
         [DataRow("other-project")]
         [DataRow("owner-check")]
         [DataRow("unclear-filter")]
+        [DataRow("owner-check-command")]
+        [DataRow("unclear-filter-command")]
+        [DataRow("unchecked-command")]
         [DataRow("divergence")]
         public async Task EveryQuestion_IsTheGolden_FlagOffAndFlagOn(string scenario)
         {
@@ -217,6 +220,98 @@ namespace AQueen.Tests.Engine
             // Assert
             Assert.IsTrue(questions.Count >= 14, string.Join(", ", methods.Select(m => m.Name)));
             AssertProductQuestions(questions);
+        }
+
+        [TestMethod]
+        [DataRow("dotnet build exits 0", "dotnet build")]
+        [DataRow("dotnet test --filter \"Category=Slow\" passes", "dotnet test --filter \"Category=Slow\"")]
+        [DataRow("`npm test` passes", "npm test")]
+        [DataRow("the suite exits cleanly", "dotnet test")]
+        [DataRow("run-checks.ps1 reports no errors", "pwsh run-checks.ps1")]
+        public void OwnerQuestions_NeverQuoteADescriptionThatNamesHowItIsChecked(string description, string command)
+        {
+            // Retrieve — the model writes the description, often in the shape of its check.
+            var criterion = new SuccessCriterion("c-x", description, new ExitCodeCheck(command, 0));
+
+            // Action
+            string[] questions =
+            [
+                OwnerQuestions.HowWouldYouKnow(criterion),
+                OwnerQuestions.HowWouldYouKnow([criterion, criterion with { Id = "c-y" }]),
+                OwnerQuestions.UnusableCheck(criterion),
+                OwnerQuestions.UnclearToday(criterion),
+            ];
+
+            // Assert
+            AssertProductQuestions(questions);
+            Assert.IsFalse(questions.Any(q => q.Contains(description, StringComparison.OrdinalIgnoreCase)), string.Join(" | ", questions));
+        }
+
+        [TestMethod]
+        public void TreeNames_SkipBuildFoldersAndLinks_AndStopAtTheCap()
+        {
+            // Retrieve — a goal word that exists only behind a link or in bin/ must not count as a project name.
+            var dir = Directory.CreateDirectory(Path.Combine(_root, "shop")).FullName;
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "src")).FullName, "Pricing.cs"), "");
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "bin")).FullName, "Checkout.cs"), "");
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "obj")).FullName, "Refunds.cs"), "");
+            var outside = Directory.CreateDirectory(Path.Combine(_root, "other-repo")).FullName;
+            File.WriteAllText(Path.Combine(outside, "Loyalty.cs"), "");
+            var link = Path.Combine(dir, "vendor");
+            CreateDirectoryLinkOrInconclusive(link, outside);
+            // Named to sort after src/, so the cap is reached only after the project's own names.
+            var many = Directory.CreateDirectory(Path.Combine(dir, "zz-many")).FullName;
+            for (var i = 0; i < 5100; i++)
+            {
+                File.WriteAllText(Path.Combine(many, $"f{i}.txt"), "");
+            }
+
+            // Action
+            var names = Planner.TreeNames(dir);
+
+            // Assert
+            Assert.AreEqual("shop", names[0]);
+            CollectionAssert.Contains(names, "Pricing");
+            foreach (var hidden in new[] { "Checkout", "Checkout.cs", "Refunds", "Loyalty", "Loyalty.cs", "vendor", "bin", "obj" })
+            {
+                CollectionAssert.DoesNotContain(names, hidden);
+            }
+            Assert.IsLessThanOrEqualTo(1 + (2 * 5000), names.Count);
+        }
+
+        private readonly List<string> _links = [];
+
+        // Symbolic links need Developer Mode/admin on Windows; a directory junction does not, so
+        // fall back to `mklink /J`. Inconclusive (never a silent pass) when neither can be made.
+        private void CreateDirectoryLinkOrInconclusive(string link, string target)
+        {
+            _links.Add(link);
+            try
+            {
+                Directory.CreateSymbolicLink(link, target);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    Assert.Inconclusive($"symlink could not be created here: {ex.GetType().Name}");
+                }
+
+                var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                using var process = System.Diagnostics.Process.Start(psi);
+                process.WaitForExit();
+            }
+
+            if (new DirectoryInfo(link).LinkTarget is null)
+            {
+                Assert.Inconclusive("neither a symlink nor a junction could be created here.");
+            }
         }
 
         private static void AssertProductQuestions(IEnumerable<string> questions)
@@ -273,6 +368,9 @@ namespace AQueen.Tests.Engine
                 "other-project" => ("Also fix the parser in the Billing project", [valid], red with { ForeignScopes = [new CompileScope("Billing", @"C:\work\billing", "tg-ops-42")] }),
                 "owner-check" => ("Fix the parser so `dotnet build` passes", [AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass(), ContractCompilerTests.Criterion("c-build", "the parser builds", ContractCompilerTests.ExitCodeCheck("dotnet build", 0)))], red),
                 "unclear-filter" => ("Fix the parser", [AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass(), ContractCompilerTests.Criterion("c-slow", "the slow parser cases pass", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"Category=Slow\"", 0)))], red with { KnownTests = ["Parser.Tests.ParserTests.Parses"] }),
+                "owner-check-command" => ("Fix the parser so `dotnet build` passes", [AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass(), ContractCompilerTests.Criterion("c-build", "dotnet build exits 0", ContractCompilerTests.ExitCodeCheck("dotnet build", 0)))], red),
+                "unclear-filter-command" => ("Fix the parser", [AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass(), ContractCompilerTests.Criterion("c-slow", "dotnet test --filter \"Category=Slow\" passes", ContractCompilerTests.ExitCodeCheck("dotnet test --filter \"Category=Slow\"", 0)))], red with { KnownTests = ["Parser.Tests.ParserTests.Parses"] }),
+                "unchecked-command" => ("Fix the parser", [AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass(), new JsonObject { ["id"] = "c-total", ["description"] = "`dotnet run` prints the discount" })], red),
                 "divergence" => ("Make the failing saga tests pass", [ContractCompilerTests.ValidDraft(riskClass: "high"), AmbiguityTriggerTests.Draft(AmbiguityTriggerTests.TestsPass(), ContractCompilerTests.Criterion("lint", "lint is clean", ContractCompilerTests.ExitCodeCheck("dotnet format --verify-no-changes", 0)))], red),
                 _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null),
             };
@@ -309,10 +407,19 @@ namespace AQueen.Tests.Engine
                 ["Your goal mentions 'Billing', which belongs to your project 'Billing'. Which project should this task change? (a) Only this project (recommended). (b) 'Billing': start the task from that project instead."]),
             ["owner-check"] = (
                 ["Criterion 'c-build' runs 'dotnet build' expecting exit 0. Only a plain 'dotnet test' run with no shell operators, expecting exit 0, can verify this contract. Which test proves it?"],
-                ["Your goal names a way to check 'the parser builds' that AQueen can't use here. How should the result show? (a) Describe what you expect to happen, and AQueen will add new tests that show it (recommended). (b) Leave it out and judge the result yourself when you review the change."]),
+                ["Your goal names a way to check the result that AQueen can't use here. How should the result show? (a) Describe what you expect to happen, and AQueen will add new tests that show it (recommended). (b) Leave it out and judge the result yourself when you review the change."]),
             ["unclear-filter"] = (
                 ["Criterion 'c-slow' filters tests with 'Category=Slow', which cannot be checked against the known tests. Which existing test does it run?"],
                 ["AQueen can't tell what part of the project 'the slow parser cases pass' is about today. What should it show? (a) That the new behaviour works, shown by new tests (recommended). (b) That something that works today keeps working."]),
+            ["owner-check-command"] = (
+                ["Criterion 'c-build' runs 'dotnet build' expecting exit 0. Only a plain 'dotnet test' run with no shell operators, expecting exit 0, can verify this contract. Which test proves it?"],
+                ["Your goal names a way to check the result that AQueen can't use here. How should the result show? (a) Describe what you expect to happen, and AQueen will add new tests that show it (recommended). (b) Leave it out and judge the result yourself when you review the change."]),
+            ["unclear-filter-command"] = (
+                ["Criterion 'c-slow' filters tests with 'Category=Slow', which cannot be checked against the known tests. Which existing test does it run?"],
+                ["AQueen can't tell what part of the project this check is about today. What should it show? (a) That the new behaviour works, shown by new tests (recommended). (b) That something that works today keeps working."]),
+            ["unchecked-command"] = (
+                ["Criterion 'c-total' (`dotnet run` prints the discount) has no executable check. Which command or file check proves it, or should it be marked prose-only for human review?"],
+                ["How would you know this part of the goal is done? (a) Something you could try and the result you'd expect (recommended). (b) Leave it for you to judge when you review the change."]),
             ["divergence"] = (
                 ["Two drafts of this high-risk intent disagree on how success is checked ([exitCode:dotnet test:0] vs [exitCode:dotnet format --verify-no-changes:0, exitCode:dotnet test:0]). Which checks prove the task is done?"],
                 ["AQueen read this goal two different ways, so it isn't clear what done looks like. What would you see working once this is done? (a) Something you could try and the result you'd expect (recommended). (b) A smaller goal, one change at a time."]),
@@ -324,6 +431,11 @@ namespace AQueen.Tests.Engine
         [TestCleanup]
         public void Cleanup()
         {
+            foreach (var link in _links)
+            {
+                try { Directory.Delete(link); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+
             try { Directory.Delete(_root, recursive: true); } catch (DirectoryNotFoundException) { } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 

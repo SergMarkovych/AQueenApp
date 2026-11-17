@@ -1046,7 +1046,8 @@ change, when either of these happens:
    filter, on new or existing tests, keeps the refusal. Every compile question on such a run
    comes from one catalogue (`OwnerQuestions`) as a product question with the recommended
    answer first, never naming commands, filters, test names or exit codes (a question about one
-   criterion quotes the draft's plain description of it). "Fix a bug" runs, flag
+   criterion quotes the draft's description of it only when that description names no command,
+   runner flag, filter or exit code, and never for a check the owner's goal itself named). "Fix a bug" runs, flag
    on or off, and `Off` ask the ADR-0022 wording unchanged. There is no preview job yet, so
    these questions reach the owner through the in-run clarify.
 
