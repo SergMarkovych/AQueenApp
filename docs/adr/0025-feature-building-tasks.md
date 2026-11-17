@@ -1037,6 +1037,35 @@ change, when either of these happens:
    *Verifiable:* FB3 refused at Requirements with no run registered; FB2s, FB5, FR1; a
    changed tree yields `preview_stale`; the in-run 403 is unchanged.
 
+   *As built (AB#914, 2026-11-08), pre-existing red tests, "Add a feature" with the flag on
+   only (the run's sealed kind; `CriterionCommands.KeepsBaselineRed` is "not Fix a bug"):* the
+   listed tests that the host's run-start TRX run of the same command failed and never passed
+   (`BaselineRedOf`) leave the `RequireBaselineTests` must-pass set, in the loop's grading and
+   in the old-suite run. The set comes only from the journaled run-start capture, never from a
+   later run, and ids match exactly (ordinal, data-row suffix included). Such a test must
+   still run: one missing or skipped at the end fails with "tests that already failed at the
+   start no longer run". One that now passes is allowed and reported. A non-zero exit is
+   allowed only when the run completed, every failed result (judged per result by its test name
+   and Class.Method together, since data rows, target frameworks and MSTest's bare-method display
+   names can share either one alone) carries a baseline-red name and no name that passed at start
+   (so a red data row whose method has green rows is not excused), the same pair of names failed
+   at start at least as many times (so a test green at start that shares a name, or one added
+   under a red test's name, is never excused), each TRX's `ResultSummary/Counters` match its
+   results (a consistency check; a data-driven parent is left out, as the logger leaves it out),
+   **and** the host's own run of the same command with those tests filtered out
+   (`--filter "FullyQualifiedName!=..."`, `ExcusedExitRefusalAsync`) exits as expected. That last
+   run is what the excuse rests on: test code can rewrite a TRX (AB#901), but not the exit code
+   of the process the host started. A command that sets its own filter or passes runner
+   arguments (`--`), a red result with no name a filter can hold, or a filter that would leave out
+   a name that passed at start (compared ignoring case, as the filter does), is not excused; any new
+   failure fails as before. The agent's first
+   message names those tests as not part of the task, to be left as they are; the
+   existing-tests-unchanged rule still forbids editing them. The `feature.proof` event carries
+   `baselineRed[testId, end]` (`still-red`/`now-green`/`missing`/`not-run`; absent when there
+   are none), and Verify's evidence line lists them. FB5 runs end to end in
+   `FeatureFb5Tests` (scripted gateway, real dotnet): Accepted, the red test still ran and
+   still fails, its files unchanged. "Fix a bug" and flag-off runs grade as before.
+
    *As built (AB#915, 2026-11-08), the signed preview record only; the job, its endpoints and
    the sealed Start are AB#916 and AB#917:* `IPreviewRecordStore` keeps one append-only
    `previews/<previewId>/record.jsonl` under the runs root, signed with the ledger key through
@@ -1050,7 +1079,7 @@ change, when either of these happens:
    lands. Ids are host-generated ULIDs, checked before any file is touched. Previews older than
    `PreviewRecords:Retention` (default 7 days; a bad value stops startup) are deleted by
    `ExpireAsync`, which nothing calls yet. A clean cut of whole lines at the tail still verifies
-   with an older head; Start's check of the head hash (AD-2 (2)) is what catches it.
+   with an older head; Start's check of the head hash (AD-2 (2)) is what catches it. A blank line anywhere is tampered (the host never writes one), and a read while another process appends to the record still reads, so a race between two writers ends as one append plus a typed head_moved, never an exception.
 4. **Review + Ship.**
    - The "what changed" summary, with notes against the approved requirements.
    - **Keep** commits only the run's own changed and created files on a branch, with an

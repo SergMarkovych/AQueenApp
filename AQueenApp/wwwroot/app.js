@@ -3396,7 +3396,17 @@ function proofEvidence(state) {
     : `build settings or existing tests changed${proof.frozenFiles && proof.frozenFiles.reason ? `: ${proof.frozenFiles.reason}` : ''}`;
   // AB#883: writes to frozen files the task refused and handed back to the agent.
   const refused = Number(proof.refusedEdits) > 0 ? `; ${plural(Number(proof.refusedEdits), 'refused edit')} to frozen files` : '';
-  return criteria.length ? `${added}; ${existing}; ${frozen}${refused}.` : '';
+  return criteria.length ? `${added}; ${existing}; ${frozen}${refused}${baselineRedEvidence(proof)}.` : '';
+}
+
+// AB#914: tests that already failed before the task, left out of it and still run.
+const BASELINE_RED_ENDS = { 'still-red': 'still fails', 'now-green': 'now passes', missing: 'no longer runs', 'not-run': 'not checked' };
+
+function baselineRedEvidence(proof) {
+  const red = Array.isArray(proof.baselineRed) ? proof.baselineRed : [];
+  if (!red.length) return '';
+  const named = red.map((t) => `${t.testId} (${BASELINE_RED_ENDS[t.end] || t.end})`).join(', ');
+  return `; already failing before the task and not part of it: ${named}`;
 }
 
 function renderVerifyEvidence(state) {

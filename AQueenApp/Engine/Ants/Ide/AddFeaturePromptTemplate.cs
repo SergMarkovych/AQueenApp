@@ -27,6 +27,8 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
 
     private const int MaxShown = 200;
 
+    private const int MaxBaselineRedShown = 10;
+
     private const string FrozenTestsRules =
         "- The tests are fixed for this task. Do not add, edit or delete tests; build the change in the source files.\n";
 
@@ -71,6 +73,16 @@ public sealed class AddFeaturePromptTemplate(bool testsCanBeAdded) : IAntPromptT
 
     public string Observation(string observationText)
         => "Observation:\n" + observationText + "\nDecide the next action to build what the goal asks for.";
+
+    // AB#914: at most MaxBaselineRedShown names, each one prompt line.
+    public string BaselineRed(IReadOnlyList<string> tests)
+    {
+        ArgumentNullException.ThrowIfNull(tests);
+        var shown = string.Join(", ", tests.Take(MaxBaselineRedShown).Select(Shown));
+        var more = tests.Count > MaxBaselineRedShown ? $" and {tests.Count - MaxBaselineRedShown} more" : string.Empty;
+        return "\nThese tests already failed before your change and are not part of this task: " + shown + more
+            + ". Leave them as they are; they still run, and the task does not need them to pass.";
+    }
 
     public string Verification(string exitCode)
         => $"Verification: test command exit code is {exitCode}. Continue, or stop with a short summary once every criterion is met and the tests pass.";

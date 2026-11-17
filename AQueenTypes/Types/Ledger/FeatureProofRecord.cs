@@ -41,6 +41,10 @@ public sealed record FeatureProofRecord
     // per proof); 0 when no test ran.
     public int RedRuns { get; init; }
 
+    // AB#914 (FB5): the tests that already failed at run start, kept out of the must-pass set and
+    // still run, with how each ended; null when the run kept none.
+    public IReadOnlyList<BaselineRedTest> BaselineRed { get; init; }
+
     [JsonIgnore]
     public bool AllProven => Criteria.Count > 0 && Criteria.All(c => c.Proven);
 }
@@ -79,6 +83,21 @@ public sealed record OldSuiteProof(bool Held, int Ran, int Passed, string Reason
 
 // ADR-0025 AD-1: the existing test files and build configuration against the run-start snapshot.
 public sealed record FrozenFilesProof(bool Unchanged, string Reason);
+
+// AB#914: a test the run-start run failed, by its listed id, and how it ended in the last grading
+// run of the old-suite check.
+public sealed record BaselineRedTest(string TestId, BaselineRedEnd End);
+
+// StillRed: it ran and failed. NowGreen: it ran and passed (a bonus, never a failure). Missing: it
+// did not run (deleted, renamed, filtered out or skipped). NotRun: the check's run did not happen.
+[JsonConverter(typeof(KebabCaseLowerEnumConverter<BaselineRedEnd>))]
+public enum BaselineRedEnd
+{
+    StillRed,
+    NowGreen,
+    Missing,
+    NotRun,
+}
 
 // AD-3: only Assertion is red. NotRed: the test passed on the code from before the change.
 // ErrorRed: it failed with a crash, a timeout or an exception that is not the framework's

@@ -43,6 +43,9 @@ public sealed class FixBugPromptTemplate : IAntPromptTemplate
     public string Observation(string observationText)
         => "Observation:\n" + observationText + "\nDecide the next action to make the tests pass.";
 
+    // A fix keeps every failing test required (CriterionCommands.KeepsBaselineRed).
+    public string BaselineRed(IReadOnlyList<string> tests) => string.Empty;
+
     public string Verification(string exitCode)
         => $"Verification: test command exit code is {exitCode}. Continue or, if tests pass, stop.";
 

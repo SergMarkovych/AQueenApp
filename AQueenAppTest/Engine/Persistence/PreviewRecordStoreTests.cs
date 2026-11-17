@@ -31,6 +31,8 @@ public class PreviewRecordStoreTests
 
     private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-11-01T10:00:00+00:00", System.Globalization.CultureInfo.InvariantCulture);
 
+    private readonly List<string> _links = [];
+
     private string _root;
 
     [TestInitialize]
@@ -40,6 +42,11 @@ public class PreviewRecordStoreTests
     [TestCleanup]
     public void Cleanup()
     {
+        foreach (var link in _links)
+        {
+            try { Directory.Delete(link); } catch (IOException) { }
+        }
+
         try { Directory.Delete(_root, recursive: true); } catch (IOException) { }
     }
 
@@ -614,8 +621,9 @@ public class PreviewRecordStoreTests
 
     // Symbolic links need Developer Mode/admin on Windows; a directory junction does not, so
     // fall back to `mklink /J`. Inconclusive (never a silent pass) when neither can be made.
-    private static void CreateDirectoryLinkOrInconclusive(string link, string target)
+    private void CreateDirectoryLinkOrInconclusive(string link, string target)
     {
+        _links.Add(link);
         try
         {
             Directory.CreateSymbolicLink(link, target);

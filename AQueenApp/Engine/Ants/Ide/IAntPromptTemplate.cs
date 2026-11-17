@@ -18,6 +18,10 @@ public interface IAntPromptTemplate
     // The first user message, around the run-start observation.
     string Observation(string observationText);
 
+    // AB#914: appended to the first user message when the run keeps tests that failed at run
+    // start out of the must-pass set (never on a "Fix a bug" run).
+    string BaselineRed(IReadOnlyList<string> tests);
+
     // After each action, with the test command's exit code as the model sees it.
     string Verification(string exitCode);
 
