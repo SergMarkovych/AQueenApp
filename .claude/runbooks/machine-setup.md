@@ -1,8 +1,8 @@
-# Machine setup from scratch (dev + CI agent)
+# Machine setup from scratch
 
-Use this when you set up a new or wiped Windows PC to build AQueenApp, run its tests, manage Azure DevOps work items, and host its CI. Do the steps in order. Each step ends with a check.
+Use this when you set up a new or wiped Windows PC to build AQueenApp, run its tests and manage Azure DevOps work items. Do the steps in order. Each step ends with a check.
 
-**Rule: no Windows services.** Neither AQueenApp nor the CI agent runs as a Windows service. The agent is a foreground `run.cmd` window that you start when you want CI.
+**Rule: nothing runs in the background.** No Windows services, no CI agent, no scheduled jobs on this PC for these apps. Nothing here installs or starts one.
 
 ## 1. Tools
 
@@ -69,63 +69,12 @@ Never put secret values in git, in this file or in a chat.
 
 **Check:** `pwsh -NoProfile -File D:\Git\.claude\hooks\setup-ledger-check.ps1` lists every manual step still missing on this machine.
 
-## 6. CI agent (`AQUEEN-LOCAL`, no Windows service)
+## 6. CI: no build agent on this PC
 
-CI (`azure-pipelines.yml`) runs only on the self-hosted agent `AQUEEN-LOCAL` in the `Default` pool. While the agent is off, CI runs wait in the queue. They don't fail.
+By choice, this PC runs no Azure Pipelines agent, not even a foreground `run.cmd`. `azure-pipelines.yml` still targets the self-hosted pool (`Default`, agent `AQUEEN-LOCAL`), so its runs wait in the queue and never start. That's expected, not a failure.
 
-**6a. A token with the right scope.** Go to https://dev.azure.com/sandbox-mydev/_usersSettings/tokens, signed in as myaitesting2026. Create (or **Regenerate**) a token with:
-- **Organization:** `sandbox-mydev`
-- **Scopes:** Show all scopes, then **Agent Pools: Read & manage**
+**How a PR gets merged instead:** run the full suite on the PR's head commit (step 4), and merge only when it ends with `Failed: 0`. Record the result in the PR description.
 
-The token is used once, during registration. The agent doesn't need it afterwards.
+**If you want CI back later, without anything on this PC:** use Microsoft-hosted agents. Set each job's `pool` in `azure-pipelines.yml` back to `vmImage: 'windows-latest'`. A private project gets no free hosted minutes until Microsoft grants them (request form, takes days), otherwise it needs a paid parallel job.
 
-**6b. Get the agent** (only if `C:\agents\aqueen` doesn't exist). In Azure DevOps, open Project settings, then Agent pools, then **Default**, then **New agent**. Pick **Windows**, download the zip, and unzip it into `C:\agents\aqueen`.
-
-**6c. Register.** Run this in PowerShell in `C:\agents\aqueen`, not as admin:
-
-```powershell
-$pat = Read-Host 'Paste token'      # right-click to paste, then Enter
-$pat.Length                          # must be 84 (older tokens: 52), not 0
-.\config.cmd --unattended --url https://dev.azure.com/sandbox-mydev --auth pat --token $pat --pool Default --agent AQUEEN-LOCAL --replace
-```
-
-It should end with `Successfully replaced the agent` (or `added`) and `Settings Saved.` Do **not** add `--runAsService`.
-
-If you are re-registering over an old, broken setup, move the old files aside first: `mkdir old-config; move .agent,.credentials,.credentials_rsaparams old-config`.
-
-**6d. Start it whenever you want CI:**
-
-```powershell
-C:\agents\aqueen\run.cmd
-```
-
-Leave that window open. Closing it, or rebooting, stops CI until you run it again.
-
-**Check:** `az pipelines agent list --pool-id 1 --query "[].{name:name,status:status}" -o table` shows `AQUEEN-LOCAL  online`.
-
-### If registration says `VS30063: You are not authorized`
-
-Test the token in the same window:
-
-```powershell
-$h = @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$pat")) }
-(Invoke-RestMethod "https://dev.azure.com/sandbox-mydev/_apis/connectionData" -Headers $h).authenticatedUser.providerDisplayName
-(Invoke-WebRequest "https://dev.azure.com/sandbox-mydev/_apis/distributedtask/pools?api-version=7.1" -UseBasicParsing -Headers $h).StatusCode
-```
-
-| What you see | Meaning | Fix |
-|---|---|---|
-| `$pat.Length` is 0, or the pools call returns **203** | The paste didn't land. Azure DevOps answers 203 with its sign-in page. | Run `Read-Host` again and paste with right-click |
-| A name prints, but the pools call returns **401** | The token is valid but lacks **Agent Pools**. The `ReadAndWrite` tokens only cover Packaging and Work Items. | Use or regenerate the token that has Agent Pools: Read & manage |
-| The connectionData call itself returns **401** | Wrong account or wrong organization on the token | Check the account (myaitesting2026) and the Organization field (`sandbox-mydev`) |
-| Pools returns **200** | The token is good | Run `config.cmd` again |
-
-### If `run.cmd` fails with "Not enough memory resources" or a `CryptographicException`
-
-**Start it from a normal PowerShell or Windows Terminal window.** Don't start it from a terminal built into another app, such as the Terminal panel in the Claude desktop app. That environment blocks what the agent needs:
-- `run.cmd` fails with `Not enough memory resources are available to process this command`.
-- `Agent.Listener.exe run` fails with `CryptographicException: The specified procedure could not be found` at `CapiHelper.GetDefaultProvider`, while reading `.credentials_rsaparams`.
-
-Both errors appeared on MYSERVER on 2026-11-17, with fresh credentials, when the agent was started from the Claude Terminal panel.
-
-If you get a `CryptographicException` in a normal window too, the saved credentials were written by another Windows account (for example the old NETWORK SERVICE service). Register again (6c), moving the old files aside first.
+**Clean-up of an old agent** (only if `C:\agents\aqueen` exists from before): delete that folder. You can also remove `AQUEEN-LOCAL` from Project settings > Agent pools > Default > Agents.

@@ -106,7 +106,7 @@ A Keep or Discard adds `ship.jsonl`.
 ## Getting started
 
 New or wiped machine? First do [`.claude/runbooks/machine-setup.md`](.claude/runbooks/machine-setup.md):
-tools, `az` sign-in, build and test, secrets, and the CI agent.
+tools, `az` sign-in, build and test, and secrets.
 
 1. Set `ANTHROPIC_API_KEY` in the environment — the Model Gateway loads it on
    first use; nothing else can read it.
@@ -188,11 +188,10 @@ leak outside `AQueen.App.Engine.ModelGateway`.
 CI (`azure-pipelines.yml`) builds, tests and publishes on every PR to `main` and every
 push to `main`. Since AB#864 (2026-10-27) it runs on the self-hosted agent
 `AQUEEN-LOCAL` in the `Default` pool, on the owner's PC, because the organization's free
-Microsoft-hosted minutes ran out. Since AB#920 (2026-11-17) the agent is **not** a Windows
-service: it runs only while `C:\agents\aqueen\run.cmd` is open in a window. The tag-only
-Deploy placeholder uses the same pool. When that machine is off or `run.cmd` is not
-running, builds queue and wait; they do not fail. Setting up a machine or the agent from
-scratch: [`.claude/runbooks/machine-setup.md`](.claude/runbooks/machine-setup.md). The agent needs network
+Microsoft-hosted minutes ran out. Since AB#920 (2026-11-17) no agent runs on that PC by
+the owner's choice, so pipeline runs queue and never start. PRs are merged on a local
+full-suite run instead (see [`.claude/runbooks/machine-setup.md`](.claude/runbooks/machine-setup.md)
+section 6, which also says how to move CI to Microsoft-hosted agents). The agent needs network
 access to the `myaitesting2026` Azure Artifacts feed; the pipeline installs the .NET 10
 SDK itself (`UseDotNet@2`). To go back to hosted agents, set each job's pool back to a
 `vmImage`.

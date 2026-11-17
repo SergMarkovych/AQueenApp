@@ -26,4 +26,4 @@ Project-specific instructions live next to this file. Add your conventions, arch
 
 ## Getting started
 
-See `README.md` in this folder. New or wiped machine (tools, Norton TLS for `az`, `az login`, secrets, the CI agent without a Windows service): `.claude/runbooks/machine-setup.md`.
+See `README.md` in this folder. New or wiped machine (tools, Norton TLS for `az`, `az login`, secrets): `.claude/runbooks/machine-setup.md`. **No CI agent, service or scheduled job runs on the owner's PC, by the owner's choice:** never install, register or start one. Pipeline runs queue forever; merge a PR only after a local full-suite run (`dotnet test AQueenApp.slnx -p:NuGetAudit=false`, `Failed: 0`) on its head commit.
