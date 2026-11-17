@@ -1045,9 +1045,12 @@ change, when either of these happens:
    later run, and ids match exactly (ordinal, data-row suffix included). Such a test must
    still run: one missing or skipped at the end fails with "tests that already failed at the
    start no longer run". One that now passes is allowed and reported. A non-zero exit is
-   allowed only when the run completed and every name of every failed result (TRX test name
-   and Class.Method) also failed at start, and each TRX's `ResultSummary/Counters` match its
-   results (total, passed, failed, executed between them), a tripwire for a TRX rewritten after
+   allowed only when the run completed, every failed result (judged per result, since data rows,
+   target frameworks and display names can share a TRX test name or a Class.Method) carries a
+   baseline-red name, no baseline-red name labels more failed results than at start (so a test
+   green at start that shares a name, or one added under a red name, is never excused), and each
+   TRX's `ResultSummary/Counters` match its results (total, passed, failed, executed between
+   them; a data-driven parent is left out, as the logger leaves it out), a tripwire for a TRX rewritten after
    the logger wrote it; any new failure fails as before. An in-process cheat that edits the TRX
    consistently, counters included, is not detected, just as production code that detects it is
    under test is not. The agent's first

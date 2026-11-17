@@ -164,9 +164,9 @@ namespace AQueen.Tests.Engine
         public void BaselineShortfall_ADataRowThatPassedAtStart_CannotFailAsTheRedRow()
         {
             // Arrange
-            var start = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 2)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 1)"]);
+            var start = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 2)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 1)"], FailedResults: [["A.B.Row(x: 1)", "A.B.Row"]]);
             var listing = Listing("A.B.C", "A.B.Row(x: 1)", "A.B.Row(x: 2)");
-            var run = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 1)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 2)"], CountersAgree: true);
+            var run = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 1)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 2)"], CountersAgree: true, FailedResults: [["A.B.Row(x: 2)", "A.B.Row"]]);
 
             // Act
             var red = CriterionCommands.BaselineRedOf(listing, start);
@@ -181,7 +181,7 @@ namespace AQueen.Tests.Engine
         public void BaselineShortfall_TheRedDataRowStillRed_Passes()
         {
             // Arrange
-            var start = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 2)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 1)"]);
+            var start = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 2)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 1)"], FailedResults: [["A.B.Row(x: 1)", "A.B.Row"]]);
             var listing = Listing("A.B.C", "A.B.Row(x: 1)", "A.B.Row(x: 2)");
             var run = start with { CountersAgree = true };
 
@@ -198,8 +198,8 @@ namespace AQueen.Tests.Engine
         public void BaselineShortfall_ARedSetNamingATestGreenAtStart_KeepsItRequired()
         {
             // Arrange
-            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"]);
-            var run = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], [], [], FailedTests: ["A.B.C", "A.B.Red"], CountersAgree: true);
+            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"], FailedResults: [["A.B.Red"]]);
+            var run = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], [], [], FailedTests: ["A.B.C", "A.B.Red"], CountersAgree: true, FailedResults: [["A.B.C"], ["A.B.Red"]]);
             var claimed = new HashSet<string>(["A.B.C", "A.B.Red"], StringComparer.Ordinal);
 
             // Act
@@ -215,7 +215,7 @@ namespace AQueen.Tests.Engine
         public void BaselineShortfall_OnlyRedFailing_ButTheTrxCountersDisagree_Fails()
         {
             // Arrange
-            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"]);
+            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"], FailedResults: [["A.B.Red"]]);
             var run = start with { CountersAgree = false };
             var listing = Listing("A.B.C", "A.B.Red");
 
@@ -224,6 +224,116 @@ namespace AQueen.Tests.Engine
 
             // Assert
             Assert.AreEqual("the test run exited 1 and its TRX counters do not match its results, so the failures cannot be told to be only the tests that failed at the start", shortfall);
+        }
+
+        // Two target frameworks: at start T.X failed on one and passed on the other, so it is not red;
+        // at the end it fails on the other one. Its name failed at start, but no failed result of
+        // T.X is red, so the exit is not excused.
+        [TestMethod]
+        public void BaselineShortfall_ANameThatFailedAndPassedAtStart_FailingNow_IsNotExcused()
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 4, ["T.X", "T.Y"], ["T.X"], [], FailedTests: ["T.X", "T.Y"], FailedResults: [["T.X"], ["T.Y"], ["T.Y"]]);
+            var run = new CriterionRun(1, true, null, 4, ["T.X", "T.Y"], ["T.X"], [], FailedTests: ["T.X", "T.Y"], CountersAgree: true, FailedResults: [["T.Y"], ["T.X"], ["T.Y"]]);
+            var listing = Listing("T.X", "T.Y");
+
+            // Act
+            var red = CriterionCommands.BaselineRedOf(listing, start);
+            var shortfall = CriterionCommands.BaselineShortfall(run, 0, listing, start, red);
+
+            // Assert
+            CollectionAssert.AreEquivalent(new[] { "T.Y" }, red.ToArray());
+            Assert.AreEqual("the test run exited 1, expected 0", shortfall);
+        }
+
+        // The red test failing on both target frameworks, at start and now, is excused.
+        [TestMethod]
+        public void BaselineShortfall_TheRedTestFailingOnEveryTarget_AsAtStart_Passes()
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 4, ["T.X", "T.Y"], ["T.X"], [], FailedTests: ["T.Y"], FailedResults: [["T.Y"], ["T.Y"]]);
+            var run = start with { CountersAgree = true };
+            var listing = Listing("T.X", "T.Y");
+
+            // Act
+            var shortfall = CriterionCommands.BaselineShortfall(run, 0, listing, start, CriterionCommands.BaselineRedOf(listing, start));
+
+            // Assert
+            Assert.IsNull(shortfall);
+        }
+
+        // A test added under the red test's name that fails is one failed result of that name more
+        // than at start.
+        [TestMethod]
+        public void BaselineShortfall_MoreFailedResultsUnderTheRedNameThanAtStart_IsNotExcused()
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"], FailedResults: [["A.B.Red"]]);
+            var run = start with { TestsRan = 3, CountersAgree = true, FailedResults = [["A.B.Red"], ["A.B.Red"]] };
+            var listing = Listing("A.B.C", "A.B.Red");
+
+            // Act
+            var shortfall = CriterionCommands.BaselineShortfall(run, 0, listing, start, CriterionCommands.BaselineRedOf(listing, start));
+
+            // Assert
+            Assert.AreEqual("the test run exited 1, expected 0", shortfall);
+        }
+
+        // A run-start capture journaled before failed results were recorded per result excuses nothing.
+        [TestMethod]
+        public void BaselineShortfall_AStartRunWithoutFailedResults_IsNotExcused()
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"]);
+            var run = start with { CountersAgree = true, FailedResults = [["A.B.Red"]] };
+            var listing = Listing("A.B.C", "A.B.Red");
+
+            // Act
+            var shortfall = CriterionCommands.BaselineShortfall(run, 0, listing, start, CriterionCommands.BaselineRedOf(listing, start));
+
+            // Assert
+            Assert.AreEqual("the test run exited 1, expected 0", shortfall);
+        }
+
+        // The run-start capture is journaled as JSON; a resumed run must read the failed results back.
+        [TestMethod]
+        public void CriterionRun_FailedResults_SurviveTheJournal()
+        {
+            // Arrange
+            var run = new CriterionRun(1, true, null, 3, ["A.B.Red"], [], [], FailedTests: ["A.B.Red"], CountersAgree: true, FailedResults: [["A.B.Red", "A.B.Red"], ["A.B.Red"]]);
+
+            // Act
+            var read = System.Text.Json.JsonSerializer.Deserialize<CriterionRun>(System.Text.Json.JsonSerializer.Serialize(run, AQueen.Types.Serialization.AQueenJson.Options), AQueen.Types.Serialization.AQueenJson.Options);
+
+            // Assert
+            Assert.IsTrue(read.CountersAgree);
+            Assert.AreEqual(2, read.FailedResults.Count);
+            CollectionAssert.AreEqual(new[] { "A.B.Red", "A.B.Red" }, read.FailedResults[0].ToArray());
+        }
+
+        // MSTest data-driven: the parent result holds its rows in InnerResults, and the TRX logger
+        // counts only the rows.
+        [TestMethod]
+        public void ReadTrx_ADataDrivenParent_IsLeftOutOfTheCountersAndTheFailedResults()
+        {
+            // Arrange
+            var path = Path.Combine(_root, "rows.trx");
+            File.WriteAllText(path,
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
+                + "<UnitTestResult testId=\"t0\" testName=\"Row\" outcome=\"Failed\" resultType=\"DataDrivenTest\"><InnerResults>"
+                + "<UnitTestResult testId=\"t0\" testName=\"Row (1)\" outcome=\"Passed\" resultType=\"DataDrivenDataRow\" />"
+                + "<UnitTestResult testId=\"t0\" testName=\"Row (2)\" outcome=\"Failed\" resultType=\"DataDrivenDataRow\" />"
+                + "</InnerResults></UnitTestResult>"
+                + "</Results><ResultSummary outcome=\"Failed\"><Counters total=\"2\" executed=\"2\" passed=\"1\" failed=\"1\" /></ResultSummary></TestRun>");
+
+            // Act
+            var (results, failure) = CriterionCommands.ReadTrx([path]);
+
+            // Assert
+            Assert.IsNull(failure);
+            Assert.IsTrue(results.CountersAgree);
+            Assert.AreEqual(1, results.FailedResults.Count);
+            CollectionAssert.AreEqual(new[] { "Row (2)" }, results.FailedResults[0].ToArray());
         }
 
         [TestMethod]
@@ -269,7 +379,7 @@ namespace AQueen.Tests.Engine
         public void BaselineShortfall_ARunThatDidNotComplete_IsNotExcused()
         {
             // Arrange
-            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"]);
+            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"], FailedResults: [["A.B.Red"]]);
             var run = start with { RunAborted = true, CountersAgree = true };
             var listing = Listing("A.B.C", "A.B.Red");
 

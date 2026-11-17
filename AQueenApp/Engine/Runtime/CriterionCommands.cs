@@ -23,6 +23,8 @@ namespace AQueen.App.Engine.Runtime;
 // it holds none or was not checked.
 // AB#914: CountersAgree: every TRX's ResultSummary Counters match the results read from it
 // (TrxResults); false when not checked (no TRX, or a journal entry from before AB#914).
+// FailedResults: the names of each Failed result (test name and Class.Method), one entry per
+// result, duplicates kept; null when not read (no TRX, or a journal entry from before it existed).
 internal sealed record CriterionRun(
     int ExitCode,
     bool TestsPassed,
@@ -34,14 +36,17 @@ internal sealed record CriterionRun(
     bool RunAborted = false,
     IReadOnlyList<string> FailedTests = null,
     string HookViolation = null,
-    bool CountersAgree = false);
+    bool CountersAgree = false,
+    IReadOnlyList<IReadOnlyList<string>> FailedResults = null);
 
 // What a run's TRX files hold. Results counts UnitTestResult elements; Ran, Passed and
 // NotExecuted hold each result's test name and the Class.Method of its test definition. Aborted:
 // some TRX's ResultSummary outcome is Aborted, Error or Timeout (e.g. the testhost crashed).
 // AB#914: CountersAgree: in every TRX, ResultSummary/Counters has total equal to its results,
-// passed and failed equal to its Passed and Failed results, and executed between those.
-internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed, IReadOnlySet<string> NotExecuted, bool Aborted, IReadOnlySet<string> Failed = null, bool CountersAgree = false);
+// passed and failed equal to its Passed and Failed results, and executed between those. A
+// data-driven parent result (its rows in InnerResults) is left out of those counts, as the TRX
+// logger leaves it out. FailedResults: each Failed result's names, data-driven parents left out.
+internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed, IReadOnlySet<string> NotExecuted, bool Aborted, IReadOnlySet<string> Failed = null, bool CountersAgree = false, IReadOnlyList<IReadOnlyList<string>> FailedResults = null);
 
 // AB#843: grades the ExitCodeCheck criteria of one working-tree state by running each
 // criterion's own command, never by another command's exit code.
@@ -530,17 +535,46 @@ internal sealed class CriterionCommands
         return notPassed.Count > 0 ? $"baseline tests did not pass: {Named(notPassed, baseline.Count)}" : null;
     }
 
-    // AB#914: a TRX names each failed result by its test name and its Class.Method, so a different
-    // test cannot pass as a red one unless both of its names failed at start.
+    // AB#914: judged per failed result, not per name, since several results (data rows, target
+    // frameworks, display names) can share a test name or a Class.Method. Every failed result must
+    // carry a baseline-red name (red: listed, failed at start and never passed at start), and no
+    // red name may label more failed results now than at start. So a test green at start that
+    // shares a name with a failing one is never red, and a test added under a red name and failing
+    // is one failed result too many.
     private static bool OnlyRedAtStartFailed(CriterionRun run, int expected, IReadOnlySet<string> red, CriterionRun startRun)
     {
-        if (expected != 0 || red.Count == 0 || run is not { RunAborted: false, FailedTests: { Count: > 0 } failed })
+        if (expected != 0
+            || red.Count == 0
+            || run is not { RunAborted: false, FailedResults: { Count: > 0 } failedNow }
+            || startRun is not { FailedResults: { } failedAtStart })
         {
             return false;
         }
 
-        var failedAtStart = (startRun?.FailedTests ?? []).ToHashSet(StringComparer.Ordinal);
-        return failed.All(failedAtStart.Contains);
+        var now = RedResultCounts(failedNow, red, everyResultRed: true);
+        var atStart = RedResultCounts(failedAtStart, red, everyResultRed: false);
+        return now is not null && now.All(c => atStart.TryGetValue(c.Key, out var start) && c.Value <= start);
+    }
+
+    // How many of the results carry each red name; null when everyResultRed and a result carries none.
+    private static Dictionary<string, int> RedResultCounts(IReadOnlyList<IReadOnlyList<string>> results, IReadOnlySet<string> red, bool everyResultRed)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var names in results)
+        {
+            var redNames = (names ?? []).Where(red.Contains).Distinct(StringComparer.Ordinal).ToList();
+            if (redNames.Count == 0 && everyResultRed)
+            {
+                return null;
+            }
+
+            foreach (var name in redNames)
+            {
+                counts[name] = counts.GetValueOrDefault(name) + 1;
+            }
+        }
+
+        return counts;
     }
 
     // Runs the command through the launcher (no shell, host secrets scrubbed, the whole process
@@ -602,7 +636,8 @@ internal sealed class CriterionCommands
                 results is null ? null : [.. results.NotExecuted.Order(StringComparer.Ordinal)],
                 results?.Aborted ?? false,
                 results is null ? null : [.. (results.Failed ?? new HashSet<string>()).Order(StringComparer.Ordinal)],
-                CountersAgree: results?.CountersAgree ?? false), outcome);
+                CountersAgree: results?.CountersAgree ?? false,
+                FailedResults: results?.FailedResults), outcome);
         }
         finally
         {
@@ -641,6 +676,7 @@ internal sealed class CriterionCommands
         var passed = new HashSet<string>(StringComparer.Ordinal);
         var notExecuted = new HashSet<string>(StringComparer.Ordinal);
         var failed = new HashSet<string>(StringComparer.Ordinal);
+        var failedResults = new List<IReadOnlyList<string>>();
         var aborted = false;
         var countersAgree = true;
         foreach (var trxPath in trxPaths)
@@ -671,12 +707,13 @@ internal sealed class CriterionCommands
             foreach (var result in trx.Descendants(ns + "UnitTestResult"))
             {
                 count++;
-                fileResults++;
+                var counted = !IsDataDrivenParent(result, ns);
+                fileResults += counted ? 1 : 0;
                 var names = TestNames(result, methodNames);
                 ran.UnionWith(names);
                 if (string.Equals((string)result.Attribute("outcome"), "Passed", StringComparison.Ordinal))
                 {
-                    filePassed++;
+                    filePassed += counted ? 1 : 0;
                     passed.UnionWith(names);
                 }
                 else if (string.Equals((string)result.Attribute("outcome"), "NotExecuted", StringComparison.Ordinal))
@@ -685,16 +722,26 @@ internal sealed class CriterionCommands
                 }
                 else if (string.Equals((string)result.Attribute("outcome"), "Failed", StringComparison.Ordinal))
                 {
-                    fileFailed++;
                     failed.UnionWith(names);
+                    if (counted)
+                    {
+                        fileFailed++;
+                        failedResults.Add(names);
+                    }
                 }
             }
 
             countersAgree &= CountersMatch(trx.Root?.Element(ns + "ResultSummary")?.Element(ns + "Counters"), fileResults, filePassed, fileFailed);
         }
 
-        return (new TrxResults(count, ran, passed, notExecuted, aborted, failed, countersAgree), null);
+        return (new TrxResults(count, ran, passed, notExecuted, aborted, failed, countersAgree, failedResults), null);
     }
+
+    // A data-driven test's parent result, whose rows are its InnerResults: the TRX logger counts
+    // the rows, not the parent.
+    private static bool IsDataDrivenParent(XElement result, XNamespace ns)
+        => string.Equals((string)result.Attribute("resultType"), "DataDrivenTest", StringComparison.Ordinal)
+            && result.Element(ns + "InnerResults")?.Elements(ns + "UnitTestResult").Any() == true;
 
     // AB#914: a TRX rewritten after the logger wrote it (a child of the testhost outliving it) must
     // also rewrite its counters to match, or the excused non-zero exit does not stand.
