@@ -26,4 +26,4 @@ Project-specific instructions live next to this file. Add your conventions, arch
 
 ## Getting started
 
-See `README.md` in this folder.
+See `README.md` in this folder. New or wiped machine (tools, Norton TLS for `az`, `az login`, secrets, the CI agent without a Windows service): `.claude/runbooks/machine-setup.md`.
