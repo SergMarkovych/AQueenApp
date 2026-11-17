@@ -5,27 +5,34 @@ using AQueen.App.Engine.Runtime;
 using AQueen.Types.Contracts;
 using AQueen.Types.Enums;
 using AQueen.Types.Ids;
+using AQueen.Types.Ledger;
 using AQueen.Types.Serialization;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AQueen.Tests.Engine
 {
     // ADR-0025 D2 (AB#913): a "Clean up code" contract freezes every test file (the discovered test
-    // roots and tests/**, none added), keeps every run-start test required and asks for a production
-    // change; with the flag off the same run gets the "Fix a bug" contract unchanged.
+    // roots and tests/**, none added) and the build configuration, keeps every run-start test
+    // required and asks for a production change; with the flag off the same run gets the "Fix a bug"
+    // contract unchanged.
     [TestClass]
     public class PlannerRefactorContractTests
     {
-        private const string Frozen = "src/App.Tests/**,tests/**";
+        private const string StartCalculator = "public static class Calculator\n{\n    public static int Add(int a, int b) { return a + b; }\n}\n";
 
         private string _dir;
+
+        private string Frozen => Planner.RefactorFrozenGlob(_dir);
+
+        private readonly List<CompensationEntry> _agentLog = [];
 
         [TestInitialize]
         public void Setup()
         {
             _dir = Path.Combine(Path.GetTempPath(), $"aqueen-ab913-{Guid.NewGuid():N}");
             Write("src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
-            Write("src/App/Calculator.cs", "public static class Calculator { }");
+            Write("src/App/Calculator.cs", StartCalculator);
+            Write("README.md", "# App");
             Write("src/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>");
             Write("src/App.Tests/CalculatorTests.cs", "public class CalculatorTests { }");
             Write("tests/Smoke/SmokeTests.cs", "public class SmokeTests { }");
@@ -47,6 +54,8 @@ namespace AQueen.Tests.Engine
             CollectionAssert.AreEqual(
                 new[] { Planner.TestsUntouchedId, Planner.TestsPassId, Planner.ProductionChangedId },
                 contract.SuccessCriteria.Select(c => c.Id).ToArray());
+            var parts = Frozen.Split(',');
+            CollectionAssert.IsSubsetOf(new[] { "src/App.Tests/**", "tests/**", "**/*.csproj", "**/*.editorconfig", "**/Directory.Build.*", "**/nuget.config", "**/global.json" }, parts);
             Assert.AreEqual(new FileUnchangedCheck(Frozen), contract.SuccessCriteria[0].Check);
             Assert.IsTrue(((ExitCodeCheck)contract.SuccessCriteria[1].Check).RequireBaselineTests);
             Assert.AreEqual(new ProductionChangedCheck(Frozen), contract.SuccessCriteria[2].Check);
@@ -125,6 +134,9 @@ namespace AQueen.Tests.Engine
         [DataRow("add", "tests/Smoke/NewTests.cs", false, DisplayName = "added under tests/")]
         [DataRow("change", "src/App.Tests/CalculatorTests.cs", false, DisplayName = "changed")]
         [DataRow("delete", "tests/Smoke/SmokeTests.cs", false, DisplayName = "deleted")]
+        [DataRow("change", "src/App/App.csproj", false, DisplayName = "a project file changed")]
+        [DataRow("add", "src/App/.editorconfig", false, DisplayName = "analyzer config added")]
+        [DataRow("add", "Directory.Build.props", false, DisplayName = "build props added")]
         [DataRow("change", "src/App/Calculator.cs", true, DisplayName = "production only")]
         public async Task Freeze_FailsOnATestFileAddedChangedOrDeleted(string what, string path, bool passes)
         {
@@ -140,58 +152,147 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(passes, pass);
         }
 
+        // A production source file the agent's write tools changed, created or deleted counts.
         [TestMethod]
-        [DataRow("change", "src/App/Calculator.cs", DisplayName = "changed")]
-        [DataRow("add", "src/App/CalculatorParts.cs", DisplayName = "created")]
-        [DataRow("delete", "src/App/Calculator.cs", DisplayName = "deleted")]
-        [DataRow("add", "README.md", DisplayName = "a non-C# file outside the tests")]
-        public async Task ProductionChanged_PassesOnAProductionFileCreatedChangedOrDeleted(string what, string path)
+        [DataRow("edit", "src/App/Calculator.cs", "public static class Calculator\n{\n    public static int Add(int a, int b) => a + b;\n}\n", DisplayName = "a method body rewritten")]
+        [DataRow("edit", "src/App/Calculator.cs", "public static class Calculator\n{\n    public static int Sum(int a, int b) { return a + b; }\n}\n", DisplayName = "a method renamed")]
+        [DataRow("edit", "src/App/Calculator.cs", "public static class Calculator\n{\n    public static int Add(int a, int b) { return Plus(a, b); }\n\n    private static int Plus(int a, int b) => a + b;\n}\n", DisplayName = "a method extracted")]
+        [DataRow("create", "src/App/CalculatorParts.cs", "internal static class CalculatorParts { }", DisplayName = "a new type in a new file")]
+        [DataRow("delete", "src/App/Calculator.cs", null, DisplayName = "a source file deleted")]
+        public async Task ProductionChanged_PassesOnACodeChangeTheAgentMade(string what, string path, string content)
         {
             // Arrange
             var (contract, check, manifest) = CleanUpRun();
-            Touch(what, path);
+            AgentWrite(what, path, content);
+            var commands = Commands(contract, manifest);
 
             // Act
-            var pass = await CriteriaEvaluator.PassesAsync(check, CriterionCommands.For(contract, 0, runStartFiles: manifest), null, _dir, CancellationToken.None);
+            var pass = await CriteriaEvaluator.PassesAsync(check, commands, null, _dir, CancellationToken.None);
 
             // Assert
-            Assert.IsTrue(pass, CriteriaEvaluator.ProductionChangeFailure(check, manifest, _dir));
+            Assert.IsTrue(pass, await CriteriaEvaluator.ProductionChangeFailureAsync(check, commands, _dir, CancellationToken.None));
         }
 
         [TestMethod]
-        [DataRow("none", "", DisplayName = "nothing changed")]
-        [DataRow("change", "src/App.Tests/CalculatorTests.cs", DisplayName = "a test root file")]
-        [DataRow("add", "tests/Smoke/NewTests.cs", DisplayName = "a file under tests/")]
-        [DataRow("change", "src/App/App.csproj", DisplayName = "a project file")]
-        [DataRow("add", "Directory.Build.props", DisplayName = "build configuration")]
-        [DataRow("add", "src/App/obj/App.dll", DisplayName = "build output")]
-        public async Task ProductionChanged_FailsWithThePlainReason_WhenNoProductionFileChanged(string what, string path)
+        [DataRow("none", "", null, DisplayName = "nothing changed")]
+        [DataRow("create", "NOTES.md", "", DisplayName = "an empty notes file")]
+        [DataRow("edit", "README.md", "# App\n\nMore words.", DisplayName = "a non-source file")]
+        [DataRow("edit", "src/App/Calculator.cs", "// Adds numbers.\npublic static class Calculator\n{\n    public static int Add(int a, int b) { return a + b; } // sum\n}\n", DisplayName = "comments only")]
+        [DataRow("edit", "src/App/Calculator.cs", "public static class Calculator {\n\tpublic static int Add( int a, int b ) { return a + b; }\n}", DisplayName = "whitespace only")]
+        [DataRow("create", "src/App/Empty.cs", "// nothing here yet", DisplayName = "a new C# file declaring nothing")]
+        [DataRow("edit", "src/App.Tests/CalculatorTests.cs", "public class CalculatorTests { public void X() { } }", DisplayName = "a test root file")]
+        [DataRow("create", "tests/Smoke/NewTests.cs", "public class NewTests { }", DisplayName = "a file under tests/")]
+        [DataRow("edit", "src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>", DisplayName = "a project file")]
+        [DataRow("outside", "src/App/Generated.cs", "public static class Generated { }", DisplayName = "a source file a test run wrote, not the agent")]
+        [DataRow("outside", "src/App/obj/App.dll", "x", DisplayName = "build output")]
+        public async Task ProductionChanged_FailsWithThePlainReason_WhenNoProductionCodeChanged(string what, string path, string content)
         {
             // Arrange
             var (contract, check, manifest) = CleanUpRun();
-            Touch(what, path);
+            AgentWrite(what, path, content);
+            var commands = Commands(contract, manifest);
 
             // Act
-            var pass = await CriteriaEvaluator.PassesAsync(check, CriterionCommands.For(contract, 0, runStartFiles: manifest), null, _dir, CancellationToken.None);
+            var pass = await CriteriaEvaluator.PassesAsync(check, commands, null, _dir, CancellationToken.None);
 
             // Assert
             Assert.IsFalse(pass);
-            Assert.AreEqual("No production file changed, so nothing was cleaned up.", CriteriaEvaluator.ProductionChangeFailure(check, manifest, _dir));
+            Assert.AreEqual("No production file changed, so nothing was cleaned up.", await CriteriaEvaluator.ProductionChangeFailureAsync(check, commands, _dir, CancellationToken.None));
+        }
+
+        // A changed C# file whose run-start content the log cannot give back is counted, not failed.
+        [TestMethod]
+        public void ProductionChanged_ARunStartImageThatDoesNotMatch_CountsTheChange()
+        {
+            // Arrange
+            var (_, check, manifest) = CleanUpRun();
+            File.WriteAllText(Path.Combine(_dir, "src/App/Calculator.cs"), "// a test run touched this first\n" + StartCalculator);
+            AgentWrite("edit", "src/App/Calculator.cs", "// cleaned\n" + StartCalculator);
+
+            // Act
+            var failure = ProductionChange.Failure(check, manifest, RunStartTree.FirstLogged(_agentLog), _dir);
+
+            // Assert
+            Assert.IsNull(failure);
         }
 
         [TestMethod]
-        public async Task ProductionChanged_WithoutTheRunStartManifest_Fails()
+        public async Task ProductionChanged_WithoutTheRunStartManifest_OrTheAgentsRecord_Fails()
         {
             // Arrange
-            var (contract, check, _) = CleanUpRun();
-            Touch("change", "src/App/Calculator.cs");
+            var (contract, check, manifest) = CleanUpRun();
+            AgentWrite("edit", "src/App/Calculator.cs", "public static class Calculator { }");
 
             // Act
-            var pass = await CriteriaEvaluator.PassesAsync(check, CriterionCommands.For(contract, 0), null, _dir, CancellationToken.None);
+            var noManifest = await CriteriaEvaluator.ProductionChangeFailureAsync(check, Commands(contract, null), _dir, CancellationToken.None);
+            var noRecord = await CriteriaEvaluator.ProductionChangeFailureAsync(check, CriterionCommands.For(contract, 0, runStartFiles: manifest), _dir, CancellationToken.None);
 
             // Assert
-            Assert.IsFalse(pass);
-            Assert.AreEqual("the task did not record its files at the start, so a change to them cannot be shown", CriteriaEvaluator.ProductionChangeFailure(check, null, _dir));
+            Assert.AreEqual("the task did not record its files at the start, so a change to them cannot be shown", noManifest);
+            Assert.AreEqual("the task's record of its own edits is not available, so a change by it cannot be shown", noRecord);
+        }
+
+        // AB#913: a drafted FileUnchanged the planner keeps is graded against the manifest of every
+        // file, since the run-start baseline holds only the freeze's files.
+        [TestMethod]
+        [DataRow(false, true, DisplayName = "untouched")]
+        [DataRow(true, false, DisplayName = "edited")]
+        public async Task KeptDraftedFreeze_IsGradedAgainstTheManifest(bool edit, bool passes)
+        {
+            // Arrange
+            SuccessCriterion[] drafted = [new("draft-readme", "the readme stays", new FileUnchangedCheck("README.md")), new("draft-run", "the tests pass", new ExitCodeCheck("dotnet test", 0))];
+            var contract = CleanUpPlanner().BuildContract("Refactor the calculator", _dir, Ulid.New(), null, drafted);
+            var baseline = IdeAnt.CaptureRunStartFiles(contract, _dir);
+            var manifest = FileBaseline.Capture(_dir, _ => true).Hashes;
+            if (edit)
+            {
+                await File.AppendAllTextAsync(Path.Combine(_dir, "README.md"), "\nedited");
+            }
+            var readme = contract.SuccessCriteria.Single(c => c.Id == "draft-readme").Check;
+
+            // Act
+            var pass = await CriteriaEvaluator.PassesAsync(readme, CriterionCommands.For(contract, 0, runStartFiles: manifest), baseline, _dir, CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(passes, pass);
+        }
+
+        // The dispatch-time guard refuses a write under the freeze glob, build configuration inside the
+        // production bound included (the freeze itself refuses those; test folders are outside the bound).
+        [TestMethod]
+        [DataRow("src/App/.editorconfig", true, DisplayName = "analyzer config")]
+        [DataRow("src/App/App.csproj", true, DisplayName = "a project file")]
+        [DataRow("src/App.Tests/MoreTests.cs", false, DisplayName = "a test root")]
+        [DataRow("tests/Smoke/MoreTests.cs", false, DisplayName = "tests/")]
+        public async Task Dispatch_RefusesAWriteUnderTheFreeze(string path, bool byTheFreeze)
+        {
+            // Arrange
+            var contract = CleanUpPlanner().Plan("Refactor the calculator", _dir, Ulid.New());
+            var dispatcher = FeatureTestEditPolicyTests.Dispatcher(FeatureTestEditPolicyTests.Policy(TaskKind.Refactor));
+
+            // Act
+            var refused = await Assert.ThrowsExactlyAsync<AQueen.App.Engine.Exceptions.ContractViolationException>(
+                () => dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Replace(path, "x", "y"), contract, CancellationToken.None));
+
+            // Assert
+            if (byTheFreeze)
+            {
+                StringAssert.Contains(refused.Message, "forbidden under " + Frozen);
+            }
+        }
+
+        [TestMethod]
+        public async Task Dispatch_AllowsAProductionWrite()
+        {
+            // Arrange
+            var contract = CleanUpPlanner().Plan("Refactor the calculator", _dir, Ulid.New());
+            var dispatcher = FeatureTestEditPolicyTests.Dispatcher(FeatureTestEditPolicyTests.Policy(TaskKind.Refactor));
+
+            // Act
+            var result = await dispatcher.DispatchAsync(FeatureTestEditPolicyTests.Replace("src/App/Calculator.cs", "{ return a + b; }", "=> a + b;"), contract, CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(ActionResultStatus.Ok, result.Status, result.Error);
         }
 
         [TestMethod]
@@ -234,6 +335,32 @@ namespace AQueen.Tests.Engine
             var contract = CleanUpPlanner().Plan("Refactor the calculator", _dir, Ulid.New());
             var check = contract.SuccessCriteria.Select(c => c.Check).OfType<ProductionChangedCheck>().Single();
             return (contract, check, FileBaseline.Capture(_dir, _ => true).Hashes);
+        }
+
+        private CriterionCommands Commands(ExecutionContract contract, IReadOnlyDictionary<string, string> manifest)
+            => CriterionCommands.For(contract, 0, runStartFiles: manifest,
+                agentWrites: _ => Task.FromResult<IReadOnlyDictionary<string, CompensationEntry>>(RunStartTree.FirstLogged(_agentLog)));
+
+        // A write through an agent tool: its before-image is logged first, as the compensator does.
+        // "outside" writes without a log entry (a test run, say); "none" does nothing.
+        private void AgentWrite(string what, string path, string content)
+        {
+            if (what == "none")
+            {
+                return;
+            }
+            var full = Path.Combine(_dir, path);
+            if (what != "outside")
+            {
+                var existed = File.Exists(full);
+                _agentLog.Add(new CompensationEntry(Ulid.New(), 1, path, existed ? Convert.ToBase64String(File.ReadAllBytes(full)) : null, existed, DateTimeOffset.UtcNow));
+            }
+            if (what == "delete")
+            {
+                File.Delete(full);
+                return;
+            }
+            Write(path, content);
         }
 
         private static string Shape(ExecutionContract contract)

@@ -110,6 +110,23 @@ namespace AQueen.Tests.Integration
             Assert.AreEqual("kind must be \"fix-bug\", \"add-feature\" or \"clean-up-code\".", error.Message);
         }
 
+        // AB#913: with the flag off the refusal reads exactly as it did before "clean-up-code" existed.
+        [TestMethod]
+        public async Task PostRun_UnknownKindWithTheFlagOff_KeepsTheOldText()
+        {
+            // Arrange
+            Start(featureTasksEnabled: false);
+
+            // Act
+            using var response = await _client.PostAsJsonAsync(new Uri("/api/runs", UriKind.Relative), Request("build an app", "new-app"));
+
+            // Assert
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            var error = await response.Content.ReadFromJsonAsync<ResultError>();
+            Assert.AreEqual(RunErrorCodes.UnknownTaskKind, error.Code);
+            Assert.AreEqual("kind must be \"fix-bug\" or \"add-feature\".", error.Message);
+        }
+
         // ADR-0025 D2 (AB#913): "Clean up code" round-trips with its wire name while the flag is on.
         [TestMethod]
         public async Task PostRun_CleanUpCode_RoundTripsToGet()

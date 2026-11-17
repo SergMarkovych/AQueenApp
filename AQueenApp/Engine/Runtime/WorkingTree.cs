@@ -113,7 +113,8 @@ internal static class WorkingTree
         var under = linkPath + "/";
         foreach (var part in glob.Split(','))
         {
-            if (part.Trim().StartsWith(under, StringComparison.Ordinal))
+            // AB#913: a "**/<name>" part matches at any depth, so anything under a link could match.
+            if (part.Trim().StartsWith(under, StringComparison.Ordinal) || part.Trim().StartsWith("**/", StringComparison.Ordinal))
             {
                 return true;
             }

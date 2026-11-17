@@ -170,8 +170,10 @@ internal sealed class CriterionCommands
     // add-only run added (RunWithoutAddedTestsAsync); used only for an add-only contract, where
     // null fails closed because the run-start snapshot is the caller's. kind (AB#914): the run's
     // sealed task kind; "Fix a bug" (the default) keeps every run-start red test required.
-    // runStartFiles (AB#913): the run-start manifest of every file a ProductionChangedCheck is
-    // graded against; null when the run recorded none.
+    // runStartFiles (AB#913): the run-start manifest of every file a ProductionChangedCheck, and
+    // a FileUnchangedCheck other than the run-start baseline's, is graded against; null when the
+    // run recorded none. agentWrites (AB#913): what the agent's write tools touched (the first
+    // compensation-log entry per path), read when a ProductionChangedCheck is graded; null for none.
     public static CriterionCommands For(
         ExecutionContract contract,
         int? testExitCode,
@@ -182,7 +184,8 @@ internal sealed class CriterionCommands
         int? testExitCodeGeneration = null,
         Func<string, CancellationToken, Task<CriterionRun>> oldSuite = null,
         TaskKind kind = TaskKind.FixBug,
-        IReadOnlyDictionary<string, string> runStartFiles = null)
+        IReadOnlyDictionary<string, string> runStartFiles = null,
+        Func<CancellationToken, Task<IReadOnlyDictionary<string, CompensationEntry>>> agentWrites = null)
     {
         ArgumentNullException.ThrowIfNull(contract);
         var workingDir = contract.Environment.WorkingDir;
@@ -209,6 +212,8 @@ internal sealed class CriterionCommands
             KeepsBaselineRed(kind))
         {
             RunStartFiles = runStartFiles,
+            AgentWrites = agentWrites,
+            BaselineGlob = TestEditRules.RootsOf(contract) is null ? CriteriaEvaluator.BaselineGlobOf(contract) : null,
         };
     }
 
@@ -219,6 +224,13 @@ internal sealed class CriterionCommands
 
     // AB#913: the run-start manifest of every file (RunStartTree.ManifestKind); null when none.
     public IReadOnlyDictionary<string, string> RunStartFiles { get; private init; }
+
+    // AB#913: reads what the agent's write tools touched, by path key; null when not wired.
+    public Func<CancellationToken, Task<IReadOnlyDictionary<string, CompensationEntry>>> AgentWrites { get; private init; }
+
+    // AB#913: the FileUnchanged glob the run-start file baseline was captured for (IdeAnt); null for
+    // an add-only contract, whose baseline is its test-root snapshot.
+    public string BaselineGlob { get; private init; }
 
     private const string NoSnapshot = "the run-start snapshot of the tests is not available, so the files the run added cannot be told apart";
 

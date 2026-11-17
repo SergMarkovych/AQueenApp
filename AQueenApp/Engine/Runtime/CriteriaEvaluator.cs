@@ -143,11 +143,42 @@ internal static class CriteriaEvaluator
         }
         if (check is ProductionChangedCheck production)
         {
-            return ProductionChangeFailure(production, commands.RunStartFiles, workingDir) is null;
+            return await ProductionChangeFailureAsync(production, commands, workingDir, ct).ConfigureAwait(false) is null;
+        }
+        if (check is not FileUnchangedCheck fileUnchanged)
+        {
+            return false;
         }
 
-        return check is FileUnchangedCheck fileUnchanged
-            && !testBaseline.HasChanged(workingDir, fileUnchanged.Glob);
+        // AB#913: the run-start file baseline holds only its own glob's files (BaselineGlobOf), so on
+        // a run that journaled the manifest of every file any other FileUnchanged glob is graded
+        // against that manifest. Without one (a "Fix a bug" run), as before.
+        return commands.RunStartFiles is not null && !string.Equals(fileUnchanged.Glob, commands.BaselineGlob, StringComparison.Ordinal)
+            ? UnchangedSinceManifest(commands.RunStartFiles, workingDir, fileUnchanged.Glob)
+            : !testBaseline.HasChanged(workingDir, fileUnchanged.Glob);
+    }
+
+    // The FileUnchanged glob the run-start file baseline of a contract that is not add-only is
+    // captured for: its first FileUnchanged criterion's, or tests/** when it has none.
+    internal static string BaselineGlobOf(ExecutionContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        return contract.SuccessCriteria.Select(c => c.Check).OfType<FileUnchangedCheck>().FirstOrDefault()?.Glob ?? "tests/**";
+    }
+
+    // AB#913: no file under glob was created, changed or deleted since the run-start manifest.
+    internal static bool UnchangedSinceManifest(IReadOnlyDictionary<string, string> runStartFiles, string workingDir, string glob)
+    {
+        ArgumentNullException.ThrowIfNull(runStartFiles);
+        if (string.IsNullOrWhiteSpace(glob))
+        {
+            return false;
+        }
+        var manifest = FileBaseline.FromHashes(runStartFiles);
+        var now = FileBaseline.Capture(workingDir, _ => true);
+        return !manifest.IsOverEntryLimit
+            && !now.IsOverEntryLimit
+            && !RunStartTree.Changes(manifest, now).Any(change => GlobMatcher.Matches(change.Path, glob));
     }
 
     // ADR-0025 AD-1: why an ExistingFilesUnchangedCheck fails against the run-start snapshot, in
@@ -162,36 +193,14 @@ internal static class CriteriaEvaluator
     }
 
     // ADR-0025 D2 (AB#913): why a "Clean up code" run shows no production change, in words the owner
-    // can read; null when at least one file outside the check's frozen tests, other than build
-    // configuration, was created, changed or deleted since the run-start manifest (RunStartTree.ChangeOf).
-    // The manifest and the end-state walk both leave out build output and tool folders (FileBaseline).
-    public static string ProductionChangeFailure(ProductionChangedCheck check, IReadOnlyDictionary<string, string> runStartFiles, string workingDir)
+    // can read; null when it shows one (ProductionChange). The agent's writes are read from the run's
+    // compensation log at grading time.
+    public static async Task<string> ProductionChangeFailureAsync(ProductionChangedCheck check, CriterionCommands commands, string workingDir, CancellationToken ct)
     {
-        ArgumentNullException.ThrowIfNull(check);
-        if (string.IsNullOrWhiteSpace(check.TestGlob))
-        {
-            return "the check names no test folder";
-        }
-        if (runStartFiles is null)
-        {
-            return "the task did not record its files at the start, so a change to them cannot be shown";
-        }
-
-        var manifest = FileBaseline.FromHashes(runStartFiles);
-        var now = FileBaseline.Capture(workingDir, _ => true);
-        if (manifest.IsOverEntryLimit || now.IsOverEntryLimit)
-        {
-            return "the folder has too many files to tell which ones changed";
-        }
-        return RunStartTree.Changes(manifest, now).Any(change => IsProduction(check.TestGlob, change.Path))
-            ? null
-            : NoProductionChange;
+        ArgumentNullException.ThrowIfNull(commands);
+        var agentWrites = commands.AgentWrites is null ? null : await commands.AgentWrites(ct).ConfigureAwait(false);
+        return ProductionChange.Failure(check, commands.RunStartFiles, agentWrites, workingDir);
     }
-
-    internal const string NoProductionChange = "No production file changed, so nothing was cleaned up.";
-
-    private static bool IsProduction(string testGlob, string path)
-        => !TestEditRules.IsUnderRoots(testGlob, path) && !TestEditRules.IsFrozenBuildConfig(path);
 
     // AB#894: the grading of the check. An edit to a C# file outside the test roots with test hooks
     // by syntax at run start, adding none, stands only when the run's assembly check vouches for

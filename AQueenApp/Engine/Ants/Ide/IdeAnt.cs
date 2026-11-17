@@ -1659,20 +1659,8 @@ public sealed class IdeAnt : IExecutionAnt
     {
         var testRoots = TestEditRules.RootsOf(contract);
         return testRoots is null
-            ? FileBaseline.Capture(workingDir, FindFileUnchangedGlob(contract))
+            ? FileBaseline.Capture(workingDir, CriteriaEvaluator.BaselineGlobOf(contract))
             : TestEditRules.CaptureRunStart(workingDir, testRoots);
-    }
-
-    private static string FindFileUnchangedGlob(ExecutionContract contract)
-    {
-        foreach (var criterion in contract.SuccessCriteria)
-        {
-            if (criterion.Check is FileUnchangedCheck fileUnchanged)
-            {
-                return fileUnchanged.Glob;
-            }
-        }
-        return "tests/**";
     }
 
     // AB#43: read-only actions cannot mutate state, so absence of a
@@ -1805,8 +1793,15 @@ public sealed class IdeAnt : IExecutionAnt
                     t => AssertionCanary.RunAsync(_launcher, command, workingDir, CanaryTrust.For(contract, testEdits).WithHooks(hooks), runTimeout(), t), token)
                 .ConfigureAwait(false);
             return canary;
-        }, generation, testExitCode.Generation, oldSuite, kind, runStartFiles);
+        }, generation, testExitCode.Generation, oldSuite, kind, runStartFiles, AgentWritesOf(contract));
     }
+
+    // AB#913: what the agent's write tools touched (the compensation log's first entry per path), read
+    // at grading time, for a contract that grades a production change; null for every other.
+    private Func<CancellationToken, Task<IReadOnlyDictionary<string, CompensationEntry>>>? AgentWritesOf(ExecutionContract contract)
+        => GradesProductionChange(contract)
+            ? async t => await RunStartTree.FirstLoggedAsync(_runStore, contract.RunId, t).ConfigureAwait(false)
+            : null;
 
     // AB#766: the run's latest run-start capture (one per point; the Live compile may have made
     // several), or a fresh one before any edit. The tests are listed only when a criterion is
@@ -1833,7 +1828,8 @@ public sealed class IdeAnt : IExecutionAnt
                 ? null
                 : (command, token) => CriterionCommands.RunWithoutAddedTestsAsync(_launcher, command, workingDir, testRoots, testEdits, hooks, _criterionRunTimeout, token),
             kind: kind,
-            runStartFiles: runStartFiles);
+            runStartFiles: runStartFiles,
+            agentWrites: AgentWritesOf(contract));
     }
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
@@ -1864,7 +1860,7 @@ public sealed class IdeAnt : IExecutionAnt
                 {
                     ExitCodeCheck exitCode => criterionCommands.FailureOf(exitCode),
                     ExistingFilesUnchangedCheck existing => await CriteriaEvaluator.ExistingFilesFailureAsync(existing, criterionCommands, testBaseline, workingDir, ct).ConfigureAwait(false),
-                    ProductionChangedCheck production => CriteriaEvaluator.ProductionChangeFailure(production, criterionCommands.RunStartFiles, workingDir),
+                    ProductionChangedCheck production => await CriteriaEvaluator.ProductionChangeFailureAsync(production, criterionCommands, workingDir, ct).ConfigureAwait(false),
                     _ => null,
                 };
             results.Add(new CriterionResult(criterion.Id, pass ? CriterionStatus.Pass : CriterionStatus.Fail, reason));

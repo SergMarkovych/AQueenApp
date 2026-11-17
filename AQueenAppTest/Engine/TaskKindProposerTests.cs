@@ -34,7 +34,6 @@ namespace AQueen.Tests.Engine
         [DataRow("Clean up the invoice code", DisplayName = "clean up")]
         [DataRow("A clean-up of the parser", DisplayName = "clean-up")]
         [DataRow("Parser CLEANUP please", DisplayName = "cleanup, any case")]
-        [DataRow("Refactor the code the failing test covers", DisplayName = "ahead of a bug word")]
         public void RefactorTerms_AreCleanUpCode(string intent)
         {
             // Act
@@ -69,8 +68,6 @@ namespace AQueen.Tests.Engine
         [DataRow("The failing cents check", DisplayName = "failing")]
         [DataRow("Cents fails on halves", DisplayName = "fails")]
         [DataRow("Rounding is broken", DisplayName = "broken")]
-        [DataRow("A bug in rounding", DisplayName = "bug")]
-        [DataRow("Make the red one green", DisplayName = "red")]
         [DataRow("Make roundingtests pass", DisplayName = "the class name, any case")]
         [DataRow("Cents_RoundsHalfAwayFromZero should hold", DisplayName = "the method name")]
         public void RedTests_AndAGoalAboutThem_AreFixABug(string intent)
@@ -92,16 +89,43 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual(new TaskKindProposal(TaskKind.AddFeature, "Add a feature: your tests pass today and the goal asks for something new.", NotYet: false), proposal);
         }
 
+        // A red baseline the goal is about outranks the refactor terms.
         [TestMethod]
-        [DataRow("Add discount codes SAVE10 and SAVE25", DisplayName = "a new behaviour")]
-        [DataRow("Fixes for the invoice totals", DisplayName = "fixes is not the word fix")]
-        public void RedTests_AndAGoalAboutSomethingElse_AreAddAFeature_LeavingThemAsTheyAre(string intent)
+        [DataRow("Refactor the code the failing test covers", DisplayName = "a refactor goal naming a failing test")]
+        [DataRow("Clean up RoundingTests", DisplayName = "a clean-up goal naming the red class")]
+        public void RedTests_AndARefactorGoalAboutThem_AreFixABug(string intent)
         {
             // Act
             var proposal = Proposer.Propose(intent, Facts(red: [RedTest]));
 
             // Assert
-            Assert.AreEqual(new TaskKindProposal(TaskKind.AddFeature, "Add a feature: the goal asks for something new; 1 test(s) that already fail are left as they are.", NotYet: false), proposal);
+            Assert.AreEqual(TaskKind.FixBug, proposal.Kind);
+        }
+
+        [TestMethod]
+        [DataRow("Add discount codes SAVE10 and SAVE25", DisplayName = "a new behaviour")]
+        [DataRow("Fixes for the invoice totals", DisplayName = "fixes is not the word fix")]
+        [DataRow("Add a bug report form", DisplayName = "bug is no trigger")]
+        [DataRow("Make the header red", DisplayName = "red is no trigger")]
+        [DataRow("Add a total line to the invoice", DisplayName = "a red method name under 4 letters")]
+        [DataRow("Add rounding to the totals", DisplayName = "part of a red class name")]
+        public void RedTests_AndAGoalAboutSomethingElse_AreAddAFeature_LeavingThemAsTheyAre(string intent)
+        {
+            // Act
+            var proposal = Proposer.Propose(intent, Facts(red: [RedTest, "Shop.Tests.CalcTests.Add"]));
+
+            // Assert
+            Assert.AreEqual(new TaskKindProposal(TaskKind.AddFeature, "Add a feature: the goal asks for something new; 2 test(s) that already fail are left as they are.", NotYet: false), proposal);
+        }
+
+        [TestMethod]
+        public void NonEmptyFolderWithoutADotNetProject_GetsNoKind()
+        {
+            // Act
+            var proposal = Proposer.Propose("Refactor the parser", new TaskKindFacts(FolderEmpty: false, HasDotNetProject: false, [RedTest], BaselineUnavailable: true));
+
+            // Assert
+            Assert.AreEqual(new TaskKindProposal(null, "This folder has no .NET project, so AQueen can't tell what kind of task this is.", NotYet: false), proposal);
         }
 
         [TestMethod]

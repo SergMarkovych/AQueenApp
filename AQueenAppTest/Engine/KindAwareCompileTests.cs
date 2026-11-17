@@ -142,6 +142,24 @@ namespace AQueen.Tests.Engine
             Assert.IsTrue(contract.SuccessCriteria.All(c => c.Check is not ExitCodeCheck { Command: "dotnet test", Expected: 0 } e || e.RequireBaselineTests), "every plain test run holds every run-start test");
         }
 
+        // A clean-up starts green by design and its goal need not use a refactor term, so the
+        // already-green question is not asked of it.
+        [TestMethod]
+        public async Task Refactor_ACleanUpGoalOnAGreenProject_IsNotAskedWhatFailsToday()
+        {
+            // Retrieve
+            var dir = SampleProjectCopy.Create(Path.Combine(_root, "cleanup"));
+            var (gateway, _) = Recording(ContractCompilerTests.ValidDraft());
+            var compiler = KindCompiler(gateway, TaskKind.Refactor);
+
+            // Action
+            var outcome = await compiler.CompileAsync("Clean up the calculator code", dir, Ulid.New(), null, AmbiguityTriggerTests.Context(green: true) with { TaskKind = TaskKind.Refactor }, CancellationToken.None).ConfigureAwait(false);
+
+            // Assert
+            var contract = ContractCompilerTests.AssertOutcome<CompileOutcome.Compiled>(outcome).Contract;
+            Assert.AreEqual(1, contract.SuccessCriteria.Count(c => c.Check is ProductionChangedCheck));
+        }
+
         // Flag off (FixBug) the same draft is asked the ADR-0022 question, worded as before.
         [TestMethod]
         public async Task FixBug_TheSameRefactorDraft_IsStillAskedTheRefactorQuestion()

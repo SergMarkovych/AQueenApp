@@ -288,7 +288,7 @@ public sealed class Planner
         }
 
         // ADR-0025 D2 (AB#913): a "Clean up code" run freezes every test file, in the discovered test
-        // roots and under tests/, and adds none; excuses no red test (tests-pass with
+        // roots and under tests/, and the build configuration, and adds none; excuses no red test (tests-pass with
         // RequireBaselineTests); and must change production code. The freeze goes first because IdeAnt baselines the
         // first FileUnchanged glob, so a drafted freeze the harness one covers is dropped.
         var refactorTests = !featureTests && !isAmbiguousGoal && testEdits == TestEditPolicy.Frozen && _testEditPolicy?.KindFor(runId) == TaskKind.Refactor
@@ -538,10 +538,20 @@ public sealed class Planner
 
     private const string LiteralTestsGlob = "tests/**";
 
-    // AB#913: the test files a "Clean up code" run freezes: each discovered test root and the literal
-    // tests/**, as one OR-glob (IdeAnt baselines a single FileUnchanged glob).
+    // AB#913: what a "Clean up code" run freezes, as one OR-glob (IdeAnt baselines a single
+    // FileUnchanged glob): each discovered test root, the literal tests/**, and build, test and
+    // analyzer configuration at any depth (TestEditRules.IsFrozenBuildConfig's set, project files
+    // included).
     internal static string RefactorFrozenGlob(string workingDir)
-        => string.Join(',', GlobParts(TestRootsGlob(workingDir)).Append(LiteralTestsGlob).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+        => string.Join(',', GlobParts(TestRootsGlob(workingDir)).Append(LiteralTestsGlob).Concat(BuildConfigGlobs).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+
+    private static readonly string[] BuildConfigGlobs =
+    [
+        "**/*.props", "**/*.targets", "**/*.sln", "**/*.slnx", "**/*.slnf", "**/*.runsettings", "**/*.user",
+        "**/*.testconfig.json", "**/testconfig.json", "**/launchSettings.json", "**/global.json", "**/nuget.config",
+        "**/Directory.Build.*", "**/Directory.Packages.props", "**/*.csproj", "**/*.fsproj", "**/*.vbproj", "**/*.proj",
+        "**/*.editorconfig", "**/*.globalconfig", "**/*.ruleset", "**/stylecop.json", "**/BannedSymbols.txt",
+    ];
 
     // AB#913: the freeze first, then the criteria with every plain test run held to the run-start
     // suite (no red test excused), then the production change. A criterion that only freezes files
@@ -555,7 +565,7 @@ public sealed class Planner
         var withSuite = WithOldSuiteVerdict(kept);
         return
         [
-            new SuccessCriterion(FreeId(withSuite, TestsUntouchedId, TestsUntouchedFallbackId), "no test file is added, changed or deleted", new FileUnchangedCheck(frozen)),
+            new SuccessCriterion(FreeId(withSuite, TestsUntouchedId, TestsUntouchedFallbackId), "no test file or build configuration file is added, changed or deleted", new FileUnchangedCheck(frozen)),
             .. withSuite,
             new SuccessCriterion(FreeId(withSuite, ProductionChangedId, ProductionChangedFallbackId), "at least one production file is changed", new ProductionChangedCheck(frozen)),
         ];

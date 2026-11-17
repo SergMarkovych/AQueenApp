@@ -374,9 +374,10 @@ public sealed class ContractCompiler
         ambiguities.AddRange(ExitCodeQuestions(draft, contract, context, deliverables).Select(q => (AmbiguityTrigger.UnverifiableCriterion, q)));
 
         // AB#904: a feature run starts green by design; its draft already runs a new test, which
-        // binds the goal (NoNewTestViolations), so trigger 1 is not asked.
+        // binds the goal (NoNewTestViolations), so trigger 1 is not asked. AB#913: nor on a clean-up,
+        // which starts green by design and is bound by the planner's production-change check.
         var refactorCovered = deliverables.Exists(d => d.Rule.Kind == DeliverableKind.Refactor && Covers(d, CoverageOf(d, context, draft, contract)));
-        var alreadyGreen = refactorCovered || feature is not null ? null : AlreadyGreenQuestion(context, draft, contract, pinned, deliverables);
+        var alreadyGreen = refactorCovered || feature is not null || context.TaskKind == TaskKind.Refactor ? null : AlreadyGreenQuestion(context, draft, contract, pinned, deliverables);
         if (alreadyGreen is not null)
         {
             ambiguities.Add((AmbiguityTrigger.UnverifiableCriterion, alreadyGreen));

@@ -59,7 +59,13 @@ internal static class RunStartTree
     public static async Task<Dictionary<string, CompensationEntry>> FirstLoggedAsync(RunStore runStore, Ulid runId, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(runStore);
-        var log = await runStore.ReadCompensationLogAsync(runId, ct).ConfigureAwait(false);
+        return FirstLogged(await runStore.ReadCompensationLogAsync(runId, ct).ConfigureAwait(false));
+    }
+
+    // The first entry of each path in a compensation log, by normalized path key.
+    public static Dictionary<string, CompensationEntry> FirstLogged(IEnumerable<CompensationEntry> log)
+    {
+        ArgumentNullException.ThrowIfNull(log);
         var first = new Dictionary<string, CompensationEntry>(LedgerDiffSnapshotter.PathKeyComparer);
         foreach (var entry in log.Where(e => !string.IsNullOrEmpty(e.FilePath)))
         {

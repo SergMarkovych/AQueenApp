@@ -99,8 +99,12 @@ namespace AQueen.App.Business.Run
             }
             else if (!TaskKindNames.TryParse(request.Kind.Trim(), out kind))
             {
+                // AB#913: "clean-up-code" is named only while feature tasks are on; flag off, as before.
                 return Result<RunAcceptedMessage>.Fail(
-                    RunErrorCodes.UnknownTaskKind, $"kind must be \"{TaskKindNames.FixBug}\", \"{TaskKindNames.AddFeature}\" or \"{TaskKindNames.Refactor}\".");
+                    RunErrorCodes.UnknownTaskKind,
+                    FeatureTasksEnabled
+                        ? $"kind must be \"{TaskKindNames.FixBug}\", \"{TaskKindNames.AddFeature}\" or \"{TaskKindNames.Refactor}\"."
+                        : $"kind must be \"{TaskKindNames.FixBug}\" or \"{TaskKindNames.AddFeature}\".");
             }
             else if (kind != TaskKind.FixBug && !FeatureTasksEnabled)
             {
