@@ -1037,6 +1037,20 @@ change, when either of these happens:
    *Verifiable:* FB3 refused at Requirements with no run registered; FB2s, FB5, FR1; a
    changed tree yields `preview_stale`; the in-run 403 is unchanged.
 
+   *As built (AB#912, 2026-11-08), "Add a feature" with the flag on only:* the vague-word test
+   first leaves out the working dir's folder name and the folder and file names under it (a
+   name made only of vague or filler words is kept), so "Make invoice-calc better." is refused
+   `no_observable_signal` before any model call. A draft whose own criteria are only prose (or
+   prose beside a whole-suite run) is sent back as AB#904 does, and after the last attempt it is
+   a clarify ("What would you see working once this is done?"), not `no_new_test_check`; any
+   filter, on new or existing tests, keeps the refusal. Every compile question on such a run
+   comes from one catalogue (`OwnerQuestions`) as a product question with the recommended
+   answer first, never naming commands, filters, test names or exit codes (a question about one
+   criterion quotes the draft's description of it only when that description names no command,
+   runner flag, filter or exit code, and never for a check the owner's goal itself named). "Fix a bug" runs, flag
+   on or off, and `Off` ask the ADR-0022 wording unchanged. There is no preview job yet, so
+   these questions reach the owner through the in-run clarify.
+
    *As built (AB#914, 2026-11-08), pre-existing red tests, "Add a feature" with the flag on
    only (the run's sealed kind; `CriterionCommands.KeepsBaselineRed` is "not Fix a bug"):* the
    listed tests that the host's run-start TRX run of the same command failed and never passed

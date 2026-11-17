@@ -30,6 +30,15 @@ internal static class ScopeReferences
         string workingDir,
         IReadOnlyList<CompileScope> foreignScopes,
         IReadOnlyCollection<string> absolutePathRoots)
+        => Collisions(intent, workingDir, foreignScopes, absolutePathRoots, plain: false);
+
+    // AB#912: plain asks the owner's product question (OwnerQuestions) instead of the ADR-0022 wording.
+    public static IReadOnlyList<string> Collisions(
+        string intent,
+        string workingDir,
+        IReadOnlyList<CompileScope> foreignScopes,
+        IReadOnlyCollection<string> absolutePathRoots,
+        bool plain)
     {
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(workingDir);
@@ -50,7 +59,7 @@ internal static class ScopeReferences
         {
             if (token.Length > 0 && !ResolvesInside(token, root))
             {
-                questions.Add($"The intent refers to '{token}', which resolves outside this run's working dir. Which project should this run change?");
+                questions.Add(plain ? OwnerQuestions.OutsideFolder(token) : $"The intent refers to '{token}', which resolves outside this run's working dir. Which project should this run change?");
             }
         }
 
@@ -68,7 +77,7 @@ internal static class ScopeReferences
             }
             if (hit is not null)
             {
-                questions.Add($"The intent names '{hit}', which belongs to the registered project '{scope.Name}', not this run. Which project should this run change?");
+                questions.Add(plain ? OwnerQuestions.OtherProject(hit, scope.Name) : $"The intent names '{hit}', which belongs to the registered project '{scope.Name}', not this run. Which project should this run change?");
             }
         }
 
