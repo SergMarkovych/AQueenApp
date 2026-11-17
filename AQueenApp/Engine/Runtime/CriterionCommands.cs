@@ -21,6 +21,8 @@ namespace AQueen.App.Engine.Runtime;
 // AB#891: HookViolation (an add-only run's old-suite run with the assembly check): why the copy's
 // build holds test setup code outside the test roots that was not there at run start; null when
 // it holds none or was not checked.
+// AB#914: CountersAgree: every TRX's ResultSummary Counters match the results read from it
+// (TrxResults); false when not checked (no TRX, or a journal entry from before AB#914).
 internal sealed record CriterionRun(
     int ExitCode,
     bool TestsPassed,
@@ -31,12 +33,15 @@ internal sealed record CriterionRun(
     IReadOnlyList<string> NotExecutedTests = null,
     bool RunAborted = false,
     IReadOnlyList<string> FailedTests = null,
-    string HookViolation = null);
+    string HookViolation = null,
+    bool CountersAgree = false);
 
 // What a run's TRX files hold. Results counts UnitTestResult elements; Ran, Passed and
 // NotExecuted hold each result's test name and the Class.Method of its test definition. Aborted:
 // some TRX's ResultSummary outcome is Aborted, Error or Timeout (e.g. the testhost crashed).
-internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed, IReadOnlySet<string> NotExecuted, bool Aborted, IReadOnlySet<string> Failed = null);
+// AB#914: CountersAgree: in every TRX, ResultSummary/Counters has total equal to its results,
+// passed and failed equal to its Passed and Failed results, and executed between those.
+internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOnlySet<string> Passed, IReadOnlySet<string> NotExecuted, bool Aborted, IReadOnlySet<string> Failed = null, bool CountersAgree = false);
 
 // AB#843: grades the ExitCodeCheck criteria of one working-tree state by running each
 // criterion's own command, never by another command's exit code.
@@ -49,7 +54,9 @@ internal sealed record TrxResults(int Results, IReadOnlySet<string> Ran, IReadOn
 //     nothing is started.
 //   - A run passes on its exit code AND the TRX the host asked VSTest to write into a
 //     host-owned directory outside the working dir: stdout is the repo's to forge, and
-//     VSTest exits 0 when a filter matches nothing.
+//     VSTest exits 0 when a filter matches nothing. AB#914: a RequireBaselineTests run that
+//     keeps tests red may exit non-zero on the TRX alone (BaselineShortfall), so there the
+//     TRX's own counters must also match its results (CountersAgree).
 //   - Each distinct command (whitespace-normalized) runs once per tree generation, one at a
 //     time: runs in one working tree share bin/obj. AB#881: the generation (TreeGeneration)
 //     advances on every action that may change the tree, run_tests included, so a result
@@ -462,7 +469,8 @@ internal sealed class CriterionCommands
     // that completed (a crashed testhost never reached the rest) every listed test must pass.
     // AB#914: baselineRed (the caller's BaselineRedOf, kept only where startRun failed it too) leaves
     // the must-pass set but must still run, not skipped; a run expected to exit 0 may exit otherwise
-    // only when it completed and every test it failed (by each of its names) failed at start too.
+    // only when it completed, every test it failed (by each of its names) failed at start too, and
+    // its TRX counters agree with its results.
     internal static string BaselineShortfall(CriterionRun run, int expected, KnownTestsListing listing, CriterionRun startRun = null, IReadOnlySet<string> baselineRed = null)
     {
         ArgumentNullException.ThrowIfNull(run);
@@ -472,9 +480,16 @@ internal sealed class CriterionCommands
         }
 
         var red = baselineRed is { Count: > 0 } ? BaselineRedOf(listing, startRun).Where(baselineRed.Contains).ToHashSet(StringComparer.Ordinal) : [];
-        if (run.ExitCode != expected && !OnlyRedAtStartFailed(run, expected, red, startRun))
+        if (run.ExitCode != expected)
         {
-            return $"the test run exited {run.ExitCode}, expected {expected}";
+            if (!OnlyRedAtStartFailed(run, expected, red, startRun))
+            {
+                return $"the test run exited {run.ExitCode}, expected {expected}";
+            }
+            if (!run.CountersAgree)
+            {
+                return $"the test run exited {run.ExitCode} and its TRX counters do not match its results, so the failures cannot be told to be only the tests that failed at the start";
+            }
         }
         if (run.Failure is not null)
         {
@@ -586,7 +601,8 @@ internal sealed class CriterionCommands
                 results is null ? null : [.. results.Passed.Order(StringComparer.Ordinal)],
                 results is null ? null : [.. results.NotExecuted.Order(StringComparer.Ordinal)],
                 results?.Aborted ?? false,
-                results is null ? null : [.. (results.Failed ?? new HashSet<string>()).Order(StringComparer.Ordinal)]), outcome);
+                results is null ? null : [.. (results.Failed ?? new HashSet<string>()).Order(StringComparer.Ordinal)],
+                CountersAgree: results?.CountersAgree ?? false), outcome);
         }
         finally
         {
@@ -626,6 +642,7 @@ internal sealed class CriterionCommands
         var notExecuted = new HashSet<string>(StringComparer.Ordinal);
         var failed = new HashSet<string>(StringComparer.Ordinal);
         var aborted = false;
+        var countersAgree = true;
         foreach (var trxPath in trxPaths)
         {
             if (!File.Exists(trxPath))
@@ -650,13 +667,16 @@ internal sealed class CriterionCommands
                 .Where(t => t.Attribute("id") is not null)
                 .GroupBy(t => (string)t.Attribute("id"), StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => QualifiedName(g.First(), ns), StringComparer.OrdinalIgnoreCase);
+            var (fileResults, filePassed, fileFailed) = (0, 0, 0);
             foreach (var result in trx.Descendants(ns + "UnitTestResult"))
             {
                 count++;
+                fileResults++;
                 var names = TestNames(result, methodNames);
                 ran.UnionWith(names);
                 if (string.Equals((string)result.Attribute("outcome"), "Passed", StringComparison.Ordinal))
                 {
+                    filePassed++;
                     passed.UnionWith(names);
                 }
                 else if (string.Equals((string)result.Attribute("outcome"), "NotExecuted", StringComparison.Ordinal))
@@ -665,13 +685,30 @@ internal sealed class CriterionCommands
                 }
                 else if (string.Equals((string)result.Attribute("outcome"), "Failed", StringComparison.Ordinal))
                 {
+                    fileFailed++;
                     failed.UnionWith(names);
                 }
             }
+
+            countersAgree &= CountersMatch(trx.Root?.Element(ns + "ResultSummary")?.Element(ns + "Counters"), fileResults, filePassed, fileFailed);
         }
 
-        return (new TrxResults(count, ran, passed, notExecuted, aborted, failed), null);
+        return (new TrxResults(count, ran, passed, notExecuted, aborted, failed, countersAgree), null);
     }
+
+    // AB#914: a TRX rewritten after the logger wrote it (a child of the testhost outliving it) must
+    // also rewrite its counters to match, or the excused non-zero exit does not stand.
+    private static bool CountersMatch(XElement counters, int results, int passed, int failed)
+        => counters is not null
+            && Counter(counters, "total") == results
+            && Counter(counters, "passed") == passed
+            && Counter(counters, "failed") == failed
+            && Counter(counters, "executed") is { } executed
+            && executed >= passed + failed
+            && executed <= results;
+
+    private static int? Counter(XElement counters, string name)
+        => int.TryParse((string)counters.Attribute(name), NumberStyles.None, CultureInfo.InvariantCulture, out var value) ? value : null;
 
     private static (bool Passed, string Failure) Grade(TrxResults results, string command)
     {

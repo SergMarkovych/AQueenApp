@@ -112,6 +112,24 @@ namespace AQueen.Tests.Engine
             Assert.AreEqual("the test run exited 1, expected 0", commands.FailureOf(TestsPass()));
         }
 
+        // The core property on xUnit's real TRX names: a test green at start that now fails is not
+        // excused because the red test still fails beside it.
+        [TestMethod]
+        public async Task AddFeature_AGreenTestBrokenWhileTheRedTestStaysRed_Fails()
+        {
+            // Arrange
+            var commands = await CommandsAfterAsync(TaskKind.AddFeature, () => File.WriteAllTextAsync(
+                Path.Combine(_workingDir, "src", "Calculator.cs"),
+                FeatureProofScenario.StartCalculator.Replace("x + y", "x - y", StringComparison.Ordinal)));
+
+            // Act
+            var passes = await commands.PassesAsync(TestsPass(), CancellationToken.None);
+
+            // Assert
+            Assert.IsFalse(passes);
+            Assert.AreEqual("the test run exited 1, expected 0", commands.FailureOf(TestsPass()));
+        }
+
         [TestMethod]
         public async Task AddFeature_RedTestTurnedGreen_Passes_AndItIsReportedGreen()
         {
@@ -148,7 +166,7 @@ namespace AQueen.Tests.Engine
             // Arrange
             var start = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 2)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 1)"]);
             var listing = Listing("A.B.C", "A.B.Row(x: 1)", "A.B.Row(x: 2)");
-            var run = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 1)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 2)"]);
+            var run = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 1)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 2)"], CountersAgree: true);
 
             // Act
             var red = CriterionCommands.BaselineRedOf(listing, start);
@@ -165,7 +183,7 @@ namespace AQueen.Tests.Engine
             // Arrange
             var start = new CriterionRun(1, true, null, 3, ["A.B.C", "A.B.Row", "A.B.Row(x: 1)", "A.B.Row(x: 2)"], ["A.B.C", "A.B.Row", "A.B.Row(x: 2)"], [], FailedTests: ["A.B.Row", "A.B.Row(x: 1)"]);
             var listing = Listing("A.B.C", "A.B.Row(x: 1)", "A.B.Row(x: 2)");
-            var run = start with { };
+            var run = start with { CountersAgree = true };
 
             // Act
             var shortfall = CriterionCommands.BaselineShortfall(run, 0, listing, start, CriterionCommands.BaselineRedOf(listing, start));
@@ -181,7 +199,7 @@ namespace AQueen.Tests.Engine
         {
             // Arrange
             var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"]);
-            var run = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], [], [], FailedTests: ["A.B.C", "A.B.Red"]);
+            var run = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], [], [], FailedTests: ["A.B.C", "A.B.Red"], CountersAgree: true);
             var claimed = new HashSet<string>(["A.B.C", "A.B.Red"], StringComparer.Ordinal);
 
             // Act
@@ -189,6 +207,47 @@ namespace AQueen.Tests.Engine
 
             // Assert
             Assert.AreEqual("the test run exited 1, expected 0", shortfall);
+        }
+
+        // A TRX rewritten after the logger wrote it (only the red test failing) but with the logger's
+        // counters left as they were: the excused exit does not stand.
+        [TestMethod]
+        public void BaselineShortfall_OnlyRedFailing_ButTheTrxCountersDisagree_Fails()
+        {
+            // Arrange
+            var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"]);
+            var run = start with { CountersAgree = false };
+            var listing = Listing("A.B.C", "A.B.Red");
+
+            // Act
+            var shortfall = CriterionCommands.BaselineShortfall(run, 0, listing, start, CriterionCommands.BaselineRedOf(listing, start));
+
+            // Assert
+            Assert.AreEqual("the test run exited 1 and its TRX counters do not match its results, so the failures cannot be told to be only the tests that failed at the start", shortfall);
+        }
+
+        [TestMethod]
+        [DataRow("total=\"2\" executed=\"2\" passed=\"1\" failed=\"1\"", true)]
+        [DataRow("total=\"2\" executed=\"2\" passed=\"1\" failed=\"0\"", false)]
+        [DataRow("total=\"3\" executed=\"2\" passed=\"1\" failed=\"1\"", false)]
+        [DataRow("total=\"2\" executed=\"3\" passed=\"1\" failed=\"1\"", false)]
+        [DataRow("total=\"2\" executed=\"2\" passed=\"2\" failed=\"1\"", false)]
+        [DataRow(null, false)]
+        public void ReadTrx_CountersAgree_OnlyWhenTheyMatchTheResults(string counters, bool agree)
+        {
+            // Arrange
+            var path = Path.Combine(_root, "run.trx");
+            File.WriteAllText(path,
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
+                + "<UnitTestResult testId=\"t0\" testName=\"A.B.C\" outcome=\"Passed\" /><UnitTestResult testId=\"t1\" testName=\"A.B.Red\" outcome=\"Failed\" />"
+                + "</Results><ResultSummary outcome=\"Failed\">" + (counters is null ? string.Empty : "<Counters " + counters + " />") + "</ResultSummary></TestRun>");
+
+            // Act
+            var (results, failure) = CriterionCommands.ReadTrx([path]);
+
+            // Assert
+            Assert.IsNull(failure);
+            Assert.AreEqual(agree, results.CountersAgree);
         }
 
         [TestMethod]
@@ -211,7 +270,7 @@ namespace AQueen.Tests.Engine
         {
             // Arrange
             var start = new CriterionRun(1, true, null, 2, ["A.B.C", "A.B.Red"], ["A.B.C"], [], FailedTests: ["A.B.Red"]);
-            var run = start with { RunAborted = true };
+            var run = start with { RunAborted = true, CountersAgree = true };
             var listing = Listing("A.B.C", "A.B.Red");
 
             // Act
