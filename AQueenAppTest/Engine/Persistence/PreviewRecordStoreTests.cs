@@ -336,6 +336,163 @@ public class PreviewRecordStoreTests
     }
 
     [TestMethod]
+    public async Task ConcurrentAppends_FromTwoStoreInstances_ExactlyOneWins_AndTheLoserIsHeadMoved()
+    {
+        // Arrange — two stores on one runs root share no gate, so only the file itself (the
+        // writer's exclusive handle and its length re-check) keeps the record whole.
+        var first = Store();
+        var second = Store();
+        const int rounds = 20;
+        var losers = new List<PreviewAppendResult>();
+
+        for (var round = 0; round < rounds; round++)
+        {
+            var head = await SeedAsync(first);
+
+            // Act
+            var results = await Task.WhenAll(
+                Task.Run(() => first.AppendAsync(head.PreviewId, head.Mac, new PreviewEvent.Approved(Draft("first")), CancellationToken.None)),
+                Task.Run(() => second.AppendAsync(head.PreviewId, head.Mac, new PreviewEvent.Approved(Draft("second")), CancellationToken.None)));
+            var read = await second.ReadAsync(head.PreviewId, CancellationToken.None);
+
+            // Assert
+            Assert.AreEqual(1, results.Count(r => r.Appended), $"round {round}");
+            Assert.IsTrue(read.Verified, read.Detail);
+            Assert.AreEqual(5, read.Record.Entries.Count);
+            Assert.AreEqual(results.Single(r => r.Appended).Head.Mac, read.Record.Head);
+            losers.Add(results.Single(r => !r.Appended));
+        }
+
+        Assert.IsTrue(losers.All(l => l.Failure == PreviewRecordFailure.HeadMoved), string.Join("; ", losers.Select(l => $"{l.Failure}: {l.Detail}")));
+    }
+
+    [TestMethod]
+    public async Task AnotherWriterHoldingTheRecord_ReadStillVerifies_AndAnAppendIsHeadMoved()
+    {
+        // Arrange — a writer in another store instance or process, mid-append, holds the file
+        // open for writing (as AppendLockedAsync does). Deterministic version of the race above.
+        var store = Store();
+        var head = await SeedAsync(store);
+        var before = await File.ReadAllBytesAsync(RecordPath(head.PreviewId));
+        PreviewReadResult read;
+        PreviewAppendResult append;
+        var writer = new FileStream(RecordPath(head.PreviewId), FileMode.Open, FileAccess.Write, FileShare.Read);
+        await using (writer)
+        {
+            // Act
+            read = await Store().ReadAsync(head.PreviewId, CancellationToken.None);
+            append = await store.AppendAsync(head.PreviewId, head.Mac, new PreviewEvent.Approved(Draft()), CancellationToken.None);
+        }
+
+        // Assert
+        Assert.IsTrue(read.Verified, read.Detail);
+        Assert.AreEqual(PreviewRecordFailure.HeadMoved, append.Failure, append.Detail);
+        CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(RecordPath(head.PreviewId)));
+    }
+
+    [TestMethod]
+    [DataRow("   ", DisplayName = "spaces")]
+    [DataRow("\r", DisplayName = "a carriage return")]
+    public async Task BlankUnterminatedTail_IsTampered_AndIsNotAppendedTo(string tail)
+    {
+        // Arrange — appending onto it would write a line that never verifies again.
+        var store = Store();
+        var head = await SeedAsync(store);
+        await File.AppendAllTextAsync(RecordPath(head.PreviewId), tail);
+        var before = await File.ReadAllBytesAsync(RecordPath(head.PreviewId));
+
+        // Act
+        var read = await store.ReadAsync(head.PreviewId, CancellationToken.None);
+        var append = await store.AppendAsync(head.PreviewId, head.Mac, new PreviewEvent.Approved(Draft()), CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(PreviewRecordFailure.Tampered, read.Failure, read.Detail);
+        Assert.AreEqual(PreviewRecordFailure.Tampered, append.Failure, append.Detail);
+        CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(RecordPath(head.PreviewId)));
+    }
+
+    [TestMethod]
+    [DataRow("", DisplayName = "an empty line")]
+    [DataRow("  ", DisplayName = "a line of spaces")]
+    [DataRow("\r", DisplayName = "a CRLF line")]
+    public async Task BlankLineBetweenTwoLines_IsTampered(string blank)
+    {
+        // Arrange
+        var store = Store();
+        var head = await SeedAsync(store);
+        var lines = await LinesAsync(head.PreviewId);
+        lines.Insert(2, blank);
+        await WriteLinesAsync(head.PreviewId, lines);
+
+        // Act
+        var read = await store.ReadAsync(head.PreviewId, CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(PreviewRecordFailure.Tampered, read.Failure, read.Detail);
+    }
+
+    [TestMethod]
+    public async Task CompleteLastLineWithoutItsNewline_Verifies_AndTheNextAppendStartsANewLine()
+    {
+        // Arrange — the newline itself was the torn part of the last write.
+        var store = Store();
+        var head = await SeedAsync(store);
+        var bytes = await File.ReadAllBytesAsync(RecordPath(head.PreviewId));
+        await File.WriteAllBytesAsync(RecordPath(head.PreviewId), bytes[..^1]);
+
+        // Act
+        var before = await store.ReadAsync(head.PreviewId, CancellationToken.None);
+        var append = await store.AppendAsync(head.PreviewId, head.Mac, new PreviewEvent.Approved(Draft()), CancellationToken.None);
+        var after = await store.ReadAsync(head.PreviewId, CancellationToken.None);
+
+        // Assert
+        Assert.IsTrue(before.Verified, before.Detail);
+        Assert.IsTrue(append.Appended, append.Detail);
+        Assert.IsTrue(after.Verified, after.Detail);
+        Assert.AreEqual(5, after.Record.Entries.Count);
+        Assert.AreEqual(append.Head.Mac, after.Record.Head);
+    }
+
+    [TestMethod]
+    [DataRow("\"event\":\"drafted\"", "\"event\":\"drafted2\"", DisplayName = "an unknown event type")]
+    [DataRow("\"event\":\"drafted\"", "\"event\":\"drafted\",\"extra\":1", DisplayName = "an extra field")]
+    public async Task TerminatedLineWithAnEventTheHostNeverWrites_IsTampered(string from, string to)
+    {
+        // Arrange
+        var store = Store();
+        var head = await SeedAsync(store);
+        var lines = await LinesAsync(head.PreviewId);
+        Assert.Contains(from, lines[1]);
+        lines[1] = lines[1].Replace(from, to, StringComparison.Ordinal);
+        await WriteLinesAsync(head.PreviewId, lines);
+
+        // Act
+        var read = await store.ReadAsync(head.PreviewId, CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(PreviewRecordFailure.Tampered, read.Failure, read.Detail);
+    }
+
+    [TestMethod]
+    public async Task RecordLargerThanAnyTheHostWrites_IsTampered()
+    {
+        // Arrange
+        var store = Store();
+        var head = await SeedAsync(store);
+        var stream = new FileStream(RecordPath(head.PreviewId), FileMode.Open, FileAccess.Write);
+        await using (stream)
+        {
+            stream.SetLength(PreviewRecordStore.MaxRecordBytes + 1);
+        }
+
+        // Act
+        var read = await store.ReadAsync(head.PreviewId, CancellationToken.None);
+
+        // Assert
+        Assert.AreEqual(PreviewRecordFailure.Tampered, read.Failure, read.Detail);
+    }
+
+    [TestMethod]
     public async Task AppendWithAStaleHead_IsHeadMoved_AndWritesNothing()
     {
         // Arrange
@@ -429,6 +586,62 @@ public class PreviewRecordStoreTests
         Assert.IsTrue((await store.ReadAsync(fresh.PreviewId, CancellationToken.None)).Verified);
         Assert.IsTrue(Directory.Exists(notAPreview));
         Assert.AreEqual(PreviewRecordFailure.Missing, (await store.ReadAsync(old.PreviewId, CancellationToken.None)).Failure);
+    }
+
+    [TestMethod]
+    public async Task Expire_NeverDeletesThroughALinkNamedLikeAnOldPreview()
+    {
+        // Arrange — a link in previews/ with an expired id's name, pointing at files outside it.
+        var clock = new MutableClock(T0);
+        var store = Store(clock);
+        var real = await store.CreateAsync(ProjectDir, Fingerprint, CancellationToken.None);
+        var outside = Path.Combine(_root, "outside");
+        Directory.CreateDirectory(outside);
+        var keep = Path.Combine(outside, "keep.txt");
+        await File.WriteAllTextAsync(keep, "not a preview");
+        var linkId = Ulid.New(T0 - TimeSpan.FromMinutes(1));
+        var link = Path.Combine(_root, PreviewRecordStore.PreviewsDirectoryName, linkId.Value);
+        CreateDirectoryLinkOrInconclusive(link, outside);
+
+        // Act
+        var expired = await store.ExpireAsync(T0 + TimeSpan.FromDays(8), CancellationToken.None);
+
+        // Assert
+        CollectionAssert.AreEqual(new[] { real.PreviewId }, expired.ToArray());
+        Assert.IsTrue(File.Exists(keep));
+        Assert.IsNotNull(new DirectoryInfo(link).LinkTarget);
+    }
+
+    // Symbolic links need Developer Mode/admin on Windows; a directory junction does not, so
+    // fall back to `mklink /J`. Inconclusive (never a silent pass) when neither can be made.
+    private static void CreateDirectoryLinkOrInconclusive(string link, string target)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(link, target);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive($"symlink could not be created here: {ex.GetType().Name}");
+            }
+
+            var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var process = System.Diagnostics.Process.Start(psi);
+            process.WaitForExit();
+        }
+
+        if (new DirectoryInfo(link).LinkTarget is null)
+        {
+            Assert.Inconclusive("neither a symlink nor a junction could be created here.");
+        }
     }
 
     [TestMethod]

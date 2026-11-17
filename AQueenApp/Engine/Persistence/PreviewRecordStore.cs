@@ -18,7 +18,7 @@ namespace AQueen.App.Engine.Persistence;
 // mac. The domain labels keep a preview mac from ever equalling a ledger or ship link (prevHash
 // || JSON), a run genesis, a journal mac, an outcome signature or the light-lane sample MAC.
 // A line must also be byte-for-byte the form the host writes, so an edit that leaves the parsed
-// values alone still fails. Torn writes are handled as the signed journal handles them: a final
+// values alone still fails, and a blank line anywhere is Tampered. Torn writes are handled as the signed journal handles them: a final
 // segment with no terminating newline that is not JSON is a torn write, reported as Truncated.
 public sealed class PreviewRecordStore : IPreviewRecordStore
 {
@@ -177,7 +177,21 @@ public sealed class PreviewRecordStore : IPreviewRecordStore
             throw new InvalidOperationException($"Preview {previewId.Value} would grow past {MaxRecordBytes} bytes; it is not appended to.");
         }
 
-        var stream = new FileStream(RecordPath(previewId), FileMode.Open, FileAccess.Write, FileShare.Read, bufferSize: 4096, useAsync: true);
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(RecordPath(previewId), FileMode.Open, FileAccess.Write, FileShare.Read, bufferSize: 4096, useAsync: true);
+        }
+        catch (IOException ex) when (IsSharingViolation(ex))
+        {
+            return PreviewAppendResult.Fail(
+                PreviewRecordFailure.HeadMoved, $"Preview {previewId.Value} is being appended to by another writer; read it again.");
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return PreviewAppendResult.Fail(PreviewRecordFailure.Missing, $"Preview {previewId.Value} was removed while it was being appended to.");
+        }
+
         await using (stream.ConfigureAwait(false))
         {
             if (stream.Length != read.Length)
@@ -205,16 +219,28 @@ public sealed class PreviewRecordStore : IPreviewRecordStore
         byte[] bytes;
         try
         {
-            if (new FileInfo(path).Length > MaxRecordBytes)
+            // Shares with a writer in another process, as RunStore's reads do: reading a record
+            // that is being appended to is a read, not an IOException.
+            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 4096, useAsync: true);
+            await using (stream.ConfigureAwait(false))
             {
-                return Failed(PreviewRecordFailure.Tampered, $"Preview {previewId.Value} is larger than any record the host writes.");
-            }
+                var length = stream.Length;
+                if (length > MaxRecordBytes)
+                {
+                    return Failed(PreviewRecordFailure.Tampered, $"Preview {previewId.Value} is larger than any record the host writes.");
+                }
 
-            bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
+                bytes = new byte[length];
+                await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return Failed(PreviewRecordFailure.Missing, $"Preview {previewId.Value} has no record.");
+        }
+        catch (EndOfStreamException)
+        {
+            return Failed(PreviewRecordFailure.Tampered, $"Preview {previewId.Value} shrank while it was being read, which the host never does.");
         }
 
         var expectedPrev = await GenesisAsync(previewId, ct).ConfigureAwait(false);
@@ -231,8 +257,9 @@ public sealed class PreviewRecordStore : IPreviewRecordStore
             lineNumber++;
             if (IsBlank(segment.Span))
             {
-                start = next;
-                continue;
+                // The host never writes a blank line, and an append onto a blank, unterminated
+                // tail would write a line that never verifies again.
+                return Failed(PreviewRecordFailure.Tampered, $"Line {lineNumber} of preview {previewId.Value} is blank, which the host never writes.");
             }
 
             PreviewRecordLine line;
@@ -317,6 +344,9 @@ public sealed class PreviewRecordStore : IPreviewRecordStore
             string.Create(CultureInfo.InvariantCulture, $"{LineDomain}\n{line.PreviewId.Value}\n{line.Seq}\n{line.PrevMac.Length}:{line.PrevMac}\n"),
             JsonSerializer.SerializeToUtf8Bytes(line with { Mac = null }, AQueenJson.Options),
             ct);
+
+    // ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33): another writer holds the file.
+    private static bool IsSharingViolation(IOException ex) => (ex.HResult & 0xFFFF) is 32 or 33;
 
     private static bool IsBlank(ReadOnlySpan<byte> segment)
     {
