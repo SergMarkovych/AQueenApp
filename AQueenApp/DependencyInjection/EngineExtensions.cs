@@ -58,6 +58,16 @@ public static partial class ServicesExtensions
             sp.GetRequiredService<ILedgerChainSigner>(),
             sp.GetRequiredService<IOutcomeSigner>(),
             sp.GetRequiredService<IJournalSigner>()));
+
+        // AB#915 (ADR-0025 AD-2): the signed preview record, under the same runs root and signed with
+        // the same ledger key as the run it may become.
+        services.AddSingleton<IPreviewRecordStore>(sp => new PreviewRecordStore(
+            sp.GetRequiredService<RunsRootPath>().Real,
+            sp.GetRequiredService<ILedgerChainSigner>(),
+            sp.GetRequiredService<IOptions<PreviewRecordOptions>>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<ILogger<PreviewRecordStore>>()));
+
         services.AddSingleton<IContentStore>(sp => new FileContentStore(sp.GetRequiredService<RunsRootPath>().Real));
         services.AddSingleton<IModelCallAuditor>(sp => new JsonlAuditor(sp.GetRequiredService<RunsRootPath>().Real));
         services.AddSingleton<IDiffSnapshotter, LedgerDiffSnapshotter>();
