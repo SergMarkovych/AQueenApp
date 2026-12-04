@@ -91,7 +91,9 @@ A Keep or Discard adds `ship.jsonl`.
 > **Building outside the owner's machine.** AQueenApp depends on the `Comms` NuGet
 > package, which is published only to a private Azure Artifacts feed (`myaitesting2026`
 > in `nuget.config`). Without access to that feed, `dotnet restore` fails on `Comms`.
-> The source is here to read; a public build of `Comms` is not available yet.
+> The source of `Comms` is public at
+> [github.com/SergMarkovych/Comms](https://github.com/SergMarkovych/Comms); build and
+> pack it locally, then add that folder as a NuGet source to restore AQueenApp.
 
 ## Projects
 
