@@ -88,6 +88,11 @@ Each run writes a tree to `runs/<runId>/`: `contract.json`, append-only
 `ledger.jsonl`, `outcome.json` + `outcome.md`, `model-calls.jsonl`, `artifacts/`.
 A Keep or Discard adds `ship.jsonl`.
 
+> **Building outside the owner's machine.** AQueenApp depends on the `Comms` NuGet
+> package, which is published only to a private Azure Artifacts feed (`myaitesting2026`
+> in `nuget.config`). Without access to that feed, `dotnet restore` fails on `Comms`.
+> The source is here to read; a public build of `Comms` is not available yet.
+
 ## Projects
 
 - **AQueenApp** — the Web API. `Controllers/` + `Business/` (the `RunFacade`),
@@ -203,3 +208,7 @@ this web-service shape following the house architecture — see
 [ADR-0005](docs/adr/0005-re-architect-as-web-service.md). The pre-re-architecture
 history is archived in the original `D:\Git\AQueen` repository and is not carried
 here.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
